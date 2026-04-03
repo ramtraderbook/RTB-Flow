@@ -3,7 +3,7 @@ import os, sys
 os.environ['BINANCE_API_KEY'] = 'test'
 os.environ['BINANCE_API_SECRET'] = 'test'
 os.environ['ANTHROPIC_API_KEY'] = 'test'
-sys.path.insert(0, 'ramtraderbook-flow')
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 print("=== Checking WebSocket broadcast integration ===")
 import inspect
