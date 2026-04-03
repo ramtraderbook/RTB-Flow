@@ -1,12 +1,12 @@
 {
-  "supervisor_pid": 41496,
+  "supervisor_pid": null,
   "started_at": "2026-04-03T02:43:14+00:00",
-  "backend_pid": 42580,
+  "backend_pid": null,
   "restart_count": 0,
   "last_restart": null,
   "restart_timestamps": [],
   "cooldown_count": 0,
   "in_cooldown": false,
   "cooldown_until": null,
-  "frontend_pid": 27204
+  "frontend_pid": null
 }
