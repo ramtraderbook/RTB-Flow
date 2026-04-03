@@ -221,17 +221,32 @@ class TriggerEvaluator:
 
         Copiado de engine.py para mantener la misma semántica: si el módulo
         no existe (depth en backtest fast/precise), retorna _backtest_mode.
+
+        Soporta dot-notation para indicadores dict: "oi_divergence.signal"
+        extrae value["signal"] antes de comparar.
         """
         if self.registry.get_module(condition.module) is None:
             return self._backtest_mode
 
-        indicator_name = condition.indicator
+        # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
+        base_name = condition.indicator
+        subfield = None
+        if "." in base_name:
+            base_name, subfield = base_name.split(".", 1)
+
+        indicator_name = base_name
         if condition.timeframe:
             indicator_name = f"{indicator_name}_{condition.timeframe}"
 
         value = self.registry.get(condition.module, indicator_name)
         if value is None:
             return self._backtest_mode
+
+        # Extraer subfield si el valor es un dict
+        if subfield and isinstance(value, dict):
+            value = value.get(subfield)
+            if value is None:
+                return self._backtest_mode
 
         op_func = _OPS.get(condition.operator)
         if op_func is None:

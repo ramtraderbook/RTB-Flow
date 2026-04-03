@@ -57,7 +57,7 @@ export const DEFAULT_CONFIG = {
 
 export const useGeneratorStore = create((set, get) => ({
   // Estado de ejecución
-  status: 'idle',          // 'idle'|'generating'|'backtesting'|'completed'|'stopped'|'error'
+  status: 'idle',          // 'idle'|'generating'|'backtesting'|'paused'|'completed'|'stopped'|'error'
   progress: null,          // GeneratorProgress dict del backend
   runId: null,
 
@@ -187,6 +187,36 @@ export const useGeneratorStore = create((set, get) => ({
       get().showToast('Stop solicitado — esperando que termine la estrategia actual...', 'info')
     } catch (err) {
       console.error('[Generator] Error al detener run:', err)
+    }
+  },
+
+  pauseRun: async () => {
+    const { runId } = get()
+    if (!runId) return
+    try {
+      await fetch(`${API}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId }),
+      })
+      get().showToast('Pause solicitado — se pausará al terminar la estrategia actual', 'info')
+    } catch (err) {
+      console.error('[Generator] Error al pausar run:', err)
+    }
+  },
+
+  resumeRun: async () => {
+    const { runId } = get()
+    if (!runId) return
+    try {
+      await fetch(`${API}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId }),
+      })
+      get().showToast('Reanudando generación...', 'success')
+    } catch (err) {
+      console.error('[Generator] Error al reanudar run:', err)
     }
   },
 

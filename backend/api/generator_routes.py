@@ -210,20 +210,42 @@ async def _run_in_background(config, run_id: str) -> None:
             except Exception as exc:
                 logger.error("Error guardando run %s en DB: %s", run_id, exc)
 
-        # Broadcast progreso final via WebSocket (fire-and-forget)
-        if _ws_manager and engine._current_run:
+        # Broadcast progreso final via WebSocket
+        if _ws_manager:
             try:
-                _ws_manager.send_generator_progress(
-                    engine._current_run.to_dict()
-                )
+                final_progress = {
+                    "run_id": result.run_id,
+                    "status": result.status,
+                    "total_strategies": result.total_generated,
+                    "tested": result.total_tested,
+                    "passed": result.total_passed,
+                    "failed": result.total_failed,
+                    "current_strategy": "",
+                    "elapsed_seconds": round(result.elapsed_seconds, 2),
+                    "estimated_remaining_seconds": 0,
+                }
+                _ws_manager.send_generator_progress(final_progress)
             except Exception:
                 pass
 
     except Exception as exc:
         logger.error("Error en background run %s: %s", run_id, exc)
+        if _ws_manager:
+            try:
+                _ws_manager.send_generator_progress({
+                    "run_id": run_id, "status": "error",
+                    "total_strategies": 0, "tested": 0, "passed": 0, "failed": 0,
+                    "current_strategy": "", "elapsed_seconds": 0,
+                    "estimated_remaining_seconds": 0,
+                    "error_message": str(exc),
+                })
+            except Exception:
+                pass
     finally:
         _current_run_id = None
         _current_task = None
+        if engine:
+            engine._progress_callbacks.clear()
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -259,10 +281,12 @@ async def start_run(body: RunBody) -> dict:
         total = len(strategies)
     except ValueError as exc:
         logger.warning("Configuración inválida: %s", exc)
+        _current_run_id = None
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         logger.exception("Error inesperado en generate_auto: %s", exc)
-        total = 0
+        _current_run_id = None
+        raise HTTPException(status_code=500, detail=str(exc))
 
     # Registrar callback de progreso WebSocket (fire-and-forget)
     def _ws_progress_callback(progress_data: dict) -> None:
@@ -342,6 +366,46 @@ async def stop_run(body: StopBody) -> dict:
     engine.request_stop()
 
     return {"status": "stop_requested", "run_id": _current_run_id}
+
+
+@router.post("/pause")
+async def pause_run(body: StopBody) -> dict:
+    """Solicita pausar el run en curso."""
+    global _current_run_id
+
+    if _current_run_id is None:
+        raise HTTPException(status_code=404, detail="No hay ningún run en curso")
+
+    if body.run_id != _current_run_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    engine = _get_engine()
+    engine.request_pause()
+
+    return {"status": "pause_requested", "run_id": _current_run_id}
+
+
+@router.post("/resume")
+async def resume_run(body: StopBody) -> dict:
+    """Reanuda un run pausado."""
+    global _current_run_id
+
+    if _current_run_id is None:
+        raise HTTPException(status_code=404, detail="No hay ningún run en curso")
+
+    if body.run_id != _current_run_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    engine = _get_engine()
+    engine.request_resume()
+
+    return {"status": "resume_requested", "run_id": _current_run_id}
 
 
 @router.get("/status")

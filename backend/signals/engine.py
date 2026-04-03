@@ -307,13 +307,28 @@ class SignalEngine:
         if self.registry.get_module(condition.module) is None:
             return self._backtest_mode
 
-        indicator_name = condition.indicator
+        # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
+        base_name = condition.indicator
+        subfield = None
+        if "." in base_name:
+            base_name, subfield = base_name.split(".", 1)
+
+        indicator_name = base_name
         if condition.timeframe:
             indicator_name = f"{indicator_name}_{condition.timeframe}"
 
         value = self.registry.get(condition.module, indicator_name)
         if value is None:
             return getattr(self, "_backtest_mode", False)
+
+        # Extraer subfield si el valor es un dict
+        if subfield:
+            if isinstance(value, dict):
+                value = value.get(subfield)
+                if value is None:
+                    return getattr(self, "_backtest_mode", False)
+            else:
+                return getattr(self, "_backtest_mode", False)
 
         op_func = _OPS.get(condition.operator)
         if op_func is None:
@@ -338,14 +353,38 @@ class SignalEngine:
             return signals
 
         for exit_cond in strategy.exit_conditions:
-            indicator_name = exit_cond.indicator
+            # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
+            base_name = exit_cond.indicator
+            subfield = None
+            if "." in base_name:
+                base_name, subfield = base_name.split(".", 1)
+
+            indicator_name = base_name
             if exit_cond.timeframe:
-                indicator_name = f"{exit_cond.indicator}_{exit_cond.timeframe}"
+                indicator_name = f"{indicator_name}_{exit_cond.timeframe}"
+
             value = self.registry.get(exit_cond.module, indicator_name)
             if value is None:
                 continue
+
+            # Extraer subfield si el valor es un dict
+            if subfield:
+                if isinstance(value, dict):
+                    value = value.get(subfield)
+                    if value is None:
+                        continue
+                else:
+                    continue
+
             op_func = _OPS.get(exit_cond.operator)
-            if op_func and op_func(value, exit_cond.value):
+            is_met = False
+            if op_func:
+                try:
+                    is_met = bool(op_func(value, exit_cond.value))
+                except (TypeError, ValueError):
+                    pass
+
+            if is_met:
                 signal_type = (
                     SignalType.CLOSE_LONG
                     if self.position_open == "LONG"

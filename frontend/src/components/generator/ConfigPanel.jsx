@@ -267,7 +267,7 @@ const MM_OPTIONS = [
 // ── Componente principal ──────────────────────────────────────────────────────
 
 export default function ConfigPanel() {
-  const { config, status, loading, setConfig, setCombinator, startRun, runManual, stopRun } =
+  const { config, status, loading, setConfig, setCombinator, startRun, runManual, stopRun, pauseRun, resumeRun } =
     useGeneratorStore()
 
   const [activeTab, setActiveTab] = useState('auto')
@@ -275,7 +275,8 @@ export default function ConfigPanel() {
   const [yamlErrors, setYamlErrors] = useState([])
 
   const c = config.combinator
-  const isRunning = status === 'generating' || status === 'backtesting'
+  const isRunning = status === 'generating' || status === 'backtesting' || status === 'paused'
+  const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general') || (c.modules.includes('depth') && c.backtest_mode === 'full')
 
   // ── Handlers ────────────────────────────────────────────────────────────
 
@@ -358,10 +359,10 @@ export default function ConfigPanel() {
           <div style={S.section}>MODULOS</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
             {[
-              { id: 'orderflow', label: 'Order Flow' },
-              { id: 'depth', label: 'Depth' },
-              { id: 'general', label: 'General' },
-            ].map(({ id, label }) => (
+              { id: 'orderflow', label: 'Order Flow', hasRequired: true },
+              { id: 'depth', label: 'Depth', hasRequired: c.backtest_mode === 'full' },
+              { id: 'general', label: 'General', hasRequired: true },
+            ].map(({ id, label, hasRequired }) => (
               <label key={id} style={S.checkRow}>
                 <input
                   type="checkbox"
@@ -370,9 +371,24 @@ export default function ConfigPanel() {
                   onChange={() => handleModuleToggle(id)}
                 />
                 <span style={{ color: c.modules.includes(id) ? '#e5e7eb' : '#6b7280' }}>{label}</span>
+                {hasRequired && <span style={{ fontSize: 9, color: '#22c55e', marginLeft: 2 }}>REQUERIDO</span>}
               </label>
             ))}
           </div>
+          {/* Warning si no hay módulos con indicadores required */}
+          {!c.modules.includes('orderflow') && !c.modules.includes('general') && !(c.modules.includes('depth') && c.backtest_mode === 'full') && (
+            <div style={{
+              background: '#451a03',
+              border: '1px solid #f59e0b',
+              borderRadius: 4,
+              padding: '5px 8px',
+              fontSize: 10,
+              color: '#fbbf24',
+              marginBottom: 8,
+            }}>
+              ⚠ Selecciona al menos General o Order Flow — sin módulos con indicadores required no se pueden generar estrategias.
+            </div>
+          )}
 
           {/* Num indicadores + Dirección */}
           <div style={S.row}>
@@ -740,16 +756,47 @@ export default function ConfigPanel() {
         </div>
       )}
 
-      {/* Botones Run / Stop */}
-      {isRunning ? (
-        <button style={S.btnStop} onClick={stopRun}>
-          ■ DETENER RUN
-        </button>
+      {/* Botones Run / Pause / Stop */}
+      {isRunning || status === 'paused' ? (
+        <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+          {status === 'paused' ? (
+            <button
+              style={{
+                ...S.btnRun(false),
+                flex: 1,
+                marginTop: 0,
+                background: '#22c55e',
+              }}
+              onClick={resumeRun}
+            >
+              ▶ REANUDAR
+            </button>
+          ) : (
+            <button
+              style={{
+                ...S.btnRun(false),
+                flex: 1,
+                marginTop: 0,
+                background: '#f59e0b',
+                color: '#000',
+              }}
+              onClick={pauseRun}
+            >
+              ⏸ PAUSAR
+            </button>
+          )}
+          <button
+            style={{ ...S.btnStop, flex: 1, marginTop: 0 }}
+            onClick={stopRun}
+          >
+            ■ DETENER
+          </button>
+        </div>
       ) : (
         <button
-          style={S.btnRun(loading)}
+          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules))}
           onClick={handleRun}
-          disabled={loading}
+          disabled={loading || (activeTab === 'auto' && !hasRequiredModules)}
         >
           {loading ? '...' : activeTab === 'manual' ? '▶ RUN BACKTEST MANUAL' : '▶ GENERATE & BACKTEST'}
         </button>

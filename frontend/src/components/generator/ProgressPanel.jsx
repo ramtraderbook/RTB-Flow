@@ -35,6 +35,7 @@ const S = {
     width: `${Math.min(pct, 100)}%`,
     background: status === 'completed' ? '#22c55e'
       : status === 'stopped' ? '#f59e0b'
+      : status === 'paused' ? '#f59e0b'
       : status === 'error' ? '#ef4444'
       : '#3b82f6',
     borderRadius: 4,
@@ -64,6 +65,7 @@ const S = {
 const STATUS_COLOR = {
   generating: '#93c5fd',
   backtesting: '#a78bfa',
+  paused: '#fbbf24',
   completed: '#4ade80',
   stopped: '#fbbf24',
   error: '#f87171',
@@ -73,6 +75,7 @@ const STATUS_COLOR = {
 const STATUS_BG = {
   generating: '#1e3a5f',
   backtesting: '#1e1b4b',
+  paused: '#431407',
   completed: '#052e16',
   stopped: '#431407',
   error: '#450a0a',
@@ -82,6 +85,7 @@ const STATUS_BG = {
 const STATUS_LABEL = {
   generating: 'GENERANDO',
   backtesting: 'BACKTESTING',
+  paused: 'PAUSADO',
   completed: 'COMPLETADO',
   stopped: 'DETENIDO',
   error: 'ERROR',
@@ -164,9 +168,9 @@ export default function ProgressPanel() {
       </div>
 
       {/* Estrategia actual */}
-      {current && (status === 'generating' || status === 'backtesting') && (
+      {current && (status === 'generating' || status === 'backtesting' || status === 'paused') && (
         <div style={S.currentStrategy}>
-          Testeando: <span style={{ color: '#e5e7eb' }}>{current}</span>
+          {status === 'paused' ? '⏸ Pausado en:' : 'Testeando:'} <span style={{ color: '#e5e7eb' }}>{current}</span>
         </div>
       )}
 

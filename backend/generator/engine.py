@@ -44,7 +44,7 @@ class GeneratorProgress:
     """Estado actual del generador para reporting vía WebSocket."""
 
     run_id: str
-    status: str                          # "generating"|"backtesting"|"completed"|"stopped"|"error"
+    status: str                          # "generating"|"backtesting"|"paused"|"completed"|"stopped"|"error"
     total_strategies: int
     tested: int
     passed: int
@@ -114,6 +114,8 @@ class GeneratorEngine:
         self.strategies_dir = strategies_dir
         self.combinator = StrategyCombinator()
         self._stop_requested = False
+        self._pause_event: asyncio.Event = asyncio.Event()
+        self._pause_event.set()  # set = running (not paused)
         self._current_run: Optional[GeneratorProgress] = None
         self._progress_callbacks: list[Callable] = []
 
@@ -126,7 +128,23 @@ class GeneratorEngine:
     def request_stop(self) -> None:
         """Solicita detener el run actual (se procesa entre backtests)."""
         self._stop_requested = True
+        # Si estaba pausado, despausar para que pueda procesar el stop
+        self._pause_event.set()
         logger.info("Stop solicitado — se detendrá al terminar la estrategia actual.")
+
+    def request_pause(self) -> None:
+        """Solicita pausar el run actual (se pausa entre backtests)."""
+        self._pause_event.clear()
+        logger.info("Pause solicitado — se pausará al terminar la estrategia actual.")
+
+    def request_resume(self) -> None:
+        """Reanuda un run pausado."""
+        self._pause_event.set()
+        logger.info("Resume solicitado — reanudando generación.")
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
 
     async def run(self, config: GeneratorConfig) -> GeneratorResult:
         """Ejecuta el pipeline completo: genera → backtestea → evalúa → filtra.
@@ -159,6 +177,14 @@ class GeneratorEngine:
 
         total = len(strategies)
         logger.info("Generadas %d estrategias para backtest (%s mode)", total, config.mode)
+        if total > 0:
+            sample = [s.get("name", "?") for s in strategies[:5]]
+            logger.info("Ejemplos: %s%s", sample, "..." if total > 5 else "")
+        if total == 0:
+            logger.warning(
+                "0 estrategias generadas — revisa modules=%s direction=%s backtest_mode=%s",
+                config.combinator.modules, config.combinator.direction, config.combinator.backtest_mode,
+            )
 
         # 2. Preparar evaluador de fitness
         fitness_eval = FitnessEvaluator(
@@ -185,6 +211,28 @@ class GeneratorEngine:
                     "Stop solicitado — detenido en estrategia %d/%d", i, total
                 )
                 break
+
+            # Pausa: esperar hasta que se reanude
+            if not self._pause_event.is_set():
+                current_name = strategy_dict.get("name", f"strategy_{i:04d}")
+                logger.info("Pausado en estrategia %d/%d — esperando resume", i, total)
+                await self._notify_progress(GeneratorProgress(
+                    run_id=run_id, status="paused",
+                    total_strategies=total, tested=tested,
+                    passed=len(passed_results), failed=tested - len(passed_results),
+                    current_strategy=current_name,
+                    elapsed_seconds=time.time() - start_time,
+                    estimated_remaining_seconds=0,
+                ))
+                # Check stop antes de bloquear (por si se pidió stop entre el check anterior y aquí)
+                if self._stop_requested:
+                    logger.info("Stop antes de pausar — detenido en estrategia %d/%d", i, total)
+                    break
+                await self._pause_event.wait()
+                if self._stop_requested:
+                    logger.info("Stop durante pausa — detenido en estrategia %d/%d", i, total)
+                    break
+                logger.info("Reanudado en estrategia %d/%d", i, total)
 
             name = strategy_dict.get("name", f"strategy_{i:04d}")
 
@@ -213,6 +261,7 @@ class GeneratorEngine:
 
             # Saltar si sin trades
             if not metrics or metrics.get("total_trades", 0) == 0:
+                logger.info("SKIP 0 trades: %s", name)
                 tested += 1
                 await asyncio.sleep(0)
                 continue
@@ -240,7 +289,7 @@ class GeneratorEngine:
                     name, result.profit_factor, result.win_rate, result.fitness_score,
                 )
             else:
-                logger.debug(
+                logger.info(
                     "FAILED: %s — %s", name, result.filter_failures
                 )
 

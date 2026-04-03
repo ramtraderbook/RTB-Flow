@@ -30,14 +30,44 @@ StrategyDict = dict[str, Any]
 # role: "optional"   — supporting signals, N of M (was P2/P3/context)
 
 _REQUIRED_CATALOG_SUMMARY: list[dict[str, Any]] = [
+    # ── orderflow ──
     {"name": "absorption_sell_count", "module": "orderflow", "direction": "LONG", "timeframes": ["5m", "15m"], "available_in": ["precise", "full"]},
     {"name": "level_rejection_long", "module": "orderflow", "direction": "LONG", "timeframes": [None], "available_in": ["precise", "full"]},
     {"name": "absorption_buy_count", "module": "orderflow", "direction": "SHORT", "timeframes": ["5m", "15m"], "available_in": ["precise", "full"]},
     {"name": "level_rejection_short", "module": "orderflow", "direction": "SHORT", "timeframes": [None], "available_in": ["precise", "full"]},
-    {"name": "dom_imbalance_pct", "module": "depth", "direction": "BOTH", "timeframes": [None], "available_in": ["full"]},
     {"name": "delta_current", "module": "orderflow", "direction": "BOTH", "timeframes": ["5m", "15m"], "available_in": ["fast", "precise", "full"]},
     {"name": "sweep_direction", "module": "orderflow", "direction": "BOTH", "timeframes": [None], "available_in": ["precise", "full"]},
     {"name": "aggressive_burst_detected", "module": "orderflow", "direction": "BOTH", "timeframes": [None], "available_in": ["precise", "full"]},
+    # ── depth ──
+    {"name": "dom_imbalance_pct", "module": "depth", "direction": "BOTH", "timeframes": [None], "available_in": ["full"]},
+    # ── general: VWAP ──
+    {"name": "price_above_vwap_session", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "vwap_session_tap", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    # ── general: Price Levels / Breakouts ──
+    {"name": "price_high_daily_breakout", "module": "general", "direction": "LONG", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "price_low_daily_breakout", "module": "general", "direction": "SHORT", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "price_high_weekly_breakout", "module": "general", "direction": "LONG", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "price_low_weekly_breakout", "module": "general", "direction": "SHORT", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "price_high_monthly_breakout", "module": "general", "direction": "LONG", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "price_low_monthly_breakout", "module": "general", "direction": "SHORT", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    # ── general: Volume Analysis ──
+    {"name": "volume_5m_unusual", "module": "general", "direction": "BOTH", "timeframes": ["5m"], "available_in": ["fast", "precise", "full"]},
+    {"name": "volume_15m_unusual", "module": "general", "direction": "BOTH", "timeframes": ["15m"], "available_in": ["fast", "precise", "full"]},
+    {"name": "volume_1h_unusual", "module": "general", "direction": "BOTH", "timeframes": ["1h"], "available_in": ["fast", "precise", "full"]},
+    # ── general: Trade Activity ──
+    {"name": "trades_5m_vol_divergence", "module": "general", "direction": "BOTH", "timeframes": ["5m"], "available_in": ["fast", "precise", "full"]},
+    {"name": "trades_15m_vol_divergence", "module": "general", "direction": "BOTH", "timeframes": ["15m"], "available_in": ["fast", "precise", "full"]},
+    {"name": "trades_5m_unusual", "module": "general", "direction": "BOTH", "timeframes": ["5m"], "available_in": ["fast", "precise", "full"]},
+    {"name": "trades_15m_unusual", "module": "general", "direction": "BOTH", "timeframes": ["15m"], "available_in": ["fast", "precise", "full"]},
+    # ── general: OI Divergence (dict types — dot notation) ──
+    {"name": "oi_divergence.signal", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "oi_flush.detected", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    # ── general: Volume Profile ──
+    {"name": "vpoc_4h_tap", "module": "general", "direction": "BOTH", "timeframes": ["4h"], "available_in": ["fast", "precise", "full"]},
+    {"name": "naked_vpoc_daily_tap", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    {"name": "naked_vpoc_weekly_tap", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    # ── general: Net Positions (dict type — dot notation) ──
+    {"name": "net_divergence.signal", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
 ]
 
 
@@ -70,10 +100,14 @@ def _is_required_available(
     return True
 
 
-def validate_combinator_config(config: CombinatorConfig) -> ValidationResult:
+def validate_combinator_config(
+    config: CombinatorConfig,
+    catalog: list[IndicatorEntry] | None = None,
+) -> ValidationResult:
     """Valida CombinatorConfig y retorna errores específicos si es inválida.
 
-    Corrida en O(1) antes de generate_auto() — no itera sobre el catálogo completo.
+    Si se provee `catalog`, deriva los required indicators dinámicamente.
+    Si no, usa _REQUIRED_CATALOG_SUMMARY como fallback.
     """
     errors: list[str] = []
 
@@ -109,10 +143,20 @@ def validate_combinator_config(config: CombinatorConfig) -> ValidationResult:
     if not config.timeframes:
         errors.append("timeframes no puede estar vacío — selecciona al menos un timeframe (1m, 5m, 15m, 1h, 4h)")
 
+    # Derivar required summary del catálogo si se provee
+    if catalog is not None:
+        req_summary = [
+            {"name": e["name"], "module": e["module"], "direction": e.get("direction", "BOTH"),
+             "timeframes": e.get("timeframes", [None]), "available_in": e.get("available_in", [])}
+            for e in catalog if e.get("role") == "required"
+        ]
+    else:
+        req_summary = _REQUIRED_CATALOG_SUMMARY
+
     directions = ["LONG", "SHORT"] if config.direction == "BOTH" else [config.direction]
     for direction in directions:
         required_available = [
-            e for e in _REQUIRED_CATALOG_SUMMARY
+            e for e in req_summary
             if _is_required_available(e, config, direction)
         ]
         if not required_available:
@@ -163,7 +207,7 @@ class StrategyCombinator:
              * Para cada combo × cada valor de SL → crea dict de estrategia.
         4. Trunca a config.max_strategies.
         """
-        validation = validate_combinator_config(config)
+        validation = validate_combinator_config(config, self._catalog)
         if not validation.is_valid:
             raise ValueError(f"Configuración inválida: {'; '.join(validation.errors)}")
 
@@ -179,8 +223,27 @@ class StrategyCombinator:
         tp2 = (config.tp2_range[0] + config.tp2_range[1]) / 2
         max_hold = (config.max_hold_range[0] + config.max_hold_range[1]) // 2
 
+        # Recolectar (direction, required_ind) e intercalar para variedad
+        # Evita que LONG llene todas las slots antes que SHORT
+        dir_required_pairs: list[tuple[str, IndicatorEntry]] = []
+        direction_pools: list[list[tuple[str, IndicatorEntry]]] = []
         for direction in directions:
-            required_pool = self._pool(filtered, "required", direction)
+            pool = [(direction, ind) for ind in self._pool(filtered, "required", direction)]
+            direction_pools.append(pool)
+
+        # Round-robin entre direcciones para intercalar
+        max_len = max(len(p) for p in direction_pools) if direction_pools else 0
+        for i in range(max_len):
+            for pool in direction_pools:
+                if i < len(pool):
+                    dir_required_pairs.append(pool[i])
+
+        max_per_pair = max(1, config.max_strategies // max(1, len(dir_required_pairs)))
+
+        for direction, required_ind in dir_required_pairs:
+            if len(strategies) >= config.max_strategies:
+                break
+
             optional_pool = self._pool_optional(filtered, direction)
 
             # num_indicators[0] = min total (required + optional)
@@ -188,34 +251,47 @@ class StrategyCombinator:
             min_total = config.num_indicators[0]
             max_total = config.num_indicators[1]
 
-            for required_ind in required_pool:
-                # Number of optionals to pair with this required
-                # min optionals = max(0, min_total - 1) since we always have 1 required
-                min_opt = max(0, min_total - 1)
-                max_opt = max_total - 1  # max optionals given 1 required
+            # Number of optionals to pair with this required
+            # min optionals = max(0, min_total - 1) since we always have 1 required
+            min_opt = max(0, min_total - 1)
+            max_opt = max_total - 1  # max optionals given 1 required
 
-                for num_opt in range(min_opt, max_opt + 1):
-                    # Generate combos of exactly num_opt optionals
-                    optional_combos = self._build_optional_combos(
-                        required_ind, optional_pool, num_opt
-                    )
-                    for optional_inds in optional_combos:
-                        all_indicators = [required_ind] + optional_inds
-                        for sl in sl_values:
-                            s = self._build_strategy_dict(
-                                required_ind=required_ind,
-                                optional_inds=optional_inds,
-                                direction=direction,
-                                config=config,
-                                sl=sl,
-                                tp1=tp1,
-                                tp2=tp2,
-                                max_hold=max_hold,
-                                counter=len(strategies),
-                            )
-                            strategies.append(s)
-                            if len(strategies) >= config.max_strategies:
-                                return strategies
+            # Si el pool optional está vacío, forzar a generar con 0 optionals
+            # para no bloquear completamente la generación
+            if not optional_pool:
+                min_opt = 0
+                max_opt = 0
+
+            pair_count = 0
+            for num_opt in range(min_opt, max_opt + 1):
+                # Generate combos of exactly num_opt optionals
+                optional_combos = self._build_optional_combos(
+                    required_ind, optional_pool, num_opt
+                )
+                for optional_inds in optional_combos:
+                    all_indicators = [required_ind] + optional_inds
+                    for sl in sl_values:
+                        s = self._build_strategy_dict(
+                            required_ind=required_ind,
+                            optional_inds=optional_inds,
+                            direction=direction,
+                            config=config,
+                            sl=sl,
+                            tp1=tp1,
+                            tp2=tp2,
+                            max_hold=max_hold,
+                            counter=len(strategies),
+                        )
+                        strategies.append(s)
+                        pair_count += 1
+                        if len(strategies) >= config.max_strategies:
+                            return strategies
+                        if pair_count >= max_per_pair:
+                            break
+                    if pair_count >= max_per_pair:
+                        break
+                if pair_count >= max_per_pair:
+                    break
 
         return strategies
 
@@ -348,7 +424,7 @@ class StrategyCombinator:
     ) -> StrategyDict:
         """Construye el dict completo de estrategia compatible con strategy_loader."""
         required_conditions, optional_conditions = self._build_conditions(
-            required_ind, optional_inds, direction
+            required_ind, optional_inds, direction, config.timeframes
         )
 
         name = self._generate_name(required_ind, optional_inds, direction, sl, counter)
@@ -429,15 +505,16 @@ class StrategyCombinator:
         required_ind: IndicatorEntry,
         optional_inds: list[IndicatorEntry],
         direction: str,
+        config_tframes: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Construye las listas de required_conditions y optional_conditions.
 
         Returns (required_conditions, optional_conditions).
         No incluye weight ni layer en ningún condition dict.
         """
-        required_conds = self._condition_from_ind(required_ind, direction)
+        required_conds = self._condition_from_ind(required_ind, direction, config_tframes)
         optional_conds = [
-            self._condition_from_ind(ind, direction) for ind in optional_inds
+            self._condition_from_ind(ind, direction, config_tframes) for ind in optional_inds
         ]
         return ([required_conds], optional_conds) if required_conds else ([], optional_conds)
 
@@ -445,10 +522,13 @@ class StrategyCombinator:
         self,
         ind: IndicatorEntry,
         direction: str,
+        config_tframes: list[str] | None = None,
     ) -> dict[str, Any]:
         """Construye un dict de condición desde un indicador del catálogo.
 
         No añade weight ni layer — those fields are gone in the new model.
+        Si config_tframes se provee, selecciona el primer TF del indicador
+        que coincida con los timeframes del config del usuario.
         """
         # Si el indicador requiere condiciones previas (ej. sweep_detected)
         paired_conditions = ind.get("paired_conditions", [])
@@ -469,9 +549,12 @@ class StrategyCombinator:
         thresholds = ind["thresholds"].get(direction) or ind["thresholds"].get("BOTH", [])
         value = thresholds[0] if thresholds else None
 
-        # Seleccionar timeframe: el primero que esté en los válidos del indicador
+        # Seleccionar timeframe: preferir uno que esté en config_tframes
         tfs = ind.get("timeframes", [None])
-        tf = tfs[0]  # None = realtime (no se añade al YAML)
+        if config_tframes and tfs != [None]:
+            tf = next((t for t in tfs if t in config_tframes), tfs[0])
+        else:
+            tf = tfs[0]  # None = realtime (no se añade al YAML)
 
         cond: dict[str, Any] = {
             "module": ind["module"],
@@ -515,6 +598,207 @@ class StrategyCombinator:
         return values
 
     # ── Catálogo ──────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_general_catalog() -> list[IndicatorEntry]:
+        """Genera catálogo completo de indicadores del módulo general.
+
+        Todos los indicadores del GeneralModule están disponibles como
+        required u optional. Bool/str → required o optional. Float/int → optional.
+        Dict → required con dot-notation para subcampos.
+
+        Timeframes se expanden dinámicamente: volume_5m → 5m, 15m, 1h, 4h, 1D.
+        """
+        catalog: list[IndicatorEntry] = []
+        tfs = ["5m", "15m", "1h", "4h", "1D"]
+        periods = ["daily", "weekly", "monthly", "quarterly", "semiannual", "annual"]
+        all_available = ["fast", "precise", "full"]
+
+        def _add(name, data_type, operator, thresholds, role, timeframes, family, direction, desc):
+            entry: dict[str, Any] = {
+                "name": name, "module": "general", "data_type": data_type,
+                "operator": operator, "thresholds": thresholds, "role": role,
+                "timeframes": timeframes, "available_in": all_available,
+                "family": family, "direction": direction,
+                "description_template": desc,
+            }
+            catalog.append(entry)
+
+        # ══ VWAP Sesión ═══════════════════════════════════════════════════════
+        _add("price_above_vwap_session", "bool", "==",
+             {"LONG": [True], "SHORT": [False]}, "required", [None],
+             "vwap_ses", "BOTH", "precio_vs_vwap_sesion")
+        _add("vwap_session_tap", "bool", "==",
+             {"LONG": [True], "SHORT": [True]}, "required", [None],
+             "vwap_ses", "BOTH", "precio_toca_vwap_sesion")
+        _add("vwap_session_position", "str", "==",
+             {"LONG": ["ABOVE"], "SHORT": ["BELOW"]}, "optional", [None],
+             "vwap_ses_pos", "BOTH", "vwap_sesion_posicion")
+        # VWAP SD taps
+        for sd in ["1sd", "2sd"]:
+            for side in ["upper", "lower"]:
+                _add(f"vwap_session_{sd}_{side}_tap", "bool", "==",
+                     {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                     "vwap_sd", "BOTH", f"vwap_{sd}_{side}_tap")
+
+        # ══ VWAP Multiperiodo ═════════════════════════════════════════════════
+        for period in ["weekly", "monthly", "semiannual", "annual"]:
+            _add(f"vwap_{period}_position", "str", "==",
+                 {"LONG": ["ABOVE"], "SHORT": ["BELOW"]}, "optional", [None],
+                 "vwap_multi", "BOTH", f"vwap_{period}_posicion")
+            _add(f"vwap_{period}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "vwap_multi", "BOTH", f"precio_toca_vwap_{period}")
+            for sd in ["1sd", "2sd"]:
+                for side in ["upper", "lower"]:
+                    _add(f"vwap_{period}_{sd}_{side}_tap", "bool", "==",
+                         {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                         "vwap_multi_sd", "BOTH", f"vwap_{period}_{sd}_{side}_tap")
+
+        # ══ Volume Analyzer (por TF) ══════════════════════════════════════════
+        for tf in tfs:
+            _add(f"volume_{tf}_unusual", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "required", [tf],
+                 "vol_unusual", "BOTH", f"volumen_anomalo_{tf}")
+            _add(f"volume_{tf}_regime", "str", "==",
+                 {"LONG": ["EXPLOSIVE", "HIGH"], "SHORT": ["EXPLOSIVE", "HIGH"]},
+                 "optional", [tf], "vol_regime", "BOTH", f"volumen_regime_{tf}")
+            _add(f"volume_{tf}_increasing", "str", "==",
+                 {"LONG": ["SURGE", "RISING"], "SHORT": ["SURGE", "RISING"]},
+                 "optional", [tf], "vol_trend", "BOTH", f"volumen_creciente_{tf}")
+            # Numeric → optional con thresholds
+            _add(f"volume_{tf}_zscore", "float", ">",
+                 {"LONG": [1.0, 1.5, 2.0], "SHORT": [1.0, 1.5, 2.0]},
+                 "optional", [tf], "vol_z", "BOTH", f"volumen_zscore_{tf}")
+            _add(f"volume_{tf}_percentile", "int", ">=",
+                 {"LONG": [75, 85, 95], "SHORT": [75, 85, 95]},
+                 "optional", [tf], "vol_pct", "BOTH", f"volumen_percentil_{tf}")
+
+        # ══ Trade Activity (por TF) ═══════════════════════════════════════════
+        for tf in tfs:
+            _add(f"trades_{tf}_vol_divergence", "str", "==",
+                 {"LONG": ["WHALE"], "SHORT": ["WHALE"]}, "required", [tf],
+                 "trades_div", "BOTH", f"divergencia_whale_{tf}")
+            _add(f"trades_{tf}_unusual", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "required", [tf],
+                 "trades_unusual", "BOTH", f"trades_anomalo_{tf}")
+            _add(f"trades_{tf}_regime", "str", "==",
+                 {"LONG": ["FRENZY", "ACTIVE"], "SHORT": ["FRENZY", "ACTIVE"]},
+                 "optional", [tf], "trades_regime", "BOTH", f"trades_regime_{tf}")
+            _add(f"trades_{tf}_increasing", "str", "==",
+                 {"LONG": ["SURGE", "RISING"], "SHORT": ["SURGE", "RISING"]},
+                 "optional", [tf], "trades_trend", "BOTH", f"trades_creciente_{tf}")
+            _add(f"trades_{tf}_zscore", "float", ">",
+                 {"LONG": [1.0, 1.5, 2.0], "SHORT": [1.0, 1.5, 2.0]},
+                 "optional", [tf], "trades_z", "BOTH", f"trades_zscore_{tf}")
+            _add(f"trades_{tf}_percentile", "int", ">=",
+                 {"LONG": [75, 85, 95], "SHORT": [75, 85, 95]},
+                 "optional", [tf], "trades_pct", "BOTH", f"trades_percentil_{tf}")
+
+        # ══ Open Interest ═════════════════════════════════════════════════════
+        _add("oi_divergence.signal", "string", "==",
+             {"LONG": ["TREND_CONFIRM", "CAPITULATION"],
+              "SHORT": ["SHORT_SQUEEZE_RISK", "SHORT_COVERING"]},
+             "required", [None], "oi_div", "BOTH", "oi_divergencia_vs_precio")
+        _add("oi_flush.detected", "bool", "==",
+             {"LONG": [True], "SHORT": [True]}, "required", [None],
+             "oi_flush", "BOTH", "liquidaciones_masivas")
+        _add("oi_trend_1h", "str", "==",
+             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
+             "oi_trend", "BOTH", "oi_trend_1h")
+        _add("oi_trend_4h", "str", "==",
+             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
+             "oi_trend", "BOTH", "oi_trend_4h")
+        _add("oi_change_1h_pct", "float", ">",
+             {"LONG": [0.5, 1.0, 2.0], "SHORT": [0.5, 1.0, 2.0]},
+             "optional", [None], "oi_change", "BOTH", "oi_cambio_1h_pct")
+        _add("oi_percentile_24h", "float", ">=",
+             {"LONG": [75, 90], "SHORT": [75, 90]}, "optional", [None],
+             "oi_pct", "BOTH", "oi_percentil_24h")
+        _add("oi_percentile_week", "float", ">=",
+             {"LONG": [75, 90], "SHORT": [75, 90]}, "optional", [None],
+             "oi_pct_w", "BOTH", "oi_percentil_semanal")
+
+        # ══ Net Positions ═════════════════════════════════════════════════════
+        _add("net_divergence.signal", "string", "==",
+             {"LONG": ["WHALES_BUYING_DIP", "TREND_CONFIRM"],
+              "SHORT": ["WHALES_SELLING_PUMP"]},
+             "required", [None], "net_div", "BOTH", "divergencia_smart_money")
+        _add("net_trend_1h", "str", "==",
+             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
+             "net_trend", "BOTH", "smart_money_trend_1h")
+        _add("net_trend_4h", "str", "==",
+             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
+             "net_trend", "BOTH", "smart_money_trend_4h")
+        _add("net_ls_ratio", "float", ">",
+             {"LONG": [1.0, 1.2, 1.5], "SHORT": [1.0, 1.2, 1.5]},
+             "optional", [None], "net_ratio", "BOTH", "ratio_ls_top_traders")
+        _add("net_percentile_7d", "float", ">=",
+             {"LONG": [75, 90], "SHORT": [75, 90]}, "optional", [None],
+             "net_pct", "BOTH", "net_percentil_7d")
+
+        # ══ Price Levels — Breakouts ══════════════════════════════════════════
+        for period in periods:
+            _add(f"price_high_{period}_breakout", "bool", "==",
+                 {"LONG": [True]}, "required", [None],
+                 "breakout", "LONG", f"breakout_{period}_alcista")
+            _add(f"price_low_{period}_breakout", "bool", "==",
+                 {"SHORT": [True]}, "required", [None],
+                 "breakout", "SHORT", f"breakout_{period}_bajista")
+            _add(f"price_high_{period}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "price_tap", "BOTH", f"precio_toca_high_{period}")
+            _add(f"price_low_{period}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "price_tap", "BOTH", f"precio_toca_low_{period}")
+            _add(f"price_high_{period}_breakout_false", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "false_bo", "BOTH", f"false_breakout_high_{period}")
+            _add(f"price_low_{period}_breakout_false", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "false_bo", "BOTH", f"false_breakout_low_{period}")
+
+        # ══ Volume Profile ════════════════════════════════════════════════════
+        # Todos usan timeframes=[None] (realtime) porque son price taps,
+        # no dependen de klines TF específicos. 1W/1M/6M/1Y no son TFs válidos en config.
+        vp_tfs = ["4h", "1D", "1W", "1M", "6M", "1Y"]
+        for tf in vp_tfs:
+            _add(f"vpoc_{tf}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "required", [None],
+                 "vp_tap", "BOTH", f"precio_toca_vpoc_{tf}")
+            _add(f"vah_{tf}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "vah_tap", "BOTH", f"precio_toca_vah_{tf}")
+            _add(f"val_{tf}_tap", "bool", "==",
+                 {"LONG": [True], "SHORT": [True]}, "optional", [None],
+                 "val_tap", "BOTH", f"precio_toca_val_{tf}")
+            _add(f"vpoc_{tf}_position", "str", "==",
+                 {"LONG": ["ABOVE"], "SHORT": ["BELOW"]}, "optional", [None],
+                 "vp_pos", "BOTH", f"precio_vs_vpoc_{tf}")
+            _add(f"vah_{tf}_position", "str", "==",
+                 {"LONG": ["ABOVE"], "SHORT": ["BELOW"]}, "optional", [None],
+                 "vah_pos", "BOTH", f"precio_vs_vah_{tf}")
+            _add(f"val_{tf}_position", "str", "==",
+                 {"LONG": ["ABOVE"], "SHORT": ["BELOW"]}, "optional", [None],
+                 "val_pos", "BOTH", f"precio_vs_val_{tf}")
+
+        # Naked VPOCs
+        _add("naked_vpoc_daily_tap", "bool", "==",
+             {"LONG": [True], "SHORT": [True]}, "required", [None],
+             "naked_vp", "BOTH", "naked_vpoc_diario_tocado")
+        _add("naked_vpoc_weekly_tap", "bool", "==",
+             {"LONG": [True], "SHORT": [True]}, "required", [None],
+             "naked_vp", "BOTH", "naked_vpoc_semanal_tocado")
+        _add("naked_vpoc_monthly_tap", "bool", "==",
+             {"LONG": [True], "SHORT": [True]}, "optional", [None],
+             "naked_vp", "BOTH", "naked_vpoc_mensual_tocado")
+
+        # ══ Funding ═══════════════════════════════════════════════════════════
+        _add("funding_direction", "str", "==",
+             {"LONG": ["short_pays"], "SHORT": ["long_pays"]}, "optional", [None],
+             "funding", "BOTH", "funding_direccion")
+
+        return catalog
 
     def _build_catalog(self) -> list[IndicatorEntry]:
         """Catálogo completo de indicadores.
@@ -660,6 +944,7 @@ class StrategyCombinator:
             "direction": "BOTH",
             "description_template": "burst_agresivo_detectado",
         })
+
 
         # ══ OPTIONAL (was P2/P3/context — supporting signals, N of M) ════════
 
@@ -898,21 +1183,6 @@ class StrategyCombinator:
             "description_template": "liquidaciones_sobre_promedio",
         })
 
-        # Optional-L · VWAP de sesión
-        catalog.append({
-            "name": "price_above_vwap_session",
-            "module": "general",
-            "data_type": "bool",
-            "operator": "==",
-            "thresholds": {"LONG": [True], "SHORT": [False]},
-            "role": "optional",
-            "timeframes": [None],
-            "available_in": ["fast", "precise", "full"],
-            "family": "vwap",
-            "direction": "BOTH",
-            "description_template": "precio_vs_vwap_sesion",
-        })
-
         # Optional-M · Señal de agotamiento
         catalog.append({
             "name": "exhaustion_signal",
@@ -1016,6 +1286,9 @@ class StrategyCombinator:
             "direction": "LONG",
             "description_template": "shorts_atrapados_4h",
         })
+
+        # Agregar todos los indicadores del modulo general (dinamico)
+        catalog.extend(self._build_general_catalog())
 
         return catalog
 
