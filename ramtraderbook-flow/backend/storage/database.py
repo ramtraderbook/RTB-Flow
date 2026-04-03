@@ -1,0 +1,620 @@
+"""Capa de persistencia SQLite async con aiosqlite."""
+
+from __future__ import annotations
+
+import aiosqlite
+
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+DB_PATH = "rtbflow.db"
+
+CREATE_METRICS = """
+CREATE TABLE IF NOT EXISTS metrics_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timeframe TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    delta REAL,
+    delta_cumulative REAL,
+    vwap REAL,
+    buy_volume REAL,
+    sell_volume REAL,
+    oi REAL,
+    oi_change REAL
+);
+"""
+
+CREATE_AGGRESSIVE_ORDERS = """
+CREATE TABLE IF NOT EXISTS aggressive_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    price REAL NOT NULL,
+    quantity REAL NOT NULL,
+    side TEXT NOT NULL,
+    category TEXT NOT NULL
+);
+"""
+
+CREATE_LIQUIDATIONS = """
+CREATE TABLE IF NOT EXISTS liquidations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    price REAL NOT NULL,
+    quantity REAL NOT NULL,
+    side TEXT NOT NULL,
+    value_usd REAL
+);
+"""
+
+CREATE_SIGNAL_HISTORY = """
+CREATE TABLE IF NOT EXISTS signal_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    strategy_name TEXT NOT NULL,
+    signal_type TEXT NOT NULL,
+    convergence_score INTEGER,
+    market_mode TEXT,
+    entry_price REAL,
+    stop_loss_price REAL,
+    take_profit_price REAL,
+    position_size_pct REAL,
+    risk_reward REAL,
+    reason TEXT,
+    raw_json TEXT
+);
+"""
+
+CREATE_BACKTEST_RUNS = """
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    strategy_name TEXT NOT NULL,
+    date_from TEXT NOT NULL,
+    date_to TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    initial_capital REAL,
+    leverage INTEGER,
+    total_trades INTEGER,
+    win_rate REAL,
+    profit_factor REAL,
+    total_pnl REAL,
+    total_pnl_pct REAL,
+    max_drawdown_pct REAL,
+    sharpe_ratio REAL,
+    sortino_ratio REAL,
+    sqn REAL,
+    metrics_json TEXT,
+    report_path TEXT
+);
+"""
+
+CREATE_BACKTEST_TRADES = """
+CREATE TABLE IF NOT EXISTS backtest_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    backtest_run_id INTEGER NOT NULL,
+    trade_num INTEGER,
+    strategy_name TEXT,
+    direction TEXT,
+    entry_time INTEGER,
+    entry_price REAL,
+    exit_time INTEGER,
+    exit_price REAL,
+    exit_reason TEXT,
+    pnl_net REAL,
+    pnl_pct REAL,
+    convergence_score INTEGER,
+    market_mode TEXT,
+    duration_seconds REAL,
+    FOREIGN KEY (backtest_run_id) REFERENCES backtest_runs(id)
+);
+"""
+
+CREATE_VWAP_KLINES = """
+CREATE TABLE IF NOT EXISTS vwap_daily_klines (
+    timestamp_ms INTEGER PRIMARY KEY,
+    open  REAL NOT NULL,
+    high  REAL NOT NULL,
+    low   REAL NOT NULL,
+    close REAL NOT NULL,
+    volume REAL NOT NULL
+);
+"""
+
+CREATE_VP_BAR_PROFILES = """
+CREATE TABLE IF NOT EXISTS vp_bar_profiles (
+    tf TEXT NOT NULL,
+    bar_start_ms INTEGER NOT NULL,
+    vpoc REAL NOT NULL,
+    vah REAL NOT NULL,
+    val REAL NOT NULL,
+    total_volume REAL NOT NULL,
+    profile_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (tf, bar_start_ms)
+);
+"""
+
+CREATE_VP_NAKED_VPOCS = """
+CREATE TABLE IF NOT EXISTS vp_naked_vpocs (
+    price REAL NOT NULL,
+    timeframe TEXT NOT NULL,
+    date_formed TEXT NOT NULL,
+    volume REAL NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (price, timeframe)
+);
+"""
+
+# Cuántas barras cerradas se conservan por timeframe
+VP_BAR_LIMITS: dict[str, int] = {"1h": 168, "4h": 42, "1D": 30, "1W": 52}
+
+CREATE_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_metrics_tf_ts ON metrics_history(timeframe, timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_orders_ts ON aggressive_orders(timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_liqs_ts ON liquidations(timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_signals_ts ON signal_history(timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_bt_runs_ts ON backtest_runs(timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_bt_trades_run ON backtest_trades(backtest_run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_vp_bars_tf_ts ON vp_bar_profiles(tf, bar_start_ms);",
+    "CREATE INDEX IF NOT EXISTS idx_vwap_klines_ts ON vwap_daily_klines(timestamp_ms);",
+]
+
+class Database:
+    """Gestiona la conexión y operaciones sobre SQLite de forma asíncrona."""
+
+    def __init__(self, db_path: str = DB_PATH) -> None:
+        self._path = db_path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def connect(self) -> None:
+        """Abre la conexión y crea las tablas si no existen."""
+        self._conn = await aiosqlite.connect(self._path)
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._create_tables()
+        logger.info("SQLite conectado: %s", self._path)
+
+    async def _create_tables(self) -> None:
+        """Crea tablas e índices si no existen."""
+        assert self._conn is not None
+        for stmt in [
+            CREATE_METRICS, CREATE_AGGRESSIVE_ORDERS, CREATE_LIQUIDATIONS,
+            CREATE_SIGNAL_HISTORY, CREATE_BACKTEST_RUNS, CREATE_BACKTEST_TRADES,
+            CREATE_VWAP_KLINES, CREATE_VP_BAR_PROFILES, CREATE_VP_NAKED_VPOCS,
+        ]:
+            await self._conn.execute(stmt)
+        for idx in CREATE_INDEXES:
+            await self._conn.execute(idx)
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        """Cierra la conexión a la base de datos."""
+        if self._conn:
+            await self._conn.close()
+            self._conn = None
+            logger.info("SQLite desconectado")
+
+    async def insert_metrics(self, timeframe: str, data: dict) -> None:
+        """Inserta métricas de un periodo cerrado.
+
+        Args:
+            timeframe: Clave del timeframe (ej. '5m').
+            data: Diccionario con los campos del periodo.
+        """
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            INSERT INTO metrics_history
+                (timeframe, timestamp, delta, delta_cumulative, vwap,
+                 buy_volume, sell_volume, oi, oi_change)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                timeframe,
+                data.get("timestamp", 0),
+                data.get("delta"),
+                data.get("delta_cumulative"),
+                data.get("vwap"),
+                data.get("buy_volume"),
+                data.get("sell_volume"),
+                data.get("oi"),
+                data.get("oi_change"),
+            ),
+        )
+        await self._conn.commit()
+
+    async def insert_aggressive_orders(self, orders: list[dict]) -> None:
+        """Inserta lote de órdenes agresivas.
+
+        Args:
+            orders: Lista de dicts con campos timestamp, price, quantity, side, category.
+        """
+        if not orders:
+            return
+        assert self._conn is not None
+        await self._conn.executemany(
+            "INSERT INTO aggressive_orders (timestamp, price, quantity, side, category) VALUES (?, ?, ?, ?, ?)",
+            [
+                (o["timestamp"], o["price"], o["quantity"], o["side"], o["category"])
+                for o in orders
+            ],
+        )
+        await self._conn.commit()
+
+    async def insert_liquidations(self, liqs: list[dict]) -> None:
+        """Inserta lote de liquidaciones.
+
+        Args:
+            liqs: Lista de dicts con campos timestamp, price, quantity, side, value_usd.
+        """
+        if not liqs:
+            return
+        assert self._conn is not None
+        await self._conn.executemany(
+            "INSERT INTO liquidations (timestamp, price, quantity, side, value_usd) VALUES (?, ?, ?, ?, ?)",
+            [
+                (l["timestamp"], l["price"], l["quantity"], l["side"], l["value_usd"])
+                for l in liqs
+            ],
+        )
+        await self._conn.commit()
+
+    async def insert_signal(self, signal) -> None:
+        """Guarda una señal de trading en la base de datos."""
+        import json
+        raw = {}
+        if signal.evaluation:
+            raw = {
+                "required_met": signal.evaluation.required_met,
+                "optional_met": signal.evaluation.optional_met,
+            }
+        await self._conn.execute(
+            """
+            INSERT INTO signal_history (
+                timestamp, strategy_name, signal_type, convergence_score,
+                market_mode, entry_price, stop_loss_price, take_profit_price,
+                position_size_pct, risk_reward, reason, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(signal.timestamp),
+                signal.strategy_name,
+                signal.type.value,
+                signal.convergence_score,
+                signal.market_mode,
+                signal.entry_price,
+                signal.stop_loss,
+                signal.take_profit,
+                signal.position_size_pct,
+                signal.risk_reward,
+                signal.evaluation.reason if signal.evaluation else None,
+                json.dumps(raw, default=str),
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_signal_history(self, limit: int = 50) -> list:
+        """Retorna el historial de señales."""
+        async with self._conn.execute(
+            "SELECT * FROM signal_history ORDER BY timestamp DESC LIMIT ?", (limit,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [dict(zip(cols, row)) for row in rows]
+
+    async def insert_backtest_run(self, config, metrics: dict, report_path: str) -> int:
+        """Guarda los resultados de un backtest. Retorna el ID del run."""
+        import json
+        import time
+        assert self._conn is not None
+        cursor = await self._conn.execute(
+            """
+            INSERT INTO backtest_runs (
+                timestamp, strategy_name, date_from, date_to, mode,
+                initial_capital, leverage, total_trades, win_rate, profit_factor,
+                total_pnl, total_pnl_pct, max_drawdown_pct, sharpe_ratio,
+                sortino_ratio, sqn, metrics_json, report_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(time.time() * 1000),
+                config.strategy_name or "unknown",
+                config.date_from,
+                config.date_to,
+                config.mode,
+                config.initial_capital,
+                config.leverage,
+                metrics.get("total_trades", 0),
+                metrics.get("win_rate", 0),
+                metrics.get("profit_factor", 0),
+                metrics.get("total_pnl", 0),
+                metrics.get("total_pnl_pct", 0),
+                metrics.get("max_drawdown_pct", 0),
+                metrics.get("sharpe_ratio", 0),
+                metrics.get("sortino_ratio", 0),
+                metrics.get("sqn", 0),
+                json.dumps(metrics, default=str),
+                report_path,
+            ),
+        )
+        await self._conn.commit()
+        return cursor.lastrowid
+
+    async def insert_backtest_trades(self, run_id: int, trades: list) -> None:
+        """Guarda los trades de un backtest."""
+        if not trades:
+            return
+        assert self._conn is not None
+        rows = []
+        for t in trades:
+            rows.append((
+                run_id,
+                t.id,
+                t.strategy_name,
+                t.direction,
+                int(t.entry_time) if t.entry_time else None,
+                t.entry_price,
+                int(t.exit_time) if t.exit_time else None,
+                t.exit_price,
+                t.exit_reason,
+                t.pnl_net,
+                t.pnl_pct,
+                t.convergence_score,
+                t.market_mode,
+                t.duration_seconds,
+            ))
+        await self._conn.executemany(
+            """
+            INSERT INTO backtest_trades (
+                backtest_run_id, trade_num, strategy_name, direction,
+                entry_time, entry_price, exit_time, exit_price, exit_reason,
+                pnl_net, pnl_pct, convergence_score, market_mode, duration_seconds
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        await self._conn.commit()
+
+    async def get_backtest_runs(self, limit: int = 20) -> list:
+        """Retorna historial de backtest runs."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            """
+            SELECT id, timestamp, strategy_name, date_from, date_to, mode,
+                   initial_capital, leverage, total_trades, win_rate, profit_factor,
+                   total_pnl, total_pnl_pct, max_drawdown_pct, sharpe_ratio, sqn, report_path
+            FROM backtest_runs ORDER BY timestamp DESC LIMIT ?
+            """,
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [dict(zip(cols, row)) for row in rows]
+
+    async def get_backtest_run(self, run_id: int) -> dict | None:
+        """Retorna un backtest run completo con métricas."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT * FROM backtest_runs WHERE id = ?", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            cols = [d[0] for d in cursor.description]
+            result = dict(zip(cols, row))
+            import json
+            if result.get("metrics_json"):
+                result["metrics"] = json.loads(result["metrics_json"])
+            return result
+
+    async def get_backtest_trades(self, run_id: int) -> list:
+        """Retorna todos los trades de un backtest run."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT * FROM backtest_trades WHERE backtest_run_id = ? ORDER BY trade_num",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [dict(zip(cols, row)) for row in rows]
+
+    # ── VWAP daily klines cache ─────────────────────────────────────────────
+
+    async def save_vwap_klines(self, klines: list[dict]) -> None:
+        """Guarda klines diarias en bulk (INSERT OR REPLACE por timestamp_ms)."""
+        if not klines:
+            return
+        assert self._conn is not None
+        await self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO vwap_daily_klines
+                (timestamp_ms, open, high, low, close, volume)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (k["timestamp_ms"], k["open"], k["high"], k["low"], k["close"], k["volume"])
+                for k in klines
+            ],
+        )
+        await self._conn.commit()
+
+    async def save_vwap_kline(self, kline: dict) -> None:
+        """Guarda una sola kline diaria (al cierre de barra 1D)."""
+        await self.save_vwap_klines([kline])
+
+    async def load_vwap_klines(self, limit: int = 365) -> list[dict]:
+        """Carga las últimas N klines diarias, ordenadas de más antigua a más reciente."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            """
+            SELECT timestamp_ms, open, high, low, close, volume
+            FROM vwap_daily_klines
+            ORDER BY timestamp_ms DESC LIMIT ?
+            """,
+            (limit,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        # Revertir para tener orden ASC (más antigua primero)
+        return [
+            {"timestamp_ms": r[0], "open": r[1], "high": r[2],
+             "low": r[3], "close": r[4], "volume": r[5]}
+            for r in reversed(rows)
+        ]
+
+    async def cleanup_vwap_klines(self) -> None:
+        """Mantiene solo las últimas 365 klines diarias."""
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            DELETE FROM vwap_daily_klines
+            WHERE timestamp_ms NOT IN (
+                SELECT timestamp_ms FROM vwap_daily_klines
+                ORDER BY timestamp_ms DESC LIMIT 365
+            )
+            """
+        )
+        await self._conn.commit()
+
+    # ── Volume Profile persistence ──────────────────────────────────────────
+
+    async def save_vp_bar(self, bar: dict) -> None:
+        """Guarda o actualiza el perfil de una barra cerrada."""
+        import json
+        import time
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            INSERT OR REPLACE INTO vp_bar_profiles
+                (tf, bar_start_ms, vpoc, vah, val, total_volume, profile_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                bar["tf"],
+                bar["bar_start_ms"],
+                bar["vpoc"],
+                bar["vah"],
+                bar["val"],
+                bar["total_volume"],
+                json.dumps(bar.get("profile", [])),
+                int(time.time() * 1000),
+            ),
+        )
+        await self._conn.commit()
+
+    async def cleanup_vp_bars(self) -> None:
+        """Elimina barras antiguas manteniendo solo los últimos N por timeframe."""
+        assert self._conn is not None
+        for tf, limit in VP_BAR_LIMITS.items():
+            await self._conn.execute(
+                """
+                DELETE FROM vp_bar_profiles
+                WHERE tf = ? AND bar_start_ms NOT IN (
+                    SELECT bar_start_ms FROM vp_bar_profiles
+                    WHERE tf = ? ORDER BY bar_start_ms DESC LIMIT ?
+                )
+                """,
+                (tf, tf, limit),
+            )
+        await self._conn.commit()
+
+    async def load_vp_bar_profiles(self) -> list[dict]:
+        """Carga los perfiles de barras cerradas para restaurar el estado del VP."""
+        import json
+        assert self._conn is not None
+        rows: list[dict] = []
+        for tf, limit in VP_BAR_LIMITS.items():
+            async with self._conn.execute(
+                """
+                SELECT tf, bar_start_ms, vpoc, vah, val, total_volume, profile_json
+                FROM vp_bar_profiles
+                WHERE tf = ?
+                ORDER BY bar_start_ms DESC LIMIT ?
+                """,
+                (tf, limit),
+            ) as cursor:
+                for row in await cursor.fetchall():
+                    rows.append({
+                        "tf": row[0],
+                        "bar_start_ms": row[1],
+                        "vpoc": row[2],
+                        "vah": row[3],
+                        "val": row[4],
+                        "total_volume": row[5],
+                        "profile": json.loads(row[6]),
+                    })
+        return rows
+
+    async def save_vp_naked_vpoc(self, vpoc: dict) -> None:
+        """Persiste un nuevo naked VPOC."""
+        import time
+        assert self._conn is not None
+        await self._conn.execute(
+            """
+            INSERT OR IGNORE INTO vp_naked_vpocs
+                (price, timeframe, date_formed, volume, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                vpoc["price"],
+                vpoc["timeframe"],
+                vpoc["date_formed"],
+                vpoc["volume"],
+                int(time.time() * 1000),
+            ),
+        )
+        await self._conn.commit()
+
+    async def delete_vp_naked_vpocs(self, entries: list[dict]) -> None:
+        """Elimina naked VPOCs que fueron tocados por el precio."""
+        if not entries:
+            return
+        assert self._conn is not None
+        await self._conn.executemany(
+            "DELETE FROM vp_naked_vpocs WHERE price = ? AND timeframe = ?",
+            [(e["price"], e["timeframe"]) for e in entries],
+        )
+        await self._conn.commit()
+
+    async def load_vp_naked_vpocs(self) -> list[dict]:
+        """Carga todos los naked VPOCs activos."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT price, timeframe, date_formed, volume FROM vp_naked_vpocs"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            {"price": r[0], "timeframe": r[1], "date_formed": r[2], "volume": r[3]}
+            for r in rows
+        ]
+
+    async def get_metrics_history(
+        self, timeframe: str, limit: int = 100
+    ) -> list[dict]:
+        """Recupera historial de métricas para un timeframe.
+
+        Args:
+            timeframe: Clave del timeframe.
+            limit: Número máximo de registros.
+
+        Returns:
+            Lista de dicts con los datos históricos.
+        """
+        assert self._conn is not None
+        async with self._conn.execute(
+            """
+            SELECT timeframe, timestamp, delta, delta_cumulative, vwap,
+                   buy_volume, sell_volume, oi, oi_change
+            FROM metrics_history
+            WHERE timeframe = ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (timeframe, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        keys = [
+            "timeframe", "timestamp", "delta", "delta_cumulative",
+            "vwap", "buy_volume", "sell_volume", "oi", "oi_change",
+        ]
+        return [dict(zip(keys, row)) for row in rows]

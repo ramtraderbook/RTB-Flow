@@ -1,0 +1,1370 @@
+"""Endpoints REST del backend RTB-Flow v1.0."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
+
+from fastapi import APIRouter, HTTPException, Query, WebSocket
+
+from backend.config import TIMEFRAMES
+from backend.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from backend.api.ws_server import ConnectionManager
+
+logger = get_logger(__name__)
+
+router = APIRouter(prefix="/api")
+
+# Referencia al estado global de la app (inyectado desde main.py)
+_app_state: Any = None
+
+
+def set_app_state(state: Any) -> None:
+    """Inyecta la referencia al estado global.
+
+    Args:
+        state: Objeto AppState creado en main.py.
+    """
+    global _app_state
+    _app_state = state
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────
+
+@router.get("/health")
+async def health() -> dict:
+    """Comprueba el estado del backend y la conexión WebSocket a Binance."""
+    ws_connected = False
+    uptime = 0
+
+    if _app_state:
+        ws_connected = _app_state.ws_manager.is_connected if _app_state.ws_manager else False
+        uptime = int(time.time() - _app_state.start_time)
+
+    return {
+        "status": "ok",
+        "binance_ws": ws_connected,
+        "uptime_seconds": uptime,
+    }
+
+
+@router.get("/price")
+async def get_price() -> dict:
+    """Retorna el precio actual, mark price, funding rate y próximo funding."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    return {
+        "price": _app_state.last_price,
+        "mark_price": _app_state.last_mark_price,
+        "funding_rate": _app_state.funding_rate,
+        "next_funding_time": _app_state.next_funding_time,
+        "timestamp": _app_state.price_timestamp,
+    }
+
+
+@router.get("/metrics")
+async def get_all_metrics() -> dict:
+    """Retorna métricas de Order Flow para todos los timeframes."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    current_states = _app_state.aggregator.get_current_state()
+    oi_current = _app_state.oi_tracker.current
+
+    result = {}
+    for tf in TIMEFRAMES:
+        state = current_states.get(tf, {})
+        result[tf] = {
+            "delta": state.get("delta", 0.0),
+            "delta_cumulative": state.get("delta_cumulative", 0.0),
+            "vwap": state.get("vwap", 0.0),
+            "oi": oi_current.get("oi", 0.0),
+            "buy_volume": state.get("buy_volume", 0.0),
+            "sell_volume": state.get("sell_volume", 0.0),
+            "period_start": state.get("period_start", 0),
+            "is_current": state.get("is_current", True),
+        }
+
+    return result
+
+
+@router.get("/metrics/{timeframe}")
+async def get_metrics_by_timeframe(timeframe: str) -> dict:
+    """Retorna métricas para un timeframe específico.
+
+    Args:
+        timeframe: Uno de '5m', '15m', '1h', '4h', '1D'.
+    """
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Timeframe inválido. Válidos: {list(TIMEFRAMES.keys())}",
+        )
+
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    state = _app_state.aggregator.get_current_state(timeframe)
+    oi_current = _app_state.oi_tracker.current
+
+    return {
+        "timeframe": timeframe,
+        "delta": state.get("delta", 0.0),
+        "delta_cumulative": state.get("delta_cumulative", 0.0),
+        "vwap": state.get("vwap", 0.0),
+        "oi": oi_current.get("oi", 0.0),
+        "buy_volume": state.get("buy_volume", 0.0),
+        "sell_volume": state.get("sell_volume", 0.0),
+        "period_start": state.get("period_start", 0),
+        "is_current": state.get("is_current", True),
+    }
+
+
+@router.get("/dom")
+async def get_dom() -> dict:
+    """Retorna el DOM (order book) agrupado en rangos de $100."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    snapshot = _app_state.dom_processor.last_snapshot
+    if not snapshot:
+        return {"bids": [], "asks": [], "bid_total": 0.0, "ask_total": 0.0, "ratio": 0.0, "timestamp": 0}
+
+    return snapshot
+
+
+@router.get("/aggressive-orders")
+async def get_aggressive_orders(
+    min_size: float = Query(default=0.01, ge=0.0, description="Tamaño mínimo en BTC"),
+    limit: int = Query(default=100, ge=1, le=500, description="Número máximo de órdenes"),
+) -> dict:
+    """Retorna lista de órdenes agresivas recientes con resumen por categoría."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    orders = _app_state.aggressive_tracker.get_recent(min_size=min_size, limit=limit)
+    summary = _app_state.aggressive_tracker.get_summary()
+
+    return {"orders": orders, "summary": summary, "count": len(orders)}
+
+
+@router.get("/liquidations")
+async def get_liquidations(
+    limit: int = Query(default=50, ge=1, le=200, description="Número máximo de liquidaciones"),
+) -> dict:
+    """Retorna lista de liquidaciones recientes con resumen acumulado."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    liqs = _app_state.liq_tracker.get_recent(limit=limit)
+    summary = _app_state.liq_tracker.get_summary()
+
+    return {"liquidations": liqs, "summary": summary, "count": len(liqs)}
+
+
+# ── Indicator endpoints ────────────────────────────────────────────────
+
+@router.get("/indicators/snapshot")
+async def get_indicators_snapshot() -> dict:
+    """Snapshot completo de todos los módulos de indicadores."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    return _app_state.indicator_registry.get_snapshot()
+
+
+@router.get("/indicators/general")
+async def get_general_indicators() -> dict:
+    """Todos los indicadores del módulo general."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo general no inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo general no encontrado")
+    return module.get_all_values()
+
+
+@router.get("/indicators/general/naked-vpocs")
+async def get_naked_vpocs() -> dict:
+    """Naked VPOCs categorizados por período + nearest + estado de taps."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {"daily": [], "weekly": [], "monthly": [], "nearest": None, "taps": {"daily": False, "weekly": False, "monthly": False}}
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        return {"daily": [], "weekly": [], "monthly": [], "nearest": None, "taps": {"daily": False, "weekly": False, "monthly": False}}
+    return {
+        "daily": module.get_value("naked_vpocs_daily") or [],
+        "weekly": module.get_value("naked_vpocs_weekly") or [],
+        "monthly": module.get_value("naked_vpocs_monthly") or [],
+        "nearest": module.get_value("naked_vpoc_nearest"),
+        "taps": {
+            "daily": module.get_value("naked_vpoc_daily_tap") or False,
+            "weekly": module.get_value("naked_vpoc_weekly_tap") or False,
+            "monthly": module.get_value("naked_vpoc_monthly_tap") or False,
+        },
+    }
+
+
+@router.get("/indicators/general/bar-stats/{timeframe}")
+async def get_bar_stats(
+    timeframe: str,
+    bars: int = Query(default=24, ge=1, le=50),
+) -> dict:
+    """Últimas N barras de bar statistics para un timeframe."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {"timeframe": timeframe, "bars": []}
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        return {"timeframe": timeframe, "bars": []}
+    history = module.bar_stats.get_history(timeframe, bars)
+    return {"timeframe": timeframe, "bars": history}
+
+
+@router.get("/indicators/general/volume-analysis/{timeframe}")
+async def get_volume_analysis(
+    timeframe: str,
+    bars: int = Query(default=24, ge=1, le=50),
+) -> dict:
+    """Historial de análisis de volumen para un timeframe."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {"timeframe": timeframe, "bars": []}
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        return {"timeframe": timeframe, "bars": []}
+    history = module.volume_analyzer.get_history(timeframe, bars)
+    return {"timeframe": timeframe, "bars": history}
+
+
+@router.get("/indicators/general/trade-activity/{timeframe}")
+async def get_trade_activity(
+    timeframe: str,
+    bars: int = Query(default=24, ge=1, le=50),
+) -> dict:
+    """Historial de actividad de trades para un timeframe."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {"timeframe": timeframe, "bars": []}
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        return {"timeframe": timeframe, "bars": []}
+    history = module.trade_activity.get_history(timeframe, bars)
+    return {"timeframe": timeframe, "bars": history}
+
+
+@router.get("/indicators/general/open-interest")
+async def get_open_interest() -> dict:
+    """Indicadores completos de Open Interest."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="No inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="No encontrado")
+
+    return {
+        "oi_current": module.get_value("oi_current"),
+        "oi_trend_1h": module.get_value("oi_trend_1h"),
+        "oi_trend_4h": module.get_value("oi_trend_4h"),
+        "oi_change_1h_pct": module.get_value("oi_change_1h_pct"),
+        "oi_change_4h_pct": module.get_value("oi_change_4h_pct"),
+        "oi_change_day_pct": module.get_value("oi_change_day_pct"),
+        "oi_high_24h": module.get_value("oi_high_24h"),
+        "oi_low_24h": module.get_value("oi_low_24h"),
+        "oi_percentile_24h": module.get_value("oi_percentile_24h"),
+        "oi_percentile_week": module.get_value("oi_percentile_week"),
+        "oi_divergence": module.get_value("oi_divergence"),
+        "oi_flush": module.get_value("oi_flush"),
+        "timestamp": module.get_value("timestamp"),
+    }
+
+
+@router.get("/indicators/general/volume-profile/{timeframe}")
+async def get_volume_profile(timeframe: str) -> dict:
+    """Volume profile para un timeframe.
+
+    - Trade-based TFs (4h, 1D, 1W): perfil completo por nivel desde _VPCalculator.
+    - Kline-based TFs (1M, 6M, 1Y): solo VPOC/VAH/VAL (perfil agregado no disponible).
+    """
+    trade_based = ("4h", "1D", "1W")
+    kline_based = ("1M", "6M", "1Y")
+    if timeframe not in trade_based + kline_based:
+        raise HTTPException(
+            status_code=400,
+            detail="Timeframe debe ser 4h, 1D, 1W, 1M, 6M o 1Y",
+        )
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="No inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="No encontrado")
+
+    # Los indicadores VP se publican como claves individuales: vpoc_{tf}, vah_{tf}, val_{tf}
+    vpoc = module.get_value(f"vpoc_{timeframe}")
+    vah = module.get_value(f"vah_{timeframe}")
+    val = module.get_value(f"val_{timeframe}")
+
+    return {
+        "timeframe": timeframe,
+        "vpoc": vpoc,
+        "vah": vah,
+        "val": val,
+        "vpoc_position": module.get_value(f"vpoc_{timeframe}_position"),
+        "vah_position": module.get_value(f"vah_{timeframe}_position"),
+        "val_position": module.get_value(f"val_{timeframe}_position"),
+        "vpoc_tap": module.get_value(f"vpoc_{timeframe}_tap") or False,
+        "vah_tap": module.get_value(f"vah_{timeframe}_tap") or False,
+        "val_tap": module.get_value(f"val_{timeframe}_tap") or False,
+    }
+
+
+@router.get("/indicators/general/volume-profile-summary")
+async def get_volume_profile_summary() -> dict:
+    """Resumen de VPOC/VAH/VAL/position/tap para todos los timeframes."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="No inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="No encontrado")
+
+    all_tfs = ("4h", "1D", "1W", "1M", "6M", "1Y")
+    result = {}
+    for tf in all_tfs:
+        result[tf] = {
+            "vpoc": module.get_value(f"vpoc_{tf}"),
+            "vah": module.get_value(f"vah_{tf}"),
+            "val": module.get_value(f"val_{tf}"),
+            "vpoc_position": module.get_value(f"vpoc_{tf}_position"),
+            "vah_position": module.get_value(f"vah_{tf}_position"),
+            "val_position": module.get_value(f"val_{tf}_position"),
+            "vpoc_tap": module.get_value(f"vpoc_{tf}_tap") or False,
+            "vah_tap": module.get_value(f"vah_{tf}_tap") or False,
+            "val_tap": module.get_value(f"val_{tf}_tap") or False,
+        }
+
+    return result
+
+
+@router.get("/indicators/general/vwap-multiperiod")
+async def get_vwap_multiperiod() -> dict:
+    """VWAPs multi-período: semanal, mensual, semestral, anual."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo general no inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo general no encontrado")
+
+    mp = module.vwap_multiperiod
+    price = _app_state.last_price or 0.0
+
+    def _period(vwap: float | None, dev: float | None, pos: str | None) -> dict:
+        return {"value": vwap, "deviation_pct": dev, "position": pos}
+
+    def _sd_bands(inds: dict, prefix: str) -> dict:
+        return {
+            "1sd_upper": inds.get(f"vwap_{prefix}_1sd_upper"),
+            "1sd_lower": inds.get(f"vwap_{prefix}_1sd_lower"),
+            "2sd_upper": inds.get(f"vwap_{prefix}_2sd_upper"),
+            "2sd_lower": inds.get(f"vwap_{prefix}_2sd_lower"),
+        }
+
+    inds = mp.get_indicators(price)
+    return {
+        "weekly": _period(
+            inds["vwap_weekly"], inds["vwap_weekly_dev"], inds["vwap_weekly_position"]
+        ),
+        "monthly": _period(
+            inds["vwap_monthly"], inds["vwap_monthly_dev"], inds["vwap_monthly_position"]
+        ),
+        "semiannual": _period(
+            inds["vwap_semiannual"], inds["vwap_semiannual_dev"], inds["vwap_semiannual_position"]
+        ),
+        "annual": _period(
+            inds["vwap_annual"], inds["vwap_annual_dev"], inds["vwap_annual_position"]
+        ),
+        "weekly_sd": _sd_bands(inds, "weekly"),
+        "monthly_sd": _sd_bands(inds, "monthly"),
+        "semiannual_sd": _sd_bands(inds, "semiannual"),
+        "annual_sd": _sd_bands(inds, "annual"),
+        "price_current": price,
+        "initialized_at": mp._initialized_at.isoformat() if mp._initialized_at else None,
+        "taps": {
+            "weekly": module.get_value("vwap_weekly_tap") or False,
+            "monthly": module.get_value("vwap_monthly_tap") or False,
+            "semiannual": module.get_value("vwap_semiannual_tap") or False,
+            "annual": module.get_value("vwap_annual_tap") or False,
+        },
+    }
+
+
+@router.get("/indicators/general/{indicator_name}")
+async def get_general_indicator(indicator_name: str) -> dict:
+    """Un indicador específico del módulo general."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo general no inicializado")
+    module = _app_state.indicator_registry.get_module("general")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo general no encontrado")
+    ind = module.get_indicator(indicator_name)
+    if not ind:
+        raise HTTPException(status_code=404, detail=f"Indicador '{indicator_name}' no encontrado")
+    return {"name": ind.name, "value": ind.value, "timestamp": ind.timestamp, "timeframe": ind.timeframe}
+
+
+# ── Order Flow endpoints ────────────────────────────────────────────────
+
+@router.get("/indicators/orderflow")
+async def get_orderflow_indicators() -> dict:
+    """Todos los indicadores del módulo orderflow."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no encontrado")
+    return module.get_all_values()
+
+
+@router.get("/indicators/orderflow/delta-history/{timeframe}")
+async def get_delta_history(
+    timeframe: str,
+    bars: int = Query(default=24, ge=1, le=50),
+) -> dict:
+    """Historial de deltas por barra."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {"timeframe": timeframe, "bars": []}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {"timeframe": timeframe, "bars": []}
+    history = module.delta.get_history(timeframe)[-bars:]
+    return {"timeframe": timeframe, "bars": history}
+
+
+@router.get("/indicators/orderflow/cvd-history/{timeframe}")
+async def get_cvd_history(
+    timeframe: str,
+    bars: int = Query(default=50, ge=1, le=50),
+) -> dict:
+    """Historial de CVD por barra."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {"timeframe": timeframe, "bars": []}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {"timeframe": timeframe, "bars": []}
+    history = list(module.cvd._history.get(timeframe, []))[-bars:]
+    return {"timeframe": timeframe, "bars": history}
+
+
+@router.get("/indicators/orderflow/imbalances/{timeframe}")
+async def get_imbalances(timeframe: str) -> dict:
+    """Imbalances del último periodo."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {}
+    return module.imbalance.get_all_indicators(timeframe)
+
+
+@router.get("/indicators/orderflow/absorption/{timeframe}")
+async def get_absorption(timeframe: str) -> dict:
+    """Estado de absorción para un timeframe."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {}
+    return module.absorption.get_all_indicators(timeframe)
+
+
+@router.get("/indicators/orderflow/trapped-traders")
+async def get_trapped_traders() -> dict:
+    """Zonas de traders atrapados."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {"longs": [], "shorts": []}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {"longs": [], "shorts": []}
+    return {
+        tf: module.trapped.get_trapped(tf)
+        for tf in TIMEFRAMES
+    }
+
+
+@router.get("/indicators/orderflow/footprint/{timeframe}")
+async def get_footprint(timeframe: str) -> dict:
+    """Footprint completo de la última barra."""
+    if timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        return {}
+    return module.footprint.get_all_indicators(timeframe)
+
+
+@router.get("/indicators/orderflow/naked-vpocs")
+async def get_naked_vpocs_cross(
+    timeframe: str | None = Query(default=None),
+    max_distance: float = Query(default=5.0, ge=0.1, le=20.0),
+) -> dict:
+    """Naked VPOCs cross-period (tracker del módulo Order Flow).
+
+    Args:
+        timeframe: Filtrar por TF (5m/15m/1h/4h/1D). Si no se indica, todos.
+        max_distance: % máximo de distancia desde el precio actual.
+    """
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no encontrado")
+
+    if timeframe and timeframe not in TIMEFRAMES:
+        raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+
+    price = _app_state.last_price or 0.0
+    tracker = module.footprint.naked_vpoc_tracker
+
+    naked = tracker.get_naked_vpocs(
+        timeframe=timeframe,
+        max_distance_pct=max_distance,
+        current_price=price,
+    )
+
+    # Serializar bar_close_time (datetime → ISO string)
+    serialized = []
+    for v in naked:
+        item = dict(v)
+        if item.get("bar_close_time"):
+            item["bar_close_time"] = item["bar_close_time"].isoformat()
+        if item.get("visited_at"):
+            item["visited_at"] = item["visited_at"].isoformat()
+        serialized.append(item)
+
+    summary = tracker.get_summary(price)
+    # Serializar summary (datetime objects en nearest_above/below)
+    for tf_sum in summary.values():
+        for key in ("nearest_above", "nearest_below"):
+            entry = tf_sum.get(key)
+            if entry and entry.get("bar_close_time"):
+                entry["bar_close_time"] = entry["bar_close_time"].isoformat()
+
+    return {
+        "current_price": price,
+        "naked_vpocs": serialized,
+        "summary": summary,
+    }
+
+
+@router.get("/indicators/orderflow/{indicator_name}")
+async def get_orderflow_indicator(indicator_name: str) -> dict:
+    """Un indicador específico del módulo orderflow."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
+    module = _app_state.indicator_registry.get_module("orderflow")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo orderflow no encontrado")
+    ind = module.get_indicator(indicator_name)
+    if not ind:
+        raise HTTPException(status_code=404, detail=f"Indicador '{indicator_name}' no encontrado")
+    return {"name": ind.name, "value": ind.value, "timestamp": ind.timestamp, "timeframe": ind.timeframe}
+
+
+# ── Depth endpoints ────────────────────────────────────────────────────
+
+@router.get("/indicators/depth")
+async def get_depth_indicators() -> dict:
+    """Todos los indicadores del módulo depth."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo depth no inicializado")
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo depth no encontrado")
+    return module.get_all_values()
+
+
+@router.get("/indicators/depth/dom")
+async def get_depth_dom() -> dict:
+    """DOM agrupado actual completo."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "levels": module.get_value("dom_levels") or [],
+        "bid_total": module.get_value("dom_bid_total") or 0,
+        "ask_total": module.get_value("dom_ask_total") or 0,
+        "ratio": module.get_value("dom_ratio") or 0,
+        "imbalance_pct": module.get_value("dom_imbalance_pct") or 0,
+        "pressure": module.get_value("dom_pressure") or "NEUTRAL",
+        "best_bid": module.get_value("dom_best_bid"),
+        "best_ask": module.get_value("dom_best_ask"),
+        "spread": module.get_value("dom_spread") or 0,
+        "mid_price": module.get_value("dom_mid_price") or 0,
+    }
+
+
+@router.get("/indicators/depth/ob-depth")
+async def get_ob_depth() -> dict:
+    """Liquidez a 1%, 2%, 5%, 10% del precio."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    result = {}
+    for pct in ("1pct", "2pct", "5pct", "10pct"):
+        result[pct] = {
+            "bid": module.get_value(f"ob_depth_bid_{pct}") or 0,
+            "ask": module.get_value(f"ob_depth_ask_{pct}") or 0,
+            "ratio": module.get_value(f"ob_depth_ratio_{pct}") or 0,
+            "total": module.get_value(f"ob_depth_total_{pct}") or 0,
+        }
+    result["pressure"] = module.get_value("ob_depth_pressure") or "BALANCED"
+    return result
+
+
+@router.get("/indicators/depth/pulling")
+async def get_depth_pulling() -> dict:
+    """Pulling reciente + zonas + dirección."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "bid_volume_5m": module.get_value("pulling_bid_volume_5m") or 0,
+        "ask_volume_5m": module.get_value("pulling_ask_volume_5m") or 0,
+        "bid_count_5m": module.get_value("pulling_bid_count_5m") or 0,
+        "ask_count_5m": module.get_value("pulling_ask_count_5m") or 0,
+        "dominant": module.get_value("pulling_dominant"),
+        "near_price": module.get_value("pulling_near_price") or False,
+        "direction_signal": module.get_value("pulling_direction_signal") or "NEUTRAL",
+        "zones": module.get_value("pulling_zones") or [],
+        "significant_last": module.get_value("pulling_significant_last"),
+    }
+
+
+@router.get("/indicators/depth/stacking")
+async def get_depth_stacking() -> dict:
+    """Stacking reciente + refreshing + zonas."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "bid_volume_5m": module.get_value("stacking_bid_volume_5m") or 0,
+        "ask_volume_5m": module.get_value("stacking_ask_volume_5m") or 0,
+        "bid_count_5m": module.get_value("stacking_bid_count_5m") or 0,
+        "ask_count_5m": module.get_value("stacking_ask_count_5m") or 0,
+        "dominant": module.get_value("stacking_dominant"),
+        "near_price": module.get_value("stacking_near_price") or False,
+        "direction_signal": module.get_value("stacking_direction_signal") or "NEUTRAL",
+        "zones": module.get_value("stacking_zones") or [],
+        "refreshing_active": module.get_value("refreshing_active") or False,
+        "refreshing_side": module.get_value("refreshing_side"),
+        "sat_on_bid": module.get_value("sat_on_bid") or False,
+        "sat_on_offer": module.get_value("sat_on_offer") or False,
+    }
+
+
+@router.get("/indicators/depth/walls")
+async def get_depth_walls() -> dict:
+    """Walls activos + persistencia."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "bid_walls": module.get_value("bid_walls") or [],
+        "ask_walls": module.get_value("ask_walls") or [],
+        "bid_count": module.get_value("bid_wall_count") or 0,
+        "ask_count": module.get_value("ask_wall_count") or 0,
+        "nearest_bid": module.get_value("nearest_bid_wall"),
+        "nearest_ask": module.get_value("nearest_ask_wall"),
+        "dominant": module.get_value("wall_dominant"),
+        "thick_bid": module.get_value("thick_wall_bid") or False,
+        "thick_ask": module.get_value("thick_wall_ask") or False,
+    }
+
+
+@router.get("/indicators/depth/ltht")
+async def get_depth_ltht() -> dict:
+    """LTHT y STHT clasificados + channeling."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "ltht_bid": module.get_value("ltht_bid_levels") or [],
+        "ltht_ask": module.get_value("ltht_ask_levels") or [],
+        "stht_bid": module.get_value("stht_bid_levels") or [],
+        "stht_ask": module.get_value("stht_ask_levels") or [],
+        "ltht_count_bid": module.get_value("ltht_count_bid") or 0,
+        "ltht_count_ask": module.get_value("ltht_count_ask") or 0,
+        "channeling_active": module.get_value("channeling_active") or False,
+        "channeling_high": module.get_value("channeling_high"),
+        "channeling_low": module.get_value("channeling_low"),
+        "channeling_range": module.get_value("channeling_range"),
+    }
+
+
+@router.get("/indicators/depth/spoofing")
+async def get_depth_spoofing() -> dict:
+    """Spoofing detectado reciente."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "detected": module.get_value("spoofing_detected") or False,
+        "last": module.get_value("spoofing_last"),
+        "count_5m": module.get_value("spoofing_count_5m") or 0,
+        "bid_count_5m": module.get_value("spoofing_bid_count_5m") or 0,
+        "ask_count_5m": module.get_value("spoofing_ask_count_5m") or 0,
+        "direction": module.get_value("spoofing_direction"),
+        "recent": module.get_value("spoofing_recent") or [],
+    }
+
+
+@router.get("/indicators/depth/layering")
+async def get_depth_layering() -> dict:
+    """Layering estático y dinámico."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "static_bid": module.get_value("layering_static_bid") or False,
+        "static_ask": module.get_value("layering_static_ask") or False,
+        "static_bid_levels": module.get_value("layering_static_bid_levels") or 0,
+        "static_ask_levels": module.get_value("layering_static_ask_levels") or 0,
+        "dynamic_active": module.get_value("layering_dynamic_active") or False,
+        "dynamic_side": module.get_value("layering_dynamic_side"),
+        "dynamic_direction": module.get_value("layering_dynamic_direction"),
+        "signal": module.get_value("layering_signal") or "NONE",
+    }
+
+
+@router.get("/indicators/depth/flipping")
+async def get_depth_flipping() -> dict:
+    """Flips detectados."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "detected": module.get_value("flipping_detected") or False,
+        "last": module.get_value("flipping_last"),
+        "count_30m": module.get_value("flipping_count_30m") or 0,
+        "to_support_count": module.get_value("flipping_to_support_count") or 0,
+        "to_resistance_count": module.get_value("flipping_to_resistance_count") or 0,
+        "direction": module.get_value("flipping_direction"),
+    }
+
+
+@router.get("/indicators/depth/pay-movement")
+async def get_depth_pay_movement() -> dict:
+    """Pay Up / Pay Down."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "pay_up_detected": module.get_value("pay_up_detected") or False,
+        "pay_up_last": module.get_value("pay_up_last"),
+        "pay_up_count_5m": module.get_value("pay_up_count_5m") or 0,
+        "pay_down_detected": module.get_value("pay_down_detected") or False,
+        "pay_down_last": module.get_value("pay_down_last"),
+        "pay_down_count_5m": module.get_value("pay_down_count_5m") or 0,
+        "direction": module.get_value("pay_movement_direction") or "NEUTRAL",
+    }
+
+
+@router.get("/indicators/depth/absorption")
+async def get_depth_absorption() -> dict:
+    """Absorción pasiva + sat on bid/offer."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "active": module.get_value("passive_absorption_active") or False,
+        "levels": module.get_value("passive_absorption_levels") or [],
+        "sat_on_bid": module.get_value("sat_on_bid") or False,
+        "sat_on_offer": module.get_value("sat_on_offer") or False,
+        "sat_on_bid_price": module.get_value("sat_on_bid_price"),
+        "sat_on_offer_price": module.get_value("sat_on_offer_price"),
+        "volume_bid": module.get_value("passive_absorption_volume_bid") or 0,
+        "volume_ask": module.get_value("passive_absorption_volume_ask") or 0,
+        "direction": module.get_value("passive_absorption_direction") or "NONE",
+    }
+
+
+@router.get("/indicators/depth/exhaustion")
+async def get_depth_exhaustion() -> dict:
+    """Zonas de agotamiento."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "above": module.get_value("exhaustion_above") or False,
+        "below": module.get_value("exhaustion_below") or False,
+        "above_zones": module.get_value("exhaustion_above_zones") or [],
+        "below_zones": module.get_value("exhaustion_below_zones") or [],
+        "nearest_above": module.get_value("exhaustion_nearest_above"),
+        "nearest_below": module.get_value("exhaustion_nearest_below"),
+        "signal": module.get_value("exhaustion_signal") or "NONE",
+    }
+
+
+@router.get("/indicators/depth/heatmap")
+async def get_depth_heatmap() -> dict:
+    """Mapa de calor (5 min de datos)."""
+    if not _app_state or not _app_state.indicator_registry:
+        return {}
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        return {}
+    return {
+        "data": module.get_value("heatmap_data") or [],
+        "hot_zones_bid": module.get_value("heatmap_hot_zones_bid") or [],
+        "hot_zones_ask": module.get_value("heatmap_hot_zones_ask") or [],
+        "cold_zones": module.get_value("heatmap_cold_zones") or [],
+    }
+
+
+@router.get("/indicators/depth/{indicator_name}")
+async def get_depth_indicator(indicator_name: str) -> dict:
+    """Un indicador específico del módulo depth."""
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="Módulo depth no inicializado")
+    module = _app_state.indicator_registry.get_module("depth")
+    if not module:
+        raise HTTPException(status_code=503, detail="Módulo depth no encontrado")
+    ind = module.get_indicator(indicator_name)
+    if not ind:
+        raise HTTPException(status_code=404, detail=f"Indicador '{indicator_name}' no encontrado")
+    return {"name": ind.name, "value": ind.value, "timestamp": ind.timestamp}
+
+
+# ── DepthRecorder 30s/SQLite — Toggle + Stats ──────────────────────────
+
+@router.get("/depth/recorder/stats")
+async def get_depth_recorder_stats() -> dict:
+    """Estadísticas del DepthRecorder (30s/SQLite)."""
+    if not _app_state or not _app_state.depth_recorder:
+        return {"is_running": False, "snapshots_total": 0, "message": "DepthRecorder no inicializado"}
+    return await _app_state.depth_recorder.get_stats()
+
+
+@router.get("/recorder/depth/status")
+async def get_depth_recorder_status() -> dict:
+    """Estado completo del DepthRecorder 30s/SQLite."""
+    if not _app_state or not _app_state.depth_recorder:
+        raise HTTPException(status_code=503, detail="DepthRecorder no inicializado")
+    stats = await _app_state.depth_recorder.get_stats()
+    from datetime import datetime
+    def _fmt_ts(ts):
+        if not ts:
+            return None
+        return datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "running": stats.get("is_running", False),
+        "interval_seconds": stats.get("interval_seconds", 30),
+        "storage": "SQLite",
+        "retention_days": stats.get("max_days_retention", 14),
+        "total_snapshots": stats.get("snapshots_total", 0),
+        "db_size_mb": stats.get("db_size_mb", 0.0),
+        "oldest_record": _fmt_ts(stats.get("oldest_snapshot")),
+        "newest_record": _fmt_ts(stats.get("newest_snapshot")),
+    }
+
+
+@router.post("/recorder/depth/start")
+async def start_depth_recorder() -> dict:
+    """Activa el DepthRecorder 30s/SQLite si estaba pausado."""
+    if not _app_state or not _app_state.depth_recorder:
+        raise HTTPException(status_code=503, detail="DepthRecorder no inicializado")
+    rec = _app_state.depth_recorder
+    if rec._running:
+        return {"status": "already_running", "message": "El recorder ya estaba activo"}
+    await rec.start()
+    return {"status": "started", "message": "DepthRecorder 30s/SQLite iniciado"}
+
+
+@router.post("/recorder/depth/stop")
+async def stop_depth_recorder() -> dict:
+    """Pausa el DepthRecorder 30s/SQLite (deja de grabar, no borra datos)."""
+    if not _app_state or not _app_state.depth_recorder:
+        raise HTTPException(status_code=503, detail="DepthRecorder no inicializado")
+    rec = _app_state.depth_recorder
+    if not rec._running:
+        return {"status": "already_stopped", "message": "El recorder ya estaba pausado"}
+    await rec.stop()
+    return {"status": "stopped", "message": "DepthRecorder 30s/SQLite pausado"}
+
+
+@router.get("/depth/persistent-walls")
+async def get_persistent_walls(
+    hours: int = Query(default=24, ge=1, le=168),
+    range_pct: float = Query(default=3.0, ge=0.5, le=10.0),
+) -> dict:
+    """Análisis de muros DOM persistentes en el historial.
+
+    Args:
+        hours: Periodo de análisis (default 24h, máx 168h/7días).
+        range_pct: Rango de precio a analizar en % (default 3%).
+    """
+    if not _app_state or not _app_state.depth_recorder:
+        return {
+            "analysis_quality": "INSUFFICIENT",
+            "message": "DepthRecorder no inicializado",
+            "persistent_bid_walls": [],
+            "persistent_ask_walls": [],
+        }
+
+    depth_module = _app_state.indicator_registry.get_module("depth") if _app_state.indicator_registry else None
+    analyzer = depth_module.wall_persistence if depth_module else None
+
+    if not analyzer:
+        return {
+            "analysis_quality": "INSUFFICIENT",
+            "message": "WallPersistenceAnalyzer no inicializado",
+            "persistent_bid_walls": [],
+            "persistent_ask_walls": [],
+        }
+
+    price = _app_state.last_price or 0.0
+    return await analyzer.analyze(hours_back=hours, current_price=price, price_range_pct=range_pct)
+
+
+@router.get("/depth/wall-history")
+async def get_wall_history(
+    price: float = Query(..., description="Precio del nivel a consultar"),
+    hours: int = Query(default=24, ge=1, le=168),
+) -> dict:
+    """Historial de cantidad en un nivel de precio específico.
+
+    Args:
+        price: Precio exacto del nivel a consultar.
+        hours: Horas hacia atrás (default 24).
+    """
+    if not _app_state or not _app_state.depth_recorder:
+        return {"price_level": price, "history": [], "message": "DepthRecorder no inicializado"}
+    history = await _app_state.depth_recorder.get_wall_history(
+        price_level=price, hours_back=hours
+    )
+    return {"price_level": price, "hours_back": hours, "data_points": len(history), "history": history}
+
+
+# ── DepthHFRecorder 1s/Parquet — Control ──────────────────────────────
+
+@router.post("/recorder/depth-hf/start")
+async def start_depth_hf_recorder() -> dict:
+    """Inicia el DepthHFRecorder (1 snapshot/s → Parquet).
+
+    Retorna 409 si ya está grabando.
+    """
+    if not _app_state or not _app_state.depth_hf_recorder:
+        raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
+    hf = _app_state.depth_hf_recorder
+    if hf._running:
+        since = hf._recording_since.strftime("%H:%M:%S UTC") if hf._recording_since else "—"
+        raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
+    started = await hf.start()
+    from datetime import datetime
+    return {
+        "status": "started",
+        "recording_since": datetime.utcnow().isoformat(),
+    }
+
+
+@router.post("/recorder/depth-hf/stop")
+async def stop_depth_hf_recorder() -> dict:
+    """Detiene el DepthHFRecorder y hace flush del buffer a Parquet.
+
+    Retorna resumen de la sesión y datos acumulados.
+    """
+    if not _app_state or not _app_state.depth_hf_recorder:
+        raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
+    hf = _app_state.depth_hf_recorder
+    if not hf._running:
+        raise HTTPException(status_code=409, detail="El recorder no está activo")
+    return await hf.stop()
+
+
+@router.get("/recorder/depth-hf/status")
+async def get_depth_hf_recorder_status() -> dict:
+    """Estado completo del DepthHFRecorder: sesión actual + datos en disco."""
+    if not _app_state or not _app_state.depth_hf_recorder:
+        raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
+    return _app_state.depth_hf_recorder.get_status()
+
+
+@router.delete("/recorder/depth-hf/clean")
+async def clean_depth_hf_recorder(
+    before: str = Query(..., description="Eliminar archivos anteriores a esta fecha (YYYY-MM-DD)"),
+) -> dict:
+    """Elimina archivos Parquet del DepthHFRecorder anteriores a la fecha indicada.
+
+    Args:
+        before: Fecha límite exclusiva, formato YYYY-MM-DD.
+    """
+    if not _app_state or not _app_state.depth_hf_recorder:
+        raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
+    import re
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", before):
+        raise HTTPException(status_code=400, detail="Formato de fecha inválido. Use YYYY-MM-DD")
+    return await _app_state.depth_hf_recorder.delete_before(before)
+
+
+# ── Freshness endpoints ──────────────────────────────────────────────────
+
+@router.get("/freshness/health")
+async def get_freshness_health() -> dict:
+    """Estado de frescura de las fuentes de datos del motor de señales."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    now_ms = time.time() * 1000
+    freshness = _app_state.signal_engine.freshness
+    has_critical, critical_stale = freshness.has_critical_stale(now_ms)
+    return {
+        "ok": not has_critical,
+        "critical_stale": critical_stale,
+        "stale_sources": freshness.get_stale_sources(now_ms),
+        "report": freshness.get_health_report(now_ms),
+    }
+
+
+# ── Signal Engine endpoints ─────────────────────────────────────────────
+
+@router.get("/signals/health")
+async def get_signals_health() -> dict:
+    """Estado de frescura de las fuentes de datos del motor de señales."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    now_ms = time.time() * 1000
+    freshness = _app_state.signal_engine.freshness
+    has_critical, critical_stale = freshness.has_critical_stale(now_ms)
+    return {
+        "timestamp_ms": int(now_ms),
+        "all_healthy": not bool(freshness.get_stale_sources(now_ms)),
+        "critical_stale": critical_stale,
+        "sources": freshness.get_health_report(now_ms),
+    }
+
+
+@router.get("/signals/status")
+async def get_signal_engine_status() -> dict:
+    """Estado del motor de señales."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    return _app_state.signal_engine.get_status()
+
+
+@router.get("/signals/strategies")
+async def get_signal_strategies() -> list:
+    """Lista de estrategias cargadas."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    return _app_state.signal_engine.get_strategies_summary()
+
+
+@router.get("/signals/strategies/{name}")
+async def get_signal_strategy(name: str) -> dict:
+    """Detalle de una estrategia."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    strategy = _app_state.signal_engine.strategies.get(name)
+    if not strategy:
+        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
+    last_signal = _app_state.signal_engine.active_signals.get(name)
+    return {
+        "name": strategy.name,
+        "version": strategy.version,
+        "description": strategy.description,
+        "direction": strategy.direction,
+        "enabled": strategy.enabled,
+        "primary_timeframe": strategy.primary_timeframe,
+        "allowed_market_modes": strategy.allowed_market_modes,
+        "cooldown_seconds": strategy.cooldown_seconds,
+        "max_daily_trades": strategy.max_daily_trades,
+        "tags": strategy.tags,
+        "required_conditions": [
+            {
+                "module": c.module,
+                "indicator": c.indicator,
+                "operator": c.operator,
+                "value": c.value,
+                "description": c.description,
+                "timeframe": c.timeframe,
+            }
+            for c in strategy.required_conditions
+        ],
+        "optional_conditions": [
+            {
+                "module": c.module,
+                "indicator": c.indicator,
+                "operator": c.operator,
+                "value": c.value,
+                "description": c.description,
+                "timeframe": c.timeframe,
+            }
+            for c in (strategy.optional_conditions.conditions if strategy.optional_conditions else [])
+        ],
+        "last_signal": {
+            "type": last_signal.type.value,
+            "timestamp": last_signal.timestamp,
+            "convergence_score": last_signal.convergence_score,
+            "price": last_signal.price,
+        } if last_signal else None,
+        "trades_today": _app_state.signal_engine.daily_trade_count.get(name, 0),
+    }
+
+
+@router.get("/signals/evaluate")
+async def force_signal_evaluation() -> list:
+    """Fuerza evaluación inmediata y retorna resultados (debug)."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    signals = await _app_state.signal_engine.evaluate()
+    results = []
+    for sig in signals:
+        results.append({
+            "type": sig.type.value,
+            "strategy": sig.strategy_name,
+            "convergence_score": sig.convergence_score,
+            "market_mode": sig.market_mode,
+            "price": sig.price,
+            "entry_price": sig.entry_price,
+            "stop_loss": sig.stop_loss,
+            "take_profit": sig.take_profit,
+            "risk_reward": sig.risk_reward,
+            "required_met": sig.evaluation.required_met if sig.evaluation else False,
+            "optional_met": sig.evaluation.optional_met if sig.evaluation else 0,
+            "reason": sig.evaluation.reason if sig.evaluation else "",
+        })
+    return results
+
+
+@router.get("/signals/history")
+async def get_signal_history(limit: int = 50) -> list:
+    """Historial de señales generadas."""
+    if not _app_state or not _app_state.db:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+    return await _app_state.db.get_signal_history(limit=limit)
+
+
+@router.get("/signals/context")
+async def get_signal_context(
+    force: bool = Query(default=False, description="Fuerza recálculo inmediato del contexto 4H"),
+) -> dict:
+    """Estado del contexto 4H cacheado por el motor de señales.
+
+    Incluye Market Mode, flags de permiso y metadatos de validez del caché.
+
+    ?force=true recalcula el contexto inmediatamente (útil para debug).
+    """
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+
+    engine = _app_state.signal_engine
+    now_ms = time.time() * 1000
+
+    if force:
+        await engine._update_context(now_ms)
+
+    ctx = engine._context
+    seconds_until_refresh = max(0.0, (ctx.valid_until - now_ms) / 1000)
+
+    return {
+        "market_mode": ctx.market_mode,
+        "long_ok": ctx.long_context_allowed,
+        "short_ok": ctx.short_context_allowed,
+        "next_refresh_s": int(seconds_until_refresh),
+    }
+
+
+@router.get("/signals/market-mode")
+async def get_market_mode() -> dict:
+    """Modo de mercado actual (leído del contexto 4H cacheado)."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+
+    engine = _app_state.signal_engine
+    ctx = engine._context
+    classifier = engine.market_mode_classifier
+
+    return {
+        "market_mode": ctx.market_mode,
+        "mode_since": classifier.mode_since,
+        "cached": True,
+        "evaluated_at": ctx.evaluated_at,
+    }
+
+
+@router.post("/signals/strategies/{name}/enable")
+async def enable_strategy(name: str) -> dict:
+    """Activa una estrategia."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    strategy = _app_state.signal_engine.strategies.get(name)
+    if not strategy:
+        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
+    strategy.enabled = True
+    return {"name": name, "enabled": True}
+
+
+@router.post("/signals/strategies/{name}/disable")
+async def disable_strategy(name: str) -> dict:
+    """Desactiva una estrategia."""
+    if not _app_state or not _app_state.signal_engine:
+        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
+    strategy = _app_state.signal_engine.strategies.get(name)
+    if not strategy:
+        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
+    strategy.enabled = False
+    return {"name": name, "enabled": False}
+
+
+@router.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    """Endpoint WebSocket para el frontend en tiempo real."""
+    if not _app_state:
+        await websocket.close(code=1011)
+        return
+    await _app_state.ws_manager_server.handle_client(websocket)
+
+
+# ── Backtest endpoints ──────────────────────────────────────────────────
+
+@router.get("/backtest/data-availability")
+async def get_backtest_data_availability(
+    date_from: str = Query(default="2025-01-01", description="Fecha inicio YYYY-MM-DD"),
+    date_to: str = Query(default="2025-03-01", description="Fecha fin YYYY-MM-DD"),
+    mode: str = Query(default="fast", description="fast | precise | full"),
+    symbol: str = Query(default="btcusdt", description="Símbolo en minúsculas"),
+    data_dir: str = Query(default="data", description="Directorio de datos históricos"),
+) -> dict:
+    """Verifica disponibilidad de datos históricos para un rango y modo."""
+    from backend.backtest.data_loader import DataLoader
+    loader = DataLoader(data_dir)
+    availability = loader.check_data_availability(date_from, date_to, mode, symbol)
+    ranges = loader.get_available_ranges(symbol)
+    return {
+        "availability": availability,
+        "available_ranges": ranges,
+    }
+
+
+@router.post("/backtest/run")
+async def run_backtest(
+    strategy_name: str = Query(default="all", description='Nombre de estrategia o "all"'),
+    date_from: str = Query(default="2025-01-01"),
+    date_to: str = Query(default="2025-03-01"),
+    mode: str = Query(default="fast", description="fast | precise"),
+    initial_capital: float = Query(default=500.0, ge=10.0),
+    leverage: int = Query(default=5, ge=1, le=125),
+    slippage_pct: float = Query(default=0.01, ge=0.0),
+    symbol: str = Query(default="btcusdt"),
+    data_dir: str = Query(default="data"),
+    save_to_db: bool = Query(default=True, description="Persistir resultados en DB"),
+) -> dict:
+    """Ejecuta un backtest completo y retorna resultados.
+
+    Advertencia: Esta operación es síncrona y puede tardar varios minutos
+    en modo 'precise'. Para períodos largos, usar el CLI run_backtest.py.
+    """
+    import os
+    from backend.backtest.config import BacktestConfig
+    from backend.backtest.replay import BacktestReplay
+
+    if mode not in ("fast", "precise", "full"):
+        raise HTTPException(status_code=400, detail="mode debe ser 'fast', 'precise' o 'full'")
+
+    strategies_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "signals", "strategies"
+    )
+
+    config = BacktestConfig(
+        strategy_file=strategies_dir,
+        strategy_name=None if strategy_name == "all" else strategy_name,
+        date_from=date_from,
+        date_to=date_to,
+        mode=mode,
+        initial_capital=initial_capital,
+        leverage=leverage,
+        symbol=symbol,
+        data_dir=data_dir,
+        slippage_pct=slippage_pct,
+        verbose=False,
+    )
+
+    db = _app_state.db if (save_to_db and _app_state) else None
+
+    try:
+        replay = BacktestReplay()
+        result = await replay.run(config, strategies_dir, db=db)
+        return result
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Error en backtest: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Error interno: {exc}")
+
+
+@router.get("/backtest/runs")
+async def get_backtest_runs(
+    limit: int = Query(default=20, ge=1, le=100),
+) -> list:
+    """Historial de backtests ejecutados."""
+    if not _app_state or not _app_state.db:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+    return await _app_state.db.get_backtest_runs(limit=limit)
+
+
+@router.get("/backtest/runs/{run_id}")
+async def get_backtest_run(run_id: int) -> dict:
+    """Detalle completo de un backtest run (incluye métricas JSON)."""
+    if not _app_state or not _app_state.db:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+    result = await _app_state.db.get_backtest_run(run_id)
+    if not result:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} no encontrado")
+    return result
+
+
+@router.get("/backtest/runs/{run_id}/trades")
+async def get_backtest_trades(run_id: int) -> list:
+    """Todos los trades de un backtest run."""
+    if not _app_state or not _app_state.db:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+    return await _app_state.db.get_backtest_trades(run_id)

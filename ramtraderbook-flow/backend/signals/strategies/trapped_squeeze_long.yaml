@@ -1,0 +1,124 @@
+name: "trapped_squeeze_long"
+version: "2.0"
+description: >
+  Shorts atrapados en 4H + OI squeeze en 1H. Cuando el precio avanza,
+  los shorts atrapados cubren forzosamente amplificando el movimiento alcista.
+  Setup de short squeeze con catalizador de compresión de OI.
+direction: "LONG"
+enabled: false
+primary_timeframe: "5m"
+tags:
+  - trapped
+  - squeeze
+  - momentum
+
+cooldown_seconds: 600
+max_daily_trades: 6
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  # Shorts atrapados confirmados en 4H — presión latente alcista
+  - module: "orderflow"
+    indicator: "trapped_shorts_active"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "shorts_atrapados_4h"
+
+  # Sesgo acumulado alcista confirma el contexto
+  - module: "orderflow"
+    indicator: "delta_ratio_24bars"
+    timeframe: "4h"
+    operator: ">"
+    value: 0
+    description: "delta_ratio_acumulado_positivo_4h"
+
+  # OI squeeze en 1H — compresión activa, catalizador del squeeze
+  - module: "orderflow"
+    indicator: "oi_squeeze"
+    timeframe: "1h"
+    operator: "=="
+    value: true
+    description: "oi_squeeze_1h_activo"
+
+  # CVD 1H rising — flujo comprador acumulado confirma que shorts están cubriendo
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "1h"
+    operator: "=="
+    value: "RISING"
+    description: "cvd_1h_rising_cobertura_shorts"
+
+  # momentum comprador iniciando en 5m
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: ">"
+    value: 0
+    description: "delta_actual_positivo_5m"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # libro ligeramente sesgado al bid (3.2 — permisivo en fast/precise)
+    - module: "depth"
+      indicator: "dom_imbalance_pct"
+      operator: ">="
+      value: 15
+      description: "dom_imbalance_bid_moderado"
+
+    # precio sobre VWAP confirma sesgo alcista intradiario
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "precio_sobre_vwap_sesion"
+
+exit_conditions:
+  # Invalidación: CVD 1H gira bearish — la cobertura de shorts terminó o se revirtió
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "1h"
+    operator: "=="
+    value: "FALLING"
+    description: "cvd_1h_gira_falling_squeeze_invalidado"
+
+  # Invalidación estructural: cascada en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 4.0
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.5
+    use_vpoc: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false

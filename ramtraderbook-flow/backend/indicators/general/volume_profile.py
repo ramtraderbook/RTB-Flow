@@ -1,0 +1,950 @@
+"""VolumeProfileCalculator: VPOC, VAH, VAL, Position, Tap y Naked VPOCs.
+
+Arquitectura por timeframe:
+- 4h/1D/1W: trades en vivo (update_trade)
+- 1M: klines 1h históricos (720 klines), actualizado al cierre diario
+- 6M: klines 1D históricos (180 klines), actualizado al cierre diario
+- 1Y: klines 1D históricos (365 klines), actualizado al cierre diario
+"""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict, deque
+from datetime import datetime, timezone, timedelta
+from typing import Literal
+
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# ─── Constantes ───────────────────────────────────────────────────────────────
+TICK_SIZE = 10.0         # Bin de $10
+VALUE_AREA_PCT = 0.70    # 70% del volumen para VAH/VAL
+
+# Timeframes: (period_seconds, source, tap_cooldown_seconds)
+# source: "trade" = trades en vivo, "kline_1h" = klines 1h, "kline_1d" = klines 1d
+TIMEFRAMES_VP: dict[str, tuple[int, Literal["trade", "kline_1h", "kline_1d"], int]] = {
+    "4h":  (14_400,  "trade",    60),
+    "1D":  (86_400,  "trade",   180),
+    "1W":  (604_800, "trade",   300),
+    "1M":  (0,       "kline_1h", 300),
+    "6M":  (0,       "kline_1d", 600),
+    "1Y":  (0,       "kline_1d", 600),
+}
+
+# Naked VPOC: máximo almacenado por timeframe
+MAX_NAKED_VPOCS: dict[str, int] = {
+    "daily":   30,
+    "weekly":  12,
+    "monthly":  6,
+}
+
+# Tolerancia absoluta para detectar "toque" de un nivel ($5 = 0.5 * TICK_SIZE)
+_TAP_TOLERANCE = 0.5 * TICK_SIZE  # $5
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def _bucket(price: float) -> float:
+    """Redondea precio al tick size (piso)."""
+    return math.floor(price / TICK_SIZE) * TICK_SIZE
+
+
+def _is_new_week(ts_ms: int, current_week_start: int) -> bool:
+    """Detecta si el timestamp pertenece a una semana nueva (lunes 00:00 UTC)."""
+    dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+    monday = dt - timedelta(days=dt.weekday())
+    monday_start = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(monday_start.timestamp() * 1000) > current_week_start
+
+
+def _is_new_month(ts_ms: int, current_month_start: int) -> bool:
+    """Detecta si el timestamp pertenece a un mes nuevo."""
+    dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+    first_of_month = dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return int(first_of_month.timestamp() * 1000) > current_month_start
+
+
+def _period_start_ms(ts_ms: int, duration_s: int) -> int:
+    """Calcula el inicio del período para un timestamp dado (duración en segundos)."""
+    return (ts_ms // 1000 // duration_s) * duration_s * 1000
+
+
+# ─── _TapTracker ──────────────────────────────────────────────────────────────
+
+class _TapTracker:
+    """Rastrea eventos de tap por nivel con cooldown por timeframe.
+
+    Un "tap" es el primer toque de un nivel. Después del primer toque,
+    el nivel entra en cooldown antes de poder generar otro tap.
+    """
+
+    def __init__(self) -> None:
+        self._last_tap_time: dict[str, float] = {}   # key → timestamp en segundos del último tap
+        self._cooldowns: dict[str, int] = {}          # key → cooldown en segundos
+
+    def register_cooldown(self, key: str, cooldown_s: int) -> None:
+        """Registra el cooldown para una key dada."""
+        self._cooldowns[key] = cooldown_s
+
+    def check_tap(self, key: str, price: float, level: float, tolerance: float, now_s: float) -> bool:
+        """Verifica si price acaba de tocar un nivel.
+
+        Returns:
+            True si es un tap nuevo (no está en cooldown).
+            False si está en cooldown o el precio no tocó el nivel.
+        """
+        if abs(price - level) > tolerance:
+            return False
+        last = self._last_tap_time.get(key, 0)
+        cooldown = self._cooldowns.get(key, 180)
+        if now_s - last < cooldown:
+            return False
+        self._last_tap_time[key] = now_s
+        return True
+
+    def is_active(self, key: str, now_s: float) -> bool:
+        """Verifica si un tap está activo (aún dentro de la ventana de cooldown)."""
+        last = self._last_tap_time.get(key, 0)
+        cooldown = self._cooldowns.get(key, 180)
+        return (now_s - last) < cooldown and last > 0
+
+
+# ─── _VPCalculator ────────────────────────────────────────────────────────────
+
+class _VPCalculator:
+    """Calcula VP para un timeframe basado en trades en vivo.
+
+    Mantiene un perfil de volumen por bin de precio y calcula
+    VPOC, VAH y VAL cuando se le solicita.
+    """
+
+    def __init__(self, timeframe: str, max_bars: int = 50) -> None:
+        self.timeframe = timeframe
+        self.max_bars = max_bars
+        self._profile: dict[float, dict] = defaultdict(
+            lambda: {"vol": 0.0, "buy": 0.0, "sell": 0.0}
+        )
+        self._bar_profiles: deque[dict] = deque(maxlen=max_bars)
+        self._bar_start_ms: int = 0
+
+    def add_trade(self, price: float, qty: float, is_maker: bool) -> None:
+        """Agrega un trade al perfil del período actual."""
+        key = _bucket(price)
+        self._profile[key]["vol"] += qty
+        if is_maker:
+            self._profile[key]["sell"] += qty
+        else:
+            self._profile[key]["buy"] += qty
+
+    def compute(self) -> dict:
+        """Calcula VPOC, VAH, VAL del perfil actual.
+
+        El algoritmo de Value Area expande desde el VPOC
+        hacia arriba y abajo hasta acumular 70% del volumen total.
+        """
+        if not self._profile:
+            return {}
+
+        sorted_levels = sorted(self._profile.items())
+        total_vol = sum(v["vol"] for v in self._profile.values())
+
+        if total_vol == 0:
+            return {}
+
+        # VPOC = nivel con mayor volumen
+        vpoc_price = max(self._profile.items(), key=lambda x: x[1]["vol"])[0]
+
+        # Value Area: expandir desde VPOC hasta 70%
+        target = total_vol * VALUE_AREA_PCT
+        included = {vpoc_price}
+        accumulated = self._profile[vpoc_price]["vol"]
+        prices = [p for p, _ in sorted_levels]
+
+        vpoc_idx = prices.index(vpoc_price)
+        up_idx = vpoc_idx + 1
+        dn_idx = vpoc_idx - 1
+
+        while accumulated < target:
+            up_vol = self._profile.get(prices[up_idx], {}).get("vol", 0) if up_idx < len(prices) else 0
+            dn_vol = self._profile.get(prices[dn_idx], {}).get("vol", 0) if dn_idx >= 0 else 0
+            if up_vol == 0 and dn_vol == 0:
+                break
+            if up_vol >= dn_vol:
+                if up_idx < len(prices):
+                    accumulated += up_vol
+                    included.add(prices[up_idx])
+                    up_idx += 1
+            else:
+                if dn_idx >= 0:
+                    accumulated += dn_vol
+                    included.add(prices[dn_idx])
+                    dn_idx -= 1
+
+        vah = max(included)
+        val = min(included)
+
+        profile_list = [
+            {
+                "price": p,
+                "volume": round(v["vol"], 4),
+                "buy_vol": round(v["buy"], 4),
+                "sell_vol": round(v["sell"], 4),
+            }
+            for p, v in sorted_levels
+        ]
+
+        return {
+            "vpoc": vpoc_price,
+            "vah": vah,
+            "val": val,
+            "total_volume": round(total_vol, 4),
+            "profile": profile_list,
+        }
+
+    def seed_from_klines(self, klines: list[dict]) -> None:
+        """Pre-carga el perfil desde klines históricos.
+
+        Cada kline aporta su volumen al bin de su precio typical.
+        Se usa al arranque para tener un perfil representativo
+        del período actual sin esperar al primer cierre de barra.
+
+        Args:
+            klines: Lista de dicts con high, low, close, volume.
+        """
+        self._profile.clear()
+        for k in klines:
+            h = k.get("high", 0)
+            l = k.get("low", 0)
+            c = k.get("close", 0)
+            v = k.get("volume", 0)
+            if h > 0 and l > 0 and c > 0 and v > 0:
+                tp = (h + l + c) / 3
+                key = _bucket(tp)
+                self._profile[key]["vol"] += v
+                # Can't distinguish buy/sell from klines, split 50/50
+                self._profile[key]["buy"] += v * 0.5
+                self._profile[key]["sell"] += v * 0.5
+
+    def on_bar_close(self) -> dict:
+        """Cierra la barra actual, guarda su perfil y resetea el buffer."""
+        result = self.compute()
+        if result:
+            self._bar_profiles.append({**result, "bar_start_ms": self._bar_start_ms})
+        self._profile = defaultdict(lambda: {"vol": 0.0, "buy": 0.0, "sell": 0.0})
+        return result
+
+
+# ─── _KlineVPCalculator ────────────────────────────────────────────────────────
+
+class _KlineVPCalculator:
+    """Calcula VP para timeframes basados en klines históricos (1M, 6M, 1Y).
+
+    Cada kline aporta su volumen al bin correspondiente a su precio typical.
+    No mantiene barras cerradas internamente — recibe actualizaciones de klines
+    desde module.py vía update_from_klines_1h / update_from_klines_1d.
+    """
+
+    def __init__(
+        self,
+        timeframe: str,
+        kline_source: Literal["kline_1h", "kline_1d"],
+        max_klines: int,
+    ) -> None:
+        self.timeframe = timeframe
+        self.kline_source = kline_source
+        self.max_klines = max_klines
+        self._profile: dict[float, dict] = defaultdict(
+            lambda: {"vol": 0.0, "buy": 0.0, "sell": 0.0}
+        )
+        self._klines: deque[dict] = deque(maxlen=max_klines)
+        self._current: dict = {}
+
+    def _typical_price(self, kline: dict) -> float:
+        """Precio typical = (H + L + C) / 3."""
+        h = kline.get("high", 0)
+        l = kline.get("low", 0)
+        c = kline.get("close", 0)
+        return (h + l + c) / 3
+
+    def _build_profile(self) -> dict:
+        """Construye el perfil de volumen desde los klines acumulados."""
+        if not self._klines:
+            return {}
+
+        self._profile.clear()
+        for k in self._klines:
+            tp = self._typical_price(k)
+            vol = k.get("volume", 0)
+            if tp > 0 and vol > 0:
+                key = _bucket(tp)
+                self._profile[key]["vol"] += vol
+
+        return self._compute()
+
+    def _compute(self) -> dict:
+        """Calcula VPOC, VAH, VAL a partir del perfil acumulado."""
+        if not self._profile:
+            return {}
+
+        sorted_levels = sorted(self._profile.items())
+        total_vol = sum(v["vol"] for v in self._profile.values())
+
+        if total_vol == 0:
+            return {}
+
+        vpoc_price = max(self._profile.items(), key=lambda x: x[1]["vol"])[0]
+
+        target = total_vol * VALUE_AREA_PCT
+        included = {vpoc_price}
+        accumulated = self._profile[vpoc_price]["vol"]
+        prices = [p for p, _ in sorted_levels]
+
+        vpoc_idx = prices.index(vpoc_price)
+        up_idx = vpoc_idx + 1
+        dn_idx = vpoc_idx - 1
+
+        while accumulated < target:
+            up_vol = self._profile.get(prices[up_idx], {}).get("vol", 0) if up_idx < len(prices) else 0
+            dn_vol = self._profile.get(prices[dn_idx], {}).get("vol", 0) if dn_idx >= 0 else 0
+            if up_vol == 0 and dn_vol == 0:
+                break
+            if up_vol >= dn_vol:
+                if up_idx < len(prices):
+                    accumulated += up_vol
+                    included.add(prices[up_idx])
+                    up_idx += 1
+            else:
+                if dn_idx >= 0:
+                    accumulated += dn_vol
+                    included.add(prices[dn_idx])
+                    dn_idx -= 1
+
+        vah = max(included)
+        val = min(included)
+
+        return {
+            "vpoc": vpoc_price,
+            "vah": vah,
+            "val": val,
+            "total_volume": round(total_vol, 4),
+        }
+
+    def update_from_klines_1h(self, klines: list[dict]) -> dict:
+        """Actualiza el perfil con klines 1h (para 1M).
+
+        Args:
+            klines: Lista de dicts con high, low, close, volume, timestamp.
+                    Se esperan 720 klines (30 días).
+
+        Returns:
+            Dict con vpoc, vah, val del perfil reconstruido.
+        """
+        self._klines.clear()
+        for k in klines:
+            self._klines.append(k)
+        self._current = self._build_profile()
+        return self._current
+
+    def update_from_klines_1d(self, klines: list[dict]) -> dict:
+        """Actualiza el perfil con klines 1D (para 6M y 1Y).
+
+        Args:
+            klines: Lista de dicts con high, low, close, volume, timestamp.
+                    Se esperan 180 (6M) o 365 (1Y) klines.
+
+        Returns:
+            Dict con vpoc, vah, val del perfil reconstruido.
+        """
+        self._klines.clear()
+        for k in klines:
+            self._klines.append(k)
+        self._current = self._build_profile()
+        return self._current
+
+    def get_current(self) -> dict:
+        """Retorna el último cálculo de VPOC/VAH/VAL calculado."""
+        return self._current
+
+    def get_profile(self) -> dict:
+        """Retorna el perfil de volumen actual (para REST API, no para WebSocket)."""
+        return self._current
+
+
+# ─── NakedVPOCTracker ────────────────────────────────────────────────────────
+
+class NakedVPOCTracker:
+    """Rastrea VPOCs que el precio no ha tocado desde su formación.
+
+    Cada VPOC tiene: price, timeframe, date_formed, age_days.
+    Se limita el almacenamiento por timeframe:
+    - daily: max 30
+    - weekly: max 12
+    - monthly: max 6
+    """
+
+    _TOLERANCE_BY_TF: dict[str, float] = {
+        "4h":  0.0003,   # 0.03% → ~$27 en $90k
+        "1D":  0.0005,   # 0.05% → ~$45 en $90k
+        "1W":  0.0010,   # 0.10% → ~$90 en $90k
+        "1M":  0.0010,   # 0.10% → ~$90 en $90k
+        "6M":  0.0015,   # 0.15% → ~$135 en $90k
+        "1Y":  0.0020,   # 0.20% → ~$180 en $90k
+    }
+
+    def __init__(self) -> None:
+        self._vpocs: dict[str, list[dict]] = {
+            "daily": [],
+            "weekly": [],
+            "monthly": [],
+        }
+
+    def _get_tolerance(self, timeframe: str, vpoc_price: float) -> float:
+        """Tolerancia absoluta en USD basada en porcentaje por TF."""
+        pct = self._TOLERANCE_BY_TF.get(timeframe, 0.0005)
+        return vpoc_price * pct
+
+    def _max_for_tf(self, tf_category: str) -> int:
+        """Máximo de VPOCs almacenables por categoría."""
+        return MAX_NAKED_VPOCS.get(tf_category, 30)
+
+    def add(self, price: float, timeframe: str, date_formed: str, volume: float) -> None:
+        """Agrega un naked VPOC al tracking.
+
+        Args:
+            price: Precio del VPOC.
+            timeframe: Timeframe original (4h, 1D, 1W, 1M, 6M, 1Y).
+            date_formed: Fecha de formación ISO.
+            volume: Volumen total del perfil.
+        """
+        # Clasificar por categoría para el límite
+        if timeframe in ("4h",):
+            category = "daily"  # 4h se agrupa con daily para storage
+        elif timeframe in ("1D",):
+            category = "daily"
+        elif timeframe in ("1W",):
+            category = "weekly"
+        else:
+            category = "monthly"
+
+        vpocs = self._vpocs[category]
+        if len(vpocs) >= self._max_for_tf(category):
+            vpocs.pop(0)
+
+        vpocs.append({
+            "price": round(price, 2),
+            "timeframe": timeframe,
+            "date_formed": date_formed,
+            "volume": round(volume, 2),
+        })
+
+    def check_touched(self, current_price: float) -> tuple[list[dict], list[dict]]:
+        """Verifica y移除 VPOCs tocados.
+
+        Returns:
+            (removed, remaining_by_category) — VPOCs removidos y estado actual.
+        """
+        all_removed: list[dict] = []
+        remaining: dict[str, list[dict]] = {}
+
+        for category, vpocs in self._vpocs.items():
+            still_valid = []
+            for vpoc in vpocs:
+                tol = self._get_tolerance(vpoc["timeframe"], vpoc["price"])
+                if abs(current_price - vpoc["price"]) <= tol:
+                    all_removed.append(vpoc)
+                else:
+                    still_valid.append(vpoc)
+            remaining[category] = still_valid
+
+        self._vpocs = remaining
+        return all_removed, remaining
+
+    def get_all_by_category(self) -> dict[str, list[dict]]:
+        """Retorna todos los VPOCs por categoría."""
+        return {cat: list(vpocs) for cat, vpocs in self._vpocs.items()}
+
+    def get_all_flat(self) -> list[dict]:
+        """Retorna todos los VPOCs aplanados en una lista."""
+        result = []
+        for vpocs in self._vpocs.values():
+            result.extend(vpocs)
+        return result
+
+    def get_nearest(self, current_price: float) -> dict | None:
+        """Encuentra el naked VPOC más cercano al precio actual.
+
+        Returns:
+            Dict con price, timeframe, date_formed, distance_usd, age_days
+            o None si no hay VPOCs.
+        """
+        all_vpocs = self.get_all_flat()
+        if not all_vpocs:
+            return None
+
+        nearest = min(all_vpocs, key=lambda v: abs(current_price - v["price"]))
+        distance = abs(current_price - nearest["price"])
+
+        # Calcular age_days
+        try:
+            formed = datetime.fromisoformat(nearest["date_formed"].replace("Z", "+00:00"))
+            age_days = (datetime.now(timezone.utc) - formed).days
+        except (ValueError, TypeError):
+            age_days = 0
+
+        return {
+            "price": nearest["price"],
+            "timeframe": nearest["timeframe"],
+            "date_formed": nearest["date_formed"],
+            "distance_usd": round(distance, 2),
+            "age_days": age_days,
+        }
+
+    def check_naked_vpoc_tap(
+        self,
+        current_price: float,
+        now_s: float,
+        tap_tracker: _TapTracker,
+    ) -> dict[str, bool]:
+        """Detecta si el precio actual toca algún naked VPOC.
+
+        Returns:
+            Dict con naked_vpoc_{tf}_tap para cada timeframe de naked VPOC.
+        """
+        result: dict[str, bool] = {
+            "naked_vpoc_daily_tap": False,
+            "naked_vpoc_weekly_tap": False,
+            "naked_vpoc_monthly_tap": False,
+        }
+
+        all_vpocs = self.get_all_flat()
+        for vpoc in all_vpocs:
+            key = f"naked_{vpoc['timeframe']}"
+            if tap_tracker.check_tap(
+                key, current_price, vpoc["price"], _TAP_TOLERANCE, now_s
+            ):
+                if vpoc["timeframe"] in ("4h", "1D"):
+                    result["naked_vpoc_daily_tap"] = True
+                elif vpoc["timeframe"] == "1W":
+                    result["naked_vpoc_weekly_tap"] = True
+                else:
+                    result["naked_vpoc_monthly_tap"] = True
+
+        return result
+
+
+# ─── VolumeProfileCalculator ───────────────────────────────────────────────────
+
+class VolumeProfileCalculator:
+    """Coordinador principal del Volume Profile.
+
+    Gestiona:
+    - _VPCalculator para 4h, 1D, 1W (trades en vivo)
+    - _KlineVPCalculator para 1M, 6M, 1Y (klines históricos)
+    - NakedVPOCTracker para naked VPOCs
+    - _TapTracker para detectar taps con cooldown
+    """
+
+    def __init__(self) -> None:
+        # --- Trade-based calculators (4h, 1D, 1W) ---
+        self._trade_calcs: dict[str, _VPCalculator] = {}
+        for tf in ("4h", "1D", "1W"):
+            self._trade_calcs[tf] = _VPCalculator(tf)
+
+        # --- Kline-based calculators (1M, 6M, 1Y) ---
+        self._kline_calcs: dict[str, _KlineVPCalculator] = {
+            "1M": _KlineVPCalculator("1M", "kline_1h", max_klines=720),
+            "6M": _KlineVPCalculator("6M", "kline_1d", max_klines=180),
+            "1Y": _KlineVPCalculator("1Y", "kline_1d", max_klines=365),
+        }
+
+        # --- Naked VPOC tracker ---
+        self._naked = NakedVPOCTracker()
+
+        # --- Tap tracker ---
+        self._tap = _TapTracker()
+        # Registrar cooldowns por timeframe
+        for tf, (_, _, cooldown) in TIMEFRAMES_VP.items():
+            self._tap.register_cooldown(f"vpoc_{tf}", cooldown)
+            self._tap.register_cooldown(f"vah_{tf}", cooldown)
+            self._tap.register_cooldown(f"val_{tf}", cooldown)
+        # Cooldowns para naked VPOCs (usando el del timeframe original)
+        for tf in ("4h", "1D"):
+            self._tap.register_cooldown(f"naked_{tf}", TIMEFRAMES_VP["1D"][2])  # 180s
+        self._tap.register_cooldown("naked_1W", TIMEFRAMES_VP["1W"][2])          # 300s
+        self._tap.register_cooldown("naked_1M", TIMEFRAMES_VP["1M"][2])          # 300s
+        self._tap.register_cooldown("naked_6M", TIMEFRAMES_VP["6M"][2])          # 600s
+        self._tap.register_cooldown("naked_1Y", TIMEFRAMES_VP["1Y"][2])          # 600s
+
+        # --- Estado interno ---
+        self._current_price: float = 0.0
+        self._current_ts_ms: int = 0
+        self._bar_starts: dict[str, int] = {tf: 0 for tf in ("4h", "1D", "1W")}
+        self._week_start_ms: int = 0
+        self._month_start_ms: int = 0
+        self._kline_1h_loaded: bool = False
+        self._kline_1d_loaded: bool = False
+
+    # ─── Carga histórica (SQLite) ─────────────────────────────────────────────
+
+    def load_history(self, bar_profiles: list[dict], naked_vpocs: list[dict]) -> None:
+        """Restaura el estado desde SQLite al iniciar el backend.
+
+        Args:
+            bar_profiles: Barras cerradas cargadas de DB (para naked VPOCs).
+            naked_vpocs:  Naked VPOCs activos cargados de DB.
+        """
+        # TFs válidos para naked VPOCs (filtrar datos viejos de TFs eliminados como "1h")
+        valid_tfs = {"4h", "1D", "1W", "1M", "6M", "1Y"}
+        skipped = 0
+
+        # Restaurar naked VPOCs
+        for v in naked_vpocs:
+            tf = v.get("timeframe", "")
+            if tf not in valid_tfs:
+                skipped += 1
+                continue
+            self._naked.add(
+                price=v["price"],
+                timeframe=tf,
+                date_formed=v["date_formed"],
+                volume=v.get("volume", 0.0),
+            )
+
+        if skipped:
+            logger.info("VP: filtrados %d naked VPOCs con TF obsoleto", skipped)
+
+        logger.info(
+            "VP history restaurado: %d naked VPOCs (de %d en DB)",
+            len(naked_vpocs) - skipped, len(naked_vpocs),
+        )
+
+    # ─── Actualización con trades (trade-based TFs) ──────────────────────────
+
+    def update_trade(self, trade: dict) -> dict:
+        """Actualiza con un trade. Solo actúa sobre TFs trade-based (4h, 1D, 1W).
+
+        Returns:
+            Dict con naked_vpocs_removed, closed_bars, new_naked_vpocs
+            para persistencia en SQLite.
+        """
+        ts_ms = trade["timestamp"]
+        price = trade["price"]
+        qty = trade["quantity"]
+        is_maker = trade.get("is_buyer_maker", False)
+        self._current_price = price
+        self._current_ts_ms = ts_ms
+
+        now_s = ts_ms / 1000
+
+        # Detectar naked VPOCs tocados
+        removed, _ = self._naked.check_touched(price)
+
+        closed_bars: list[dict] = []
+        new_naked: list[dict] = []
+
+        # ── 4h ────────────────────────────────────────────────────────────────
+        closed_4h = self._update_trade_tf("4h", ts_ms, price, qty, is_maker)
+        if closed_4h:
+            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            self._naked.add(closed_4h["vpoc"], "4h", date_str, closed_4h["total_volume"])
+            closed_bars.append({
+                "tf": "4h",
+                "bar_start_ms": self._bar_starts["4h"],
+                "vpoc": closed_4h["vpoc"],
+                "vah": closed_4h["vah"],
+                "val": closed_4h["val"],
+                "total_volume": closed_4h["total_volume"],
+                "date_formed": date_str,
+            })
+            new_naked.append({
+                "price": closed_4h["vpoc"],
+                "timeframe": "4h",
+                "date_formed": date_str,
+                "volume": closed_4h["total_volume"],
+            })
+
+        # ── 1D ────────────────────────────────────────────────────────────────
+        closed_1d = self._update_trade_tf("1D", ts_ms, price, qty, is_maker)
+        if closed_1d:
+            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+            self._naked.add(closed_1d["vpoc"], "1D", date_str, closed_1d["total_volume"])
+            closed_bars.append({
+                "tf": "1D",
+                "bar_start_ms": self._bar_starts["1D"],
+                "vpoc": closed_1d["vpoc"],
+                "vah": closed_1d["vah"],
+                "val": closed_1d["val"],
+                "total_volume": closed_1d["total_volume"],
+                "date_formed": date_str,
+            })
+            new_naked.append({
+                "price": closed_1d["vpoc"],
+                "timeframe": "1D",
+                "date_formed": date_str,
+                "volume": closed_1d["total_volume"],
+            })
+
+        # ── 1W ────────────────────────────────────────────────────────────────
+        closed_1w = self._update_trade_tf("1W", ts_ms, price, qty, is_maker)
+        if closed_1w:
+            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+            self._naked.add(closed_1w["vpoc"], "1W", date_str, closed_1w["total_volume"])
+            closed_bars.append({
+                "tf": "1W",
+                "bar_start_ms": self._bar_starts["1W"],
+                "vpoc": closed_1w["vpoc"],
+                "vah": closed_1w["vah"],
+                "val": closed_1w["val"],
+                "total_volume": closed_1w["total_volume"],
+                "date_formed": date_str,
+            })
+            new_naked.append({
+                "price": closed_1w["vpoc"],
+                "timeframe": "1W",
+                "date_formed": date_str,
+                "volume": closed_1w["total_volume"],
+            })
+
+        return {
+            "naked_vpocs_removed": removed,
+            "closed_bars": closed_bars,
+            "new_naked_vpocs": new_naked,
+        }
+
+    def _update_trade_tf(
+        self,
+        tf: str,
+        ts_ms: int,
+        price: float,
+        qty: float,
+        is_maker: bool,
+    ) -> dict | None:
+        """Actualiza un timeframe específico con un trade.
+
+        Detecta cierre de barra y retorna los datos de la barra cerrada.
+        """
+        calc = self._trade_calcs[tf]
+        period_s = TIMEFRAMES_VP[tf][0]
+
+        if tf == "1W":
+            # Semanal: detectar inicio de semana (lunes 00:00 UTC)
+            if self._bar_starts[tf] == 0:
+                self._bar_starts[tf] = _period_start_ms(ts_ms, period_s)
+            if _is_new_week(ts_ms, self._bar_starts[tf]):
+                closed = calc.on_bar_close()
+                self._bar_starts[tf] = _period_start_ms(ts_ms, period_s)
+                return closed if closed else None
+        else:
+            # 4h y 1D: cálculo estándar por duración
+            ps = _period_start_ms(ts_ms, period_s)
+            if self._bar_starts[tf] == 0:
+                self._bar_starts[tf] = ps
+            if ps > self._bar_starts[tf]:
+                old_bar_start = self._bar_starts[tf]
+                closed = calc.on_bar_close()
+                self._bar_starts[tf] = ps
+                if closed:
+                    return closed
+
+        calc.add_trade(price, qty, is_maker)
+        return None
+
+    # ─── Actualización con klines (kline-based TFs) ─────────────────────────
+
+    def update_from_klines_1h(self, klines: list[dict]) -> None:
+        """Actualiza el perfil 1M (monthly) con klines 1h.
+
+        Args:
+            klines: Lista de dicts con high, low, close, volume, timestamp.
+                    Se esperan 720 klines (30 días).
+        """
+        if not klines:
+            return
+        self._kline_calcs["1M"].update_from_klines_1h(klines)
+        self._kline_1h_loaded = True
+        logger.debug("VP 1M actualizado con %d klines 1h", len(klines))
+
+    def update_from_klines_1d(self, klines: list[dict]) -> None:
+        """Actualiza los perfiles 6M y 1Y con klines 1D.
+
+        Args:
+            klines: Lista de dicts con high, low, close, volume, timestamp.
+                    Se esperan 180+ klines.
+        """
+        if not klines:
+            return
+        self._kline_calcs["6M"].update_from_klines_1d(klines[-180:] if len(klines) > 180 else klines)
+        self._kline_calcs["1Y"].update_from_klines_1d(klines[-365:] if len(klines) > 365 else klines)
+        self._kline_1d_loaded = True
+        logger.debug("VP 6M/1Y actualizado con %d klines 1D", len(klines))
+
+    def seed_trade_based(self, tf: str, klines: list[dict]) -> None:
+        """Pre-carga un perfil trade-based desde klines históricos.
+
+        Args:
+            tf: Timeframe ("4h", "1D", "1W").
+            klines: Lista de klines con high, low, close, volume.
+        """
+        if tf in self._trade_calcs:
+            self._trade_calcs[tf].seed_from_klines(klines)
+            logger.info("VP %s pre-cargado con %d klines", tf, len(klines))
+
+    # ─── Indicadores ─────────────────────────────────────────────────────────
+
+    def get_indicators(self) -> dict:
+        """Retorna todos los indicadores del Volume Profile.
+
+        Para cada TF: vpoc, vah, val, position, tap.
+        Para naked VPOCs: listas por categoría, taps y nearest.
+        """
+        result: dict = {}
+        price = self._current_price
+        now_s = self._current_ts_ms / 1000 if self._current_ts_ms else 0.0
+
+        # ── Trade-based timeframes (4h, 1D, 1W) ───────────────────────────────
+        for tf in ("4h", "1D", "1W"):
+            calc = self._trade_calcs[tf]
+            vp = calc.compute()
+            if vp:
+                result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
+                result[f"vah_{tf}"] = round(vp["vah"], 2)
+                result[f"val_{tf}"] = round(vp["val"], 2)
+
+                # Position indicators
+                result[f"vpoc_{tf}_position"] = self._position(price, vp["vpoc"])
+                result[f"vah_{tf}_position"] = self._position(price, vp["vah"])
+                result[f"val_{tf}_position"] = self._position(price, vp["val"])
+
+                # Tap indicators
+                result[f"vpoc_{tf}_tap"] = self._tap.is_active(f"vpoc_{tf}", now_s)
+                result[f"vah_{tf}_tap"] = self._tap.is_active(f"vah_{tf}", now_s)
+                result[f"val_{tf}_tap"] = self._tap.is_active(f"val_{tf}", now_s)
+
+                # Check for new taps
+                if abs(price - vp["vpoc"]) <= _TAP_TOLERANCE:
+                    self._tap.check_tap(f"vpoc_{tf}", price, vp["vpoc"], _TAP_TOLERANCE, now_s)
+                if abs(price - vp["vah"]) <= _TAP_TOLERANCE:
+                    self._tap.check_tap(f"vah_{tf}", price, vp["vah"], _TAP_TOLERANCE, now_s)
+                if abs(price - vp["val"]) <= _TAP_TOLERANCE:
+                    self._tap.check_tap(f"val_{tf}", price, vp["val"], _TAP_TOLERANCE, now_s)
+
+        # ── Kline-based timeframes (1M, 6M, 1Y) ────────────────────────────────
+        for tf in ("1M", "6M", "1Y"):
+            calc = self._kline_calcs[tf]
+            vp = calc.get_current()
+            if vp:
+                result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
+                result[f"vah_{tf}"] = round(vp["vah"], 2)
+                result[f"val_{tf}"] = round(vp["val"], 2)
+
+                # Position indicators
+                result[f"vpoc_{tf}_position"] = self._position(price, vp["vpoc"])
+                result[f"vah_{tf}_position"] = self._position(price, vp["vah"])
+                result[f"val_{tf}_position"] = self._position(price, vp["val"])
+
+                # Tap indicators
+                result[f"vpoc_{tf}_tap"] = self._tap.is_active(f"vpoc_{tf}", now_s)
+                result[f"vah_{tf}_tap"] = self._tap.is_active(f"vah_{tf}", now_s)
+                result[f"val_{tf}_tap"] = self._tap.is_active(f"val_{tf}", now_s)
+
+        # ── Naked VPOCs ───────────────────────────────────────────────────────
+        naked_by_cat = self._naked.get_all_by_category()
+        result["naked_vpocs_daily"] = [
+            {**v, "age_days": self._calc_age_days(v["date_formed"])}
+            for v in naked_by_cat.get("daily", [])
+        ]
+        result["naked_vpocs_weekly"] = [
+            {**v, "age_days": self._calc_age_days(v["date_formed"])}
+            for v in naked_by_cat.get("weekly", [])
+        ]
+        result["naked_vpocs_monthly"] = [
+            {**v, "age_days": self._calc_age_days(v["date_formed"])}
+            for v in naked_by_cat.get("monthly", [])
+        ]
+
+        # Naked VPOC taps
+        naked_taps = self._naked.check_naked_vpoc_tap(price, now_s, self._tap)
+        result.update(naked_taps)
+
+        # Nearest naked VPOC
+        nearest = self._naked.get_nearest(price)
+        result["naked_vpoc_nearest"] = nearest
+
+        return result
+
+    def _position(self, price: float, level: float) -> str | None:
+        """Determina si el precio está ARRIBA o ABAJO de un nivel.
+
+        Returns:
+            "ABOVE" si price > level,
+            "BELOW" si price < level,
+            None si price == level o price es 0.
+        """
+        if price == 0 or level == 0:
+            return None
+        if price > level:
+            return "ABOVE"
+        if price < level:
+            return "BELOW"
+        return None
+
+    def _calc_age_days(self, date_formed: str) -> int:
+        """Calcula la edad en días desde la fecha de formación."""
+        try:
+            formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
+            return (datetime.now(timezone.utc) - formed).days
+        except (ValueError, TypeError):
+            return 0
+
+    # ─── Breakout detection helpers ─────────────────────────────────────────
+
+    def detect_breakout(self, price: float, tf: str) -> str | None:
+        """Detecta si el precio rompió por encima o debajo del VAH/VAL.
+
+        Args:
+            price: Precio actual.
+            tf: Timeframe a evaluar (4h, 1D, 1W, 1M, 6M, 1Y).
+
+        Returns:
+            "BULLISH" si price > vah,
+            "BEARISH" si price < val,
+            None si está dentro del value area.
+        """
+        if tf in self._trade_calcs:
+            vp = self._trade_calcs[tf].compute()
+        elif tf in self._kline_calcs:
+            vp = self._kline_calcs[tf].get_current()
+        else:
+            return None
+
+        if not vp:
+            return None
+
+        if price > vp["vah"]:
+            return "BULLISH"
+        if price < vp["val"]:
+            return "BEARISH"
+        return None
+
+    def get_vp_levels(self, tf: str) -> dict:
+        """Retorna los niveles VPOC/VAH/VAL para un TF dado.
+
+        Útil para el Signal Engine como referencia de entrada/salida.
+        """
+        if tf in self._trade_calcs:
+            vp = self._trade_calcs[tf].compute()
+        elif tf in self._kline_calcs:
+            vp = self._kline_calcs[tf].get_current()
+        else:
+            return {}
+
+        if not vp:
+            return {}
+
+        return {
+            "vpoc": vp.get("vpoc"),
+            "vah": vp.get("vah"),
+            "val": vp.get("val"),
+        }

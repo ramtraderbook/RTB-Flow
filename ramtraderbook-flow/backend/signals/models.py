@@ -1,0 +1,173 @@
+"""Dataclasses para Signal, Strategy, Evaluation."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, List, Dict, Any
+from enum import Enum
+from datetime import datetime
+
+
+class SignalType(Enum):
+    LONG = "LONG"
+    SHORT = "SHORT"
+    CLOSE_LONG = "CLOSE_LONG"
+    CLOSE_SHORT = "CLOSE_SHORT"
+    HOLD = "HOLD"
+
+
+class MarketMode(Enum):
+    TRENDING_BULLISH = "TRENDING_BULLISH"
+    TRENDING_BEARISH = "TRENDING_BEARISH"
+    RANGE = "RANGE"
+    TRANSITION = "TRANSITION"
+
+
+@dataclass
+class SignalCondition:
+    """Una condición individual de una estrategia."""
+    module: str
+    indicator: str
+    operator: str
+    value: Any
+    description: str
+    timeframe: Optional[str] = None
+
+
+@dataclass
+class OptionalConditionsConfig:
+    """Configuración del bloque de condiciones opcionales."""
+    min_required: int = 1
+    conditions: List[SignalCondition] = field(default_factory=list)
+
+
+@dataclass
+class StopLossConfig:
+    type: str
+    value: float
+    indicator: Optional[str] = None
+    module: Optional[str] = None
+    offset_pct: float = 0.1
+
+
+@dataclass
+class TakeProfitConfig:
+    type: str
+    value: float
+    indicator: Optional[str] = None
+    module: Optional[str] = None
+
+
+@dataclass
+class PositionSizeConfig:
+    """Position sizing basado en convergencia de indicadores."""
+    base_pct: float = 1.0           # Tamaño base como % del capital
+    per_extra_optional: float = 0.25 # +% por cada condición opcional extra cumplida
+    max_pct: float = 2.5            # Tope máximo
+
+
+@dataclass
+class ExitCondition:
+    module: str
+    indicator: str
+    operator: str
+    value: Any
+    description: str
+    timeframe: Optional[str] = None
+
+
+@dataclass
+class ExitConfig:
+    """Configuración de mecanismos de salida para una estrategia.
+
+    Sección exit_config del YAML. No duplica StopLossConfig ni TakeProfitConfig
+    — los niveles de precio (SL, TP1, TP2) se leen del Signal emitido por el motor.
+    """
+
+    # ── Trailing stop ─────────────────────────────────────────────────────────
+    trailing_enabled: bool = False
+    trailing_type: str = "structure"        # structure | percentage | breakeven
+    trailing_activation_rr: float = 1.0    # Activar tras N × R de ganancia
+    trailing_pct: float = 0.3              # Para trailing_type="percentage": % fijo
+    trailing_use_vpoc: bool = True
+    trailing_use_swing: bool = True
+    trailing_offset_pct: float = 0.05      # Offset de seguridad bajo nivel estructura
+
+    # ── Partial exits ─────────────────────────────────────────────────────────
+    tp1_close_pct: float = 50.0            # % de posición a cerrar en TP1
+
+    # ── Invalidación de contexto ──────────────────────────────────────────────
+    exit_on_context_invalidation: bool = True
+
+    # ── Time-based ────────────────────────────────────────────────────────────
+    max_hold_seconds: int = 0              # 0 = sin límite
+
+    # ── Agotamiento de tape ───────────────────────────────────────────────────
+    exit_on_exhaustion: bool = False
+
+
+@dataclass
+class Strategy:
+    """Una estrategia de trading completa."""
+    name: str
+    version: str
+    description: str
+    direction: str
+    enabled: bool = True
+    required_conditions: List[SignalCondition] = field(default_factory=list)
+    optional_conditions: Optional[OptionalConditionsConfig] = None
+    exit_conditions: List[ExitCondition] = field(default_factory=list)
+    stop_loss: Optional[StopLossConfig] = None
+    take_profit: Optional[TakeProfitConfig] = None
+    take_profit_2: Optional[TakeProfitConfig] = None
+    position_size: PositionSizeConfig = field(default_factory=PositionSizeConfig)
+    allowed_market_modes: List[str] = field(default_factory=lambda: [
+        "TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"
+    ])
+    cooldown_seconds: int = 300
+    max_daily_trades: int = 10
+    primary_timeframe: str = "5m"
+    tags: List[str] = field(default_factory=list)
+    exit_config: Optional[ExitConfig] = None
+
+
+@dataclass
+class EvaluationResult:
+    """Resultado de evaluar una estrategia en un momento dado."""
+    strategy_name: str
+    timestamp: float
+    conditions_total: int
+    conditions_passed: int
+    all_conditions_met: bool
+    required_met: Dict[str, bool] = field(default_factory=dict)
+    optional_met: Dict[str, bool] = field(default_factory=dict)
+    optional_passed: int = 0
+    optional_required: int = 1
+    convergence_score: int = 0
+    market_mode: str = ""
+    market_mode_allows: bool = True
+    signal: str = "HOLD"
+    reason: str = ""
+    entry_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    take_profit_price: Optional[float] = None
+    take_profit_2_price: Optional[float] = None
+    position_size_pct: Optional[float] = None
+    risk_reward_ratio: Optional[float] = None
+
+
+@dataclass
+class Signal:
+    """Señal de trading emitida por el motor."""
+    type: SignalType
+    strategy_name: str
+    timestamp: float
+    price: float
+    convergence_score: int = 0
+    market_mode: str = ""
+    evaluation: Optional[EvaluationResult] = None
+    entry_price: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+    take_profit_2: Optional[float] = None
+    position_size_pct: Optional[float] = None
+    risk_reward: Optional[float] = None

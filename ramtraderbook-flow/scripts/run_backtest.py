@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""CLI para ejecutar backtests de RTB-Flow v1.0.
+
+Uso básico:
+    python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01
+    python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-02-01 --mode precise
+    python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-01-31 --capital 1000 --leverage 10
+"""
+
+import argparse
+import asyncio
+import os
+import sys
+
+# Añadir raíz del proyecto al path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from backend.backtest.config import BacktestConfig
+from backend.backtest.replay import BacktestReplay
+from backend.backtest.data_loader import DataLoader
+from backend.backtest.report import ReportGenerator
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="RTB-Flow v1.0 — Backtesting Engine",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Ejemplos:
+  # Backtest rápido (klines 1m)
+  python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01
+
+  # Backtest preciso (tick-by-tick)
+  python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-01-31 --mode precise
+
+  # Con capital y leverage personalizados
+  python scripts/run_backtest.py --strategy absorption_fade_long --from 2025-02-01 --to 2025-02-28 --capital 1000 --leverage 10
+
+  # Ver datos disponibles
+  python scripts/run_backtest.py --info
+        """,
+    )
+
+    parser.add_argument(
+        "--strategy",
+        default="all",
+        help='Nombre de la estrategia YAML (sin .yml) o "all" para todas. Default: all',
+    )
+    parser.add_argument(
+        "--from", dest="date_from", default="2025-01-01",
+        help="Fecha inicio YYYY-MM-DD. Default: 2025-01-01",
+    )
+    parser.add_argument(
+        "--to", dest="date_to", default="2025-03-01",
+        help="Fecha fin YYYY-MM-DD. Default: 2025-03-01",
+    )
+    parser.add_argument(
+        "--mode", choices=["fast", "precise"], default="fast",
+        help='Modo de datos: fast=klines_1m, precise=aggTrades. Default: fast',
+    )
+    parser.add_argument(
+        "--capital", type=float, default=500.0,
+        help="Capital inicial en USDT. Default: 500",
+    )
+    parser.add_argument(
+        "--leverage", type=int, default=5,
+        help="Apalancamiento. Default: 5",
+    )
+    parser.add_argument(
+        "--symbol", default="btcusdt",
+        help="Símbolo en minúsculas. Default: btcusdt",
+    )
+    parser.add_argument(
+        "--data-dir", default="data",
+        help="Directorio de datos históricos. Default: data",
+    )
+    parser.add_argument(
+        "--output-dir", default="results",
+        help="Directorio de salida de reportes. Default: results",
+    )
+    parser.add_argument(
+        "--slippage", type=float, default=0.01,
+        help="Slippage en porcentaje. Default: 0.01%%",
+    )
+    parser.add_argument(
+        "--no-save-trades", action="store_true",
+        help="No guardar trades.csv en el reporte",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true",
+        help="Silenciar logs de progreso",
+    )
+    parser.add_argument(
+        "--info", action="store_true",
+        help="Mostrar datos disponibles y salir",
+    )
+    parser.add_argument(
+        "--no-db", action="store_true",
+        help="No persistir resultados en SQLite (por defecto sí se guarda)",
+    )
+
+    return parser.parse_args()
+
+
+def show_data_info(data_dir: str, symbol: str) -> None:
+    """Muestra rangos de datos disponibles."""
+    loader = DataLoader(data_dir)
+    ranges = loader.get_available_ranges(symbol)
+
+    print(f"\n{'='*50}")
+    print(f"Datos disponibles para {symbol.upper()}")
+    print(f"{'='*50}")
+    for mode, info in ranges.items():
+        if info["days"] > 0:
+            print(f"  {mode:10s} {info['from']} → {info['to']}  ({info['days']} días, {info['size_mb']:.1f} MB)")
+        else:
+            print(f"  {mode:10s} Sin datos")
+    print()
+
+
+async def run_backtest(args) -> None:
+    import logging
+
+    level = logging.WARNING if args.quiet else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    # Resolver directorio de estrategias
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_dir = os.path.dirname(script_dir)
+    strategies_dir = os.path.join(project_dir, "backend", "signals", "strategies")
+
+    # Si se especificó una estrategia concreta, verificar que existe
+    if args.strategy != "all":
+        strategy_path = os.path.join(strategies_dir, f"{args.strategy}.yml")
+        if not os.path.exists(strategy_path):
+            strategy_path2 = os.path.join(strategies_dir, f"{args.strategy}.yaml")
+            if not os.path.exists(strategy_path2):
+                print(f"Error: Estrategia '{args.strategy}' no encontrada en {strategies_dir}")
+                available = [
+                    f.replace(".yml", "").replace(".yaml", "")
+                    for f in os.listdir(strategies_dir)
+                    if f.endswith((".yml", ".yaml"))
+                ]
+                print(f"Disponibles: {available}")
+                sys.exit(1)
+
+    # Construir configuración
+    config = BacktestConfig(
+        strategy_file=strategies_dir,
+        strategy_name=None if args.strategy == "all" else args.strategy,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        mode=args.mode,
+        initial_capital=args.capital,
+        leverage=args.leverage,
+        symbol=args.symbol,
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        slippage_pct=args.slippage,
+        save_trades=not args.no_save_trades,
+        verbose=not args.quiet,
+    )
+
+    # DB (por defecto activo, usar --no-db para deshabilitar)
+    db = None
+    if not args.no_db:
+        from backend.storage.database import Database
+        db = Database()
+        await db.connect()
+
+    try:
+        replay = BacktestReplay()
+        result = await replay.run(config, strategies_dir, db=db)
+
+        print(f"\nReporte guardado en: {result['report_dir']}")
+        if result.get("run_id"):
+            print(f"Run ID en DB: {result['run_id']}")
+
+        m = result["metrics"]
+        print(f"\nResumen rápido:")
+        print(f"  Trades:       {m['total_trades']}")
+        print(f"  Win Rate:     {m['win_rate']:.1f}%")
+        print(f"  Profit Factor:{m['profit_factor']:.2f}")
+        print(f"  PnL:          ${m['total_pnl']:+.2f} ({m['total_pnl_pct']:+.1f}%)")
+        print(f"  Max Drawdown: {m['max_drawdown_pct']:.1f}%")
+        print(f"  Sharpe:       {m['sharpe_ratio']:.2f}")
+
+    finally:
+        if db:
+            await db.close()
+
+
+def main():
+    args = parse_args()
+
+    if args.info:
+        show_data_info(args.data_dir, args.symbol)
+        return
+
+    asyncio.run(run_backtest(args))
+
+
+if __name__ == "__main__":
+    main()

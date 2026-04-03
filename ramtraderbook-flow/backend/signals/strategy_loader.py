@@ -1,0 +1,220 @@
+"""Carga estrategias desde archivos YAML."""
+from __future__ import annotations
+
+import os
+from typing import Dict, List
+
+import yaml
+
+from backend.signals.models import (
+    ExitCondition,
+    ExitConfig,
+    OptionalConditionsConfig,
+    PositionSizeConfig,
+    SignalCondition,
+    StopLossConfig,
+    Strategy,
+    TakeProfitConfig,
+)
+from backend.utils.logger import get_logger
+
+logger = get_logger("signals.strategy_loader")
+
+
+def load_strategies(strategies_dir: str) -> Dict[str, Strategy]:
+    """Carga todas las estrategias .yaml de un directorio."""
+    strategies: Dict[str, Strategy] = {}
+
+    if not os.path.isdir(strategies_dir):
+        logger.warning("Directorio de estrategias no encontrado: %s", strategies_dir)
+        return strategies
+
+    for filename in os.listdir(strategies_dir):
+        if not filename.endswith(".yaml") and not filename.endswith(".yml"):
+            continue
+        filepath = os.path.join(strategies_dir, filename)
+        try:
+            strategy = _load_from_file(filepath)
+            if strategy:
+                strategies[strategy.name] = strategy
+                logger.info("Estrategia cargada: %s", strategy.name)
+        except Exception as exc:
+            logger.error("Error al cargar estrategia %s: %s", filename, exc)
+
+    return strategies
+
+
+def _load_condition(c: dict) -> SignalCondition:
+    """Parsea una condición individual de señal."""
+    return SignalCondition(
+        module=c["module"],
+        indicator=c["indicator"],
+        operator=c["operator"],
+        value=c["value"],
+        description=c["description"],
+        timeframe=c.get("timeframe"),
+    )
+
+
+def _load_from_file(filepath: str) -> Strategy | None:
+    """Parsea un archivo YAML en un objeto Strategy."""
+    with open(filepath, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    if not data:
+        return None
+
+    strategy_name = data.get("name", filepath)
+
+    # ── Parsear required_conditions ───────────────────────────────────────────
+    # Nuevo formato: required_conditions
+    # Backward compat: entry_conditions → treated as required_conditions
+    raw_required = data.get("required_conditions")
+    if raw_required is None:
+        #Backward compat: entry_conditions → required_conditions
+        raw_required = data.get("entry_conditions", [])
+
+    required_conditions: List[SignalCondition] = []
+    for c in raw_required:
+        required_conditions.append(_load_condition(c))
+
+    # ── Parsear optional_conditions ───────────────────────────────────────────
+    optional_conditions: Optional[OptionalConditionsConfig] = None
+    raw_optional = data.get("optional_conditions")
+    if raw_optional is not None:
+        min_required = raw_optional.get("min_required", 1)
+        conditions = [_load_condition(c) for c in raw_optional.get("conditions", [])]
+        optional_conditions = OptionalConditionsConfig(
+            min_required=min_required,
+            conditions=conditions,
+        )
+
+    # ── Parsear exit_conditions ───────────────────────────────────────────────
+    exit_conditions = [
+        ExitCondition(
+            module=c["module"],
+            indicator=c["indicator"],
+            operator=c["operator"],
+            value=c["value"],
+            description=c["description"],
+            timeframe=c.get("timeframe"),
+        )
+        for c in data.get("exit_conditions", [])
+    ]
+
+    # ── Parsear stop_loss ─────────────────────────────────────────────────────
+    stop_loss = None
+    if sl := data.get("stop_loss"):
+        stop_loss = StopLossConfig(
+            type=sl["type"],
+            value=sl.get("value", 0.5),
+            indicator=sl.get("indicator"),
+            module=sl.get("module"),
+            offset_pct=sl.get("offset_pct", 0.1),
+        )
+
+    # ── Parsear take_profit ───────────────────────────────────────────────────
+    take_profit = None
+    if tp := data.get("take_profit"):
+        take_profit = TakeProfitConfig(
+            type=tp["type"],
+            value=tp.get("value", 2.0),
+            indicator=tp.get("indicator"),
+            module=tp.get("module"),
+        )
+
+    # ── Parsear take_profit_2 ─────────────────────────────────────────────────
+    take_profit_2 = None
+    if tp2 := data.get("take_profit_2"):
+        take_profit_2 = TakeProfitConfig(
+            type=tp2["type"],
+            value=tp2.get("value", 3.0),
+            indicator=tp2.get("indicator"),
+            module=tp2.get("module"),
+        )
+
+    # ── Parsear position_size ─────────────────────────────────────────────────
+    ps_data = data.get("position_size", {})
+    
+    # Nuevo formato: base_pct, per_extra_optional, max_pct
+    # Backward compat: cs_1..cs_5 → convertir a formato nuevo
+    if "base_pct" in ps_data or "per_extra_optional" in ps_data or "max_pct" in ps_data:
+        position_size = PositionSizeConfig(
+            base_pct=ps_data.get("base_pct", 1.0),
+            per_extra_optional=ps_data.get("per_extra_optional", 0.25),
+            max_pct=ps_data.get("max_pct", 2.5),
+        )
+    else:
+        # Backward compat: curva cs_1..cs_5 → formato nuevo
+        # Promedio de la curva: (0.5 + 0.5 + 1.0 + 1.5 + 2.0) / 5 = 1.1 ≈ 1.0
+        position_size = PositionSizeConfig(
+            base_pct=1.0,
+            per_extra_optional=0.25,
+            max_pct=2.5,
+        )
+
+    # ── Parsear exit_config ───────────────────────────────────────────────────
+    exit_config = _parse_exit_config(data, strategy_name)
+
+    return Strategy(
+        name=strategy_name,
+        version=str(data.get("version", "2.0")),
+        description=data.get("description", ""),
+        direction=data["direction"],
+        enabled=data.get("enabled", True),
+        required_conditions=required_conditions,
+        optional_conditions=optional_conditions,
+        exit_conditions=exit_conditions,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        take_profit_2=take_profit_2,
+        position_size=position_size,
+        allowed_market_modes=data.get(
+            "allowed_market_modes",
+            ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"],
+        ),
+        cooldown_seconds=data.get("cooldown_seconds", 300),
+        max_daily_trades=data.get("max_daily_trades", 10),
+        primary_timeframe=data.get("primary_timeframe", "5m"),
+        tags=data.get("tags", []),
+        exit_config=exit_config,
+    )
+
+
+def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:
+    """Parsea la sección exit_config del YAML en un ExitConfig.
+
+    Si la sección no existe, retorna ExitConfig() con defaults (backward compat).
+    """
+    ec = data.get("exit_config") or {}
+    trailing = ec.get("trailing") or {}
+
+    activation_rr = float(trailing.get("activation_rr", 1.0))
+    if activation_rr <= 0:
+        logger.warning("[%s] trailing.activation_rr debe ser > 0, usando 1.0", strategy_name)
+        activation_rr = 1.0
+
+    tp1_close_pct = float(ec.get("tp1_close_pct", 50.0))
+    tp1_close_pct = max(0.0, min(100.0, tp1_close_pct))
+
+    max_hold = int(ec.get("max_hold_seconds", 0))
+    if max_hold < 0:
+        logger.warning("[%s] max_hold_seconds no puede ser negativo, usando 0", strategy_name)
+        max_hold = 0
+
+    # Backward compat: contrary_exit en YAML → ignored (campo removido)
+    # No hacer nada con él, solo ignorarlo si existe
+
+    return ExitConfig(
+        trailing_enabled=bool(trailing.get("enabled", False)),
+        trailing_type=str(trailing.get("type", "structure")),
+        trailing_activation_rr=activation_rr,
+        trailing_pct=float(trailing.get("pct", 0.3)),
+        trailing_use_vpoc=bool(trailing.get("use_vpoc", True)),
+        trailing_use_swing=bool(trailing.get("use_swing", True)),
+        trailing_offset_pct=float(trailing.get("offset_pct", 0.05)),
+        tp1_close_pct=tp1_close_pct,
+        exit_on_context_invalidation=bool(ec.get("context_invalidation", True)),
+        max_hold_seconds=max_hold,
+        exit_on_exhaustion=bool(ec.get("exit_on_exhaustion", False)),
+    )

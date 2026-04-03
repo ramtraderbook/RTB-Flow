@@ -1,0 +1,107 @@
+name: "momentum_absorption_short"
+version: "2.0"
+description: >
+  Flujo agresivo vendedor con absorción compradora confirmada en 5m.
+  Contexto 4H bajista. Módulo 3.2 como P2/P3 — válido en fast/precise.
+direction: "SHORT"
+enabled: true
+primary_timeframe: "5m"
+tags:
+  - momentum
+  - absorption
+  - scalping
+
+cooldown_seconds: 300
+max_daily_trades: 8
+
+allowed_market_modes:
+  - TRENDING_BEARISH
+  - RANGE
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "delta_ratio_24bars"
+    timeframe: "4h"
+    operator: "<"
+    value: 0
+    description: "delta_ratio_24bars_negativo_4h"
+
+  - module: "orderflow"
+    indicator: "oi_alignment"
+    timeframe: "4h"
+    operator: "=="
+    value: "BEARISH"
+    description: "oi_alineado_bajista_4h"
+
+  - module: "orderflow"
+    indicator: "absorption_buy_cluster"
+    timeframe: "5m"
+    operator: "=="
+    value: true
+    description: "absorcion_compradora_cluster_5m"
+
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "delta_actual_negativo_5m"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # 3.2 como P2 — en fast/precise retorna True (permisivo, no distorsiona)
+    - module: "depth"
+      indicator: "dom_imbalance_pct"
+      operator: "<="
+      value: -20
+      description: "dom_imbalance_vendedor"
+
+    - module: "depth"
+      indicator: "sat_on_offer"
+      operator: "=="
+      value: true
+      description: "sat_on_offer_activo"
+
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: false
+      description: "precio_bajo_vwap_sesion"
+
+exit_conditions:
+  # Invalidación estructural real: cascada de liquidaciones en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.65
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.5
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 2.5
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.0
+    use_vpoc: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 2400
+  exit_on_exhaustion: false

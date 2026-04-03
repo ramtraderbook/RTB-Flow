@@ -1,0 +1,120 @@
+name: "Momentum_OrderFlow_Long"
+version: "2.0"
+description: "Long cuando hay momentum alcista confirmado por Order Flow Level 2"
+direction: "LONG"
+enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "delta_accum_24bars"
+    timeframe: "4h"
+    operator: ">"
+    value: 0
+    description: "Delta acum 24 barras 4H positivo"
+
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "4h"
+    operator: ">"
+    value: 0
+    description: "Delta 4H actual positivo"
+
+  - module: "orderflow"
+    indicator: "absorption_sell_cluster"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "Absorción vendedora cluster >=2 huellas en 4H"
+
+  - module: "depth"
+    indicator: "dom_imbalance_pct"
+    operator: ">"
+    value: 40
+    description: "DOM imbalance extremo alcista (>40)"
+
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: ">"
+    value: 100
+    description: "Delta spike comprador en 5m (>100 BTC)"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "Precio sobre VWAP de sesión (contexto fino)"
+
+    - module: "depth"
+      indicator: "sat_on_bid"
+      operator: "=="
+      value: true
+      description: "Sat on bid (comprador pasivo visible)"
+
+exit_conditions:
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "Delta 5m se vuelve negativo"
+
+  - module: "depth"
+    indicator: "sat_on_bid"
+    operator: "=="
+    value: false
+    description: "Sat on bid desaparece"
+
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "Cascada de liquidaciones activa"
+
+stop_loss:
+  type: "below_indicator"
+  module: "depth"
+  indicator: "nearest_bid_wall"
+  value: 0.1
+  offset_pct: 0.1
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 3.0
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.0
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - momentum
+  - orderflow
+  - level2

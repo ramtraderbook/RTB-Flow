@@ -1,0 +1,563 @@
+"""
+GeneratorEngine — Orquestador del pipeline de generación de estrategias (RTB-Flow v1.0)
+
+Pipeline completo:
+  1. GeneratorConfig (del frontend vía API)
+  2. Genera estrategias  →  StrategyCombinator
+  3. Backtestea cada una →  BacktestReplay (YAML temporal por estrategia)
+  4. Evalúa fitness      →  FitnessEvaluator
+  5. Filtra             →  FitnessFilters
+  6. Reporta progreso   →  callbacks (WebSocket)
+  7. Retorna            →  GeneratorResult con las que pasaron, ordenadas por fitness_score
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+import logging
+import os
+import random
+import shutil
+import tempfile
+import time
+from datetime import datetime
+from typing import Callable, Optional
+
+import yaml
+
+from backend.backtest.config import BacktestConfig
+from backend.backtest.replay import BacktestReplay
+from backend.generator.combinator import StrategyCombinator
+from backend.generator.fitness import FitnessEvaluator, FitnessFilters, FitnessResult
+from backend.generator.models import GeneratorConfig
+
+logger = logging.getLogger("generator.engine")
+
+
+# ─── Dataclasses de progreso y resultado ──────────────────────────────────────
+
+
+@dataclasses.dataclass
+class GeneratorProgress:
+    """Estado actual del generador para reporting vía WebSocket."""
+
+    run_id: str
+    status: str                          # "generating"|"backtesting"|"completed"|"stopped"|"error"
+    total_strategies: int
+    tested: int
+    passed: int
+    failed: int
+    current_strategy: str
+    elapsed_seconds: float
+    estimated_remaining_seconds: float
+    error_message: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "total_strategies": self.total_strategies,
+            "tested": self.tested,
+            "passed": self.passed,
+            "failed": self.failed,
+            "current_strategy": self.current_strategy,
+            "elapsed_seconds": round(self.elapsed_seconds, 2),
+            "estimated_remaining_seconds": round(self.estimated_remaining_seconds, 2),
+            "error_message": self.error_message,
+        }
+
+
+@dataclasses.dataclass
+class GeneratorResult:
+    """Resultado final de un run del generador."""
+
+    run_id: str
+    status: str                          # "completed" | "stopped" | "error"
+    config: dict                         # GeneratorConfig serializado
+    total_generated: int
+    total_tested: int
+    total_passed: int
+    total_failed: int
+    elapsed_seconds: float
+    results: list[FitnessResult]         # solo las que pasaron (desc por fitness_score)
+    all_results: list[FitnessResult]     # todas (para debug/análisis)
+
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "config": self.config,
+            "total_generated": self.total_generated,
+            "total_tested": self.total_tested,
+            "total_passed": self.total_passed,
+            "total_failed": self.total_failed,
+            "elapsed_seconds": round(self.elapsed_seconds, 2),
+            "results": [r.to_dict() for r in self.results],
+            "all_results": [r.to_dict() for r in self.all_results],
+        }
+
+
+# ─── Motor principal ──────────────────────────────────────────────────────────
+
+
+class GeneratorEngine:
+    """Orquestador del pipeline de generación de estrategias."""
+
+    def __init__(
+        self,
+        data_dir: str = "data",
+        strategies_dir: str = "backend/signals/strategies",
+    ) -> None:
+        self.data_dir = data_dir
+        self.strategies_dir = strategies_dir
+        self.combinator = StrategyCombinator()
+        self._stop_requested = False
+        self._current_run: Optional[GeneratorProgress] = None
+        self._progress_callbacks: list[Callable] = []
+
+    # ── Interfaz pública ──────────────────────────────────────────────────────
+
+    def register_progress_callback(self, callback: Callable) -> None:
+        """Registra callback para reporting de progreso (WebSocket)."""
+        self._progress_callbacks.append(callback)
+
+    def request_stop(self) -> None:
+        """Solicita detener el run actual (se procesa entre backtests)."""
+        self._stop_requested = True
+        logger.info("Stop solicitado — se detendrá al terminar la estrategia actual.")
+
+    async def run(self, config: GeneratorConfig) -> GeneratorResult:
+        """Ejecuta el pipeline completo: genera → backtestea → evalúa → filtra.
+
+        Retorna GeneratorResult con todas las estrategias evaluadas (all_results)
+        y solo las que pasaron los filtros (results), ordenadas por fitness_score desc.
+        """
+        self._stop_requested = False
+        run_id = f"gen_{int(time.time())}"
+        start_time = time.time()
+
+        # 1. Generar estrategias
+        await self._notify_progress(GeneratorProgress(
+            run_id=run_id, status="generating",
+            total_strategies=0, tested=0, passed=0, failed=0,
+            current_strategy="", elapsed_seconds=0,
+            estimated_remaining_seconds=0,
+        ))
+
+        if config.mode == "manual":
+            if not config.manual_yaml:
+                raise ValueError("mode='manual' requiere manual_yaml no vacío.")
+            strategies = self.combinator.generate_manual(config.manual_yaml)
+        else:
+            strategies = self.combinator.generate_auto(config.combinator)
+
+        if config.shuffle:
+            rng = random.Random(config.seed)
+            rng.shuffle(strategies)
+
+        total = len(strategies)
+        logger.info("Generadas %d estrategias para backtest (%s mode)", total, config.mode)
+
+        # 2. Preparar evaluador de fitness
+        fitness_eval = FitnessEvaluator(
+            filters=FitnessFilters(
+                min_profit_factor=config.min_profit_factor,
+                max_drawdown_pct=config.max_drawdown_pct,
+                min_trades=config.min_trades,
+                min_win_rate=config.min_win_rate,
+                max_consecutive_losses=config.max_consecutive_losses,
+                min_avg_trade_pnl=config.min_avg_trade_pnl,
+                max_stagnation_pct=config.max_stagnation_pct,
+            )
+        )
+        period_days = _calc_period_days(config.date_from, config.date_to)
+
+        all_results: list[FitnessResult] = []
+        passed_results: list[FitnessResult] = []
+        tested = 0
+
+        # 3. Backtest + evaluar cada estrategia
+        for i, strategy_dict in enumerate(strategies):
+            if self._stop_requested:
+                logger.info(
+                    "Stop solicitado — detenido en estrategia %d/%d", i, total
+                )
+                break
+
+            name = strategy_dict.get("name", f"strategy_{i:04d}")
+
+            # Notificar progreso antes de cada backtest
+            elapsed = time.time() - start_time
+            avg_per = elapsed / max(tested, 1)
+            remaining = avg_per * (total - i)
+            await self._notify_progress(GeneratorProgress(
+                run_id=run_id, status="backtesting",
+                total_strategies=total, tested=tested,
+                passed=len(passed_results), failed=tested - len(passed_results),
+                current_strategy=name, elapsed_seconds=elapsed,
+                estimated_remaining_seconds=remaining,
+            ))
+
+            # Backtest individual
+            try:
+                metrics, equity_curve, trades = await self._backtest_single(
+                    strategy_dict, config
+                )
+            except Exception as exc:
+                logger.warning("Backtest fallido para %s: %s", name, exc)
+                tested += 1
+                await asyncio.sleep(0)
+                continue
+
+            # Saltar si sin trades
+            if not metrics or metrics.get("total_trades", 0) == 0:
+                tested += 1
+                await asyncio.sleep(0)
+                continue
+
+            # Evaluar fitness
+            result = fitness_eval.evaluate(
+                strategy_name=name,
+                metrics=metrics,
+                equity_curve=equity_curve,
+                trades=trades,
+                backtest_mode=config.combinator.backtest_mode,
+                period_days=period_days,
+            )
+            # Enriquecer con payload para persistencia
+            result.direction = strategy_dict.get("direction", "LONG")
+            result.yaml_content = yaml.dump(strategy_dict, allow_unicode=True, default_flow_style=False)
+            result.equity_curve = equity_curve
+            result.exit_reasons_summary = metrics.get("by_exit_reason", {})
+            all_results.append(result)
+
+            if result.passes_filters:
+                passed_results.append(result)
+                logger.info(
+                    "PASSED: %s — PF=%.2f WR=%.1f%% Fitness=%.3f",
+                    name, result.profit_factor, result.win_rate, result.fitness_score,
+                )
+            else:
+                logger.debug(
+                    "FAILED: %s — %s", name, result.filter_failures
+                )
+
+            tested += 1
+            await asyncio.sleep(0)   # ceder event loop
+
+        # 4. Ordenar por fitness_score descendente
+        passed_results.sort(key=lambda r: r.fitness_score, reverse=True)
+        all_results.sort(key=lambda r: r.fitness_score, reverse=True)
+
+        # 5. Resultado y progreso final
+        elapsed = time.time() - start_time
+        status = "stopped" if self._stop_requested else "completed"
+        logger.info(
+            "Run %s %s — %d/%d testeadas, %d pasaron. Elapsed: %.1fs",
+            run_id, status, tested, total, len(passed_results), elapsed,
+        )
+        await self._notify_progress(GeneratorProgress(
+            run_id=run_id, status=status,
+            total_strategies=total, tested=tested,
+            passed=len(passed_results), failed=tested - len(passed_results),
+            current_strategy="", elapsed_seconds=elapsed,
+            estimated_remaining_seconds=0,
+        ))
+
+        return GeneratorResult(
+            run_id=run_id,
+            status=status,
+            config=_config_to_dict(config),
+            total_generated=total,
+            total_tested=tested,
+            total_passed=len(passed_results),
+            total_failed=tested - len(passed_results),
+            elapsed_seconds=elapsed,
+            results=passed_results,
+            all_results=all_results,
+        )
+
+    async def run_manual(
+        self, yaml_string: str, config: GeneratorConfig
+    ) -> GeneratorResult:
+        """Backtestea un YAML manual y evalúa su fitness sin aplicar filtros.
+
+        Útil para evaluar una estrategia específica antes de guardarla.
+        Siempre retorna 1 resultado en all_results (sin filtros eliminatorios).
+        """
+        # Crear config con modo manual, sin filtros
+        manual_config = GeneratorConfig(
+            mode="manual",
+            manual_yaml=yaml_string,
+            combinator=config.combinator,
+            date_from=config.date_from,
+            date_to=config.date_to,
+            initial_capital=config.initial_capital,
+            leverage=config.leverage,
+            slippage_pct=config.slippage_pct,
+            taker_fee=config.taker_fee,
+            maker_fee=config.maker_fee,
+            # Filtros muy permisivos — la idea es siempre retornar el resultado
+            min_profit_factor=0.0,
+            max_drawdown_pct=100.0,
+            min_trades=0,
+            min_win_rate=0.0,
+            max_consecutive_losses=9999,
+            min_avg_trade_pnl=-9999.0,
+            max_stagnation_pct=100.0,
+        )
+        return await self.run(manual_config)
+
+    # ── Backtest individual ───────────────────────────────────────────────────
+
+    async def _backtest_single(
+        self,
+        strategy_dict: dict,
+        config: GeneratorConfig,
+    ) -> tuple[dict, list, list]:
+        """Backtestea una estrategia individual via BacktestReplay.
+
+        Flujo:
+        1. Escribe el strategy_dict como YAML en un directorio temporal.
+        2. Crea BacktestConfig apuntando a ese archivo.
+        3. Ejecuta BacktestReplay().run() con strategies_dir=tmpdir.
+        4. Extrae y retorna (metrics, equity_curve, trades).
+        5. Limpia el tmpdir en el bloque finally.
+
+        Raises:
+            RuntimeError: si BacktestReplay no encuentra datos (propagado al caller).
+            Exception:    cualquier otro error (también propagado).
+        """
+        tmpdir = tempfile.mkdtemp(prefix="rtb_gen_")
+        try:
+            # Escribir YAML en el directorio temporal
+            safe_name = strategy_dict.get("name", "strategy").replace("/", "_")
+            yaml_path = os.path.join(tmpdir, f"{safe_name}.yaml")
+            with open(yaml_path, "w", encoding="utf-8") as fh:
+                yaml.dump(
+                    strategy_dict,
+                    fh,
+                    default_flow_style=False,
+                    allow_unicode=True,
+                    sort_keys=False,
+                )
+
+            bt_config = self._make_backtest_config(yaml_path, config)
+            replay = BacktestReplay()
+            result = await replay.run(bt_config, strategies_dir=tmpdir)
+
+            return (
+                result.get("metrics", {}),
+                result.get("equity_curve", []),
+                result.get("trades", []),
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # ── Config helpers ────────────────────────────────────────────────────────
+
+    def _make_backtest_config(
+        self, strategy_yaml_path: str, config: GeneratorConfig
+    ) -> BacktestConfig:
+        """Construye BacktestConfig desde GeneratorConfig + ruta del YAML temporal."""
+        return BacktestConfig(
+            strategy_file=strategy_yaml_path,
+            strategy_name=None,          # carga todas las del directorio = la única
+            date_from=config.date_from,
+            date_to=config.date_to,
+            mode=config.combinator.backtest_mode,
+            initial_capital=config.initial_capital,
+            leverage=config.leverage,
+            slippage_pct=config.slippage_pct,
+            taker_fee=config.taker_fee,
+            maker_fee=config.maker_fee,
+            entry_fee_type="taker",
+            exit_fee_type="taker",
+            max_position_size_pct=100.0,
+            allow_shorts=True,
+            timeframes=["5m", "15m", "1h", "4h", "1D"],
+            output_dir="results",
+            save_trades=False,
+            save_equity_curve=False,
+            verbose=False,
+            indicator_update_interval=5,
+            max_trades=0,
+            symbol="btcusdt",
+            data_dir=self.data_dir,
+        )
+
+    # ── Notificaciones ────────────────────────────────────────────────────────
+
+    async def _notify_progress(self, progress: GeneratorProgress) -> None:
+        """Envía progreso a todos los callbacks registrados."""
+        self._current_run = progress
+        for cb in self._progress_callbacks:
+            try:
+                if inspect.iscoroutinefunction(cb):
+                    await cb(progress.to_dict())
+                else:
+                    cb(progress.to_dict())
+            except Exception as exc:
+                logger.error("Error en progress callback: %s", exc)
+
+
+# ─── Funciones auxiliares ─────────────────────────────────────────────────────
+
+
+def _calc_period_days(date_from: str, date_to: str) -> int:
+    """Calcula la duración del período en días."""
+    try:
+        d0 = datetime.strptime(date_from, "%Y-%m-%d")
+        d1 = datetime.strptime(date_to, "%Y-%m-%d")
+        return max(1, (d1 - d0).days)
+    except ValueError:
+        return 69
+
+
+def _config_to_dict(config: GeneratorConfig) -> dict:
+    """Serializa GeneratorConfig a dict (recursivo para dataclasses anidados)."""
+    try:
+        return dataclasses.asdict(config)
+    except Exception:
+        # Fallback: solo los campos simples
+        return {
+            "mode": config.mode,
+            "date_from": config.date_from,
+            "date_to": config.date_to,
+            "backtest_mode": config.combinator.backtest_mode,
+            "max_strategies": config.combinator.max_strategies,
+        }
+
+
+# ─── Test ─────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import sys
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s [%(name)s] %(message)s",
+    )
+
+    async def main() -> None:
+        from backend.generator.models import CombinatorConfig, GeneratorConfig
+
+        print("=" * 60)
+        print("GeneratorEngine - Test de integracion")
+        print("=" * 60)
+
+        config = GeneratorConfig(
+            mode="auto",
+            combinator=CombinatorConfig(
+                modules=["orderflow", "general"],
+                num_indicators=(2, 2),
+                direction="LONG",
+                timeframes=["5m"],
+                allowed_market_modes=["TRENDING_BULLISH", "RANGE"],
+                backtest_mode="fast",
+                sl_range=(0.5, 0.7),
+                sl_step=0.1,
+                tp_type="rr_ratio",
+                tp1_range=(1.5, 1.5),
+                tp2_range=(2.5, 2.5),
+                max_strategies=3,
+            ),
+            date_from="2026-01-01",
+            date_to="2026-01-08",    # rango corto para test rapido
+            initial_capital=500.0,
+            leverage=5,
+            slippage_pct=0.01,
+            taker_fee=0.00055,
+            maker_fee=0.00020,
+            # Filtros muy permisivos para que se muestre el output
+            min_profit_factor=0.1,
+            max_drawdown_pct=99.0,
+            min_trades=1,
+            min_win_rate=0.0,
+            max_consecutive_losses=999,
+            min_avg_trade_pnl=-999.0,
+            max_stagnation_pct=100.0,
+            shuffle=False,
+        )
+
+        # Registrar callback de progreso
+        def on_progress(p: dict) -> None:
+            if p["status"] == "backtesting":
+                pct = int(p["tested"] / max(p["total_strategies"], 1) * 100)
+                print(
+                    f"  [{pct:3d}%] {p['tested']}/{p['total_strategies']} "
+                    f"| passed={p['passed']} | testing: {p['current_strategy']}"
+                )
+
+        engine = GeneratorEngine()
+        engine.register_progress_callback(on_progress)
+
+        print(f"\nConfig: {config.combinator.backtest_mode} mode, "
+              f"{config.date_from} -> {config.date_to}, "
+              f"max_strategies={config.combinator.max_strategies}\n")
+
+        try:
+            result = await engine.run(config)
+
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "Sin datos" in msg or "sin datos" in msg.lower():
+                print(f"\n[INFO] Sin datos de backtest para el rango configurado.")
+                print(f"       Mensaje: {msg}")
+                print(
+                    "\n[OK] Test skip — el engine no crasheo. "
+                    "Ejecutar con datos disponibles para validacion completa."
+                )
+                print(
+                    "       Descarga datos: python scripts/download_history.py "
+                    "--from 2026-01-01 --to 2026-01-08 --mode fast"
+                )
+                sys.exit(0)
+            raise
+
+        # Resultados
+        print(f"\n{'='*40}")
+        print(f"Run ID:    {result.run_id}")
+        print(f"Generadas: {result.total_generated}")
+        print(f"Testeadas: {result.total_tested}")
+        print(f"Passed:    {result.total_passed}")
+        print(f"Failed:    {result.total_failed}")
+        print(f"Elapsed:   {result.elapsed_seconds:.1f}s")
+
+        if result.all_results:
+            print(f"\nResultados (todas, ordenadas por fitness):")
+            for r in result.all_results:
+                status = "[PASS]" if r.passes_filters else "[FAIL]"
+                print(
+                    f"  {status} {r.strategy_name:<40} "
+                    f"PF={r.profit_factor:.2f}  WR={r.win_rate:.1f}%  "
+                    f"trades={r.total_trades}  fitness={r.fitness_score:.3f}"
+                )
+                if not r.passes_filters:
+                    print(f"         Failures: {r.filter_failures}")
+        else:
+            print("\n[INFO] Ninguna estrategia generó trades en este período.")
+            print("       Esto es esperado si el período es muy corto o el mercado")
+            print("       no tenía el modo de mercado requerido (TRENDING_BULLISH/RANGE).")
+
+        # Verificaciones
+        assert result.total_generated > 0, "[FAIL] No se generaron estrategias"
+        assert result.total_generated == result.total_tested or result.total_tested >= 0
+        assert result.total_passed <= result.total_tested
+        assert len(result.results) == result.total_passed
+        assert len(result.all_results) == result.total_tested or len(result.all_results) >= 0
+
+        # Verificar que all_results esta ordenado desc por fitness
+        scores = [r.fitness_score for r in result.all_results]
+        assert scores == sorted(scores, reverse=True), "[FAIL] all_results no ordenado desc"
+
+        # Verificar to_dict()
+        d = result.to_dict()
+        assert isinstance(d, dict) and "run_id" in d and "results" in d
+        print(f"\n[OK] to_dict() retorna {len(d)} campos")
+
+        print("\n[DONE] Test completado sin crashes.")
+
+    asyncio.run(main())

@@ -1,0 +1,314 @@
+"""DepthModule — Módulo 3.2 de profundidad de mercado."""
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Callable, Any
+
+from backend.indicators.base import BaseIndicatorModule, IndicatorRegistry
+from backend.indicators.depth.book_tracker import BookTracker
+from backend.indicators.depth.dom import DOMProcessor as DepthDOMProcessor
+from backend.indicators.depth.ob_depth import OBDepthCalculator
+from backend.indicators.depth.pulling import PullingDetector
+from backend.indicators.depth.stacking import StackingDetector
+from backend.indicators.depth.walls import WallDetector
+from backend.indicators.depth.ltht import LTHTClassifier
+from backend.indicators.depth.heatmap import HeatmapAccumulator
+from backend.indicators.depth.exhaustion import ExhaustionDetector
+from backend.indicators.depth.spoofing import SpoofingDetector
+from backend.indicators.depth.layering import LayeringDetector
+from backend.indicators.depth.flipping import FlippingDetector
+from backend.indicators.depth.pay_movement import PayMovementDetector
+from backend.indicators.depth.absorption_passive import PassiveAbsorptionDetector
+from backend.indicators.depth.wall_persistence import WallPersistenceAnalyzer
+
+
+class DepthModule(BaseIndicatorModule):
+    """Módulo 3.2 — análisis de profundidad de mercado (order book pasivo)."""
+
+    def __init__(self, registry: IndicatorRegistry, rest_client=None) -> None:
+        super().__init__("depth")
+        self.registry = registry
+        self.rest_client = rest_client
+        self._alert_callback: Callable | None = None
+        self._current_price: float = 0.0
+        self._last_indicator_update: float = 0.0
+        self._indicator_throttle: float = 0.5  # segundos
+
+        # Core
+        self.book_tracker = BookTracker()
+
+        # Componentes independientes
+        self.dom = DepthDOMProcessor()
+        self.ob_depth = OBDepthCalculator(rest_client)
+        self.heatmap = HeatmapAccumulator()
+
+        # Componentes que escuchan BookTracker
+        self.pulling = PullingDetector()
+        self.stacking = StackingDetector()
+        self.walls = WallDetector()
+        self.layering = LayeringDetector()
+        self.pay_movement = PayMovementDetector()
+        self.absorption_passive = PassiveAbsorptionDetector()
+        self.exhaustion = ExhaustionDetector()
+
+        # Componentes que dependen de walls
+        self.ltht = LTHTClassifier(self.walls)
+        self.spoofing = SpoofingDetector(self.walls)
+        self.flipping = FlippingDetector()
+
+        # Análisis de persistencia histórica (se inyecta desde main.py)
+        self.wall_persistence: WallPersistenceAnalyzer | None = None
+        self._persistence_task: asyncio.Task | None = None
+
+        # Registrar listeners en BookTracker
+        self.book_tracker.register_listener(self._on_book_changes)
+
+    def get_metadata(self) -> dict[str, dict]:
+        return {
+            "dom_levels": {"type": "list", "description": "Niveles DOM agrupados por $100"},
+            "dom_pressure": {"type": "str", "description": "Presión del DOM"},
+            "bid_walls": {"type": "list", "description": "Walls activos en bids"},
+            "ask_walls": {"type": "list", "description": "Walls activos en asks"},
+            "pulling_direction_signal": {"type": "str", "description": "Señal de dirección por pulling"},
+            "stacking_direction_signal": {"type": "str", "description": "Señal de dirección por stacking"},
+            "channeling_active": {"type": "bool", "description": "Channeling activo (LTHT bid y ask)"},
+            "spoofing_detected": {"type": "bool", "description": "Spoofing detectado <2min"},
+            "layering_dynamic_active": {"type": "bool", "description": "Layering dinámico activo"},
+            "flipping_detected": {"type": "bool", "description": "Flipping detectado <5min"},
+            "sat_on_bid": {"type": "bool", "description": "Absorción pasiva en bids"},
+            "sat_on_offer": {"type": "bool", "description": "Absorción pasiva en asks"},
+            "exhaustion_signal": {"type": "str", "description": "Señal de agotamiento de liquidez"},
+            "heatmap_data": {"type": "list", "description": "Datos del heatmap del orderbook"},
+            "ob_depth_pressure": {"type": "str", "description": "Presión de profundidad OB"},
+        }
+
+    def set_alert_callback(self, callback: Callable) -> None:
+        self._alert_callback = callback
+
+    def set_wall_persistence(self, analyzer: WallPersistenceAnalyzer) -> None:
+        """Inyecta el WallPersistenceAnalyzer y arranca su tarea periódica."""
+        self.wall_persistence = analyzer
+        if self._persistence_task is None or self._persistence_task.done():
+            self._persistence_task = asyncio.create_task(
+                self._periodic_persistence_analysis(), name="wall-persistence"
+            )
+            self.logger.info("WallPersistenceAnalyzer activado en DepthModule")
+
+    async def initialize(self) -> None:
+        """Inicialización del módulo."""
+        self.logger.info("DepthModule inicializado")
+        asyncio.create_task(self._periodic_ob_depth_refresh(), name="ob-depth-rest")
+
+    async def initialize_for_backtest(self) -> None:
+        """Inicialización para backtesting (sin REST polling ni tareas periódicas)."""
+        self.logger.info("DepthModule inicializado para backtest (sin REST polling)")
+
+    async def process_trade(self, trade: dict) -> None:
+        """Acumula trade para correlación con el book."""
+        self.book_tracker.add_trade(trade)
+        self.absorption_passive.add_trade(trade)
+        price = float(trade.get("price", 0))
+        if price:
+            self._current_price = price
+            self.pulling.set_price(price)
+            self.stacking.set_price(price)
+
+    async def process_depth(self, depth: dict) -> None:
+        """Procesa snapshot del orderbook."""
+        self.book_tracker.process_depth(depth)
+
+    async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
+        pass
+
+    def _on_book_changes(self, changes, bids: dict, asks: dict) -> None:
+        """Listener del BookTracker — dispara cadena de detección."""
+        mid_price = self.dom.update(bids, asks)
+        self.ob_depth.update(bids, asks, mid_price)
+        self.heatmap.update(bids, asks)
+        self.pulling.on_book_changes(changes, bids, asks)
+        self.stacking.on_book_changes(changes, bids, asks)
+        self.walls.on_book_changes(changes, bids, asks)
+        self.layering.on_book_changes(changes, bids, asks)
+        self.pay_movement.on_book_changes(changes, bids, asks)
+        self.absorption_passive.on_book_changes(changes, bids, asks)
+        self.exhaustion.update(bids, asks, mid_price)
+
+        # Dependientes de walls
+        wall_bids, wall_asks = self.walls.get_current_walls()
+        self.ltht.update(wall_bids, wall_asks, changes)
+        self.spoofing.update(wall_bids, wall_asks, mid_price, changes)
+        self.flipping.update(wall_bids, wall_asks, mid_price)
+
+        # Emitir indicadores cada 500ms
+        now = time.monotonic()
+        if now - self._last_indicator_update >= self._indicator_throttle:
+            self._last_indicator_update = now
+            self._publish_indicators(bids, asks, mid_price, wall_bids, wall_asks)
+            self._check_alerts()
+
+    def _publish_indicators(self, bids, asks, mid_price, wall_bids, wall_asks) -> None:
+        """Registra todos los indicadores calculados."""
+        for k, v in self.dom.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.ob_depth.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.pulling.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.stacking.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.walls.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.ltht.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.spoofing.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.layering.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.flipping.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.pay_movement.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.absorption_passive.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.exhaustion.get_indicators().items():
+            self._set(k, v)
+
+        for k, v in self.heatmap.get_indicators().items():
+            self._set(k, v)
+
+    def _check_alerts(self) -> None:
+        """Emite alertas P1 de depth."""
+        if not self._alert_callback:
+            return
+
+        # SAT ON BID
+        ind = self.absorption_passive.get_indicators()
+        if ind.get("sat_on_bid"):
+            asyncio.create_task(self._alert_callback({
+                "type": "depth_alert",
+                "data": {
+                    "alert_type": "SAT_ON_BID",
+                    "price": ind.get("sat_on_bid_price"),
+                    "volume_absorbed": ind.get("passive_absorption_volume_bid", 0),
+                }
+            }))
+
+        # SAT ON OFFER
+        if ind.get("sat_on_offer"):
+            asyncio.create_task(self._alert_callback({
+                "type": "depth_alert",
+                "data": {
+                    "alert_type": "SAT_ON_OFFER",
+                    "price": ind.get("sat_on_offer_price"),
+                    "volume_absorbed": ind.get("passive_absorption_volume_ask", 0),
+                }
+            }))
+
+        # SPOOFING
+        spoof = self.spoofing.get_indicators()
+        if spoof.get("spoofing_detected"):
+            last = spoof.get("spoofing_last")
+            if last:
+                asyncio.create_task(self._alert_callback({
+                    "type": "depth_alert",
+                    "data": {"alert_type": "SPOOFING_DETECTED", **last}
+                }))
+
+        # LAYERING DYNAMIC
+        lay = self.layering.get_indicators()
+        if lay.get("layering_dynamic_active"):
+            asyncio.create_task(self._alert_callback({
+                "type": "depth_alert",
+                "data": {
+                    "alert_type": "LAYERING_DYNAMIC",
+                    "side": lay.get("layering_dynamic_side"),
+                    "direction": lay.get("layering_dynamic_direction"),
+                    "moves": lay.get("layering_dynamic_moves"),
+                }
+            }))
+
+        # FLIPPING
+        flip = self.flipping.get_indicators()
+        if flip.get("flipping_detected"):
+            last = flip.get("flipping_last")
+            if last:
+                asyncio.create_task(self._alert_callback({
+                    "type": "depth_alert",
+                    "data": {"alert_type": "FLIPPING", **last}
+                }))
+
+        # CHANNELING
+        ltht = self.ltht.get_indicators()
+        if ltht.get("channeling_active"):
+            asyncio.create_task(self._alert_callback({
+                "type": "depth_alert",
+                "data": {
+                    "alert_type": "CHANNELING_ACTIVE",
+                    "high": ltht.get("channeling_high"),
+                    "low": ltht.get("channeling_low"),
+                    "range": ltht.get("channeling_range"),
+                }
+            }))
+
+    async def _periodic_persistence_analysis(self) -> None:
+        """Analiza muros persistentes cada 5 minutos y publica indicadores."""
+        while True:
+            await asyncio.sleep(300)  # 5 minutos
+            if not self.wall_persistence or self._current_price <= 0:
+                continue
+            try:
+                result = await self.wall_persistence.analyze(
+                    hours_back=24,
+                    current_price=self._current_price,
+                    price_range_pct=3.0,
+                )
+                self._publish_persistence_indicators(result)
+            except Exception as exc:
+                self.logger.warning("Error en análisis de persistencia: %s", exc)
+
+    def _publish_persistence_indicators(self, result: dict) -> None:
+        """Registra los indicadores de persistencia de muros."""
+        bid_walls = result.get("persistent_bid_walls", [])
+        ask_walls = result.get("persistent_ask_walls", [])
+        quality = result.get("analysis_quality", "INSUFFICIENT")
+
+        self._set("persistent_bid_walls_count", len(bid_walls))
+        self._set("persistent_ask_walls_count", len(ask_walls))
+        self._set("persistent_analysis_quality", quality)
+
+        # Más cercano de cada lado
+        nearest_bid = bid_walls[0] if bid_walls else None
+        nearest_ask = ask_walls[0] if ask_walls else None
+
+        self._set("nearest_persistent_bid_price", nearest_bid["price"] if nearest_bid else None)
+        self._set("nearest_persistent_bid_strength", nearest_bid["wall_strength"] if nearest_bid else None)
+        self._set("nearest_persistent_bid_dist", nearest_bid["distance_pct"] if nearest_bid else None)
+        self._set("nearest_persistent_ask_price", nearest_ask["price"] if nearest_ask else None)
+        self._set("nearest_persistent_ask_strength", nearest_ask["wall_strength"] if nearest_ask else None)
+        self._set("nearest_persistent_ask_dist", nearest_ask["distance_pct"] if nearest_ask else None)
+
+    async def _periodic_ob_depth_refresh(self) -> None:
+        """Refresca OB depth profunda con REST cada 30 segundos."""
+        while True:
+            await asyncio.sleep(30)
+            if self.rest_client:
+                try:
+                    await self.ob_depth.update_rest_depth(self.rest_client)
+                except Exception:
+                    pass
+
+    def get_all_values(self) -> dict:
+        """Retorna todos los indicadores del módulo."""
+        return {k: v.value for k, v in self._indicators.items()}

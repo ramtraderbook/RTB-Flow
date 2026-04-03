@@ -1,0 +1,551 @@
+"""
+Endpoints REST del Generador de Estrategias — RTB-Flow v1.0
+
+Prefijo: /api/generator
+11 endpoints: run, run-manual, stop, status, runs, runs/{id},
+              runs/{id}/strategies, strategies/{id}, strategies/{id}/yaml,
+              strategies/{id}/save, catalog
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+router = APIRouter(prefix="/api/generator", tags=["generator"])
+
+# ── Singleton references (inyectados desde main.py) ───────────────────────────
+
+_engine: Any | None = None      # GeneratorEngine
+_storage: Any | None = None     # GeneratorStorage
+_ws_manager: Any | None = None  # ConnectionManager
+
+
+def set_generator_components(engine: Any, storage: Any, ws_manager: Any) -> None:
+    """Inyecta engine, storage y ws_manager desde main.py."""
+    global _engine, _storage, _ws_manager
+    _engine = engine
+    _storage = storage
+    _ws_manager = ws_manager
+
+
+def _get_engine():
+    if _engine is None:
+        raise HTTPException(status_code=503, detail="Generator no inicializado")
+    return _engine
+
+
+def _get_storage():
+    if _storage is None:
+        raise HTTPException(status_code=503, detail="GeneratorStorage no inicializado")
+    return _storage
+
+
+# ── Estado del run actual ─────────────────────────────────────────────────────
+
+_current_run_id: str | None = None   # run_id del task en curso (o None)
+_current_task: asyncio.Task | None = None
+
+
+# ── Modelos Pydantic ──────────────────────────────────────────────────────────
+
+class CombinatorConfigBody(BaseModel):
+    modules: list[str] = ["orderflow", "depth", "general"]
+    num_indicators: tuple[int, int] = (2, 3)
+    direction: str = "LONG"
+    timeframes: list[str] = ["5m", "15m"]
+    allowed_market_modes: list[str] = ["TRENDING_BULLISH", "RANGE"]
+    backtest_mode: str = "precise"
+    sl_range: tuple[float, float] = (0.3, 0.8)
+    sl_step: float = 0.1
+    tp_type: str = "rr_ratio"
+    tp1_range: tuple[float, float] = (1.0, 2.0)
+    tp2_range: tuple[float, float] = (2.0, 3.5)
+    max_hold_range: tuple[int, int] = (1200, 3600)
+    trailing_enabled: bool = True
+    trailing_type: str = "structure"
+    max_strategies: int = 50
+
+
+class RunBody(BaseModel):
+    mode: str = "auto"
+    manual_yaml: str | None = None
+    combinator: CombinatorConfigBody = CombinatorConfigBody()
+    date_from: str = "2026-01-01"
+    date_to: str = "2026-03-10"
+    initial_capital: float = 500.0
+    leverage: int = 5
+    slippage_pct: float = 0.01
+    taker_fee: float = 0.00055
+    maker_fee: float = 0.00020
+    min_profit_factor: float = 1.0
+    max_drawdown_pct: float = 15.0
+    min_trades: int = 30
+    min_win_rate: float = 40.0
+    max_consecutive_losses: int = 15
+    min_avg_trade_pnl: float = 0.0
+    max_stagnation_pct: float = 30.0
+    seed: int | None = None
+    shuffle: bool = True
+
+
+class RunManualBody(BaseModel):
+    yaml_content: str
+    combinator: CombinatorConfigBody = CombinatorConfigBody()
+    date_from: str = "2026-01-01"
+    date_to: str = "2026-03-10"
+    initial_capital: float = 500.0
+    leverage: int = 5
+    slippage_pct: float = 0.01
+    taker_fee: float = 0.00055
+    maker_fee: float = 0.00020
+
+
+class StopBody(BaseModel):
+    run_id: str
+
+
+class SaveBody(BaseModel):
+    pass   # sin body extra; usa el strategies_dir del engine
+
+
+# ── Helper: convertir Pydantic → GeneratorConfig ──────────────────────────────
+
+def _body_to_generator_config(body: RunBody):
+    """Convierte el Pydantic body a un GeneratorConfig dataclass."""
+    from backend.generator.models import CombinatorConfig, GeneratorConfig
+
+    combinator = CombinatorConfig(
+        modules=body.combinator.modules,
+        num_indicators=tuple(body.combinator.num_indicators),
+        direction=body.combinator.direction,
+        timeframes=body.combinator.timeframes,
+        allowed_market_modes=body.combinator.allowed_market_modes,
+        backtest_mode=body.combinator.backtest_mode,
+        sl_range=tuple(body.combinator.sl_range),
+        sl_step=body.combinator.sl_step,
+        tp_type=body.combinator.tp_type,
+        tp1_range=tuple(body.combinator.tp1_range),
+        tp2_range=tuple(body.combinator.tp2_range),
+        max_hold_range=tuple(body.combinator.max_hold_range),
+        trailing_enabled=body.combinator.trailing_enabled,
+        trailing_type=body.combinator.trailing_type,
+        max_strategies=body.combinator.max_strategies,
+    )
+    return GeneratorConfig(
+        mode=body.mode,
+        manual_yaml=body.manual_yaml,
+        combinator=combinator,
+        date_from=body.date_from,
+        date_to=body.date_to,
+        initial_capital=body.initial_capital,
+        leverage=body.leverage,
+        slippage_pct=body.slippage_pct,
+        taker_fee=body.taker_fee,
+        maker_fee=body.maker_fee,
+        min_profit_factor=body.min_profit_factor,
+        max_drawdown_pct=body.max_drawdown_pct,
+        min_trades=body.min_trades,
+        min_win_rate=body.min_win_rate,
+        max_consecutive_losses=body.max_consecutive_losses,
+        min_avg_trade_pnl=body.min_avg_trade_pnl,
+        max_stagnation_pct=body.max_stagnation_pct,
+        seed=body.seed,
+        shuffle=body.shuffle,
+    )
+
+
+def _manual_body_to_generator_config(body: RunManualBody):
+    """Convierte RunManualBody → GeneratorConfig en modo manual."""
+    run_body = RunBody(
+        mode="manual",
+        manual_yaml=body.yaml_content,
+        combinator=body.combinator,
+        date_from=body.date_from,
+        date_to=body.date_to,
+        initial_capital=body.initial_capital,
+        leverage=body.leverage,
+        slippage_pct=body.slippage_pct,
+        taker_fee=body.taker_fee,
+        maker_fee=body.maker_fee,
+        # Filtros permisivos para manual
+        min_profit_factor=0.0,
+        max_drawdown_pct=100.0,
+        min_trades=0,
+        min_win_rate=0.0,
+        max_consecutive_losses=9999,
+        min_avg_trade_pnl=-9999.0,
+        max_stagnation_pct=100.0,
+    )
+    return _body_to_generator_config(run_body)
+
+
+# ── Background runner ─────────────────────────────────────────────────────────
+
+async def _run_in_background(config, run_id: str) -> None:
+    """Corre el engine en background y persiste el resultado."""
+    global _current_run_id, _current_task
+
+    engine = _engine
+    storage = _storage
+
+    try:
+        result = await engine.run(config)
+
+        # Persistir en DB
+        if storage:
+            try:
+                await storage.save_run(result)
+            except Exception as exc:
+                logger.error("Error guardando run %s en DB: %s", run_id, exc)
+
+        # Broadcast progreso final via WebSocket (fire-and-forget)
+        if _ws_manager and engine._current_run:
+            try:
+                _ws_manager.send_generator_progress(
+                    engine._current_run.to_dict()
+                )
+            except Exception:
+                pass
+
+    except Exception as exc:
+        logger.error("Error en background run %s: %s", run_id, exc)
+    finally:
+        _current_run_id = None
+        _current_task = None
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
+@router.post("/run")
+async def start_run(body: RunBody) -> dict:
+    """Inicia el generador en background (auto mode).
+
+    Retorna inmediatamente. Progreso via WebSocket type='generator_progress'.
+    """
+    global _current_run_id, _current_task
+
+    if _current_run_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /stop primero.",
+        )
+
+    engine = _get_engine()
+    config = _body_to_generator_config(body)
+
+    # Generar run_id anticipado (el engine lo genera internamente también, se sobreescribe)
+    import time
+    anticipated_run_id = f"gen_{int(time.time())}"
+    _current_run_id = anticipated_run_id
+
+    # Calcular total de estrategias para info inmediata
+    try:
+        if config.mode == "auto":
+            strategies = engine.combinator.generate_auto(config.combinator)
+        else:
+            strategies = engine.combinator.generate_manual(config.manual_yaml or "")
+        total = len(strategies)
+    except ValueError as exc:
+        logger.warning("Configuración inválida: %s", exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.exception("Error inesperado en generate_auto: %s", exc)
+        total = 0
+
+    # Registrar callback de progreso WebSocket (fire-and-forget)
+    def _ws_progress_callback(progress_data: dict) -> None:
+        if _ws_manager:
+            try:
+                _ws_manager.send_generator_progress(progress_data)
+            except Exception:
+                pass
+
+    # Limpiar callbacks anteriores y registrar el nuevo
+    engine._progress_callbacks.clear()
+    engine.register_progress_callback(_ws_progress_callback)
+
+    # Iniciar en background
+    task = asyncio.create_task(
+        _run_in_background(config, anticipated_run_id),
+        name=f"generator-run-{anticipated_run_id}",
+    )
+    _current_task = task
+
+    return {
+        "run_id": anticipated_run_id,
+        "status": "started",
+        "total_strategies": total,
+        "mode": config.mode,
+    }
+
+
+@router.post("/run-manual")
+async def run_manual(body: RunManualBody) -> dict:
+    """Backtestea un YAML manual en background (asíncrono)."""
+    global _current_run_id, _current_task
+
+    if _current_run_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /stop primero.",
+        )
+
+    engine = _get_engine()
+    config = _manual_body_to_generator_config(body)
+
+    # Generar run_id
+    import time
+    anticipated_run_id = f"gen_manual_{int(time.time())}"
+    _current_run_id = anticipated_run_id
+
+    # Iniciar en background
+    task = asyncio.create_task(
+        _run_in_background(config, anticipated_run_id),
+        name=f"generator-run-{anticipated_run_id}",
+    )
+    _current_task = task
+
+    return {
+        "run_id": anticipated_run_id,
+        "status": "started",
+        "mode": "manual",
+    }
+
+
+@router.post("/stop")
+async def stop_run(body: StopBody) -> dict:
+    """Solicita parar el run en curso."""
+    global _current_run_id
+
+    if _current_run_id is None:
+        raise HTTPException(status_code=404, detail="No hay ningún run en curso")
+
+    if body.run_id != _current_run_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    engine = _get_engine()
+    engine.request_stop()
+
+    return {"status": "stop_requested", "run_id": _current_run_id}
+
+
+@router.get("/status")
+async def get_status() -> dict:
+    """Estado del generador: si hay un run en curso o idle."""
+    engine = _get_engine()
+
+    if _current_run_id is None:
+        return {"status": "idle"}
+
+    progress = engine._current_run
+    if progress is None:
+        return {"status": "idle"}
+
+    return {"status": "running", "progress": progress.to_dict()}
+
+
+@router.get("/runs")
+async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    """Lista los últimos N runs del generador."""
+    storage = _get_storage()
+    return await storage.get_runs(limit=limit)
+
+
+@router.get("/runs/{run_id}")
+async def get_run(run_id: str) -> dict:
+    """Detalle de un run con lista de estrategias (sin equity curves)."""
+    storage = _get_storage()
+    run = await storage.get_run_detail(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    return run
+
+
+@router.get("/runs/{run_id}/strategies")
+async def get_run_strategies(
+    run_id: str,
+    passed_only: bool = Query(default=True),
+) -> list[dict]:
+    """Lista estrategias de un run con métricas (sin equity curves).
+
+    Args:
+        passed_only: Si True (default), solo retorna las que pasaron filtros.
+    """
+    storage = _get_storage()
+    run = await storage.get_run_detail(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+
+    strategies = run.get("strategies", [])
+    if passed_only:
+        strategies = [s for s in strategies if s.get("passes_filters") == 1]
+
+    return strategies
+
+
+@router.get("/strategies/{strategy_id}")
+async def get_strategy(strategy_id: int) -> dict:
+    """Detalle completo de una estrategia (incluye equity curve y YAML)."""
+    storage = _get_storage()
+    strategy = await storage.get_strategy_detail(strategy_id)
+    if strategy is None:
+        raise HTTPException(
+            status_code=404, detail=f"Estrategia {strategy_id} no encontrada"
+        )
+    return strategy
+
+
+@router.get("/strategies/{strategy_id}/yaml", response_class=PlainTextResponse)
+async def get_strategy_yaml(strategy_id: int) -> str:
+    """Retorna el YAML de una estrategia como text/plain (para download)."""
+    storage = _get_storage()
+    yaml_content = await storage.get_strategy_yaml(strategy_id)
+    if yaml_content is None:
+        raise HTTPException(
+            status_code=404, detail=f"Estrategia {strategy_id} no encontrada"
+        )
+    return yaml_content
+
+
+@router.post("/strategies/{strategy_id}/save")
+async def save_strategy_to_production(strategy_id: int) -> dict:
+    """Copia el YAML de la estrategia al directorio de producción.
+
+    Usa el strategies_dir configurado en el engine.
+    """
+    engine = _get_engine()
+    storage = _get_storage()
+
+    try:
+        path = await storage.save_strategy_to_production(
+            strategy_id, engine.strategies_dir
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error al guardar: {exc}")
+
+    return {
+        "strategy_id": strategy_id,
+        "path": path,
+        "status": "saved",
+    }
+
+
+@router.delete("/runs/{run_id}")
+async def delete_run(run_id: str) -> dict:
+    """Elimina un run y todas sus estrategias."""
+    if _current_run_id == run_id:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
+        )
+    storage = _get_storage()
+    deleted = await storage.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    return {"run_id": run_id, "status": "deleted"}
+
+
+@router.get("/catalog")
+async def get_catalog() -> list[dict]:
+    """Retorna el catálogo completo de indicadores disponibles.
+
+    Formato por indicador:
+      name, module, role, timeframes, data_type, available_in,
+      direction, family, description
+    """
+    engine = _get_engine()
+    catalog_entries = engine.combinator._catalog
+
+    result = []
+    for entry in catalog_entries:
+        result.append({
+            "name": entry.get("name", ""),
+            "module": entry.get("module", ""),
+            "role": entry.get("role", ""),
+            "timeframes": entry.get("timeframes", []),
+            "data_type": entry.get("data_type", ""),
+            "available_in": entry.get("available_in", ["fast", "precise", "full"]),
+            "direction": entry.get("direction", "BOTH"),
+            "family": entry.get("family", ""),
+            "description": entry.get("description_template", ""),
+        })
+
+    return result
+
+
+# ── Ejemplos de uso (curl) ────────────────────────────────────────────────────
+#
+# POST /api/generator/run (auto mode, LONG, orderflow):
+# curl -X POST http://localhost:8000/api/generator/run \
+#   -H "Content-Type: application/json" \
+#   -d '{
+#     "mode": "auto",
+#     "combinator": {
+#       "modules": ["orderflow"],
+#       "direction": "LONG",
+#       "backtest_mode": "precise",
+#       "max_strategies": 10
+#     },
+#     "date_from": "2026-01-01",
+#     "date_to": "2026-03-01",
+#     "min_profit_factor": 1.2,
+#     "min_trades": 20
+#   }'
+#
+# POST /api/generator/run-manual:
+# curl -X POST http://localhost:8000/api/generator/run-manual \
+#   -H "Content-Type: application/json" \
+#   -d '{
+#     "yaml_content": "name: test_manual\ndirection: LONG\n...",
+#     "date_from": "2026-01-01",
+#     "date_to": "2026-02-01"
+#   }'
+#
+# GET /api/generator/status:
+# curl http://localhost:8000/api/generator/status
+#
+# POST /api/generator/stop:
+# curl -X POST http://localhost:8000/api/generator/stop \
+#   -H "Content-Type: application/json" \
+#   -d '{"run_id": "gen_1711234567"}'
+#
+# GET /api/generator/runs:
+# curl "http://localhost:8000/api/generator/runs?limit=10"
+#
+# GET /api/generator/runs/{run_id}:
+# curl http://localhost:8000/api/generator/runs/gen_1711234567
+#
+# GET /api/generator/runs/{run_id}/strategies (solo passed):
+# curl "http://localhost:8000/api/generator/runs/gen_1711234567/strategies?passed_only=true"
+#
+# GET /api/generator/strategies/{id}:
+# curl http://localhost:8000/api/generator/strategies/42
+#
+# GET /api/generator/strategies/{id}/yaml:
+# curl http://localhost:8000/api/generator/strategies/42/yaml
+#
+# POST /api/generator/strategies/{id}/save (→ backend/signals/strategies/):
+# curl -X POST http://localhost:8000/api/generator/strategies/42/save
+#
+# DELETE /api/generator/runs/{run_id}:
+# curl -X DELETE http://localhost:8000/api/generator/runs/gen_1711234567
+#
+# GET /api/generator/catalog:
+# curl http://localhost:8000/api/generator/catalog

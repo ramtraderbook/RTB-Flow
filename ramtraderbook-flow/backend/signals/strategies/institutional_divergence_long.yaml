@@ -1,0 +1,124 @@
+name: "institutional_divergence_long"
+version: "2.0"
+description: >
+  Delta ratio 24 barras 4H fuertemente positivo (acumulación institucional silenciosa
+  de ~4 días) con OI entrando en longs. El precio aún no reflejó esa presión.
+  El trigger es el delta 15m confirmando el inicio del repricing alcista.
+direction: "LONG"
+enabled: false
+primary_timeframe: "15m"
+tags:
+  - divergence
+  - institutional
+  - accumulation
+
+cooldown_seconds: 900
+max_daily_trades: 4
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  # Acumulación institucional fuerte: ratio >5% neto positivo sobre volumen total
+  - module: "orderflow"
+    indicator: "delta_ratio_24bars"
+    timeframe: "4h"
+    operator: ">"
+    value: 0.05
+    description: "acumulacion_institucional_fuerte_4h"
+
+  # Dinero nuevo entrando en longs en 4H — confirma apertura de posiciones alcistas
+  - module: "orderflow"
+    indicator: "oi_longs_entering"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "oi_longs_entrando_4h"
+
+  # momentum comprador en 15m — confirma inicio del repricing alcista
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "15m"
+    operator: ">"
+    value: 0
+    description: "delta_actual_positivo_15m"
+
+  # CVD 1H rising — confirma que el flujo comprador acumulado en 1H es real
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "1h"
+    operator: "=="
+    value: "RISING"
+    description: "cvd_1h_rising_acumulacion_confirmada"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # bids apilándose en el libro (3.2 — permisivo en fast/precise)
+    - module: "depth"
+      indicator: "stacking_direction_signal"
+      operator: "=="
+      value: "BULLISH"
+      description: "stacking_bids_bullish"
+
+    # delta acumulado 4H positivo
+    - module: "orderflow"
+      indicator: "delta_ratio_24bars"
+      timeframe: "4h"
+      operator: ">"
+      value: 0
+      description: "delta_ratio_24bars_4h_positivo"
+
+    # precio sobre VWAP — contexto intradiario alcista
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "precio_sobre_vwap_sesion"
+
+exit_conditions:
+  # Momentum 15m se invierte — el repricing alcista perdió fuerza
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "15m"
+    operator: "<"
+    value: 0
+    description: "delta_15m_gira_negativo"
+
+  # Invalidación estructural: cascada en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.6
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 4.5
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 2.0
+    use_vpoc: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 7200
+  exit_on_exhaustion: false

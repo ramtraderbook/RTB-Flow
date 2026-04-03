@@ -1,0 +1,14 @@
+# Engram memory (persistencia local)
+engram/
+
+# Editor
+.vscode/
+
+# Claude Code
+.claude/
+
+# Windows null device artifact
+nul
+
+# Token usage output
+token-usage-output.txt

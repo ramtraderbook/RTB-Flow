@@ -1,0 +1,66 @@
+import useStore from '../hooks/useStore'
+
+function fmtVol(val) {
+  if (!val) return '—'
+  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`
+  return val.toFixed(2)
+}
+
+function fmtDelta(val) {
+  if (val == null) return '—'
+  const sign = val >= 0 ? '+' : ''
+  if (Math.abs(val) >= 1000) return `${sign}${(val / 1000).toFixed(1)}K`
+  return `${sign}${val.toFixed(2)}`
+}
+
+const TFS = ['5m', '15m', '1h', '4h', '1D']
+
+export default function BarStatsTable() {
+  const indicators = useStore((s) => s.indicators)
+  const general = indicators?.general || {}
+
+  const rows = TFS.map((tf) => {
+    const current = general[`bar_stats_${tf}_current`] || {}
+    const avgDelta = general[`bar_stats_${tf}_avg_delta`]
+    const avgVol = general[`bar_stats_${tf}_avg_volume`]
+    return { tf, current, avgDelta, avgVol }
+  })
+
+  return (
+    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
+      <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: '1px solid #1e293b' }}>
+        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#818cf8' }} />
+        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">Bar Statistics</span>
+      </div>
+
+      <div className="font-mono text-xs">
+        <div className="grid px-3 py-1 font-semibold" style={{ gridTemplateColumns: '40px 1fr 1fr 1fr 60px', borderBottom: '1px solid #1e293b', color: '#475569' }}>
+          <span>TF</span>
+          <span className="text-right pr-2">Delta</span>
+          <span className="text-right pr-2">Buy Vol</span>
+          <span className="text-right pr-2">Sell Vol</span>
+          <span className="text-right">Rango%</span>
+        </div>
+        {rows.map(({ tf, current, avgDelta, avgVol }) => {
+          const delta = current.delta
+          const deltaColor = delta == null ? '#475569' : delta >= 0 ? '#22c55e' : '#f43f5e'
+          return (
+            <div key={tf} className="grid px-3 py-1" style={{ gridTemplateColumns: '40px 1fr 1fr 1fr 60px', borderBottom: '1px solid #0d1520' }}>
+              <span style={{ color: '#64748b' }}>{tf}</span>
+              <span className="text-right pr-2" style={{ color: deltaColor }}>{fmtDelta(delta)}</span>
+              <span className="text-right pr-2" style={{ color: '#3b82f6' }}>{fmtVol(current.buy_volume)}</span>
+              <span className="text-right pr-2" style={{ color: '#f43f5e' }}>{fmtVol(current.sell_volume)}</span>
+              <span className="text-right" style={{ color: '#94a3b8' }}>{current.range_pct?.toFixed(2) ?? '—'}%</span>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Footer: promedios 24 barras del 1D */}
+      <div className="px-3 py-1 text-xs flex gap-4" style={{ borderTop: '1px solid #1e293b', color: '#475569' }}>
+        <span>Avg Delta 24 barras (1D): <span style={{ color: '#94a3b8' }}>{fmtDelta(general['bar_stats_1D_avg_delta'])}</span></span>
+        <span>Avg Vol: <span style={{ color: '#94a3b8' }}>{fmtVol(general['bar_stats_1D_avg_volume'])}</span></span>
+      </div>
+    </div>
+  )
+}

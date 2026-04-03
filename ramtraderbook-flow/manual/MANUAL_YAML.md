@@ -1,0 +1,1332 @@
+# Manual Completo — Cómo Escribir un YAML de Estrategia RTB-Flow v1.0
+
+**Versión:** 1.0
+**Fecha:** 2026-03-23
+**Propósito:** Referencia línea por línea para escribir, entender y depurar archivos
+YAML de estrategia para el motor de señales y el backtester.
+
+---
+
+## Índice
+
+1. Estructura general del YAML
+2. Campos de identidad (name, version, description, direction, enabled)
+3. Configuración operativa (timeframe, cooldown, daily trades)
+4. Market Modes permitidos (allowed_market_modes)
+5. Condiciones de entrada — required_conditions + optional_conditions
+6. Referencia completa de indicadores
+7. Sistema de Convergencia (required + optional + convergence score)
+8. Position Sizing basado en convergencia
+9. Stop Loss (stop_loss)
+10. Take Profit (take_profit, take_profit_2)
+11. Condiciones de salida (exit_conditions)
+12. Configuración de salidas avanzada (exit_config)
+13. Tags
+14. Ejemplo completo comentado línea por línea
+15. Errores comunes y cómo depurarlos
+
+---
+
+## 1. Estructura General del YAML
+
+Un archivo YAML de estrategia tiene esta estructura:
+
+```yaml
+# ── IDENTIDAD ──
+name: "..."
+version: "..."
+description: "..."
+direction: "..."
+enabled: true/false
+
+# ── CONFIGURACIÓN OPERATIVA ──
+primary_timeframe: "..."
+cooldown_seconds: N
+max_daily_trades: N
+
+# ── CONTEXTO DE MERCADO ──
+allowed_market_modes:
+  - MODE_1
+  - MODE_2
+
+# ── CONDICIONES DE ENTRADA — SISTEMA DE CONVERGENCIA ──
+required_conditions:           # TODAS deben cumplirse (AND)
+  - module: "..."
+    indicator: "..."
+    timeframe: "..."
+    operator: "..."
+    value: N
+    description: "..."
+
+optional_conditions:            # N de M deben cumplirse
+  min_required: N
+  conditions:
+    - module: "..."
+      indicator: "..."
+      ...
+
+# ── CONDICIONES DE SALIDA (opcionales) ──
+exit_conditions:
+  - module: "..."
+    indicator: "..."
+    ...
+
+# ── GESTIÓN DE RIESGO ──
+stop_loss:
+  type: "..."
+  value: N
+
+take_profit:
+  type: "..."
+  value: N
+
+take_profit_2:
+  type: "..."
+  value: N
+
+# ── SALIDAS AVANZADAS ──
+exit_config:
+  trailing:
+    enabled: true/false
+    ...
+  tp1_close_pct: N
+  context_invalidation: true/false
+  max_hold_seconds: N
+
+# ── POSITION SIZING — BASADO EN CONVERGENCIA ──
+position_size:
+  base_pct: N
+  per_extra_optional: N
+  max_pct: N
+
+# ── ETIQUETAS ──
+tags:
+  - tag1
+  - tag2
+```
+
+El archivo se guarda en `backend/signals/strategies/` con extensión `.yaml`.
+El nombre del archivo no importa para el motor — lo que importa es el campo `name`
+interno. Pero por convención usá el mismo nombre (ej: `mi_estrategia_long.yaml`
+con `name: "mi_estrategia_long"`).
+
+---
+
+## 2. Campos de Identidad
+
+### name (obligatorio)
+```yaml
+name: "sweep_continuation_short"
+```
+Nombre único de la estrategia. Es el identificador en logs, base de datos, y reportes.
+- Debe ser único entre todas las estrategias cargadas
+- Usar snake_case, sin espacios
+- Incluir la dirección en el nombre (\_long / \_short) para claridad
+- Máximo ~50 caracteres recomendado
+
+### version (obligatorio)
+```yaml
+version: "2.0"
+```
+Versión para tracking de cambios. El motor no la usa para lógica — es puramente
+informativa. Incrementar cuando cambiás parámetros para saber qué versión corrió.
+
+### description (obligatorio)
+```yaml
+description: "Short post-sweep con burst agresivo confirmando continuación bajista"
+```
+Descripción legible de la tesis de la estrategia. Aparece en logs y en el frontend.
+Escribir en 1-2 líneas qué fenómeno de mercado explota la estrategia.
+
+### direction (obligatorio)
+```yaml
+direction: "LONG"    # Comprar primero, vender después (apuesta alcista)
+direction: "SHORT"   # Vender primero, comprar después (apuesta bajista)
+```
+La dirección es fija por estrategia. Si querés operar LONG y SHORT, creá dos YAMLs
+separados (ej: `mi_estrategia_long.yaml` y `mi_estrategia_short.yaml`).
+
+El motor usa la dirección para:
+- Calcular SL/TP (LONG: SL abajo, TP arriba. SHORT: SL arriba, TP abajo)
+- Filtrar por Market Mode en la dirección correcta (TRENDING_BULLISH permite LONG, bloquea SHORT)
+
+### enabled (obligatorio)
+```yaml
+enabled: true     # La estrategia se evalúa y puede generar señales
+enabled: false    # La estrategia se ignora completamente
+```
+Útil para deshabilitar temporalmente sin borrar el archivo.
+
+---
+
+## 3. Configuración Operativa
+
+### primary_timeframe (obligatorio)
+```yaml
+primary_timeframe: "5m"     # Scalping — evalúa cada 5 minutos
+primary_timeframe: "15m"    # Intradía corto
+primary_timeframe: "1h"     # Intradía largo
+primary_timeframe: "4h"     # Swing (no recomendado en RTB-Flow)
+```
+Define el horizonte temporal de la estrategia. Afecta:
+- La frecuencia esperada de señales (5m genera más trades que 1h)
+- La calibración interna de algunos indicadores
+
+**Para RTB-Flow (scalping/intradía):** Usar "5m" o "15m". El sistema está
+optimizado para estos timeframes.
+
+### cooldown_seconds (obligatorio)
+```yaml
+cooldown_seconds: 300     # 5 minutos entre señales de la misma estrategia
+cooldown_seconds: 600     # 10 minutos
+cooldown_seconds: 60      # 1 minuto (muy agresivo)
+```
+Después de generar una señal (entrada o salida), la estrategia no puede generar
+otra durante este tiempo. Evita re-entradas rápidas después de un SL.
+
+**Recomendación:** 300s (5 min) para scalping 5m. 600s (10 min) para 15m.
+
+### max_daily_trades (obligatorio)
+```yaml
+max_daily_trades: 10      # Máximo 10 operaciones por día
+max_daily_trades: 5       # Conservador
+max_daily_trades: 20      # Agresivo
+```
+Límite duro de trades por día (00:00 UTC se reinicia). Protege contra
+estrategias que generan demasiadas señales en condiciones de alta volatilidad.
+
+---
+
+## 4. Market Modes Permitidos
+
+```yaml
+allowed_market_modes:
+  - TRENDING_BULLISH      # Mercado alcista sostenido (HH + HL en 4H)
+  - TRENDING_BEARISH      # Mercado bajista sostenido (LH + LL en 4H)
+  - RANGE                 # Mercado lateral (precio entre VAH y VAL)
+  - TRANSITION            # Mercado en transición (squeeze de OI o divergencia CVD)
+```
+
+La estrategia SOLO opera cuando el MarketModeClassifier detecta uno de los modos
+listados. Si el modo actual no está en la lista, la estrategia emite HOLD.
+
+### Cómo funciona el MarketModeClassifier
+
+El clasificador evalúa cada 4 horas mirando las últimas 6 barras de 4H (24 horas):
+
+| Modo | Condición |
+|---|---|
+| TRANSITION | OI squeeze activo en 4H O divergencia CVD en 4H |
+| TRENDING_BULLISH | Patrón HH+HL (higher high + higher low) en últimas 3 barras Y 2+ cierres sobre VWAP |
+| TRENDING_BEARISH | Patrón LH+LL (lower high + lower low) en últimas 3 barras Y 2+ cierres bajo VWAP |
+| RANGE | Precio dentro del Value Area (VAL ≤ precio ≤ VAH) |
+| Default | Mantiene el modo anterior si ninguna condición se cumple |
+
+### Combinaciones típicas por tipo de estrategia
+
+| Tipo de estrategia | Market Modes | Razón |
+|---|---|---|
+| Momentum LONG | [TRENDING_BULLISH] | Solo opera a favor de la tendencia alcista |
+| Momentum SHORT | [TRENDING_BEARISH] | Solo opera a favor de la tendencia bajista |
+| Mean-reversion LONG | [TRENDING_BULLISH, RANGE] | Compra en soporte en tendencia o rango |
+| Mean-reversion SHORT | [TRENDING_BEARISH, RANGE] | Vende en resistencia |
+| Breakout | [RANGE, TRANSITION] | Opera la ruptura del rango |
+| Aggressive scalping | [TRENDING_BULLISH, TRENDING_BEARISH, RANGE] | Opera en cualquier contexto direccional |
+
+---
+
+## 5. Condiciones de Entrada — Sistema de Convergencia
+
+Esta es la sección más importante del YAML. Define CUÁNDO abrir una posición.
+
+### Estructura: Required + Optional
+
+```yaml
+required_conditions:               # TODAS deben cumplirse (AND)
+  - module: "orderflow"           # ① Módulo del indicador
+    indicator: "delta_current"      # ② Nombre del indicador en el registry
+    timeframe: "5m"               # ③ Timeframe (opcional según indicador)
+    operator: ">"                  # ④ Operador de comparación
+    value: 100                    # ⑤ Valor de referencia (threshold)
+    description: "Delta spike"     # ⑥ Descripción legible
+
+optional_conditions:                # N de M deben cumplirse
+  min_required: 2                  # Mínimo de opcionales requeridas
+  conditions:
+    - module: "depth"
+      indicator: "sat_on_bid"
+      operator: "=="
+      value: true
+      description: "Sat on bid confirmando"
+```
+
+### ① module — Módulo del indicador
+
+```yaml
+module: "orderflow"     # Módulo 3.1 — delta, CVD, absorción, sweep, OI, etc.
+module: "depth"         # Módulo 3.2 — DOM, walls, stacking, pulling, spoofing
+module: "general"       # Módulo 3.0 — VWAP, price levels, bar stats
+```
+
+### ② indicator — Nombre del indicador
+
+El nombre EXACTO como está registrado en el IndicatorRegistry.
+Ver la sección 6 para la referencia completa.
+
+**IMPORTANTE sobre timeframes en el nombre:**
+Algunos indicadores tienen el timeframe como SUFIJO en el registry, pero en el YAML
+el timeframe va en un campo separado:
+
+```yaml
+# CORRECTO — timeframe como campo separado:
+indicator: "delta_current"
+timeframe: "5m"
+# → El motor busca "delta_current_5m" en el registry
+
+# INCORRECTO — no incluir el timeframe en el nombre:
+indicator: "delta_current_5m"    # ❌ ERROR — el motor buscaría "delta_current_5m_5m"
+```
+
+Indicadores SIN timeframe (realtime, datos instantáneos):
+```yaml
+indicator: "dom_imbalance_pct"    # No lleva timeframe — dato del DOM en tiempo real
+indicator: "sat_on_bid"           # Estado instantáneo del book
+indicator: "level_rejection_long" # Evaluado en tiempo real
+```
+
+### ③ timeframe — Timeframe del indicador (opcional)
+
+```yaml
+timeframe: "5m"      # Barras de 5 minutos
+timeframe: "15m"     # Barras de 15 minutos
+timeframe: "1h"      # Barras de 1 hora
+timeframe: "4h"      # Barras de 4 horas (para condiciones de contexto)
+timeframe: "1D"      # Barras diarias (raro en scalping)
+```
+
+**Cuándo poner timeframe:**
+- Indicadores que acumulan por barra: delta, CVD, absorption_count, imbalance, etc.
+- Indicadores de OI que se calculan por período: oi_longs_entering, oi_squeeze, etc.
+- Indicadores de footprint: footprint_vpoc, footprint_vah, etc.
+
+**Cuándo NO poner timeframe (omitir la línea):**
+- Indicadores realtime del DOM: dom_imbalance_pct, nearest_bid_wall, sat_on_bid, etc.
+- Indicadores realtime del tape: level_rejection_long, sweep_direction, aggressive_burst
+- Indicadores de estado: spoofing_detected, price_above_vwap_session
+
+### ④ operator — Operador de comparación
+
+```yaml
+operator: ">"       # Mayor que (para floats: delta > 100)
+operator: "<"       # Menor que (para floats: delta < -100)
+operator: ">="      # Mayor o igual
+operator: "<="      # Menor o igual
+operator: "=="      # Igual (para bools: == true, strings: == "BULLISH")
+operator: "!="      # Diferente (para filtros negativos: spoofing_detected != true)
+```
+
+**Regla de oro por tipo de dato:**
+
+| Tipo de dato | Operadores típicos | Ejemplo |
+|---|---|---|
+| float | >, <, >=, <= | delta_current > 100 |
+| bool | == | level_rejection_long == true |
+| string | == | cvd_divergence == "BULLISH" |
+| float (que puede ser null) | != | nearest_bid_wall != null |
+
+### ⑤ value — Valor de referencia (threshold)
+
+El tipo del value debe coincidir con el tipo de dato del indicador:
+
+```yaml
+# Float:
+value: 100           # Número entero → se compara como float
+value: 0.5           # Número decimal
+value: -100          # Número negativo (para SHORT: delta < -100)
+
+# Bool:
+value: true          # Booleano (sin comillas)
+value: false
+
+# String:
+value: "BULLISH"     # String (con comillas)
+value: "SELL"
+value: "BUYERS"
+
+# Null (para verificar existencia):
+value: null          # Usado con != para "indicador existe y tiene valor"
+```
+
+**CUIDADO con los tipos:**
+```yaml
+# ✅ CORRECTO — bool sin comillas:
+value: true
+
+# ❌ INCORRECTO — string "true" no es bool true:
+value: "true"
+
+# ✅ CORRECTO — string con comillas:
+value: "BULLISH"
+
+# ❌ INCORRECTO — BULLISH sin comillas puede interpretarse mal:
+value: BULLISH       # Depende del parser YAML — mejor siempre con comillas
+```
+
+### Required vs Optional
+
+**Required conditions:** TODAS deben cumplirse para generar señal.
+Son los indicadores core que definen la tesis del trade.
+Si cualquier required falla, no hay señal.
+
+**Optional conditions:** Al menos `min_required` de las `M` condiciones deben cumplirse.
+Son indicadores de soporte que añaden confianza.
+El convergence_score = required_passed + optional_passed se usa para position sizing.
+
+### ⑧ description — Descripción legible
+```yaml
+description: "Delta spike comprador en 5m (>100 BTC)"
+```
+Texto libre que aparece en logs y reportes. No afecta la lógica.
+Útil para debugging — cuando un trade se abre, el log muestra qué condiciones
+se cumplieron con sus descripciones.
+
+---
+
+## 6. Referencia Completa de Indicadores
+
+### 6.1 — Módulo "orderflow" (Order Flow)
+
+#### Delta — Diferencia entre volumen comprador y vendedor
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| delta | 5m/15m/1h/4h | float | Delta de la ÚLTIMA barra cerrada |
+| delta_current | 5m/15m/1h/4h | float | Delta de la barra EN CURSO (se actualiza con cada trade) |
+| delta_accum_24bars | 4h | float | Delta acumulado de las últimas 24 barras (contexto macro) |
+| delta_dominance | 5m/15m/1h | string | "BUYERS" / "SELLERS" / "NEUTRAL" |
+| delta_ratio | 5m/15m/1h | float | buy_volume / sell_volume |
+
+Ejemplos YAML:
+```yaml
+# required — spike de compra en barra activa de 5m
+- module: "orderflow"
+  indicator: "delta_current"
+  timeframe: "5m"
+  operator: ">"
+  value: 100
+  description: "Delta spike comprador >100 BTC en 5m"
+
+# Mismo para SHORT (delta negativo):
+- module: "orderflow"
+  indicator: "delta_current"
+  timeframe: "5m"
+  operator: "<"
+  value: -100
+  description: "Delta spike vendedor <-100 BTC en 5m"
+
+# optional — delta acumulado macro positivo en 4H
+- module: "orderflow"
+  indicator: "delta_accum_24bars"
+  timeframe: "4h"
+  operator: ">"
+  value: 0
+  description: "Delta acumulado 24 barras 4H positivo"
+```
+
+Thresholds recomendados para delta_current:
+
+| Threshold | Equivalente en $ (~$80k BTC) | Perfil |
+|---|---|---|
+| 50 BTC | ~$4M | Moderado — señales frecuentes |
+| 100 BTC | ~$8M | Estándar — buen balance |
+| 150 BTC | ~$12M | Conservador — pocas señales de alta calidad |
+| 200 BTC | ~$16M | Muy conservador — solo movimientos grandes |
+
+#### CVD — Cumulative Volume Delta
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| cvd | 5m/15m/1h/4h | float | CVD absoluto del período |
+| cvd_divergence | 5m/15m/1h/4h | string | "BULLISH" / "BEARISH" / None |
+| cvd_change | 5m/15m/1h | float | Cambio de CVD en la última barra |
+
+```yaml
+# optional — divergencia CVD alcista (presión compradora oculta)
+- module: "orderflow"
+  indicator: "cvd_divergence"
+  timeframe: "5m"
+  operator: "=="
+  value: "BULLISH"
+  description: "CVD divergencia alcista en 5m"
+```
+
+**¿Qué es una divergencia CVD?**
+El precio baja pero el CVD sube = los compradores están acumulando silenciosamente.
+El precio sube pero el CVD baja = los vendedores están distribuyendo.
+
+#### Absorption — Detección de absorción pasiva
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| absorption_sell_count | 5m/15m/1h/4h | int | Nº de barras con absorción vendedora en ventana |
+| absorption_buy_count | 5m/15m/1h/4h | int | Nº de barras con absorción compradora |
+| absorption_sell_cluster | 4h | bool | True si ≥2 barras con absorción vendedora |
+| absorption_buy_cluster | 4h | bool | True si ≥2 barras con absorción compradora |
+
+```yaml
+# required — absorción vendedora (vendedores absorbidos por pasivos → señal ALCISTA)
+- module: "orderflow"
+  indicator: "absorption_sell_count"
+  timeframe: "5m"
+  operator: ">="
+  value: 2
+  description: "Absorción vendedora ≥2 barras en 5m → señal alcista"
+
+# optional — cluster de absorción en 4H (contexto macro)
+- module: "orderflow"
+  indicator: "absorption_sell_cluster"
+  timeframe: "4h"
+  operator: "=="
+  value: true
+  description: "Cluster de absorción vendedora en 4H"
+```
+
+**NOTA IMPORTANTE sobre la lógica de absorción:**
+- `absorption_SELL_count >= 2` es señal **LONG** (vendedores fueron absorbidos → alcista)
+- `absorption_BUY_count >= 2` es señal **SHORT** (compradores fueron absorbidos → bajista)
+Esto confunde al principio — recordar que "absorción vendedora" = vendedores fallaron.
+
+#### Aggressive Orders — Órdenes agresivas (whales)
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| aggressive_whale_dominance | — (rolling) | string | "BUY" / "SELL" / "NEUTRAL" |
+| aggressive_burst_detected | — (realtime) | bool | Burst de órdenes agresivas detectado |
+| aggressive_burst_direction | — (realtime) | string | "BUY" / "SELL" / None |
+| aggressive_rolling_5m | — (rolling) | float | BTC agresivos acumulados en 5 min |
+
+```yaml
+# optional — whales comprando agresivamente
+- module: "orderflow"
+  indicator: "aggressive_whale_dominance"
+  operator: "=="
+  value: "BUY"
+  description: "Whales dominan el tape comprando"
+
+# required — burst de agresivos
+- module: "orderflow"
+  indicator: "aggressive_burst_detected"
+  operator: "=="
+  value: true
+  description: "Burst de órdenes agresivas detectado"
+```
+
+#### Sweep — Barrido de liquidez
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| sweep_detected | — (realtime) | bool | Sweep activo |
+| sweep_direction | — (realtime) | string | "BUY" / "SELL" / None |
+| sweep_count | 5m | int | Número de sweeps en la ventana |
+
+```yaml
+# required — sweep de liquidez bajista → entrada LONG (reversa post-sweep)
+# Lógica: sweep "SELL" = barrieron stops de longs → ahora los longs van a entrar
+- module: "orderflow"
+  indicator: "sweep_direction"
+  operator: "=="
+  value: "SELL"
+  description: "Sweep bajista detectado → reversa alcista esperada"
+
+# required — SIEMPRE combinar sweep_direction con sweep_detected activo
+- module: "orderflow"
+  indicator: "sweep_detected"
+  operator: "=="
+  value: true
+  description: "Sweep activo (confirmación)"
+```
+
+**IMPORTANTE:** `sweep_direction` puede tener valor residual de un sweep anterior.
+SIEMPRE combinar con `sweep_detected == true` para confirmar que hay un sweep activo.
+
+#### Level Rejection — Rechazo de precio en niveles clave
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| level_rejection_long | — (realtime) | bool | Nivel actuó como soporte (rebote alcista) |
+| level_rejection_short | — (realtime) | bool | Nivel actuó como resistencia (rechazo bajista) |
+| level_rejection_type | — (realtime) | string | "VPOC" / "VAH" / "VAL" / "NAKED_VPOC" / "VWAP" |
+
+```yaml
+# required — rechazo de nivel clave confirmado con volumen
+- module: "orderflow"
+  indicator: "level_rejection_long"
+  operator: "=="
+  value: true
+  description: "Rechazo alcista en nivel clave (VPOC/VAH/VAL/VWAP)"
+```
+
+El indicador se activa cuando: precio toca un nivel de referencia + delta revierte
+en la dirección esperada dentro de 45 segundos. Se mantiene activo 120 segundos.
+
+#### OI Signals — Open Interest
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| oi_longs_entering | 1h/4h | bool | Nuevas posiciones long entrando (OI↑ + delta positivo) |
+| oi_shorts_entering | 1h/4h | bool | Nuevas posiciones short entrando (OI↑ + delta negativo) |
+| oi_squeeze | 1h/4h | bool | OI comprimido (potencial breakout) |
+| oi_alignment | 4h | bool | OI alineado con la dirección del delta |
+
+```yaml
+# optional — dinero nuevo entrando en longs (1H, no 5m — OI pollea cada 60s)
+- module: "orderflow"
+  indicator: "oi_longs_entering"
+  timeframe: "1h"
+  operator: "=="
+  value: true
+  description: "Nuevas posiciones LONG entrando (OI + delta positivo)"
+```
+
+**⚠️ NO usar oi_longs_entering con timeframe 5m.** El OI se pollea via REST cada 60
+segundos — en barras de 5 min es común que oi_change=0 entre cierres. Usar 1h mínimo.
+
+#### Trapped Traders — Traders atrapados
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| trapped_longs_active | 5m/15m/1h/4h | bool | Hay longs atrapados (compraron caro, precio bajo) |
+| trapped_shorts_active | 5m/15m/1h/4h | bool | Hay shorts atrapados (vendieron barato, precio alto) |
+
+```yaml
+# optional — shorts atrapados → fuel alcista (tienen que comprar para cerrar)
+- module: "orderflow"
+  indicator: "trapped_shorts_active"
+  timeframe: "4h"
+  operator: "=="
+  value: true
+  description: "Shorts atrapados en 4H → presión compradora potencial"
+```
+
+#### Liquidaciones
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| liq_above_avg | 5m | bool | Liquidaciones por encima del promedio |
+| liq_dominant | 5m | string | "LONG" (longs liquidados) / "SHORT" (shorts liquidados) |
+| liq_cascade_active | — | bool | Cascada de liquidaciones en curso |
+
+```yaml
+# optional — liquidaciones elevadas (contexto de volatilidad)
+- module: "orderflow"
+  indicator: "liq_above_avg"
+  timeframe: "5m"
+  operator: "=="
+  value: true
+  description: "Liquidaciones por encima del promedio"
+```
+
+#### Imbalance — Footprint imbalance
+
+| Indicador | Timeframe | Tipo | Descripción |
+|---|---|---|---|
+| imbalance_stacked_buy | 5m/15m | bool | Imbalance apilado de compradores |
+| imbalance_stacked_sell | 5m/15m | bool | Imbalance apilado de vendedores |
+| imbalance_dominant | 5m/15m | string | "BUYERS" / "SELLERS" / "NEUTRAL" |
+
+```yaml
+# optional — imbalance stacked (presión compradora sostenida en footprint)
+- module: "orderflow"
+  indicator: "imbalance_stacked_buy"
+  timeframe: "5m"
+  operator: "=="
+  value: true
+  description: "Imbalance stacked compradores en 5m"
+```
+
+### 6.2 — Módulo "depth" (Profundidad / DOM)
+
+**⚠️ Estos indicadores solo están disponibles en backtest modo "full" (requiere datos
+del DepthHFRecorder). En modo fast/precise, retornan None y se tratan como permisivos
+(la condición se ignora, no bloquea la señal).**
+
+#### DOM — Desequilibrio del libro de órdenes
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| dom_imbalance_pct | float | Desequilibrio bid/ask en %. Rango: -100 a +100 |
+| dom_pressure | string | "STRONG_BID" / "BID" / "ASK" / "STRONG_ASK" / "NEUTRAL" |
+| dom_ratio | float | bid_total / ask_total |
+
+```yaml
+# required — DOM con fuerte desequilibrio alcista
+- module: "depth"
+  indicator: "dom_imbalance_pct"
+  operator: ">"
+  value: 40
+  description: "DOM imbalance extremo alcista (>40%)"
+
+# Para SHORT:
+- module: "depth"
+  indicator: "dom_imbalance_pct"
+  operator: "<"
+  value: -40
+  description: "DOM imbalance extremo bajista (<-40%)"
+```
+
+Escala de dom_imbalance_pct:
+
+| Valor | Significado |
+|---|---|
+| > +30 | STRONG_BID — compradores dominan fuertemente |
+| +10 a +30 | BID — compradores dominan |
+| -10 a +10 | NEUTRAL |
+| -30 a -10 | ASK — vendedores dominan |
+| < -30 | STRONG_ASK — vendedores dominan fuertemente |
+
+#### Walls — Muros de liquidez
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| nearest_bid_wall | float o null | Precio del muro de compra más cercano |
+| nearest_ask_wall | float o null | Precio del muro de venta más cercano |
+
+```yaml
+# optional — hay un muro de compra cerca (soporte visible)
+- module: "depth"
+  indicator: "nearest_bid_wall"
+  operator: "!="
+  value: null
+  description: "Muro de bid cercano (soporte)"
+```
+
+#### Stacking / Pulling — Acumulación y retiro de liquidez
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| stacking_direction_signal | string | "BULLISH" / "BEARISH" / "NEUTRAL" |
+| pulling_direction_signal | string | "BULLISH" / "BEARISH" / "NEUTRAL" |
+
+```yaml
+# optional — stacking alcista (acumulando órdenes en bid = construyendo soporte)
+- module: "depth"
+  indicator: "stacking_direction_signal"
+  operator: "=="
+  value: "BULLISH"
+  description: "Stacking alcista — construyendo soporte en bid"
+
+# optional — pulling alcista (retirando órdenes del ask = despejando resistencia)
+- module: "depth"
+  indicator: "pulling_direction_signal"
+  operator: "=="
+  value: "BULLISH"
+  description: "Pulling alcista — despejando resistencia en ask"
+```
+
+#### Pay Movement — Urgencia institucional
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| pay_up_detected | bool | Alguien cruzó el spread al ask (urgencia compradora) |
+| pay_down_detected | bool | Alguien cruzó el spread al bid (urgencia vendedora) |
+
+#### Otros indicadores depth
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| sat_on_bid | bool | Presencia pasiva sostenida en bid |
+| sat_on_offer | bool | Presencia pasiva sostenida en ask |
+| spoofing_detected | bool | Spoofing detectado (DOM no confiable) |
+| spoofing_direction | string | Dirección del spoofing |
+| exhaustion_signal | string | "ABOVE" / "BELOW" / "BOTH" / "NONE" |
+| flipping_detected | bool | Muro cambió de lado (bid↔ask) |
+| flipping_direction | string | Dirección del flip |
+
+```yaml
+# opcional — filtro negativo: solo operar si NO hay spoofing
+- module: "depth"
+  indicator: "spoofing_detected"
+  operator: "=="
+  value: false
+  description: "Sin spoofing detectado (DOM confiable)"
+```
+
+### 6.3 — Módulo "general"
+
+| Indicador | Tipo | Descripción |
+|---|---|---|
+| price_above_vwap_session | bool | Precio actual está sobre el VWAP de sesión |
+| vwap_session | float | Precio del VWAP de sesión |
+| price_vs_vwap_session_pct | float | Distancia al VWAP en % |
+
+```yaml
+# opcional — precio sobre VWAP (contexto alcista fino)
+- module: "general"
+  indicator: "price_above_vwap_session"
+  operator: "=="
+  value: true
+  description: "Precio sobre VWAP de sesión"
+```
+
+---
+
+## 7. Market Mode — Filtro Macro de Contexto
+
+El Motor de Señales evalúa `context.allows_direction("LONG")` que requiere únicamente:
+- Market Mode está en `allowed_market_modes` de la estrategia
+
+**Si el Market Mode no permite la dirección, NINGUNA estrategia genera señal.**
+No hay Scorecard ni Caso Contrario — el filtro macro es solo el Market Mode.
+
+El Market Mode se recalcula al cierre de cada vela 4H y se cachea hasta el siguiente cierre.
+
+### Cómo funciona el MarketModeClassifier (referencia)
+
+| Modo | Condición |
+|---|---|
+| TRANSITION | OI squeeze activo en 4H O divergencia CVD en 4H |
+| TRENDING_BULLISH | Patrón HH+HL en últimas 3 barras de 4H Y 2+ cierres sobre VWAP |
+| TRENDING_BEARISH | Patrón LH+LL en últimas 3 barras de 4H Y 2+ cierres bajo VWAP |
+| RANGE | Precio dentro del Value Area (VAL ≤ precio ≤ VAH) |
+
+---
+
+## 8. Sistema de Convergencia — Position Sizing
+
+### Convergence Score
+
+El `convergence_score` es el total de condiciones cumplidas (required + optional).
+Se usa para dimensionar la posición — no para filtrar la señal.
+
+### Position Size basado en convergencia
+
+```yaml
+position_size:
+  base_pct: 1.0           # Tamaño base como % del capital
+  per_extra_optional: 0.25 # +% por cada opcional extra cumplida sobre el mínimo
+  max_pct: 2.5            # Tope máximo
+```
+
+**Cómo se calcula:**
+```
+extras = opcionales_cumplidas - min_required
+size = base_pct + (extras × per_extra_optional)
+size = min(size, max_pct)
+```
+
+**Ejemplo:** `base_pct=1.0`, `min_required=2`, se cumplen 4 opcionales:
+```
+extras = 4 - 2 = 2
+size = 1.0 + (2 × 0.25) = 1.5%
+```
+
+Con $500 de capital y leverage 5x:
+| Opcionales cumplidas | extras | % capital | Capital usado | Exposición (5x) |
+|---|---|---|---|---|
+| min_required (2) | 0 | 1.0% | $5.00 | $25.00 |
+| min_required + 1 (3) | 1 | 1.25% | $6.25 | $31.25 |
+| min_required + 2 (4) | 2 | 1.50% | $7.50 | $37.50 |
+| min_required + 3 (5) | 3 | 1.75% | $8.75 | $43.75 |
+| max (cap 2.5%) | — | 2.5% | $12.50 | $62.50 |
+
+**Recomendación:** Mantener `base_pct=1.0` y `max_pct=2.5` durante la fase de
+validación (Pasos 6-9). Escalar después de 50+ trades en paper trading con WR > 55%.
+
+---
+
+## 9. Stop Loss
+
+```yaml
+stop_loss:
+  type: "fixed_pct"        # Tipo de SL
+  value: 0.5               # Valor según el tipo
+```
+
+### Tipos de Stop Loss
+
+#### fixed_pct — Porcentaje fijo desde el precio de entrada
+```yaml
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5               # 0.5% desde el entry price
+```
+- LONG: SL = entry_price × (1 - 0.005)
+- SHORT: SL = entry_price × (1 + 0.005)
+- Es el más simple y confiable. **Recomendado para empezar.**
+
+| Value | Movimiento en BTC ~$80k | Uso |
+|---|---|---|
+| 0.3 | ~$240 | Scalping ultra-tight |
+| 0.5 | ~$400 | Scalping estándar |
+| 0.7 | ~$560 | Scalping amplio |
+| 1.0 | ~$800 | Intradía |
+
+#### below_indicator — Debajo de un indicador (ej: muro de liquidez)
+```yaml
+stop_loss:
+  type: "below_indicator"
+  module: "depth"
+  indicator: "nearest_bid_wall"
+  value: 0.1               # No usado directamente — ver offset_pct
+  offset_pct: 0.1           # 0.1% debajo del muro
+```
+- LONG: SL = nearest_bid_wall × (1 - 0.001)
+- Requiere que el indicador esté disponible (depth module activo)
+- **Si el indicador retorna None (backtest fast/precise), usa un fallback de
+  (value + offset_pct)% fijo.** Verificar que el fallback produce un SL razonable.
+- **Recomendación:** Usar `fixed_pct` en backtest, `below_indicator` solo en live
+  donde el depth module está activo.
+
+#### percentage — Alias de fixed_pct
+```yaml
+stop_loss:
+  type: "percentage"
+  value: 0.5
+```
+Funciona igual que fixed_pct.
+
+---
+
+## 10. Take Profit
+
+```yaml
+take_profit:                # TP1 — primer objetivo
+  type: "rr_ratio"
+  value: 1.5
+
+take_profit_2:              # TP2 — segundo objetivo (opcional)
+  type: "rr_ratio"
+  value: 2.5
+```
+
+### Tipos de Take Profit
+
+#### rr_ratio — Ratio riesgo/recompensa (RECOMENDADO)
+```yaml
+take_profit:
+  type: "rr_ratio"
+  value: 1.5               # 1.5 veces el riesgo del SL
+```
+- Si SL = 0.5% → TP1 = 0.75% (0.5 × 1.5)
+- Si SL = 0.7% → TP1 = 1.05% (0.7 × 1.5)
+- **Ventaja:** El R:R se mantiene constante cuando cambiás el SL
+- **Desventaja:** El TP escala con el SL (si SL es grande, TP es muy lejano)
+
+| rr_ratio | Significado | Perfil |
+|---|---|---|
+| 1.0 | Ganás lo mismo que arriesgás | Requiere WR > 55% para ser rentable |
+| 1.5 | Ganás 1.5x lo que arriesgás | Requiere WR > 45% |
+| 2.0 | Ganás 2x lo que arriesgás | Requiere WR > 40% |
+| 3.0 | Ganás 3x lo que arriesgás | Requiere WR > 30% (pero pocas veces se alcanza) |
+
+#### fixed_pct — Porcentaje fijo independiente del SL
+```yaml
+take_profit:
+  type: "fixed_pct"
+  value: 0.65              # 0.65% desde el entry price
+```
+- LONG: TP = entry_price × (1 + 0.0065)
+- No escala con el SL — útil cuando sabés que el movimiento típico es de X%
+- **Usar con cuidado:** si SL 0.3% y TP 0.65%, el R:R es 2.17. Si SL 0.8% y TP 0.65%,
+  el R:R es 0.81 (peor que 1:1).
+
+### TP1 vs TP2 — Cierre parcial
+
+Cuando el precio alcanza TP1:
+1. Se cierra el `tp1_close_pct` de la posición (default 50%)
+2. El trailing stop se puede activar para proteger el remanente
+3. Si el precio sigue a favor y alcanza TP2, se cierra el remanente
+
+Si no definís take_profit_2, el TP2 no existe y el remanente post-TP1 depende
+del trailing, max_hold, o exit_conditions.
+
+---
+
+## 11. Condiciones de Salida (exit_conditions)
+
+```yaml
+exit_conditions:
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "Delta 5m se vuelve negativo"
+```
+
+Las exit_conditions son COMPLEMENTARIAS al ExitManager. El flujo es:
+1. ExitManager evalúa SL/TP/trailing/context/max_hold
+2. Si ExitManager no cierra → el motor evalúa exit_conditions del YAML
+3. Si alguna exit_condition se cumple → cierra la posición
+
+### Cuándo usar exit_conditions
+
+- Para cerrar cuando un indicador específico se revierte
+- Como "red de seguridad" adicional al ExitManager
+- Para lógica de salida que no se puede expresar con SL/TP/trailing
+
+### Cuándo NO usar exit_conditions
+
+- **NO usar indicadores que se revierten en segundos** (delta_current, burst_detected,
+  sat_on_bid). Estos causan cierres inmediatos que sabotean la estrategia
+  (el 75% de exit_condition que vimos en la validación v3 era por esto).
+- **NO usar indicadores que simplemente "dejan de ser true"** cuando el evento pasa
+  (sweep_detected == false → el sweep duró 5 segundos, claro que ya no está activo).
+
+**Regla:** Las exit_conditions deben detectar un CAMBIO ESTRUCTURAL, no la
+desaparición natural del evento que generó la entrada.
+
+Buenas exit_conditions:
+```yaml
+# Buena: el momentum se invirtió en timeframe mayor (cambio estructural)
+- module: "orderflow"
+  indicator: "cvd_divergence"
+  timeframe: "15m"
+  operator: "=="
+  value: "BEARISH"
+  description: "CVD divergencia bajista en 15m (cambio de momentum)"
+
+# Buena: cascada de liquidaciones (evento de estrés)
+- module: "orderflow"
+  indicator: "liq_cascade_active"
+  operator: "=="
+  value: true
+  description: "Cascada de liquidaciones activa"
+```
+
+Malas exit_conditions:
+```yaml
+# Mala: delta current fluctúa con cada trade — siempre se va a cumplir
+- module: "orderflow"
+  indicator: "delta_current"
+  timeframe: "5m"
+  operator: "<"
+  value: 0
+  description: "Delta corriente negativo"   # ❌ Cierra en minutos siempre
+
+# Mala: sat_on_bid es estado instantáneo — no indica cambio real
+- module: "depth"
+  indicator: "sat_on_bid"
+  operator: "=="
+  value: false
+  description: "Sat on bid desaparece"   # ❌ Cierra cuando el pasivo se mueve
+```
+
+**Recomendación para empezar:** Dejar exit_conditions VACÍO y confiar en el ExitManager
+(SL + TP + trailing + context_invalidation + max_hold). Agregar exit_conditions solo
+después de analizar los trades y ver que necesitás una salida específica.
+
+```yaml
+exit_conditions: []     # Vacío — ExitManager se encarga de todo
+```
+
+---
+
+## 12. Configuración de Salidas Avanzada (exit_config)
+
+```yaml
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.0
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+```
+
+### trailing — Stop Loss móvil
+
+```yaml
+trailing:
+  enabled: true              # Activar trailing stop
+  type: "structure"          # Tipo de trailing
+  activation_rr: 1.0         # Activar al alcanzar 1.0 × riesgo en ganancia
+  use_vpoc: true             # Usar VPOC como nivel de trailing (solo structure)
+  use_swing: true            # Usar swing como nivel de trailing (solo structure)
+  offset_pct: 0.05           # 0.05% de offset debajo del nivel de estructura
+```
+
+**type options:**
+
+| Tipo | Cómo funciona |
+|---|---|
+| structure | Usa VPOC footprint y VWAP como niveles de trailing SL. El SL se mueve al nivel de estructura más reciente que esté entre el entry y el precio actual. Más inteligente pero requiere datos. |
+| percentage | SL fijo a X% debajo del máximo alcanzado (LONG) o arriba del mínimo (SHORT). Simple y confiable. |
+| breakeven | Mueve el SL al precio de entrada cuando hay ganancia. No avanza más allá. Conservador. |
+
+**activation_rr:** El trailing NO se activa inmediatamente. Espera a que el trade
+alcance X veces el riesgo en ganancia. Con activation_rr: 1.0 y SL 0.5%, el trailing
+se activa cuando el trade tiene +0.5% de ganancia (1.0 × 0.5%).
+
+### tp1_close_pct — Porcentaje de cierre en TP1
+
+```yaml
+tp1_close_pct: 50            # Cerrar 50% de la posición en TP1
+```
+Rango: 0-100. Con 50%, la mitad de la posición se cierra en TP1 como ganancia
+asegurada, y la otra mitad sigue corriendo con trailing hasta TP2 o SL.
+
+| Valor | Efecto |
+|---|---|
+| 30 | Cierra poco en TP1, deja correr más → más upside pero más riesgo |
+| 50 | Balance estándar — **recomendado** |
+| 70 | Asegura más ganancia rápido, poco upside restante |
+| 100 | Cierra todo en TP1, TP2 nunca se alcanza |
+
+### context_invalidation — Salir si el Market Mode cambia
+
+```yaml
+context_invalidation: true    # SIEMPRE dejarlo en true
+```
+Si el Market Mode cambia a uno que no está en `allowed_market_modes` mientras tenés
+una posición abierta, la cierra. Es la red de seguridad macro — si el mercado
+cambió de régimen, no querés seguir en el trade.
+
+### max_hold_seconds — Tiempo máximo de holding
+
+```yaml
+max_hold_seconds: 1800        # 30 minutos máximo
+```
+Si el trade no llegó a SL ni a TP en este tiempo, se cierra al precio actual.
+Evita quedar atrapado en trades que no van a ningún lado.
+
+| Valor | Equivalencia | Uso |
+|---|---|---|
+| 900 | 15 min | Scalping ultra-rápido (5m) |
+| 1800 | 30 min | Scalping estándar (5m) |
+| 2400 | 40 min | Scalping amplio |
+| 3600 | 1 hora | Intradía corto (15m) |
+| 7200 | 2 horas | Intradía largo (1h) |
+| 0 | Sin límite | NO recomendado — trades pueden quedar abiertos indefinidamente |
+
+### exit_on_exhaustion — Salir en agotamiento del tape
+
+```yaml
+exit_on_exhaustion: false     # Solo activar si Módulo 3.2 (depth) está activo
+```
+Cierra la posición si el Módulo 3.2 detecta agotamiento de momentum en la dirección
+del trade. Solo funciona en live o backtest modo full.
+
+---
+
+## 13. Position Sizing Manual
+
+```yaml
+position_size:
+  base_pct: 1.0           # Tamaño base como % del capital
+  per_extra_optional: 0.25 # +% por cada opcional extra sobre el mínimo
+  max_pct: 2.5            # Tope máximo
+```
+
+El tamaño se calcula en base a la convergencia alcanzada:
+```
+extras = opcionales_cumplidas - min_required
+size = base_pct + (extras × per_extra_optional)
+size = min(size, max_pct)
+```
+
+Cada valor es el PORCENTAJE DEL CAPITAL que se asigna a la posición.
+Con leverage 5x, la exposición real es 5× ese porcentaje.
+
+**SIEMPRE incluir esta sección.** Si no está, usa defaults conservadores.
+
+---
+
+## 14. Tags
+
+```yaml
+tags:
+  - momentum
+  - orderflow
+  - scalping
+  - level2
+```
+
+Etiquetas informativas para filtrar y agrupar estrategias. No afectan la lógica.
+Útiles en el frontend para buscar y categorizar.
+
+---
+
+## 15. Ejemplo Completo Comentado
+
+```yaml
+# ═══════════════════════════════════════════════════════════════
+# IDENTIDAD
+# ═══════════════════════════════════════════════════════════════
+name: "sweep_continuation_short"        # Nombre único
+version: "2.0"                          # Versión post-optimización
+description: >                          # Descripción multi-línea
+  Short post-sweep alcista con burst agresivo confirmando
+  continuación bajista. Opera la reversa después de un barrido
+  de liquidez de shorts.
+direction: "SHORT"                      # Apuesta bajista
+enabled: true                           # Activa
+
+# ═══════════════════════════════════════════════════════════════
+# CONFIGURACIÓN OPERATIVA
+# ═══════════════════════════════════════════════════════════════
+primary_timeframe: "5m"                 # Scalping en velas de 5 minutos
+cooldown_seconds: 300                   # 5 min entre señales
+max_daily_trades: 10                    # Máximo 10 trades por día
+
+# ═══════════════════════════════════════════════════════════════
+# CONTEXTO DE MERCADO
+# Solo opera en tendencia bajista (el sweep alcista es la trampa
+# que precede la continuación bajista)
+# ═══════════════════════════════════════════════════════════════
+allowed_market_modes:
+  - TRENDING_BEARISH
+
+# ═══════════════════════════════════════════════════════════════
+# CONDICIONES DE ENTRADA
+# 
+# Tesis: un sweep alcista (BUY) barre los stops de shorts.
+# Después del sweep, si hay un burst de agresivos vendedores,
+# el mercado va a continuar bajando. El sweep fue una trampa.
+# ═══════════════════════════════════════════════════════════════
+entry_conditions:
+
+  # ── REQUIRED: Sweep alcista detectado ────────────────────────
+  # sweep_direction == "BUY" = barrieron hacia arriba (trampa alcista)
+  # Para SHORT, queremos que el sweep haya sido alcista (BUY)
+  - module: "orderflow"
+    indicator: "sweep_direction"
+    operator: "=="
+    value: "BUY"
+    description: "Sweep alcista detectado (trampa para shorts)"
+
+  # ── REQUIRED: Confirmación sweep activo ──────────────────────
+  - module: "orderflow"
+    indicator: "sweep_detected"
+    operator: "=="
+    value: true
+    description: "Sweep activo confirmado"
+
+  # ── REQUIRED: Burst agresivo vendedor ────────────────────────
+  # Después del sweep, los vendedores agresivos confirman la dirección real
+  - module: "orderflow"
+    indicator: "aggressive_burst_detected"
+    operator: "=="
+    value: true
+    description: "Burst de órdenes agresivas detectado"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+  # ── OPCIONAL: Delta corriente bajista ────────────────────────
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: "<"
+    value: -50
+    description: "Delta corriente bajista en 5m"
+
+  # ── OPCIONAL: Sesgo macro bajista ────────────────────────────
+  - module: "orderflow"
+    indicator: "delta_accum_24bars"
+    timeframe: "4h"
+    operator: "<"
+    value: 0
+    description: "Delta acumulado 24 barras 4H negativo (sesgo bajista)"
+
+# ═══════════════════════════════════════════════════════════════
+# CONDICIONES DE SALIDA (complementarias al ExitManager)
+# Vacías — dejamos que ExitManager maneje todo
+# ═══════════════════════════════════════════════════════════════
+exit_conditions: []
+
+# ═══════════════════════════════════════════════════════════════
+# GESTIÓN DE RIESGO
+# SL 0.5%, TP1 a 1.5R (0.75%), TP2 a 2.5R (1.25%)
+# ═══════════════════════════════════════════════════════════════
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5                            # 0.5% = ~$400 en BTC $80k
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.5                            # TP1 = 1.5 × SL = 0.75%
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 2.5                            # TP2 = 2.5 × SL = 1.25%
+
+# ═══════════════════════════════════════════════════════════════
+# SALIDAS AVANZADAS (ExitManager)
+# ═══════════════════════════════════════════════════════════════
+exit_config:
+  trailing:
+    enabled: true                       # Trailing stop activado
+    type: "structure"                   # Usa VPOC/VWAP como niveles
+    activation_rr: 1.0                  # Se activa al alcanzar 1R de ganancia
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05                    # 0.05% de margen bajo el nivel
+  tp1_close_pct: 50                     # Cerrar 50% en TP1
+  context_invalidation: true            # Salir si Market Mode cambia a no permitido
+  max_hold_seconds: 3600                # Máximo 1 hora
+  exit_on_exhaustion: false             # No usar (requiere depth module)
+
+# ═══════════════════════════════════════════════════════════════
+# POSITION SIZING (basado en convergencia — fase de validación)
+# ═══════════════════════════════════════════════════════════════
+position_size:
+  base_pct: 1.0           # Tamaño base 1% del capital
+  per_extra_optional: 0.25 # +0.25% por cada opcional extra sobre el mínimo
+  max_pct: 2.5            # Tope 2.5%
+
+# ═══════════════════════════════════════════════════════════════
+# TAGS
+# ═══════════════════════════════════════════════════════════════
+tags:
+  - sweep
+  - continuation
+  - orderflow
+  - scalping
+```
+
+---
+
+## 16. Errores Comunes y Cómo Depurarlos
+
+### Error: "Indicador X no existe en el registry"
+El nombre del indicador no coincide con lo que publica el módulo.
+Verificar en `TRIGGER_WEIGHTS_DESIGN.md` o correr el backend y ver el endpoint
+`GET /api/indicators/snapshot` para ver los nombres reales.
+
+### Error: 0 trades en 69 días
+Posibles causas:
+1. **Market Mode incompatible** → `allowed_market_modes` no incluye el modo dominante del período
+2. **Indicadores retornan None** en backtest (especialmente depth en fast/precise)
+3. **Thresholds muy altos en required_conditions** → nunca se cumplen todas simultáneamente
+4. **min_required de opcionales muy alto** → se exige más opcionales de las que existen
+5. **Cooldown muy largo** → estrategia bloqueada entre señales
+
+Depuración: Correr backtest con logging verbose y buscar las líneas "signal=HOLD — required".
+
+### Error: 100% exit_condition
+Las exit_conditions del YAML cierran los trades inmediatamente.
+Solución: Vaciar exit_conditions y confiar en el ExitManager.
+
+### Error: PF < 1.0 con WR > 45%
+Los trades ganadores ganan poco (RR real < 1.0). El SL puede estar demasiado
+amplio respecto al TP, o el trailing cierra prematuramente.
+
+### Error: type mismatch (operator ">" con value "BULLISH")
+Estás usando un operador numérico (>) con un indicador de tipo string.
+Verificar el tipo de dato del indicador en la sección 6.
+
+### Error: direction LONG con sweep_direction == "SELL"... ¿?
+Recordar: sweep_direction indica QUÉ DIRECCIÓN FUE BARRIDA, no hacia dónde vas.
+- sweep "SELL" = barrieron hacia abajo = stops de longs → después va a SUBIR → LONG
+- sweep "BUY" = barrieron hacia arriba = stops de shorts → después va a BAJAR → SHORT
+
+---
+
+*Manual de referencia YAML v2.0 — RTB-Flow Strategy Generator*
+*Última actualización: 2026-04-03 — Sistema de Convergencia Directa (sin Scorecard/Pesos/CS)*

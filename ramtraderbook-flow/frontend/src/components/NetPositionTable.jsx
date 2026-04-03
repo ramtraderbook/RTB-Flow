@@ -1,0 +1,167 @@
+import useStore from '../hooks/useStore'
+import { formatNumber } from '../utils/format'
+
+const GREEN = '#22c55e'
+const RED = '#ef4444'
+const BLUE = '#3b82f6'
+const YELLOW = '#f59e0b'
+const GRAY = '#94a3b8'
+const BORDER = '#1e293b'
+const BG = '#111827'
+const BG_ALT = '#1a2332'
+
+function TrendBadge({ trend }) {
+  const config = {
+    rising: { icon: '🔼', color: GREEN, label: 'Comprando' },
+    falling: { icon: '🔽', color: RED, label: 'Vendiendo' },
+    flat: { icon: '➡️', color: GRAY, label: 'Lateral' },
+  }
+  const { icon, color, label } = config[trend] || config.flat
+  return (
+    <span
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold"
+      style={{ backgroundColor: `${color}20`, color }}
+    >
+      <span>{icon}</span>
+      <span>{label}</span>
+    </span>
+  )
+}
+
+function MiniBar({ value, min, max, color = BLUE }) {
+  if (min === undefined || max === undefined || max <= min) {
+    return <div className="h-1.5 rounded" style={{ backgroundColor: BORDER }} />
+  }
+  const pct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100))
+  return (
+    <div className="h-1.5 rounded" style={{ backgroundColor: BORDER, position: 'relative', width: '100%' }}>
+      <div
+        className="h-1.5 rounded"
+        style={{
+          backgroundColor: color,
+          width: `${pct}%`,
+          transition: 'width 0.3s ease',
+        }}
+      />
+    </div>
+  )
+}
+
+function DivergencePanel({ divergence }) {
+  if (!divergence) return null
+  const { type, signal, ratio_change, price_change_pct } = divergence
+
+  const signalConfig = {
+    WHALES_BUYING_DIP: { color: GREEN, bg: '#22c55e20', label: '✅ Whales Comprando Dip', desc: 'Precio baja + Whales acumulan Longs' },
+    WHALES_SELLING_PUMP: { color: RED, bg: '#ef444420', label: '⚠️ Whales Vendiendo Pump', desc: 'Precio sube + Whales acumulan Shorts' },
+    TREND_CONFIRM: { color: BLUE, bg: '#3b82f620', label: '🔄 Tendencia Confirmada', desc: 'Whales a favor del precio' },
+    NEUTRAL: { color: GRAY, bg: '#94a3b820', label: '— Sin divergencia 4H', desc: 'Whales y precio sin desvío' },
+  }
+
+  const { color, bg, label, desc } = signalConfig[signal] || signalConfig.NEUTRAL
+
+  return (
+    <div
+      className="rounded p-3 mt-2"
+      style={{ backgroundColor: bg, border: `1px solid ${color}40` }}
+    >
+      <div className="flex items-center gap-2 mb-1">
+        <span className="text-xs font-semibold" style={{ color }}>{label}</span>
+      </div>
+      <div className="text-xs mb-2" style={{ color: GRAY }}>
+        <span>{desc}</span>
+      </div>
+      <div className="flex gap-4 text-xs font-mono">
+        <span style={{ color: ratio_change >= 0 ? GREEN : RED }}>
+          Ratio L/S: {ratio_change >= 0 ? '+' : ''}{formatNumber(ratio_change, 3)}
+        </span>
+        <span style={{ color: price_change_pct >= 0 ? GREEN : RED }}>
+          Precio: {price_change_pct >= 0 ? '+' : ''}{formatNumber(price_change_pct, 2)}%
+        </span>
+      </div>
+    </div>
+  )
+}
+
+export default function NetPositionTable() {
+  const indicators = useStore((s) => s.indicators)
+  const general = indicators?.general || {}
+
+  const ratio = general['net_ls_ratio'] || 0
+  const longPct = general['net_long_pct'] || 50
+  const shortPct = general['net_short_pct'] || 50
+  const trend1h = general['net_trend_1h'] || 'flat'
+  const trend4h = general['net_trend_4h'] || 'flat'
+  const percentile7d = general['net_percentile_7d']
+
+  const isExtreme = percentile7d !== null && (percentile7d >= 90 || percentile7d <= 10)
+
+  return (
+    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
+      {/* Header */}
+      <div
+        className="px-4 py-2 flex items-center justify-between"
+        style={{ borderBottom: `1px solid ${BORDER}` }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#38bdf8' }} />
+          <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
+            TOP TRADERS L/S
+          </span>
+        </div>
+        {isExtreme && (
+          <span className="text-xs font-semibold px-2 py-0.5 rounded" style={{ backgroundColor: '#f59e0b20', color: YELLOW }}>
+            ⚠ EXTREMO 7D
+          </span>
+        )}
+      </div>
+
+      <div className="p-4 space-y-4">
+        {/* Section 1: Main Bar */}
+        <div>
+          <div className="flex justify-between items-baseline mb-1">
+            <span className="text-xs font-semibold" style={{ color: GREEN }}>Longs: {formatNumber(longPct, 1)}%</span>
+            <span className="text-sm font-bold font-mono text-white">Ratio: {formatNumber(ratio, 3)}</span>
+            <span className="text-xs font-semibold" style={{ color: RED }}>Shorts: {formatNumber(shortPct, 1)}%</span>
+          </div>
+          
+          <div className="h-3 rounded overflow-hidden flex w-full" style={{ backgroundColor: BORDER }}>
+            <div style={{ width: `${longPct}%`, backgroundColor: GREEN, transition: 'width 0.3s ease' }} />
+            <div style={{ width: `${shortPct}%`, backgroundColor: RED, transition: 'width 0.3s ease' }} />
+          </div>
+        </div>
+
+        {/* Section 2: Trends */}
+        <div className="grid grid-cols-2 gap-2">
+          <div className="p-2 rounded flex justify-between items-center" style={{ backgroundColor: BG_ALT, border: `1px solid ${BORDER}` }}>
+            <span className="text-xs" style={{ color: GRAY }}>Whales 1H</span>
+            <TrendBadge trend={trend1h} />
+          </div>
+          <div className="p-2 rounded flex justify-between items-center" style={{ backgroundColor: BG_ALT, border: `1px solid ${BORDER}` }}>
+            <span className="text-xs" style={{ color: GRAY }}>Whales 4H</span>
+            <TrendBadge trend={trend4h} />
+          </div>
+        </div>
+
+        {/* Section 3: Percentile */}
+        <div>
+          <div className="flex justify-between text-xs mb-1">
+            <span style={{ color: GRAY }}>Percentil Semanal (7D)</span>
+            <span className="font-mono" style={{ color: isExtreme ? YELLOW : BLUE }}>
+              {percentile7d !== null ? `${formatNumber(percentile7d, 1)}%` : '—'}
+            </span>
+          </div>
+          <MiniBar value={percentile7d || 50} min={0} max={100} color={isExtreme ? YELLOW : BLUE} />
+        </div>
+
+        {/* Section 4: Divergence */}
+        <div>
+          <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: GRAY }}>
+            Comportamiento vs Precio (4H)
+          </div>
+          <DivergencePanel divergence={general['net_divergence']} />
+        </div>
+      </div>
+    </div>
+  )
+}

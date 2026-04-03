@@ -1,0 +1,79 @@
+"""Configuración global del backend RTB-Flow v1.0."""
+
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    """Configuración cargada desde variables de entorno o archivo .env."""
+
+    binance_api_key: str
+    binance_api_secret: str
+    symbol: str = "BTCUSDT"
+    use_testnet: bool = False
+    backend_host: str = "0.0.0.0"
+    backend_port: int = 8000
+    anthropic_api_key: str = ""
+
+    @property
+    def ws_url(self) -> str:
+        """URL base del WebSocket de Binance Futures."""
+        if self.use_testnet:
+            return "wss://stream.binancefuture.com/ws"
+        return "wss://fstream.binance.com/ws"
+
+    @property
+    def rest_url(self) -> str:
+        """URL base del REST API de Binance Futures."""
+        if self.use_testnet:
+            return "https://testnet.binancefuture.com"
+        return "https://fapi.binance.com"
+
+    @property
+    def stream_url(self) -> str:
+        """URL del combined stream con los 4 streams necesarios."""
+        symbol = self.symbol.lower()
+        base = self.ws_url.replace("/ws", "")
+        streams = (
+            f"{symbol}@aggTrade"
+            f"/{symbol}@depth@100ms"
+            f"/{symbol}@markPrice@1s"
+            f"/{symbol}@forceOrder"
+        )
+        return f"{base}/stream?streams={streams}"
+
+    class Config:
+        env_file = ".env"
+
+
+# Constantes del sistema
+TIMEFRAMES: dict[str, int] = {
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1D": 86400,
+}
+
+DOM_GROUP_SIZE: int = 250     # Default de agrupación (el frontend puede cambiarla dinámicamente)
+DOM_LEVELS: int = 25          # Niveles de $250 hacia arriba y hacia abajo del precio actual
+AGGRESSIVE_THRESHOLD_WHALE: float = 0.1
+AGGRESSIVE_THRESHOLD_LARGE: float = 0.01
+DOM_REST_INTERVAL: int = 3          # Segundos entre fetch REST del order book profundo
+OI_POLL_INTERVAL: int = 60
+MAX_AGGRESSIVE_ORDERS: int = 500
+MAX_LIQUIDATIONS: int = 200
+WS_RECONNECT_DELAY: int = 5
+WS_MAX_RECONNECT_DELAY: int = 60
+
+# Módulo 3.2 — Profundidad
+WALL_THRESHOLD_BTC: float = 5.0           # BTC para considerar un wall
+WALL_THRESHOLD_SIGMA: float = 2.0         # desviaciones estándar para wall
+PULLING_SIGNIFICANT_BTC: float = 0.5     # BTC para pulling significativo
+STACKING_SIGNIFICANT_BTC: float = 0.5    # BTC para stacking significativo
+PAY_MOVE_MIN_BTC: float = 1.0            # BTC mínimo para pay up/down
+LTHT_THRESHOLD_MINUTES: int = 10         # minutos para clasificar como LTHT
+SPOOFING_QTY_MIN_BTC: float = 2.0        # BTC mínimo para spoofing
+DEPTH_INDICATOR_THROTTLE_S: float = 0.5  # segundos entre actualizaciones de indicadores
+
+# Instancia global de settings (se carga al importar)
+settings = Settings()

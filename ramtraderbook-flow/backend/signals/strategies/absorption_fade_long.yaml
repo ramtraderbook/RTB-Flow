@@ -1,0 +1,98 @@
+name: "Absorption_Fade_Long"
+version: "2.0"
+description: "Long por absorción vendedora pasiva en soporte"
+direction: "LONG"
+enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 600
+max_daily_trades: 5
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "absorption_sell_cluster"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "Absorción vendedora cluster >=2 huellas en 4H"
+
+  - module: "depth"
+    indicator: "passive_absorption_active"
+    operator: "=="
+    value: true
+    description: "Absorción pasiva activa en libro"
+
+  - module: "orderflow"
+    indicator: "oi_longs_entering"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "OI: longs entrando en 4H (OI sube + delta positivo)"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "depth"
+      indicator: "sat_on_bid"
+      operator: "=="
+      value: true
+      description: "Sat on bid visible (contexto fino)"
+
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "Precio sobre VWAP (contexto)"
+
+exit_conditions:
+  - module: "depth"
+    indicator: "passive_absorption_active"
+    operator: "=="
+    value: false
+    description: "Absorción pasiva termina"
+
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "Cascada de liquidaciones activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+  offset_pct: 0.05
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.5
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 4.0
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.0
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - absorption
+  - level2
+  - fade

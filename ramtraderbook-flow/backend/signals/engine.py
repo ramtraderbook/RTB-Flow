@@ -1,0 +1,551 @@
+"""SignalEngine — Orquestador principal del motor de señales."""
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+
+from backend.signals.context_state import ContextState
+from backend.signals.context_evaluator import ContextEvaluator
+from backend.signals.trigger_evaluator import TriggerEvaluator
+from backend.signals.models import (
+    EvaluationResult,
+    ExitConfig,
+    Signal,
+    SignalCondition,
+    SignalType,
+    Strategy,
+)
+from backend.signals.market_mode import MarketModeClassifier
+from backend.signals.freshness import FreshnessTracker
+from backend.signals.signal_logger import SignalLogger
+from backend.signals.strategy_loader import load_strategies
+from backend.signals.strategy_validator import validate_strategy
+from backend.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
+from backend.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from backend.indicators.base import IndicatorRegistry
+
+logger = get_logger("signals.engine")
+
+_OPS = {
+    ">": lambda a, b: a > b,
+    "<": lambda a, b: a < b,
+    ">=": lambda a, b: a >= b,
+    "<=": lambda a, b: a <= b,
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+}
+
+
+class SignalEngine:
+    """Motor de señales — cerebro del sistema de trading.
+
+    AGNÓSTICO AL ORIGEN DE DATOS: funciona igual con datos live o backtest.
+    """
+
+    def __init__(self, registry: "IndicatorRegistry") -> None:
+        self.registry = registry
+        self.strategies: Dict[str, Strategy] = {}
+        self.market_mode_classifier = MarketModeClassifier(registry)
+        self.signal_logger = SignalLogger()
+
+        self._backtest_mode: bool = False
+        # ── Freshness Tracker ──────────────────────────────────────────
+        self.freshness: FreshnessTracker = FreshnessTracker()
+        self._freshness_was_stale: bool = False  # detecta cambios fresh↔stale
+
+        # ── Capas de evaluación Context/Trigger ───────────────────────
+        self.context_evaluator = ContextEvaluator(
+            registry=registry,
+            market_mode_classifier=self.market_mode_classifier,
+        )
+        self.trigger_evaluator = TriggerEvaluator(
+            registry=registry,
+            freshness_tracker=self.freshness,
+        )
+        # Estado de contexto cacheado. Empieza vacío/inválido —
+        # se recalcula en la primera llamada a evaluate().
+        self._context: ContextState = ContextState()
+
+        self.current_market_mode: str = "UNKNOWN"
+
+        self.active_signals: Dict[str, Signal] = {}
+        self.last_signal_time: Dict[str, float] = {}
+        self.daily_trade_count: Dict[str, int] = {}
+        self.position_open: Optional[str] = None       # backward compat: "LONG"|"SHORT"|None
+        self.position_strategy: Optional[str] = None   # backward compat: nombre de estrategia
+
+        # ── Exit Manager ───────────────────────────────────────────────
+        self.exit_manager = ExitManager(self.registry, freshness_tracker=self.freshness)
+        self._current_position: Optional[OpenPosition] = None
+
+        self._signal_callbacks: List[Callable] = []
+        self._context_callbacks: List[Callable] = []
+        self._health_callbacks: List[Callable] = []
+        self._last_evaluation: float = 0.0
+
+    # ── Configuración ──────────────────────────────────────────────────
+
+    def load_strategies_from_dir(self, strategies_dir: str) -> None:
+        """Carga todas las estrategias YAML de un directorio."""
+        loaded = load_strategies(strategies_dir)
+        for name, strategy in loaded.items():
+            valid, warnings = validate_strategy(strategy, self.registry)
+            for w in warnings:
+                logger.warning("[%s] %s", name, w)
+            if valid or warnings:
+                # Cargar incluso con warnings (el indicador puede no existir aún)
+                self.strategies[name] = strategy
+        logger.info(
+            "%d estrategias cargadas desde %s", len(self.strategies), strategies_dir
+        )
+
+    def add_strategy(self, strategy: Strategy) -> None:
+        self.strategies[strategy.name] = strategy
+
+    def touch_source(self, source: str, now_ms: float) -> None:
+        """Registra llegada de datos frescos de una fuente de datos.
+
+        Llamado desde los callbacks de main.py (aggTrade, depth, markPrice,
+        open_interest, period_close). O(1) — solo actualiza un dict.
+
+        Args:
+            source: Nombre del source group (e.g. "aggTrade", "depth").
+            now_ms: Timestamp del evento en epoch ms (del exchange, no time.time()).
+        """
+        self.freshness.touch(source, now_ms)
+
+    def register_signal_callback(self, callback: Callable) -> None:
+        self._signal_callbacks.append(callback)
+
+    def register_context_callback(self, callback: Callable) -> None:
+        """Registra un callback invocado cuando el contexto 4H se recalcula.
+
+        El callback recibe un dict con el resumen del nuevo ContextState.
+        """
+        self._context_callbacks.append(callback)
+
+    def register_health_callback(self, callback: Callable) -> None:
+        """Registra un callback invocado cuando cambia el estado de frescura de un source.
+
+        Solo se invoca en transiciones (fresh→stale o stale→fresh), no en cada tick.
+        El callback recibe un dict: {source, status, age_seconds, max_age_seconds, impact}.
+        """
+        self._health_callbacks.append(callback)
+
+    # ── Evaluación principal ───────────────────────────────────────────
+
+    async def evaluate(self, timestamp_ms: Optional[float] = None) -> List[Signal]:
+        """Ciclo principal de evaluación. Retorna lista de señales generadas.
+
+        Flujo de tres capas:
+          CAPA 1 (Context): Recalcula Market Mode solo si el contexto expiró
+                            o lleva >4h sin recalcular.
+          CAPA EXIT: Si hay posición abierta, evalúa SL/TP/trailing/contexto via
+                     ExitManager. Si ExitManager no cierra, fallback a exit_conditions YAML.
+          CAPA 2 (Trigger): Solo si NO hay posición abierta. Evalúa condiciones
+                            de cada estrategia cada 5s.
+        """
+        signals: List[Signal] = []
+        now_ms = timestamp_ms if timestamp_ms is not None else time.time() * 1000
+
+        price = self._get_current_price()
+        if not price or price <= 0:
+            return signals
+
+        # Freshness check — detectar si fuentes críticas (aggTrade/depth) están stale.
+        # En _backtest_mode, touch_source() nunca se llama → omitir el check.
+        _has_critical_stale, _critical_stale_sources = self.freshness.has_critical_stale(now_ms)
+        if not self._backtest_mode and _has_critical_stale != self._freshness_was_stale:
+            if _has_critical_stale:
+                logger.warning(
+                    "Freshness: sources críticos stale %s — modo HOLD activado",
+                    _critical_stale_sources,
+                )
+            else:
+                logger.info("Freshness: sources críticos recuperados — evaluación reanudada")
+            self._freshness_was_stale = _has_critical_stale
+
+        # Detectar transiciones de estado (fresh↔stale) y notificar via callbacks.
+        # Solo en modo live y solo cuando hay callbacks registrados (no spam sin listeners).
+        if not self._backtest_mode and self._health_callbacks:
+            transitions = self.freshness.check_transitions(now_ms)
+            for transition in transitions:
+                for cb in self._health_callbacks:
+                    try:
+                        await cb(transition)
+                    except Exception as exc:
+                        logger.error("Error en health callback: %s", exc)
+
+        # CAPA 1: Recalcular contexto 4H si expiró o está stale
+        if not self._context.is_valid(now_ms) or self._context.is_stale(now_ms):
+            await self._update_context(now_ms)
+
+        self._last_evaluation = now_ms
+
+        # CAPA EXIT: evaluar salidas si hay posición abierta
+        # (siempre corre aunque sources estén stale — proteger posición abierta)
+        if self._current_position is not None:
+            self._current_position.update_extremes(price)
+
+            exit_signal = self.exit_manager.check_exit(
+                position=self._current_position,
+                current_price=price,
+                context=self._context,
+                now_ms=now_ms,
+            )
+            if exit_signal is not None:
+                close_sigs = await self._process_exit(exit_signal, price, now_ms)
+                signals.extend(close_sigs)
+                if exit_signal.close_pct >= 100.0:
+                    return signals  # posición cerrada — no buscar nueva entrada este tick
+                # Salida parcial (TP1): posición sigue abierta, no evaluar triggers
+                return signals
+            else:
+                # ExitManager no cerró → exit_conditions YAML como complemento
+                yaml_exits = await self._check_exit_conditions(price, now_ms)
+                if yaml_exits:
+                    signals.extend(yaml_exits)
+                    return signals  # posición cerrada por condición YAML
+
+        # Si hay posición (parcial o sin salida este tick), no buscar nueva entrada
+        if self._current_position is not None:
+            return signals
+
+        # Degradar a HOLD si fuentes críticas están stale — no abrir nuevas posiciones.
+        if not self._backtest_mode and _has_critical_stale:
+            return signals
+
+        # CAPA 2: Triggers — solo si no hay posición abierta
+        for name, strategy in self.strategies.items():
+            if self._current_position is not None:
+                break  # una posición a la vez
+            if not strategy.enabled:
+                continue
+            if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
+                continue
+            if not self._check_daily_limit(name, strategy.max_daily_trades):
+                continue
+
+            # CAPA 2: Evaluar condiciones usando el contexto cacheado
+            evaluation = self.trigger_evaluator.evaluate_strategy(
+                strategy, self._context, now_ms
+            )
+
+            if evaluation.signal != "HOLD":
+                signal = self._create_signal(strategy, evaluation, price, now_ms)
+                signals.append(signal)
+                self.last_signal_time[name] = now_ms
+                self.daily_trade_count[name] = self.daily_trade_count.get(name, 0) + 1
+                self.active_signals[name] = signal
+                if signal.type in (SignalType.LONG, SignalType.SHORT):
+                    self.position_open = signal.type.value
+                    self.position_strategy = name
+                    exit_config = self._load_exit_config(strategy)
+                    self._current_position = OpenPosition.from_signal(signal, exit_config)
+                self.signal_logger.log_signal(signal)
+                for cb in self._signal_callbacks:
+                    try:
+                        await cb(signal)
+                    except Exception as exc:
+                        logger.error("Error en signal callback: %s", exc)
+
+        return signals
+
+    async def _update_context(self, now_ms: float) -> None:
+        """Recalcula el contexto 4H y actualiza el estado cacheado.
+
+        Llamado automáticamente desde evaluate() si el contexto expiró o está
+        stale. También llamado explícitamente desde on_period_close() al cierre
+        de vela 4H para que el contexto esté listo antes del siguiente ciclo.
+        """
+        next_close = ContextEvaluator.next_4h_close_ms(now_ms)
+        self._context = await self.context_evaluator.evaluate(now_ms, next_close)
+
+        # Sincronizar campo para backward compat con exit conditions / status
+        self.current_market_mode = self._context.market_mode
+
+        logger.info(
+            "Contexto actualizado: Mode=%s",
+            self._context.market_mode,
+        )
+
+        # Notificar a los callbacks registrados (ej: frontend via WS)
+        if self._context_callbacks:
+            seconds_until_refresh = max(
+                0.0, (self._context.valid_until - now_ms) / 1000
+            )
+            summary = {
+                "market_mode": self._context.market_mode,
+                "long_ok": self._context.long_context_allowed,
+                "short_ok": self._context.short_context_allowed,
+                "next_refresh_s": int(seconds_until_refresh),
+            }
+            for cb in self._context_callbacks:
+                try:
+                    await cb(summary)
+                except Exception as exc:
+                    logger.error("Error en context callback: %s", exc)
+
+    async def on_period_close(self, timeframe: str, now_ms: float) -> None:
+        """Notificación de cierre de periodo desde el aggregator.
+
+        Al cerrar la vela 4H, fuerza el recálculo del contexto inmediatamente
+        para que el siguiente ciclo de 5s ya tenga el contexto actualizado.
+        """
+        if timeframe == "4h":
+            logger.info("Cierre de vela 4H — forzando recálculo de contexto.")
+            await self._update_context(now_ms)
+
+    # ── Evaluación de condición individual ────────────────────────────
+
+    def _evaluate_condition(self, condition: SignalCondition) -> bool:
+        # Si el módulo no existe (ej: depth en backtest), en modo backtest
+        # la condición se considera neutral (True) para no bloquear señales.
+        if self.registry.get_module(condition.module) is None:
+            return self._backtest_mode
+
+        indicator_name = condition.indicator
+        if condition.timeframe:
+            indicator_name = f"{indicator_name}_{condition.timeframe}"
+
+        value = self.registry.get(condition.module, indicator_name)
+        if value is None:
+            return getattr(self, "_backtest_mode", False)
+
+        op_func = _OPS.get(condition.operator)
+        if op_func is None:
+            return False
+
+        try:
+            return bool(op_func(value, condition.value))
+        except (TypeError, ValueError):
+            return False
+
+    # ── Salida de posiciones ───────────────────────────────────────────
+
+    async def _check_exit_conditions(
+        self, price: float, timestamp: float
+    ) -> List[Signal]:
+        signals: List[Signal] = []
+        if not self.position_open or not self.position_strategy:
+            return signals
+
+        strategy = self.strategies.get(self.position_strategy)
+        if not strategy:
+            return signals
+
+        for exit_cond in strategy.exit_conditions:
+            indicator_name = exit_cond.indicator
+            if exit_cond.timeframe:
+                indicator_name = f"{exit_cond.indicator}_{exit_cond.timeframe}"
+            value = self.registry.get(exit_cond.module, indicator_name)
+            if value is None:
+                continue
+            op_func = _OPS.get(exit_cond.operator)
+            if op_func and op_func(value, exit_cond.value):
+                signal_type = (
+                    SignalType.CLOSE_LONG
+                    if self.position_open == "LONG"
+                    else SignalType.CLOSE_SHORT
+                )
+                signal = Signal(
+                    type=signal_type,
+                    strategy_name=strategy.name,
+                    timestamp=timestamp,
+                    price=price,
+                    convergence_score=0,
+                    market_mode=self.current_market_mode,
+                    evaluation=None,
+                )
+                signals.append(signal)
+                self.position_open = None
+                self.position_strategy = None
+                self._current_position = None
+                self.signal_logger.log_signal(signal)
+                for cb in self._signal_callbacks:
+                    try:
+                        await cb(signal)
+                    except Exception as exc:
+                        logger.error("Error en exit callback: %s", exc)
+                break
+
+        return signals
+
+    async def _process_exit(
+        self, exit_signal: ExitSignal, price: float, now_ms: float
+    ) -> List[Signal]:
+        """Procesa una señal de salida generada por ExitManager.
+
+        Maneja salidas parciales (TP1) y completas (SL, TP2, contexto, etc.).
+        Emite Signal CLOSE_LONG/CLOSE_SHORT para callbacks y persistencia.
+        """
+        signals: List[Signal] = []
+        position = self._current_position
+        if position is None:
+            return signals
+
+        is_full = exit_signal.close_pct >= 100.0
+
+        signal_type = (
+            SignalType.CLOSE_LONG if position.direction == "LONG" else SignalType.CLOSE_SHORT
+        )
+        close_signal = Signal(
+            type=signal_type,
+            strategy_name=position.strategy_name,
+            timestamp=now_ms,
+            price=exit_signal.exit_price,
+            convergence_score=position.convergence_score,
+            market_mode=self._context.market_mode,
+            evaluation=None,
+        )
+        signals.append(close_signal)
+
+        if is_full:
+            logger.info(
+                "[%s] Posición cerrada: reason=%s price=%.2f pnl=%.2f%%",
+                position.strategy_name,
+                exit_signal.reason,
+                exit_signal.exit_price,
+                exit_signal.pnl_pct,
+            )
+            self._current_position = None
+            self.position_open = None
+            self.position_strategy = None
+        else:
+            position.remaining_pct = max(0.0, position.remaining_pct - exit_signal.close_pct)
+            if exit_signal.reason == "take_profit_1":
+                position.tp1_hit = True
+            logger.info(
+                "[%s] Salida parcial: reason=%s closed=%.0f%% remaining=%.0f%%",
+                position.strategy_name,
+                exit_signal.reason,
+                exit_signal.close_pct,
+                position.remaining_pct,
+            )
+
+        self.signal_logger.log_signal(close_signal)
+        for cb in self._signal_callbacks:
+            try:
+                await cb(close_signal)
+            except Exception as exc:
+                logger.error("Error en exit callback: %s", exc)
+
+        return signals
+
+    def _load_exit_config(self, strategy: Strategy) -> ExitConfig:
+        """Retorna la ExitConfig de la estrategia, o defaults si no tiene sección exit_config."""
+        return strategy.exit_config if strategy.exit_config is not None else ExitConfig()
+
+    # ── Helpers ───────────────────────────────────────────────────────
+
+    def _get_current_price(self) -> Optional[float]:
+        price = self.registry.get("general", "ohlcv_close")
+        if price and isinstance(price, (int, float)) and price > 0:
+            return float(price)
+        price = self.registry.get("general", "ohlcv_4h_close")
+        if price and isinstance(price, (int, float)) and price > 0:
+            return float(price)
+        return None
+
+    def _check_cooldown(
+        self, strategy_name: str, cooldown_s: int, now_ms: float
+    ) -> bool:
+        last = self.last_signal_time.get(strategy_name, 0)
+        return (now_ms - last) >= cooldown_s * 1000
+
+    def _check_daily_limit(self, strategy_name: str, max_trades: int) -> bool:
+        return self.daily_trade_count.get(strategy_name, 0) < max_trades
+
+    def _create_signal(
+        self, strategy: Strategy, evaluation: EvaluationResult, price: float, timestamp: float
+    ) -> Signal:
+        """Crea un objeto Signal a partir de una evaluación."""
+        signal_type_map = {
+            "LONG": SignalType.LONG,
+            "SHORT": SignalType.SHORT,
+        }
+        signal_type = signal_type_map.get(evaluation.signal, SignalType.HOLD)
+
+        sig = Signal(
+            type=signal_type,
+            strategy_name=strategy.name,
+            timestamp=timestamp,
+            price=price,
+            convergence_score=evaluation.convergence_score,
+            market_mode=evaluation.market_mode if evaluation.market_mode else self.current_market_mode,
+            evaluation=evaluation,
+            entry_price=evaluation.entry_price,
+            stop_loss=evaluation.stop_loss_price,
+            take_profit=evaluation.take_profit_price,
+            take_profit_2=evaluation.take_profit_2_price,
+            position_size_pct=evaluation.position_size_pct,
+            risk_reward=evaluation.risk_reward_ratio,
+        )
+        return sig
+
+    # ── Estado ───────────────────────────────────────────────────────
+
+    def get_status(self) -> Dict[str, Any]:
+        """Estado actual del motor para la API."""
+        pos = self._current_position
+        position_detail: Optional[Dict[str, Any]] = None
+        if pos is not None:
+            position_detail = {
+                "direction": pos.direction,
+                "entry_price": pos.entry_price,
+                "current_sl": pos.current_sl,
+                "tp1_price": pos.tp1_price,
+                "tp2_price": pos.tp2_price,
+                "remaining_pct": pos.remaining_pct,
+                "tp1_hit": pos.tp1_hit,
+                "trailing_activated": pos.trailing_activated,
+            }
+        now_ms = time.time() * 1000
+        has_critical, critical_stale = self.freshness.has_critical_stale(now_ms)
+        return {
+            "market_mode": self.current_market_mode,
+            "mode_since": self.market_mode_classifier.mode_since,
+            "strategies_active": sum(
+                1 for s in self.strategies.values() if s.enabled
+            ),
+            "strategies_total": len(self.strategies),
+            "position_open": self.position_open,
+            "position_strategy": self.position_strategy,
+            "position_detail": position_detail,
+            "last_evaluation_time": self._last_evaluation,
+            "daily_trades": dict(self.daily_trade_count),
+            "freshness_ok": not has_critical,
+            "freshness_stale_sources": critical_stale,
+        }
+
+    def get_strategies_summary(self) -> List[Dict[str, Any]]:
+        """Resumen de todas las estrategias para la API."""
+        result = []
+        for name, s in self.strategies.items():
+            last_signal = self.active_signals.get(name)
+            result.append(
+                {
+                    "name": name,
+                    "enabled": s.enabled,
+                    "direction": s.direction,
+                    "description": s.description,
+                    "primary_timeframe": s.primary_timeframe,
+                    "tags": s.tags,
+                    "last_signal_type": (
+                        last_signal.type.value if last_signal else None
+                    ),
+                    "last_signal_time": (
+                        last_signal.timestamp if last_signal else None
+                    ),
+                    "trades_today": self.daily_trade_count.get(name, 0),
+                }
+            )
+        return result
+
+    def reset_daily(self) -> None:
+        """Reinicio diario de contadores."""
+        self.daily_trade_count.clear()
+        logger.info("Contadores diarios reiniciados")

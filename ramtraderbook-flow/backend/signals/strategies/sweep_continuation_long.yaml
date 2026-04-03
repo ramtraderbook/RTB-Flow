@@ -1,0 +1,112 @@
+name: "sweep_continuation_long"
+version: "2.0"
+description: >
+  Sweep bajista limpia liquidez por debajo de mínimo, precio revierte
+  con flujo agresivo comprador. Entrada en la continuación alcista.
+  NOTA: sweep_direction "UP" = sweep resuelto bullish (confirmado sweep.py).
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+tags:
+  - sweep
+  - momentum
+  - scalping
+
+cooldown_seconds: 600
+max_daily_trades: 5
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  # Filtro negativo: no operar si OI explícitamente bajista en 4H
+  - module: "orderflow"
+    indicator: "oi_alignment"
+    timeframe: "4h"
+    operator: "!="
+    value: "BEARISH"
+    description: "oi_no_bearish_4h"
+
+  # sweep activo en tape
+  - module: "orderflow"
+    indicator: "sweep_detected"
+    operator: "=="
+    value: true
+    description: "sweep_detectado"
+
+  # sweep resuelto en dirección alcista
+  - module: "orderflow"
+    indicator: "sweep_direction"
+    operator: "=="
+    value: "UP"
+    description: "sweep_direccion_alcista"
+
+  # burst agresivo confirmando el movimiento post-sweep
+  - module: "orderflow"
+    indicator: "aggressive_burst_detected"
+    operator: "=="
+    value: true
+    description: "burst_agresivo_detectado"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # momentum comprador en barra activa
+    - module: "orderflow"
+      indicator: "delta_current"
+      timeframe: "5m"
+      operator: ">"
+      value: 0
+      description: "delta_positivo_post_sweep"
+
+    # wall bid de soporte existe
+    - module: "depth"
+      indicator: "nearest_bid_wall"
+      operator: "!="
+      value: null
+      description: "bid_wall_soporte_existe"
+
+    # liquidaciones de shorts confirmando el movimiento
+    - module: "orderflow"
+      indicator: "liq_short_volume"
+      timeframe: "5m"
+      operator: ">"
+      value: 0
+      description: "liquidaciones_short_confirmando"
+
+exit_conditions:
+  # Invalidación estructural real: cascada de liquidaciones en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.7
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.5
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 2.5
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "breakeven"
+    activation_rr: 0.8
+  tp1_close_pct: 60
+  context_invalidation: true
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false

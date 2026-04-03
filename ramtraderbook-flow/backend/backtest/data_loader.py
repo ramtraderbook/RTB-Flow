@@ -1,0 +1,233 @@
+"""Carga de datos históricos en memoria para el motor de backtesting."""
+
+import datetime
+import logging
+import os
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+class DataLoader:
+    """Lee archivos Parquet descargados y los expone como DataFrames."""
+
+    def __init__(self, data_dir: str = "data") -> None:
+        self.data_dir = data_dir
+
+    # ------------------------------------------------------------------
+    # Loaders públicos
+    # ------------------------------------------------------------------
+
+    def load_agg_trades(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga aggTrades de múltiples Parquets concatenados y ordenados por timestamp."""
+        return self._load_range(date_from, date_to, symbol, "aggTrades", "timestamp")
+
+    def load_klines_1m(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga klines de 1 minuto concatenados y ordenados por open_time."""
+        return self._load_range(date_from, date_to, symbol, "klines_1m", "open_time")
+
+    def load_oi_history(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga OI histórico concatenado y ordenado por timestamp."""
+        return self._load_range(date_from, date_to, symbol, "oi_history", "timestamp")
+
+    def load_depth_snapshots(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga snapshots de depth grabados, ordenados por timestamp."""
+        return self._load_range(
+            date_from, date_to, symbol, "depth_snapshots", "timestamp"
+        )
+
+    # ------------------------------------------------------------------
+    # Disponibilidad y rangos
+    # ------------------------------------------------------------------
+
+    def check_data_availability(
+        self,
+        date_from: str,
+        date_to: str,
+        mode: str,
+        symbol: str = "btcusdt",
+    ) -> dict:
+        """Verifica qué datos están disponibles para el rango y modo.
+
+        mode "fast"    → verifica klines_1m/
+        mode "precise" → verifica aggTrades/
+        mode "full"    → verifica aggTrades/ + depth_snapshots/
+
+        Returns:
+            {
+                "available_days": [...],
+                "missing_days": [...],
+                "complete": bool,
+                "available_count": N,
+                "total_count": M,
+            }
+        """
+        dates = self._date_range(date_from, date_to)
+
+        if mode == "fast":
+            primary_type = "klines_1m"
+            secondary_type = None
+        elif mode == "precise":
+            primary_type = "aggTrades"
+            secondary_type = None
+        else:  # full
+            primary_type = "aggTrades"
+            secondary_type = "depth_snapshots"
+
+        primary_dir = self._get_dir(symbol, primary_type)
+        secondary_dir = (
+            self._get_dir(symbol, secondary_type) if secondary_type else None
+        )
+
+        available_days: list[str] = []
+        missing_days: list[str] = []
+
+        for date in dates:
+            date_str = date
+            primary_path = os.path.join(primary_dir, f"{date_str}.parquet")
+            primary_ok = os.path.exists(primary_path)
+
+            if secondary_dir:
+                secondary_path = os.path.join(secondary_dir, f"{date_str}.parquet")
+                secondary_ok = os.path.exists(secondary_path)
+            else:
+                secondary_ok = True
+
+            if primary_ok and secondary_ok:
+                available_days.append(date_str)
+            else:
+                missing_days.append(date_str)
+
+        total_count = len(dates)
+        available_count = len(available_days)
+
+        return {
+            "available_days": available_days,
+            "missing_days": missing_days,
+            "complete": available_count == total_count,
+            "available_count": available_count,
+            "total_count": total_count,
+        }
+
+    def get_available_ranges(self, symbol: str = "btcusdt") -> dict:
+        """Retorna rangos de datos disponibles por modo.
+
+        Returns:
+            {
+                "fast":    {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD", "days": N, "size_mb": X},
+                "precise": {...},
+                "depth":   {...},
+            }
+        """
+        result: dict = {}
+
+        type_map = {
+            "fast": "klines_1m",
+            "precise": "aggTrades",
+            "depth": "depth_snapshots",
+        }
+
+        for mode_key, data_type in type_map.items():
+            dir_path = self._get_dir(symbol, data_type)
+            if not os.path.isdir(dir_path):
+                result[mode_key] = {
+                    "from": None,
+                    "to": None,
+                    "days": 0,
+                    "size_mb": 0.0,
+                }
+                continue
+
+            parquet_files = sorted(
+                f for f in os.listdir(dir_path) if f.endswith(".parquet")
+            )
+
+            if not parquet_files:
+                result[mode_key] = {
+                    "from": None,
+                    "to": None,
+                    "days": 0,
+                    "size_mb": 0.0,
+                }
+                continue
+
+            date_names = [f.replace(".parquet", "") for f in parquet_files]
+            total_size_bytes = sum(
+                os.path.getsize(os.path.join(dir_path, f)) for f in parquet_files
+            )
+            size_mb = round(total_size_bytes / (1024 * 1024), 2)
+
+            result[mode_key] = {
+                "from": date_names[0],
+                "to": date_names[-1],
+                "days": len(date_names),
+                "size_mb": size_mb,
+            }
+
+        return result
+
+    # ------------------------------------------------------------------
+    # Helpers privados
+    # ------------------------------------------------------------------
+
+    def _load_range(
+        self,
+        date_from: str,
+        date_to: str,
+        symbol: str,
+        data_type: str,
+        sort_col: str,
+    ) -> pd.DataFrame:
+        """Carga y concatena Parquets del rango, ordenados por sort_col."""
+        dates = self._date_range(date_from, date_to)
+        dir_path = self._get_dir(symbol, data_type)
+
+        frames: list[pd.DataFrame] = []
+        for date_str in dates:
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if not os.path.exists(path):
+                logger.debug("Archivo no encontrado: %s", path)
+                continue
+            try:
+                df = pd.read_parquet(path)
+                frames.append(df)
+            except Exception as exc:
+                logger.error("Error leyendo %s: %s", path, exc)
+
+        if not frames:
+            logger.warning(
+                "Sin datos de %s para %s→%s (%s)",
+                data_type, date_from, date_to, symbol,
+            )
+            return pd.DataFrame()
+
+        combined = pd.concat(frames, ignore_index=True)
+        if sort_col in combined.columns:
+            combined.sort_values(sort_col, inplace=True)
+            combined.reset_index(drop=True, inplace=True)
+
+        return combined
+
+    def _date_range(self, date_from: str, date_to: str) -> list:
+        """Retorna lista de strings YYYY-MM-DD entre from y to (inclusive)."""
+        start = datetime.date.fromisoformat(date_from)
+        end = datetime.date.fromisoformat(date_to)
+        result: list[str] = []
+        current = start
+        while current <= end:
+            result.append(current.strftime("%Y-%m-%d"))
+            current += datetime.timedelta(days=1)
+        return result
+
+    def _get_dir(self, symbol: str, data_type: str) -> str:
+        """Retorna path completo: data_dir/symbol/data_type/"""
+        return os.path.join(self.data_dir, symbol.lower(), data_type)

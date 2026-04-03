@@ -1,0 +1,47 @@
+import { Routes, Route } from 'react-router-dom'
+import useWebSocket from './hooks/useWebSocket'
+import useStore from './hooks/useStore'
+import Header from './components/Header'
+import Footer from './components/Footer'
+import TradingPage from './pages/TradingPage'
+import BacktestPage from './pages/BacktestPage'
+import AnalysisPage from './pages/AnalysisPage'
+import GeneratorPage from './pages/GeneratorPage'
+
+export default function App() {
+  useWebSocket()
+  const connected = useStore((s) => s.connected)
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100vh',
+        backgroundColor: '#0a0e17',
+        opacity: connected ? 1 : 0.75,
+        transition: 'opacity 0.3s ease',
+      }}
+    >
+      <Header />
+
+      <main
+        style={{
+          marginTop: '62px',
+          marginBottom: '32px',
+          flex: 1,
+          overflow: 'hidden',
+        }}
+      >
+        <Routes>
+          <Route path="/" element={<TradingPage />} />
+          <Route path="/backtest" element={<BacktestPage />} />
+          <Route path="/analysis" element={<AnalysisPage />} />
+          <Route path="/generator" element={<GeneratorPage />} />
+        </Routes>
+      </main>
+
+      <Footer />
+    </div>
+  )
+}

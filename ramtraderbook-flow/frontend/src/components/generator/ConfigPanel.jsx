@@ -1,0 +1,759 @@
+import { useState } from 'react'
+import useStore from '../../hooks/useStore'
+import { useGeneratorStore } from '../../hooks/useGenerator'
+
+// ── Estilos ───────────────────────────────────────────────────────────────────
+const S = {
+  wrap: {
+    background: '#111827',
+    border: '1px solid #1f2937',
+    borderRadius: 8,
+    padding: '12px 14px',
+    fontFamily: 'monospace',
+    fontSize: 12,
+    color: '#e5e7eb',
+  },
+  title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13, marginBottom: 10 },
+  label: { color: '#6b7280', marginBottom: 3, fontSize: 11 },
+  input: {
+    background: '#0f172a',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#e5e7eb',
+    padding: '4px 8px',
+    fontFamily: 'monospace',
+    fontSize: 12,
+    outline: 'none',
+    width: '100%',
+  },
+  select: {
+    background: '#0f172a',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#e5e7eb',
+    padding: '4px 8px',
+    fontFamily: 'monospace',
+    fontSize: 12,
+    outline: 'none',
+    cursor: 'pointer',
+    width: '100%',
+  },
+  row: { display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' },
+  col: { flex: 1, minWidth: 80 },
+  section: {
+    marginTop: 10,
+    marginBottom: 6,
+    color: '#9ca3af',
+    fontSize: 11,
+    borderBottom: '1px solid #1f2937',
+    paddingBottom: 3,
+    letterSpacing: '0.06em',
+  },
+  tab: (active) => ({
+    padding: '5px 14px',
+    borderRadius: '4px 4px 0 0',
+    background: active ? '#1e293b' : 'transparent',
+    color: active ? '#f9fafb' : '#6b7280',
+    fontFamily: 'monospace',
+    fontSize: 11,
+    fontWeight: active ? 'bold' : 'normal',
+    border: 'none',
+    cursor: 'pointer',
+    letterSpacing: '0.06em',
+  }),
+  chip: (active, color) => ({
+    padding: '2px 8px',
+    borderRadius: 4,
+    border: `1px solid ${active ? (color || '#3b82f6') : '#374151'}`,
+    background: active ? `${color || '#3b82f6'}22` : 'transparent',
+    color: active ? (color || '#93c5fd') : '#6b7280',
+    fontFamily: 'monospace',
+    fontSize: 10,
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  }),
+  toggle: (on) => ({
+    width: 32,
+    height: 16,
+    borderRadius: 8,
+    background: on ? '#22c55e' : '#374151',
+    position: 'relative',
+    cursor: 'pointer',
+    transition: 'background 0.2s',
+    flexShrink: 0,
+  }),
+  toggleThumb: (on) => ({
+    width: 12,
+    height: 12,
+    borderRadius: '50%',
+    background: '#fff',
+    position: 'absolute',
+    top: 2,
+    left: on ? 18 : 2,
+    transition: 'left 0.2s',
+  }),
+  btnRun: (disabled) => ({
+    background: disabled ? '#1f2937' : '#2563eb',
+    color: disabled ? '#4b5563' : '#fff',
+    border: 'none',
+    borderRadius: 6,
+    padding: '8px 20px',
+    fontFamily: 'monospace',
+    fontSize: 13,
+    fontWeight: 'bold',
+    cursor: disabled ? 'not-allowed' : 'pointer',
+    width: '100%',
+    marginTop: 6,
+    letterSpacing: '0.05em',
+  }),
+  btnStop: {
+    background: '#7f1d1d',
+    color: '#fca5a5',
+    border: '1px solid #ef4444',
+    borderRadius: 6,
+    padding: '7px 20px',
+    fontFamily: 'monospace',
+    fontSize: 12,
+    fontWeight: 'bold',
+    cursor: 'pointer',
+    width: '100%',
+    marginTop: 6,
+    letterSpacing: '0.05em',
+  },
+  textarea: {
+    background: '#0f172a',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#e5e7eb',
+    padding: '8px',
+    fontFamily: 'monospace',
+    fontSize: 11,
+    outline: 'none',
+    width: '100%',
+    resize: 'vertical',
+    lineHeight: 1.6,
+    tabSize: 2,
+  },
+  checkRow: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 },
+  checkBox: {
+    width: 13,
+    height: 13,
+    cursor: 'pointer',
+    accentColor: '#3b82f6',
+  },
+  yamlError: {
+    background: '#1c1917',
+    border: '1px solid #7f1d1d',
+    borderRadius: 4,
+    padding: '6px 10px',
+    color: '#fca5a5',
+    fontSize: 11,
+    marginTop: 4,
+  },
+}
+
+// ── Chips multi-select ────────────────────────────────────────────────────────
+
+function ChipSelect({ options, value, onChange, color }) {
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+      {options.map((opt) => {
+        const isActive = value.includes(opt.value)
+        return (
+          <button
+            key={opt.value}
+            style={S.chip(isActive, color)}
+            onClick={() => {
+              if (isActive) {
+                if (value.length === 1) return // al menos 1
+                onChange(value.filter((v) => v !== opt.value))
+              } else {
+                onChange([...value, opt.value])
+              }
+            }}
+          >
+            {opt.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+// ── Toggle ────────────────────────────────────────────────────────────────────
+
+function Toggle({ value, onChange }) {
+  return (
+    <div style={S.toggle(value)} onClick={() => onChange(!value)}>
+      <div style={S.toggleThumb(value)} />
+    </div>
+  )
+}
+
+// ── YAML placeholder ──────────────────────────────────────────────────────────
+
+const YAML_PLACEHOLDER = `name: mi_estrategia
+direction: LONG
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - RANGE
+required_conditions:
+  - module: orderflow
+    indicator: delta_current
+    operator: ">"
+    value: 500
+    timeframe: "5m"
+  - module: depth
+    indicator: dom_imbalance_pct
+    operator: ">"
+    value: 40
+optional_conditions:
+  - module: orderflow
+    indicator: absorption_detected
+    operator: "=="
+    value: true
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+take_profit:
+  type: rr_ratio
+  value: 1.5
+take_profit_2:
+  type: rr_ratio
+  value: 2.5
+exit_config:
+  trailing:
+    type: structure
+  tp1_close_pct: 50
+  max_hold_seconds: 1800
+  context_invalidation: true
+required_conditions: 2
+optional_conditions: 1`
+
+// ── Validacion local de YAML ──────────────────────────────────────────────────
+
+function validateYaml(content) {
+  const errors = []
+  if (!content.trim()) return ['El YAML no puede estar vacio']
+  if (!content.includes('name:')) errors.push('Falta campo: name')
+  if (!content.includes('direction:')) errors.push('Falta campo: direction')
+  if (!content.includes('entry_conditions:')) errors.push('Falta campo: entry_conditions')
+  if (!content.includes('stop_loss:')) errors.push('Falta campo: stop_loss')
+  if (!content.includes('take_profit:')) errors.push('Falta campo: take_profit')
+  const lines = content.split('\n').filter((l) => l.trim() && !l.startsWith('#'))
+  if (lines.length < 5) errors.push('YAML muy corto — parece incompleto')
+  return errors
+}
+
+// ── Opciones ──────────────────────────────────────────────────────────────────
+
+const TF_OPTIONS = [
+  { value: '1m', label: '1m' },
+  { value: '3m', label: '3m' },
+  { value: '5m', label: '5m' },
+  { value: '15m', label: '15m' },
+  { value: '1h', label: '1h' },
+  { value: '4h', label: '4h' },
+]
+
+const MM_OPTIONS = [
+  { value: 'TRENDING_BULLISH', label: 'BULL' },
+  { value: 'TRENDING_BEARISH', label: 'BEAR' },
+  { value: 'RANGE', label: 'RANGE' },
+  { value: 'TRANSITION', label: 'TRANS' },
+]
+
+// ── Componente principal ──────────────────────────────────────────────────────
+
+export default function ConfigPanel() {
+  const { config, status, loading, setConfig, setCombinator, startRun, runManual, stopRun } =
+    useGeneratorStore()
+
+  const [activeTab, setActiveTab] = useState('auto')
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [yamlErrors, setYamlErrors] = useState([])
+
+  const c = config.combinator
+  const isRunning = status === 'generating' || status === 'backtesting'
+
+  // ── Handlers ────────────────────────────────────────────────────────────
+
+  const handleModuleToggle = (mod) => {
+    const mods = c.modules.includes(mod)
+      ? c.modules.filter((m) => m !== mod)
+      : [...c.modules, mod]
+    if (mods.length === 0) return
+    setCombinator({ modules: mods })
+  }
+
+  const handleValidateYaml = () => {
+    const errors = validateYaml(config.manual_yaml)
+    setYamlErrors(errors)
+    if (errors.length === 0) setYamlErrors(['OK — estructura basica valida'])
+  }
+
+  const handleRun = async () => {
+    if (activeTab === 'manual') {
+      const errors = validateYaml(config.manual_yaml)
+      if (errors.length > 0) { setYamlErrors(errors); return }
+      // Config manual: manda yaml_content + fechas + fees
+      const manualConfig = {
+        yaml_content: config.manual_yaml,
+        combinator: { backtest_mode: c.backtest_mode },
+        date_from: config.date_from,
+        date_to: config.date_to,
+        initial_capital: config.initial_capital,
+        leverage: config.leverage,
+        slippage_pct: config.slippage_pct,
+        taker_fee: config.taker_fee,
+        maker_fee: config.maker_fee,
+      }
+      await runManual(manualConfig)
+    } else {
+      // Config auto: manda todo
+      const autoConfig = {
+        mode: 'auto',
+        combinator: c,
+        date_from: config.date_from,
+        date_to: config.date_to,
+        initial_capital: config.initial_capital,
+        leverage: config.leverage,
+        slippage_pct: config.slippage_pct,
+        taker_fee: config.taker_fee,
+        maker_fee: config.maker_fee,
+        min_profit_factor: config.min_profit_factor,
+        max_drawdown_pct: config.max_drawdown_pct,
+        min_trades: config.min_trades,
+        min_win_rate: config.min_win_rate,
+        max_consecutive_losses: config.max_consecutive_losses,
+        min_avg_trade_pnl: config.min_avg_trade_pnl,
+        max_stagnation_pct: config.max_stagnation_pct,
+        shuffle: config.shuffle,
+        seed: config.seed || null,
+      }
+      await startRun(autoConfig)
+    }
+  }
+
+  // ── Render ───────────────────────────────────────────────────────────────
+
+  return (
+    <div style={S.wrap}>
+      <div style={S.title}>Generador de Estrategias</div>
+
+      {/* Tabs */}
+      <div style={{ display: 'flex', borderBottom: '1px solid #1f2937', marginBottom: 10, gap: 2 }}>
+        {['auto', 'manual'].map((t) => (
+          <button key={t} style={S.tab(activeTab === t)} onClick={() => setActiveTab(t)}>
+            {t === 'auto' ? 'AUTO' : 'MANUAL'}
+          </button>
+        ))}
+      </div>
+
+      {/* ── Tab: AUTO ─────────────────────────────────────────────────── */}
+      {activeTab === 'auto' && (
+        <div>
+          {/* Módulos */}
+          <div style={S.section}>MODULOS</div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
+            {[
+              { id: 'orderflow', label: 'Order Flow' },
+              { id: 'depth', label: 'Depth' },
+              { id: 'general', label: 'General' },
+            ].map(({ id, label }) => (
+              <label key={id} style={S.checkRow}>
+                <input
+                  type="checkbox"
+                  style={S.checkBox}
+                  checked={c.modules.includes(id)}
+                  onChange={() => handleModuleToggle(id)}
+                />
+                <span style={{ color: c.modules.includes(id) ? '#e5e7eb' : '#6b7280' }}>{label}</span>
+              </label>
+            ))}
+          </div>
+
+          {/* Num indicadores + Dirección */}
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>INDICADORES (min / max)</div>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <input
+                  type="number"
+                  min={1} max={4}
+                  style={{ ...S.input, width: 54 }}
+                  value={c.num_indicators[0]}
+                  onChange={(e) =>
+                    setCombinator({ num_indicators: [+e.target.value, c.num_indicators[1]] })
+                  }
+                />
+                <input
+                  type="number"
+                  min={1} max={6}
+                  style={{ ...S.input, width: 54 }}
+                  value={c.num_indicators[1]}
+                  onChange={(e) =>
+                    setCombinator({ num_indicators: [c.num_indicators[0], +e.target.value] })
+                  }
+                />
+              </div>
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>DIRECCION</div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                {['LONG', 'SHORT', 'BOTH'].map((d) => (
+                  <label key={d} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
+                    <input
+                      type="radio"
+                      name="direction"
+                      style={{ accentColor: d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#3b82f6', cursor: 'pointer' }}
+                      checked={c.direction === d}
+                      onChange={() => setCombinator({ direction: d })}
+                    />
+                    <span style={{
+                      color: c.direction === d
+                        ? (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
+                        : '#6b7280',
+                      fontSize: 11,
+                    }}>
+                      {d}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Timeframes */}
+          <div style={{ marginBottom: 8 }}>
+            <div style={S.label}>TIMEFRAMES</div>
+            <ChipSelect
+              options={TF_OPTIONS}
+              value={c.timeframes}
+              onChange={(v) => setCombinator({ timeframes: v })}
+              color="#3b82f6"
+            />
+          </div>
+
+          {/* Market Modes */}
+          <div style={{ marginBottom: 8 }}>
+            <div style={S.label}>MODOS DE MERCADO</div>
+            <ChipSelect
+              options={MM_OPTIONS}
+              value={c.allowed_market_modes}
+              onChange={(v) => setCombinator({ allowed_market_modes: v })}
+              color="#a78bfa"
+            />
+          </div>
+
+          {/* SL Range */}
+          <div style={S.section}>STOP LOSS</div>
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>SL MIN %</div>
+              <input
+                type="number"
+                step={0.1}
+                style={S.input}
+                value={c.sl_range[0]}
+                onChange={(e) => setCombinator({ sl_range: [+e.target.value, c.sl_range[1]] })}
+              />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>SL MAX %</div>
+              <input
+                type="number"
+                step={0.1}
+                style={S.input}
+                value={c.sl_range[1]}
+                onChange={(e) => setCombinator({ sl_range: [c.sl_range[0], +e.target.value] })}
+              />
+            </div>
+            <div style={{ ...S.col, maxWidth: 70 }}>
+              <div style={S.label}>PASO</div>
+              <input
+                type="number"
+                step={0.05}
+                style={S.input}
+                value={c.sl_step}
+                onChange={(e) => setCombinator({ sl_step: +e.target.value })}
+              />
+            </div>
+          </div>
+
+          {/* TP */}
+          <div style={S.section}>TAKE PROFIT</div>
+          <div style={{ marginBottom: 8 }}>
+            <div style={S.label}>TIPO</div>
+            <select
+              style={{ ...S.select, width: 'auto' }}
+              value={c.tp_type}
+              onChange={(e) => setCombinator({ tp_type: e.target.value })}
+            >
+              <option value="rr_ratio">R:R Ratio (recomendado)</option>
+              <option value="fixed_pct">Fixed %</option>
+            </select>
+          </div>
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>TP1 MIN / MAX</div>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                  value={c.tp1_range[0]}
+                  onChange={(e) => setCombinator({ tp1_range: [+e.target.value, c.tp1_range[1]] })} />
+                <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                  value={c.tp1_range[1]}
+                  onChange={(e) => setCombinator({ tp1_range: [c.tp1_range[0], +e.target.value] })} />
+              </div>
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>TP2 MIN / MAX</div>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                  value={c.tp2_range[0]}
+                  onChange={(e) => setCombinator({ tp2_range: [+e.target.value, c.tp2_range[1]] })} />
+                <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
+                  value={c.tp2_range[1]}
+                  onChange={(e) => setCombinator({ tp2_range: [c.tp2_range[0], +e.target.value] })} />
+              </div>
+            </div>
+          </div>
+
+          {/* Max hold + Trailing */}
+          <div style={S.section}>GESTION DE POSICION</div>
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>MAX HOLD (seg min / max)</div>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <input type="number" step={60} style={{ ...S.input, width: 70 }}
+                  value={c.max_hold_range[0]}
+                  onChange={(e) => setCombinator({ max_hold_range: [+e.target.value, c.max_hold_range[1]] })} />
+                <input type="number" step={60} style={{ ...S.input, width: 70 }}
+                  value={c.max_hold_range[1]}
+                  onChange={(e) => setCombinator({ max_hold_range: [c.max_hold_range[0], +e.target.value] })} />
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+            <Toggle value={c.trailing_enabled} onChange={(v) => setCombinator({ trailing_enabled: v })} />
+            <span style={{ color: c.trailing_enabled ? '#e5e7eb' : '#6b7280', fontSize: 11 }}>
+              Trailing Stop
+            </span>
+            {c.trailing_enabled && (
+              <select style={{ ...S.select, width: 'auto', marginLeft: 4 }}
+                value={c.trailing_type}
+                onChange={(e) => setCombinator({ trailing_type: e.target.value })}>
+                <option value="structure">Structure (VPOC/swing)</option>
+                <option value="percentage">Percentage</option>
+                <option value="breakeven">Breakeven</option>
+              </select>
+            )}
+          </div>
+
+          {/* Max estrategias + Modo */}
+          <div style={S.section}>GENERACION</div>
+          <div style={S.row}>
+            <div style={{ ...S.col, maxWidth: 120 }}>
+              <div style={S.label}>MAX ESTRATEGIAS</div>
+              <input type="number" step={10} style={S.input}
+                value={c.max_strategies}
+                onChange={(e) => setCombinator({ max_strategies: +e.target.value })} />
+            </div>
+            <div style={{ ...S.col, maxWidth: 80 }}>
+              <div style={S.label}>MODO</div>
+              <select style={S.select}
+                value={c.backtest_mode}
+                onChange={(e) => setCombinator({ backtest_mode: e.target.value })}>
+                <option value="fast">Fast</option>
+                <option value="precise">Precise</option>
+                <option value="full">Full</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Tab: MANUAL ───────────────────────────────────────────────── */}
+      {activeTab === 'manual' && (
+        <div>
+          <div style={S.label}>YAML DE LA ESTRATEGIA</div>
+          <textarea
+            style={{ ...S.textarea, minHeight: 280 }}
+            placeholder={YAML_PLACEHOLDER}
+            value={config.manual_yaml}
+            onChange={(e) => { setConfig({ manual_yaml: e.target.value }); setYamlErrors([]) }}
+            spellCheck={false}
+          />
+          <button
+            style={{
+              background: 'transparent',
+              border: '1px solid #374151',
+              borderRadius: 4,
+              color: '#9ca3af',
+              padding: '3px 10px',
+              fontFamily: 'monospace',
+              fontSize: 11,
+              cursor: 'pointer',
+              marginTop: 6,
+            }}
+            onClick={handleValidateYaml}
+          >
+            Validar YAML
+          </button>
+          {yamlErrors.length > 0 && (
+            <div style={yamlErrors[0] === 'OK — estructura basica valida'
+              ? { ...S.yamlError, background: '#052e16', borderColor: '#22c55e', color: '#4ade80' }
+              : S.yamlError}>
+              {yamlErrors.map((e, i) => <div key={i}>{e}</div>)}
+            </div>
+          )}
+          <div style={{ marginTop: 8, marginBottom: 4 }}>
+            <div style={S.label}>MODO DE BACKTEST</div>
+            <select style={{ ...S.select, width: 'auto' }}
+              value={c.backtest_mode}
+              onChange={(e) => setCombinator({ backtest_mode: e.target.value })}>
+              <option value="fast">Fast</option>
+              <option value="precise">Precise</option>
+              <option value="full">Full</option>
+            </select>
+          </div>
+        </div>
+      )}
+
+      {/* ── Sección común: Backtest Config ───────────────────────────── */}
+      <div style={S.section}>BACKTEST</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>FECHA DESDE</div>
+          <input type="date" style={S.input}
+            value={config.date_from}
+            onChange={(e) => setConfig({ date_from: e.target.value })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>FECHA HASTA</div>
+          <input type="date" style={S.input}
+            value={config.date_to}
+            onChange={(e) => setConfig({ date_to: e.target.value })} />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={{ ...S.col, maxWidth: 100 }}>
+          <div style={S.label}>CAPITAL USDT</div>
+          <input type="number" style={S.input}
+            value={config.initial_capital}
+            onChange={(e) => setConfig({ initial_capital: +e.target.value })} />
+        </div>
+        <div style={{ ...S.col, maxWidth: 80 }}>
+          <div style={S.label}>LEVERAGE</div>
+          <input type="number" min={1} max={50} style={S.input}
+            value={config.leverage}
+            onChange={(e) => setConfig({ leverage: +e.target.value })} />
+        </div>
+        <div style={{ ...S.col, maxWidth: 80 }}>
+          <div style={S.label}>SLIPPAGE %</div>
+          <input type="number" step={0.001} style={S.input}
+            value={config.slippage_pct}
+            onChange={(e) => setConfig({ slippage_pct: +e.target.value })} />
+        </div>
+      </div>
+
+      {/* Advanced filters accordion */}
+      <button
+        style={{
+          background: 'transparent',
+          border: 'none',
+          color: '#6b7280',
+          fontFamily: 'monospace',
+          fontSize: 11,
+          cursor: 'pointer',
+          padding: '4px 0',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          width: '100%',
+          textAlign: 'left',
+          marginTop: 4,
+        }}
+        onClick={() => setShowAdvanced((v) => !v)}
+      >
+        <span>{showAdvanced ? '▾' : '▸'}</span>
+        <span>FILTROS DE FITNESS {showAdvanced ? '' : '(expandir)'}</span>
+      </button>
+
+      {showAdvanced && (
+        <div style={{ marginTop: 4 }}>
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>MIN PF</div>
+              <input type="number" step={0.1} style={S.input}
+                value={config.min_profit_factor}
+                onChange={(e) => setConfig({ min_profit_factor: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>MAX DD %</div>
+              <input type="number" step={1} style={S.input}
+                value={config.max_drawdown_pct}
+                onChange={(e) => setConfig({ max_drawdown_pct: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>MIN TRADES</div>
+              <input type="number" step={5} style={S.input}
+                value={config.min_trades}
+                onChange={(e) => setConfig({ min_trades: +e.target.value })} />
+            </div>
+          </div>
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>MIN WR %</div>
+              <input type="number" step={1} style={S.input}
+                value={config.min_win_rate}
+                onChange={(e) => setConfig({ min_win_rate: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>MAX CONSEC</div>
+              <input type="number" style={S.input}
+                value={config.max_consecutive_losses}
+                onChange={(e) => setConfig({ max_consecutive_losses: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>MAX STAG %</div>
+              <input type="number" step={5} style={S.input}
+                value={config.max_stagnation_pct}
+                onChange={(e) => setConfig({ max_stagnation_pct: +e.target.value })} />
+            </div>
+          </div>
+          <div style={S.row}>
+            <div style={{ ...S.col, maxWidth: 120 }}>
+              <div style={S.label}>TAKER FEE (dec)</div>
+              <input type="number" step={0.00001} style={S.input}
+                value={config.taker_fee}
+                onChange={(e) => setConfig({ taker_fee: +e.target.value })} />
+            </div>
+            <div style={{ ...S.col, maxWidth: 120 }}>
+              <div style={S.label}>MAKER FEE (dec)</div>
+              <input type="number" step={0.00001} style={S.input}
+                value={config.maker_fee}
+                onChange={(e) => setConfig({ maker_fee: +e.target.value })} />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Botones Run / Stop */}
+      {isRunning ? (
+        <button style={S.btnStop} onClick={stopRun}>
+          ■ DETENER RUN
+        </button>
+      ) : (
+        <button
+          style={S.btnRun(loading)}
+          onClick={handleRun}
+          disabled={loading}
+        >
+          {loading ? '...' : activeTab === 'manual' ? '▶ RUN BACKTEST MANUAL' : '▶ GENERATE & BACKTEST'}
+        </button>
+      )}
+    </div>
+  )
+}

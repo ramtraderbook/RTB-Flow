@@ -1,0 +1,124 @@
+name: "trapped_squeeze_short"
+version: "2.0"
+description: >
+  Longs atrapados en 4H + OI squeeze en 1H. Cuando el precio cede,
+  los longs atrapados venden en pánico amplificando el movimiento bajista.
+  Setup de long squeeze con catalizador de compresión de OI.
+direction: "SHORT"
+enabled: false
+primary_timeframe: "5m"
+tags:
+  - trapped
+  - squeeze
+  - momentum
+
+cooldown_seconds: 600
+max_daily_trades: 6
+
+allowed_market_modes:
+  - TRENDING_BEARISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  # Longs atrapados confirmados en 4H — presión latente bajista
+  - module: "orderflow"
+    indicator: "trapped_longs_active"
+    timeframe: "4h"
+    operator: "=="
+    value: true
+    description: "longs_atrapados_4h"
+
+  # Sesgo acumulado bajista confirma el contexto
+  - module: "orderflow"
+    indicator: "delta_ratio_24bars"
+    timeframe: "4h"
+    operator: "<"
+    value: 0
+    description: "delta_ratio_acumulado_negativo_4h"
+
+  # OI squeeze en 1H — compresión activa, catalizador del squeeze
+  - module: "orderflow"
+    indicator: "oi_squeeze"
+    timeframe: "1h"
+    operator: "=="
+    value: true
+    description: "oi_squeeze_1h_activo"
+
+  # CVD 1H falling — flujo vendedor acumulado confirma que longs están capitulando
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "1h"
+    operator: "=="
+    value: "FALLING"
+    description: "cvd_1h_falling_capitulacion_longs"
+
+  # momentum vendedor iniciando en 5m
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "delta_actual_negativo_5m"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # libro ligeramente sesgado al ask (3.2 — permisivo en fast/precise)
+    - module: "depth"
+      indicator: "dom_imbalance_pct"
+      operator: "<="
+      value: -15
+      description: "dom_imbalance_ask_moderado"
+
+    # precio bajo VWAP confirma sesgo bajista intradiario
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: false
+      description: "precio_bajo_vwap_sesion"
+
+exit_conditions:
+  # Invalidación: CVD 1H gira bullish — la capitulación de longs terminó o se revirtió
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "1h"
+    operator: "=="
+    value: "RISING"
+    description: "cvd_1h_gira_rising_squeeze_invalidado"
+
+  # Invalidación estructural: cascada en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 4.0
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.5
+    use_vpoc: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false

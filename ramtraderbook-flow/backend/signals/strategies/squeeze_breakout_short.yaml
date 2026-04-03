@@ -1,0 +1,108 @@
+name: "Squeeze_Breakout_Long"
+version: "2.0"
+description: "Breakout de Alta Convicción - Filtrado por 1H y VWAP sin micro-salidas"
+direction: "LONG"
+enabled: false
+primary_timeframe: "1h"
+cooldown_seconds: 300
+max_daily_trades: 12
+
+allowed_market_modes:
+  - TRANSITION
+  - TRENDING_BULLISH
+  - RANGE
+
+required_conditions:
+  # OI Squeeze activo en 1H (El motor de la explosión)
+  - module: "orderflow"
+    indicator: "oi_squeeze"
+    timeframe: "1h"
+    operator: "=="
+    value: true
+    description: "Compresión de OI en 1H detectada"
+
+  # Delta 1H positivo (Confirmación de la tendencia primaria)
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "1h"
+    operator: ">"
+    value: 0
+    description: "Flujo neto comprador en la vela horaria"
+
+  # Delta 15m positivo — confirmador de dirección en TF operativo
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "15m"
+    operator: ">"
+    value: 0
+    description: "Presión compradora en el corto plazo"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # VWAP de sesión — contexto fino, no decisivo para ejecución
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "Precio sobre VWAP institucional (contexto fino)"
+
+exit_conditions:
+  # SALIDA POR INVALIDEZ ESTRUCTURAL (Eliminamos Delta 15m y 5m)
+  # Solo salimos si el contexto de 1H se rompe o el precio pierde el nivel crítico
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "1h"
+    operator: "<"
+    value: 0
+    description: "Invalidez: La vela de 1H se volvió vendedora"
+
+  - module: "general"
+    indicator: "price_above_vwap_session"
+    operator: "=="
+    value: false
+    description: "Invalidez: El precio perdió el soporte del VWAP"
+
+  - module: "orderflow"
+    indicator: "oi_squeeze"
+    timeframe: "1h"
+    operator: "=="
+    value: false
+    description: "Invalidez: El Squeeze se disolvió sin explotar"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.6
+  offset_pct: 0.1
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.2
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 3.5
+
+position_size:
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.5
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 7200
+  exit_on_exhaustion: false
+
+tags:
+  - squeeze
+  - breakout
+  - long
+  - scalp
