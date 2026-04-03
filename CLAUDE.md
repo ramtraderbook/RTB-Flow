@@ -25,7 +25,7 @@ El AI Analysis Engine (claude-sonnet-4-6) analiza el mercado en horizontes de se
 - El Módulo AI nunca debe conectarse al Motor de Señales ni condicionar la generación o evaluación de señales de trading.
 
 **Propietario:** Ramiro (@ramTraderBook) — trader con ~9 años de experiencia
-**Directorio raíz:** `ramtraderbook-flow/`
+**Directorio raíz:** `./`
 **Red Social:** https://x.com/ramTraderBook
 **Telegram:** @Ramtraderbook
 **Pagina Web:** https://ramtraderbook.com/
@@ -115,7 +115,7 @@ MOTOR DE SEÑALES (Paso 4) — Modo Mercado, Convergencia de Indicadores
 ## Estructura de Archivos
 
 ```
-ramtraderbook-flow/
+RTB-Flow-v1.0/
 ├── .env
 ├── requirements.txt
 ├── CLAUDE.md                     # ← ESTE ARCHIVO
