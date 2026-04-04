@@ -26,6 +26,7 @@ from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
+    from backend.execution.position_manager import PositionManager
 
 logger = get_logger("signals.engine")
 
@@ -74,8 +75,13 @@ class SignalEngine:
         self.active_signals: Dict[str, Signal] = {}
         self.last_signal_time: Dict[str, float] = {}
         self.daily_trade_count: Dict[str, int] = {}
-        self.position_open: Optional[str] = None       # backward compat: "LONG"|"SHORT"|None
-        self.position_strategy: Optional[str] = None   # backward compat: nombre de estrategia
+
+        # ── PositionManager (opcional) ─────────────────────────────────
+        # Si se inyecta un PositionManager externo (live / BacktestExecutor),
+        # el engine lo usa para delegar el estado de posición.
+        # Si no se inyecta (backtest clásico via BacktestReplay directo),
+        # el engine mantiene el estado internamente con _current_position.
+        self._position_manager: Optional["PositionManager"] = None
 
         # ── Exit Manager ───────────────────────────────────────────────
         self.exit_manager = ExitManager(self.registry, freshness_tracker=self.freshness)
@@ -85,6 +91,56 @@ class SignalEngine:
         self._context_callbacks: List[Callable] = []
         self._health_callbacks: List[Callable] = []
         self._last_evaluation: float = 0.0
+
+    # ── PositionManager integration ────────────────────────────────────
+
+    def set_position_manager(self, pm: "PositionManager") -> None:
+        """Inyecta un PositionManager externo.
+
+        Llamado por BacktestExecutor o LiveExecutor para que el engine
+        delegue el estado de posición al PositionManager compartido.
+        Si no se llama, el engine gestiona el estado internamente.
+        """
+        self._position_manager = pm
+
+    # ── Backward-compat properties ─────────────────────────────────────
+
+    @property
+    def position_open(self) -> Optional[str]:
+        """'LONG' | 'SHORT' | None — estado de la posición activa."""
+        if self._position_manager is not None:
+            return self._position_manager.position_open
+        # Fallback: estado interno (backtest sin PositionManager inyectado)
+        return self._current_position.direction if self._current_position is not None else None
+
+    @position_open.setter
+    def position_open(self, value: Optional[str]) -> None:
+        """Backward-compat setter. Ignorado cuando hay PositionManager externo."""
+        # Solo tiene efecto cuando no hay PM externo (backtest clásico)
+        if self._position_manager is None and value is None:
+            # Se usa para forzar el clear desde _check_exit_conditions / _process_exit
+            # cuando no hay PM externo. Con PM, se llama clear_position() directamente.
+            pass  # _current_position ya se pone a None en el flujo normal
+        elif self._position_manager is not None:
+            logger.warning(
+                "Intentando setear position_open=%s pero hay PositionManager inyectado. "
+                "Esta property es no-op con PM externo.", value
+            )
+
+    @property
+    def position_strategy(self) -> Optional[str]:
+        """Nombre de la estrategia activa, o None."""
+        if self._position_manager is not None:
+            return self._position_manager.position_strategy
+        return self._current_position.strategy_name if self._current_position is not None else None
+
+    @position_strategy.setter
+    def position_strategy(self, value: Optional[str]) -> None:
+        """Backward-compat setter. Ignorado cuando hay PositionManager externo."""
+        logger.warning(
+            "Intentando setear position_strategy=%s. Esta property es no-op. "
+            "El nombre de estrategia va en OpenPosition, no en un campo separado.", value
+        )
 
     # ── Configuración ──────────────────────────────────────────────────
 
@@ -236,15 +292,23 @@ class SignalEngine:
 
             if evaluation.signal != "HOLD":
                 signal = self._create_signal(strategy, evaluation, price, now_ms)
+                # Risk manager check FIRST — before any state mutation
+                if signal.type in (SignalType.LONG, SignalType.SHORT) and self._position_manager is not None:
+                    can_open, block_reason = self._position_manager.can_open_position(signal)
+                    if not can_open:
+                        logger.info("[%s] Señal bloqueada por risk manager: %s", name, block_reason)
+                        continue  # skip append, skip counter, skip everything
+                # Only mutate state AFTER passing risk check
                 signals.append(signal)
                 self.last_signal_time[name] = now_ms
                 self.daily_trade_count[name] = self.daily_trade_count.get(name, 0) + 1
                 self.active_signals[name] = signal
                 if signal.type in (SignalType.LONG, SignalType.SHORT):
-                    self.position_open = signal.type.value
-                    self.position_strategy = name
                     exit_config = self._load_exit_config(strategy)
-                    self._current_position = OpenPosition.from_signal(signal, exit_config)
+                    new_position = OpenPosition.from_signal(signal, exit_config)
+                    self._current_position = new_position
+                    if self._position_manager is not None:
+                        self._position_manager.set_position(new_position)
                 self.signal_logger.log_signal(signal)
                 for cb in self._signal_callbacks:
                     try:
@@ -400,8 +464,7 @@ class SignalEngine:
                     evaluation=None,
                 )
                 signals.append(signal)
-                self.position_open = None
-                self.position_strategy = None
+                # Limpiar referencia interna del engine (el executor actualiza el PM)
                 self._current_position = None
                 self.signal_logger.log_signal(signal)
                 for cb in self._signal_callbacks:
@@ -451,8 +514,8 @@ class SignalEngine:
                 exit_signal.pnl_pct,
             )
             self._current_position = None
-            self.position_open = None
-            self.position_strategy = None
+            # El executor (BacktestExecutor) es el único responsable de
+            # actualizar daily_pnl y margin_used cuando hay PM inyectado.
         else:
             position.remaining_pct = max(0.0, position.remaining_pct - exit_signal.close_pct)
             if exit_signal.reason == "take_profit_1":
@@ -508,6 +571,10 @@ class SignalEngine:
         }
         signal_type = signal_type_map.get(evaluation.signal, SignalType.HOLD)
 
+        ps_config = strategy.position_size
+        sizing_mode = getattr(ps_config, "sizing_mode", "convergence")
+        fixed_usd = getattr(ps_config, "fixed_usd_amount", None) if sizing_mode == "fixed_usd" else None
+
         sig = Signal(
             type=signal_type,
             strategy_name=strategy.name,
@@ -521,6 +588,8 @@ class SignalEngine:
             take_profit=evaluation.take_profit_price,
             take_profit_2=evaluation.take_profit_2_price,
             position_size_pct=evaluation.position_size_pct,
+            sizing_mode=sizing_mode,
+            fixed_usd_amount=fixed_usd,
             risk_reward=evaluation.risk_reward_ratio,
         )
         return sig
@@ -544,7 +613,7 @@ class SignalEngine:
             }
         now_ms = time.time() * 1000
         has_critical, critical_stale = self.freshness.has_critical_stale(now_ms)
-        return {
+        status = {
             "market_mode": self.current_market_mode,
             "mode_since": self.market_mode_classifier.mode_since,
             "strategies_active": sum(
@@ -559,6 +628,15 @@ class SignalEngine:
             "freshness_ok": not has_critical,
             "freshness_stale_sources": critical_stale,
         }
+        # Agregar info del PositionManager si está inyectado
+        if self._position_manager is not None:
+            pm_status = self._position_manager.get_status()
+            status["account"] = {
+                "equity": pm_status["equity"],
+                "daily_pnl": pm_status["daily_pnl"],
+                "drawdown_pct": pm_status["drawdown_pct"],
+            }
+        return status
 
     def get_strategies_summary(self) -> List[Dict[str, Any]]:
         """Resumen de todas las estrategias para la API."""
@@ -587,4 +665,6 @@ class SignalEngine:
     def reset_daily(self) -> None:
         """Reinicio diario de contadores."""
         self.daily_trade_count.clear()
+        if self._position_manager is not None:
+            self._position_manager.reset_daily()
         logger.info("Contadores diarios reiniciados")
