@@ -307,6 +307,18 @@ class GeneratorEngine:
             "Run %s %s — %d/%d testeadas, %d pasaron. Elapsed: %.1fs",
             run_id, status, tested, total, len(passed_results), elapsed,
         )
+        # Diagnóstico cuando todas producen 0 trades
+        if tested > 0 and len(all_results) == 0:
+            logger.warning(
+                "Todas las %d estrategias produjeron 0 trades — "
+                "posibles causas: (1) módulos=['general'] sin orderflow: los indicadores general "
+                "son de contexto, no de entrada; activa orderflow. "
+                "(2) Rango de fechas sin datos: %s → %s. "
+                "(3) Condiciones demasiado restrictivas para el período.",
+                tested,
+                config.date_from,
+                config.date_to,
+            )
         await self._notify_progress(GeneratorProgress(
             run_id=run_id, status=status,
             total_strategies=total, tested=tested,
