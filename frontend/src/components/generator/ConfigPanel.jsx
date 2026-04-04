@@ -399,18 +399,18 @@ export default function ConfigPanel() {
               ⚠ Selecciona al menos General o Order Flow — sin módulos con indicadores required no se pueden generar estrategias.
             </div>
           )}
-          {/* Warning si solo General sin Order Flow */}
+          {/* Info: General solo — menos señales pero funciona */}
           {c.modules.includes('general') && !c.modules.includes('orderflow') && !(c.modules.includes('depth') && c.backtest_mode === 'full') && (
             <div style={{
-              background: '#1c1917',
-              border: '1px solid #78716c',
+              background: '#0f172a',
+              border: '1px solid #1e3a5f',
               borderRadius: 4,
               padding: '5px 8px',
               fontSize: 10,
-              color: '#a8a29e',
+              color: '#60a5fa',
               marginBottom: 8,
             }}>
-              ℹ General solo produce indicadores de contexto (VWAP, volumen, OI). Sin Order Flow no hay triggers de entrada — el backtest generará 0 trades. Recomendado: activar Order Flow + General.
+              ℹ Solo General activo — triggers disponibles: VWAP tap, Volume Profile, breakouts de niveles, OI flush, volumen inusual. Las señales son menos frecuentes que con Order Flow. Aumenta el rango de fechas si obtenés pocos trades.
             </div>
           )}
 

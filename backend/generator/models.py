@@ -64,6 +64,22 @@ class CombinatorConfig:
     trailing_type: str = "structure"
     """Tipo de trailing: 'structure' (VPOC/swing) | 'breakeven' | 'percentage'."""
 
+    # ── Position Sizing ───────────────────────────────────────────────────────
+    sizing_mode: str = "convergence"
+    """Modo de sizing: 'convergence' (% capital basado en opcionales) | 'fixed_usd' (monto fijo)."""
+
+    base_pct: float = 5.0
+    """[convergence] Tamaño base como % del capital."""
+
+    per_extra_optional: float = 2.0
+    """[convergence] +% por cada condición opcional extra sobre el mínimo."""
+
+    max_pct: float = 10.0
+    """[convergence] Tope máximo % (base 5 + 3 extras × 2, cappado a 10)."""
+
+    fixed_usd_amount: float = 100.0
+    """[fixed_usd] Monto fijo en USDT por operación."""
+
     # ── Generación ────────────────────────────────────────────────────────────
     max_strategies: int = 50
     """Límite máximo de estrategias a generar."""
@@ -138,8 +154,13 @@ class GeneratorConfig:
     max_drawdown_pct: float = 15.0
     """Drawdown máximo tolerado en % (valor positivo; se compara con abs(dd))."""
 
-    min_trades: int = 30
-    """Número mínimo de trades para que la muestra sea estadísticamente válida."""
+    min_trades: int = 10
+    """Número mínimo de trades para que la muestra sea estadísticamente válida.
+
+    10 es el mínimo aceptable para filtrado inicial del generador.
+    Estrategias de módulo general tienen señales menos frecuentes que orderflow.
+    El filtrado estadístico fino se aplica en el Paso 6 (análisis de robustez).
+    """
 
     min_win_rate: float = 40.0
     """Win Rate mínimo en % (0–100)."""

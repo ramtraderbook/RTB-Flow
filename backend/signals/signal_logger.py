@@ -44,21 +44,21 @@ class SignalLogger:
         if ev:
             # Required conditions
             req_met = ev.required_met if ev.required_met else {}
-            req_total = ev.required_total if ev.required_total else len(req_met)
+            req_total = len(req_met)
             req_passed = sum(req_met.values()) if req_met else 0
             lines.append(f"Required ({req_passed}/{req_total}):")
             for desc, met in req_met.items():
-                icon = "✅" if met else "❌"
+                icon = "OK" if met else "XX"
                 lines.append(f"  {icon} {desc}")
 
             # Optional conditions
             opt_met = ev.optional_met if ev.optional_met else {}
-            opt_total = ev.optional_total if ev.optional_total else len(opt_met)
+            opt_total = len(opt_met)
             opt_passed = ev.optional_passed if ev.optional_passed is not None else 0
             opt_required = ev.optional_required if ev.optional_required is not None else opt_total
             lines.append(f"Optional ({opt_passed}/{opt_total}, min {opt_required}):")
             for desc, met in opt_met.items():
-                icon = "✅" if met else "❌"
+                icon = "OK" if met else "XX"
                 lines.append(f"  {icon} {desc}")
 
             lines.append(f"Convergence: {ev.convergence_score}")

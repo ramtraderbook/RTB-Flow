@@ -76,6 +76,12 @@ class CombinatorConfigBody(BaseModel):
     trailing_enabled: bool = True
     trailing_type: str = "structure"
     max_strategies: int = 50
+    # Position Sizing
+    sizing_mode: str = "convergence"
+    base_pct: float = 1.0
+    per_extra_optional: float = 0.25
+    max_pct: float = 2.5
+    fixed_usd_amount: float = 100.0
 
 
 class RunBody(BaseModel):
@@ -91,7 +97,7 @@ class RunBody(BaseModel):
     maker_fee: float = 0.00020
     min_profit_factor: float = 1.0
     max_drawdown_pct: float = 15.0
-    min_trades: int = 30
+    min_trades: int = 10
     min_win_rate: float = 40.0
     max_consecutive_losses: int = 15
     min_avg_trade_pnl: float = 0.0
@@ -142,6 +148,11 @@ def _body_to_generator_config(body: RunBody):
         trailing_enabled=body.combinator.trailing_enabled,
         trailing_type=body.combinator.trailing_type,
         max_strategies=body.combinator.max_strategies,
+        sizing_mode=body.combinator.sizing_mode,
+        base_pct=body.combinator.base_pct,
+        per_extra_optional=body.combinator.per_extra_optional,
+        max_pct=body.combinator.max_pct,
+        fixed_usd_amount=body.combinator.fixed_usd_amount,
     )
     return GeneratorConfig(
         mode=body.mode,
