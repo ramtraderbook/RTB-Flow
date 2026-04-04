@@ -209,10 +209,13 @@ required_conditions:
     operator: ">"
     value: 40
 optional_conditions:
-  - module: orderflow
-    indicator: absorption_detected
-    operator: "=="
-    value: true
+  min_required: 1
+  conditions:
+    - module: orderflow
+      indicator: absorption_detected
+      operator: "=="
+      value: true
+      description: absorcion detectada
 stop_loss:
   type: fixed_pct
   value: 0.5
@@ -222,14 +225,20 @@ take_profit:
 take_profit_2:
   type: rr_ratio
   value: 2.5
+position_size:
+  sizing_mode: convergence   # convergence | fixed_usd
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+  # Para fixed_usd usar:
+  # sizing_mode: fixed_usd
+  # fixed_usd_amount: 100.0
 exit_config:
   trailing:
     type: structure
   tp1_close_pct: 50
   max_hold_seconds: 1800
-  context_invalidation: true
-required_conditions: 2
-optional_conditions: 1`
+  context_invalidation: true`
 
 // ── Validacion local de YAML ──────────────────────────────────────────────────
 
@@ -312,7 +321,7 @@ export default function ConfigPanel() {
       }
       await runManual(manualConfig)
     } else {
-      // Config auto: manda todo
+      // Config auto: manda todo (combinator ya incluye sizing_mode y campos de sizing)
       const autoConfig = {
         mode: 'auto',
         combinator: c,
@@ -334,6 +343,7 @@ export default function ConfigPanel() {
         seed: config.seed || null,
       }
       await startRun(autoConfig)
+
     }
   }
 
@@ -397,21 +407,23 @@ export default function ConfigPanel() {
               <div style={{ display: 'flex', gap: 4 }}>
                 <input
                   type="number"
-                  min={1} max={4}
+                  min={1} max={5}
                   style={{ ...S.input, width: 54 }}
                   value={c.num_indicators[0]}
-                  onChange={(e) =>
-                    setCombinator({ num_indicators: [+e.target.value, c.num_indicators[1]] })
-                  }
+                  onChange={(e) => {
+                    const v = +e.target.value
+                    setCombinator({ num_indicators: [v, Math.max(v, c.num_indicators[1])] })
+                  }}
                 />
                 <input
                   type="number"
                   min={1} max={6}
                   style={{ ...S.input, width: 54 }}
                   value={c.num_indicators[1]}
-                  onChange={(e) =>
-                    setCombinator({ num_indicators: [c.num_indicators[0], +e.target.value] })
-                  }
+                  onChange={(e) => {
+                    const v = +e.target.value
+                    setCombinator({ num_indicators: [Math.min(c.num_indicators[0], v), v] })
+                  }}
                 />
               </div>
             </div>
@@ -566,6 +578,70 @@ export default function ConfigPanel() {
               </select>
             )}
           </div>
+
+          {/* Position Sizing */}
+          <div style={S.section}>POSITION SIZING</div>
+          <div style={{ marginBottom: 8 }}>
+            <div style={S.label}>MODO</div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {[
+                { value: 'convergence', label: 'Convergencia (% capital)' },
+                { value: 'fixed_usd', label: 'Monto fijo (USD)' },
+              ].map((opt) => (
+                <label key={opt.value} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input
+                    type="radio"
+                    name="sizing_mode_auto"
+                    style={{ accentColor: '#3b82f6', cursor: 'pointer' }}
+                    checked={c.sizing_mode === opt.value}
+                    onChange={() => setCombinator({ sizing_mode: opt.value })}
+                  />
+                  <span style={{ color: c.sizing_mode === opt.value ? '#93c5fd' : '#6b7280', fontSize: 11 }}>
+                    {opt.label}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {c.sizing_mode === 'convergence' && (
+            <div style={S.row}>
+              <div style={S.col}>
+                <div style={S.label}>BASE %</div>
+                <input type="number" step={0.1} min={0.1} style={S.input}
+                  value={c.base_pct}
+                  onChange={(e) => setCombinator({ base_pct: +e.target.value })} />
+              </div>
+              <div style={S.col}>
+                <div style={S.label}>+% EXTRA OPC</div>
+                <input type="number" step={0.05} min={0} style={S.input}
+                  value={c.per_extra_optional}
+                  onChange={(e) => setCombinator({ per_extra_optional: +e.target.value })} />
+              </div>
+              <div style={S.col}>
+                <div style={S.label}>MAX %</div>
+                <input type="number" step={0.5} min={0.1} style={S.input}
+                  value={c.max_pct}
+                  onChange={(e) => setCombinator({ max_pct: +e.target.value })} />
+              </div>
+            </div>
+          )}
+
+          {c.sizing_mode === 'fixed_usd' && (
+            <div style={S.row}>
+              <div style={{ ...S.col, maxWidth: 140 }}>
+                <div style={S.label}>MONTO FIJO (USDT)</div>
+                <input type="number" step={10} min={1} style={S.input}
+                  value={c.fixed_usd_amount}
+                  onChange={(e) => setCombinator({ fixed_usd_amount: +e.target.value })} />
+              </div>
+              <div style={{ ...S.col, display: 'flex', alignItems: 'flex-end', paddingBottom: 2 }}>
+                <span style={{ color: '#6b7280', fontSize: 10 }}>
+                  Monto fijo por operación independiente del capital total
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Max estrategias + Modo */}
           <div style={S.section}>GENERACION</div>

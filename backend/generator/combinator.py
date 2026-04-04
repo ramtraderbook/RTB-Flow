@@ -123,15 +123,10 @@ def validate_combinator_config(
     if config.num_indicators[0] > config.num_indicators[1]:
         errors.append(f"num_indicators ({config.num_indicators[0]}, {config.num_indicators[1]}) inválido — min no puede ser mayor que max")
 
-    if config.num_indicators[0] > 4:
+    if config.num_indicators[0] > 5:
         errors.append(
-            f"num_indicators min={config.num_indicators[0]} excede el máximo de 4 indicadores "
-            f"(1 required + 3 optional). Reduce num_indicators a (1,3) o (2,3)"
-        )
-    elif config.num_indicators[1] > 4:
-        errors.append(
-            f"num_indicators max={config.num_indicators[1]} puede producir 0 estrategias si no hay "
-            f"suficientes indicadores optional disponibles. Considera reducir a (2,3)"
+            f"num_indicators min={config.num_indicators[0]} excede el límite de 5 indicadores "
+            f"(1 required + 4 optional). Reduce num_indicators min a 4 o menos."
         )
 
     if config.direction not in ("LONG", "SHORT", "BOTH"):
@@ -485,11 +480,7 @@ class StrategyCombinator:
             "exit_conditions": [],
             "stop_loss": {"type": "fixed_pct", "value": sl},
             **tp_dict,
-            "position_size": {
-                "base_pct": 1.0,
-                "per_extra_optional": 0.25,
-                "max_pct": 2.5,
-            },
+            "position_size": _build_position_size_dict(config),
             "exit_config": {
                 "trailing": trailing,
                 "tp1_close_pct": 50,
@@ -1310,6 +1301,23 @@ def _pick_primary_tf(indicators: list[IndicatorEntry]) -> str:
     return min(tfs, key=lambda t: priority.get(t, 99))
 
 
+def _build_position_size_dict(config: "CombinatorConfig") -> dict:
+    """Construye el bloque position_size para el YAML de estrategia generada."""
+    sizing_mode = getattr(config, "sizing_mode", "convergence")
+    if sizing_mode == "fixed_usd":
+        return {
+            "sizing_mode": "fixed_usd",
+            "fixed_usd_amount": float(getattr(config, "fixed_usd_amount", 100.0)),
+        }
+    # convergence (default)
+    return {
+        "sizing_mode": "convergence",
+        "base_pct": float(getattr(config, "base_pct", 1.0)),
+        "per_extra_optional": float(getattr(config, "per_extra_optional", 0.25)),
+        "max_pct": float(getattr(config, "max_pct", 2.5)),
+    }
+
+
 # ─── Test rápido ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -1399,15 +1407,13 @@ if __name__ == "__main__":
     status = "[OK]" if no_weight_layer else "[FAIL]"
     print(f"{status} Sin weight/layer en condiciones")
 
-    # ── Verificacion 4: position_size con nuevo formato ──────────────────────
+    # ── Verificacion 4: position_size con sizing_mode ────────────────────────
     correct_ps = all(
-        "base_pct" in s["position_size"]
-        and "per_extra_optional" in s["position_size"]
-        and "max_pct" in s["position_size"]
+        "sizing_mode" in s["position_size"]
         for s in strategies
     )
     status = "[OK]" if correct_ps else "[FAIL]"
-    print(f"{status} position_size con nuevo formato (base_pct/per_extra_optional/max_pct)")
+    print(f"{status} position_size con campo sizing_mode")
 
     # ── Verificacion 5: sin min_conviction_score ni contrary_exit ─────────────
     no_old_fields = all(
