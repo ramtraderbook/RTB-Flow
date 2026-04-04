@@ -4,6 +4,7 @@ import {
   XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine, Cell,
 } from 'recharts'
+import useBacktestStore from '../hooks/useBacktestStore'
 
 const API = '/api'
 
@@ -110,7 +111,25 @@ const wRate = (wr) => (wr >= 55 ? '#22c55e' : wr >= 45 ? '#f59e0b' : '#ef4444')
 const pfColor = (pf) => (pf >= 1.5 ? '#22c55e' : pf >= 1 ? '#f59e0b' : '#ef4444')
 
 export default function BacktestPanel() {
-  // Form state
+  // ── Backtest store ─────────────────────────────────────────────────────────
+  const {
+    status,
+    progress,
+    message,
+    result: storeResult,
+    error: storeError,
+    jobId,
+    startBacktest,
+    cancelBacktest,
+    loadStatus,
+    reset,
+  } = useBacktestStore()
+
+  const isRunning = status === 'running'
+  const isCompleted = status === 'completed'
+  const hasError = status === 'error'
+
+  // Form state (local - no necesita persistir entre navegaciones)
   const [form, setForm] = useState({
     strategy_name: 'all',
     date_from: '2025-01-01',
@@ -120,12 +139,11 @@ export default function BacktestPanel() {
     leverage: 5,
     slippage_pct: 0.01,
     symbol: 'btcusdt',
+    sizing_mode: 'convergence',    // 'convergence' | 'fixed_usd'
+    fixed_usd_amount: 100,
   })
 
-  // Execution state
-  const [running, setRunning] = useState(false)
-  const [result, setResult] = useState(null)
-  const [error, setError] = useState(null)
+  // Tab state (local)
   const [tab, setTab] = useState('config') // 'config' | 'results' | 'trades' | 'history' | 'recorder'
   const [history, setHistory] = useState([])
   const [availability, setAvailability] = useState(null)
@@ -134,10 +152,23 @@ export default function BacktestPanel() {
   const [hfStatus, setHfStatus] = useState(null)
   const [hfLoading, setHfLoading] = useState(false)
 
+  // Result local para la UI (viene del store o de historial cargado)
+  const [result, setResult] = useState(null)
+
+  // Al montar: cargar estado del job y datos
   useEffect(() => {
+    loadStatus()
     loadHistory()
     loadHfStatus()
   }, [])
+
+  // Cuando el store reporta completado, mostrar resultados
+  useEffect(() => {
+    if (isCompleted && storeResult) {
+      setResult(storeResult)
+      setTab('results')
+    }
+  }, [isCompleted, storeResult])
 
   useEffect(() => {
     if (tab === 'history') loadHistory()
@@ -201,34 +232,9 @@ export default function BacktestPanel() {
   }
 
   const runBacktest = async () => {
-    setRunning(true)
-    setError(null)
+    // Limpiar resultado anterior y usar el store para el tracking
     setResult(null)
-    try {
-      const params = new URLSearchParams({
-        strategy_name: form.strategy_name,
-        date_from: form.date_from,
-        date_to: form.date_to,
-        mode: form.mode,
-        initial_capital: form.initial_capital,
-        leverage: form.leverage,
-        slippage_pct: form.slippage_pct,
-        symbol: form.symbol,
-        save_to_db: 'true',
-      })
-      const res = await fetch(`${API}/backtest/run?${params}`, { method: 'POST' })
-      if (!res.ok) {
-        const errData = await res.json()
-        throw new Error(errData.detail || `HTTP ${res.status}`)
-      }
-      const data = await res.json()
-      setResult(data)
-      setTab('results')
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setRunning(false)
-    }
+    await startBacktest(form)
   }
 
   const loadHistory = async () => {
@@ -354,11 +360,61 @@ export default function BacktestPanel() {
             </div>
           </div>
 
+          {/* Position Sizing */}
+          <div style={{ marginBottom: 8 }}>
+            <div style={{ color: '#9ca3af', fontSize: 11, borderBottom: '1px solid #1f2937', paddingBottom: 3, marginBottom: 6 }}>
+              POSITION SIZING
+            </div>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+              {[
+                { value: 'convergence', label: 'Convergencia (% capital)' },
+                { value: 'fixed_usd', label: 'Monto fijo (USD)' },
+              ].map((opt) => (
+                <label key={opt.value} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input
+                    type='radio'
+                    name='sizing_mode_bt'
+                    style={{ accentColor: '#3b82f6', cursor: 'pointer' }}
+                    checked={form.sizing_mode === opt.value}
+                    onChange={() => setField('sizing_mode', opt.value)}
+                  />
+                  <span style={{ color: form.sizing_mode === opt.value ? '#93c5fd' : '#6b7280', fontSize: 11 }}>
+                    {opt.label}
+                  </span>
+                </label>
+              ))}
+              {form.sizing_mode === 'fixed_usd' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ color: '#6b7280', fontSize: 11 }}>Monto:</span>
+                  <input
+                    style={{ ...S.input, width: 80 }}
+                    type='number'
+                    step={10}
+                    min={1}
+                    value={form.fixed_usd_amount}
+                    onChange={(e) => setField('fixed_usd_amount', parseFloat(e.target.value))}
+                  />
+                  <span style={{ color: '#6b7280', fontSize: 11 }}>USDT</span>
+                </div>
+              )}
+              {form.sizing_mode === 'convergence' && (
+                <span style={{ color: '#4b5563', fontSize: 10 }}>
+                  El % lo define cada estrategia (base_pct + opcionales)
+                </span>
+              )}
+            </div>
+          </div>
+
           <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-            <button style={S.btn('#1d4ed8', running)} onClick={runBacktest} disabled={running}>
-              {running ? '⏳ Ejecutando...' : '▶ Iniciar Backtest'}
+            <button style={S.btn('#1d4ed8', isRunning)} onClick={runBacktest} disabled={isRunning}>
+              {isRunning ? '⏳ Ejecutando...' : '▶ Iniciar Backtest'}
             </button>
-            <button style={S.btn('#374151', running)} onClick={checkAvailability} disabled={running}>
+            {isRunning && (
+              <button style={S.btn('#7f1d1d', false)} onClick={cancelBacktest}>
+                ■ Cancelar
+              </button>
+            )}
+            <button style={S.btn('#374151', isRunning)} onClick={checkAvailability} disabled={isRunning}>
               🔍 Verificar datos
             </button>
           </div>
@@ -376,14 +432,31 @@ export default function BacktestPanel() {
             </div>
           )}
 
-          {running && (
+          {isRunning && (
             <div style={S.info}>
-              ⏳ Backtest en progreso... (modo {form.mode})<br />
-              <span style={{ fontSize: 10, color: '#9ca3af' }}>En modo precise puede tardar varios minutos</span>
+              <div>⏳ {message || 'Backtest en progreso...'} ({progress || 0}%)</div>
+              <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4 }}>
+                Modo {form.mode} · Job ID: {jobId}
+              </div>
+              {progress < 50 && (
+                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>
+                  Cargando datos y preparando replay...
+                </div>
+              )}
+              {progress >= 50 && progress < 90 && (
+                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>
+                  Ejecutando replay tick-by-tick...
+                </div>
+              )}
+              {progress >= 90 && (
+                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>
+                  Procesando resultados...
+                </div>
+              )}
             </div>
           )}
 
-          {error && <div style={S.error}>⚠ {error}</div>}
+          {hasError && storeError && <div style={S.error}>⚠ {storeError}</div>}
         </div>
       )}
 

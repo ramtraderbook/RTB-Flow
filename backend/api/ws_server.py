@@ -258,6 +258,10 @@ class ConnectionManager:
         """Envía progreso del generador de estrategias al frontend."""
         self.broadcast_fire_and_forget({"type": "generator_progress", "data": data})
 
+    def send_backtest_progress(self, data: dict) -> None:
+        """Envía progreso del backtester al frontend."""
+        self.broadcast_fire_and_forget({"type": "backtest_progress", "data": data})
+
     async def handle_client(self, websocket: WebSocket) -> None:
         """Maneja el ciclo de vida completo de un cliente WebSocket."""
         await self.connect(websocket)

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import useStore from './useStore'
+import useBacktestStore from './useBacktestStore'
 
 const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/api/ws'
 const RECONNECT_DELAY = 3000
@@ -182,6 +183,10 @@ export default function useWebSocket() {
 
           case 'generator_progress':
             s.updateGeneratorProgress(data)
+            break
+
+          case 'backtest_progress':
+            useBacktestStore.getState().syncProgress(data)
             break
 
           case 'snapshot': {

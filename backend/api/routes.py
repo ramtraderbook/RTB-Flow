@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+import uuid
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket
 
@@ -30,6 +32,12 @@ def set_app_state(state: Any) -> None:
     """
     global _app_state
     _app_state = state
+
+
+# ── Estado global del job de backtest (similar a generador) ───────────────────
+
+_current_backtest_task: Optional[asyncio.Task] = None
+_current_backtest_job: dict = {}  # {job_id, status, progress, message, result, error}
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────
@@ -1265,6 +1273,95 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 # ── Backtest endpoints ──────────────────────────────────────────────────
 
+def _get_ws_manager():
+    """Obtiene el ConnectionManager (ws_manager_server) de forma segura."""
+    if not _app_state or not _app_state.ws_manager_server:
+        return None
+    return _app_state.ws_manager_server
+
+
+async def _run_backtest_job(job_id: str, config_dict: dict) -> None:
+    """Ejecuta el backtest en background y emite progreso vía WebSocket."""
+    global _current_backtest_task, _current_backtest_job
+
+    ws = _get_ws_manager()
+    strategies_dir = config_dict.get("strategies_dir", "")
+    config_dict_copy = dict(config_dict)
+    config_dict_copy.pop("strategies_dir", None)
+
+    try:
+        # 1. Inicializar estado del job
+        _current_backtest_job = {
+            "job_id": job_id,
+            "status": "running",
+            "progress": 0,
+            "message": "Iniciando backtest...",
+            "result": None,
+            "error": None,
+        }
+
+        # Notificar inicio
+        if ws:
+            ws.send_backtest_progress(dict(_current_backtest_job))
+
+        # 2. Crear BacktestConfig desde el dict
+        from backend.backtest.config import BacktestConfig
+        bt_config = BacktestConfig(
+            strategy_file=strategies_dir,
+            strategy_name=config_dict_copy.get("strategy_name"),
+            date_from=config_dict_copy.get("date_from"),
+            date_to=config_dict_copy.get("date_to"),
+            mode=config_dict_copy.get("mode", "fast"),
+            initial_capital=config_dict_copy.get("initial_capital", 500.0),
+            leverage=config_dict_copy.get("leverage", 5),
+            symbol=config_dict_copy.get("symbol", "btcusdt"),
+            data_dir=config_dict_copy.get("data_dir", "data"),
+            slippage_pct=config_dict_copy.get("slippage_pct", 0.01),
+            verbose=False,
+            sizing_mode_override=config_dict_copy.get("sizing_mode", "strategy"),
+            fixed_usd_amount_override=config_dict_copy.get("fixed_usd_amount", 100.0),
+        )
+
+        # 3. Notificar que se están cargando datos
+        _current_backtest_job["progress"] = 10
+        _current_backtest_job["message"] = "Datos verificados, iniciando replay..."
+        if ws:
+            ws.send_backtest_progress(dict(_current_backtest_job))
+
+        # 4. Ejecutar backtest
+        db = _app_state.db if _app_state else None
+        replay = BacktestReplay()
+        result = await replay.run(bt_config, strategies_dir, db=db)
+
+        # 5. Notificar progreso intermedio (replay completado)
+        _current_backtest_job["progress"] = 90
+        _current_backtest_job["message"] = "Replay completado, procesando resultados..."
+        if ws:
+            ws.send_backtest_progress(dict(_current_backtest_job))
+
+        # 6. Guardar resultado
+        _current_backtest_job["status"] = "completed"
+        _current_backtest_job["progress"] = 100
+        _current_backtest_job["message"] = "Backtest completado"
+        _current_backtest_job["result"] = result
+
+        if ws:
+            ws.send_backtest_progress(dict(_current_backtest_job))
+
+        logger.info("Backtest job %s completado", job_id)
+
+    except Exception as exc:
+        logger.error("Error en backtest job %s: %s", job_id, exc)
+        _current_backtest_job["status"] = "error"
+        _current_backtest_job["error"] = str(exc)
+        _current_backtest_job["message"] = f"Error: {exc}"
+        if ws:
+            ws.send_backtest_progress(dict(_current_backtest_job))
+
+    finally:
+        _current_backtest_task = None
+
+
 @router.get("/backtest/data-availability")
 async def get_backtest_data_availability(
     date_from: str = Query(default="2025-01-01", description="Fecha inicio YYYY-MM-DD"),
@@ -1296,49 +1393,111 @@ async def run_backtest(
     symbol: str = Query(default="btcusdt"),
     data_dir: str = Query(default="data"),
     save_to_db: bool = Query(default=True, description="Persistir resultados en DB"),
+    sizing_mode: str = Query(default="strategy", description="strategy | convergence | fixed_usd — 'strategy' usa el modo definido en el YAML"),
+    fixed_usd_amount: float = Query(default=100.0, ge=1.0, description="Monto fijo USDT por operación cuando sizing_mode=fixed_usd"),
 ) -> dict:
-    """Ejecuta un backtest completo y retorna resultados.
+    """Inicia un backtest en background y retorna inmediatamente.
 
-    Advertencia: Esta operación es síncrona y puede tardar varios minutos
-    en modo 'precise'. Para períodos largos, usar el CLI run_backtest.py.
+    Para consultar progreso usar GET /api/backtest/status.
+    El progreso se envía también por WebSocket (tipo 'backtest_progress').
     """
-    import os
-    from backend.backtest.config import BacktestConfig
-    from backend.backtest.replay import BacktestReplay
+    global _current_backtest_task, _current_backtest_job
+
+    # Verificar que no haya un job corriendo
+    if _current_backtest_task is not None and not _current_backtest_task.done():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ya hay un backtest en curso: {_current_backtest_job.get('job_id')}. "
+            f"Usa POST /api/backtest/cancel primero.",
+        )
 
     if mode not in ("fast", "precise", "full"):
         raise HTTPException(status_code=400, detail="mode debe ser 'fast', 'precise' o 'full'")
 
+    if sizing_mode not in ("strategy", "convergence", "fixed_usd"):
+        raise HTTPException(status_code=400, detail="sizing_mode debe ser 'strategy', 'convergence' o 'fixed_usd'")
+
+    import os
     strategies_dir = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "signals", "strategies"
     )
 
-    config = BacktestConfig(
-        strategy_file=strategies_dir,
-        strategy_name=None if strategy_name == "all" else strategy_name,
-        date_from=date_from,
-        date_to=date_to,
-        mode=mode,
-        initial_capital=initial_capital,
-        leverage=leverage,
-        symbol=symbol,
-        data_dir=data_dir,
-        slippage_pct=slippage_pct,
-        verbose=False,
+    # Generar job_id
+    job_id = str(uuid.uuid4())[:8]
+
+    # Preparar config dict para pasar a la task
+    config_dict = {
+        "strategy_name": None if strategy_name == "all" else strategy_name,
+        "date_from": date_from,
+        "date_to": date_to,
+        "mode": mode,
+        "initial_capital": initial_capital,
+        "leverage": leverage,
+        "symbol": symbol,
+        "data_dir": data_dir,
+        "slippage_pct": slippage_pct,
+        "sizing_mode": sizing_mode,
+        "fixed_usd_amount": fixed_usd_amount,
+        "strategies_dir": strategies_dir,
+    }
+
+    # Lanzar task en background
+    _current_backtest_task = asyncio.create_task(
+        _run_backtest_job(job_id, config_dict),
+        name=f"backtest-job-{job_id}",
     )
 
-    db = _app_state.db if (save_to_db and _app_state) else None
+    logger.info("Backtest job %s iniciado en background", job_id)
 
-    try:
-        replay = BacktestReplay()
-        result = await replay.run(config, strategies_dir, db=db)
-        return result
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.error("Error en backtest: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error interno: {exc}")
+    return {
+        "job_id": job_id,
+        "status": "started",
+        "message": "Backtest iniciado en background",
+    }
+
+
+@router.get("/backtest/status")
+async def get_backtest_status() -> dict:
+    """Retorna el estado actual del job de backtest.
+
+    Estados posibles: idle, running, completed, error
+    """
+    global _current_backtest_job, _current_backtest_task
+
+    if not _current_backtest_job:
+        return {"status": "idle"}
+
+    # Verificar si la task terminó pero no se limpió
+    if _current_backtest_task is not None and _current_backtest_task.done():
+        # La task terminó, mantener el último estado (completed o error)
+        pass
+
+    return dict(_current_backtest_job)
+
+
+@router.post("/backtest/cancel")
+async def cancel_backtest() -> dict:
+    """Cancela el job de backtest en curso si está corriendo."""
+    global _current_backtest_task, _current_backtest_job
+
+    if _current_backtest_task is None or _current_backtest_task.done():
+        raise HTTPException(status_code=404, detail="No hay ningún backtest en curso para cancelar")
+
+    job_id = _current_backtest_job.get("job_id", "unknown")
+    _current_backtest_task.cancel()
+
+    # Actualizar estado
+    _current_backtest_job["status"] = "cancelled"
+    _current_backtest_job["message"] = "Backtest cancelado por el usuario"
+
+    ws = _get_ws_manager()
+    if ws:
+        ws.send_backtest_progress(dict(_current_backtest_job))
+
+    logger.info("Backtest job %s cancelado", job_id)
+
+    return {"status": "cancelled", "job_id": job_id}
 
 
 @router.get("/backtest/runs")
