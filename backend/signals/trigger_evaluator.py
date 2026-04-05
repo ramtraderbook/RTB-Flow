@@ -361,10 +361,20 @@ class TriggerEvaluator:
         return None
 
     def _get_position_size(self, config, extra_optionals: int) -> float:
-        """Calcula position size basado en convergencia.
-        
-        Formula: base_pct + (extra_optionals * per_extra_optional), capped at max_pct.
+        """Calcula position size según el modo configurado.
+
+        Modo 'convergence':
+            Formula: base_pct + (extra_optionals * per_extra_optional), capped at max_pct.
+            Retorna un porcentaje del capital (ej: 1.5 = 1.5%).
+
+        Modo 'fixed_usd':
+            Retorna -1.0 como señal especial; el simulador lo detecta y usa
+            config.fixed_usd_amount directamente.
+            El porcentaje real se calcula en el simulador donde se conoce el capital actual.
         """
+        if getattr(config, "sizing_mode", "convergence") == "fixed_usd":
+            # Señal especial: -1.0 indica al simulador usar fixed_usd_amount
+            return -1.0
         size = config.base_pct + (extra_optionals * config.per_extra_optional)
         return min(size, config.max_pct)
 

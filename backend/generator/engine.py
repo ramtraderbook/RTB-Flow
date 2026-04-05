@@ -248,16 +248,50 @@ class GeneratorEngine:
                 estimated_remaining_seconds=remaining,
             ))
 
-            # Backtest individual
+            # Backtest individual — envuelto en task para poder cancelarlo con stop
+            bt_task = asyncio.create_task(
+                self._backtest_single(strategy_dict, config),
+                name=f"bt-single-{i}",
+            )
             try:
-                metrics, equity_curve, trades = await self._backtest_single(
-                    strategy_dict, config
-                )
+                # Poll stop cada 100ms sin bloquear el event loop
+                while True:
+                    done, _ = await asyncio.wait({bt_task}, timeout=0.1)
+                    if done:
+                        break
+                    if self._stop_requested:
+                        bt_task.cancel()
+                        try:
+                            await bt_task
+                        except (asyncio.CancelledError, Exception):
+                            # Absorber cualquier excepción al cancelar —
+                            # el resultado se descarta de todas formas
+                            pass
+                        break
+
+                if self._stop_requested:
+                    logger.info(
+                        "Stop durante backtest — cancelado en estrategia %d/%d", i, total
+                    )
+                    break
+
+                metrics, equity_curve, trades = bt_task.result()
+            except asyncio.CancelledError:
+                # El run() padre fue cancelado externamente — propagar limpio
+                raise
             except Exception as exc:
                 logger.warning("Backtest fallido para %s: %s", name, exc)
                 tested += 1
                 await asyncio.sleep(0)
                 continue
+            finally:
+                # Garantizar que bt_task no quede huérfano si run() es cancelado
+                if not bt_task.done():
+                    bt_task.cancel()
+                    try:
+                        await bt_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
             # Saltar si sin trades
             if not metrics or metrics.get("total_trades", 0) == 0:

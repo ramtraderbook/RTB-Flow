@@ -38,12 +38,15 @@ function Toast({ toast }) {
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 export default function GeneratorPage() {
-  const { toast, loadHistory } = useGeneratorStore()
+  const toast = useGeneratorStore((s) => s.toast)
+  const loadStatus = useGeneratorStore((s) => s.loadStatus)
+  const loadHistory = useGeneratorStore((s) => s.loadHistory)
 
-  // Cargar historial al montar
+  // Al montar: recuperar estado del run activo (si hubo reload) + cargar historial
   useEffect(() => {
+    loadStatus()
     loadHistory()
-  }, [])
+  }, [loadStatus, loadHistory])
 
   return (
     <div

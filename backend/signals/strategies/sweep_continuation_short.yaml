@@ -5,7 +5,7 @@ description: >
   con flujo agresivo vendedor. Entrada en la continuación bajista.
   NOTA: sweep_direction "DOWN" = sweep resuelto bearish (confirmado sweep.py).
 direction: "SHORT"
-enabled: true
+enabled: false
 primary_timeframe: "5m"
 tags:
   - sweep
@@ -94,9 +94,10 @@ take_profit_2:
   value: 2.5
 
 position_size:
-  base_pct: 1.0
-  per_extra_optional: 0.25
-  max_pct: 2.5
+  sizing_mode: convergence
+  base_pct: 5.0
+  per_extra_optional: 2.0
+  max_pct: 10.0
 
 exit_config:
   trailing:

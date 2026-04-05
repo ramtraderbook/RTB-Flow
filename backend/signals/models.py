@@ -59,10 +59,18 @@ class TakeProfitConfig:
 
 @dataclass
 class PositionSizeConfig:
-    """Position sizing basado en convergencia de indicadores."""
-    base_pct: float = 1.0           # Tamaño base como % del capital
-    per_extra_optional: float = 0.25 # +% por cada condición opcional extra cumplida
-    max_pct: float = 2.5            # Tope máximo
+    """Position sizing: modo convergencia (% del capital) o monto fijo en USD."""
+
+    # ── Modo ──────────────────────────────────────────────────────────────────
+    sizing_mode: str = "convergence"   # "convergence" | "fixed_usd"
+
+    # ── Modo convergencia ─────────────────────────────────────────────────────
+    base_pct: float = 5.0              # Tamaño base como % del capital
+    per_extra_optional: float = 2.0   # +% por cada condición opcional extra cumplida
+    max_pct: float = 10.0             # Tope máximo % (base 5 + 3 extras × 2, cappado a 10)
+
+    # ── Modo fixed_usd ────────────────────────────────────────────────────────
+    fixed_usd_amount: float = 100.0    # Monto fijo en USDT por operación
 
 
 @dataclass
@@ -169,5 +177,7 @@ class Signal:
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     take_profit_2: Optional[float] = None
-    position_size_pct: Optional[float] = None
+    position_size_pct: Optional[float] = None   # % del capital; -1.0 si sizing_mode=fixed_usd
+    sizing_mode: str = "convergence"             # "convergence" | "fixed_usd"
+    fixed_usd_amount: Optional[float] = None    # Solo cuando sizing_mode="fixed_usd"
     risk_reward: Optional[float] = None

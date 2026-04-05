@@ -59,4 +59,24 @@ def validate_strategy(
         warnings.append(f"Dirección inválida: {strategy.direction}")
         valid = False
 
+    # ── Validar position_size ─────────────────────────────────────────────────
+    ps = strategy.position_size
+    if ps.sizing_mode not in ("convergence", "fixed_usd"):
+        warnings.append(
+            f"position_size.sizing_mode inválido: '{ps.sizing_mode}' — usa 'convergence' o 'fixed_usd'"
+        )
+        valid = False
+    if ps.sizing_mode == "fixed_usd" and ps.fixed_usd_amount <= 0:
+        warnings.append(
+            f"position_size.fixed_usd_amount debe ser > 0, recibido: {ps.fixed_usd_amount}"
+        )
+        valid = False
+    if ps.sizing_mode == "convergence":
+        if ps.base_pct <= 0:
+            warnings.append(f"position_size.base_pct debe ser > 0, recibido: {ps.base_pct}")
+            valid = False
+        if ps.max_pct <= 0:
+            warnings.append(f"position_size.max_pct debe ser > 0, recibido: {ps.max_pct}")
+            valid = False
+
     return valid, warnings

@@ -135,22 +135,29 @@ def _load_from_file(filepath: str) -> Strategy | None:
 
     # ── Parsear position_size ─────────────────────────────────────────────────
     ps_data = data.get("position_size", {})
-    
-    # Nuevo formato: base_pct, per_extra_optional, max_pct
-    # Backward compat: cs_1..cs_5 → convertir a formato nuevo
-    if "base_pct" in ps_data or "per_extra_optional" in ps_data or "max_pct" in ps_data:
+
+    sizing_mode = ps_data.get("sizing_mode", "convergence")
+
+    if sizing_mode == "fixed_usd":
         position_size = PositionSizeConfig(
+            sizing_mode="fixed_usd",
+            fixed_usd_amount=float(ps_data.get("fixed_usd_amount", 100.0)),
+        )
+    elif "base_pct" in ps_data or "per_extra_optional" in ps_data or "max_pct" in ps_data:
+        # Formato convergencia explícito
+        position_size = PositionSizeConfig(
+            sizing_mode="convergence",
             base_pct=ps_data.get("base_pct", 1.0),
             per_extra_optional=ps_data.get("per_extra_optional", 0.25),
             max_pct=ps_data.get("max_pct", 2.5),
         )
     else:
-        # Backward compat: curva cs_1..cs_5 → formato nuevo
-        # Promedio de la curva: (0.5 + 0.5 + 1.0 + 1.5 + 2.0) / 5 = 1.1 ≈ 1.0
+        # Backward compat: sin campos de modo → convergencia con defaults
         position_size = PositionSizeConfig(
-            base_pct=1.0,
-            per_extra_optional=0.25,
-            max_pct=2.5,
+            sizing_mode="convergence",
+            base_pct=5.0,
+            per_extra_optional=2.0,
+            max_pct=10.0,
         )
 
     # ── Parsear exit_config ───────────────────────────────────────────────────

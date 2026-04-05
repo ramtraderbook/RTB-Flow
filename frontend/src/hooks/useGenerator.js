@@ -34,6 +34,12 @@ export const DEFAULT_CONFIG = {
     trailing_enabled: true,
     trailing_type: 'structure',
     max_strategies: 50,
+    // Position Sizing
+    sizing_mode: 'convergence',       // 'convergence' | 'fixed_usd'
+    base_pct: 5.0,
+    per_extra_optional: 2.0,
+    max_pct: 10.0,
+    fixed_usd_amount: 100.0,
   },
   date_from: '2026-01-01',
   date_to: '2026-03-10',
@@ -232,6 +238,30 @@ export const useGeneratorStore = create((set, get) => ({
       set({ error: err.message })
     } finally {
       set({ loading: false })
+    }
+  },
+
+  loadStatus: async () => {
+    // Consulta al backend si hay un run activo y restaura el estado del store.
+    // Se llama al montar la página para recuperar el estado tras un reload.
+    try {
+      const res = await fetch(`${API}/status`)
+      if (!res.ok) return
+      const data = await res.json()
+      const ACTIVE_STATUSES = ['running', 'backtesting', 'paused', 'generating']
+      if (ACTIVE_STATUSES.includes(data.status) && data.progress) {
+        const p = data.progress
+        set({
+          status: p.status || 'generating',
+          progress: p,
+          runId: p.run_id || null,
+        })
+      } else {
+        // Backend no tiene run activo — limpiar estado completo
+        set({ status: 'idle', progress: null, runId: null, results: [], allResults: [] })
+      }
+    } catch (err) {
+      console.error('[Generator] Error al recuperar status:', err)
     }
   },
 

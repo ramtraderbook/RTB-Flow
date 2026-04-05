@@ -75,9 +75,8 @@ take_profit_2:
   value: 4.0
 
 position_size:
-  base_pct: 1.0
-  per_extra_optional: 0.25
-  max_pct: 2.5
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100.0
 
 exit_config:
   trailing:

@@ -5,7 +5,7 @@ description: >
   con flujo agresivo comprador. Entrada en la continuación alcista.
   NOTA: sweep_direction "UP" = sweep resuelto bullish (confirmado sweep.py).
 direction: "LONG"
-enabled: true
+enabled: false
 primary_timeframe: "5m"
 tags:
   - sweep
@@ -97,9 +97,10 @@ take_profit_2:
   value: 2.5
 
 position_size:
-  base_pct: 1.0
-  per_extra_optional: 0.25
-  max_pct: 2.5
+  sizing_mode: convergence
+  base_pct: 5.0
+  per_extra_optional: 2.0
+  max_pct: 10.0
 
 exit_config:
   trailing:

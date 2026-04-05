@@ -267,11 +267,41 @@ class TradeSimulator:
         else:
             entry_price = price * (1 - slippage)
 
-        # Position size
-        size_pct = getattr(signal, "position_size_pct", 100.0) or 100.0
-        size_pct = min(size_pct, self.config.max_position_size_pct)
-        capital_used = self.capital * (size_pct / 100)
-        notional = capital_used * self.config.leverage
+        # Position size — soporta modo convergencia (% capital) y fixed_usd (monto fijo)
+        # El config puede hacer override del sizing definido en el YAML de la estrategia
+        config_override = getattr(self.config, "sizing_mode_override", "strategy")
+        if config_override == "fixed_usd":
+            # Override desde BacktestConfig (lanzado desde UI)
+            fixed_usd = float(getattr(self.config, "fixed_usd_amount_override", 100.0))
+            capital_used = min(fixed_usd, self.capital)
+            notional = capital_used * self.config.leverage
+            size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0
+        elif config_override == "convergence":
+            # Override: forzar modo convergencia aunque el YAML diga fixed_usd
+            size_pct = getattr(signal, "position_size_pct", 1.0) or 1.0
+            if size_pct < 0:
+                size_pct = 1.0
+            size_pct = min(size_pct, self.config.max_position_size_pct)
+            capital_used = self.capital * (size_pct / 100)
+            notional = capital_used * self.config.leverage
+        else:
+            # "strategy" — usa el modo definido en el YAML/Signal
+            sizing_mode = getattr(signal, "sizing_mode", "convergence")
+            if sizing_mode == "fixed_usd":
+                fixed_usd = getattr(signal, "fixed_usd_amount", None) or 100.0
+                # fixed_usd es el capital comprometido; el notional es fixed_usd × leverage
+                capital_used = min(float(fixed_usd), self.capital)
+                notional = capital_used * self.config.leverage
+                # Calculamos el size_pct equivalente solo para registro
+                size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0
+            else:
+                size_pct = getattr(signal, "position_size_pct", 100.0) or 100.0
+                # -1.0 es señal especial de fixed_usd que no llegó correctamente → usar 1%
+                if size_pct < 0:
+                    size_pct = 1.0
+                size_pct = min(size_pct, self.config.max_position_size_pct)
+                capital_used = self.capital * (size_pct / 100)
+                notional = capital_used * self.config.leverage
 
         # Fee de entrada
         fee_rate = (

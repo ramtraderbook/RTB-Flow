@@ -1,0 +1,738 @@
+# Generador de Estrategias — RTB-Flow v1.0
+
+> **Manual completo del StrategyGenerator**
+>
+> Este documento explica cómo funciona el generador automático y manual de estrategias,
+> qué algoritmos utiliza, cómo combina indicadores, y cómo usarlo para descubrir
+> estrategias con ventaja estadística.
+
+---
+
+## 1. Visión General
+
+El **StrategyGenerator** es una herramienta que explora automáticamente el espacio
+de posibles estrategias de trading combinando indicadores del sistema y evaluándolas
+contra datos históricos.
+
+**Modos de operación:**
+
+| Modo | Descripción | Caso de uso |
+|------|-------------|-------------|
+| **AUTO** | Genera combinaciones automáticas de indicadores según restricciones | Descubrir estrategias nuevas que no habías pensado |
+| **MANUAL** | Backtestea un YAML que tú escribes directamente | Validar una idea específica antes de ponerla en producción |
+
+**Arquitectura general:**
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                         StrategyGenerator                            │
+│                                                                      │
+│   ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐    │
+│   │ Combinator  │───→│   Engine    │───→│   FitnessEngine     │    │
+│   │             │    │             │    │                     │    │
+│   │ • Catálogo  │    │ • Ejecuta   │    │ • Profit Factor     │    │
+│   │ • Filtros   │    │   backtests │    │ • Drawdown          │    │
+│   │ • Combos    │    │ • Progreso  │    │ • Win Rate          │    │
+│   └─────────────┘    └─────────────┘    └─────────────────────┘    │
+│          │                                   │                       │
+│          ▼                                   ▼                       │
+│   ┌────────────────────────────────────────────────────────────┐  │
+│   │                    GeneratorStorage (SQLite)                │  │
+│   │  Guarda runs, estrategias generadas, métricas, YAMLs       │  │
+│   └────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────┘
+
+---
+
+## 2. Generator vs SignalEngine: ¿Cuál es la diferencia?
+
+Es importante entender que existen **dos motores diferentes** con propósitos distintos:
+
+### 2.1 SignalEngine — El ejecutor
+
+**Propósito:** Evalúa estrategias YAML y decide si hay señal de entrada/salida.
+
+**Cuándo se usa:**
+- En **live trading** (cada 5 segundos evalúa las estrategias cargadas)
+- En **backtest** (recorre datos históricos aplicando las reglas del YAML)
+
+**Input:** Archivo YAML de estrategia (ej: `momentum_long.yaml`)  
+**Output:** Señales LONG/SHORT/HOLD + gestión de salidas
+
+```
+SignalEngine
+    │
+    ├── Lee estrategias YAML de backend/signals/strategies/
+    ├── Evalúa cada 5s: ¿se cumplen condiciones?
+    ├── Si sí → emite señal LONG/SHORT
+    └── Gestiona salidas (SL, TP, trailing)
+```
+
+### 2.2 StrategyGenerator — El inventor/descubridor
+
+**Propósito:** **Crea** nuevas estrategias YAML combinando indicadores automáticamente.
+
+**Cuándo se usa:**
+- En fase de **desarrollo/descubrimiento** (buscar estrategias nuevas)
+- Para **validar** una idea manual antes de ponerla en producción
+
+**Input:** Configuración de qué indicadores combinar y reglas  
+**Output:** Nuevos archivos YAML listos para ser evaluados por el SignalEngine
+
+```
+StrategyGenerator
+    │
+    ├── Combinator genera combos de indicadores
+    ├── Para cada combinación → crea un YAML temporal
+    ├── Backtestea con SignalEngine (como tester interno)
+    ├── Evalúa si es buena (Profit Factor, Drawdown, etc.)
+    └── Si pasa filtros → guarda en base de datos
+```
+
+### 2.3 La relación entre ambos
+
+Durante la **fase de generación**, el Generator **usa** el SignalEngine como un "evaluador":
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    FASE DE DESARROLLO                            │
+│                                                                  │
+│   ┌─────────────────┐        ┌──────────────────┐              │
+│   │   Generator     │        │   SignalEngine   │              │
+│   │                 │        │                  │              │
+│   │ 1. Genera YAML  │───────→│ 2. Backtestea   │              │
+│   │    (candidata)  │        │    la estrategia │              │
+│   │                 │        │                  │              │
+│   │ 4. Si es buena  │←───────│ 3. Retorna      │              │
+│   │    → Guarda     │        │    métricas     │              │
+│   └─────────────────┘        └──────────────────┘              │
+└──────────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────────┐
+│                    FASE DE PRODUCCIÓN                            │
+│                                                                  │
+│   ┌──────────────────────────────────────────┐                  │
+│   │          SignalEngine (solo)             │                  │
+│   │                                          │                  │
+│   │   • Carga estrategias guardadas          │                  │
+│   │   • Evalúa en tiempo real cada 5s        │                  │
+│   │   • Genera señales de trading real       │                  │
+│   └──────────────────────────────────────────┘                  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### 2.4 Analogía simple
+
+| | **StrategyGenerator** | **SignalEngine** |
+|---|---|---|
+| **Rol** | Arquitecto que diseña la casa | Constructor que construye la casa |
+| **Fase** | Diseño/descubrimiento | Ejecución/operación |
+| **Pregunta** | ¿Qué estrategia podría funcionar? | ¿Debo entrar ahora según esta estrategia? |
+| **Input** | "Busca combos con delta + absorción" | YAML específico con reglas exactas |
+| **Output** | Nuevos YAMLs candidatos | Decisiones de trading (LONG/SHORT/HOLD) |
+
+### 2.5 En resumen
+
+1. **El Generator NO genera señales de trading** — genera **estrategias** (archivos YAML)
+
+2. **El SignalEngine NO genera estrategias** — ejecuta/evalúa estrategias existentes
+
+3. **Durante la generación**, el Generator usa el SignalEngine internamente como un "backtester" para probar cada estrategia candidata
+
+4. **En producción**, solo existe el SignalEngine evaluando las estrategias que ya fueron aprobadas y guardadas en `backend/signals/strategies/`
+
+---
+
+## 3. Algoritmo del Generador (Modo AUTO)
+
+El generador **NO usa algoritmos genéticos ni machine learning**. Es un sistema
+**combinatorio puro** que explora exhaustivamente (o muestrea aleatoriamente) el
+espacio de combinaciones posibles.
+
+### 3.1 Filosofía combinatoria
+
+```
+Estrategia = Required (1) + Optionals (0-N) + Parámetros (SL, TP, etc.)
+
+El generador:
+1. Toma 1 indicador de la lista "required"
+2. Le agrega 0-N indicadores de la lista "optional" (sin repetir familia)
+3. Combina con diferentes valores de SL (grid)
+4. Genera un YAML completo
+5. Lo backtestea
+6. Si pasa los filtros → lo guarda
+```
+
+### 3.2 Pasos del algoritmo
+
+**Paso 1: Filtrar el catálogo**
+```
+Entrada: CombinatorConfig (módulos, timeframes, dirección, modo backtest)
+
+Catálogo filtrado = Catálogo completo
+    ├─ Solo indicadores de los módulos solicitados
+    ├─ Solo indicadores disponibles en el modo backtest (fast/precise/full)
+    ├─ Solo indicadores con timeframe compatible
+    └─ Solo indicadores con dirección compatible (LONG/SHORT/BOTH)
+```
+
+**Paso 2: Separar en pools**
+```
+Pool Required = Indicadores con role="required" del catálogo filtrado
+Pool Optional = Indicadores con role="optional" del catálogo filtrado
+```
+
+**Paso 3: Generar combinaciones**
+```python
+Para cada dirección en [LONG, SHORT] (según config):
+    Para cada required en Pool Required:
+        Para cada num_optionals en range(min_optionals, max_optionals + 1):
+            Generar todas las combinaciones de num_optionals desde Pool Optional
+            (sin repetir indicadores de la misma familia)
+            
+            Para cada combo de optionals:
+                Para cada valor de SL en el grid:
+                    Crear estrategia YAML completa
+                    
+                    Si ya generamos max_strategies → detener
+```
+
+**Paso 4: Intercalado por dirección**
+
+Para evitar que todas las estrategias LONG se generen antes que las SHORT (y potencialmente
+agotar el límite antes de probar SHORT), el generador usa **round-robin**:
+
+```
+LONG + required_1
+SHORT + required_1
+LONG + required_2
+SHORT + required_2
+...
+```
+
+**Paso 5: Backtest y filtrado**
+
+Cada estrategia generada se ejecuta en el backtester con los parámetros configurados:
+- Rango de fechas (date_from, date_to)
+- Capital inicial, apalancamiento, fees, slippage
+
+Luego se evalúa contra los filtros de fitness.
+
+---
+
+## 4. Catálogo de Indicadores
+
+El catálogo está definido en `backend/generator/combinator.py`. Cada indicador tiene:
+
+### 4.1 Campos de un indicador
+
+| Campo | Descripción | Ejemplo |
+|-------|-------------|---------|
+| `name` | Nombre del indicador en el registry | `"delta_current"`, `"sat_on_bid"` |
+| `module` | Módulo al que pertenece | `"orderflow"`, `"depth"`, `"general"` |
+| `role` | Tipo de condición | `"required"` (core) o `"optional"` (supporting) |
+| `direction` | Dirección válida | `"LONG"`, `"SHORT"`, `"BOTH"` |
+| `timeframes` | Timeframes disponibles | `["5m", "15m"]`, `[None]` (sin timeframe) |
+| `available_in` | Modos de backtest donde existe | `["fast", "precise", "full"]` o `["full"]` |
+| `family` | Grupo para evitar duplicación | `"delta"`, `"absorption"`, `"vwap"` |
+| `data_type` | Tipo de dato que retorna | `"bool"`, `"float"`, `"signal"` |
+
+### 4.2 Ejemplos de indicadores por rol
+
+**Required (Core):**
+
+| Indicador | Módulo | Dirección | Timeframes | Available In |
+|-----------|--------|-----------|------------|--------------|
+| `absorption_sell_count` | orderflow | LONG | 5m, 15m | precise, full |
+| `absorption_buy_count` | orderflow | SHORT | 5m, 15m | precise, full |
+| `level_rejection_long` | orderflow | LONG | None | precise, full |
+| `level_rejection_short` | orderflow | SHORT | None | precise, full |
+| `delta_current` | orderflow | BOTH | 5m, 15m | fast, precise, full |
+| `sweep_direction` | orderflow | BOTH | None | precise, full |
+| `aggressive_burst_detected` | orderflow | BOTH | None | precise, full |
+| `dom_imbalance_pct` | depth | BOTH | None | full |
+| `price_above_vwap_session` | general | BOTH | None | all |
+| `price_high_daily_breakout` | general | LONG | None | all |
+| `price_low_daily_breakout` | general | SHORT | None | all |
+
+**Optional (Supporting):**
+
+| Indicador | Módulo | Dirección | Timeframes |
+|-----------|--------|-----------|------------|
+| `sat_on_bid` | depth | BOTH | None |
+| `sat_on_offer` | depth | BOTH | None |
+| `passive_absorption_active` | depth | BOTH | None |
+| `vwap_session_tap` | general | BOTH | None |
+| `volume_5m_unusual` | general | BOTH | 5m |
+| `trades_5m_vol_divergence` | general | BOTH | 5m |
+| `oi_divergence.signal` | general | BOTH | None |
+| `oi_flush.detected` | general | BOTH | None |
+| `vpoc_4h_tap` | general | BOTH | 4h |
+| `net_divergence.signal` | general | BOTH | None |
+
+### 4.3 Regla de familia (anti-duplicación)
+
+El generador **no permite** que una estrategia tenga dos indicadores de la misma familia.
+Esto evita combinaciones redundantes como:
+
+```yaml
+# ❌ Esto NO se generará (ambos son de familia "delta")
+required: delta_current_5m
+optional: delta_current_15m
+
+# ✅ Esto SÍ se generará (familias diferentes)
+required: delta_current_5m
+optional: sat_on_bid  # familia "depth"
+```
+
+---
+
+## 5. Configuración del Generador
+
+### 5.1 CombinatorConfig (restricciones de generación)
+
+```python
+@dataclass
+class CombinatorConfig:
+    # ── Indicadores ──────────────────────────────────────────────────────────
+    modules: list[str] = ["orderflow", "depth", "general"]
+    """Módulos permitidos: orderflow, depth, general."""
+    
+    num_indicators: tuple[int, int] = (2, 3)
+    """Rango (min, max) de indicadores por estrategia (required + optional)."""
+    
+    direction: str = "LONG"
+    """LONG | SHORT | BOTH"""
+    
+    timeframes: list[str] = ["5m", "15m"]
+    """Timeframes permitidos para indicadores con sufijo."""
+    
+    # ── Contexto ─────────────────────────────────────────────────────────────
+    allowed_market_modes: list[str] = ["TRENDING_BULLISH", "RANGE"]
+    backtest_mode: str = "precise"  # fast | precise | full
+    
+    # ── Stop Loss ────────────────────────────────────────────────────────────
+    sl_range: tuple[float, float] = (0.3, 0.8)
+    """Rango de SL en % (0.3 = 0.3%)."""
+    
+    sl_step: float = 0.1
+    """Paso del grid de SL. Ej: (0.3, 0.8, 0.1) → [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]"""
+    
+    # ── Take Profit ──────────────────────────────────────────────────────────
+    tp_type: str = "rr_ratio"  # rr_ratio | fixed_pct
+    tp1_range: tuple[float, float] = (1.0, 2.0)
+    tp2_range: tuple[float, float] = (2.0, 3.5)
+    """Se usa el midpoint como valor fijo."""
+    
+    # ── Gestión de posición ──────────────────────────────────────────────────
+    max_hold_range: tuple[int, int] = (1200, 3600)
+    trailing_enabled: bool = True
+    trailing_type: str = "structure"  # structure | breakeven | percentage
+    
+    # ── Position Sizing ──────────────────────────────────────────────────────
+    sizing_mode: str = "convergence"  # convergence | fixed_usd
+    base_pct: float = 1.0
+    per_extra_optional: float = 0.25
+    max_pct: float = 2.5
+    fixed_usd_amount: float = 100.0
+    
+    # ── Control ───────────────────────────────────────────────────────────────
+    max_strategies: int = 50
+    """Límite máximo de estrategias a generar."""
+```
+
+### 5.2 GeneratorConfig (configuración completa)
+
+```python
+@dataclass
+class GeneratorConfig:
+    mode: str = "auto"  # auto | manual
+    manual_yaml: str | None = None  # Solo en modo manual
+    combinator: CombinatorConfig = CombinatorConfig()
+    
+    # ── Backtest ────────────────────────────────────────────────────────────
+    date_from: str = "2026-01-01"
+    date_to: str = "2026-03-10"
+    initial_capital: float = 500.0
+    leverage: int = 5
+    slippage_pct: float = 0.01
+    taker_fee: float = 0.00055  # 0.055%
+    maker_fee: float = 0.00020  # 0.020%
+    
+    # ── Filtros de fitness ──────────────────────────────────────────────────
+    min_profit_factor: float = 1.0
+    max_drawdown_pct: float = 15.0
+    min_trades: int = 30
+    min_win_rate: float = 40.0
+    max_consecutive_losses: int = 15
+    min_avg_trade_pnl: float = 0.0
+    max_stagnation_pct: float = 30.0
+    
+    # ── Control ─────────────────────────────────────────────────────────────
+    seed: int | None = None  # Para reproducibilidad
+    shuffle: bool = True  # Mezclar estrategias antes de backtest
+```
+
+---
+
+## 6. Filtros de Fitness
+
+Después de generar una estrategia, el backtest produce métricas. El **FitnessEngine**
+aplica filtros para decidir si la estrategia "pasa" o "falla".
+
+### 6.1 Métricas evaluadas
+
+| Métrica | Descripción | Umbral típico |
+|---------|-------------|---------------|
+| **Profit Factor** | Gross Profit / Gross Loss | > 1.0 (mínimo), > 1.2 (bueno) |
+| **Max Drawdown** | Pérdida máxima desde peak | < 15% (conservador), < 25% (agresivo) |
+| **Win Rate** | % de trades ganadores | > 40% (mínimo), > 50% (bueno) |
+| **Total Trades** | Número de operaciones | > 30 (muestra estadísticamente válida) |
+| **Consecutive Losses** | Máxima racha de pérdidas | < 15 |
+| **Avg Trade PnL** | PnL promedio por trade | > $0 (breakeven mínimo) |
+| **Stagnation** | % del período sin nuevo high | < 30% |
+
+### 6.2 Cálculo de fitness score
+
+Aunque los filtros son binarios (pasa/no pasa), se calcula un **fitness score** numérico
+para ordenar estrategias:
+
+```python
+fitness_score = (
+    profit_factor * 0.30 +
+    (1 - drawdown_pct / 100) * 0.25 +
+    (win_rate / 100) * 0.20 +
+    log(total_trades) / log(100) * 0.15 +
+    (1 - stagnation_pct / 100) * 0.10
+)
+```
+
+**Interpretación:**
+- Score > 0.70 → Excelente estrategia
+- Score 0.55-0.70 → Buena estrategia
+- Score 0.40-0.55 → Aceptable, verificar en otros períodos
+- Score < 0.40 → Probablemente overfit o mala
+
+### 6.3 Jerarquía de filtros
+
+```
+Primero: Filtros hard (eliminan inmediatamente)
+  ├─ Profit Factor < min_profit_factor → FAIL
+  ├─ Drawdown > max_drawdown_pct → FAIL
+  ├─ Total Trades < min_trades → FAIL
+  └─ Win Rate < min_win_rate → FAIL
+
+Después: Filtros soft (penalizan el score)
+  ├─ Consecutive Losses > max_consecutive_losses → -20%
+  ├─ Avg Trade PnL < min_avg_trade_pnl → -15%
+  └─ Stagnation > max_stagnation_pct → -10%
+```
+
+---
+
+## 7. API REST del Generador
+
+**Base URL:** `/api/generator`
+
+### 7.1 Endpoints principales
+
+| Método | Endpoint | Descripción |
+|--------|----------|-------------|
+| POST | `/run` | Inicia generación en modo AUTO |
+| POST | `/run-manual` | Backtestea un YAML manual |
+| POST | `/stop` | Detiene el run en curso |
+| POST | `/pause` | Pausa el run |
+| POST | `/resume` | Reanuda el run pausado |
+| GET | `/status` | Estado del generador (idle/running) |
+| GET | `/runs` | Lista historial de runs |
+| GET | `/runs/{run_id}` | Detalle de un run |
+| GET | `/runs/{run_id}/strategies` | Estrategias de un run |
+| GET | `/strategies/{id}` | Detalle de una estrategia |
+| GET | `/strategies/{id}/yaml` | Descargar YAML de la estrategia |
+| POST | `/strategies/{id}/save` | Guardar a producción |
+| DELETE | `/runs/{run_id}` | Eliminar un run |
+| GET | `/catalog` | Catálogo de indicadores disponibles |
+
+### 7.2 Ejemplos de uso
+
+**Iniciar generación AUTO (LONG, orderflow, 10 estrategias):**
+
+```bash
+curl -X POST http://localhost:8000/api/generator/run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "auto",
+    "combinator": {
+      "modules": ["orderflow"],
+      "direction": "LONG",
+      "backtest_mode": "precise",
+      "max_strategies": 10,
+      "sl_range": [0.3, 0.8],
+      "sl_step": 0.1,
+      "tp1_range": [1.5, 2.0],
+      "tp2_range": [2.5, 3.5]
+    },
+    "date_from": "2026-01-01",
+    "date_to": "2026-03-01",
+    "min_profit_factor": 1.2,
+    "min_trades": 20,
+    "min_win_rate": 45
+  }'
+```
+
+**Backtest manual de un YAML:**
+
+```bash
+curl -X POST http://localhost:8000/api/generator/run-manual \
+  -H "Content-Type: application/json" \
+  -d '{
+    "yaml_content": "name: mi_estrategia\ndirection: LONG\nrequired_conditions:\n  - module: orderflow\n    indicator: delta_current\n    timeframe: 5m\n    operator: \">\"\n    value: 50\n    description: Delta positivo 5m\nstop_loss:\n  type: fixed_pct\n  value: 0.5\ntake_profit:\n  type: rr_ratio\n  value: 2.0",
+    "date_from": "2026-01-01",
+    "date_to": "2026-02-01"
+  }'
+```
+
+**Ver progreso en tiempo real:**
+
+```bash
+# Conectarse al WebSocket y escuchar mensajes type='generator_progress'
+# Los eventos incluyen:
+# - total_strategies: Total a generar
+# - tested: Ya backtesteadas
+# - passed: Que pasaron filtros
+# - failed: Que fallaron
+# - current_strategy: Nombre de la actual
+# - elapsed_seconds: Tiempo transcurrido
+```
+
+**Guardar estrategia a producción:**
+
+```bash
+curl -X POST http://localhost:8000/api/generator/strategies/42/save
+# Copia el YAML a backend/signals/strategies/
+```
+
+### 7.3 Progreso vía WebSocket
+
+El generador emite eventos en tiempo real:
+
+```json
+{
+  "type": "generator_progress",
+  "run_id": "gen_1712345678",
+  "status": "running",
+  "total_strategies": 50,
+  "tested": 23,
+  "passed": 5,
+  "failed": 18,
+  "current_strategy": "delta_sat_vwap_0.5",
+  "elapsed_seconds": 145.3,
+  "estimated_remaining_seconds": 189.7
+}
+```
+
+---
+
+## 8. Flujo de Trabajo Recomendado
+
+### 8.1 Descubrimiento de estrategias (Modo AUTO)
+
+```
+PASO 1: Configurar búsqueda amplia
+  └─ modules: [orderflow, depth, general]
+  └─ direction: LONG (o SHORT)
+  └─ max_strategies: 100 (o más)
+  └─ sl_range: [0.3, 0.8] con step 0.1
+  └─ Filtros permisivos: min_profit_factor=1.0, min_win_rate=40%
+
+PASO 2: Ejecutar generación
+  └─ POST /api/generator/run
+  └─ Monitorear progreso vía WebSocket
+
+PASO 3: Analizar resultados
+  └─ GET /api/generator/runs/{run_id}/strategies?passed_only=true
+  └─ Ordenar por fitness_score descendente
+
+PASO 4: Validar las mejores
+  └─ Revisar equity curve de cada estrategia top
+  └─ Verificar consistencia entre períodos (walk-forward)
+  └─ Revisar distribución de trades (no todo en un día)
+
+PASO 5: Promover a producción
+  └─ POST /api/generator/strategies/{id}/save
+  └─ Copia a backend/signals/strategies/
+  └─ Verificar que el strategy_loader la cargue sin warnings
+```
+
+### 8.2 Validación de idea (Modo MANUAL)
+
+```
+PASO 1: Escribir YAML con la lógica deseada
+
+PASO 2: Ejecutar backtest manual
+  └─ POST /api/generator/run-manual
+  └─ Filtros desactivados (pasan todos)
+
+PASO 3: Analizar métricas
+  └─ GET /api/generator/strategies/{id}
+  └─ Revisar Profit Factor, Drawdown, Win Rate
+
+PASO 4: Si es buena → Guardar a producción
+  └─ Si no → Ajustar YAML y repetir
+```
+
+---
+
+## 9. Limitaciones y Consideraciones
+
+### 9.1 No es un sistema genético
+
+El generador **NO usa**:
+- ❌ Algoritmos genéticos (crossover, mutación, selección natural)
+- ❌ Machine learning (redes neuronales, random forests)
+- ❌ Optimización bayesiana
+- ❌ Grid search inteligente
+
+El generador **SÍ usa**:
+- ✅ Combinaciones exhaustivas (o muestreo aleatorio)
+- ✅ Backtesting real contra datos históricos
+- ✅ Filtros estadísticos tradicionales
+
+**Ventaja:** Más simple, interpretable, no requiere entrenamiento.
+**Desventaja:** No aprende de estrategias previas, puede generar combinaciones similares.
+
+### 9.2 Complejidad combinatoria
+
+El número de estrategias posibles crece exponencialmente:
+
+```
+Estrategias = Required_disponibles × 
+              (Combinaciones_optionales_0 + Combinaciones_optionales_1 + ...) ×
+              Valores_SL
+
+Ejemplo:
+  5 required × (1 + 10 + 45 + 120) combos × 6 SL = 5,280 estrategias
+```
+
+Por eso existe `max_strategies` — para limitar la búsqueda.
+
+### 9.3 Overfitting
+
+⚠️ **Advertencia:** Generar muchas estrategias y quedarse con la que mejor backtestea
+en el período elegido es **overfitting**.
+
+**Mitigaciones:**
+- Usar períodos largos (mínimo 2-3 meses)
+- Validar walk-forward (entrenar en Ene-Feb, validar en Mar)
+- Requerir mínimo de trades (>30, idealmente >50)
+- No ajustar filtros hasta que "salga una buena"
+
+### 9.4 Disponibilidad de indicadores
+
+Algunos indicadores solo existen en ciertos modos:
+
+| Indicador | fast | precise | full |
+|-----------|------|---------|------|
+| delta_current | ✅ | ✅ | ✅ |
+| dom_imbalance_pct | ❌ | ❌ | ✅ |
+| sat_on_bid | ❌ | ❌ | ✅ |
+| absorption_* | ✅ | ✅ | ✅ |
+| oi_divergence | ✅ | ✅ | ✅ |
+
+Si configuras `modules: [depth]` pero `backtest_mode: precise`, no generará estrategias
+porque depth no está disponible en precise.
+
+---
+
+## 10. Catálogo Completo de Indicadores
+
+Endpoint para obtener el catálogo dinámico:
+
+```bash
+curl http://localhost:8000/api/generator/catalog
+```
+
+Respuesta:
+
+```json
+[
+  {
+    "name": "delta_current",
+    "module": "orderflow",
+    "role": "required",
+    "direction": "BOTH",
+    "timeframes": ["5m", "15m"],
+    "data_type": "float",
+    "available_in": ["fast", "precise", "full"],
+    "family": "delta",
+    "description": "Delta (compras - ventas) del timeframe"
+  },
+  {
+    "name": "sat_on_bid",
+    "module": "depth",
+    "role": "optional",
+    "direction": "BOTH",
+    "timeframes": [null],
+    "data_type": "bool",
+    "available_in": ["full"],
+    "family": "depth",
+    "description": "Comprador institucional activo en DOM"
+  }
+]
+```
+
+---
+
+## 11. Ejemplo Completo: Workflow de Descubrimiento
+
+### Configuración para encontrar estrategias LONG en tendencia alcista:
+
+```json
+{
+  "mode": "auto",
+  "combinator": {
+    "modules": ["orderflow", "general"],
+    "num_indicators": [2, 4],
+    "direction": "LONG",
+    "timeframes": ["5m", "15m"],
+    "allowed_market_modes": ["TRENDING_BULLISH", "RANGE"],
+    "backtest_mode": "precise",
+    "sl_range": [0.3, 0.6],
+    "sl_step": 0.1,
+    "tp1_range": [1.5, 2.0],
+    "tp2_range": [2.5, 3.5],
+    "max_hold_range": [1800, 3600],
+    "trailing_enabled": true,
+    "trailing_type": "structure",
+    "max_strategies": 100,
+    "sizing_mode": "convergence",
+    "base_pct": 1.0,
+    "per_extra_optional": 0.25,
+    "max_pct": 2.5
+  },
+  "date_from": "2026-01-01",
+  "date_to": "2026-03-15",
+  "initial_capital": 500,
+  "leverage": 5,
+  "min_profit_factor": 1.2,
+  "max_drawdown_pct": 20,
+  "min_trades": 25,
+  "min_win_rate": 45,
+  "seed": 42,
+  "shuffle": true
+}
+```
+
+### Resultado esperado:
+
+- Genera ~100 estrategias combinando indicadores orderflow + general
+- Backtestea cada una en el período Enero-Marzo 2026
+- Aplica filtros: PF>1.2, DD<20%, WR>45%, Trades>25
+- Guarda las que pasan en SQLite con sus métricas
+- Permite revisar, ordenar por fitness, y promover las mejores a producción
+
+---
+
+*Documento generado: 3 de abril 2026*
+*Versión: RTB-Flow v1.0*

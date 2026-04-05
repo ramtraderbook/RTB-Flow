@@ -33,6 +33,10 @@ class BacktestConfig:
     max_position_size_pct: float = 100.0
     allow_shorts: bool = True
 
+    # Position sizing override (opcional — "strategy" usa el modo del YAML)
+    sizing_mode_override: str = "strategy"  # "strategy" | "convergence" | "fixed_usd"
+    fixed_usd_amount_override: float = 100.0  # Solo cuando sizing_mode_override="fixed_usd"
+
     # Apalancamiento
     leverage: int = 5
     max_leverage: int = 10
