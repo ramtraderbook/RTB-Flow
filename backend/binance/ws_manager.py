@@ -162,4 +162,10 @@ class BinanceWSManager:
         except (KeyError, ValueError, TypeError) as exc:
             logger.warning("Error parseando stream '%s': %s", stream_name, exc)
         except Exception as exc:
-            logger.error("Error inesperado en handler '%s': %s", stream_name, exc)
+            # CRÍTICO: capturar cualquier excepción inesperada del callback
+            # para que NO propague y crashee el listener del WebSocket.
+            # Un crash aquí significa 5-60s de reconexión → pérdida de señales.
+            logger.error(
+                "Error inesperado en handler '%s': %s — mensaje descartado, listener continúa",
+                stream_name, exc, exc_info=True,
+            )

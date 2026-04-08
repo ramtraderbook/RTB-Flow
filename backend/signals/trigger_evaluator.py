@@ -89,16 +89,23 @@ class TriggerEvaluator:
             return self._make_hold(strategy, context, now_ms, "context_stale")
 
         # ── 2. Pre-filtro de contexto ──────────────────────────────────
-        # allows_direction() = market_mode in allowed_modes.
-        # Es una condición necesaria para operar: si el contexto macro no
-        # permite esta dirección, no vale la pena evaluar triggers.
-        mode_allows = context.allows_direction(strategy.direction)
+        # Dos chequeos independientes:
+        #   a) context.allows_direction() → permisos macro del ContextState
+        #      (long_context_allowed / short_context_allowed).
+        #   b) strategy.allowed_market_modes → el YAML puede restringir en qué
+        #      modos opera la estrategia (ej: solo TRENDING_BULLISH, no RANGE).
+        # Ambos deben pasar para continuar con la evaluación de triggers.
+        mode_allows = (
+            context.allows_direction(strategy.direction)
+            and context.market_mode in strategy.allowed_market_modes
+        )
         if not mode_allows:
             logger.debug(
-                "[%s] contexto rechaza %s — mode=%s. HOLD.",
+                "[%s] contexto rechaza %s — mode=%s allowed=%s. HOLD.",
                 strategy.name,
                 strategy.direction,
                 context.market_mode,
+                strategy.allowed_market_modes,
             )
             return self._make_hold(strategy, context, now_ms, "context_not_allowed")
 
@@ -121,7 +128,7 @@ class TriggerEvaluator:
         required_conds = strategy.required_conditions
         required_met: Dict[str, bool] = {}
         for cond in required_conds:
-            result = self._evaluate_condition(cond)
+            result = self._evaluate_condition(cond, now_ms)
             required_met[cond.description] = result
             logger.debug(
                 "[%s] required '%s' → %s",
@@ -142,7 +149,7 @@ class TriggerEvaluator:
             opt_conditions = optional_conds.conditions
         
         for cond in opt_conditions:
-            result = self._evaluate_condition(cond)
+            result = self._evaluate_condition(cond, now_ms)
             optional_met[cond.description] = result
             if result:
                 optional_passed += 1
@@ -216,7 +223,11 @@ class TriggerEvaluator:
 
     # ── Evaluación de condición individual ────────────────────────────
 
-    def _evaluate_condition(self, condition: SignalCondition) -> bool:
+    def _evaluate_condition(
+        self,
+        condition: SignalCondition,
+        now_ms: Optional[float] = None,
+    ) -> bool:
         """Evalúa una condición trigger contra el registry.
 
         Copiado de engine.py para mantener la misma semántica: si el módulo
@@ -224,9 +235,30 @@ class TriggerEvaluator:
 
         Soporta dot-notation para indicadores dict: "oi_divergence.signal"
         extrae value["signal"] antes de comparar.
+
+        Per-condition staleness (Nivel 2):
+          Si el FreshnessTracker está activo y el source del indicador es
+          non-critical stale, la condición se fuerza a False en vez de evaluarse
+          con datos potencialmente desactualizados. Los sources críticos
+          (aggTrade, depth) ya fueron comprobados en el Nivel 1 — aquí solo
+          aplica a sources no-críticos como open_interest, top_traders, etc.
         """
         if self.registry.get_module(condition.module) is None:
             return self._backtest_mode
+
+        # ── Per-condition staleness (Nivel 2) ────────────────────────────────
+        # Solo aplica en live (freshness_tracker activo) y si tenemos now_ms.
+        if self._freshness_tracker is not None and now_ms is not None:
+            indicator_name_for_source = condition.indicator
+            if condition.timeframe:
+                indicator_name_for_source = f"{condition.indicator}_{condition.timeframe}"
+            source = get_source_for_indicator(indicator_name_for_source)
+            if not self._freshness_tracker.is_fresh(source, now_ms):
+                logger.debug(
+                    "Condición '%s' omitida — source '%s' stale",
+                    condition.description, source,
+                )
+                return False
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator

@@ -460,7 +460,8 @@ class TestPositionSizing:
 
         req = _cond("sat_on_bid", value=True, description="Required")
         opt1 = _cond("sat_on_bid", value=True, description="Optional 1")
-        opt2 = _cond("delta_5m", value=True, description="Optional 2")
+        # delta_5m tiene valor 100.0 → comparar con > 0 (no == True que sería == 1)
+        opt2 = _cond("delta_5m", module="orderflow", operator=">", value=0, description="Optional 2")
 
         pos_size = PositionSizeConfig(base_pct=1.0, per_extra_optional=0.25, max_pct=2.5)
         strategy = _make_strategy(
@@ -497,7 +498,8 @@ class TestPositionSizing:
 
         req = _cond("sat_on_bid", value=True, description="Required")
         opt1 = _cond("sat_on_bid", value=True, description="Optional 1")
-        opt2 = _cond("delta_5m", value=True, description="Optional 2")
+        # delta_5m tiene valor 100.0 → comparar con > 0 (no == True que sería == 1)
+        opt2 = _cond("delta_5m", module="orderflow", operator=">", value=0, description="Optional 2")
         opt3 = _cond("absorption", value=True, description="Optional 3")
 
         pos_size = PositionSizeConfig(base_pct=1.0, per_extra_optional=0.5, max_pct=2.0)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+
+
 import aiosqlite
 
 from backend.utils.logger import get_logger
@@ -149,6 +151,29 @@ CREATE TABLE IF NOT EXISTS vp_naked_vpocs (
 # Cuántas barras cerradas se conservan por timeframe
 VP_BAR_LIMITS: dict[str, int] = {"1h": 168, "4h": 42, "1D": 30, "1W": 52}
 
+CREATE_OPEN_POSITION = """
+CREATE TABLE IF NOT EXISTS open_position (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    strategy_name TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    entry_time_ms REAL NOT NULL,
+    initial_sl REAL NOT NULL,
+    current_sl REAL NOT NULL,
+    tp1_price REAL NOT NULL,
+    tp2_price REAL,
+    position_size_pct REAL NOT NULL,
+    convergence_score INTEGER NOT NULL,
+    trailing_activated INTEGER NOT NULL DEFAULT 0,
+    highest_price REAL NOT NULL,
+    lowest_price REAL NOT NULL,
+    tp1_hit INTEGER NOT NULL DEFAULT 0,
+    remaining_pct REAL NOT NULL DEFAULT 100.0,
+    exit_config_json TEXT,
+    saved_at INTEGER NOT NULL
+);
+"""
+
 CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_metrics_tf_ts ON metrics_history(timeframe, timestamp);",
     "CREATE INDEX IF NOT EXISTS idx_orders_ts ON aggressive_orders(timestamp);",
@@ -181,6 +206,7 @@ class Database:
             CREATE_METRICS, CREATE_AGGRESSIVE_ORDERS, CREATE_LIQUIDATIONS,
             CREATE_SIGNAL_HISTORY, CREATE_BACKTEST_RUNS, CREATE_BACKTEST_TRADES,
             CREATE_VWAP_KLINES, CREATE_VP_BAR_PROFILES, CREATE_VP_NAKED_VPOCS,
+            CREATE_OPEN_POSITION,
         ]:
             await self._conn.execute(stmt)
         for idx in CREATE_INDEXES:
@@ -261,7 +287,7 @@ class Database:
 
     async def insert_signal(self, signal) -> None:
         """Guarda una señal de trading en la base de datos."""
-        import json
+
         raw = {}
         if signal.evaluation:
             raw = {
@@ -304,8 +330,7 @@ class Database:
 
     async def insert_backtest_run(self, config, metrics: dict, report_path: str) -> int:
         """Guarda los resultados de un backtest. Retorna el ID del run."""
-        import json
-        import time
+
         assert self._conn is not None
         cursor = await self._conn.execute(
             """
@@ -402,7 +427,7 @@ class Database:
                 return None
             cols = [d[0] for d in cursor.description]
             result = dict(zip(cols, row))
-            import json
+    
             if result.get("metrics_json"):
                 result["metrics"] = json.loads(result["metrics_json"])
             return result
@@ -479,8 +504,7 @@ class Database:
 
     async def save_vp_bar(self, bar: dict) -> None:
         """Guarda o actualiza el perfil de una barra cerrada."""
-        import json
-        import time
+
         assert self._conn is not None
         await self._conn.execute(
             """
@@ -519,7 +543,7 @@ class Database:
 
     async def load_vp_bar_profiles(self) -> list[dict]:
         """Carga los perfiles de barras cerradas para restaurar el estado del VP."""
-        import json
+
         assert self._conn is not None
         rows: list[dict] = []
         for tf, limit in VP_BAR_LIMITS.items():
@@ -546,7 +570,7 @@ class Database:
 
     async def save_vp_naked_vpoc(self, vpoc: dict) -> None:
         """Persiste un nuevo naked VPOC."""
-        import time
+
         assert self._conn is not None
         await self._conn.execute(
             """
@@ -586,6 +610,101 @@ class Database:
             {"price": r[0], "timeframe": r[1], "date_formed": r[2], "volume": r[3]}
             for r in rows
         ]
+
+    # ── Persistencia de posición abierta (crash recovery) ──────────────────────
+
+    async def save_open_position(self, position) -> None:
+        """Persiste el estado completo de la posición abierta en SQLite.
+
+        Usa id=1 siempre (solo puede haber una posición activa a la vez).
+        Si ya existía una fila, la reemplaza (INSERT OR REPLACE).
+
+        Args:
+            position: Instancia de OpenPosition del exit_manager.
+        """
+
+
+        assert self._conn is not None
+
+        exit_config_json = None
+        if position.exit_config is not None:
+            try:
+                from dataclasses import asdict
+                exit_config_json = json.dumps(asdict(position.exit_config))
+            except Exception:
+                exit_config_json = None
+
+        await self._conn.execute(
+            """
+            INSERT OR REPLACE INTO open_position (
+                id, strategy_name, direction, entry_price, entry_time_ms,
+                initial_sl, current_sl, tp1_price, tp2_price,
+                position_size_pct, convergence_score,
+                trailing_activated, highest_price, lowest_price,
+                tp1_hit, remaining_pct, exit_config_json, saved_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                position.strategy_name,
+                position.direction,
+                position.entry_price,
+                position.entry_time_ms,
+                position.initial_sl,
+                position.current_sl,
+                position.tp1_price,
+                position.tp2_price,
+                position.position_size_pct,
+                position.convergence_score,
+                int(position.trailing_activated),
+                position.highest_price,
+                position.lowest_price,
+                int(position.tp1_hit),
+                position.remaining_pct,
+                exit_config_json,
+                int(time.time() * 1000),
+            ),
+        )
+        await self._conn.commit()
+
+    async def clear_open_position(self) -> None:
+        """Elimina la posición persistida (llamar al cerrarla)."""
+        assert self._conn is not None
+        await self._conn.execute("DELETE FROM open_position WHERE id = 1")
+        await self._conn.commit()
+
+    async def load_open_position(self) -> dict | None:
+        """Carga la posición persistida al arrancar el backend.
+
+        Returns:
+            Dict con todos los campos de OpenPosition, o None si no había posición.
+        """
+
+
+        assert self._conn is not None
+        async with self._conn.execute(
+            "SELECT * FROM open_position WHERE id = 1"
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cursor.description]
+            data = dict(zip(cols, row))
+
+        # Convertir enteros de vuelta a bool
+        data["trailing_activated"] = bool(data["trailing_activated"])
+        data["tp1_hit"] = bool(data["tp1_hit"])
+
+        # Deserializar exit_config si existe
+        if data.get("exit_config_json"):
+            try:
+                data["exit_config"] = json.loads(data["exit_config_json"])
+            except Exception:
+                data["exit_config"] = None
+        else:
+            data["exit_config"] = None
+        data.pop("exit_config_json", None)
+
+        return data
 
     async def get_metrics_history(
         self, timeframe: str, limit: int = 100

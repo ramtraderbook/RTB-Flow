@@ -47,6 +47,10 @@ class DepthHFRecorder:
         # En shutdown: await recorder.shutdown()  # flush si hay datos
     """
 
+    # Flush periódico cada N segundos aunque el buffer no esté lleno.
+    # Limita la pérdida de datos ante un crash a este intervalo máximo.
+    PERIODIC_FLUSH_INTERVAL_S: int = 300  # 5 minutos
+
     def __init__(
         self,
         data_dir: str = "data",
@@ -62,8 +66,10 @@ class DepthHFRecorder:
         self._recording_since: datetime | None = None
         self._session_snapshots: int = 0
         self._buffer: list[dict] = []
-        self._last_record_s: int = 0  # throttle: máximo 1 snapshot/s
+        self._last_record_s: int = 0      # throttle: máximo 1 snapshot/s
+        self._last_periodic_flush_s: int = 0  # último flush periódico
         self._flush_task: asyncio.Task | None = None
+        self._periodic_flush_task: asyncio.Task | None = None
 
     # ── Setup ─────────────────────────────────────────────────────────────
 
@@ -83,6 +89,8 @@ class DepthHFRecorder:
         """Llamar desde _on_depth cada vez que llega un diff del stream.
 
         Internamente throttlea a 1 snapshot/segundo para no sobrecargar I/O.
+        Dispara un flush periódico cada PERIODIC_FLUSH_INTERVAL_S para limitar
+        la pérdida de datos ante un crash del backend.
         """
         if not self._running:
             return
@@ -91,6 +99,23 @@ class DepthHFRecorder:
             return
         self._last_record_s = now_s
         self._capture_snapshot(now_s)
+
+        # Flush periódico: independiente del tamaño del buffer.
+        # Usa _periodic_flush_task (separado de _flush_task que gestiona el
+        # flush por buffer lleno) para evitar que compitan por la misma variable.
+        # El timestamp se actualiza SOLO cuando el task se crea efectivamente,
+        # no antes. Si el buffer está vacío o el task anterior sigue corriendo,
+        # el timer sigue corriendo para reintentar en el próximo tick.
+        if (now_s - self._last_periodic_flush_s) >= self.PERIODIC_FLUSH_INTERVAL_S:
+            if self._buffer and (self._periodic_flush_task is None or self._periodic_flush_task.done()):
+                self._last_periodic_flush_s = now_s
+                self._periodic_flush_task = asyncio.create_task(
+                    self._flush_async(), name="depth-hf-periodic-flush"
+                )
+                logger.debug(
+                    "DepthHFRecorder: flush periódico disparado (%d snapshots en buffer)",
+                    len(self._buffer),
+                )
 
     # ── Captura ────────────────────────────────────────────────────────────
 
@@ -201,6 +226,19 @@ class DepthHFRecorder:
         if not self._running:
             return {"status": "already_stopped"}
         self._running = False
+
+        # Cancelar tasks de flush en vuelo para evitar escrituras concurrentes
+        # con el flush final que ejecutamos a continuación.
+        for task in (self._flush_task, self._periodic_flush_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._flush_task = None
+        self._periodic_flush_task = None
+
         await self._flush_async()
         duration_min = 0.0
         if self._recording_since:
@@ -225,10 +263,22 @@ class DepthHFRecorder:
     async def shutdown(self) -> None:
         """Flush de seguridad al cerrar el backend."""
         if self._running:
+            # stop() ya cancela tasks en vuelo y hace flush final
             await self.stop()
-        elif self._buffer:
-            logger.info("DepthHFRecorder shutdown: flushing %d registros pendientes", len(self._buffer))
-            await self._flush_async()
+        else:
+            # Ya detenido: cancelar cualquier task residual y flushear buffer
+            for task in (self._flush_task, self._periodic_flush_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            self._flush_task = None
+            self._periodic_flush_task = None
+            if self._buffer:
+                logger.info("DepthHFRecorder shutdown: flushing %d registros pendientes", len(self._buffer))
+                await self._flush_async()
 
     # ── Limpieza ──────────────────────────────────────────────────────────
 

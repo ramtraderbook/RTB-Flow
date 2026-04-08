@@ -27,6 +27,7 @@ from backend.utils.logger import get_logger
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
     from backend.execution.position_manager import PositionManager
+    from backend.storage.database import Database
 
 logger = get_logger("signals.engine")
 
@@ -92,6 +93,9 @@ class SignalEngine:
         self._health_callbacks: List[Callable] = []
         self._last_evaluation: float = 0.0
 
+        # Base de datos para persistencia de posición abierta (crash recovery)
+        self._db: Optional["Database"] = None
+
     # ── PositionManager integration ────────────────────────────────────
 
     def set_position_manager(self, pm: "PositionManager") -> None:
@@ -102,6 +106,14 @@ class SignalEngine:
         Si no se llama, el engine gestiona el estado internamente.
         """
         self._position_manager = pm
+
+    def set_database(self, db: "Database") -> None:
+        """Inyecta la base de datos para persistencia de posición abierta.
+
+        Permite que el motor persista la posición activa en SQLite en cada
+        apertura/cierre, garantizando recuperación ante crash del backend.
+        """
+        self._db = db
 
     # ── Backward-compat properties ─────────────────────────────────────
 
@@ -309,6 +321,8 @@ class SignalEngine:
                     self._current_position = new_position
                     if self._position_manager is not None:
                         self._position_manager.set_position(new_position)
+                    # Persistir posición para sobrevivir crashes
+                    await self._persist_position(new_position)
                 self.signal_logger.log_signal(signal)
                 for cb in self._signal_callbacks:
                     try:
@@ -464,7 +478,8 @@ class SignalEngine:
                     evaluation=None,
                 )
                 signals.append(signal)
-                # Limpiar referencia interna del engine (el executor actualiza el PM)
+                # ORDEN CRÍTICO: primero DB, luego memoria (misma razón que _process_exit).
+                await self._clear_persisted_position()
                 self._current_position = None
                 self.signal_logger.log_signal(signal)
                 for cb in self._signal_callbacks:
@@ -513,6 +528,11 @@ class SignalEngine:
                 exit_signal.exit_price,
                 exit_signal.pnl_pct,
             )
+            # ORDEN CRÍTICO: primero borrar de DB, luego limpiar memoria.
+            # Si crashea entre ambas líneas, la DB manda: posición cerrada
+            # en DB → al reiniciar NO se restaura. Invertirlo causaría una
+            # "posición fantasma" (cerrada en RAM, abierta en DB).
+            await self._clear_persisted_position()
             self._current_position = None
             # El executor (BacktestExecutor) es el único responsable de
             # actualizar daily_pnl y margin_used cuando hay PM inyectado.
@@ -527,6 +547,8 @@ class SignalEngine:
                 exit_signal.close_pct,
                 position.remaining_pct,
             )
+            # Persistir estado actualizado (tp1_hit, remaining_pct cambiaron)
+            await self._persist_position(position)
 
         self.signal_logger.log_signal(close_signal)
         for cb in self._signal_callbacks:
@@ -593,6 +615,126 @@ class SignalEngine:
             risk_reward=evaluation.risk_reward_ratio,
         )
         return sig
+
+    # ── Crash recovery ────────────────────────────────────────────────
+
+    async def _persist_position(self, position) -> None:
+        """Persiste la posición abierta en SQLite para sobrevivir crashes.
+
+        Fire-and-forget: si falla, logueamos pero no interrumpimos el flujo
+        de trading. La posición sigue en memoria y opera normalmente.
+        """
+        if self._db is None:
+            return
+        try:
+            await self._db.save_open_position(position)
+        except Exception as exc:
+            logger.error("Error persistiendo posición abierta en DB: %s", exc)
+
+    async def _clear_persisted_position(self) -> None:
+        """Borra la posición persistida en SQLite al cerrarla."""
+        if self._db is None:
+            return
+        try:
+            await self._db.clear_open_position()
+        except Exception as exc:
+            logger.error("Error borrando posición persistida en DB: %s", exc)
+
+    async def restore_position_from_db(self) -> bool:
+        """Intenta restaurar una posición abierta desde SQLite al arrancar.
+
+        Llamar desde el lifespan de main.py DESPUÉS de set_database().
+        Retorna True si se restauró una posición, False si no había nada.
+
+        En caso de restauración exitosa, logea un WARNING visible para que
+        Ramiro sepa que hay una posición pre-existente y la verifique
+        manualmente en Binance antes de continuar.
+        """
+        if self._db is None:
+            return False
+        try:
+            data = await self._db.load_open_position()
+        except Exception as exc:
+            logger.error("Error cargando posición desde DB: %s", exc)
+            return False
+
+        if data is None:
+            return False
+
+        # Reconstruir OpenPosition desde el dict de la DB
+        from backend.signals.exit_manager import OpenPosition
+        from backend.signals.models import ExitConfig
+
+        # Validar campos obligatorios antes de reconstruir.
+        # Campos con defaults peligrosos se validan explícitamente:
+        # position_size_pct=100% y remaining_pct=100% en un sistema de trading
+        # son valores que pueden abrir posiciones de tamaño máximo si la DB
+        # tiene corrupción parcial. Mejor fallar fuerte que fallar silencioso.
+        _required = [
+            "strategy_name", "direction", "entry_price", "entry_time_ms",
+            "initial_sl", "current_sl", "tp1_price",
+            "trailing_activated", "highest_price", "lowest_price",
+            "tp1_hit", "position_size_pct", "remaining_pct",
+            # tp2_price excluido: es nullable por diseño (no todos los trades tienen TP2)
+        ]
+        # Usar OR: rechazar si el campo no existe O si su valor es None (NULL en SQLite).
+        # Con AND sería incorrecto: load_open_position() siempre devuelve un dict con
+        # todas las columnas de la tabla, por lo que f not in data siempre sería False
+        # y la condición nunca detectaría un NULL.
+        _missing = [f for f in _required if f not in data or data[f] is None]
+        if _missing:
+            logger.error(
+                "Posición en DB incompleta — campos faltantes: %s. "
+                "No se restaura para evitar tamaños incorrectos. "
+                "Verificar y limpiar manualmente si es necesario.",
+                _missing,
+            )
+            return False
+
+        exit_config = None
+        if data.get("exit_config"):
+            try:
+                ec = data["exit_config"]
+                exit_config = ExitConfig(**{k: v for k, v in ec.items() if k in ExitConfig.__dataclass_fields__})
+            except Exception as exc:
+                logger.warning(
+                    "No se pudo reconstruir ExitConfig desde DB (%s) — "
+                    "la posición se restaura sin exit_config (solo SL/TP fijos).",
+                    exc,
+                )
+                exit_config = None
+
+        pos = OpenPosition(
+            strategy_name=data["strategy_name"],
+            direction=data["direction"],
+            entry_price=data["entry_price"],
+            entry_time_ms=data["entry_time_ms"],
+            initial_sl=data["initial_sl"],
+            current_sl=data["current_sl"],
+            tp1_price=data["tp1_price"],
+            tp2_price=data.get("tp2_price"),
+            position_size_pct=data["position_size_pct"],    # requerido — no default
+            convergence_score=data.get("convergence_score", 0),
+            trailing_activated=data["trailing_activated"],
+            highest_price=data["highest_price"],
+            lowest_price=data["lowest_price"],
+            tp1_hit=data["tp1_hit"],
+            remaining_pct=data["remaining_pct"],            # requerido — no default
+            exit_config=exit_config,
+        )
+
+        self._current_position = pos
+        self.current_market_mode = "UNKNOWN"  # se recalcula en el primer evaluate()
+
+        logger.warning(
+            "POSICION RECUPERADA TRAS CRASH: %s %s @ %.2f — "
+            "SL=%.2f TP1=%.2f size=%.1f%% remaining=%.1f%% — "
+            "VERIFICAR MANUALMENTE EN BINANCE antes de continuar.",
+            pos.direction, pos.strategy_name, pos.entry_price,
+            pos.current_sl, pos.tp1_price,
+            pos.position_size_pct, pos.remaining_pct,
+        )
+        return True
 
     # ── Estado ───────────────────────────────────────────────────────
 

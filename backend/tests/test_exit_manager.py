@@ -381,7 +381,10 @@ class TestContextInvalidation:
         """SHORT no permitido → ExitSignal context_invalidation."""
         config = ExitConfig(exit_on_context_invalidation=True)
         manager = make_manager()
-        pos = make_position(direction="SHORT", exit_config=config)
+        # Para SHORT: entry=100_000, SL encima del entry (100_500), TP debajo (99_000).
+        # Precio de prueba 99_800: no toca SL (99_800 < 100_500), no toca TP (99_800 > 99_000).
+        # Solo queda context_invalidation como mecanismo activo.
+        pos = make_position(direction="SHORT", sl=100_500.0, tp1=99_000.0, tp2=98_000.0, exit_config=config)
         ctx = make_context(short_allowed=False)  # SHORT no permitido
 
         result = manager.check_exit(pos, 99_800.0, ctx, 0.0)

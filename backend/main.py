@@ -440,11 +440,30 @@ async def _on_signal(signal) -> None:
             "optional_met": ev.optional_met if ev else 0,
             "reason": ev.reason if ev else "",
         })
-        if state.db:
+
+    if state.db:
+        # Retry con backoff: 3 intentos. Delays entre reintentos: 1s y 3s.
+        # El primer intento es inmediato (sin sleep). Una señal perdida en DB
+        # es información de trading irrecuperable.
+        _max_retries = 3
+        _retry_delays = [1, 3]   # delays entre intento 1→2 y 2→3
+        for attempt in range(_max_retries):
             try:
                 await state.db.insert_signal(signal)
+                break  # éxito
             except Exception as exc:
-                logger.error("Error guardando señal en DB: %s", exc)
+                if attempt < _max_retries - 1:
+                    delay = _retry_delays[attempt]
+                    logger.warning(
+                        "Error guardando señal en DB (intento %d/%d): %s — reintentando en %ds",
+                        attempt + 1, _max_retries, exc, delay,
+                    )
+                    await asyncio.sleep(delay)
+                else:
+                    logger.error(
+                        "Error guardando señal en DB: %d intentos fallidos — señal perdida: %s %s @ %.2f",
+                        _max_retries, signal.type.value, signal.strategy_name, signal.price,
+                    )
 
 
 # ── Lifespan ───────────────────────────────────────────────────────────
@@ -518,6 +537,14 @@ async def lifespan(app: FastAPI):
     state.signal_engine.register_signal_callback(_on_signal)
     state.signal_engine.register_context_callback(_on_context_update)
     state.signal_engine.register_health_callback(_on_data_health_alert)
+
+    # Inyectar DB para persistencia de posición abierta (crash recovery)
+    state.signal_engine.set_database(state.db)
+    _restored = await state.signal_engine.restore_position_from_db()
+    if _restored:
+        logger.warning(
+            "CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar."
+        )
 
     # 4. WebSocket server para el frontend
     state.ws_manager_server = ConnectionManager()

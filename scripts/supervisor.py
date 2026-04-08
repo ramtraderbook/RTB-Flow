@@ -70,6 +70,11 @@ PORT_KILL_WAIT_S = 3         # espera tras matar proceso en puerto 8000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
+# ── File handles de procesos hijos (para evitar leaks en reinicios) ─────────
+# Cada vez que se lanza uvicorn o npm, el handle anterior se cierra primero.
+_backend_log_handle: "io.TextIOWrapper | None" = None
+_frontend_log_handle: "io.TextIOWrapper | None" = None
+
 # ── Logger (módulo-nivel, handlers añadidos sólo en foreground start) ───────
 logger = logging.getLogger("supervisor")
 
@@ -100,7 +105,16 @@ def _setup_logging() -> None:
 def _load_state() -> dict:
     if STATE_PATH.exists():
         try:
-            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            # Limpiar timestamps más viejos que la ventana de cooldown al cargar.
+            # Evita que crashes de una sesión anterior activen cooldown
+            # prematuramente en una sesión nueva.
+            window_start = time.time() - COOLDOWN_WINDOW_S
+            state["restart_timestamps"] = [
+                ts for ts in state.get("restart_timestamps", [])
+                if ts > window_start
+            ]
+            return state
         except Exception:
             pass
     return {
@@ -118,8 +132,17 @@ def _load_state() -> dict:
 
 
 def _save_state(state: dict) -> None:
+    """Persiste el estado del supervisor de forma atómica.
+
+    Escribe a un archivo temporal y luego hace os.replace() que en Windows
+    es atómico a nivel de sistema de archivos. Si el supervisor crashea a
+    mitad de la escritura, el JSON anterior queda intacto (no se corrompe),
+    preservando el estado de cooldown y evitando restart loops descontrolados.
+    """
     LOGS_DIR.mkdir(exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path = STATE_PATH.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp_path, STATE_PATH)
 
 
 def _now_iso() -> str:
@@ -128,10 +151,15 @@ def _now_iso() -> str:
 
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
 def _get(path: str, timeout: float = HEALTH_TIMEOUT_S) -> dict | None:
-    """GET al backend. Retorna dict de respuesta o None si no disponible."""
+    """GET al backend. Retorna dict de respuesta o None si no disponible.
+
+    Solo considera exitoso HTTP 200. Rechaza 4xx y 5xx explícitamente:
+    - Un 404 significa que el endpoint no existe → no es señal de "backend OK".
+    - Un 5xx significa error interno → tampoco es señal de salud.
+    """
     try:
         r = requests.get(f"{BASE_URL}{path}", timeout=timeout)
-        if r.status_code < 500:
+        if r.status_code == 200:
             return r.json() if r.content else {}
     except Exception:
         pass
@@ -157,7 +185,8 @@ def _pid_alive(pid: int) -> bool:
             capture_output=True, text=True, timeout=10,
         )
         return str(pid) in result.stdout
-    except Exception:
+    except Exception as exc:
+        logger.debug("tasklist falló para PID %d: %s", pid, exc)
         return False
 
 
@@ -168,8 +197,8 @@ def _kill_pid(pid: int) -> None:
             ["taskkill", "/PID", str(pid), "/F"],
             capture_output=True, timeout=10,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("taskkill falló para PID %d: %s", pid, exc)
 
 
 def _get_pid_from_port(port: int) -> int | None:
@@ -189,8 +218,8 @@ def _get_pid_from_port(port: int) -> int | None:
                             return pid
                     except ValueError:
                         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("netstat falló buscando puerto %d: %s", port, exc)
     return None
 
 
@@ -202,18 +231,67 @@ def _kill_port(port: int) -> int | None:
     return pid
 
 
+BACKEND_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB por archivo de log del backend
+BACKEND_LOG_BACKUPS  = 3                  # mantener backend.log + 3 rotaciones
+
+
+def _rotate_backend_log() -> None:
+    """Rota backend.log si supera BACKEND_LOG_MAX_BYTES.
+
+    Hace: backend.log.2 → backend.log.3 (borra), .1 → .2, .log → .1
+    Solo rota si el archivo existe y supera el tamaño límite.
+    """
+    if not BACKEND_LOG_PATH.exists():
+        return
+    if BACKEND_LOG_PATH.stat().st_size < BACKEND_LOG_MAX_BYTES:
+        return
+    # Rotar backups (del más antiguo al más reciente)
+    for i in range(BACKEND_LOG_BACKUPS, 0, -1):
+        src = BACKEND_LOG_PATH.with_suffix(f".log.{i}")
+        dst = BACKEND_LOG_PATH.with_suffix(f".log.{i + 1}")
+        if src.exists():
+            if i == BACKEND_LOG_BACKUPS:
+                src.unlink()   # borrar el más antiguo
+            else:
+                src.rename(dst)
+    # Mover .log → .log.1
+    backup = BACKEND_LOG_PATH.with_suffix(".log.1")
+    try:
+        BACKEND_LOG_PATH.rename(backup)
+    except Exception as exc:
+        # Si la rotación falla el log sigue creciendo — al menos loguearlo
+        logger.warning("No se pudo rotar backend.log → %s: %s — continuando con append", backup.name, exc)
+
+
 def _start_uvicorn() -> subprocess.Popen:
-    """Lanza uvicorn como proceso hijo. Logs del backend van a logs/backend.log."""
+    """Lanza uvicorn como proceso hijo. Logs del backend van a logs/backend.log.
+
+    Rota el log si supera 10 MB antes de cada reinicio, y cierra el handle
+    anterior para evitar acumular file descriptors muertos.
+    """
+    global _backend_log_handle
     LOGS_DIR.mkdir(exist_ok=True)
-    backend_log = open(BACKEND_LOG_PATH, "a", encoding="utf-8")
+
+    # Cerrar handle anterior si existe (del restart previo)
+    if _backend_log_handle is not None:
+        try:
+            _backend_log_handle.close()
+        except Exception:
+            pass
+        _backend_log_handle = None
+
+    # Rotar si el log creció demasiado
+    _rotate_backend_log()
+
+    _backend_log_handle = open(BACKEND_LOG_PATH, "a", encoding="utf-8")
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "backend.main:app",
             "--host", "0.0.0.0", "--port", "8000",
         ],
         cwd=str(ROOT_DIR),
-        stdout=backend_log,
-        stderr=backend_log,
+        stdout=_backend_log_handle,
+        stderr=_backend_log_handle,
     )
     return proc
 
@@ -222,32 +300,53 @@ def _start_frontend() -> subprocess.Popen | None:
     """Lanza `npm run dev` desde frontend/. Logs sobreescriben logs/frontend.log.
 
     Retorna el Popen si arrancó, None si npm no está disponible o falló.
+    Cierra el handle anterior para evitar file descriptor leaks.
     """
+    global _frontend_log_handle
     if not FRONTEND_DIR.exists():
         logger.warning("Frontend: directorio '%s' no encontrado — omitiendo", FRONTEND_DIR)
         return None
     LOGS_DIR.mkdir(exist_ok=True)
+
+    # Cerrar handle anterior si existe
+    if _frontend_log_handle is not None:
+        try:
+            _frontend_log_handle.close()
+        except Exception:
+            pass
+        _frontend_log_handle = None
+
     try:
-        frontend_log = open(FRONTEND_LOG_PATH, "w", encoding="utf-8")  # overwrite
+        _frontend_log_handle = open(FRONTEND_LOG_PATH, "w", encoding="utf-8")  # overwrite
         proc = subprocess.Popen(
             ["npm", "run", "dev"],
             cwd=str(FRONTEND_DIR),
-            stdout=frontend_log,
-            stderr=frontend_log,
-            shell=True,  # necesario en Windows para encontrar npm en PATH
+            stdout=_frontend_log_handle,
+            stderr=_frontend_log_handle,
+            shell=True,  # necesario en Windows: npm es un .cmd, no un ejecutable
         )
         return proc
     except Exception as exc:
         logger.warning("Frontend: error al lanzar npm run dev — %s", exc)
+        if _frontend_log_handle is not None:
+            try:
+                _frontend_log_handle.close()
+            except Exception:
+                pass
+            _frontend_log_handle = None
         return None
 
 
 # ── Core supervisor logic ────────────────────────────────────────────────────
 def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S) -> bool:
-    """Polling hasta que el backend responda o se agote el tiempo."""
+    """Polling hasta que el backend responda en /health o se agote el tiempo.
+
+    Usa /health (200 = backend listo) en lugar de un endpoint de módulo
+    específico para no confundir "recorder activo" con "backend levantado".
+    """
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        if _get("/recorder/depth-hf/status") is not None:
+        if _get("/health") is not None:
             return True
         time.sleep(2)
     return False
@@ -438,6 +537,27 @@ def _on_stop_signal(signum: int, frame: object) -> None:
     _stop_flag = True
 
 
+def _wait_for_recorder_stopped(max_wait_s: float = 30) -> None:
+    """Polling hasta confirmar que el HFRecorder dejó de grabar o se agota el tiempo.
+
+    Evita el sleep fijo de 5s que no garantiza que el flush completó.
+    Cada poll cada 2s; si el backend no responde o el recorder ya está
+    detenido, retorna inmediatamente.
+    """
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        data = _get("/recorder/depth-hf/status", timeout=5)
+        if data is None:
+            # Backend ya no responde — no hay más que esperar
+            return
+        if not data.get("running", True):
+            # Recorder confirmó que está detenido
+            logger.info("HFRecorder confirmó estado detenido")
+            return
+        time.sleep(2)
+    logger.warning("HFRecorder no confirmó parada en %ds — continuando apagado", int(max_wait_s))
+
+
 def _graceful_shutdown(state: dict) -> None:
     """Flush del recorder → kill frontend → kill backend."""
     logger.info("Flusheando HFRecorder...")
@@ -450,7 +570,10 @@ def _graceful_shutdown(state: dict) -> None:
     else:
         logger.warning("HFRecorder stop: HTTP %d", code)
 
-    time.sleep(5)
+    # Esperar a que el recorder confirme que terminó, hasta 30s.
+    # El sleep fijo de 5s no garantiza que el flush haya completado
+    # si el buffer es grande o el disco está lento.
+    _wait_for_recorder_stopped(max_wait_s=30)
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
@@ -476,6 +599,14 @@ def _graceful_shutdown(state: dict) -> None:
     state["cooldown_until"] = None
     _save_state(state)
 
+    # Cerrar file handles de logs de procesos hijos
+    for handle in (_backend_log_handle, _frontend_log_handle):
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
 
 def _run_supervisor_loop() -> None:
     """Bucle principal: health check cada 30s, reinicio automático, cooldown."""
@@ -496,11 +627,10 @@ def _run_supervisor_loop() -> None:
     logger.info("=" * 52)
 
     last_status_log_ts = time.time()
-    frontend_started = False  # el frontend solo se arranca una vez
 
     # ── Verificación / arranque inicial ──
     logger.info("Verificando estado inicial del backend...")
-    data = _get("/recorder/depth-hf/status")
+    data = _get("/health")
     if data is not None:
         backend_pid = _get_pid_from_port(8000)
         if backend_pid:
@@ -510,9 +640,9 @@ def _run_supervisor_loop() -> None:
         _ensure_recorder(state)
     else:
         logger.info("Backend no disponible — arrancando...")
+        # El arranque inicial NO cuenta como restart para el cooldown:
+        # el cooldown mide inestabilidad del backend, no el arranque del supervisor.
         if _restart_backend(state):
-            state["restart_count"] = state.get("restart_count", 0) + 1
-            state["restart_timestamps"] = state.get("restart_timestamps", []) + [time.time()]
             state["last_restart"] = _now_iso()
             _save_state(state)
             _ensure_recorder(state)
@@ -522,7 +652,6 @@ def _run_supervisor_loop() -> None:
     # Arrancar frontend una sola vez (después del backend)
     _ensure_frontend(state)
     _save_state(state)
-    frontend_started = True
 
     # ── Bucle principal ──
     while not _stop_flag:
@@ -543,13 +672,14 @@ def _run_supervisor_loop() -> None:
             logger.info("En cooldown — %d min restantes", int(remaining // 60))
             continue
 
-        # Health check
-        data = _get("/recorder/depth-hf/status")
+        # Health check — usa /health (200 = backend OK, cualquier otro = caído)
+        data = _get("/health")
         now = time.time()
 
         if data is not None:
-            # Backend OK — verificar recorder
-            if not data.get("running"):
+            # Backend OK — verificar recorder por separado
+            rec_data = _get("/recorder/depth-hf/status", timeout=3)
+            if not rec_data or not rec_data.get("running"):
                 logger.warning("HFRecorder detenido — reiniciando...")
                 _ensure_recorder(state)
 
@@ -562,6 +692,9 @@ def _run_supervisor_loop() -> None:
             logger.warning("Health check falló — backend no disponible")
 
             if _restart_backend(state):
+                # Solo los reinicios EXITOSOS cuentan para el cooldown.
+                # Un reinicio fallido no es evidencia de inestabilidad del backend,
+                # sino de un problema en el arranque (config, puerto ocupado, etc.)
                 state["restart_count"] = state.get("restart_count", 0) + 1
                 state["restart_timestamps"] = state.get("restart_timestamps", []) + [time.time()]
                 state["last_restart"] = _now_iso()
@@ -572,7 +705,6 @@ def _run_supervisor_loop() -> None:
                 _ensure_recorder(state)
             else:
                 logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
-                state["restart_timestamps"] = state.get("restart_timestamps", []) + [time.time()]
                 _save_state(state)
 
     # Apagado limpio
@@ -738,7 +870,8 @@ def cmd_stop() -> None:
     else:
         print(f"  HFRecorder stop: HTTP {code}")
 
-    time.sleep(5)
+    # Polling hasta confirmar parada del recorder (máx 30s) en vez de sleep fijo
+    _wait_for_recorder_stopped(max_wait_s=30)
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
