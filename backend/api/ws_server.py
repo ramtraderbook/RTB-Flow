@@ -179,9 +179,16 @@ class ConnectionManager:
                     to_remove.append(ws)
             # Si result es True, _send_to_single ya reseteó el counter
 
-        for ws in to_remove:
-            logger.warning("Cliente WS zombi detectado (%d fallos consecutivos), desconectando", MAX_CONSECUTIVE_FAILURES)
-            self._remove_client(ws)
+        if to_remove:
+            # Un solo log con el conteo total en vez de N líneas individuales.
+            # Evita spam cuando múltiples clientes zombi se detectan en el mismo ciclo
+            # (ej: el frontend se recargó con varias conexiones abiertas).
+            logger.warning(
+                "%d cliente(s) WS zombi desconectado(s) (%d fallos consecutivos)",
+                len(to_remove), MAX_CONSECUTIVE_FAILURES,
+            )
+            for ws in to_remove:
+                self._remove_client(ws)
 
     def broadcast_fire_and_forget(self, message: dict) -> None:
         """Lanza broadcast como task fire-and-forget. NUNCA bloquea al caller.

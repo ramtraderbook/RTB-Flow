@@ -39,3 +39,20 @@ def get_logger(name: str) -> logging.Logger:
         logger.propagate = False
 
     return logger
+
+
+def configure_noisy_loggers() -> None:
+    """Silencia loggers de librerías externas que generan spam en el terminal.
+
+    Llamar una vez al arrancar el backend (en main.py lifespan).
+
+    - websockets.legacy.protocol: emite "socket.send() raised exception" cada vez
+      que el backend intenta enviar a un cliente WS ya cerrado. El ConnectionManager
+      ya maneja esto vía zombie detection — el log de la librería es redundante y
+      llena el terminal durante desconexiones masivas.
+    """
+    # ERROR → WARNING: seguimos viendo errores reales pero no el spam de send()
+    logging.getLogger("websockets.legacy.protocol").setLevel(logging.WARNING)
+    # El keepalive ping timeout ya lo logueamos nosotros en ws_manager.py
+    logging.getLogger("websockets.legacy.client").setLevel(logging.WARNING)
+    logging.getLogger("websockets").setLevel(logging.WARNING)

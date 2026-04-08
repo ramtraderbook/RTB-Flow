@@ -36,7 +36,7 @@ from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import router as generator_router, set_generator_components
 from backend.signals import SignalEngine
 from backend.storage.database import Database
-from backend.utils.logger import get_logger
+from backend.utils.logger import get_logger, configure_noisy_loggers
 
 logger = get_logger(__name__)
 
@@ -471,6 +471,9 @@ async def _on_signal(signal) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
+    # Silenciar loggers de librerías externas que generan spam
+    configure_noisy_loggers()
+
     logger.info("Iniciando RTB-Flow v1.0 Backend...")
 
     # 1. Base de datos
