@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
 
 function fmtVol(val) {
   if (!val) return '—'
@@ -46,7 +47,7 @@ export default function BarStatsTable() {
           const deltaColor = delta == null ? '#475569' : delta >= 0 ? '#22c55e' : '#f43f5e'
           return (
             <div key={tf} className="grid px-3 py-1" style={{ gridTemplateColumns: '40px 1fr 1fr 1fr 60px', borderBottom: '1px solid #0d1520' }}>
-              <span style={{ color: '#64748b' }}>{tf}</span>
+              <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
               <span className="text-right pr-2" style={{ color: deltaColor }}>{fmtDelta(delta)}</span>
               <span className="text-right pr-2" style={{ color: '#3b82f6' }}>{fmtVol(current.buy_volume)}</span>
               <span className="text-right pr-2" style={{ color: '#f43f5e' }}>{fmtVol(current.sell_volume)}</span>

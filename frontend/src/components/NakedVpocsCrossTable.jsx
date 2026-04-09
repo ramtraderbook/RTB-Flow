@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D']
 
@@ -71,7 +72,7 @@ export default function NakedVpocsCrossTable() {
                 borderBottom: '1px solid #0d1520',
               }}
             >
-              <span style={{ color: '#64748b' }}>{tf}</span>
+              <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
 
               {/* Más cercano arriba (resistencia → rojo) */}
               <span

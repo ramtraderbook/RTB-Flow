@@ -1,10 +1,9 @@
 import useStore from '../hooks/useStore'
 
 function fmtBTC(val) {
-  if (!val && val !== 0) return '—'
-  const abs = Math.abs(val)
-  if (abs >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(2)
+  if (val == null) return '—'
+  if (Math.abs(val) >= 1000) return `${(val / 1000).toFixed(1)}K`
+  return val.toFixed(3)
 }
 
 function fmtTime(ts) {
@@ -13,93 +12,259 @@ function fmtTime(ts) {
 }
 
 function fmtUSD(val) {
-  if (!val && val !== 0) return '—'
+  if (val == null) return '—'
   if (val >= 1000) return `$${(val / 1000).toFixed(1)}K`
-  return `$${val.toFixed(0)}`
+  if (val >= 10) return `$${val.toFixed(0)}`
+  if (val >= 1) return `$${val.toFixed(1)}`
+  return `$${val.toFixed(2)}`   // valores < $1 con 2 decimales
 }
+
+function fmtPct(val) {
+  if (val == null) return '—'
+  return `P${Math.round(val)}`
+}
+
+function dirStyle(dir) {
+  if (!dir) return { text: '—', color: '#475569' }
+  return dir === 'BUY' || dir === 'UP'
+    ? { text: 'BUY ↑', color: '#22c55e' }
+    : { text: 'SELL ↓', color: '#ef4444' }
+}
+
+function domStyle(dom) {
+  if (!dom || dom === 'BALANCED') return { text: 'BAL', color: '#94a3b8' }
+  return dom === 'BUY'
+    ? { text: 'BUY', color: '#22c55e' }
+    : { text: 'SELL', color: '#ef4444' }
+}
+
+function intensityStyle(intensity) {
+  switch (intensity) {
+    case 'EXTREME': return { text: 'EXTREMO', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' }
+    case 'STRONG':  return { text: 'FUERTE',  color: '#f59e0b', bg: 'rgba(245,158,11,0.12)' }
+    case 'NORMAL':  return { text: 'NORMAL',  color: '#94a3b8', bg: 'transparent' }
+    case 'WEAK':    return { text: 'DÉBIL',   color: '#475569', bg: 'transparent' }
+    default:        return { text: '—',       color: '#334155', bg: 'transparent' }
+  }
+}
+
+function pctColor(val) {
+  if (val == null) return '#475569'
+  if (val >= 90) return '#ef4444'
+  if (val >= 75) return '#f59e0b'
+  if (val >= 50) return '#22d3ee'
+  return '#475569'
+}
+
+const WINDOWS = [
+  { key: '5m',  countKey: 'sweep_count_5m',  buyKey: 'sweep_buy_5m',  sellKey: 'sweep_sell_5m',  domKey: 'sweep_dominant_5m',  pctKey: 'sweep_percentile_5m'  },
+  { key: '15m', countKey: 'sweep_count_15m', buyKey: 'sweep_buy_15m', sellKey: 'sweep_sell_15m', domKey: 'sweep_dominant_15m', pctKey: 'sweep_percentile_15m' },
+  { key: '1h',  countKey: 'sweep_count_1h',  buyKey: 'sweep_buy_1h',  sellKey: 'sweep_sell_1h',  domKey: 'sweep_dominant_1h',  pctKey: 'sweep_percentile_1h'  },
+]
 
 export default function SweepTable() {
   const indicators = useStore((s) => s.indicators)
   const of = indicators?.orderflow || {}
 
-  const sweepList = of['sweep_recent_list'] || []
-  const sweepCount5m = of['sweep_count_5m']
-  const sweepDom5m = of['sweep_dominant_5m']
+  const sweepDetected  = of['sweep_detected']
+  const sweepDir       = of['sweep_direction']
+  const sweepVol       = of['sweep_volume']
+  const sweepRange     = of['sweep_price_range']
+  const sweepLevels    = of['sweep_levels']
+  const sweepIntensity = of['sweep_intensity']
+  const sweepList      = of['sweep_recent_list'] || []
 
-  function dirLabel(dir) {
-    if (!dir) return { text: '—', color: '#475569' }
-    const up = dir === 'BUY' || dir === 'UP'
-    return {
-      text: up ? 'COMPRA ↑' : 'VENTA ↓',
-      color: up ? '#22c55e' : '#ef4444',
-    }
-  }
-
-  function domText(dom) {
-    if (!dom) return '—'
-    if (dom === 'BUY') return 'BUY'
-    if (dom === 'SELL') return 'SELL'
-    return 'BALANCED'
-  }
+  const dir = dirStyle(sweepDir)
+  const intStyle = intensityStyle(sweepIntensity)
+  const anyActive = sweepDetected
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
-      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: '1px solid #1e293b' }}>
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22d3ee' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">SWEEPS</span>
+    <div
+      className="rounded"
+      style={{
+        backgroundColor: '#0d1117',
+        border: anyActive ? '1px solid #f59e0b' : '1px solid #1e293b',
+      }}
+    >
+      {/* Header */}
+      <div
+        className="px-4 py-2 flex items-center justify-between flex-shrink-0"
+        style={{ borderBottom: '1px solid #1e293b' }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22d3ee' }} />
+          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+            SWEEPS
+          </span>
+        </div>
+        {sweepDetected && (
+          <span
+            className="text-xs font-bold px-2 py-0.5 rounded animate-pulse"
+            style={{ color: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.15)' }}
+          >
+            ACTIVO
+          </span>
+        )}
       </div>
 
+      {/* Panel del último sweep activo */}
+      {sweepDetected && (
+        <div
+          className="px-3 py-2 font-mono"
+          style={{ borderBottom: '1px solid #1e293b', backgroundColor: 'rgba(245,158,11,0.04)' }}
+        >
+          <div className="flex items-center gap-3 flex-wrap" style={{ fontSize: '11px' }}>
+            {/* Dirección */}
+            <span style={{ color: dir.color, fontWeight: 700, fontSize: '12px' }}>
+              {dir.text}
+            </span>
+
+            {/* Intensidad badge */}
+            <span
+              style={{
+                color: intStyle.color,
+                backgroundColor: intStyle.bg,
+                borderRadius: '3px',
+                padding: '1px 6px',
+                fontSize: '9px',
+                fontWeight: 700,
+              }}
+            >
+              {intStyle.text}
+            </span>
+
+            {/* Métricas */}
+            <span style={{ color: '#f59e0b' }}>
+              {fmtBTC(sweepVol)} BTC
+            </span>
+            <span style={{ color: '#94a3b8' }}>
+              {fmtUSD(sweepRange)} rango
+            </span>
+            <span style={{ color: '#64748b' }}>
+              {sweepLevels} niveles
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Panel multi-ventana con percentiles */}
+      <div style={{ borderBottom: '1px solid #1e293b' }}>
+        {/* Header columnas */}
+        <div
+          className="grid px-3 py-0.5 font-mono font-semibold"
+          style={{
+            gridTemplateColumns: '32px 40px 40px 40px 44px 50px 50px',
+            color: '#334155',
+            fontSize: '9px',
+            letterSpacing: '0.05em',
+            borderBottom: '1px solid #0d1520',
+          }}
+        >
+          <span>VNT</span>
+          <span className="text-center">TOT</span>
+          <span className="text-center">BUY</span>
+          <span className="text-center">SELL</span>
+          <span className="text-center">DOM</span>
+          <span className="text-center">Cnt %</span>
+          <span className="text-center">Scr %</span>
+        </div>
+
+        {WINDOWS.map(({ key, countKey, buyKey, sellKey, domKey, pctKey }, i) => {
+          const count = of[countKey] ?? 0
+          const buy   = of[buyKey]   ?? 0
+          const sell  = of[sellKey]  ?? 0
+          const dom   = of[domKey]
+          const pct   = of[pctKey]   || {}
+          const ds    = domStyle(dom)
+
+          return (
+            <div
+              key={key}
+              className="grid px-3 py-0.5 font-mono items-center"
+              style={{
+                gridTemplateColumns: '32px 40px 40px 40px 44px 50px 50px',
+                backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
+                borderBottom: '1px solid #0d1520',
+                fontSize: '10px',
+              }}
+            >
+              <span style={{ color: '#64748b', fontWeight: 600 }}>{key}</span>
+              <span className="text-center" style={{ color: count > 0 ? '#22d3ee' : '#334155', fontWeight: 600 }}>
+                {count}
+              </span>
+              <span className="text-center" style={{ color: buy > 0 ? '#22c55e' : '#334155' }}>{buy}</span>
+              <span className="text-center" style={{ color: sell > 0 ? '#ef4444' : '#334155' }}>{sell}</span>
+              <span className="text-center" style={{ color: ds.color, fontWeight: 600, fontSize: '9px' }}>
+                {ds.text}
+              </span>
+              <span className="text-center" style={{ color: pctColor(pct.count_pct), fontWeight: 600 }}>
+                {fmtPct(pct.count_pct)}
+              </span>
+              <span className="text-center" style={{ color: pctColor(pct.score_pct), fontWeight: 600 }}>
+                {fmtPct(pct.score_pct)}
+              </span>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Lista de sweeps recientes */}
       {sweepList.length === 0 ? (
-        <div className="px-4 py-3 text-xs text-center" style={{ color: '#475569' }}>
+        <div className="px-4 py-3 text-xs text-center" style={{ color: '#334155' }}>
           Sin sweeps recientes
         </div>
       ) : (
-        <div className="font-mono text-xs">
+        <div className="font-mono" style={{ fontSize: '10px' }}>
+          {/* Header tabla */}
           <div
-            className="grid px-3 py-1 font-semibold"
-            style={{ gridTemplateColumns: '60px 80px 70px 70px 50px', borderBottom: '1px solid #1e293b', color: '#475569' }}
+            className="grid px-3 py-0.5 font-semibold"
+            style={{
+              gridTemplateColumns: '56px 72px 60px 58px 38px',
+              borderBottom: '1px solid #1e293b',
+              color: '#334155',
+              fontSize: '9px',
+              letterSpacing: '0.05em',
+            }}
           >
             <span>Hora</span>
             <span className="text-center">Dir</span>
-            <span className="text-right pr-2">Vol</span>
-            <span className="text-right pr-2">Rango$</span>
-            <span className="text-center">Nivc</span>
+            <span className="text-right pr-1">Vol BTC</span>
+            <span className="text-right pr-1">Rango</span>
+            <span className="text-center">Niv</span>
           </div>
 
-          {sweepList.map((sweep, i) => {
-            const dir = dirLabel(sweep.direction || sweep.dir)
+          {sweepList.slice().reverse().slice(0, 10).map((sweep, i) => {
+            const d = dirStyle(sweep.direction || sweep.dir)
+            const vol = sweep.volume ?? sweep.vol ?? sweep.volume_total ?? null
+            const range = sweep.price_range ?? sweep.range_usd ?? sweep.range ?? null
             return (
               <div
                 key={i}
-                className="grid px-3 py-1"
-                style={{ gridTemplateColumns: '60px 80px 70px 70px 50px', borderBottom: '1px solid #0d1520' }}
+                className="grid px-3 py-0.5 items-center"
+                style={{
+                  gridTemplateColumns: '56px 72px 60px 58px 38px',
+                  borderBottom: '1px solid #0d1520',
+                  backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.2)' : 'transparent',
+                }}
               >
                 <span style={{ color: '#475569' }}>{fmtTime(sweep.timestamp || sweep.ts)}</span>
-                <span className="text-center" style={{ color: dir.color }}>{dir.text}</span>
-                <span className="text-right pr-2" style={{ color: '#94a3b8' }}>{fmtBTC(sweep.volume || sweep.vol)}</span>
-                <span className="text-right pr-2" style={{ color: '#64748b' }}>{fmtUSD(sweep.range_usd || sweep.range)}</span>
-                <span className="text-center" style={{ color: '#94a3b8' }}>{sweep.levels ?? '—'}</span>
+                <span className="text-center font-semibold" style={{ color: d.color }}>
+                  {d.text}
+                </span>
+                <span className="text-right pr-1" style={{ color: '#94a3b8' }}>
+                  {fmtBTC(vol)}
+                </span>
+                <span className="text-right pr-1" style={{ color: '#64748b' }}>
+                  {fmtUSD(range)}
+                </span>
+                <span className="text-center" style={{ color: '#64748b' }}>
+                  {sweep.levels ?? '—'}
+                </span>
               </div>
             )
           })}
         </div>
       )}
-
-      <div
-        className="px-3 py-1 text-xs flex gap-3"
-        style={{ borderTop: '1px solid #1e293b', color: '#475569' }}
-      >
-        <span>
-          5min:{' '}
-          <span style={{ color: '#94a3b8' }}>{sweepCount5m != null ? `${sweepCount5m} sweeps` : '—'}</span>
-        </span>
-        <span>
-          Dom:{' '}
-          <span style={{ color: sweepDom5m === 'BUY' ? '#22c55e' : sweepDom5m === 'SELL' ? '#ef4444' : '#94a3b8' }}>
-            {domText(sweepDom5m)}
-          </span>
-        </span>
-      </div>
     </div>
   )
 }

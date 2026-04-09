@@ -3,6 +3,10 @@ from __future__ import annotations
 from collections import deque
 from backend.config import TIMEFRAMES
 
+# Horizonte de acumulación por timeframe — UNIFICADO con DELTA_ACCUM_BARS_BY_TF
+# Mismo horizonte para Delta y CVD: el contexto de un TF debe ser consistente
+CVD_HISTORY_BARS = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+
 
 class CVDCalculator:
     """CVD por timeframe + detección de divergencia CVD vs Precio."""
@@ -11,7 +15,7 @@ class CVDCalculator:
         # CVD running por timeframe (acumula continuamente)
         self._cvd: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
         # CVD al cierre de cada barra: {tf: deque de {timestamp, cvd_value, price}}
-        self._history: dict[str, deque] = {tf: deque(maxlen=50) for tf in TIMEFRAMES}
+        self._history: dict[str, deque] = {tf: deque(maxlen=CVD_HISTORY_BARS[tf]) for tf in TIMEFRAMES}
         self._current_price: float = 0.0
 
     def add_trade(self, trade: dict) -> None:
@@ -83,8 +87,49 @@ class CVDCalculator:
         return "FLAT"
 
     def reset_daily(self) -> None:
-        for tf in TIMEFRAMES:
+        """Resetea CVD de timeframes de ciclo diario (5m, 15m)."""
+        for tf in ['5m', '15m']:
             self._cvd[tf] = 0.0
+
+    def reset_weekly(self) -> None:
+        """Resetea CVD de timeframes de ciclo semanal (1h). Llamar los lunes 00:00 UTC."""
+        self._cvd['1h'] = 0.0
+
+    def reset_quarterly(self) -> None:
+        """Resetea CVD de timeframes de ciclo largo (4h, 1D). Llamar cada trimestre."""
+        for tf in ['4h', '1D']:
+            self._cvd[tf] = 0.0
+
+    def seed_from_klines(self, timeframe: str, klines: list[dict]) -> None:
+        """Pre-carga CVD e historial desde klines REST de Binance.
+
+        Klines format esperado:
+            - "taker_buy_base_vol": volumen comprador (taker buy, base asset BTC)
+            - "volume": volumen total de la barra
+            - "close": precio de cierre
+            - "timestamp": tiempo de la barra
+
+        Cada kline representa una barra cerrada. Se acumula el delta de cada barra
+        al CVD y se guarda en el historial (para divergencia y dirección).
+        """
+        for k in klines:
+            try:
+                vol_total = float(k.get("volume", 0.0))
+                buy_vol = float(k.get("taker_buy_base_vol", 0.0))
+                sell_vol = max(0.0, vol_total - buy_vol)
+                delta = buy_vol - sell_vol
+
+                # Acumular al CVD running
+                self._cvd[timeframe] += delta
+
+                # Agregar al historial (mismo formato que close_period)
+                self._history[timeframe].append({
+                    "timestamp": float(k.get("timestamp", 0.0)),
+                    "cvd_value": self._cvd[timeframe],
+                    "price": float(k.get("close", 0.0)),
+                })
+            except (ValueError, TypeError):
+                continue
 
     def get_all_indicators(self, timeframe: str) -> dict:
         hist = list(self._history[timeframe])

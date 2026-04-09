@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D', '1W']
 
@@ -128,7 +129,7 @@ export default function TradeActivityTable() {
                   : 'transparent',
             }}
           >
-            <span style={{ color: '#64748b' }}>
+            <span style={{ color: tfColor(tf), fontWeight: 600 }}>
               {tf}
               {lookback && (
                 <span style={{ color: '#334155', fontSize: '0.6rem', marginLeft: '2px' }}>

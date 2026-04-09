@@ -1,6 +1,50 @@
 import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+function fmtPercentile(val) {
+  if (val == null || val === undefined) return '—'
+  return `P${Math.round(val)}`
+}
+
+function percentileColor(val) {
+  if (val == null) return '#475569'
+  if (val >= 90) return '#ef4444'    // top 10% — señal fuerte
+  if (val >= 75) return '#f59e0b'    // top 25% — señal básica (umbral absorción)
+  if (val >= 50) return '#94a3b8'    // mitad superior — normal
+  return '#475569'                   // mitad inferior — sin interés
+}
+
+function streakBadge(count, side) {
+  if (!count || count < 1) return null
+  const isBuy = side === 'buy'
+  return {
+    text: `×${count}`,
+    color: isBuy ? '#22c55e' : '#ef4444',
+    bg: isBuy ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.12)',
+  }
+}
+
+function clusterBadge(buyCluster, sellCluster, strength) {
+  if (buyCluster) {
+    return {
+      text: 'P1 BULL',
+      color: '#22c55e',
+      bg: 'rgba(34,197,94,0.15)',
+      strength: strength ? `${strength.toFixed(1)}σ` : '',
+    }
+  }
+  if (sellCluster) {
+    return {
+      text: 'P1 BEAR',
+      color: '#ef4444',
+      bg: 'rgba(239,68,68,0.15)',
+      strength: strength ? `${strength.toFixed(1)}σ` : '',
+    }
+  }
+  return null
+}
 
 export default function AbsorptionTable() {
   const indicators = useStore((s) => s.indicators)
@@ -11,8 +55,18 @@ export default function AbsorptionTable() {
   const rows = TIMEFRAMES.map((tf) => {
     const buy = of[`absorption_buy_${tf}`]
     const sell = of[`absorption_sell_${tf}`]
-    const cluster = of[`absorption_buy_cluster_${tf}`]
-    return { tf, buy, sell, cluster }
+    const buyStreak = of[`absorption_buy_streak_${tf}`] || 0
+    const sellStreak = of[`absorption_sell_streak_${tf}`] || 0
+    const buyCluster = of[`absorption_buy_cluster_${tf}`]
+    const sellCluster = of[`absorption_sell_cluster_${tf}`]
+    const buyStrength = of[`absorption_buy_strength_${tf}`]
+    const sellStrength = of[`absorption_sell_strength_${tf}`]
+    const percentile = of[`absorption_percentile_${tf}`]
+
+    // Strength del cluster activo
+    const clusterStr = buyCluster ? buyStrength : sellCluster ? sellStrength : null
+
+    return { tf, buy, sell, buyStreak, sellStreak, buyCluster, sellCluster, clusterStr, percentile }
   })
 
   return (
@@ -23,89 +77,164 @@ export default function AbsorptionTable() {
         border: absorptionActive ? '1px solid #f59e0b' : '1px solid #1e293b',
       }}
     >
-      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: '1px solid #1e293b' }}>
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#fb923c' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">ABSORCIÓN</span>
+      {/* Header */}
+      <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+        <div className="flex items-center gap-2">
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#fb923c' }} />
+          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+            ABSORCIÓN
+          </span>
+        </div>
+        {absorptionActive && (
+          <span
+            className="text-xs font-semibold px-2 py-0.5 rounded"
+            style={{ color: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.12)' }}
+          >
+            SEÑAL ACTIVA
+          </span>
+        )}
       </div>
 
-      <div className="font-mono text-xs">
-        <div
-          className="grid px-3 py-1 font-semibold"
-          style={{ gridTemplateColumns: '40px 1fr 1fr 90px', borderBottom: '1px solid #1e293b', color: '#475569' }}
-        >
-          <span>TF</span>
-          <span className="text-center">Absrc Compra</span>
-          <span className="text-center">Absrc Venta</span>
-          <span className="text-center">Cluster P1</span>
-        </div>
+      {/* Column Headers */}
+      <div
+        className="grid px-3 py-1 font-semibold"
+        style={{
+          gridTemplateColumns: '38px 1fr 1fr 72px 60px',
+          borderBottom: '1px solid #1e293b',
+          color: '#475569',
+          fontSize: '10px',
+          letterSpacing: '0.05em',
+        }}
+      >
+        <span>TF</span>
+        <span className="text-center">Compra</span>
+        <span className="text-center">Venta</span>
+        <span className="text-center">Cluster</span>
+        <span className="text-center">Pct</span>
+      </div>
 
-        {rows.map(({ tf, buy, sell, cluster }) => {
+      {/* Rows */}
+      <div className="font-mono text-xs">
+        {rows.map(({ tf, buy, sell, buyStreak, sellStreak, buyCluster, sellCluster, clusterStr, percentile }, i) => {
+          const buyStreakBadge = streakBadge(buyStreak, 'buy')
+          const sellStreakBadge = streakBadge(sellStreak, 'sell')
+          const cluster = clusterBadge(buyCluster, sellCluster, clusterStr)
+
           return (
             <div
               key={tf}
-              className="grid px-3 py-1"
-              style={{ gridTemplateColumns: '40px 1fr 1fr 90px', borderBottom: '1px solid #0d1520' }}
+              className="grid px-3 py-1 items-center"
+              style={{
+                gridTemplateColumns: '38px 1fr 1fr 72px 60px',
+                backgroundColor: (buyCluster || sellCluster)
+                  ? 'rgba(245,158,11,0.04)'
+                  : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
+                borderBottom: '1px solid #0d1520',
+                fontSize: '11px',
+              }}
             >
-              <span style={{ color: '#64748b' }}>{tf}</span>
+              {/* TF con color por rol */}
+              <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
 
               {/* Absorción Compra */}
-              {buy ? (
-                <span
-                  className="text-center font-semibold"
-                  style={{
-                    color: '#fff',
-                    backgroundColor: 'rgba(59,130,246,0.25)',
-                    borderRadius: '3px',
-                    padding: '0 4px',
-                  }}
-                >
-                  ACTIVO
-                </span>
-              ) : (
-                <span className="text-center" style={{ color: '#475569' }}>—</span>
-              )}
+              <div className="flex justify-center">
+                {buy ? (
+                  <span
+                    className="inline-flex items-center gap-1 font-semibold"
+                    style={{
+                      color: '#22c55e',
+                      backgroundColor: 'rgba(34,197,94,0.12)',
+                      borderRadius: '3px',
+                      padding: '1px 6px',
+                      fontSize: '9px',
+                    }}
+                  >
+                    ACTIVO
+                    {buyStreakBadge && (
+                      <span
+                        style={{
+                          color: buyStreakBadge.color,
+                          backgroundColor: buyStreakBadge.bg,
+                          borderRadius: '2px',
+                          padding: '0 3px',
+                          fontSize: '8px',
+                        }}
+                      >
+                        {buyStreakBadge.text}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span style={{ color: '#475569' }}>—</span>
+                )}
+              </div>
 
               {/* Absorción Venta */}
-              {sell ? (
-                <span
-                  className="text-center font-semibold"
-                  style={{
-                    color: '#fff',
-                    backgroundColor: 'rgba(244,63,94,0.25)',
-                    borderRadius: '3px',
-                    padding: '0 4px',
-                  }}
-                >
-                  ACTIVO
-                </span>
-              ) : (
-                <span className="text-center" style={{ color: '#475569' }}>—</span>
-              )}
+              <div className="flex justify-center">
+                {sell ? (
+                  <span
+                    className="inline-flex items-center gap-1 font-semibold"
+                    style={{
+                      color: '#ef4444',
+                      backgroundColor: 'rgba(239,68,68,0.12)',
+                      borderRadius: '3px',
+                      padding: '1px 6px',
+                      fontSize: '9px',
+                    }}
+                  >
+                    ACTIVO
+                    {sellStreakBadge && (
+                      <span
+                        style={{
+                          color: sellStreakBadge.color,
+                          backgroundColor: sellStreakBadge.bg,
+                          borderRadius: '2px',
+                          padding: '0 3px',
+                          fontSize: '8px',
+                        }}
+                      >
+                        {sellStreakBadge.text}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span style={{ color: '#475569' }}>—</span>
+                )}
+              </div>
 
               {/* Cluster P1 */}
-              {cluster ? (
-                <span
-                  className="text-center font-bold"
-                  style={{ color: '#f59e0b' }}
-                >
-                  ACTIVO ●
-                </span>
-              ) : (
-                <span className="text-center" style={{ color: '#475569' }}>—</span>
-              )}
+              <div className="flex justify-center">
+                {cluster ? (
+                  <span
+                    className="inline-flex items-center gap-1 font-bold"
+                    style={{
+                      color: cluster.color,
+                      backgroundColor: cluster.bg,
+                      borderRadius: '3px',
+                      padding: '1px 6px',
+                      fontSize: '9px',
+                    }}
+                  >
+                    {cluster.text}
+                    {cluster.strength && (
+                      <span style={{ fontSize: '8px', fontWeight: 400, opacity: 0.8 }}>
+                        {cluster.strength}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span style={{ color: '#475569' }}>—</span>
+                )}
+              </div>
+
+              {/* Percentil del delta actual */}
+              <div className="text-center" style={{ color: percentileColor(percentile), fontWeight: 600 }}>
+                {fmtPercentile(percentile)}
+              </div>
             </div>
           )
         })}
       </div>
-
-      {absorptionActive && (
-        <div
-          className="px-3 py-1 text-xs text-center font-semibold"
-          style={{ borderTop: '1px solid #f59e0b', color: '#f59e0b' }}
-        >
-          Señal Activa
-        </div>
-      )}
     </div>
   )
 }

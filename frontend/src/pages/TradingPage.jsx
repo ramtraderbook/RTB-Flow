@@ -1,10 +1,5 @@
 import DomTable from '../components/DomTable'
-import SignalPanel from '../components/SignalPanel'
-import StrategiesTable from '../components/StrategiesTable'
-import SignalHistoryTable from '../components/SignalHistoryTable'
-import P1AlertsPanel from '../components/P1AlertsPanel'
-import DeltaTable from '../components/DeltaTable'
-// VwapTable removida — unificada en VwapMultiTable
+// SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
 import AggressiveOrders from '../components/AggressiveOrders'
 import LiquidationsTable from '../components/LiquidationsTable'
@@ -17,6 +12,7 @@ import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
 import DeltaEnhancedTable from '../components/DeltaEnhancedTable'
 import CVDTable from '../components/CVDTable'
+import ImbalanceTable from '../components/ImbalanceTable'
 import AbsorptionTable from '../components/AbsorptionTable'
 import LiquidationsEnhanced from '../components/LiquidationsEnhanced'
 import TrappedTradersTable from '../components/TrappedTradersTable'
@@ -60,7 +56,7 @@ export default function TradingPage() {
             minWidth: 0,
           }}
         >
-          {/* ── Volumen y estructura de precio (prioridad visual) ── */}
+          {/* ── Volumen y estructura de precio ── */}
           <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}>
             <div style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><VolumeAnalysisTable /></div>
             <div style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
@@ -75,23 +71,23 @@ export default function TradingPage() {
             <div style={{ flex: 1 }}><NetPositionTable /></div>
           </div>
 
-          {/* ── Señales y contexto ─────────────────────────────── */}
-          <SignalPanel />
-          <StrategiesTable />
-          <SignalHistoryTable />
-          <P1AlertsPanel />
+          {/* ── Delta + CVD lado a lado ── */}
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
+            <div style={{ flex: 1, display: 'flex', minWidth: 0 }}><DeltaEnhancedTable /></div>
+            <div style={{ flex: 1, display: 'flex', minWidth: 0 }}><CVDTable /></div>
+          </div>
 
-          {/* ── Módulo 3.1 — Order Flow ────────────────────────── */}
-          <DeltaTable />
-          <DeltaEnhancedTable />
-          <CVDTable />
+          {/* ── Imbalance ── */}
+          <ImbalanceTable />
+
+          {/* ── Módulo 3.1 — Order Flow ── */}
           <AbsorptionTable />
           <LiquidationsTable />
           <LiquidationsEnhanced />
           <TrappedTradersTable />
           <SweepTable />
 
-          {/* ── Módulo 3.2 — Profundidad ───────────────────────── */}
+          {/* ── Módulo 3.2 — Profundidad ── */}
           <DepthAlertsPanel />
           <OBDepthTable />
           <DepthSignalsPanel />

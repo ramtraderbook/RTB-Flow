@@ -1,0 +1,299 @@
+import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
+
+const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+function dominantBadge(dominant) {
+  if (dominant === 'BUY')
+    return { text: 'BUY', color: '#22c55e', bg: 'rgba(34,197,94,0.12)' }
+  if (dominant === 'SELL')
+    return { text: 'SELL', color: '#ef4444', bg: 'rgba(239,68,68,0.12)' }
+  return { text: '—', color: '#475569', bg: 'transparent' }
+}
+
+function trendBadge(trend) {
+  switch (trend) {
+    case 'BUY_PERSISTING':
+      return { text: '▲▲ BUY', color: '#22c55e', bg: 'rgba(34,197,94,0.15)' }
+    case 'SELL_PERSISTING':
+      return { text: '▼▼ SELL', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' }
+    case 'SHIFTING_BULL':
+      return { text: '↑ BULL', color: '#4ade80', bg: 'rgba(74,222,128,0.10)' }
+    case 'SHIFTING_BEAR':
+      return { text: '↓ BEAR', color: '#f87171', bg: 'rgba(248,113,113,0.10)' }
+    default:
+      return { text: '—', color: '#475569', bg: 'transparent' }
+  }
+}
+
+function stackedBadge(buy, sell) {
+  if (buy && sell)
+    return { text: 'B+S', color: '#f59e0b', bg: 'rgba(245,158,11,0.12)' }
+  if (buy)
+    return { text: '▲ STK', color: '#22c55e', bg: 'rgba(34,197,94,0.12)' }
+  if (sell)
+    return { text: '▼ STK', color: '#ef4444', bg: 'rgba(239,68,68,0.12)' }
+  return null
+}
+
+function fmtPct(val) {
+  if (val == null) return '—'
+  return `P${Math.round(val)}`
+}
+
+function pctColor(val) {
+  if (val == null) return '#475569'
+  if (val >= 90) return '#ef4444'
+  if (val >= 75) return '#f59e0b'
+  if (val >= 50) return '#94a3b8'
+  return '#475569'
+}
+
+function diagonalBadge(dBuy, dSell) {
+  if (!dBuy && !dSell) return null
+  if (dBuy > 0 && dSell === 0)
+    return { text: `↗${dBuy}`, color: '#22c55e' }
+  if (dSell > 0 && dBuy === 0)
+    return { text: `↘${dSell}`, color: '#ef4444' }
+  // ambos
+  return { text: `↗${dBuy}/↘${dSell}`, color: '#f59e0b' }
+}
+
+export default function ImbalanceTable() {
+  const indicators = useStore((s) => s.indicators)
+  const of = indicators?.orderflow || {}
+
+  const anyStacked = TIMEFRAMES.some(
+    (tf) => of[`imbalance_stacked_buy_${tf}`] || of[`imbalance_stacked_sell_${tf}`]
+  )
+
+  const rows = TIMEFRAMES.map((tf) => {
+    const buyCnt   = of[`imbalance_buy_count_${tf}`] ?? null
+    const sellCnt  = of[`imbalance_sell_count_${tf}`] ?? null
+    const buyPct   = of[`imbalance_buy_percentile_${tf}`]
+    const sellPct  = of[`imbalance_sell_percentile_${tf}`]
+    const stkBuy   = of[`imbalance_stacked_buy_${tf}`]
+    const stkSell  = of[`imbalance_stacked_sell_${tf}`]
+    const dominant = of[`imbalance_dominant_${tf}`] ?? 'NEUTRAL'
+    const trend    = of[`imbalance_trend_${tf}`] ?? 'NEUTRAL'
+    const diagBuy  = of[`imbalance_diagonal_buy_${tf}`] ?? 0
+    const diagSell = of[`imbalance_diagonal_sell_${tf}`] ?? 0
+    return { tf, buyCnt, sellCnt, buyPct, sellPct, stkBuy, stkSell, dominant, trend, diagBuy, diagSell }
+  })
+
+  const hasData = rows.some((r) => r.buyCnt !== null)
+
+  return (
+    <div
+      className="rounded"
+      style={{
+        backgroundColor: '#0d1117',
+        border: anyStacked ? '1px solid #22c55e' : '1px solid #1e293b',
+        display: 'flex',
+        flexDirection: 'column',
+        height: '100%',
+      }}
+    >
+      {/* Header */}
+      <div
+        className="px-4 py-2 flex items-center justify-between flex-shrink-0"
+        style={{ borderBottom: '1px solid #1e293b' }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
+          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+            IMBALANCE
+          </span>
+        </div>
+        {anyStacked && (
+          <span
+            className="text-xs font-semibold px-2 py-0.5 rounded"
+            style={{ color: '#22c55e', backgroundColor: 'rgba(34,197,94,0.12)' }}
+          >
+            STACKED
+          </span>
+        )}
+      </div>
+
+      {/* Column headers */}
+      <div
+        className="grid px-3 py-1 font-semibold"
+        style={{
+          gridTemplateColumns: '38px 44px 44px 48px 60px 54px 54px',
+          borderBottom: '1px solid #1e293b',
+          color: '#475569',
+          fontSize: '10px',
+          letterSpacing: '0.04em',
+        }}
+      >
+        <span>TF</span>
+        <span className="text-center">B Cnt</span>
+        <span className="text-center">S Cnt</span>
+        <span className="text-center">Stacked</span>
+        <span className="text-center">Dominant</span>
+        <span className="text-center">Tendencia</span>
+        <span className="text-center">Diag</span>
+      </div>
+
+      {/* Rows */}
+      <div className="font-mono text-xs flex-1">
+        {!hasData ? (
+          <div className="px-3 py-4 text-center" style={{ color: '#475569', fontSize: '11px' }}>
+            Acumulando barras...
+          </div>
+        ) : (
+          rows.map(({ tf, buyCnt, sellCnt, buyPct, sellPct, stkBuy, stkSell, dominant, trend, diagBuy, diagSell }, i) => {
+            const dom = dominantBadge(dominant)
+            const trnd = trendBadge(trend)
+            const stk = stackedBadge(stkBuy, stkSell)
+            const diag = diagonalBadge(diagBuy, diagSell)
+            const rowHighlight = (stkBuy || stkSell)
+              ? 'rgba(34,197,94,0.04)'
+              : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent'
+
+            return (
+              <div key={tf}>
+                {/* Main row */}
+                <div
+                  className="grid px-3 py-1 items-center"
+                  style={{
+                    gridTemplateColumns: '38px 44px 44px 48px 60px 54px 54px',
+                    backgroundColor: rowHighlight,
+                    borderBottom: '1px solid #0d1520',
+                    fontSize: '11px',
+                  }}
+                >
+                  {/* TF */}
+                  <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
+
+                  {/* Buy count + percentile */}
+                  <div className="flex flex-col items-center leading-none">
+                    <span style={{ color: buyCnt > 0 ? '#22c55e' : '#475569', fontWeight: 600 }}>
+                      {buyCnt ?? '—'}
+                    </span>
+                    {buyPct != null && (
+                      <span style={{ color: pctColor(buyPct), fontSize: '8px' }}>
+                        {fmtPct(buyPct)}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Sell count + percentile */}
+                  <div className="flex flex-col items-center leading-none">
+                    <span style={{ color: sellCnt > 0 ? '#ef4444' : '#475569', fontWeight: 600 }}>
+                      {sellCnt ?? '—'}
+                    </span>
+                    {sellPct != null && (
+                      <span style={{ color: pctColor(sellPct), fontSize: '8px' }}>
+                        {fmtPct(sellPct)}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Stacked badge */}
+                  <div className="flex justify-center">
+                    {stk ? (
+                      <span
+                        style={{
+                          color: stk.color,
+                          backgroundColor: stk.bg,
+                          borderRadius: '3px',
+                          padding: '1px 5px',
+                          fontSize: '9px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {stk.text}
+                      </span>
+                    ) : (
+                      <span style={{ color: '#2d3748' }}>—</span>
+                    )}
+                  </div>
+
+                  {/* Dominant */}
+                  <div className="flex justify-center">
+                    <span
+                      style={{
+                        color: dom.color,
+                        backgroundColor: dom.bg,
+                        borderRadius: '3px',
+                        padding: '1px 5px',
+                        fontSize: '9px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {dom.text}
+                    </span>
+                  </div>
+
+                  {/* Trend */}
+                  <div className="flex justify-center">
+                    {trend !== 'NEUTRAL' ? (
+                      <span
+                        style={{
+                          color: trnd.color,
+                          backgroundColor: trnd.bg,
+                          borderRadius: '3px',
+                          padding: '1px 4px',
+                          fontSize: '8px',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {trnd.text}
+                      </span>
+                    ) : (
+                      <span style={{ color: '#2d3748' }}>—</span>
+                    )}
+                  </div>
+
+                  {/* Diagonal */}
+                  <div className="flex justify-center">
+                    {diag ? (
+                      <span style={{ color: diag.color, fontSize: '10px', fontWeight: 600 }}>
+                        {diag.text}
+                      </span>
+                    ) : (
+                      <span style={{ color: '#2d3748' }}>—</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Sub-row: stacked zones cuando activo */}
+                {(stkBuy || stkSell) && (() => {
+                  const buyZone  = of[`imbalance_stacked_buy_zone_${tf}`]
+                  const sellZone = of[`imbalance_stacked_sell_zone_${tf}`]
+                  const buyCt    = of[`imbalance_stacked_buy_count_${tf}`] || 0
+                  const sellCt   = of[`imbalance_stacked_sell_count_${tf}`] || 0
+                  return (
+                    <div
+                      className="px-3 pb-1 flex items-center gap-3"
+                      style={{
+                        backgroundColor: rowHighlight,
+                        borderBottom: '1px solid #1e293b',
+                        fontSize: '9px',
+                        color: '#475569',
+                      }}
+                    >
+                      {stkBuy && buyZone && (
+                        <span>
+                          <span style={{ color: '#22c55e' }}>↑ {buyCt}×</span>{' '}
+                          ${buyZone[0].toLocaleString()} – ${buyZone[1].toLocaleString()}
+                        </span>
+                      )}
+                      {stkSell && sellZone && (
+                        <span>
+                          <span style={{ color: '#ef4444' }}>↓ {sellCt}×</span>{' '}
+                          ${sellZone[0].toLocaleString()} – ${sellZone[1].toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                  )
+                })()}
+              </div>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
+}

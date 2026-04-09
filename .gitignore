@@ -35,6 +35,9 @@ results/
 # Engram memory (persistencia local)
 engram/
 
+# Agent Team Lite skill registry (local, no compartir)
+.atl/
+
 # Editor
 .vscode/
 

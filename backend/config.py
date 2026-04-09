@@ -54,6 +54,30 @@ TIMEFRAMES: dict[str, int] = {
     "1D": 86400,
 }
 
+# Delta Acumulado — ventana de barras por timeframe
+# Cada TF tiene una ventana ajustada a su horizonte operativo:
+#   5m  → 96 barras ≈ 8h  (sesión completa Asia+Europa o Europa+NY — contexto de scalping)
+#   15m → 64 barras ≈ 16h (día completo con estructura de sesiones — contexto intradía)
+#   1h  → 24 barras ≈ 1d  (día operativo completo — sesgo intradía sin volverse macro)
+#   4h  → 42 barras ≈ 7d  (semana completa de swings — contexto de posiciones y IA)
+#   1D  → 30 barras ≈ 1m  (mes completo — ciclo macro corto para IA)
+DELTA_ACCUM_BARS_BY_TF: dict[str, int] = {
+    "5m":  96,
+    "15m": 64,
+    "1h":  24,
+    "4h":  42,
+    "1D":  30,
+}
+
+# Label legible del horizonte por TF (para frontend)
+DELTA_ACCUM_LABEL_BY_TF: dict[str, str] = {
+    "5m":  "8h",
+    "15m": "16h",
+    "1h":  "1d",
+    "4h":  "7d",
+    "1D":  "1m",
+}
+
 DOM_GROUP_SIZE: int = 250     # Default de agrupación (el frontend puede cambiarla dinámicamente)
 DOM_LEVELS: int = 25          # Niveles de $250 hacia arriba y hacia abajo del precio actual
 AGGRESSIVE_THRESHOLD_WHALE: float = 0.1

@@ -153,6 +153,18 @@ class IndicatorRegistry:
         for module in self._modules.values():
             await module.reset_daily()
 
+    async def reset_weekly(self) -> None:
+        """Propaga reset semanal a todos los módulos."""
+        for module in self._modules.values():
+            if hasattr(module, 'reset_weekly'):
+                await module.reset_weekly()
+
+    async def reset_quarterly(self) -> None:
+        """Propaga reset trimestral a todos los módulos."""
+        for module in self._modules.values():
+            if hasattr(module, 'reset_quarterly'):
+                await module.reset_quarterly()
+
     async def initialize_all(self) -> None:
         """Inicializa todos los módulos registrados."""
         for name, module in self._modules.items():

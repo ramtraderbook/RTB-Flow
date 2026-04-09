@@ -1,0 +1,283 @@
+# Frontend Style Guide — RTB-Flow v1.0
+
+Guía de referencia visual para el frontend. Todo agente o desarrollador que trabaje en componentes UI DEBE seguir estas especificaciones.
+
+---
+
+## 1. Paleta de Colores por Timeframe
+
+**REGLA INQUEBRANTABLE:** Los colores de timeframe se usan para identificar visualmente el horizonte operativo de cada fila/dato. NO cambiar sin actualizar este documento.
+
+| Rol | Timeframe | Horizonte | Texto / Badge | Fondo Badge | Hex |
+|-----|-----------|-----------|---------------|-------------|-----|
+| **Scalping** | 5m | 8h | 🟢 Esmeralda | `#0a2a20` | `#34d399` |
+| **Intradía** | 15m | 16h | 🩵 Cyan/Teal | `#0a2a30` | `#22d3ee` |
+| **Intradía-L** | 1h | 1d | 🔵 Azul | `#1e3a5f` | `#60a5fa` |
+| **Contexto/IA** | 4h | 7d | 🟣 Púrpura | `#2d1f4a` | `#a78bfa` |
+| **Macro/IA** | 1D | 1m | 🟠 Naranja | `#3a2015` | `#fb923c` |
+
+### Progresión visual
+
+```
+Corto plazo ─────────────────────────────────────────► Largo plazo
+
+  5m         15m         1h          4h          1D
+  🟢  ───►   🩵  ───►   🔵  ───►   🟣  ───►   🟠
+esmeralda   cyan/teal    azul      púrpura    naranja
+#34d399     #22d3ee     #60a5fa    #a78bfa    #fb923c
+```
+
+### Dónde aplicar estos colores
+
+- Badges de rol junto al label del TF (ej: "5m" + badge "Scalping")
+- Puntos de color en leyendas/footers
+- Labels de horizonte operativo en tablas por TF
+- **Cualquier dato agrupado por timeframe** que necesite identificación visual
+
+### Dónde NO aplicar estos colores
+
+- Estados de selección de UI (botones activos en DOM, thresholds)
+- Navegación del header
+- Estados de conexión
+- Datos lógicos (positivo/negativo/neutral/warning)
+
+---
+
+## 2. Colores Semánticos (Lógica de Trading)
+
+**NO CAMBIAR NUNCA** — estos colores codifican decisiones de trading y lectura de flujo.
+
+### Señal direccional
+
+| Estado | Color | Hex | Uso |
+|--------|-------|-----|-----|
+| Positivo / Alcista / Compras | 🟢 Verde | `#22c55e` | Delta positivo, CVD subiendo, BUYERS, COMPRAS, precio sobre VWAP |
+| Negativo / Bajista / Ventas | 🔴 Rojo | `#ef4444` | Delta negativo, CVD bajando, SELLERS, VENTAS, precio bajo VWAP |
+| Neutral | ⚪ Gris | `#94a3b8` | Sin sesgo claro, FLAT, NEUTRAL |
+| Advertencia / Alerta | 🟡 Amarillo | `#f59e0b` | Datos insuficientes, carga incompleta, taps activos, spikes |
+
+### Variantes de intensidad (solo para fondos/barras, NO para texto de decisión)
+
+| Uso | Claro | Oscuro |
+|-----|-------|--------|
+| Verde fondo | `#4ade80` | `#052e16`, `#166534` |
+| Rojo fondo | `#f87171`, `#f43f5e` | `#7f1d1d`, `#450a0a` |
+| Amarillo fondo | `#fbbf24` | `#451a03`, `#1c1507` |
+
+### Regla general
+
+- **Texto de datos:** usar color semántico directo (`#22c55e` / `#ef4444` / `#94a3b8`)
+- **Badges:** color semántico sobre fondo con opacidad (ej: `rgba(34,197,94,0.1)`)
+- **Barras/Fondos:** variantes oscuras para backgrounds, variantes claras para highlights
+
+---
+
+## 3. Colores de Modo de Mercado
+
+| Modo | Color | Hex |
+|------|-------|-----|
+| TRENDING_BULLISH | 🟢 Verde | `#22c55e` |
+| TRENDING_BEARISH | 🔴 Rojo | `#ef4444` |
+| RANGE | 🟡 Amarillo | `#f59e0b` |
+| TRANSITION | 🟣 Púrpura | `#a855f7` |
+
+---
+
+## 4. Colores de Señales de Trading
+
+| Señal | Color | Hex |
+|-------|-------|-----|
+| LONG | 🟢 Verde | `#22c55e` |
+| SHORT | 🔴 Rojo | `#ef4444` |
+| CLOSE_LONG | 🟢 Verde oscuro | `#10b981` |
+| CLOSE_SHORT | 🟠 Naranja | `#f97316` |
+
+---
+
+## 5. Colores de Régimen y Actividad
+
+### Volume Regime
+
+| Régimen | Color | Hex |
+|---------|-------|-----|
+| EXPLOSIVE | 🔴 Rojo | `#ef4444` |
+| HIGH | 🟡 Amarillo | `#f59e0b` |
+| NORMAL | ⚪ Gris | `#94a3b8` |
+| LOW | 🔵 Azul | `#3b82f6` |
+| DEAD | ⚫ Gris oscuro | `#475569` |
+
+### Trade Activity Regime
+
+| Régimen | Color | Hex |
+|---------|-------|-----|
+| FRENZY | 🔴 Rojo | `#ef4444` |
+| ACTIVE | 🟡 Amarillo | `#f59e0b` |
+| NORMAL | ⚪ Gris | `#94a3b8` |
+| QUIET | 🔵 Azul | `#3b82f6` |
+| DEAD | ⚫ Gris oscuro | `#475569` |
+
+### Volume/Trade Divergence
+
+| Tipo | Color | Hex |
+|------|-------|-----|
+| WHALE | 🟡 Amarillo | `#f59e0b` |
+| RETAIL | 🔴 Rojo | `#ef4444` |
+| NEUTRAL | ⚪ Gris | `#94a3b8` |
+
+### Trend Direction
+
+| Dirección | Color | Hex |
+|-----------|-------|-----|
+| SURGE | 🟢 Verde | `#22c55e` |
+| RISING | 🟢 Verde claro | `#4ade80` |
+| NORMAL | ⚪ Gris | `#94a3b8` |
+| DECLINING | 🟡 Amarillo | `#f59e0b` |
+| DEAD | ⚫ Gris oscuro | `#475569` |
+
+---
+
+## 6. Colores de DOM / Order Flow
+
+| Elemento | Color | Hex |
+|----------|-------|-----|
+| Bids (compra pasiva) | 🔵 Azul | `#3b82f6` |
+| Asks (venta pasiva) | 🔴 Rosa | `#f43f5e` |
+| Buys agresivos | 🟢 Verde | `#22c55e` / `#4ade80` |
+| Sells agresivos | 🔴 Rojo | `#ef4444` / `#f87171` |
+| Precio actual | 🟡 Amarillo | `#f59e0b` |
+| Whale (≥0.1 BTC) | 🟡 Amarillo | `#f59e0b` |
+
+---
+
+## 7. Colores de Depth / Módulo 3.2
+
+| Alerta | Color | Hex |
+|--------|-------|-----|
+| SPOOFING | 🟡 Amarillo | `#eab308` |
+| LAYERING | 🟠 Naranja | `#f97316` |
+| FLIPPING | 🩵 Cyan | `#22d3ee` |
+| SAT_ON_BID | 🟢 Verde | `#22c55e` |
+| SAT_ON_OFFER | 🔴 Rojo | `#ef4444` |
+| CHANNELING | 🔵 Azul claro | `#93c5fd` |
+
+---
+
+## 8. UI Chrome (Backgrounds, Borders, Textos)
+
+Estos colores son para estructura visual, NO para datos.
+
+| Elemento | Color | Hex |
+|----------|-------|-----|
+| Background principal | Negro azulado | `#0a0e17` |
+| Panel background | Azul oscuro | `#111827` |
+| Panel alt (secondary) | Azul oscuro profundo | `#0d1117` |
+| Row alternate | Azul grisáceo | `#1a2332` / `rgba(30,41,59,0.3)` |
+| Border | Gris azulado | `#1e293b` |
+| Border row | Gris azulado oscuro | `#0d1520` |
+| Text primary | Gris claro | `#e2e8f0` |
+| Text secondary | Gris medio | `#94a3b8` |
+| Text muted | Gris oscuro | `#475569` |
+| Text header column | Gris oscuro | `#475569` |
+| Header indicator bar | Varía por componente | — |
+
+---
+
+## 9. Tipografía
+
+| Contexto | Font | Uso |
+|----------|------|-----|
+| Números / datos | `'JetBrains Mono', monospace` | Clase `.font-mono` |
+| Texto general / títulos | `'Inter', sans-serif` | Default del body |
+| Tamaño datos tablas | `11-12px` | Filas de indicadores |
+| Tamaño badges | `8-10px` | Labels de rol, badges |
+| Tamaño headers | `10px`, `letter-spacing: 0.05em` | Columnas de tablas |
+
+---
+
+## 10. Tema Dark Trading — Fundamentos
+
+- **Fondo base:** `#0a0e17` (negro azulado profundo)
+- **Paneles:** `#111827` o `#0d1117` con border `#1e293b`
+- **Filas alternas:** `#1a2332` o `rgba(30,41,59,0.3)`
+- **Scrollbars custom:** track `#111827`, thumb `#334155`
+- **Flash animation:** `rgba(59, 130, 246, 0.25)` → transparent (0.6s)
+- **Blink (desconectado):** opacity 1 → 0.2 (1s infinite)
+
+---
+
+## 10.5. Layout del Dashboard (TradingPage)
+
+**3 columnas:** Órdenes Agresivas (300px) | DOM (380-440px) | Indicadores (flex)
+
+**Orden de paneles en columna derecha:**
+1. Volume Analysis + Trade Activity + Price Levels (3-col)
+2. VWAP Multi + Volume Profile (lado a lado)
+3. OI + Net Position (lado a lado)
+4. **Delta Order Flow + Cumulative Volume Delta (lado a lado)**
+5. Absorción, Liquidaciones, Liquidations Enhanced, Trapped Traders, Sweep
+6. Depth Alerts, OB Depth, Depth Signals
+
+**Paneles removidos:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel
+
+---
+
+## 11. Reglas de Uso
+
+### SIEMPRE hacer
+
+- Usar colores de timeframe para identificar horizonte operativo
+- Mantener colores semánticos (verde=positivo, rojo=negativo) consistentes
+- Usar monospace para datos numéricos
+- Aplicar alternancia de filas en tablas largas
+
+### NUNCA hacer
+
+- Cambiar el color semántico de BUYERS/SELLERS/COMPRAS/VENTAS
+- Usar colores de timeframe para estados de UI (selección, hover, active)
+- Usar colores semánticos para decoración
+- Cambiar la paleta de timeframe sin actualizar este documento
+- Usar colores fuera de esta guía sin justificación documentada
+
+---
+
+## 12. Referencia Rápida — Copy/Paste
+
+### Fuente única de verdad: `utils/colors.js`
+
+Todos los componentes DEBEN importar colores de timeframe desde `utils/colors.js`:
+
+```javascript
+import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
+
+// Color de texto por TF
+<span style={{ color: tfColor('5m'), fontWeight: 600 }}>{tf}</span>   // #34d399 esmeralda
+<span style={{ color: tfColor('15m'), fontWeight: 600 }}>{tf}</span>  // #22d3ee cyan
+<span style={{ color: tfColor('1h'), fontWeight: 600 }}>{tf}</span>   // #60a5fa azul
+<span style={{ color: tfColor('4h'), fontWeight: 600 }}>{tf}</span>   // #a78bfa púrpura
+<span style={{ color: tfColor('1D'), fontWeight: 600 }}>{tf}</span>   // #fb923c naranja
+
+// Badge colors (para badges de rol)
+const role = TF_ROLE_COLORS['Scalping']
+// → { bg: '#0a2a20', text: '#34d399' }
+```
+
+### Valores hardcodeados (solo como referencia)
+
+```javascript
+// === TIMEFRAME COLORS (ROLE_COLORS) ===
+const TF_COLORS = {
+  '5m':  { bg: '#0a2a20', text: '#34d399', role: 'Scalping' },     // esmeralda
+  '15m': { bg: '#0a2a30', text: '#22d3ee', role: 'Intradía' },     // cyan/teal
+  '1h':  { bg: '#1e3a5f', text: '#60a5fa', role: 'Intradía-L' },   // azul
+  '4h':  { bg: '#2d1f4a', text: '#a78bfa', role: 'Contexto/IA' },  // púrpura
+  '1D':  { bg: '#3a2015', text: '#fb923c', role: 'Macro/IA' },     // naranja
+}
+
+// === SEMANTIC COLORS ===
+const SEMANTIC = {
+  positive:  '#22c55e',  // compras, delta+, alcista
+  negative:  '#ef4444',  // ventas, delta-, bajista
+  neutral:   '#94a3b8',  // sin sesgo
+  warning:   '#f59e0b',  // alerta, datos insuficientes
+}
+```

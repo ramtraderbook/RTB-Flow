@@ -292,17 +292,16 @@ async def _on_period_close(timeframe: str, data: dict) -> None:
 # ── Background tasks periódicos ────────────────────────────────────────
 
 async def _daily_reset_utc() -> None:
-    """Ejecuta reset_daily() a medianoche UTC todos los días.
+    """Ejecuta resets a medianoche UTC.
 
-    Calcula los segundos exactos hasta la próxima 00:00 UTC y duerme
-    hasta ese momento, garantizando que el reset ocurra siempre a la
-    misma hora independientemente del uptime del backend.
+    - Diario (todos los días): resetea CVD 5m/15m
+    - Semanal (lunes): resetea CVD 1h
+    - Trimestral (1 enero, 1 abril, 1 julio, 1 octubre): resetea CVD 4h/1D
     """
     from datetime import datetime, timezone
 
     while True:
         now = datetime.now(timezone.utc)
-        # Segundos hasta la próxima medianoche UTC
         seconds_until_midnight = (
             (24 - now.hour) * 3600
             - now.minute * 60
@@ -310,11 +309,24 @@ async def _daily_reset_utc() -> None:
         )
         await asyncio.sleep(seconds_until_midnight)
 
-        logger.info("Reset diario 00:00 UTC — reiniciando CVD y contadores")
+        logger.info("Reset diario 00:00 UTC — reiniciando CVD diario y contadores")
         if state.indicator_registry:
             await state.indicator_registry.reset_daily()
         if state.signal_engine:
             state.signal_engine.reset_daily()
+
+        # Reset semanal los lunes (weekday() == 0)
+        now_after_reset = datetime.now(timezone.utc)
+        if now_after_reset.weekday() == 0:
+            logger.info("Reset semanal (lunes) — reiniciando CVD 1h")
+            if state.indicator_registry:
+                await state.indicator_registry.reset_weekly()
+
+        # Reset trimestral: 1 enero, 1 abril, 1 julio, 1 octubre
+        if now_after_reset.day == 1 and now_after_reset.month in (1, 4, 7, 10):
+            logger.info(f"Reset trimestral ({now_after_reset.strftime('%B')}) — reiniciando CVD 4h/1D")
+            if state.indicator_registry:
+                await state.indicator_registry.reset_quarterly()
 
 
 async def _periodic_delta_broadcast() -> None:
@@ -393,6 +405,24 @@ async def _signal_evaluation_loop() -> None:
                 await state.signal_engine.evaluate()
             except Exception as exc:
                 logger.error("Error en evaluación de señales: %s", exc)
+
+
+async def _aggressive_snapshot_loop() -> None:
+    """Guarda snapshots periódicos del tracker de agresivas para percentiles.
+
+    Se ejecuta cada 30 segundos y guarda un snapshot de la ventana 5m.
+    Las ventanas 15m y 1h se siguen guardando en on_period_close.
+    Esto permite que el panel de percentiles tenga datos en ~30s en vez de ~25min.
+    """
+    while True:
+        await asyncio.sleep(30)
+        if state.indicator_registry:
+            module = state.indicator_registry.get_module("orderflow")
+            if module and hasattr(module, "aggressive"):
+                try:
+                    module.aggressive.snapshot_rolling_window("5m")
+                except Exception as exc:
+                    logger.warning("Aggressive snapshot failed: %s", exc)
 
 
 async def _on_orderflow_alert(alert: dict) -> None:
@@ -506,7 +536,7 @@ async def lifespan(app: FastAPI):
     )
     orderflow_module.set_alert_callback(_on_orderflow_alert)
     state.indicator_registry.register_module(orderflow_module)
-    await orderflow_module.initialize()
+    await orderflow_module.initialize(rest_client=state.rest_client)
 
     # 3.2 — Módulo Depth (profundidad de mercado)
     depth_module = DepthModule(
@@ -607,6 +637,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_periodic_depth_rest_fetch(), name="depth-rest"),
         asyncio.create_task(_periodic_indicator_broadcast(), name="indicator-broadcast"),
         asyncio.create_task(_signal_evaluation_loop(), name="signal-eval"),
+        asyncio.create_task(_aggressive_snapshot_loop(), name="aggr-snapshots"),
     ]
 
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")

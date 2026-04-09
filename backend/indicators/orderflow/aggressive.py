@@ -3,19 +3,68 @@ from __future__ import annotations
 import time
 from collections import deque
 
-WHALE_THRESHOLD = 0.1  # BTC
-LARGE_THRESHOLD = 0.01  # BTC
-BURST_WINDOW = 60.0  # segundos
-BURST_MIN_COUNT = 5  # mínimo de whales para burst
+WHALE_THRESHOLD = 0.1   # BTC — orden whale
+LARGE_THRESHOLD = 0.01  # BTC — orden large (mínimo para trackear)
+BURST_WINDOW = 60.0     # segundos — ventana de detección de burst
+BURST_MIN_COUNT = 5     # mínimo whales en la misma dirección para burst
+
+# Historial de snapshots de ventanas rolling — mismo mapa unificado que Delta/CVD/Absorption
+# Cada snapshot = conteo de whale+large en esa ventana en ese momento
+SNAPSHOT_HISTORY = {
+    "5m":  96,   # ≈ 8 horas de sesión completa
+    "15m": 64,   # ≈ 16 horas de día completo
+    "1h":  24,   # ≈ 1 día operativo
+}
+
+# Umbrales de percentil para clasificar la actividad actual
+PERCENTILE_EXTREME = 95  # top 5%  — evento excepcional
+PERCENTILE_HIGH    = 80  # top 20% — actividad institucional elevada
+PERCENTILE_ABOVE   = 60  # top 40% — por encima del promedio
+PERCENTILE_NORMAL  = 40  # rango normal
+# < 40 → LOW — mercado en calma
+
+
+def _percentile_rank(value: float, history: list[float]) -> float:
+    """Percentil rank-based (0-100). Robusto contra outliers."""
+    if not history:
+        return 0.0
+    count_below = sum(1 for h in history if h < value)
+    return count_below / len(history) * 100.0
+
+
+def _classify_percentile(pct: float) -> str:
+    """Clasifica un percentil en categoría de actividad."""
+    if pct >= PERCENTILE_EXTREME:
+        return "EXTREME"
+    if pct >= PERCENTILE_HIGH:
+        return "HIGH"
+    if pct >= PERCENTILE_ABOVE:
+        return "ABOVE_AVG"
+    if pct >= PERCENTILE_NORMAL:
+        return "NORMAL"
+    return "LOW"
 
 
 class AggressiveOrderTracker:
-    """Tracking de órdenes agresivas whale (≥0.1 BTC) y large (≥0.01 BTC)."""
+    """Tracking de órdenes agresivas whale (≥0.1 BTC) y large (≥0.01 BTC).
+
+    Incluye análisis estadístico de percentiles sobre historial de ventanas
+    rolling para determinar si la actividad actual es inusual o normal.
+    """
 
     def __init__(self):
-        self._orders: deque = deque(maxlen=500)
+        self._orders: deque = deque(maxlen=5000)
         self._recent: deque = deque(maxlen=100)
         self._burst_window: deque = deque()  # ventana deslizante 60s
+
+        # Historial de snapshots de ventanas rolling para percentiles
+        # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}
+        self._snap_history: dict[str, deque] = {
+            tf: deque(maxlen=bars) for tf, bars in SNAPSHOT_HISTORY.items()
+        }
+
+        # Último snapshot guardado por ventana (para evitar duplicados)
+        self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SNAPSHOT_HISTORY}
 
     def add_trade(self, trade: dict) -> dict | None:
         qty = trade["quantity"]
@@ -40,22 +89,51 @@ class AggressiveOrderTracker:
         # Actualizar ventana deslizante para burst
         now_ts = trade["timestamp"] / 1000  # a segundos
         self._burst_window.append({"ts": now_ts, "side": side, "category": category})
-        # Limpiar entradas viejas
         cutoff = now_ts - BURST_WINDOW
         while self._burst_window and self._burst_window[0]["ts"] < cutoff:
             self._burst_window.popleft()
 
         return order
 
-    def detect_burst(self, now_ts_s: float | None = None) -> dict:
-        """Detecta ≥5 whales en la misma dirección en <60s.
+    def snapshot_rolling_window(self, window: str, now_ts_s: float | None = None) -> None:
+        """Guarda un snapshot de la ventana rolling para el historial de percentiles.
 
-        Limpia entradas viejas antes de evaluar — evita que burst_detected quede
-        activo hasta el próximo whale trade si el mercado se tranquiliza.
+        Debe llamarse al cierre de cada barra (on_period_close) con el TF correspondiente:
+          - "5m"  → al cierre de cada vela de 5 minutos
+          - "15m" → al cierre de cada vela de 15 minutos
+          - "1h"  → al cierre de cada vela de 1 hora
 
         Args:
-            now_ts_s: timestamp actual en segundos (del exchange). Si None usa time.time().
+            window: "5m", "15m" o "1h"
+            now_ts_s: timestamp actual en segundos
         """
+        if window not in SNAPSHOT_HISTORY:
+            return
+
+        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        # Evitar duplicados si se llama dos veces en el mismo período
+        if now_ts - self._last_snap_ts[window] < 10:
+            return
+
+        snap = self._get_rolling_raw(
+            seconds={"5m": 300, "15m": 900, "1h": 3600}[window],
+            now_ts_s=now_ts,
+        )
+        self._snap_history[window].append({
+            "ts": now_ts,
+            "whale_buy": snap["whale_buy_count"],
+            "whale_sell": snap["whale_sell_count"],
+            "large_buy": snap["large_buy_count"],
+            "large_sell": snap["large_sell_count"],
+            "whale_vol_buy": snap["whale_buy_vol"],
+            "whale_vol_sell": snap["whale_sell_vol"],
+            "total_whale": snap["whale_buy_count"] + snap["whale_sell_count"],
+            "total_large": snap["large_buy_count"] + snap["large_sell_count"],
+        })
+        self._last_snap_ts[window] = now_ts
+
+    def detect_burst(self, now_ts_s: float | None = None) -> dict:
+        """Detecta ≥5 whales en la misma dirección en <60s."""
         now_ts = now_ts_s if now_ts_s is not None else time.time()
         cutoff = now_ts - BURST_WINDOW
         while self._burst_window and self._burst_window[0]["ts"] < cutoff:
@@ -72,38 +150,148 @@ class AggressiveOrderTracker:
             return {"detected": True, "direction": "SELL"}
         return {"detected": False, "direction": None}
 
-    def _get_rolling(self, seconds: int, now_ts_s: float | None = None) -> dict:
-        """Stats de órdenes en la última ventana de N segundos.
-
-        Args:
-            seconds: tamaño de la ventana en segundos.
-            now_ts_s: timestamp actual en segundos (del exchange). Si None usa time.time().
-        """
+    def _get_rolling_raw(self, seconds: int, now_ts_s: float | None = None) -> dict:
+        """Stats detalladas de órdenes en la última ventana de N segundos."""
         now_ts = now_ts_s if now_ts_s is not None else time.time()
         cutoff = (now_ts - seconds) * 1000  # a ms
         recent = [o for o in self._orders if o["timestamp"] >= cutoff]
-        buy_orders = [o for o in recent if o["side"] == "BUY"]
-        sell_orders = [o for o in recent if o["side"] == "SELL"]
+
+        whale_buy  = [o for o in recent if o["category"] == "WHALE" and o["side"] == "BUY"]
+        whale_sell = [o for o in recent if o["category"] == "WHALE" and o["side"] == "SELL"]
+        large_buy  = [o for o in recent if o["category"] == "LARGE" and o["side"] == "BUY"]
+        large_sell = [o for o in recent if o["category"] == "LARGE" and o["side"] == "SELL"]
+
         return {
-            "buy_count": len(buy_orders),
-            "sell_count": len(sell_orders),
-            "buy_vol": sum(o["quantity"] for o in buy_orders),
-            "sell_vol": sum(o["quantity"] for o in sell_orders),
+            "whale_buy_count": len(whale_buy),
+            "whale_sell_count": len(whale_sell),
+            "large_buy_count": len(large_buy),
+            "large_sell_count": len(large_sell),
+            "whale_buy_vol": round(sum(o["quantity"] for o in whale_buy), 4),
+            "whale_sell_vol": round(sum(o["quantity"] for o in whale_sell), 4),
+            "buy_count": len(whale_buy) + len(large_buy),
+            "sell_count": len(whale_sell) + len(large_sell),
+            "buy_vol": round(sum(o["quantity"] for o in (whale_buy + large_buy)), 4),
+            "sell_vol": round(sum(o["quantity"] for o in (whale_sell + large_sell)), 4),
         }
+
+    def _get_rolling(self, seconds: int, now_ts_s: float | None = None) -> dict:
+        """Stats de órdenes en la última ventana de N segundos (formato legado)."""
+        raw = self._get_rolling_raw(seconds, now_ts_s)
+        return {
+            "buy_count": raw["buy_count"],
+            "sell_count": raw["sell_count"],
+            "buy_vol": raw["buy_vol"],
+            "sell_vol": raw["sell_vol"],
+        }
+
+    def get_percentile_stats(self, now_ts_s: float | None = None) -> dict:
+        """Calcula percentiles de la actividad actual vs historial por ventana.
+
+        Compara los conteos actuales (whale + large) de cada ventana rolling
+        contra el historial de snapshots de esa misma ventana.
+
+        Returns dict con métricas de percentil para 5m, 15m y 1h:
+          - whale_buy_pct, whale_sell_pct: percentil del conteo actual de whales
+          - large_buy_pct, large_sell_pct: percentil del conteo actual de larges
+          - total_whale_pct: percentil de whales totales (buy+sell)
+          - regime: clasificación de la actividad (EXTREME/HIGH/ABOVE_AVG/NORMAL/LOW)
+          - dominant: dirección dominante si hay sesgo claro (BUY/SELL/NEUTRAL)
+        """
+        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        result = {}
+
+        window_seconds = {"5m": 300, "15m": 900, "1h": 3600}
+
+        for tf, seconds in window_seconds.items():
+            hist = list(self._snap_history[tf])
+            current = self._get_rolling_raw(seconds, now_ts_s=now_ts)
+
+            if len(hist) < 5:
+                # Historial insuficiente — no calcular percentiles
+                result[tf] = {
+                    "whale_buy_pct": None,
+                    "whale_sell_pct": None,
+                    "large_buy_pct": None,
+                    "large_sell_pct": None,
+                    "total_whale_pct": None,
+                    "total_large_pct": None,
+                    "vol_buy_pct": None,
+                    "vol_sell_pct": None,
+                    "regime": None,
+                    "dominant": "NEUTRAL",
+                    "bars_history": len(hist),
+                }
+                continue
+
+            hist_whale_buy  = [b["whale_buy"]  for b in hist]
+            hist_whale_sell = [b["whale_sell"] for b in hist]
+            hist_large_buy  = [b["large_buy"]  for b in hist]
+            hist_large_sell = [b["large_sell"] for b in hist]
+            hist_total_whale = [b["total_whale"] for b in hist]
+            hist_total_large = [b["total_large"] for b in hist]
+            hist_vol_buy    = [b["whale_vol_buy"]  for b in hist]
+            hist_vol_sell   = [b["whale_vol_sell"] for b in hist]
+
+            whale_buy_pct  = _percentile_rank(current["whale_buy_count"],  hist_whale_buy)
+            whale_sell_pct = _percentile_rank(current["whale_sell_count"], hist_whale_sell)
+            large_buy_pct  = _percentile_rank(current["large_buy_count"],  hist_large_buy)
+            large_sell_pct = _percentile_rank(current["large_sell_count"], hist_large_sell)
+            total_whale_pct = _percentile_rank(
+                current["whale_buy_count"] + current["whale_sell_count"], hist_total_whale
+            )
+            total_large_pct = _percentile_rank(
+                current["large_buy_count"] + current["large_sell_count"], hist_total_large
+            )
+            vol_buy_pct  = _percentile_rank(current["whale_buy_vol"],  hist_vol_buy)
+            vol_sell_pct = _percentile_rank(current["whale_sell_vol"], hist_vol_sell)
+
+            # Régimen basado en el percentil total de whales (indicador principal)
+            regime = _classify_percentile(total_whale_pct)
+
+            # Dominant: sesgo direccional por volumen whale
+            wbv = current["whale_buy_vol"]
+            wsv = current["whale_sell_vol"]
+            if wbv > wsv * 1.3:
+                dominant = "BUY"
+            elif wsv > wbv * 1.3:
+                dominant = "SELL"
+            else:
+                dominant = "NEUTRAL"
+
+            result[tf] = {
+                "whale_buy_pct":   round(whale_buy_pct, 1),
+                "whale_sell_pct":  round(whale_sell_pct, 1),
+                "large_buy_pct":   round(large_buy_pct, 1),
+                "large_sell_pct":  round(large_sell_pct, 1),
+                "total_whale_pct": round(total_whale_pct, 1),
+                "total_large_pct": round(total_large_pct, 1),
+                "vol_buy_pct":     round(vol_buy_pct, 1),
+                "vol_sell_pct":    round(vol_sell_pct, 1),
+                "regime":          regime,
+                "dominant":        dominant,
+                "bars_history":    len(hist),
+                # Valores actuales (para referencia en frontend)
+                "whale_buy_now":   current["whale_buy_count"],
+                "whale_sell_now":  current["whale_sell_count"],
+                "whale_vol_buy":   current["whale_buy_vol"],
+                "whale_vol_sell":  current["whale_sell_vol"],
+            }
+
+        return result
 
     def get_all_indicators(self, now_ts_s: float | None = None) -> dict:
         orders = list(self._orders)
         whales = [o for o in orders if o["category"] == "WHALE"]
-        large = [o for o in orders if o["category"] == "LARGE"]
+        large  = [o for o in orders if o["category"] == "LARGE"]
 
-        whale_buy = [o for o in whales if o["side"] == "BUY"]
+        whale_buy  = [o for o in whales if o["side"] == "BUY"]
         whale_sell = [o for o in whales if o["side"] == "SELL"]
-        large_buy = [o for o in large if o["side"] == "BUY"]
-        large_sell = [o for o in large if o["side"] == "SELL"]
+        large_buy  = [o for o in large  if o["side"] == "BUY"]
+        large_sell = [o for o in large  if o["side"] == "SELL"]
 
-        whale_buy_vol = sum(o["quantity"] for o in whale_buy)
+        whale_buy_vol  = sum(o["quantity"] for o in whale_buy)
         whale_sell_vol = sum(o["quantity"] for o in whale_sell)
-        whale_ratio = whale_buy_vol / whale_sell_vol if whale_sell_vol > 0 else 0.0
+        whale_ratio    = whale_buy_vol / whale_sell_vol if whale_sell_vol > 0 else 0.0
 
         if whale_buy_vol > whale_sell_vol * 1.2:
             whale_dominance = "BUY"
@@ -113,20 +301,24 @@ class AggressiveOrderTracker:
             whale_dominance = "NEUTRAL"
 
         burst = self.detect_burst(now_ts_s=now_ts_s)
+        pct_stats = self.get_percentile_stats(now_ts_s=now_ts_s)
 
         return {
-            "aggressive_whale_buy_count": len(whale_buy),
-            "aggressive_whale_sell_count": len(whale_sell),
-            "aggressive_whale_buy_volume": whale_buy_vol,
-            "aggressive_whale_sell_volume": whale_sell_vol,
-            "aggressive_large_buy_count": len(large_buy),
-            "aggressive_large_sell_count": len(large_sell),
-            "aggressive_whale_ratio": whale_ratio,
-            "aggressive_whale_dominance": whale_dominance,
-            "aggressive_burst_detected": burst["detected"],
-            "aggressive_burst_direction": burst["direction"],
-            "aggressive_recent_list": list(self._recent),
-            "aggressive_rolling_5m": self._get_rolling(300, now_ts_s=now_ts_s),
-            "aggressive_rolling_15m": self._get_rolling(900, now_ts_s=now_ts_s),
-            "aggressive_rolling_1h": self._get_rolling(3600, now_ts_s=now_ts_s),
+            "aggressive_whale_buy_count":    len(whale_buy),
+            "aggressive_whale_sell_count":   len(whale_sell),
+            "aggressive_whale_buy_volume":   whale_buy_vol,
+            "aggressive_whale_sell_volume":  whale_sell_vol,
+            "aggressive_large_buy_count":    len(large_buy),
+            "aggressive_large_sell_count":   len(large_sell),
+            "aggressive_whale_ratio":        whale_ratio,
+            "aggressive_whale_dominance":    whale_dominance,
+            "aggressive_burst_detected":     burst["detected"],
+            "aggressive_burst_direction":    burst["direction"],
+            "aggressive_recent_list":        list(self._recent),
+            "aggressive_rolling_5m":         self._get_rolling(300,  now_ts_s=now_ts_s),
+            "aggressive_rolling_15m":        self._get_rolling(900,  now_ts_s=now_ts_s),
+            "aggressive_rolling_1h":         self._get_rolling(3600, now_ts_s=now_ts_s),
+            "aggressive_percentile_5m":      pct_stats.get("5m", {}),
+            "aggressive_percentile_15m":     pct_stats.get("15m", {}),
+            "aggressive_percentile_1h":      pct_stats.get("1h", {}),
         }

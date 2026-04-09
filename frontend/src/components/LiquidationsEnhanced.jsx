@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { tfColor } from '../utils/colors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -56,7 +57,7 @@ export default function LiquidationsEnhanced() {
               className="grid px-3 py-1"
               style={{ gridTemplateColumns: '40px 80px 80px 70px 70px', borderBottom: '1px solid #0d1520' }}
             >
-              <span style={{ color: '#64748b' }}>{tf}</span>
+              <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
               <span className="text-right pr-2" style={{ color: '#22c55e' }}>{fmtBTC(liqLong)}</span>
               <span className="text-right pr-2" style={{ color: '#ef4444' }}>{fmtBTC(liqShort)}</span>
               <span className="text-center" style={{ color: dom.color }}>{dom.text}</span>

@@ -193,7 +193,58 @@ MAX_AGGRESSIVE_ORDERS = 500
 WS_RECONNECT_DELAY = 5
 WS_MAX_RECONNECT_DELAY = 60
 DEPTH_INDICATOR_THROTTLE_S = 0.5  # throttle de indicadores depth (500ms)
+
+# Delta Acumulado — ventana de barras por timeframe (DELTA_ACCUM_BARS_BY_TF)
+# Diseño basado en horizonte operativo real, no en número fijo de barras:
+#   5m  → 96 barras ≈ 8h  (sesión completa Asia+Europa o Europa+NY)
+#                           Scalping: contexto de sesión, no solo 2h de micro-flujo
+#   15m → 64 barras ≈ 16h (día completo con estructura de 2 sesiones)
+#                           Intradía: cubre apertura+desarrollo+cierre de una sesión diaria
+#   1h  → 24 barras ≈ 1d  (día operativo completo)
+#                           Intradía macro: sesgo sin volverse swing
+#   4h  → 42 barras ≈ 7d  (semana completa de swings)
+#                           Contexto: estructura semanal para IA y filtro de posiciones
+#   1D  → 30 barras ≈ 1m  (mes completo — ciclo macro corto)
+#                           Macro: ciclo mensual para AI Analysis Engine
+DELTA_ACCUM_BARS_BY_TF = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+DELTA_ACCUM_LABEL_BY_TF = {"5m": "8h", "15m": "16h", "1h": "1d", "4h": "7d", "1D": "1m"}
+
+### Horizonte Unificado por Timeframe (REGLA DE DISEÑO)
+
+**Principio:** El horizonte de contexto de un timeframe debe ser CONSISTENTE entre todos los indicadores acumulativos. Si el Delta dice "8h de contexto" y el CVD dice "4h de contexto", los indicadores no son comparables.
+
+**Mapa de barras unificado** — usar SIEMPRE que un indicador acumule por timeframe:
+
+| Timeframe | Barras | Horizonte | Rol |
+|-----------|--------|-----------|-----|
+| 5m | 96 | ≈ 8h | Scalping (sesión completa) |
+| 15m | 64 | ≈ 16h | Intradía (día completo) |
+| 1h | 24 | ≈ 1d | Intradía-L (día operativo) |
+| 4h | 42 | ≈ 7d | Contexto (semana completa) |
+| 1D | 30 | ≈ 1m | Macro (mes completo) |
+
+**Indicadores que usan este mapa:**
+- `DELTA_ACCUM_BARS_BY_TF` (backend/config.py) — Delta Calculator
+- `CVD_HISTORY_BARS` (backend/indicators/orderflow/cvd.py) — CVD Calculator
+
+**Regla:** Al crear un nuevo indicador acumulativo, REUTILIZAR este mapa. Solo desviarse si la lógica del indicador lo requiere explícitamente (documentar el porqué).
+
+### Reset Selectivo por Timeframe
+
+El CVD NO resetea todos los timeframes juros. Cada timeframe tiene su propio ciclo de acumulación:
+
+| Reset | Frecuencia | Timeframes | Cuándo |
+|-------|-----------|------------|--------|
+| Diario | Cada medianoche UTC | 5m, 15m | 00:00 UTC todos los días |
+| Semanal | Cada lunes | 1h | 00:00 UTC lunes |
+| Trimestral | Cada 3 meses | 4h, 1D | 1 Ene, 1 Abr, 1 Jul, 1 Oct 00:00 UTC |
 ```
+
+**Seed histórico al arrancar:** Al inicializar el backend, `OrderFlowModule.initialize()` llama a
+`_seed_delta_from_klines()` que descarga klines históricas de la REST API de Binance y pre-carga
+el historial del `DeltaCalculator` para cada TF. Usa `taker_buy_base_asset_volume` (índice 9 de
+klines Binance) como proxy del volumen comprador y `total - taker_buy` como vendedor.
+Esto permite que `delta_accum_24bars_{tf}` esté disponible desde el arranque sin esperar horas.
 
 ---
 
@@ -221,8 +272,20 @@ DEPTH_INDICATOR_THROTTLE_S = 0.5  # throttle de indicadores depth (500ms)
 
 ### Estética Frontend
 - Tema dark trading (fondo #0a0e17, paneles #111827)
-- Colores: verde #22c55e (compras), rojo #ef4444 (ventas), azul #3b82f6 (acento), púrpura #a78bfa (VWAP), amarillo #f59e0b (whale)
+- Colores semánticos: verde `#22c55e` (compras/positivo), rojo `#ef4444` (ventas/negativo), azul `#3b82f6` (acento), púrpura `#a78bfa` (VWAP), amarillo `#f59e0b` (whale/alerta)
 - Tipografía: JetBrains Mono (números), Inter (títulos)
+
+#### Colores por Timeframe (OBLIGATORIO usar en todo el frontend)
+
+| Timeframe | Rol | Color | Hex | Bg Badge |
+|-----------|-----|-------|-----|----------|
+| 5m | Scalping | 🟢 Esmeralda | `#34d399` | `#0a2a20` |
+| 15m | Intradía | 🩵 Cyan/Teal | `#22d3ee` | `#0a2a30` |
+| 1h | Intradía-L | 🔵 Azul | `#60a5fa` | `#1e3a5f` |
+| 4h | Contexto/IA | 🟣 Púrpura | `#a78bfa` | `#2d1f4a` |
+| 1D | Macro/IA | 🟠 Naranja | `#fb923c` | `#3a2015` |
+
+→ Documentación completa: [`docs/FRONTEND_STYLE_GUIDE.md`](docs/FRONTEND_STYLE_GUIDE.md)
 
 ---
 
@@ -583,6 +646,7 @@ Antes de trabajar en un módulo específico, lee el archivo correspondiente en `
 
 | Archivo | Contenido | Cuándo leerlo |
 |---------|-----------|---------------|
+| `docs/FRONTEND_STYLE_GUIDE.md` | Paleta de colores por TF, colores semánticos, UI chrome, tipografía, reglas de uso | Cualquier trabajo en componentes UI |
 | `docs/DEPTH_AND_SUPERVISOR.md` | DepthRecorders (30s + HF), Supervisor 24/7, CLI, endpoints, decisiones técnicas | Trabajo en recorders, supervisor, grabación de datos |
 | `docs/SIGNAL_ENGINE.md` | Motor de señales, FreshnessTracker, ExitManager, flujo evaluate(), backtesting | Trabajo en estrategias, señales, backtesting, salidas |
 | `docs/AI_MODULE.md` | AI Analysis Engine completo: arquitectura, endpoints, protocolo 5 pasos, decisiones | Trabajo en el módulo de análisis AI |
@@ -606,6 +670,17 @@ El dashboard utiliza un layout de **3 columnas**:
 - **Columna 1 (izquierda):** Órdenes Agresivas con filtro de threshold
 - **Columna 2 (centro):** DOM con Footprint (7 columnas)
 - **Columna 3 (derecha):** Todos los demás indicadores
+
+**Orden de paneles en columna 3 (de arriba a abajo):**
+1. Volume Analysis + Trade Activity + Price Levels (3-columnas)
+2. VWAP Multi + Volume Profile (lado a lado)
+3. OI + Net Position (lado a lado)
+4. **Delta Order Flow + Cumulative Volume Delta (lado a lado)**
+5. **Imbalance** (tabla separada, ancho completo)
+6. Absorción, Liquidaciones, Liquidaciones Enhanced, Trapped Traders, Sweep
+6. Depth Alerts, OB Depth, Depth Signals
+
+**Paneles removidos del dashboard:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel (funcionalidad de señales disponible vía backend, no en UI)
 
 ### DOM Table — Columnas y Funcionalidad
 
@@ -668,6 +743,31 @@ DOM_RANGE_USD = 10_000  # Rango ±$10k alrededor del precio actual
   "ratio": 1.28
 }
 ```
+
+---
+
+### Cumulative Volume Delta (CVD) — Tabla Frontend
+
+La tabla CVD muestra el flujo neto de volumen acumulado por timeframe, lado a lado con Delta Order Flow.
+
+**Columnas:**
+
+| Columna | Descripción |
+|---------|-------------|
+| TF | Timeframe con color por rol |
+| CVD | Valor acumulado del CVD (positivo = comprador, negativo = vendedor) |
+| Delta | Delta de la barra actual |
+| Cambio | Cambio de CVD respecto a la barra anterior |
+| Dirección | Tendencia: ↑ RISING / ↓ FALLING / → FLAT (compara últimas 3 barras) |
+| Divergencia | Señal: ALCISTA ↑ / BAJISTA ↓ (con fuerza: fuerte/débil) |
+
+**Badges de divergencia:**
+- `ALCISTA ↑↑` — divergencia fuerte (≤2 barras de antigüedad)
+- `ALCISTA ↑` — divergencia débil (>2 barras)
+- `BAJISTA ↓↓` — divergencia fuerte
+- `BAJISTA ↓` — divergencia débil
+
+**Sub-fila:** Cuando hay divergencia activa, muestra la fuerza y antigüedad en barras.
 
 ---
 

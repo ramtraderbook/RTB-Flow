@@ -2,10 +2,14 @@
 from __future__ import annotations
 import asyncio
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from backend.config import TIMEFRAMES
+from backend.config import TIMEFRAMES, DELTA_ACCUM_BARS_BY_TF
 from backend.indicators.base import BaseIndicatorModule
+from backend.indicators.orderflow.cvd import CVD_HISTORY_BARS
+
+if TYPE_CHECKING:
+    from backend.binance.rest_client import BinanceRESTClient
 from backend.indicators.orderflow.delta import DeltaCalculator
 from backend.indicators.orderflow.cvd import CVDCalculator
 from backend.indicators.orderflow.imbalance import ImbalanceCalculator
@@ -66,11 +70,23 @@ class OrderFlowModule(BaseIndicatorModule):
             "level_rejection": {"type": "dict", "description": "Rechazo de precio en niveles clave"},
         }
 
-    async def initialize(self) -> None:
-        """No requiere inicialización async."""
+    async def initialize(self, rest_client: "BinanceRESTClient | None" = None) -> None:
+        """Inicializa el módulo y pre-carga historial de delta, CVD y absorción desde klines REST.
+
+        Args:
+            rest_client: Cliente REST de Binance. Si se provee, se hace seed
+                         histórico de DeltaCalculator, CVDCalculator y AbsorptionDetector
+                         para que estén disponibles desde el arranque.
+        """
         self.logger.info("OrderFlowModule inicializado")
         # Registrar indicadores iniciales vacíos
         self._update_all_realtime_indicators()
+
+        # Seed histórico si tenemos REST client
+        if rest_client is not None:
+            await self._seed_delta_from_klines(rest_client)
+            await self._seed_cvd_from_klines(rest_client)
+            await self._seed_absorption_from_klines(rest_client)
 
     async def initialize_for_backtest(self) -> None:
         """Inicialización para backtest — igual que initialize() pero sin logging de polling.
@@ -146,6 +162,31 @@ class OrderFlowModule(BaseIndicatorModule):
 
     async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
         """Al cerrar un periodo, calcular métricas finales."""
+        # Extraer datos pre-calculados del data dict ANTES de close_period
+        # (en backtest vectorizado, process_trade() nunca se llama, por lo que
+        # los sub-calculadores tienen datos vacíos. Hay que inyectar los valores
+        # reales antes de que close_period() registre sus entradas en el historial.)
+        precomputed_delta = data.get("delta", 0.0)
+        precomputed_buy = data.get("buy_volume", 0.0) or 0.0
+        precomputed_sell = data.get("sell_volume", 0.0) or 0.0
+
+        if getattr(self, "_backtest_vectorized", False) and precomputed_delta != 0.0:
+            # CVD: acumular delta de la barra antes de close_period
+            # para que el historial registre el valor correcto (no 0.0)
+            self.cvd._cvd[timeframe] += precomputed_delta
+            close_price = float(data.get("close") or data.get("vwap") or 0.0)
+            if close_price > 0:
+                self.cvd._current_price = close_price
+
+            # Absorption: inyectar volumen de la barra antes de close_period
+            # para que compute absorción con datos reales (no 0.0)
+            abs_buf = self.absorption._current[timeframe]
+            abs_buf["buy_vol"] = precomputed_buy
+            abs_buf["sell_vol"] = precomputed_sell
+            abs_buf["open"] = float(data.get("open") or close_price)
+            abs_buf["close"] = close_price
+            abs_buf["initialized"] = True
+
         # Cerrar todos los sub-calculadores
         delta_bar = self.delta.close_period(timeframe, period_start)
         self.cvd.close_period(timeframe, period_start)
@@ -155,13 +196,16 @@ class OrderFlowModule(BaseIndicatorModule):
         self.trapped.close_period(timeframe)
         self.footprint.close_period(timeframe, period_start)
 
-        # En modo backtest vectorizado, los valores de buy/sell vol vienen pre-calculados
-        # en el data dict (delta_bar tiene 0.0 porque process_trade() no se llamó).
-        # Corregir la última entrada del historial ANTES de llamar a _update_period_indicators()
-        # para que delta_accum_24bars_{tf} acumule deltas reales.
-        precomputed_delta = data.get("delta", 0.0)
-        precomputed_buy = data.get("buy_volume", 0.0) or 0.0
-        precomputed_sell = data.get("sell_volume", 0.0) or 0.0
+        # Guardar snapshots para percentiles — aggressive orders y sweep detector
+        # Solo para TFs que tienen historial de snapshots (5m, 15m, 1h)
+        if timeframe in ("5m", "15m", "1h"):
+            now_ts_s = self._last_trade_ts_s or None
+            self.aggressive.snapshot_rolling_window(timeframe, now_ts_s=now_ts_s)
+            self.sweep.snapshot_window(timeframe, now_ts_s=now_ts_s)
+            self.trapped.snapshot_window(timeframe, now_ts_s=now_ts_s)
+
+        # En modo backtest vectorizado, corregir delta_history con datos pre-calculados
+        # (delta.close_period() registró 0.0 porque process_trade() nunca se llamó)
         if precomputed_delta != 0.0 and self.delta._history[timeframe]:
             self.delta._history[timeframe][-1] = {
                 "timestamp": period_start,
@@ -217,6 +261,14 @@ class OrderFlowModule(BaseIndicatorModule):
     async def reset_daily(self) -> None:
         self.delta.reset_daily()
         self.cvd.reset_daily()
+
+    async def reset_weekly(self) -> None:
+        """Resetea indicadores de ciclo semanal (CVD 1h)."""
+        self.cvd.reset_weekly()
+
+    async def reset_quarterly(self) -> None:
+        """Resetea indicadores de ciclo largo (CVD 4h, 1D)."""
+        self.cvd.reset_quarterly()
 
     def _update_realtime_indicators(self) -> None:
         """Actualiza indicadores que cambian con cada trade."""
@@ -400,3 +452,154 @@ class OrderFlowModule(BaseIndicatorModule):
         self._set("level_rejection_type", None)
         self._set("level_rejection_watching", False)
         self._set("level_rejection_watch_type", None)
+
+    async def _seed_delta_from_klines(self, rest_client: "BinanceRESTClient") -> None:
+        """Pre-carga el historial del DeltaCalculator desde klines REST de Binance.
+
+        Binance klines format (aggTrades aggregados por intervalo):
+          k[0]  = open_time (ms)
+          k[4]  = close price
+          k[5]  = volume (base asset, BTC) — total
+          k[9]  = taker_buy_base_asset_volume — volumen comprador (takers)
+
+        El volumen vendedor = total - taker_buy. Esto da una aproximación
+        fiel al delta real porque los takers son los agresores del mercado.
+
+        Klines pedidas = ventana del TF + margen del 10% para asegurar cobertura.
+        Se excluye siempre la última kline (barra en formación).
+        """
+        # Mapeo: TF → (intervalo Binance, límite de klines a pedir)
+        # Pedimos ventana + 10% de margen para asegurar que el historial quede completo
+        tf_kline_map: dict[str, tuple[str, int]] = {
+            "5m":  ("5m",  min(1500, int(DELTA_ACCUM_BARS_BY_TF["5m"]  * 1.1) + 5)),
+            "15m": ("15m", min(1500, int(DELTA_ACCUM_BARS_BY_TF["15m"] * 1.1) + 5)),
+            "1h":  ("1h",  min(1500, int(DELTA_ACCUM_BARS_BY_TF["1h"]  * 1.1) + 5)),
+            "4h":  ("4h",  min(1500, int(DELTA_ACCUM_BARS_BY_TF["4h"]  * 1.1) + 5)),
+            "1D":  ("1d",  min(1500, int(DELTA_ACCUM_BARS_BY_TF["1D"]  * 1.1) + 5)),
+        }
+
+        for tf, (interval, limit) in tf_kline_map.items():
+            try:
+                raw = await rest_client.get_klines(interval=interval, limit=limit)
+                if not raw:
+                    self.logger.warning("Delta seed: sin klines para %s", tf)
+                    continue
+
+                klines = []
+                for k in raw[:-1]:  # Excluir la última (barra en formación)
+                    try:
+                        vol_total = float(k[5])
+                        buy_vol   = float(k[9])   # taker_buy_base_asset_volume
+                        klines.append({
+                            "timestamp": float(k[0]) / 1000.0,
+                            "volume": vol_total,
+                            "taker_buy_base_vol": buy_vol,
+                        })
+                    except (IndexError, ValueError, TypeError):
+                        continue
+
+                if klines:
+                    self.delta.seed_from_klines(tf, klines)
+                    # Publicar indicadores iniciales con el historial recién cargado
+                    delta_indicators = self.delta.get_all_indicators(tf)
+                    for k_name, v in delta_indicators.items():
+                        self._set(k_name, v, timeframe=tf)
+
+                    self.logger.info(
+                        "Delta seed %s: %d barras (ventana=%d, horizonte=%s)",
+                        tf, len(klines),
+                        DELTA_ACCUM_BARS_BY_TF[tf],
+                        delta_indicators.get(f"delta_accum_horizon_{tf}", "?"),
+                    )
+
+            except Exception as exc:
+                self.logger.warning("Error en delta seed para %s: %s", tf, exc)
+
+    async def _seed_cvd_from_klines(self, rest_client: "BinanceRESTClient") -> None:
+        """Pre-carga CVD e historial desde klines REST."""
+        tf_kline_map = {
+            "5m":  ("5m",  min(1500, CVD_HISTORY_BARS["5m"]  + 10)),
+            "15m": ("15m", min(1500, CVD_HISTORY_BARS["15m"] + 10)),
+            "1h":  ("1h",  min(1500, CVD_HISTORY_BARS["1h"]  + 10)),
+            "4h":  ("4h",  min(1500, CVD_HISTORY_BARS["4h"]  + 10)),
+            "1D":  ("1d",  min(1500, CVD_HISTORY_BARS["1D"]  + 10)),
+        }
+
+        for tf, (interval, limit) in tf_kline_map.items():
+            try:
+                raw = await rest_client.get_klines(interval=interval, limit=limit)
+                if not raw:
+                    self.logger.warning("CVD seed: sin klines para %s", tf)
+                    continue
+
+                klines = []
+                for k in raw[:-1]:  # Excluir última (barra en formación)
+                    try:
+                        klines.append({
+                            "timestamp": float(k[0]) / 1000.0,
+                            "volume": float(k[5]),
+                            "taker_buy_base_vol": float(k[9]),
+                            "close": float(k[4]),
+                        })
+                    except (IndexError, ValueError, TypeError):
+                        continue
+
+                if klines:
+                    self.cvd.seed_from_klines(tf, klines)
+                    # Publicar indicadores iniciales
+                    cvd_indicators = self.cvd.get_all_indicators(tf)
+                    for k_name, v in cvd_indicators.items():
+                        self._set(k_name, v, timeframe=tf)
+
+                    self.logger.info(
+                        "CVD seed %s: %d barras (CVD actual=%.1f)",
+                        tf, len(klines), self.cvd._cvd[tf],
+                    )
+
+            except Exception as exc:
+                self.logger.warning("Error en CVD seed para %s: %s", tf, exc)
+
+    async def _seed_absorption_from_klines(self, rest_client: "BinanceRESTClient") -> None:
+        """Pre-carga historial de absorción desde klines REST."""
+        tf_kline_map = {
+            "5m":  ("5m",  min(1500, CVD_HISTORY_BARS["5m"]  + 10)),
+            "15m": ("15m", min(1500, CVD_HISTORY_BARS["15m"] + 10)),
+            "1h":  ("1h",  min(1500, CVD_HISTORY_BARS["1h"]  + 10)),
+            "4h":  ("4h",  min(1500, CVD_HISTORY_BARS["4h"]  + 10)),
+            "1D":  ("1d",  min(1500, CVD_HISTORY_BARS["1D"]  + 10)),
+        }
+
+        for tf, (interval, limit) in tf_kline_map.items():
+            try:
+                raw = await rest_client.get_klines(interval=interval, limit=limit)
+                if not raw:
+                    self.logger.warning("Absorption seed: sin klines para %s", tf)
+                    continue
+
+                klines = []
+                for k in raw[:-1]:
+                    try:
+                        klines.append({
+                            "timestamp": float(k[0]) / 1000.0,
+                            "volume": float(k[5]),
+                            "taker_buy_base_vol": float(k[9]),
+                            "open": float(k[1]),
+                            "close": float(k[4]),
+                        })
+                    except (IndexError, ValueError, TypeError):
+                        continue
+
+                if klines:
+                    self.absorption.seed_from_klines(tf, klines)
+                    # Publicar indicadores iniciales con el historial recién cargado
+                    abs_indicators = self.absorption.get_all_indicators(tf)
+                    for k_name, v in abs_indicators.items():
+                        self._set(k_name, v, timeframe=tf)
+
+                    self.logger.info(
+                        "Absorption seed %s: %d barras (historial listo para Z-score)",
+                        tf, len(klines),
+                    )
+
+            except Exception as exc:
+                self.logger.warning("Error en absorption seed para %s: %s", tf, exc)

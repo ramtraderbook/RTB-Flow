@@ -1380,18 +1380,39 @@ Trade siguiente: precio=70510, cantidad=0.8 BTC, is_buyer_maker=True
 delta_5m += (2.5 - 0.8) = +1.7 BTC
 ```
 
+#### Ventana de Acumulación por TF (DELTA_ACCUM_BARS_BY_TF)
+
+La ventana de acumulación ya **no es fija en 24 barras** para todos los timeframes.
+Cada TF tiene su propia ventana calibrada al horizonte operativo real:
+
+| TF | Barras | Horizonte | Rol | Justificación |
+|----|--------|-----------|-----|---------------|
+| 5m | 96 | ≈ 8h | Scalping | Cubre una sesión completa (Asia+Europa o Europa+NY). 24 barras = 2h era demasiado corto para leer el sesgo de sesión en scalping. |
+| 15m | 64 | ≈ 16h | Intradía | Día completo con 2 sesiones. Permite leer el flujo de apertura, desarrollo y cierre. |
+| 1h | 24 | ≈ 1d | Intradía | Un día operativo completo. Sesgo intradía sólido sin volverse macro. |
+| 4h | 42 | ≈ 7d | Contexto/IA | Semana completa de swings. Usado como filtro de posiciones y por el AI Analysis Engine. |
+| 1D | 30 | ≈ 1m | Macro/IA | Ciclo mensual completo. Exclusivo para el AI Analysis Engine (mediano plazo). |
+
+**Seed histórico al arrancar:** `OrderFlowModule.initialize()` descarga klines REST de Binance
+y pre-carga el `DeltaCalculator` para que los acumulados estén disponibles desde el primer minuto.
+Usa `taker_buy_base_asset_volume` (índice 9) como volumen comprador y `total - taker_buy` como vendedor.
+
 #### Indicadores que Produce
 
 | Indicador | Descripción |
 |-----------|-------------|
 | `delta_{tf}` | Delta de la barra cerrada |
 | `delta_current_{tf}` | Delta parcial de la barra en curso |
-| `delta_buy_volume_{tf}` | Volumen comprador total |
-| `delta_sell_volume_{tf}` | Volumen vendedor total |
-| `delta_ratio_{tf}` | Ratio buy/sell (0-1, donde 0.5 = equilibrado) |
+| `delta_buy_volume_{tf}` | Volumen comprador de la última barra cerrada |
+| `delta_sell_volume_{tf}` | Volumen vendedor de la última barra cerrada |
+| `delta_ratio_{tf}` | Ratio buy/sell barra cerrada |
 | `delta_dominance_{tf}` | "BUYERS"/"SELLERS"/"NEUTRAL" |
-| `delta_accum_24bars_{tf}` | Suma de deltas de últimas 24 barras |
-| `delta_ratio_24bars_{tf}` | Ratio delta acum / vol total 24 barras |
+| `delta_strength_{tf}` | Fuerza del delta en % del volumen total |
+| `delta_accum_24bars_{tf}` | Suma de deltas de la ventana del TF (nombre legacy) |
+| `delta_accum_24bars_{tf}_n` | Nº real de barras en el historial |
+| `delta_ratio_24bars_{tf}` | Ratio delta acum / vol total de la ventana |
+| `delta_accum_window_{tf}` | Ventana configurada (barras) |
+| `delta_accum_horizon_{tf}` | Label legible del horizonte ("8h", "16h", "1d", "7d", "1m") |
 
 #### Ejemplo Completo
 
@@ -1422,15 +1443,22 @@ Barra anterior (cerrada):
   buy_volume_5m = 212.5 BTC
   sell_volume_5m = 145.2 BTC
 
-Acumulado 24 barras 5m (120 min = 2h):
-  delta_accum_24bars_5m = +1,234.5 BTC
-  volume_total_24bars_5m = 3,456.7 BTC
+Acumulado ventana 5m (96 barras ≈ 8h — sesión completa):
+  delta_accum_24bars_5m = +1,234.5 BTC      ← clave legacy, ventana real = 96 barras
+  delta_accum_24bars_5m_n = 96              ← historial lleno (arranque con seed)
+  volume_total_ventana_5m = 3,456.7 BTC
   delta_ratio_24bars_5m = 1,234.5 / 3,456.7 = 0.357
+
+  delta_accum_window_5m = 96
+  delta_accum_horizon_5m = "8h"
+
 ```
 
-**Interpretación:** El delta actual de +143.4 BTC con ratio 0.63 indica presión compradora fuerte en esta barra de 5 minutos. El ratio 24 barras de 0.357 muestra que en las últimas 2 horas los compradores han dominado ligeramente.
+**Interpretación:** El delta actual de +143.4 BTC con ratio 0.63 indica presión compradora fuerte en esta barra de 5 minutos. El ratio de ventana 0.357 muestra que en las últimas **8 horas** (sesión completa) los compradores han dominado ligeramente — sesgo de sesión alcista confirmado para scalping.
 
 ### 3.2 CVDCalculator — Cumulative Volume Delta
+
+**Archivo:** `backend/indicators/orderflow/cvd.py`
 
 #### Concepto
 
@@ -1440,29 +1468,204 @@ El **CVD (Cumulative Volume Delta)** acumula el delta de cada trade continuament
 CVD = Σ(delta_de_cada_trade) = Σ(buy_volume - sell_volume)
 ```
 
-A diferencia del delta por barra (que se reinicia en cada vela), el CVD es continuo.
+A diferencia del delta por barra (que se reinicia en cada vela), el CVD es continuo. Cada trade que llega del stream `aggTrade` se procesa así:
 
-#### Detección de Divergencia
+```python
+# Si el buyer es el maker (seller agresivo que "hit" el bid):
+delta = -qty
 
-El CVD también detecta **divergencias** entre el flujo de volumen y el precio:
+# Si el seller es el maker (buyer agresivo que "hit" el ask):
+delta = +qty
 
-| Tipo | Condición | Señal |
-|------|-----------|-------|
-| **Divergencia Alcista** | Precio hace lower low pero CVD hace higher low | CVD diverge del precio al alza |
-| **Divergencia Bajista** | Precio hace higher high pero CVD hace lower high | CVD diverge del precio a la baja |
+# El delta se acumula en TODOS los timeframes simultáneamente:
+self._cvd[tf] += delta  # para cada tf en [5m, 15m, 1h, 4h, 1D]
+```
 
-#### Indicadores que Produce
+#### Horizonte de Acumulación — Histórico Variable por Timeframe
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `cvd_{tf}` | Valor actual del CVD |
-| `cvd_change_{tf}` | Cambio entre barras |
-| `cvd_direction_{tf}` | "RISING"/"FALLING"/"FLAT" |
-| `cvd_divergence_{tf}` | "BULLISH"/"BEARISH"/None |
-| `cvd_divergence_{tf}_bars_ago` | Cuántas barras atrás ocurrió la divergencia |
-| `cvd_divergence_{tf}_strength` | "STRONG" (≤2 barras) o "WEAK" |
+El CVD almacena un historial de barras cerradas por timeframe. La cantidad de barras NO es fija — varía según el horizonte operativo del timeframe. Este mapa es **unificado** con `DELTA_ACCUM_BARS_BY_TF` para que el contexto sea consistente entre todos los indicadores acumulativos:
 
-#### Ejemplo Completo
+```python
+CVD_HISTORY_BARS = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+```
+
+| Timeframe | Barras almacenadas | Horizonte real | Rol |
+|-----------|-------------------|----------------|-----|
+| 5m | 96 barras | ≈ 8 horas | Scalping (sesión completa Asia+EU o EU+US) |
+| 15m | 64 barras | ≈ 16 horas | Intradía (día operativo completo) |
+| 1h | 24 barras | ≈ 1 día | Intradía-L (un día de contexto) |
+| 4h | 42 barras | ≈ 7 días | Contexto (semana completa de swings) |
+| 1D | 30 barras | ≈ 1 mes | Macro (ciclo mensual) |
+
+**¿Qué se almacena en cada entrada del historial?**
+
+```python
+{
+    "timestamp": period_start,   # inicio de la barra (ms)
+    "cvd_value": self._cvd[tf],  # CVD acumulado al CIERRE de la barra
+    "price": self._current_price  # precio actual en ese momento
+}
+```
+
+El historial es un `deque(maxlen=N)` — cuando se llena, descarta la más antigua automáticamente (FIFO).
+
+**Regla de diseño:** Al crear un nuevo indicador acumulativo, reutilizar este mapa de barras. Solo desviarse si la lógica del indicador lo requiere explícitamente (documentar el porqué).
+
+#### Reset Selectivo por Timeframe
+
+El CVD **NO** resetea todos los timeframes juros a medianoche. Cada timeframe tiene su propio ciclo de acumulación alineado con su horizonte operativo:
+
+| Tipo de reset | Frecuencia | Cuándo | Timeframes que resetea | Valor después |
+|---------------|-----------|--------|----------------------|---------------|
+| **Diario** | Cada medianoche UTC | 00:00 UTC todos los días | 5m, 15m | 0.0 |
+| **Semanal** | Cada lunes | 00:00 UTC lunes | 1h | 0.0 |
+| **Trimestral** | Cada 3 meses | 00:00 UTC 1 Ene, 1 Abr, 1 Jul, 1 Oct | 4h, 1D | 0.0 |
+
+**Cadena de llamadas:**
+
+```
+main._daily_reset_utc() [cada medianoche UTC]
+  │
+  ├── IndicatorRegistry.reset_daily()
+  │     └── OrderFlowModule.reset_daily()
+  │           ├── DeltaCalculator.reset_daily()
+  │           └── CVDCalculator.reset_daily()      ← resetea 5m, 15m
+  │
+  ├── [si es lunes] IndicatorRegistry.reset_weekly()
+  │     └── OrderFlowModule.reset_weekly()
+  │           └── CVDCalculator.reset_weekly()      ← resetea 1h
+  │
+  └── [si es trimestre nuevo] IndicatorRegistry.reset_quarterly()
+        └── OrderFlowModule.reset_quarterly()
+              └── CVDCalculator.reset_quarterly()   ← resetea 4h, 1D
+```
+
+**Nota sobre el historial:** El reset pone `_cvd[tf] = 0.0` pero NO borra el historial (`_history`). Esto permite que la detección de divergencia y dirección sigan funcionando porque usan las últimas 10/3 barras del historial, que no fueron afectadas por el reset.
+
+**Nota sobre el CVD de 1D:** Antes de esta corrección, el 1D CVD se reseteaba diariamente, lo que significaba que acumulaba solo ~24h — idéntico al 5m. Ahora acumula ~1 mes antes de resetear, dándole contexto real de horizonte macro.
+
+#### Detección de Divergencia — Algoritmo Completo
+
+El CVD detecta **divergencias** entre el flujo de volumen acumulado y el precio. Una divergencia ocurre cuando el precio y el CVD se mueven en direcciones opuestas en puntos de inflexión locales.
+
+**Requisitos mínimos:** 10 barras de historial. Si hay menos, retorna `None`.
+
+**Algoritmo:**
+
+```python
+def check_divergence(timeframe):
+    bars = list(self._history[timeframe])
+    if len(bars) < 10:
+        return {"divergence": None, "bars_ago": 0, "strength": None}
+
+    # 1. Tomar las últimas 10 barras
+    last_10 = bars[-10:]
+    prices = [b["price"] for b in last_10]
+    cvds = [b["cvd_value"] for b in last_10]
+
+    # 2. Buscar mínimos locales (un punto más bajo que sus vecinos)
+    min_indices = [i for i in range(1, len(prices)-1)
+                   if prices[i] < prices[i-1] and prices[i] < prices[i+1]]
+
+    # 3. Buscar máximos locales (un punto más alto que sus vecinos)
+    max_indices = [i for i in range(1, len(prices)-1)
+                   if prices[i] > prices[i-1] and prices[i] > prices[i+1]]
+
+    # 4. Divergencia Alcista: precio hace Lower Low pero CVD hace Higher Low
+    if len(min_indices) >= 2:
+        i1, i2 = min_indices[-2], min_indices[-1]
+        if prices[i2] < prices[i1] and cvds[i2] > cvds[i1]:
+            divergence = "BULLISH"
+            bars_ago = len(last_10) - 1 - i2
+
+    # 5. Divergencia Bajista: precio hace Higher High pero CVD hace Lower High
+    if len(max_indices) >= 2 and divergence is None:
+        i1, i2 = max_indices[-2], max_indices[-1]
+        if prices[i2] > prices[i1] and cvds[i2] < cvds[i1]:
+            divergence = "BEARISH"
+            bars_ago = len(last_10) - 1 - i2
+```
+
+**Visualmente:**
+
+```
+Divergencia Bajista:
+  Precio:  HH ─────────── HH  (higher high)    ↗ precio sube
+  CVD:     LH ─────────── LH  (lower high)     ↘ CVD baja
+                    ↑
+            La presión compradora se está agotando
+            aunque el precio siga subiendo
+
+Divergencia Alcista:
+  Precio:  LL ─────────── LL  (lower low)      ↘ precio baja
+  CVD:     HL ─────────── HL  (higher low)     ↗ CVD sube
+                    ↑
+            La presión vendedora se está agotando
+            aunque el precio siga bajando
+```
+
+#### Fuerza de la Divergencia (Strength)
+
+Después de detectar la divergencia, se clasifica su fuerza según la antigüedad:
+
+```python
+strength = "STRONG" if bars_ago <= 2 else "WEAK"
+```
+
+| Fuerza | Condición | Interpretación |
+|--------|-----------|----------------|
+| **STRONG** | Divergencia detectada en las últimas 2 barras | La divergencia es "fresca" — el mercado aún no la ha resuelto. Alta probabilidad de continuación/reversión según el tipo |
+| **WEAK** | Divergencia tiene 3+ barras de antigüedad | La divergencia puede ya haber sido resuelta por el mercado. Menos confiable como señal aislada |
+
+**Lógica detrás del umbral de 2 barras:** Una divergencia reciente (últimas 2 barras) tiene más relevancia porque el mercado aún no ha tenido tiempo de invalidarla. En timeframes cortos (5m), 2 barras = 10 minutos. En timeframes largos (4h), 2 barras = 8 horas. El umbral es el mismo número de barras, pero el horizonte temporal se adapta al timeframe.
+
+**Limitación conocida:** El umbral de 2 barras es un punto de partida conservador, no un valor optimizado por backtest. Es candidato a parametrización en el Paso 6 (Análisis de Sensibilidad).
+
+#### Cálculo de Dirección (Direction)
+
+Compara el CVD actual vs el CVD de hace 2 barras:
+
+```python
+def get_direction(timeframe):
+    bars = list(self._history[timeframe])[-3:]  # últimas 3 barras
+    if len(bars) < 2:
+        return "FLAT"
+
+    if bars[-1]["cvd_value"] > bars[0]["cvd_value"] * 1.001:
+        return "RISING"    # CVD subió > 0.1% en 2 barras
+    elif bars[-1]["cvd_value"] < bars[0]["cvd_value"] * 0.999:
+        return "FALLING"   # CVD bajó > 0.1% en 2 barras
+    else:
+        return "FLAT"      # cambio < 0.1%, sin tendencia clara
+```
+
+| Dirección | Umbral | Significado |
+|-----------|--------|-------------|
+| **RISING** | CVD actual > CVD_2barras × 1.001 | Flujo comprador dominante |
+| **FALLING** | CVD actual < CVD_2barras × 0.999 | Flujo vendedor dominante |
+| **FLAT** | Dentro del ±0.1% | Sin dirección clara |
+
+#### Cálculo de Cambio Bar-to-Bar (`cvd_change_{tf}`)
+
+```python
+if len(hist) >= 2:
+    change = hist[-1]["cvd_value"] - hist[-2]["cvd_value"]
+```
+
+Es la **diferencia entre el cierre de la última barra y la penúltima**. Representa cuánto se movió el flujo acumulado en la última barra completada.
+
+#### Indicadores que Produce (6 × 5 timeframes = 30 indicadores)
+
+| Indicador | Tipo | Timeframes | Descripción |
+|-----------|------|------------|-------------|
+| `cvd_{tf}` | float | 5m, 15m, 1h, 4h, 1D | Valor actual del CVD acumulado (positivo = comprador, negativo = vendedor) |
+| `cvd_change_{tf}` | float | 5m, 15m, 1h, 4h, 1D | Cambio de CVD entre la última barra cerrada y la penúltima |
+| `cvd_direction_{tf}` | str | 5m, 15m, 1h, 4h, 1D | Tendencia: "RISING", "FALLING" o "FLAT" |
+| `cvd_divergence_{tf}` | str/None | 5m, 15m, 1h, 4h, 1D | Tipo de divergencia: "BULLISH", "BEARISH" o None |
+| `cvd_divergence_{tf}_bars_ago` | int | 5m, 15m, 1h, 4h, 1D | Cuántas barras atrás se detectó la divergencia |
+| `cvd_divergence_{tf}_strength` | str/None | 5m, 15m, 1h, 4h, 1D | Fuerza: "STRONG" (≤2 barras) o "WEAK" (>2 barras) |
+
+#### Ejemplo Completo — Divergencia Bajista en 5m
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
@@ -1499,384 +1702,1431 @@ Análisis de divergencia:
 
   → DIVERGENCIA BAJISTA detectada!
   → cvd_divergence_5m = "BEARISH"
-  → cvd_divergence_5m_bars_ago = 4 (hace 4 barras)
-  → cvd_divergence_5m_strength = "STRONG" (≤2 barras desde el inicio)
+  → cvd_divergence_5m_bars_ago = 1 (última barra)
+  → cvd_divergence_5m_strength = "STRONG" (≤2 barras)
+
+Indicadores completos de la barra:
+  cvd_5m = +520.0                    (CVD actual)
+  cvd_change_5m = +30.0              (última barra cerró +30 vs la anterior)
+  cvd_direction_5m = "FALLING"       (520 < 510 × 1.001? No, pero 520 < 590 × 0.999 → FALLING desde barra 5)
+  cvd_divergence_5m = "BEARISH"
+  cvd_divergence_5m_bars_ago = 1
+  cvd_divergence_5m_strength = "STRONG"
 ```
 
-**Interpretación:** El CVD está divergiendo negativamente del precio. El precio está haciendo higher lows (más alto) pero el flujo de volumen está haciendo lower lows (menos volumen comprador). Esto advierte que la presión compradora está debilitándose aunque el precio suba — **señal bearish**.
+**Interpretación:** El CVD está divergiendo negativamente del precio. El precio está haciendo higher lows (más alto) pero el flujo de volumen está haciendo lower lows (menos volumen comprador). Esto advierte que la presión compradora está debilitándose aunque el precio suba — **señal bearish**. La divergencia es STRONG porque se detectó en la última barra (1 barra de antigüedad).
+
+#### Ejemplo Completo — CVD Positivo sin Divergencia
+
+```
+Timestamp: 2026-03-26 10:15:00 UTC
+Timeframe: 1h
+
+  cvd_1h = +2,450.0          (flujo comprador neto fuerte)
+  cvd_change_1h = +180.0     (última hora: +180 BTC de flujo comprador)
+  cvd_direction_1h = "RISING"
+  cvd_divergence_1h = None   (sin divergencia — precio y CVD suben juntos)
+  cvd_divergence_1h_bars_ago = 0
+  cvd_divergence_1h_strength = None
+```
+
+**Interpretación:** CVD positivo y subiendo con el precio = mercado sano, compradores dominantes. Sin divergencia = el movimiento tiene respaldo real de volumen. Operar a favor del flujo.
+
+#### Cómo se Usa en el Motor de Señales
+
+1. **Filtro de dirección:** `cvd_direction_5m = "RISING"` como condición opcional para estrategias long
+2. **Divergencia como señal de alerta:** `cvd_divergence_15m = "BEARISH"` + `cvd_divergence_15m_strength = "STRONG"` = evitar longs o buscar shorts
+3. **Contexto de flujo:** `cvd_4h > 0` = flujo comprador acumulado de la semana → sesgo alcista macro
+4. **En YAML:** module "orderflow", indicator "cvd", timeframe "5m"/"15m"/"1h"/"4h"/"1D"
+
+#### Dependencias y Uso Interno
+
+- **MarketModeClassifier** usa `cvd_divergence_4h` para detectar transiciones de mercado (divergencia = posible cambio de régimen)
+- **AI Analysis Engine** recolecta `cvd_1h`, `cvd_4h`, `cvd_direction_1h`, `cvd_divergence_1h`, `cvd_divergence_4h` para prompts de análisis macro
+- **Frontend** muestra CVD table con: CVD, Delta, Cambio, Dirección (badge), Divergencia (badge con fuerza)
 
 ### 3.3 AbsorptionDetector — Detección de Absorción
+
+**Archivo:** `backend/indicators/orderflow/absorption.py`
 
 #### Concepto
 
 La **absorción** ocurre cuando hay un flujo de volumen agresivo significativo pero el precio **no se mueve** en la dirección esperada. Esto indica que hay participantes grandes (generalmente institucionales) absorbiendo el volumen sin mover el precio:
 
 ```
-Absorción Vendedora:
-  - Delta muy negativo (mucha venta agresiva)
-  - Pero el precio NO baja (los sellers están siendo absorbidos)
+Absorción Vendedora (bearish absorption):
+  - Delta fuertemente positivo (mucha compra agresiva → buyers hitting the ask)
+  - Pero el precio NO sube significativamente
+  → Los compradores agresivos están siendo ABSORBIDOS por vendedores pasivos
+  → Alguien grande está distribuyendo silenciosamente
+  → Señal BEARISH (posible techo)
 
-Absorción Compradora:
-  - Delta muy positivo (mucha compra agresiva)
-  - Pero el precio NO sube (los buyers están siendo absorbidos)
+Absorción Compradora (bullish absorption):
+  - Delta fuertemente negativo (mucha venta agresiva → sellers hitting the bid)
+  - Pero el precio NO baja significativamente
+  → Los vendedores agresivos están siendo ABSORBIDOS por compradores pasivos
+  → Alguien grande está acumulando silenciosamente
+  → Señal BULLISH (posible fondo)
 ```
 
-#### Cálculo
+#### Threshold — Algoritmo Percentil (v3)
 
+**Historial de versiones del threshold:**
+
+| Versión | Algoritmo | Problema |
+|---------|-----------|---------|
+| v1 | `max(avg × 1.5, total × 0.1)` | No adaptativo — falsos positivos en quieto, falsos negativos en volátil |
+| v2 | Z-score ≥ 1.5 | Asume distribución normal. En BTC: stddev ≈ avg → threshold inalcanzable |
+| **v3** | **Percentil ≥ 75** | **Rank-based, sin asunciones de distribución — funciona en cualquier régimen** |
+
+**¿Por qué Z-score falló en la práctica?**
+
+BTC tiene una distribución de delta **heavy-tailed** (cola larga). Con datos reales de 5m:
 ```
-Absorción Venta = delta > threshold AND price_change_pct ≤ 0
-Absorción Compra = delta < -threshold AND price_change_pct ≥ 0
-
-threshold = max(avg_abs_delta × 1.5, total_vol × 0.10)
+avg |delta| = 204 BTC,  stddev = 222 BTC  (stddev ≈ avg!)
+→ Para z>=1.5: delta debe superar 204 + 1.5×222 = 537 BTC
+→ Solo el 0.5% de barras lo logran → el indicador nunca dispara
 ```
 
-El threshold se calcula dinámicamente basado en:
-1. El delta absoluto promedio del lookback × 1.5
-2. O el 10% del volumen total
+El Z-score falla porque asume distribución normal (campana de Gauss), pero el delta de BTC tiene una distribución asimétrica con spikes extremos que inflan el stddev.
+
+**Solución v3 — Percentil Rank-Based:**
+
+```python
+def _percentile_rank(value: float, history: list[float]) -> float:
+    """Cuenta qué porcentaje del historial es menor al valor actual."""
+    count_below = sum(1 for h in history if h < value)
+    return count_below / len(history) * 100.0
+
+# Absorción: delta en el cuartil superior del historial
+abs_deltas = [abs(b["delta"]) for b in hist[-20:]]
+percentile = _percentile_rank(abs(delta), abs_deltas)
+
+absorption_sell = (percentile >= 75) and (delta > 0) and (price_change_pct <= max_price_pct)
+absorption_buy  = (percentile >= 75) and (delta < 0) and (price_change_pct >= -max_price_pct)
+```
+
+**¿Por qué percentil es superior para este caso?**
+
+| Propiedad | Z-score | Percentil |
+|-----------|---------|-----------|
+| Asume distribución normal | ✅ Sí (problema con BTC) | ❌ No — rank-based |
+| Robusto contra outliers | ❌ Un spike infla stddev | ✅ Un outlier no afecta el resto |
+| Adaptativo a volatilidad alta | ❌ Threshold se vuelve inalcanzable | ✅ Siempre el top 25% |
+| Adaptativo a volatilidad baja | ✅ Sí | ✅ Siempre el top 25% |
+| Frecuencia de detección | Variable (puede ser 0%) | Estable (~25% candidatos) |
+
+**Umbrales:**
+
+| Constant | Valor | Significado |
+|----------|-------|-------------|
+| `ABSORPTION_PERCENTILE_MIN` | 75 | Top 25% del historial → señal básica |
+| `ABSORPTION_PERCENTILE_STRONG` | 90 | Top 10% del historial → señal fuerte |
+
+**Adaptación a cualquier régimen de mercado:**
+
+| Régimen | avg |delta| | Para P75 se necesita | ¿Alcanzable? |
+|---------|------------|---------------------|-------------|
+| Mercado quieto | 5 BTC | ~8 BTC | ✅ Siempre el top 25% |
+| Mercado normal | 50 BTC | ~75 BTC | ✅ Siempre el top 25% |
+| Mercado volátil | 200 BTC | ~280 BTC | ✅ Siempre el top 25% |
+| Mercado extremo | 500 BTC | ~700 BTC | ✅ Siempre el top 25% |
+
+**Indicador en frontend:** La columna `Pct` muestra el percentil de la última barra:
+- `P90+` 🔴 — señal fuerte, top 10%
+- `P75-P89` 🟡 — señal básica, top 25%
+- `P50-P74` ⚪ — mitad superior, normal
+- `< P50` ⬛ — sin interés
+
+#### Tolerancia de Precio por Timeframe
+
+El precio NO tiene que quedarse exactamente igual — se permite un movimiento proporcional al horizonte del timeframe. La tolerancia está **calibrada contra el movimiento promedio real de BTCUSDT** por timeframe:
+
+| Timeframe | Tolerancia máxima | Mov. promedio típico | Ejemplo a $70,000 | Lógica |
+|-----------|-------------------|---------------------|-------------------|--------|
+| 5m | ±0.08% | ±0.04% | ±$56 | 2× el promedio del TF |
+| 15m | ±0.12% | ±0.08% | ±$84 | ~1.5× el promedio |
+| 1h | ±0.20% | ±0.18% | ±$140 | ~1× el promedio |
+| 4h | ±0.40% | ±0.45% | ±$280 | ~1× el promedio |
+| 1D | ±0.80% | ±1.20% | ±$560 | ~0.7× el promedio |
+
+**Lógica de calibración:** La absorción ocurre cuando el precio se mueve **menos** de lo esperado para ese timeframe, dado el volumen agresivo que llegó.
+
+**Frecuencia esperada de detección:** Con percentil ≥ 75 y tolerancia calibrada, ~10-15% de las barras presentan absorción confirmada — frecuencia realista y consistente en cualquier régimen de mercado.
+
+#### Lookback Unificado
+
+El historial de barras usa el mismo mapa que Delta y CVD para consistencia de horizonte:
+
+| Timeframe | Barras almacenadas | Horizonte |
+|-----------|-------------------|-----------|
+| 5m | 96 barras | ≈ 8 horas |
+| 15m | 64 barras | ≈ 16 horas |
+| 1h | 24 barras | ≈ 1 día |
+| 4h | 42 barras | ≈ 7 días |
+| 1D | 30 barras | ≈ 1 mes |
+
+El Z-score se calcula sobre las últimas 20 barras del historial (dentro del deque del TF).
 
 #### Cluster de Absorción
 
-Un **cluster** es cuando hay ≥2 huellas de absorción en las últimas 5 barras. Un cluster es una señal más fuerte que una absorción individual.
+Un **cluster** es cuando hay ≥2 barras **consecutivas** de absorción desde la barra más reciente. No es suficiente tener 2 absorciones dispersas en una ventana — deben ser una racha ininterrumpida. Esto distingue acumulación/distribución institucional activa de eventos aislados sin relación.
 
-#### Indicadores que Produce
+**Por qué exige consecutividad:**
+- Una absorción en barra 1 y otra en barra 4 (con 2 barras normales en medio) pueden ser eventos completamente independientes
+- Dos absorciones consecutivas indican que el mismo participante grande está construyendo posición activamente
+- Tres o más = alta confianza de actividad institucional sostenida
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `absorption_buy_{tf}` | Booleano: absorción compradora activa |
-| `absorption_sell_{tf}` | Booleano: absorción vendedora activa |
-| `absorption_buy_cluster_{tf}` | Señal P1: cluster de absorciones compradoras |
-| `absorption_sell_cluster_{tf}` | Señal P1: cluster de absorciones vendedoras |
-| `absorption_buy_count_{tf}` | Conteo de absorciones comprador en TF |
-| `absorption_sell_count_{tf}` | Conteo de absorciones vendedoras en TF |
+**Lookback por timeframe** (proporcional al horizonte, no hardcoded):
 
-#### Ejemplo Completo
+| Timeframe | Lookback del cluster | Horizonte |
+|-----------|---------------------|-----------|
+| 5m | 5 barras | 25 min |
+| 15m | 5 barras | 75 min |
+| 1h | 3 barras | 3 horas |
+| 4h | 3 barras | 12 horas |
+| 1D | 3 barras | 3 días |
+
+**Strength relativo al Z-score:** La fuerza del cluster ya no se mide por el delta promedio, sino por el **Z-score promedio** de las barras del cluster. Esto indica cuánto superó cada barra el umbral de significancia:
+
+| Z-score promedio | Fuerza | Interpretación |
+|------------------|--------|----------------|
+| ≥ 2.5 | Muy fuerte | Absorción extrema, alta confianza |
+| 1.5 - 2.5 | Fuerte | Absorción significativa |
+| < 1.5 | Débil | No debería ocurrir (umbral mínimo es 1.5) |
+
+```python
+def detect_cluster(self, timeframe: str) -> dict:
+    lookback = ABSORPTION_CLUSTER_LOOKBACK.get(timeframe, 5)
+    hist = list(self._history[timeframe])[-lookback:]
+
+    # Contar racha consecutiva desde la barra más reciente
+    buy_streak = 0
+    for bar in reversed(hist):
+        if bar.get("absorption_buy"):
+            buy_streak += 1
+        else:
+            break
+
+    sell_streak = 0
+    for bar in reversed(hist):
+        if bar.get("absorption_sell"):
+            sell_streak += 1
+        else:
+            break
+
+    # Cluster = racha consecutiva ≥ 2
+    buy_cluster = buy_streak >= 2
+    sell_cluster = sell_streak >= 2
+
+    # Strength = Z-score promedio de las barras del cluster
+    buy_zscores = [b.get("z_score", 0) for b in reversed(hist)[:buy_streak] if b.get("z_score")]
+    sell_zscores = [b.get("z_score", 0) for b in reversed(hist)[:sell_streak] if b.get("z_score")]
+    buy_strength = sum(buy_zscores) / len(buy_zscores) if buy_zscores else 0.0
+    sell_strength = sum(sell_zscores) / len(sell_zscores) if sell_zscores else 0.0
+
+    return {
+        "buy_cluster": buy_cluster,     # bool: racha ≥ 2
+        "sell_cluster": sell_cluster,    # bool: racha ≥ 2
+        "buy_streak": buy_streak,        # int: barras consecutivas
+        "sell_streak": sell_streak,      # int: barras consecutivas
+        "buy_count": total_buy_in_lookback,
+        "sell_count": total_sell_in_lookback,
+        "buy_strength": round(buy_strength, 2),   # Z-score promedio
+        "sell_strength": round(sell_strength, 2),
+    }
+```
+
+#### Indicadores que Produce (12 por TF = 60 totales)
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `absorption_buy_{tf}` | bool | Absorción compradora en la última barra cerrada |
+| `absorption_sell_{tf}` | bool | Absorción vendedora en la última barra cerrada |
+| `absorption_buy_cluster_{tf}` | bool | ≥2 absorciones compradoras **consecutivas** (señal P1) |
+| `absorption_sell_cluster_{tf}` | bool | ≥2 absorciones vendedoras **consecutivas** (señal P1) |
+| `absorption_buy_streak_{tf}` | int | Rachas consecutivas de absorción compradora desde la barra actual |
+| `absorption_sell_streak_{tf}` | int | Rachas consecutivas de absorción vendedora desde la barra actual |
+| `absorption_buy_count_{tf}` | int | Conteo total de absorciones compradoras en lookback |
+| `absorption_sell_count_{tf}` | int | Conteo total de absorciones vendedoras en lookback |
+| `absorption_buy_strength_{tf}` | float | Z-score promedio del cluster comprador |
+| `absorption_sell_strength_{tf}` | float | Z-score promedio del cluster vendedor |
+| `absorption_percentile_{tf}` | float | Percentil rank del |delta| de la última barra (0-100). ≥75 = absorción activa |
+| `absorption_avg_delta_{tf}` | float | Delta absoluto promedio del lookback (referencia/debug) |
+
+También produce indicadores "live" (barra en curso sin cerrar):
+- `absorption_buy_live_{tf}` — detección en tiempo real
+- `absorption_sell_live_{tf}` — detección en tiempo real
+
+#### Ejemplo Completo — Absorción Vendedora en 4H
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
 Timeframe: 4H
 
-Parámetros calculados:
-  avg_abs_delta_4h = 45.0 BTC
-  total_vol_4h = 890.0 BTC
-  threshold = max(45.0 × 1.5, 890.0 × 0.10) = max(67.5, 89.0) = 89.0 BTC
+Historial (últimas 20 barras 4H, |delta| ordenado):
+  valores: [12, 18, 22, 28, 35, 38, 42, 45, 48, 52,
+            55, 60, 62, 68, 72, 78, 85, 89, 95, 110]
+  avg_abs_delta = 55.2 BTC
 
 Barra 4H actual (en curso):
-  delta_4h = -156.3 BTC  ← Fuerte presión vendedora
-  price_change_pct = +0.12%  ← Pero el precio SUBE!
+  delta = +95.0 BTC          ← Fuerte presión compradora
+  total = 620.0 BTC
+  price_change_pct = +0.03%  ← Precio casi no se mueve
 
-  → -156.3 < -89.0 (threshold) AND +0.12% ≥ 0
+Cálculo percentil:
+  |delta| = 95.0 BTC
+  Valores del historial menores a 95.0: 18 de 20 barras
+  percentile = 18/20 × 100 = 90.0 ≥ 75 ✅  (top 10% — señal fuerte)
+  delta > 0 ✅
+  price_change_pct (+0.03%) ≤ tolerancia 4H (0.40%) ✅
 
   → ABSORCIÓN VENDEDORA detectada!
   → absorption_sell_4h = True
+  → absorption_percentile_4h = 90.0
 
-Barras anteriores (últimas 5):
-  Barra 1: delta=-89.2, pct=-0.15% → absorción (threshold superado)
-  Barra 2: delta=-12.3, pct=+0.02% → NO absorción (delta bajo threshold)
-  Barra 3: delta=-95.1, pct=+0.08% → absorción
-  Barra 4: delta=-67.2, pct=-0.03% → NO absorción (threshold no superado)
+Barras anteriores (últimas 3 — lookback cluster 4H):
+  Barra 1: delta=+89.2, pct_rank=85%, price=+0.02% → absorción ✅
+  Barra 2: delta=+12.3, pct_rank=15%, price=+0.05% → NO absorción (pct < 75)
+  Barra 3: delta=+95.1, pct_rank=91%, price=-0.01% → absorción ✅
 
-Conteo de absorciones en últimas 5 barras:
-  absorption_sell_count_4h = 2
-
-Cluster detection:
-  → 2 absorciones卖家 en últimas 5 barras ≥ 2
-
-  → absorption_sell_cluster_4h = True  ← SEÑAL P1!
+Cluster detection (lookback=3):
+  sell_streak: desde barra más reciente: barra3=✅, barra2=❌ → streak=1
+  → streak < 2 → absorption_sell_cluster_4h = False (no hay racha consecutiva)
+  → sell_count = 2 (total en lookback)
 ```
 
-**Interpretación:** Hubo un cluster de 2 absorciones vendedoras en 4 horas — alguien grande está vendiendo pero el precio no baja porque hay compradores institucionales absorbiendo todo ese volumen. Esto es una **señal P1 alcista** porque indica que los vendedores están siendo "comidos" por compradores más grandes.
+**Nota sobre cluster:** El cluster exige barras **consecutivas**. Aunque hay 2 absorciones en el lookback, están separadas por una barra sin absorción → no forma cluster. Cuando lleguen 2 barras consecutivas con absorción → `sell_cluster = True`.
+
+#### Ejemplo Comparativo — Percentil vs Z-score vs Threshold Antiguo
+
+```
+Escenario: BTC mercado volátil, 5m
+  Historial (20 barras): avg=204 BTC, stddev=222 BTC
+  Barra actual: delta=+250 BTC, precio sube +0.05%
+
+Versión antigua (v1 — threshold fijo):
+  threshold = max(204 × 1.5, 1060 × 0.1) = max(306, 106) = 306
+  250 > 306 ❌ → NO detecta (threshold demasiado alto)
+
+Versión Z-score (v2 — falló con BTC):
+  z = (250 - 204) / 222 = 0.21 < 1.5 ❌ → NO detecta
+  (stddev enorme por distribución heavy-tailed de BTC)
+
+Versión Percentil (v3 — actual):
+  Valores historial: 14 de 20 barras tienen |delta| < 250 BTC
+  percentile = 14/20 × 100 = 70 < 75 ❌ → NO detecta
+  (correcto — +250 BTC no es inusual en este régimen)
+
+Escenario 2: misma sesión, barra con delta=+580 BTC:
+  Valores historial: 19 de 20 barras tienen |delta| < 580 BTC
+  percentile = 19/20 × 100 = 95 ≥ 75 ✅ (top 5% — sí es inusual)
+  precio sube +0.04% ≤ tolerancia 5m (0.08%) ✅
+  → DETECTA absorción vendedora ✓ — adaptativo al régimen
+```
+
+#### Cómo se Usa en el Motor de Señales
+
+1. **Señal directa:** `absorption_sell_cluster_4h = True` → señal P1 alcista (vendedores siendo absorbidos)
+2. **Filtro de contexto:** `absorption_buy_15m = True` → evitar shorts en esa zona
+3. **En YAML:**
+```yaml
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "absorption_sell_cluster"
+      timeframe: "15m"
+      operator: "=="
+      value: true
+      description: "Cluster de absorción vendedora (P1 alcista)"
+```
 
 ### 3.4 ImbalanceCalculator — Imbalances en Footprint
 
+**Archivo:** `backend/indicators/orderflow/imbalance.py`
+
 #### Concepto
 
-Un **imbalance** es cuando en un nivel de precio específico, hay significativamente más volumen comprador que vendedor (o viceversa):
+Un **imbalance de footprint** es cuando en un nivel de precio específico, hay significativamente más volumen agresivo de un lado que del otro. Revela dónde están los participantes grandes posicionándose agresivamente:
 
 ```
-Imbalance Ratio = buy_volume / sell_volume
+Imbalance Comprador (buy zone):
+  buy_volume / sell_volume ≥ 3:1
+  → Los compradores agresivos dominan ese nivel de $10
+  → Zona de soporte potencial / acumulación activa
 
-Si ratio ≥ 3:1 → Imbalance significativo
+Imbalance Vendedor (sell zone):
+  sell_volume / buy_volume ≥ 3:1
+  → Los vendedores agresivos dominan ese nivel de $10
+  → Zona de resistencia potencial / distribución activa
 ```
 
-#### Tipos de Imbalance
+El footprint se construye agrupando todos los trades de una barra en buckets de **$10** (TICK_SIZE). Cada bucket acumula el volumen comprador (takers que hit el ask) y vendedor (takers que hit el bid) separadamente.
 
-| Tipo | Descripción | Ejemplo |
-|------|-------------|---------|
-| **Simple** | Un nivel con ratio ≥ 3:1 | Nivel $70,500: 45 BTC buy, 8 BTC sell |
-| **Stacked** | ≥3 imbalances consecutivos (niveles adyacentes) | $70,500, $70,490, $70,480 todos con buy > sell |
-| **Diagonal** | Buy vol en nivel n vs sell vol en nivel n+1 | Buy @ $70,500, sell @ $70,510 |
+#### Timeframes y Horizonte de Datos
+
+El ImbalanceCalculator funciona en **5 timeframes simultáneos**. El historial se almacena con el mapa unificado de RTB-Flow:
+
+| Timeframe | Barras almacenadas | Horizonte | Rol |
+|-----------|-------------------|-----------|-----|
+| 5m | 96 barras | ≈ 8 horas | Scalping (sesión completa) |
+| 15m | 64 barras | ≈ 16 horas | Intradía (día completo) |
+| 1h | 24 barras | ≈ 1 día | Intradía-L (día operativo) |
+| 4h | 42 barras | ≈ 7 días | Contexto (semana completa) |
+| 1D | 30 barras | ≈ 1 mes | Macro (mes completo) |
+
+**¿Se resetea el historial?** No directamente. El `_history` es un `deque` de barras cerradas — al llenarse, descarta la más antigua (FIFO). El `_footprint` (barra en curso) se resetea a 0 en cada cierre de período.
+
+**¿Hay seed histórico desde klines?** No — las klines de Binance solo proveen OHLCV total, no la distribución por nivel de $10. El imbalance requiere datos tick-by-tick. El historial se construye orgánicamente desde el arranque del backend.
 
 #### Parámetros
 
 ```python
-TICK_SIZE = $10              # Tamaño del bin de precio
-IMBALANCE_RATIO = 3.0        # Mínimo 3:1 para considerar imbalance
-MIN_VOL_THRESHOLD = 0.001 BTC # Volumen mínimo para contar
+TICK_SIZE = 10.0           # Agrupación de $10 por nivel de precio
+IMBALANCE_RATIO = 3.0      # Mínimo 3:1 para considerar imbalance significativo
+MIN_VOL_THRESHOLD = 0.001  # BTC mínimo en un nivel para considerar (filtra ruido)
+STACKED_MIN_COUNT = 3      # ≥3 niveles adyacentes para stacked
+DOMINANT_RATIO = 1.5       # Un lado supera al otro en ≥50% para dominance
 ```
 
-#### Indicadores que Produce
+#### Tipos de Imbalance
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `imbalance_buy_count_{tf}` | Conteo de imbalances compradores en TF |
-| `imbalance_sell_count_{tf}` | Conteo de imbalances vendedores en TF |
-| `imbalance_stacked_buy_{tf}` | Booleano: ≥3 imbalances consecutivos bid |
-| `imbalance_stacked_sell_{tf}` | Booleano: ≥3 imbalances consecutivos ask |
-| `imbalance_stacked_buy_zone_{tf}` | Zona de stacked buy (precio bajo → alto) |
-| `imbalance_dominant_{tf}` | "BUY"/"SELL"/"NEUTRAL" |
-| `imbalance_diagonal_{tf}` | Conteo de imbalances diagonales |
+**1. Imbalance Simple**
+Un nivel de $10 con ratio ≥ 3:1. El caso base.
+
+**2. Stacked Imbalance**
+≥3 imbalances del mismo tipo en niveles adyacentes (consecutivos de $10). Señal institucional de alta confianza:
+
+```
+$70,530: buy/sell = 4.5:1 → BUY imbalance
+$70,520: buy/sell = 3.8:1 → BUY imbalance
+$70,510: buy/sell = 3.1:1 → BUY imbalance
+↑ 3 niveles consecutivos → STACKED BUY → zona de acumulación significativa
+```
+
+La detección de stacked usa un algoritmo de racha máxima — busca la racha más larga de imbalances adyacentes (gap máximo = $10). El stacked buy/sell indica que institucionales construyeron posición en una banda de precio específica — esa zona tiende a actuar como soporte/resistencia en el futuro próximo.
+
+**3. Diagonal Imbalance**
+Compara el buy_vol de un nivel con el sell_vol del nivel adyacente superior. Detecta presión direccional diagonal típica de momentum agresivo:
+
+```
+Diagonal Buy:  buy[nivel_n] / sell[nivel_n+1] ≥ 3:1
+→ Compradores en n están "persiguiendo" el precio hacia n+1
+
+Diagonal Sell: sell[nivel_n] / buy[nivel_n-1] ≥ 3:1
+→ Vendedores en n están "persiguiendo" el precio hacia n-1
+```
+
+#### Dominance y Tendencia
+
+**Dominance:** Compara el total de buy zones vs sell zones:
+- `BUY`: buy zones > sell zones × 1.5
+- `SELL`: sell zones > buy zones × 1.5
+- `NEUTRAL`: balance entre ambos lados
+
+**Tendencia histórica (`imbalance_trend_{tf}`):** Analiza las últimas 3 barras del historial:
+
+| Valor | Condición | Interpretación |
+|-------|-----------|----------------|
+| `BUY_PERSISTING` | 3/3 barras = BUY dominant | Presión compradora sostenida — momentum alcista |
+| `SELL_PERSISTING` | 3/3 barras = SELL dominant | Presión vendedora sostenida — momentum bajista |
+| `SHIFTING_BULL` | Última barra = BUY, anterior ≠ BUY | Cambio de sesgo hacia compra |
+| `SHIFTING_BEAR` | Última barra = SELL, anterior ≠ SELL | Cambio de sesgo hacia venta |
+| `NEUTRAL` | Sin patrón claro | Sin dirección institucional definida |
+
+#### Percentiles Históricos
+
+El conteo de imbalances por barra se relativiza contra el historial del TF:
+
+```python
+buy_percentile = _percentile_rank(cur_buy_count, historical_buy_counts)
+```
+
+Un `imbalance_buy_percentile_5m = P90` significa que la barra actual tiene más buy zones que el 90% de las barras anteriores en 5m — evento inusual, posible acumulación significativa.
+
+#### Indicadores que Produce (17 por TF = 85 totales)
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `imbalance_buy_count_{tf}` | int | Número de buy zones en la última barra |
+| `imbalance_sell_count_{tf}` | int | Número de sell zones en la última barra |
+| `imbalance_buy_percentile_{tf}` | float/None | Percentil del buy count vs historial (0-100) |
+| `imbalance_sell_percentile_{tf}` | float/None | Percentil del sell count vs historial (0-100) |
+| `imbalance_buy_zones_{tf}` | list | Lista de buy zones: [{price, ratio, buy_vol, sell_vol}] |
+| `imbalance_sell_zones_{tf}` | list | Lista de sell zones: [{price, ratio, buy_vol, sell_vol}] |
+| `imbalance_stacked_buy_{tf}` | bool | ≥3 buy imbalances consecutivos |
+| `imbalance_stacked_sell_{tf}` | bool | ≥3 sell imbalances consecutivos |
+| `imbalance_stacked_buy_count_{tf}` | int | Longitud de la racha stacked buy (máxima) |
+| `imbalance_stacked_sell_count_{tf}` | int | Longitud de la racha stacked sell (máxima) |
+| `imbalance_stacked_buy_zone_{tf}` | list/None | [precio_bajo, precio_alto] de la zona stacked buy |
+| `imbalance_stacked_sell_zone_{tf}` | list/None | [precio_bajo, precio_alto] de la zona stacked sell |
+| `imbalance_dominant_{tf}` | str | "BUY" / "SELL" / "NEUTRAL" |
+| `imbalance_diagonal_buy_{tf}` | int | Conteo de imbalances diagonales compradores |
+| `imbalance_diagonal_sell_{tf}` | int | Conteo de imbalances diagonales vendedores |
+| `imbalance_trend_{tf}` | str | Tendencia del dominance en últimas 3 barras |
+
+Live indicators (barra en curso, sin cerrar):
+- `imbalance_stacked_buy_live_{tf}`, `imbalance_stacked_sell_live_{tf}`
+- `imbalance_dominant_live_{tf}`, `imbalance_diagonal_buy_live_{tf}`, `imbalance_diagonal_sell_live_{tf}`
+
+#### Tabla Frontend — IMBALANCE
+
+La tabla IMBALANCE muestra 7 columnas por timeframe:
+
+| Columna | Descripción | Colores |
+|---------|-------------|---------|
+| **TF** | Timeframe | 🟢🩵🔵🟣🟠 por rol |
+| **B Cnt** | Buy zones count + percentile | Verde, P90+ rojo, P75+ amarillo |
+| **S Cnt** | Sell zones count + percentile | Rojo, P90+ rojo, P75+ amarillo |
+| **Stacked** | ▲ STK / ▼ STK / B+S | Verde/Rojo/Amarillo |
+| **Dominant** | BUY / SELL / NEUTRAL | Verde/Rojo/Gris |
+| **Tendencia** | ▲▲ BUY / ▼▼ SELL / ↑ BULL / ↓ BEAR | Gradiente de color |
+| **Diag** | ↗N/↘N (buy/sell diagonales) | Verde/Rojo |
+
+Sub-fila: cuando hay stacked, muestra la zona de precio (ej: ↑ 4× $70,500 – $70,530).
 
 #### Ejemplo Completo
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
 Timeframe: 5m
+Footprint de la barra (buckets de $10):
 
-Footprint de la barra 5m actual:
-  Nivel $70,530: buy_vol=45.2, sell_vol=12.3 → ratio=3.67 → IMBALANCE BUY
-  Nivel $70,520: buy_vol=23.1, sell_vol=8.9 → ratio=2.60 → NO imbalance
-  Nivel $70,510: buy_vol=67.8, sell_vol=15.4 → ratio=4.40 → IMBALANCE BUY
-  Nivel $70,500: buy_vol=89.3, sell_vol=18.2 → ratio=4.91 → IMBALANCE BUY
-  Nivel $70,490: buy_vol=34.5, sell_vol=12.1 → ratio=2.85 → NO imbalance
-  Nivel $70,480: buy_vol=12.3, sell_vol=45.8 → ratio=0.27 → IMBALANCE SELL
+  Nivel $70,530: buy=45.2, sell=12.3 → ratio 3.67 → BUY imbalance ✅
+  Nivel $70,520: buy=23.1, sell= 8.9 → ratio 2.60 → No imbalance
+  Nivel $70,510: buy=67.8, sell=15.4 → ratio 4.40 → BUY imbalance ✅
+  Nivel $70,500: buy=89.3, sell=18.2 → ratio 4.91 → BUY imbalance ✅
+  Nivel $70,490: buy=34.5, sell=12.1 → ratio 2.85 → No imbalance
+  Nivel $70,480: buy=12.3, sell=45.8 → ratio 3.73 → SELL imbalance ✅
 
-Conteo:
-  imbalance_buy_count_5m = 3  ($70,530, $70,510, $70,500)
-  imbalance_sell_count_5m = 1  ($70,480)
+Imbalances detectados:
+  buy_zones = [{$70,530, ratio:3.67}, {$70,510, ratio:4.40}, {$70,500, ratio:4.91}]
+  sell_zones = [{$70,480, ratio:3.73}]
+  buy_count = 3, sell_count = 1
 
-Stacked detection:
-  → $70,530, $70,510, $70,500 son consecutivos y todos IMBALANCE BUY
-  → 3 niveles consecutivos ≥ threshold de stacked (≥3)
+Stacked detection (buy_zones ordenadas por precio):
+  $70,500 → $70,510 → $70,530 (gap de $20 entre 510 y 530 → NO son adyacentes de $10)
+  → Solo $70,500 y $70,510 son adyacentes → racha = 2 < 3 → stacked_buy = False
 
-  → imbalance_stacked_buy_5m = True
-  → imbalance_stacked_buy_zone_5m = {"low": 70470, "high": 70540}
+Diagonal detection:
+  $70,500 (buy=89.3) vs $70,510 (sell=15.4) → 89.3/15.4 = 5.8 ≥ 3.0 → diagonal_buy ✅
 
-  → 3 imbalances consecutivos en 30 puntos de rango = zona de acumulación compradora
+Dominance:
+  3 buy zones vs 1 sell zone → 3 > 1 × 1.5 → dominant = "BUY"
 
-imbalance_dominant_5m = "BUY"
-imbalance_diagonal_5m = 0  (no diagonales detectados)
+Indicadores:
+  imbalance_buy_count_5m = 3
+  imbalance_sell_count_5m = 1
+  imbalance_stacked_buy_5m = False  (solo 2 adyacentes)
+  imbalance_stacked_sell_5m = False
+  imbalance_dominant_5m = "BUY"
+  imbalance_diagonal_buy_5m = 1
+  imbalance_diagonal_sell_5m = 0
+  imbalance_trend_5m = (depende de barras anteriores)
 ```
 
-**Interpretación:** Hay un **stacked buy** en la zona $70,500-$70,530 con 3 niveles de imbalance comprador. Esto indica acumulación institucional agresiva en esa zona. El imbalance vendedor en $70,480 es aislado y no configura stacked.
+#### Cómo se Usa en el Motor de Señales
+
+```yaml
+# Filtro: stacked buy en 5m como confirmación de soporte
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "imbalance_stacked_buy"
+      timeframe: "5m"
+      operator: "=="
+      value: true
+      description: "Stacked buy imbalance (zona de soporte activa)"
+
+# Filtro: dominant BUY en 15m como sesgo direccional
+    - module: "orderflow"
+      indicator: "imbalance_dominant"
+      timeframe: "15m"
+      operator: "=="
+      value: "BUY"
+      description: "Dominance comprador en 15m"
+```
+
+**Señales de alta confianza:**
+- `stacked_buy + BUY_PERSISTING` → zona de acumulación institucional sostenida → buscar longs
+- `stacked_sell + SELL_PERSISTING` → zona de distribución institucional sostenida → buscar shorts
+- `diagonal_buy alto + dominant=BUY` → momentum comprador agresivo → scalp long
+- `buy_percentile P90+ + dominant=SELL` → paradoja → posible trampa alcista (distribución disfrazada)
 
 ### 3.5 AggressiveOrderTracker — Tracking de Ballenas
 
+**Archivo:** `backend/indicators/orderflow/aggressive.py`
+
 #### Concepto
 
-El `AggressiveOrderTracker` rastrea órdenes grandes (≥0.01 BTC) y especialmente whales (≥0.1 BTC) que aggressan el libro. El tamaño de la orden indica el tipo de participante:
+El `AggressiveOrderTracker` rastrea órdenes grandes (≥0.01 BTC) y especialmente whales (≥0.1 BTC) que agreden el libro. El tamaño de la orden indica el tipo de participante:
 
 | Tipo | Tamaño | Participante probable |
 |------|--------|----------------------|
 | Large | ≥0.01 BTC | Trader avanzado / mini-whale |
 | Whale | ≥0.1 BTC | Institucional / smart money |
 
+El tracker opera en tiempo real sobre el stream `aggTrade` de Binance. **No tiene timeframes fijos** como Delta o CVD — funciona con ventanas rolling de tiempo (5m, 15m, 1h) calculadas dinámicamente.
+
+#### Almacenamiento y Horizonte de Datos
+
+**Órdenes individuales:**
+- `_orders`: `deque(maxlen=500)` — últimas 500 órdenes ≥0.01 BTC
+- `_recent`: `deque(maxlen=100)` — últimas 100 para broadcast al frontend
+- Sin reset diario — ventanas rolling filtran por timestamp
+
+**Historial de snapshots para percentiles:**
+
+Al cierre de cada barra de 5m, 15m y 1h, el sistema guarda un snapshot del estado de la ventana rolling correspondiente. Este historial es la base para calcular percentiles:
+
+| Ventana | Barras guardadas | Horizonte | Cuándo se guarda |
+|---------|-----------------|-----------|-----------------|
+| 5m | 96 snapshots | ≈ 8 horas | Al cierre de cada vela 5m |
+| 15m | 64 snapshots | ≈ 16 horas | Al cierre de cada vela 15m |
+| 1h | 24 snapshots | ≈ 1 día | Al cierre de cada vela 1h |
+
+**¿Se resetea?** Los snapshots no se resetean — el `deque` descarta los más antiguos automáticamente (FIFO). Las ventanas rolling se calculan siempre desde el timestamp actual hacia atrás.
+
 #### Burst Detection
 
-Un **burst** es cuando ≥5 órdenes de whale aparecen en la misma dirección en menos de 60 segundos:
+Un **burst** es cuando ≥5 órdenes de whale aparecen en la misma dirección en menos de 60 segundos. Es la señal de actividad institucional más urgente del tracker:
 
+```python
+BURST_WINDOW = 60   # segundos de ventana deslizante
+BURST_MIN_COUNT = 5 # mínimo de whales para confirmar burst
+
+# Lógica:
+whales_buy_últimos_60s ≥ 5  → burst_detected=True, direction="BUY"
+whales_sell_últimos_60s ≥ 5 → burst_detected=True, direction="SELL"
 ```
-burst_5m = True si (whale_buy_count_5m ≥ 5 OR whale_sell_count_5m ≥ 5) en <60s
+
+#### Análisis de Percentiles — Sistema de Contexto Histórico
+
+La principal limitación del tracking de órdenes agresivas sin contexto es: **si hay 8 whales en 5m, ¿es mucho o poco?** Depende del mercado actual. En un mercado volátil, 8 whales puede ser normal. En un mercado quieto, puede ser un evento extremo.
+
+**Solución: percentil rank-based sobre historial de snapshots.**
+
+Para cada ventana (5m, 15m, 1h) se calcula el percentil de la actividad actual vs el historial de snapshots:
+
+```python
+# Ejemplo para ventana 5m:
+whale_buy_pct = _percentile_rank(
+    value=current_whale_buy_count,    # whales buy en la última barra de 5m
+    history=[snap["whale_buy"] for snap in hist_5m]  # historial de 96 barras
+)
 ```
+
+**Clasificación de actividad:**
+
+| Percentil | Label | Interpretación trading |
+|-----------|-------|----------------------|
+| ≥ P95 | `EXTREME` 🔴 | Evento excepcional — probable noticias macro, squeeze o manipulación |
+| ≥ P80 | `HIGH` 🟡 | Actividad institucional elevada — prestar atención máxima |
+| ≥ P60 | `ABOVE_AVG` 🩵 | Por encima del promedio — sesgo institucional presente |
+| ≥ P40 | `NORMAL` ⚪ | Rango normal del mercado — operar con normalidad |
+| < P40 | `LOW` ⬛ | Mercado en calma — esperar o reducir tamaño |
+
+**Métricas de percentil calculadas por ventana:**
+
+| Métrica | Descripción |
+|---------|-------------|
+| `whale_buy_pct` | Percentil del conteo de whale buys vs historial |
+| `whale_sell_pct` | Percentil del conteo de whale sells vs historial |
+| `total_whale_pct` | Percentil del total de whales (ambos lados) — el más importante |
+| `total_large_pct` | Percentil del total de larges (≥0.01 BTC) |
+| `vol_buy_pct` | Percentil del volumen whale comprador |
+| `vol_sell_pct` | Percentil del volumen whale vendedor |
+| `regime` | Clasificación: EXTREME/HIGH/ABOVE_AVG/NORMAL/LOW |
+| `dominant` | Sesgo direccional: BUY/SELL/NEUTRAL (basado en volumen whale) |
 
 #### Indicadores que Produce
 
+**Globales (desde el inicio, sin ventana):**
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `aggressive_whale_buy_count` | int | Total whale buys en los últimos 500 trades |
+| `aggressive_whale_sell_count` | int | Total whale sells |
+| `aggressive_whale_buy_volume` | float | Volumen total whale buy (BTC) |
+| `aggressive_whale_sell_volume` | float | Volumen total whale sell (BTC) |
+| `aggressive_large_buy_count` | int | Total large buys |
+| `aggressive_large_sell_count` | int | Total large sells |
+| `aggressive_whale_ratio` | float | buy_vol / sell_vol de whales |
+| `aggressive_whale_dominance` | str | "BUY" / "SELL" / "NEUTRAL" |
+| `aggressive_burst_detected` | bool | Burst activo en últimos 60s |
+| `aggressive_burst_direction` | str/None | "BUY" / "SELL" |
+
+**Ventanas Rolling:**
+
 | Indicador | Descripción |
 |-----------|-------------|
-| `aggressive_whale_buy_count_5m` | Conteo de whales compradoras en 5m |
-| `aggressive_whale_buy_volume_5m` | Volumen total de whales compradoras |
-| `aggressive_whale_sell_count_5m` | Conteo de whales vendedoras en 5m |
-| `aggressive_whale_sell_volume_5m` | Volumen total de whales vendedoras |
-| `aggressive_whale_ratio` | Ratio buy/sell volume de whales |
-| `aggressive_whale_dominance` | "BUY"/"SELL"/"NEUTRAL" |
-| `aggressive_burst_detected` | Booleano: burst en últimas señales |
-| `aggressive_burst_direction` | "BUY"/"SELL" |
+| `aggressive_rolling_5m` | Dict con buy_count, sell_count, buy_vol, sell_vol en los últimos 5min |
+| `aggressive_rolling_15m` | Ídem para últimos 15min |
+| `aggressive_rolling_1h` | Ídem para última hora |
+
+**Percentiles por ventana:**
+
+| Indicador | Descripción |
+|-----------|-------------|
+| `aggressive_percentile_5m` | Dict con métricas de percentil para ventana 5m |
+| `aggressive_percentile_15m` | Dict con métricas de percentil para ventana 15m |
+| `aggressive_percentile_1h` | Dict con métricas de percentil para ventana 1h |
+
+Estructura de cada dict percentil:
+```python
+{
+    "whale_buy_pct":   75.0,      # percentil del whale buy count
+    "whale_sell_pct":  20.0,      # percentil del whale sell count
+    "total_whale_pct": 55.0,      # percentil del total de whales
+    "total_large_pct": 60.0,      # percentil del total de larges
+    "vol_buy_pct":     80.0,      # percentil del volumen whale buy
+    "vol_sell_pct":    15.0,      # percentil del volumen whale sell
+    "regime":          "ABOVE_AVG",  # clasificación
+    "dominant":        "BUY",     # sesgo direccional
+    "bars_history":    64,        # barras de historial disponibles
+    "whale_buy_now":   6,         # conteo actual (para referencia)
+    "whale_sell_now":  2,
+    "whale_vol_buy":   3.45,      # volumen actual (BTC)
+    "whale_vol_sell":  0.85,
+}
+```
+
+#### Panel Frontend — ACTIVIDAD WHALE / PERCENTILES
+
+Al pie de la tabla de ÓRDENES AGRESIVAS, se muestra un panel con 3 filas (5m, 15m, 1h):
+
+| Columna | Descripción | Colores |
+|---------|-------------|---------|
+| **VNT** | Ventana temporal | Gris |
+| **🐳 B** | Percentil whale buy | P95+ rojo, P80+ amarillo, P60+ cyan |
+| **🐳 S** | Percentil whale sell | P95+ rojo, P80+ amarillo, P60+ cyan |
+| **TOT** | Percentil total whales (principal) | P95+ rojo, P80+ amarillo, P60+ cyan |
+| **Régimen** | EXTREMO/ALTO/SOBRE AVG/NORMAL/BAJO | Con badge de color |
+| **Sesgo** | BUY ▲ / SELL ▼ / NEUTRO | Verde/Rojo/Gris |
+
+Sub-fila de detalle: muestra conteo y volumen de whales actuales (cuando > 0).
 
 #### Ejemplo Completo
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
-Ventana: 5m
 
-Trades de whale detectados:
-  14:31:05 - BUY 0.25 BTC @ 70,510
-  14:31:12 - BUY 0.18 BTC @ 70,515
-  14:31:23 - BUY 0.45 BTC @ 70,520  ← burst de compra?
-  14:31:28 - BUY 0.32 BTC @ 70,525
-  14:31:41 - BUY 0.15 BTC @ 70,530
-  14:31:52 - SELL 0.22 BTC @ 70,530
-  14:32:03 - BUY 0.28 BTC @ 70,535
-  14:32:15 - BUY 0.19 BTC @ 70,540
-  14:32:28 - BUY 0.41 BTC @ 70,545
-  14:32:41 - BUY 0.33 BTC @ 70,550  ← 5 buys en 36 segundos = BURST
+Ventana 5m — actividad actual:
+  whale_buy_count: 9, whale_sell_count: 1
+  whale_vol_buy: 2.56 BTC, whale_vol_sell: 0.22 BTC
 
-aggressive_whale_buy_count_5m = 9
-aggressive_whale_buy_volume_5m = 2.56 BTC
-aggressive_whale_sell_count_5m = 1
-aggressive_whale_sell_volume_5m = 0.22 BTC
+Historial 5m (últimas 96 barras):
+  avg whale_buy por barra: 2.1
+  avg whale_sell por barra: 1.8
+  avg total_whale por barra: 3.9
 
-aggressive_whale_ratio = 2.56 / 0.22 = 11.64
-aggressive_whale_dominance = "BUY"
+Cálculo percentiles:
+  whale_buy_pct  = _percentile_rank(9, historial_buy)  = P93   (9 es más que el 93% de las barras)
+  whale_sell_pct = _percentile_rank(1, historial_sell) = P22
+  total_whale_pct = _percentile_rank(10, hist_total)   = P96  ← top 4%!
+  vol_buy_pct    = _percentile_rank(2.56, hist_vol_buy) = P91
 
-aggressive_burst_detected = True
-aggressive_burst_direction = "BUY"
+  regime   = "EXTREME" (P96 ≥ P95)
+  dominant = "BUY" (vol_buy 2.56 >> vol_sell 0.22 × 1.3)
 
-Análisis:
-  → 5 buys de whale en 36 segundos = BURST DE COMPRA
-  → Ratio whales buy/sell = 11.64x
-  → Dominancia abrumadoramente compradora
+Burst check:
+  9 whale buys en la ventana de 60s → 5 de ellos en 36s
+  burst_detected = True, direction = "BUY"
+
+Frontend muestra:
+  5m | 🐳B P93 | 🐳S P22 | TOT P96 | [EXTREMO] | BUY ▲
+  Sub: 5m → 🐳9 (2.6 BTC) 🐳1 (0.2 BTC)
 ```
 
-**Interpretación:** Hubo un **burst de compra institucional** con 9 trades de whale compradores vs 1 vendedor. El ratio de 11.64x indica presión compradora institucional masiva. El burst de 5 buys en 36 segundos es una señal de que smart money está aggressando al alza agresivamente.
+**Interpretación:** En los últimos 5 minutos hubo 9 whale buys vs 1 whale sell — actividad en P96, es decir, solo el 4% de las barras de las últimas 8 horas tuvieron tanta actividad whale. Combinado con burst activo y dominancia compradora masiva → señal institucional bullish de muy alta confianza.
+
+#### Cómo se Usa en el Motor de Señales
+
+```yaml
+# Filtro: actividad whale extrema como confirmación de momentum
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "aggressive_burst_detected"
+      operator: "=="
+      value: true
+      description: "Burst de whale activo"
+
+# Usando percentiles (acceso futuro cuando YAML soporte nested keys):
+# aggressive_percentile_5m.total_whale_pct >= 80
+```
+
+**Señales de alta confianza:**
+- `burst_detected=True + direction=BUY + regime=EXTREME` → entrada institucional masiva → scalp long inmediato
+- `total_whale_pct P95+ 5m + dominant=BUY` → acumulación inusual en sesión → sesgo alcista para intradía
+- `vol_sell_pct P95+ + burst=SELL` → distribución masiva → evitar longs, buscar shorts
+- `total_whale_pct < P40 en las 3 ventanas` → mercado en calma institucional → reducir tamaño, esperar setup
 
 ### 3.6 SweepDetector — Barridas de Liquidity
 
+**Archivo:** `backend/indicators/orderflow/sweep.py`
+
 #### Concepto
 
-Un **sweep** es una движение rápido del precio que atraviesa múltiples niveles del orderbook, "barrriendo" las órdenespasivas que estaban ahí. Generalmente ocurre antes de reversiones o continuaciones fuertes.
+Un **sweep** (barrida de liquidez) es un movimiento rápido del precio que atraviesa múltiples niveles del orderbook en menos de 100ms, "barriendo" las órdenes pasivas acumuladas. Es una de las señales más poderosas en Order Flow porque revela:
 
-#### Detección
+- **Dónde estaba la liquidez** → los niveles barridos eran soporte/resistencia
+- **Quién está en control** → el lado que ejecuta el sweep (buy sweep = compradores agresivos, sell sweep = vendedores agresivos)
+- **Si el mercado confirma o rechaza** → un sweep seguido de reversa = false breakout (trampa); seguido de continuación = momentum real
 
 ```
-Parámetros:
-  SWEEP_WINDOW_MS = 100ms    # Ventana de tiempo
-  SWEEP_MIN_LEVELS = 3       # Mínimo 3 niveles atravesados
-  SWEEP_MIN_VOLUME = 0.05 BTC # Volumen mínimo
+Sweep de Compra (Buy Sweep):
+  BUY trade → $70,490
+  BUY trade → $70,495  ← precio sube progresivamente
+  BUY trade → $70,502
+  BUY trade → $70,510
+  BUY trade → $70,520   } en < 100ms, vol total = 0.84 BTC
+  ↑ Se barrieron stops y órdenes limit de venta en la zona $70,490-$70,520
 
-Sweep detectado si:
-  1. Trades aggressivos en ventana de 100ms
-  2. Precio avanza progresivamente en una dirección
-  3. Se atraviesan ≥3 niveles
-  4. Volumen acumulado ≥ 0.05 BTC
+Sweep de Venta (Sell Sweep):
+  SELL trade → $70,520
+  SELL trade → $70,510  ← precio baja progresivamente
+  SELL trade → $70,502
+  SELL trade → $70,490  } en < 100ms
+  ↑ Se barrieron stops y órdenes limit de compra en la zona $70,490-$70,520
 ```
+
+#### Parámetros de Detección
+
+```python
+SWEEP_WINDOW_MS    = 100    # ms — ventana de agrupación de trades
+SWEEP_MIN_LEVELS   = 3      # mínimo 3 niveles de precio únicos
+SWEEP_MIN_VOLUME   = 0.05   # BTC — volumen mínimo
+SWEEP_DEBOUNCE_MS  = 1000   # ms — evita re-registrar el mismo sweep
+SWEEP_ACTIVE_WINDOW_MS = 30_000  # el sweep permanece "activo" 30 segundos
+```
+
+#### Lógica de Detección
+
+```
+Para cada trade que llega:
+  1. Agregar al buffer (últimos 500ms)
+  2. Extraer ventana de los últimos 100ms
+  3. Separar por lado (BUY / SELL)
+  4. Para cada lado:
+     a. Calcular volumen total
+     b. Extraer precios únicos y ordenar
+     c. Verificar progresión: BUY → precios suben, SELL → precios bajan
+     d. Si ≥3 niveles únicos Y volumen ≥ 0.05 BTC → SWEEP DETECTADO
+```
+
+#### Score de Intensidad
+
+El score combina las 3 dimensiones del sweep:
+
+```python
+score = volume * levels * (price_range / 10.0)
+```
+
+| Variable | Ejemplo | Peso |
+|----------|---------|------|
+| `volume` | 0.84 BTC | Alto volumen = más presión |
+| `levels` | 7 niveles | Más niveles = más liquidez barrida |
+| `price_range / 10` | $40 / 10 = 4.0 | Rango mayor = movimiento más violento |
+
+**Ejemplo:** score = 0.84 × 7 × (40/10) = **23.52**
+
+El score se compara contra el historial (percentil rank) para clasificar:
+
+| Percentil del Score | Clasificación | Interpretación |
+|--------------------|---------------|----------------|
+| ≥ P90 | `EXTREME` 🔴 | Sweep excepcional — raro, movimiento institucional masivo |
+| ≥ P75 | `STRONG` 🟡 | Sweep significativo — atención alta |
+| ≥ P50 | `NORMAL` ⚪ | Sweep de magnitud normal |
+| < P50 | `WEAK` ⬛ | Sweep pequeño, posible ruido |
+
+#### Timeframes y Almacenamiento
+
+El detector **no opera por timeframes de velas** — trabaja en tiempo real a nivel de tick. Pero mantiene ventanas deslizantes y snapshots por horizonte:
+
+**Ventanas deslizantes (siempre activas):**
+
+| Ventana | Duración | Uso |
+|---------|----------|-----|
+| `_window_5m` | Últimos 5 minutos | Actividad reciente de scalping |
+| `_window_15m` | Últimos 15 minutos | Contexto intradía corto |
+| `_window_1h` | Última hora | Contexto intradía amplio |
+
+**Historial de snapshots para percentiles:**
+
+| Ventana | Snapshots | Horizonte | Cuándo se guarda |
+|---------|-----------|-----------|-----------------|
+| 5m | 96 snapshots | ≈ 8 horas | Al cierre de cada vela 5m |
+| 15m | 64 snapshots | ≈ 16 horas | Al cierre de cada vela 15m |
+| 1h | 24 snapshots | ≈ 1 día | Al cierre de cada vela 1h |
+
+**¿Se resetea?** No — las ventanas son deslizantes (FIFO), los snapshots también. No hay reset diario ni semanal para este indicador.
+
+**Lista reciente:** `deque(maxlen=20)` — últimos 20 sweeps detectados.
+
+#### Percentiles por Ventana
+
+Cada ventana calcula dos percentiles vs su historial:
+
+| Percentil | Qué mide | Interpretación |
+|-----------|----------|---------------|
+| `count_pct` | Frecuencia de sweeps en la ventana | P90+ = muchos sweeps = mercado muy activo |
+| `score_pct` | Intensidad del sweep más fuerte de la ventana | P90+ = sweep excepcional reciente |
 
 #### Indicadores que Produce
 
+**Estado del último sweep (activo 30s):**
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `sweep_detected` | bool | True si hubo sweep en los últimos 30s |
+| `sweep_direction` | str/None | "BUY" o "SELL" |
+| `sweep_volume` | float | Volumen del sweep (BTC) |
+| `sweep_price_range` | float | Rango de precio traversado (USD) |
+| `sweep_levels` | int | Niveles únicos de precio traversados |
+| `sweep_score` | float | Score de intensidad (vol × niveles × rango) |
+| `sweep_intensity` | str/None | EXTREME / STRONG / NORMAL / WEAK |
+
+**Por ventana (5m, 15m, 1h):**
+
 | Indicador | Descripción |
 |-----------|-------------|
-| `sweep_detected` | Booleano: sweep activo (<30s post-sweep) |
-| `sweep_direction` | "BUY"/"SELL" |
-| `sweep_volume` | Volumen del sweep |
-| `sweep_price_range` | Rango de precio atravesado |
-| `sweep_levels` | Cantidad de niveles atravesados |
-| `sweep_count_5m` | Conteo de sweeps en últimos 5 min |
-| `sweep_dominant_5m` | "BUY"/"SELL"/"BALANCED" |
+| `sweep_count_{tf}` | Total de sweeps en la ventana |
+| `sweep_buy_{tf}` | Sweeps compradores |
+| `sweep_sell_{tf}` | Sweeps vendedores |
+| `sweep_dominant_{tf}` | "BUY" / "SELL" / "BALANCED" |
+
+**Percentiles por ventana:**
+
+| Indicador | Descripción |
+|-----------|-------------|
+| `sweep_percentile_{tf}` | Dict: {count_pct, score_pct, intensity, bars_history} |
+
+**Lista reciente:**
+
+| Indicador | Descripción |
+|-----------|-------------|
+| `sweep_recent_list` | Lista de últimos 20 sweeps con: {timestamp, direction, volume, price_range, levels, score} |
+
+#### Tabla Frontend — SWEEPS
+
+**Panel de último sweep activo** (visible solo cuando `sweep_detected=True`):
+- Dirección (BUY ↑ / SELL ↓), badge de intensidad (EXTREMO/FUERTE/NORMAL/DÉBIL), volumen, rango y niveles
+
+**Panel multi-ventana (siempre visible):**
+7 columnas: VNT | TOT | BUY | SELL | DOM | Cnt% | Scr%
+
+| Columna | Descripción |
+|---------|-------------|
+| VNT | Ventana: 5m, 15m, 1h |
+| TOT | Total sweeps en ventana |
+| BUY | Sweeps compradores |
+| SELL | Sweeps vendedores |
+| DOM | Dominance (BUY/SELL/BAL) |
+| Cnt % | Percentil de frecuencia (P90+ rojo, P75+ amarillo) |
+| Scr % | Percentil de intensidad del score máximo |
+
+**Lista de sweeps recientes:** últimos 10, más reciente primero.
+
+**Border amarillo** cuando hay sweep activo en los últimos 30s.
 
 #### Ejemplo Completo
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
 
-Sweep detectado a las 14:34:58:
+Trades en ventana 14:34:58.000 - 14:34:58.095 (95ms):
+  14:34:58.012 - BUY  0.08 BTC @ 70,490
+  14:34:58.023 - BUY  0.12 BTC @ 70,495
+  14:34:58.041 - BUY  0.15 BTC @ 70,502
+  14:34:58.058 - BUY  0.22 BTC @ 70,510
+  14:34:58.071 - BUY  0.18 BTC @ 70,520
+  14:34:58.089 - BUY  0.09 BTC @ 70,530
 
- trades en ventana 14:34:58.000 - 14:34:58.095 (95ms):
-   14:34:58.012 - BUY  0.08 BTC @ 70,490
-   14:34:58.023 - BUY  0.12 BTC @ 70,495
-   14:34:58.041 - BUY  0.15 BTC @ 70,502
-   14:34:58.058 - BUY  0.22 BTC @ 70,510
-   14:34:58.071 - BUY  0.18 BTC @ 70,520
-   14:34:58.089 - BUY  0.09 BTC @ 70,530
+Detección:
+  side = BUY
+  total_vol = 0.84 BTC ≥ 0.05 ✅
+  unique_prices = [70490, 70495, 70502, 70510, 70520, 70530] = 6 niveles ≥ 3 ✅
+  progresión = ascendente ✅
+  price_range = 70530 - 70490 = 40 USD
 
-Precio movimiento: 70,490 → 70,530 = +$40
-Niveles atravesados: 70,490, 70,495, 70,500, 70,502, 70,510, 70,520, 70,530 = 7 niveles
-Volumen total: 0.84 BTC
+  score = 0.84 × 6 × (40/10) = 0.84 × 6 × 4.0 = 20.16
 
-sweep_detected = True
-sweep_direction = "BUY"
-sweep_volume = 0.84 BTC
-sweep_price_range = 40 USDT
-sweep_levels = 7
-sweep_count_5m = 3
+Historial de scores 5m (últimas 96 barras):
+  percentil del score 20.16 en el historial = P82 → STRONG
 
-sweep_dominant_5m = "BUY" (3 sweeps buy vs 0 sell)
+Indicadores publicados:
+  sweep_detected    = True
+  sweep_direction   = "BUY"
+  sweep_volume      = 0.84 BTC
+  sweep_price_range = 40.0 USD
+  sweep_levels      = 6
+  sweep_score       = 20.16
+  sweep_intensity   = "STRONG"
+
+  sweep_count_5m    = 3
+  sweep_buy_5m      = 3
+  sweep_sell_5m     = 0
+  sweep_dominant_5m = "BUY"
+
+  sweep_percentile_5m = {count_pct: 75.0, score_pct: 82.0, intensity: "STRONG"}
 ```
 
-**Interpretación:** Hubo un **sweep de compra** que traversó 7 niveles ($40) en menos de 100ms con 0.84 BTC de volumen. Esto indica que el precio "barrío" las órdenes de venta pasivas en el camino hacia arriba. En análisis técnico clásico, esto se conoce como un "stop run" que frecuentemente resulta en un rechazo inmediato o continuación.
+**Interpretación:** Sweep comprador fuerte (P82 en score histórico) — barrió 6 niveles de liquidez vendedora en 95ms con 0.84 BTC. En los últimos 5 minutos hubo 3 sweeps compradores (P75 en frecuencia). Si el precio cierra por encima de la zona barrida → continuación alcista. Si rechaza y vuelve a $70,490 → false breakout, posible short.
+
+#### Cómo se Usa en el Motor de Señales
+
+```yaml
+# Sweep activo como confirmación de momentum
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "sweep_detected"
+      operator: "=="
+      value: true
+      description: "Sweep de liquidez activo (<30s)"
+
+    - module: "orderflow"
+      indicator: "sweep_dominant_5m"
+      operator: "=="
+      value: "BUY"
+      description: "Dominancia compradora en sweeps 5m"
+```
+
+**Señales de alta confianza:**
+- `sweep_intensity=EXTREME + direction=BUY` → entrada agresiva institucional → scalp long con SL bajo la zona barrida
+- `sweep_intensity=EXTREME + direction=SELL` → distribución masiva → scalp short
+- `sweep_count_5m P90+ + dominant=BUY` → sesión de compradores activos → sesgo alcista para todas las entradas
+- `sweep_detected=True + absorption_sell=True (mismo TF)` → sweep de compra + absorción de venta = posible techo → no entrar long
 
 ### 3.7 TrappedTraderDetector — Traders Atrapados
 
+**Archivo:** `backend/indicators/orderflow/trapped.py`
+
 #### Concepto
 
-Un trader queda **atrapado** cuando compra/vende en un nivel y el precio se mueve en su contra antes de que pueda cerrar. Los trapped traders son importantes porque eventualmente tendrán que cerrar sus posiciones (comprando/vendiendo), lo que crea presión de mercado:
+Un trader queda **atrapado** cuando compra o vende en un nivel de precio y el mercado se mueve en su contra sin darle tiempo a cerrar. Estos traders son predecibles porque en algún momento **deberán cerrar su posición** — los longs vendiendo para cortar pérdidas, los shorts comprando para cubrir — lo que genera flujos de órdenes forzados y direccionales.
 
 ```
-Largo atrapado: Entró en long @ $70,500, precio ahora @ $70,380 ($-120 de su entry)
-→ Tendrá que vender para detener pérdida
-→ Creará presión vendedora adicional
+Long atrapado: Entró en long @ $70,500, precio ahora @ $70,290 (-$210, -0.30%)
+  → Cuanto más tiempo pasa, más presión psicológica y financiera
+  → Eventualmente venderá (stop loss o capitulación)
+  → Creará presión VENDEDORA adicional → niveles de entrada se convierten en resistencias
 
-Corto atrapado: Entró en short @ $70,500, precio ahora @ $70,620 (+$120 de su entry)
-→ Tendrá que comprar para detener pérdida
-→ Creará presión compradora adicional
+Corto atrapado: Entró en short @ $70,300, precio ahora @ $70,550 (+$250, +0.36%)
+  → Stop loss por encima del entry va siendo alcanzado
+  → Eventualmente comprará (stop o short covering)
+  → Creará presión COMPRADORA adicional → niveles de entrada se convierten en soportes
 ```
 
-#### Detección
+**¿Por qué importa para el trading?**
+
+Los trapped traders generan **flujos predecibles**:
+- Una concentración de longs atrapados por encima del precio actual → resistencia dinámica (ventas forzadas)
+- Una concentración de shorts atrapados por debajo del precio actual → soporte dinámico (compras forzadas)
+- Cuanto mayor el volumen atrapado y la pérdida acumulada (loss_pct), mayor la urgencia de cerrar
+
+No hay seed histórico desde klines. El detector requiere datos tick-by-tick para construir su mapa de zonas. Al arrancar en frío, tarda entre 30-60 barras en acumular historial significativo.
+
+#### Lógica de Detección — Paso a Paso
+
+La detección tiene tres fases por cada barra cerrada:
+
+**Fase 1 — Acumulación por trade (tick a tick)**
+
+Cada trade agresivo que llega via `aggTrade` se acumula en `_period_buf`:
+
+```python
+PRICE_BIN = 50.0  # bins de $50 fijos, sin importar el TF
+
+level = floor(price / 50) * 50  # $70,483 → bin $70,450
+_period_buf[tf][level]["buy_vol"]  += qty  # si is_buy
+_period_buf[tf][level]["sell_vol"] += qty  # si not is_buy
+```
+
+El `PRICE_BIN` de $50 es fijo para todos los timeframes porque lo que nos interesa es comparar volúmenes entre niveles, no la resolución temporal. A $70.000 BTC, $50 es ≈0.07% del precio — suficientemente granular para capturar estructura intra-barra.
+
+**Fase 2 — Cierre de barra: filtro p75 + almacenamiento en vol_map**
+
+Al cerrar cada barra (`close_period`):
 
 ```
-Parámetros:
-  PRICE_BIN = $50           # Granularidad de niveles
-  TRAP_THRESHOLD = $100       # Precio debe moverse >$100 contra posición
-  MAX_BARS_AGE = 50 barras   # Considerar hasta 50 barras atrás
-
-Lógica:
-  - Para cada barra, calcular el "entry zones" de trades grandes
-  - Si precio actual está >$100 por debajo del nivel → longs atrapados
-  - Si precio actual está >$100 por arriba del nivel → shorts atrapados
+1. Calcular all_vols = [buy_vol + sell_vol] para todos los bins del buffer
+2. Ordenar all_vols y calcular p75 (percentil 75 del volumen intra-barra)
+3. Guardar p75 en _vol_history[tf] (para referencia futura)
+4. Para cada bin con total_vol >= p75:
+   → Almacenar en _vol_map[tf][level] = {buy_vol, sell_vol, bar_index}
+5. Expirar zonas antiguas: borrar las que tengan (bar_index_actual - bar_index_zona) > MAX_BARS_AGE[tf]
+6. Limpiar _period_buf[tf] = {}
 ```
 
-#### Indicadores que Produce
+El filtro p75 asegura que solo los niveles con **actividad significativa** se guarden — no ruido de baja liquidez.
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `trapped_longs_active_{tf}` | Booleano: hay longs atrapados |
-| `trapped_longs_count_{tf}` | Cantidad de longs atrapados |
-| `trapped_longs_volume_{tf}` | Volumen de longs atrapados |
-| `trapped_longs_zones_{tf}` | Lista de zonas con longs atrapados |
-| `trapped_shorts_active_{tf}` | Booleano: hay shorts atrapados |
-| `trapped_shorts_count_{tf}` | Cantidad de shorts atrapados |
-| `trapped_shorts_volume_{tf}` | Volumen de shorts atrapados |
-| `trapped_shorts_zones_{tf}` | Lista de zonas con shorts atrapados |
+**Fase 3 — Consulta: umbral adaptativo por TF**
+
+Al llamar `get_trapped(tf)`, el detector compara el precio actual contra cada zona guardada:
+
+```
+threshold_usd = precio_actual * TRAP_THRESHOLD_PCT[tf] / 100
+
+Para cada zona en vol_map[tf]:
+  Si buy_vol > 0 Y precio_actual < nivel - threshold_usd:
+    → Long atrapado (compró aquí, precio cayó más del threshold)
+    → loss_pct = (nivel - precio_actual) / nivel * 100
+
+  Si sell_vol > 0 Y precio_actual > nivel + threshold_usd:
+    → Short atrapado (vendió aquí, precio subió más del threshold)
+    → loss_pct = (precio_actual - nivel) / nivel * 100
+```
+
+Las zonas se ordenan por `loss_pct` descendente (las más atrapadas primero). Se retornan hasta 20 zonas por lado.
+
+#### Umbral Adaptativo — TRAP_THRESHOLD_PCT
+
+En v1 el umbral era fijo en $100 USD. El problema: a $40.000 BTC, $100 = 0.25% — muy amplio. A $100.000 BTC, $100 = 0.10% — muy estrecho. Y lo que cuenta como "trampa" varía por horizonte temporal: un scalper en 5m se siente atrapado con 0.15% de movimiento en contra; un trader diario en 4h no se inquieta hasta que el precio se movió 0.60%.
+
+```python
+TRAP_THRESHOLD_PCT = {
+    "5m":  0.15,   # % del precio actual
+    "15m": 0.20,
+    "1h":  0.35,
+    "4h":  0.60,
+    "1D":  1.00,
+}
+```
+
+**Ejemplo a precio BTC = $70,000:**
+
+| TF | Threshold % | Threshold USD | Interpretación |
+|----|-------------|---------------|----------------|
+| 5m | 0.15% | **$105** | Scalper — atrapado en $105 de movimiento adverso |
+| 15m | 0.20% | **$140** | Intradía corto — necesita más confirmación |
+| 1h | 0.35% | **$245** | Intradía — buffer para ruido normal |
+| 4h | 0.60% | **$420** | Contexto — movimiento significativo de sesión |
+| 1D | 1.00% | **$700** | Macro — solo trampas estructurales |
+
+**Ejemplo a precio BTC = $95,000:**
+
+| TF | Threshold USD equivalente |
+|----|--------------------------|
+| 5m | **$142.50** |
+| 15m | **$190.00** |
+| 1h | **$332.50** |
+| 4h | **$570.00** |
+| 1D | **$950.00** |
+
+El threshold escala automáticamente con el precio — sin intervención manual.
+
+#### Timeframes Disponibles
+
+| TF | Horizonte | Zonas típicas | Uso principal |
+|----|-----------|---------------|---------------|
+| **5m** | ≈ 8h (96 barras) | Trampas de scalping recientes | Timing de entrada/salida en scalp |
+| **15m** | ≈ 16h (64 barras) | Trampas intradía del día actual | Sesgo para trades intradía |
+| **1h** | ≈ 1 día (24 barras) | Trampas de la sesión entera | Niveles de soporte/resistencia dinámica |
+| **4h** | ≈ 7 días (42 barras) | Trampas de la semana | Contexto macro para filtros |
+| **1D** | ≈ 1 mes (30 barras) | Trampas estructurales | Solo para IA y contexto de largo plazo |
+
+#### Almacenamiento: vol_map vs vol_history vs snap_history
+
+```
+_period_buf[tf]          — Buffer intra-barra. Acumula buy_vol/sell_vol por bin de precio.
+                           Se limpia al cierre de cada barra. No persiste entre barras.
+
+_vol_map[tf]             — Mapa de zonas significativas (p75+). Persiste entre barras.
+                           Clave: nivel de precio (bin $50). Valor: {buy_vol, sell_vol, bar_index}
+                           Las zonas expiran cuando (bar_index_actual - bar_index_zona) > MAX_BARS_AGE[tf]
+
+_vol_history[tf]         — Historial del p75 intra-barra por TF. deque(maxlen=TRAPPED_LOOKBACK[tf])
+                           Guarda el p75 de cada barra cerrada. Usado internamente para el filtro de
+                           significancia. No se expone como indicador.
+
+_snap_history[tf]        — Historial de snapshots de actividad trapped al cierre de cada barra.
+                           Guarda: {longs_count, shorts_count, total_count, total_volume, max_loss_pct}
+                           SOLO para 5m/15m/1h — estos TFs tienen suficiente actividad para percentiles.
+                           4h y 1D NO tienen snap_history porque cambian muy lento.
+```
+
+**Parámetros de capacidad:**
+
+```python
+TRAPPED_LOOKBACK = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+# Mapa unificado — mismo horizonte que Delta/CVD/Absorption/Sweep
+
+MAX_BARS_AGE = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+# Idéntico a TRAPPED_LOOKBACK — una zona vive exactamente el horizonte del TF
+
+TRAPPED_SNAPSHOT_HISTORY = {"5m": 96, "15m": 64, "1h": 24}
+# 4h y 1D excluidos — muy pocas barras para estadísticas confiables
+```
+
+**¿Hay reset diario/semanal?** No. Las zonas simplemente expiran por antigüedad (`MAX_BARS_AGE`). No existe ningún reset programado por hora, día o semana.
+
+#### Análisis de Percentiles — snapshot_window()
+
+Para los TFs con `snap_history` (5m, 15m, 1h), al cierre de cada barra el módulo llama `snapshot_window(tf)`. Esta función:
+
+```
+1. Llama get_trapped(tf) para obtener el estado actual de zonas
+2. Calcula:
+   - longs_count  = len(longs)
+   - shorts_count = len(shorts)
+   - total_count  = longs_count + shorts_count
+   - total_volume = sum(buy_vol + sell_vol para todas las zonas)
+   - max_loss_pct = máxima pérdida entre todas las zonas
+3. Guarda el snapshot en _snap_history[tf]
+4. Debounce de 10 segundos para evitar duplicados al cierre de barra
+```
+
+Luego `get_percentile_stats(tf)` compara el estado actual contra ese historial:
+
+```python
+longs_pct  = percentile_rank(len(longs),  hist_longs_counts)
+shorts_pct = percentile_rank(len(shorts), hist_shorts_counts)
+vol_pct    = percentile_rank(total_vol,   hist_volumes)
+
+# Severidad: usa el percentil más alto de los tres
+max_pct  = max(longs_pct, shorts_pct, vol_pct)
+severity = clasificar(max_pct)
+```
+
+La severidad se basa en el **máximo** porque si cualquier dimensión (conteo de longs, conteo de shorts, o volumen total) está en percentil extremo, la situación es notable aunque las otras no lo sean.
+
+**Clasificación de severidad:**
+
+| Percentil (max) | Severidad | Badge |
+|-----------------|-----------|-------|
+| ≥ 90 | `EXTREME` 🔴 | Fondo rojo — situación excepcional de traders atrapados |
+| ≥ 75 | `STRONG` 🟡 | Fondo naranja — acumulación notable, atención alta |
+| ≥ 50 | `NORMAL` ⬜ | Fondo gris oscuro — actividad normal |
+| < 50 | `WEAK` ⬛ | Fondo casi negro — pocas zonas o volumen bajo |
+| N/A (< 5 snaps) | `UNKNOWN` — | Sin historial suficiente aún |
+
+Mínimo 5 snapshots para calcular percentiles. Si hay menos, `severity=None`, `longs_count_pct=None`, etc.
+
+**Dominancia:**
+
+```python
+if len(longs) > len(shorts) * 1.3:
+    dominant = "LONGS"    # Longs atrapados dominan → presión VENDEDORA (bearish)
+elif len(shorts) > len(longs) * 1.3:
+    dominant = "SHORTS"   # Shorts atrapados dominan → presión COMPRADORA (bullish)
+else:
+    dominant = "BALANCED" # Ambos lados similares
+```
+
+Nota contraintuitiva: `dominant="LONGS"` significa que HAY MUCHOS LONGS ATRAPADOS — y eso es una señal **bearish** porque ellos eventualmente venderán. `dominant="SHORTS"` es señal **bullish** (forzados a comprar).
+
+#### Indicadores que Produce (16 por TF × 5 TFs = 80 indicadores)
+
+**Indicadores originales (10 — compatibilidad con YAML y Motor de Señales):**
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `trapped_longs_active_{tf}` | bool | `True` si hay al menos una zona de longs atrapados |
+| `trapped_longs_count_{tf}` | int | Número de zonas de $50 con longs atrapados |
+| `trapped_longs_volume_{tf}` | float | Volumen buy total de todas las zonas de longs (BTC) |
+| `trapped_longs_zones_{tf}` | list | Hasta 10 zonas: `{level, buy_vol, sell_vol, bars_ago, loss_pct}` |
+| `trapped_longs_nearest_{tf}` | dict/None | La zona de longs con mayor `loss_pct` (la más atrapada) |
+| `trapped_shorts_active_{tf}` | bool | `True` si hay al menos una zona de shorts atrapados |
+| `trapped_shorts_count_{tf}` | int | Número de zonas de $50 con shorts atrapados |
+| `trapped_shorts_volume_{tf}` | float | Volumen sell total de todas las zonas de shorts (BTC) |
+| `trapped_shorts_zones_{tf}` | list | Hasta 10 zonas: `{level, buy_vol, sell_vol, bars_ago, loss_pct}` |
+| `trapped_shorts_nearest_{tf}` | dict/None | La zona de shorts con mayor `loss_pct` (la más atrapada) |
+
+**Indicadores nuevos v2.0 (6 — análisis histórico y severidad):**
+
+| Indicador | Tipo | Descripción |
+|-----------|------|-------------|
+| `trapped_longs_count_pct_{tf}` | float/None | Percentil del conteo de longs vs historial (0-100). Solo 5m/15m/1h |
+| `trapped_shorts_count_pct_{tf}` | float/None | Percentil del conteo de shorts vs historial (0-100). Solo 5m/15m/1h |
+| `trapped_volume_pct_{tf}` | float/None | Percentil del volumen total atrapado vs historial (0-100). Solo 5m/15m/1h |
+| `trapped_severity_{tf}` | str/None | Clasificación: `EXTREME` / `STRONG` / `NORMAL` / `WEAK` / `UNKNOWN` |
+| `trapped_dominant_{tf}` | str | Qué lado domina: `LONGS` (→bearish) / `SHORTS` (→bullish) / `BALANCED` |
+| `trapped_max_loss_pct_{tf}` | float | Mayor `loss_pct` entre todas las zonas activas (0.0 si no hay ninguna) |
+
+**Estructura de cada zona en `trapped_longs_zones_{tf}` / `trapped_shorts_zones_{tf}`:**
+
+```python
+{
+    "level":    70450.0,    # Precio del bin ($50) — esquina inferior del nivel
+    "buy_vol":  2.3480,     # Volumen comprador acumulado en ese bin (BTC)
+    "sell_vol": 0.1240,     # Volumen vendedor acumulado en ese bin (BTC)
+    "bars_ago": 12,         # Cuántas barras atrás fue registrado este nivel
+    "loss_pct": 0.38,       # Pérdida acumulada de la zona (% del precio del nivel)
+}
+```
 
 #### Ejemplo Completo
 
 ```
 Timestamp: 2026-03-26 14:35:00 UTC
-Precio actual: 70,380 USDT
-Timeframe: 5m
+Precio actual: $70,290
+Timeframe: 5m (threshold = 0.15%)
+threshold_usd = $70,290 × 0.15 / 100 = $105.44
 
-Zonas de trades昨天的 (últimas 50 barras 5m = ~4h):
+───────────────────────────────────────────────────────
+vol_map[5m] después de 40 barras activas:
+───────────────────────────────────────────────────────
+Nivel $71,000 │ buy_vol=3.84, sell_vol=0.42 │ bar 29 (11 barras atrás)
+Nivel $70,550 │ buy_vol=1.72, sell_vol=0.08 │ bar 33 (7 barras atrás)
+Nivel $70,500 │ buy_vol=0.41, sell_vol=2.18 │ bar 36 (4 barras atrás)
+Nivel $70,450 │ buy_vol=1.25, sell_vol=0.33 │ bar 38 (2 barras atrás)
+Nivel $70,200 │ buy_vol=0.18, sell_vol=1.65 │ bar 31 (9 barras atrás)
+───────────────────────────────────────────────────────
 
-Zona $70,520-$70,540 (hace 2 horas):
-  - 45 trades de compra, avg price $70,530
-  - Precio actual: $70,380
-  - Diferencia: $70,380 - $70,530 = -$150
+Evaluación de cada zona (precio actual $70,290, threshold $105.44):
 
-  → Shorts atrapados en $70,530! (precio subió $150 por encima)
+Nivel $71,000:
+  buy_vol > 0 ✅ → precio < 71,000 - 105.44 = 70,894.56 ✅ ($70,290 < $70,894)
+  loss_pct = (71,000 - 70,290) / 71,000 × 100 = 1.00%
+  → LONG ATRAPADO (perdiendo 1.00%)
 
-Zona $70,350-$70,380 (hace 1 hora):
-  - 67 trades de venta, avg price $70,365
-  - Precio actual: $70,380
-  - Diferencia: $70,380 - $70,365 = +$15
+Nivel $70,550:
+  buy_vol > 0 ✅ → precio < 70,550 - 105.44 = 70,444.56 ✅ ($70,290 < $70,444)
+  loss_pct = (70,550 - 70,290) / 70,550 × 100 = 0.37%
+  → LONG ATRAPADO (perdiendo 0.37%)
 
-  → No hay traps (el precio está dentro del rango)
+Nivel $70,500:
+  sell_vol > 0 ✅ → precio > 70,500 + 105.44 = 70,605.44? NO ($70,290 < $70,605)
+  → NO ATRAPADO (precio no subió suficiente)
 
-Zona $70,500-$70,520 (hace 30 min):
-  - 34 trades de compra, avg price $70,510
-  - Precio actual: $70,380
-  - Diferencia: $70,380 - $70,510 = -$130
+Nivel $70,450:
+  buy_vol > 0 ✅ → precio < 70,450 - 105.44 = 70,344.56? NO ($70,290 > $70,344? NO)
+    Espera: $70,290 < $70,344.56 ✅ ($70,290 < $70,344)
+  loss_pct = (70,450 - 70,290) / 70,450 × 100 = 0.23%
+  → LONG ATRAPADO (perdiendo 0.23%)
 
-  → Longs atrapados en $70,510! (precio cayó $130 por debajo)
+Nivel $70,200:
+  sell_vol > 0 ✅ → precio > 70,200 + 105.44 = 70,305.44? NO ($70,290 < $70,305)
+  → NO ATRAPADO (threshold no alcanzado)
 
-trapped_longs_active_5m = True
-trapped_longs_count_5m = 1 zona
-trapped_longs_volume_5m = 34 trades (estimado ~45 BTC)
-trapped_longs_zones_5m = [{"zone": "70500-70520", "avg_price": 70510, "pct_loss": -0.18%}]
+───────────────────────────────────────────────────────
+Resultado:
+───────────────────────────────────────────────────────
+longs = [
+  {level: 71000, buy_vol: 3.84, sell_vol: 0.42, bars_ago: 11, loss_pct: 1.00},
+  {level: 70550, buy_vol: 1.72, sell_vol: 0.08, bars_ago:  7, loss_pct: 0.37},
+  {level: 70450, buy_vol: 1.25, sell_vol: 0.33, bars_ago:  2, loss_pct: 0.23},
+]  ← ordenados por loss_pct desc
 
-trapped_shorts_active_5m = True
-trapped_shorts_count_5m = 1 zona
-trapped_shorts_volume_5m = 45 trades (estimado ~60 BTC)
-trapped_shorts_zones_5m = [{"zone": "70520-70540", "avg_price": 70530, "pct_profit": +0.21%}]
+shorts = []  ← ningún short atrapado en este momento
+
+trapped_longs_active_5m       = True
+trapped_longs_count_5m        = 3
+trapped_longs_volume_5m       = 3.84 + 1.72 + 1.25 = 6.81 BTC
+trapped_longs_nearest_5m      = {level: 71000, loss_pct: 1.00, ...}
+trapped_shorts_active_5m      = False
+trapped_shorts_count_5m       = 0
+trapped_shorts_volume_5m      = 0.0
+trapped_dominant_5m           = "LONGS"   (3 > 0 × 1.3)
+trapped_max_loss_pct_5m       = 1.00
+
+───────────────────────────────────────────────────────
+Cálculo de percentiles (snap_history tiene 40 snapshots):
+───────────────────────────────────────────────────────
+hist_longs_count  → últimas 40 barras: avg=1.2, max=5
+hist_shorts_count → últimas 40 barras: avg=0.8, max=4
+hist_volumes      → últimas 40 barras: avg=2.4 BTC, max=12.1 BTC
+
+longs_count_pct = percentile_rank(3, hist) = 80.0   ← 3 longs en P80
+shorts_count_pct = percentile_rank(0, hist) = 15.0
+volume_pct       = percentile_rank(6.81, hist) = 88.0
+
+max_pct  = max(80.0, 15.0, 88.0) = 88.0 → STRONG (≥75, <90)
+severity = "STRONG"
+
+trapped_longs_count_pct_5m  = 80.0
+trapped_shorts_count_pct_5m = 15.0
+trapped_volume_pct_5m       = 88.0
+trapped_severity_5m         = "STRONG"
 ```
 
-**Interpretación:** Hay **shorts atrapados** en $70,530 que actualmente están en +$150 de profit. Tarde o temprano necesitarán tomar profit (comprar), lo que crearásupport en ese nivel. También hay longs atrapados en $70,510 con -$130 de pérdida, que eventualmentecerrarán (vender), creando resistencia en ese nivel.
+**Interpretación:** Hay 3 zonas de longs atrapados (P80 en frecuencia histórica, P88 en volumen) con 6.81 BTC de volumen buy acumulado. La zona más crítica es $71.000 con 1.00% de pérdida — esos compradores están bajo presión importante. La severidad STRONG indica que la situación es notable pero no excepcional. Dominancia LONGS → sesgo bajista mientras esas zonas existan. Esperar que el precio suba hacia $71.000 para ver cómo reacciona: si los longs capitularon → breakout real; si el volumen sell aumenta → resistencia renovada.
+
+#### Tabla Frontend — TRADERS ATRAPADOS
+
+**Selector de TF:** Botones 5m / 15m / 1h / 4h / 1D en el header. Cada TF tiene su color `tfColor()`.
+
+**Borde dinámico de severidad:**
+- `EXTREME` → borde rojo `#ef4444`
+- `STRONG` → borde naranja/amarillo `#f59e0b`
+- Otros → borde gris oscuro `#1e293b`
+
+**Panel de resumen (2×2 grid):**
+
+| Celda | Contenido |
+|-------|-----------|
+| Longs | Conteo de zonas de longs + badge P{percentil} |
+| Shorts | Conteo de zonas de shorts + badge P{percentil} |
+| Severidad | Badge `EXTREME` / `STRONG` / `NORMAL` / `WEAK` |
+| Presión | Badge `LONGS` (verde) / `SHORTS` (rojo) / `BALANCED` (gris) |
+
+**Colores de badges percentil:**
+
+| Rango | Color badge | Significado |
+|-------|-------------|-------------|
+| P90+ | Fondo rojo `#7f1d1d`, texto `#fca5a5` | Excepcional — top 10% histórico |
+| P75-89 | Fondo naranja `#78350f`, texto `#fcd34d` | Notable — top 25% |
+| P50-74 | Fondo cyan oscuro `#164e63`, texto `#67e8f9` | Sobre la mediana |
+| < P50 | Fondo gris `#1e293b`, texto `#94a3b8` | Normal o bajo |
+
+**Lista de zonas — columnas:**
+
+| Col | Ancho | Contenido |
+|-----|-------|-----------|
+| Nivel ($) | 90px | Precio del bin (fuente verde para longs, roja para shorts) |
+| Vol (BTC) | 65px | `buy_vol + sell_vol` de la zona |
+| Barras | 55px | `bars_ago` — antigüedad de la zona en barras |
+| Pérdida% | 55px | `loss_pct` — pérdida acumulada (siempre rojo) |
+
+Se muestran hasta 5 zonas de longs y hasta 5 de shorts.
+
+**Footer:** Pérdida máxima (`trapped_max_loss_pct_{tf}`) cuando `> 0`.
+
+**Estado vacío:** "Sin traders atrapados detectados" si `!longsActive && !shortsActive`.
+
+#### Cómo se Usa en el Motor de Señales
+
+```yaml
+# Shorts atrapados como soporte → sesgo bullish (forced buyers above)
+required_conditions:
+  - module: "orderflow"
+    indicator: "trapped_shorts_active"
+    timeframe: "5m"
+    operator: "=="
+    value: true
+    description: "Shorts atrapados activos en 5m → presión compradora latente"
+
+# Longs atrapados como filtro anti-entry (resistencia dinámica)
+context_filters:
+  - indicator: "trapped_longs_active_4h"
+    op: "=="
+    value: false
+    description: "Sin longs atrapados 4H por encima (evitar entrar contra resistencia)"
+
+# Severidad para aumentar confianza en la señal
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "trapped_severity"
+      timeframe: "5m"
+      operator: "in"
+      value: ["STRONG", "EXTREME"]
+      description: "Presión de traders atrapados notable (P75+)"
+```
+
+**Señales de alta confianza:**
+
+- `trapped_shorts_active_5m=True + severity=EXTREME + dominant=SHORTS` → concentración excepcional de shorts atrapados → soporte muy fuerte debajo del precio → óptimo para entradas long en pullback
+- `trapped_longs_active_4h=True + trapped_longs_count_4h >= 3` → múltiples zonas de resistencia estructural semanal → evitar longs hasta que esas zonas se limpien o el precio las supere con volumen
+- `trapped_dominant_5m=LONGS + trapped_dominant_15m=LONGS` → confluencia multi-TF de presión vendedora → sesgo bajista para scalping e intradía
+- `trapped_max_loss_pct_1h >= 0.5` → la zona más atrapada lleva ≥0.5% de pérdida → dolor financiero real → probabilidad alta de cierre inminente de esas posiciones
 
 ### 3.8 LiquidationTracker — Liquidaciones Forzadas
 

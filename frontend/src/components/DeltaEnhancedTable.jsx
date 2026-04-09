@@ -1,11 +1,25 @@
 import useStore from '../hooks/useStore'
+import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
+// Horizonte operativo por TF — refleja DELTA_ACCUM_BARS_BY_TF del backend
+const ACCUM_WINDOW = {
+  '5m':  { bars: 96,  label: '8h',  role: 'Scalping' },
+  '15m': { bars: 64,  label: '16h', role: 'Intradía' },
+  '1h':  { bars: 24,  label: '1d',  role: 'Intradía-L' },
+  '4h':  { bars: 42,  label: '7d',  role: 'Contexto/IA' },
+  '1D':  { bars: 30,  label: '1m',  role: 'Macro/IA' },
+}
+
+// Colores por timeframe para la badge — definidos en utils/colors.js
+const ROLE_COLORS = TF_ROLE_COLORS
+
 function fmtBTC(val) {
-  if (!val && val !== 0) return '—'
+  if (val === null || val === undefined) return '—'
   const abs = Math.abs(val)
   if (abs >= 1000) return `${(val / 1000).toFixed(1)}K`
+  if (abs >= 100)  return val.toFixed(1)
   return val.toFixed(2)
 }
 
@@ -17,14 +31,48 @@ function fmtDelta(val) {
 
 function fmtPct(val) {
   if (val === null || val === undefined) return '—'
+  return `${(val * 100).toFixed(1)}%`
+}
+
+function fmtStrength(val) {
+  if (val === null || val === undefined) return '—'
   return `${val.toFixed(1)}%`
 }
 
 function deltaColor(val) {
   if (val === null || val === undefined) return '#475569'
-  if (val > 0.01) return '#22c55e'
-  if (val < -0.01) return '#ef4444'
+  if (val > 0) return '#22c55e'
+  if (val < 0) return '#ef4444'
   return '#64748b'
+}
+
+function deltaRatioColor(val) {
+  if (val === null || val === undefined) return '#475569'
+  // ratio viene como delta/vol_total: positivo = comprador, negativo = vendedor
+  if (val > 0.02)  return '#22c55e'
+  if (val < -0.02) return '#ef4444'
+  return '#64748b'
+}
+
+function domBadge(dom) {
+  if (!dom) return { text: '—', color: '#64748b', bg: 'transparent' }
+  if (dom === 'BUYERS')  return { text: 'BUYERS',  color: '#22c55e', bg: 'rgba(34,197,94,0.1)' }
+  if (dom === 'SELLERS') return { text: 'SELLERS', color: '#ef4444', bg: 'rgba(239,68,68,0.1)' }
+  return { text: 'NEUTRAL', color: '#94a3b8', bg: 'rgba(148,163,184,0.08)' }
+}
+
+function nBarsLabel(n, window) {
+  if (!n && n !== 0) return '—'
+  if (n >= window) return `${n}/${window}` // historial lleno
+  return `${n}/${window}` // cargando
+}
+
+function nBarsColor(n, window) {
+  if (!n) return '#475569'
+  const pct = n / window
+  if (pct >= 0.9) return '#22c55e'  // lleno
+  if (pct >= 0.5) return '#f59e0b'  // cargando
+  return '#ef4444'                   // pocos datos
 }
 
 export default function DeltaEnhancedTable() {
@@ -32,63 +80,226 @@ export default function DeltaEnhancedTable() {
   const of = indicators?.orderflow || {}
 
   const rows = TIMEFRAMES.map((tf) => {
-    const delta = of[`delta_${tf}`]
-    const session = of[`delta_session_${tf}`]
-    const accum24 = of[`delta_accum_24bars_${tf}`]
-    const fuerza = of[`delta_strength_pct_${tf}`]
-    const dominance = of[`delta_dominance_${tf}`]
-    return { tf, delta, session, accum24, fuerza, dominance }
+    const win = ACCUM_WINDOW[tf]
+    const delta      = of[`delta_${tf}`]
+    const deltaCur   = of[`delta_current_${tf}`]
+    const accum      = of[`delta_accum_24bars_${tf}`]       // nombre legacy del backend
+    const accumN     = of[`delta_accum_24bars_${tf}_n`]     // barras reales cargadas
+    const ratio24    = of[`delta_ratio_24bars_${tf}`]        // delta/volTotal de la ventana
+    const strength   = of[`delta_strength_${tf}`]
+    const dominance  = of[`delta_dominance_${tf}`]
+    const buyVol     = of[`delta_buy_volume_${tf}`]
+    const sellVol    = of[`delta_sell_volume_${tf}`]
+    return { tf, win, delta, deltaCur, accum, accumN, ratio24, strength, dominance, buyVol, sellVol }
   })
 
-  function domLabel(dom) {
-    if (!dom) return { text: '—', color: '#64748b' }
-    if (dom === 'BUYERS') return { text: 'BUYERS', color: '#22c55e' }
-    if (dom === 'SELLERS') return { text: 'SELLERS', color: '#ef4444' }
-    return { text: 'NEUTRAL', color: '#94a3b8' }
-  }
-
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
-      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: '1px solid #1e293b' }}>
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#6366f1' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">DELTA ORDER FLOW</span>
+    <div
+      className="rounded"
+      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}
+    >
+      {/* Header */}
+      <div
+        className="px-4 py-2 flex items-center justify-between"
+        style={{ borderBottom: '1px solid #1e293b' }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#6366f1' }} />
+          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+            DELTA ORDER FLOW
+          </span>
+        </div>
+        <span className="text-xs" style={{ color: '#475569' }}>
+          Ventana variable por TF
+        </span>
       </div>
 
-      <div className="font-mono text-xs">
-        <div
-          className="grid px-3 py-1 font-semibold"
-          style={{ gridTemplateColumns: '40px 70px 80px 90px 60px 80px', borderBottom: '1px solid #1e293b', color: '#475569' }}
-        >
-          <span>TF</span>
-          <span className="text-right pr-2">Delta</span>
-          <span className="text-right pr-2">Acum Ses.</span>
-          <span className="text-right pr-2">Acum 24B</span>
-          <span className="text-right pr-2">Fuerza%</span>
-          <span className="text-center">Dominancia</span>
-        </div>
+      {/* Columnas header */}
+      <div
+        className="grid px-3 py-1 font-semibold"
+        style={{
+          gridTemplateColumns: '50px 68px 68px 88px 68px 72px 65px',
+          borderBottom: '1px solid #1e293b',
+          color: '#475569',
+          fontSize: '10px',
+          letterSpacing: '0.05em',
+        }}
+      >
+        <span>TF</span>
+        <span className="text-right pr-1">Delta</span>
+        <span className="text-right pr-1">D.Actual</span>
+        <span className="text-right pr-1">Acum Ventana</span>
+        <span className="text-right pr-1">Ratio</span>
+        <span className="text-right pr-1">Fuerza%</span>
+        <span className="text-center">Dominio</span>
+      </div>
 
-        {rows.map(({ tf, delta, session, accum24, fuerza, dominance }) => {
-          const dom = domLabel(dominance)
-          return (
+      {/* Filas */}
+      {rows.map(({ tf, win, delta, deltaCur, accum, accumN, ratio24, strength, dominance, buyVol, sellVol }, i) => {
+        const dom = domBadge(dominance)
+        const role = ROLE_COLORS[win.role]
+        const dataReady = accumN >= win.bars * 0.5  // al menos 50% del historial
+
+        return (
+          <div key={tf}>
+            {/* Fila principal */}
             <div
-              key={tf}
-              className="grid px-3 py-1"
-              style={{ gridTemplateColumns: '40px 70px 80px 90px 60px 80px', borderBottom: '1px solid #0d1520' }}
+              className="grid px-3 py-1 items-center"
+              style={{
+                gridTemplateColumns: '50px 68px 68px 88px 68px 72px 65px',
+                backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
+                borderBottom: '1px solid #0d1520',
+                fontSize: '11px',
+                fontFamily: 'monospace',
+              }}
             >
-              <span style={{ color: '#64748b' }}>{tf}</span>
-              <span className="text-right pr-2" style={{ color: deltaColor(delta) }}>{fmtDelta(delta)}</span>
-              <span className="text-right pr-2" style={{ color: deltaColor(session) }}>{fmtDelta(session)}</span>
-              <span
-                className="text-right pr-2 font-semibold"
-                style={{ color: deltaColor(accum24) }}
-              >
-                {fmtDelta(accum24)}
+              {/* TF + badge de rol */}
+              <div className="flex flex-col gap-0.5">
+                <span style={{ color: '#94a3b8', fontWeight: 600 }}>{tf}</span>
+                <span
+                  style={{
+                    fontSize: '8px',
+                    color: role.text,
+                    backgroundColor: role.bg,
+                    borderRadius: '2px',
+                    padding: '0 3px',
+                    lineHeight: '12px',
+                    display: 'inline-block',
+                    letterSpacing: '0.02em',
+                  }}
+                >
+                  {win.role}
+                </span>
+              </div>
+
+              {/* Delta barra cerrada */}
+              <span className="text-right pr-1" style={{ color: deltaColor(delta) }}>
+                {fmtDelta(delta)}
               </span>
-              <span className="text-right pr-2" style={{ color: '#94a3b8' }}>{fmtPct(fuerza)}</span>
-              <span className="text-center" style={{ color: dom.color, fontSize: '10px' }}>{dom.text}</span>
+
+              {/* Delta barra en curso */}
+              <span className="text-right pr-1" style={{ color: deltaColor(deltaCur), opacity: 0.8 }}>
+                {fmtDelta(deltaCur)}
+              </span>
+
+              {/* Acumulado ventana — con indicador de carga */}
+              <div className="text-right pr-1">
+                <span
+                  style={{
+                    color: dataReady ? deltaColor(accum) : '#f59e0b',
+                    fontWeight: dataReady ? 600 : 400,
+                  }}
+                >
+                  {fmtDelta(accum)}
+                </span>
+              </div>
+
+              {/* Ratio delta/volumen de la ventana */}
+              <span className="text-right pr-1" style={{ color: deltaRatioColor(ratio24) }}>
+                {fmtPct(ratio24)}
+              </span>
+
+              {/* Fuerza % */}
+              <span className="text-right pr-1" style={{ color: '#94a3b8' }}>
+                {fmtStrength(strength)}
+              </span>
+
+              {/* Dominancia */}
+              <div className="flex justify-center">
+                <span
+                  style={{
+                    color: dom.color,
+                    backgroundColor: dom.bg,
+                    borderRadius: '3px',
+                    padding: '1px 4px',
+                    fontSize: '9px',
+                    letterSpacing: '0.03em',
+                    fontWeight: 600,
+                  }}
+                >
+                  {dom.text}
+                </span>
+              </div>
             </div>
-          )
-        })}
+
+            {/* Sub-fila: info de ventana + progreso de carga */}
+            <div
+              className="px-3 pb-1 flex items-center justify-between"
+              style={{
+                backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
+                borderBottom: i < rows.length - 1 ? '1px solid #1e293b' : 'none',
+              }}
+            >
+              {/* Contexto de la ventana */}
+              <div className="flex items-center gap-2" style={{ fontSize: '9px', color: '#475569' }}>
+                <span>
+                  Ventana:&nbsp;
+                  <span style={{ color: role.text }}>{win.bars}b ≈ {win.label}</span>
+                </span>
+                {buyVol !== undefined && sellVol !== undefined && (
+                  <>
+                    <span style={{ color: '#1e293b' }}>│</span>
+                    <span>
+                      B:&nbsp;<span style={{ color: '#22c55e' }}>{fmtBTC(buyVol)}</span>
+                      &nbsp;S:&nbsp;<span style={{ color: '#ef4444' }}>{fmtBTC(sellVol)}</span>
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Barra de progreso de carga del historial */}
+              <div className="flex items-center gap-1" style={{ fontSize: '9px' }}>
+                <span style={{ color: nBarsColor(accumN, win.bars) }}>
+                  {nBarsLabel(accumN, win.bars)}
+                </span>
+                <div
+                  style={{
+                    width: '40px',
+                    height: '3px',
+                    backgroundColor: '#1e293b',
+                    borderRadius: '2px',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.min(100, ((accumN || 0) / win.bars) * 100)}%`,
+                      height: '100%',
+                      backgroundColor: nBarsColor(accumN, win.bars),
+                      borderRadius: '2px',
+                      transition: 'width 0.5s ease',
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )
+      })}
+
+      {/* Footer: leyenda */}
+      <div
+        className="px-3 py-1.5 flex flex-wrap gap-x-4 gap-y-1"
+        style={{ borderTop: '1px solid #1e293b', fontSize: '9px', color: '#475569' }}
+      >
+        <span>
+          <span style={{ color: tfColor('5m') }}>●</span> Scalping 5m=8h
+        </span>
+        <span>
+          <span style={{ color: tfColor('15m') }}>●</span> Intradía 15m=16h
+        </span>
+        <span>
+          <span style={{ color: tfColor('1h') }}>●</span> Intradía-L 1h=1d
+        </span>
+        <span>
+          <span style={{ color: tfColor('4h') }}>●</span> Contexto 4h=7d
+        </span>
+        <span>
+          <span style={{ color: tfColor('1D') }}>●</span> Macro 1D=1m
+        </span>
+        <span style={{ marginLeft: 'auto' }}>
+          Ratio = delta / vol_total ventana
+        </span>
       </div>
     </div>
   )
