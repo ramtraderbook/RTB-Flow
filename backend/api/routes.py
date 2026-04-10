@@ -170,8 +170,9 @@ async def get_liquidations(
 
     liqs = _app_state.liq_tracker.get_recent(limit=limit)
     summary = _app_state.liq_tracker.get_summary()
+    summaries_by_tf = _app_state.liq_tracker.get_all_summaries()
 
-    return {"liquidations": liqs, "summary": summary, "count": len(liqs)}
+    return {"liquidations": liqs, "summary": summary, "summaries_by_tf": summaries_by_tf, "count": len(liqs)}
 
 
 # ── Indicator endpoints ────────────────────────────────────────────────

@@ -133,6 +133,8 @@ class AppState:
             "dom": dom,
             "recent_orders": self.aggressive_tracker.get_recent(limit=20),
             "recent_liqs": self.liq_tracker.get_recent(limit=10),
+            "liquidation_summary": self.liq_tracker.get_summary(),
+            "liquidation_summaries": self.liq_tracker.get_all_summaries(),
             "indicators": self.indicator_registry.get_snapshot() if self.indicator_registry else {},
             "signal_engine": self.signal_engine.get_status() if self.signal_engine else {},
         }
@@ -247,13 +249,7 @@ async def _on_liquidation(liq: dict) -> None:
         await state.indicator_registry.process_liquidation(liq)
 
     if state.ws_manager_server:
-        state.ws_manager_server.send_liquidation({
-            "price": enriched["price"],
-            "qty": enriched["quantity"],
-            "side": enriched["side"],
-            "value_usd": enriched["value_usd"],
-            "ts": enriched["timestamp"],
-        })
+        state.ws_manager_server.send_liquidation(enriched)
 
 
 async def _on_period_close(timeframe: str, data: dict) -> None:

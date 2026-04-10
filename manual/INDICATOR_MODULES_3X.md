@@ -3130,78 +3130,132 @@ optional_conditions:
 
 ### 3.8 LiquidationTracker — Liquidaciones Forzadas
 
-#### Concepto
+#### Concepto actual
 
-Las **liquidaciones** ocurren cuando traders con apalancamiento ven sus posiciones cerradas automáticamente porque el precio se movió en su contra. Las liquidaciones grandes son visibles en el orderbook como "bloques de ejecución" y pueden causar cascades de volatilidad.
+El `LiquidationTracker` consume el stream `forceOrder` de Binance y lo separa en dos capas:
 
-```
-Liquidation LONG: Short traders son liquidados
-→ Sus posiciones son compradas forzosamente
-→ Crean presión compradora momentánea
+1. **RAW event tape**: eventos individuales de liquidación, listos para el panel `RAW LIQUIDATIONS`.
+2. **OF summary**: agregación interpretada por timeframe, lista para `LIQUIDATIONS (OF)`.
 
-Liquidation SHORT: Long traders son liquidados
-→ Sus posiciones son vendidas forzosamente
-→ Crean presión vendedora momentánea
-```
-
-#### Cascade Detection
-
-Una **cascade** es cuando ≥10 liquidaciones del mismo lado ocurren en 60 segundos:
+La traducción es la misma en todo el sistema:
 
 ```
-CASCADE_WINDOW = 60s
-CASCADE_MIN_COUNT = 10 liquidaciones
-
-cascade_detectada si: count_same_side >= 10 en ventana de 60s
+side=BUY  → liquidación de SHORTS → compra forzada → presión alcista
+side=SELL → liquidación de LONGS  → venta forzada  → presión bajista
 ```
 
-#### Indicadores que Produce
+#### Timeframes y horizontes
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `liq_cascade_active` | Booleano: cascade activa (<60s) |
-| `liq_cascade_direction` | "LONG_LIQUIDATION"/"SHORT_LIQUIDATION" |
-| `liq_long_volume_{tf}` | Volumen liquidado long en TF |
-| `liq_short_volume_{tf}` | Volumen liquidado short en TF |
-| `liq_dominant_{tf}` | "LONGS"/"SHORTS"/"BALANCED" |
-| `liq_above_avg_{tf}` | Booleano: vol > 1.5× promedio últimas 5 barras |
+Trabaja en los 5 timeframes operativos y usa el mismo mapa de horizonte de Delta/CVD:
 
-#### Ejemplo Completo
+| TF | Horizonte | Barras retenidas |
+|----|-----------|------------------|
+| 5m | 8h  | 96 |
+| 15m | 16h | 64 |
+| 1h | 1d | 24 |
+| 4h | 7d | 42 |
+| 1D | 1m | 30 |
 
-```
-Timestamp: 2026-03-26 14:35:00 UTC
-forceOrder stream events:
+#### Qué se guarda y por cuánto tiempo
 
-  14:34:05 - LONG LIQUIDATED @ 70,480, qty=2.5 BTC, side=SELL
-  14:34:08 - LONG LIQUIDATED @ 70,475, qty=1.8 BTC, side=SELL
-  14:34:12 - LONG LIQUIDATED @ 70,468, qty=3.2 BTC, side=SELL
-  14:34:15 - LONG LIQUIDATED @ 70,460, qty=0.9 BTC, side=SELL
-  14:34:19 - LONG LIQUIDATED @ 70,455, qty=2.1 BTC, side=SELL
-  14:34:22 - LONG LIQUIDATED @ 70,448, qty=1.5 BTC, side=SELL
-  14:34:26 - LONG LIQUIDATED @ 70,440, qty=4.2 BTC, side=SELL
-  14:34:29 - LONG LIQUIDATED @ 70,432, qty=2.8 BTC, side=SELL
-  14:34:33 - LONG LIQUIDATED @ 70,425, qty=1.9 BTC, side=SELL
-  14:34:37 - LONG LIQUIDATED @ 70,418, qty=3.5 BTC, side=SELL
-  14:34:41 - LONG LIQUIDATED @ 70,410, qty=2.2 BTC, side=SELL  ← 11ma en 36s
-  14:34:52 - LONG LIQUIDATED @ 70,402, qty=1.6 BTC, side=SELL
+**RAW tape**
+- `liq_recent_list`: últimos **50** eventos para UI/WS.
+- Historial interno adicional: hasta **200** eventos enriquecidos.
 
-Liquidation cascade:
-  - 12 liquidaciones LONG en 47 segundos
-  - Volumen total: 30.2 BTC
-  - Side: todas LONG
+**Resumen por timeframe**
+- Ventana temporal activa: `window_seconds = timeframe_en_segundos × barras_retenidas`.
+- Historial de snapshots: `deque(maxlen=<barras_retenidas>)` por TF.
+- Campos como `liq_history_bars_{tf}` reflejan cuántos snapshots cerrados hay para ese TF.
 
-  → LIQ_CASCADE_ACTIVE = True
-  → LIQ_CASCADE_DIRECTION = "LONG_LIQUIDATION"
-  → Precio bajó de $70,480 a $70,402 (-$78 en 47s)
+**Ventana de cascada**
+- 60s, independiente de la vela.
+- `CASCADE_MIN_COUNT = 10`.
 
-liq_short_volume_5m = 0
-liq_long_volume_5m = 30.2 BTC
-liq_dominant_5m = "LONGS"
+#### Reset / expiración
 
-liq_above_avg_5m = True (30.2 > 1.5 × avg_5m de 8.2 = 12.3)
-```
+- No existe reset diario operativo.
+- `reset_daily()` es no-op.
+- El tape y los resúmenes se comportan como rolling windows.
+- Los snapshots viejos salen por `deque(maxlen=...)`.
+- La cascada expira por tiempo real (60s), no por cierre de vela.
 
-**Interpretación:** Hubo una **cascade de liquidaciones de longs** con 12 liquidaciones en 47 segundos ($30.2 BTC de volumen). El precio cayó $78 en el proceso. Este tipo de cascade frecuentemente encuentra soporte cuando todas las liquidaciones largas han sido absorbidas.
+#### Readiness / madurez
+
+Estados reales:
+
+- `warming_up`: menos de **1** snapshot cerrado o menos de **2** eventos.
+- `preliminary`: ya hay mínimo de arranque, pero todavía no alcanza madurez.
+- `mature`: **5+** snapshots cerrados y **3+** eventos.
+
+Lectura práctica:
+
+- **warming_up** = todavía no hay base suficiente; solo tape bruto.
+- **preliminary** = baseline en construcción; sirve para contexto, no para conclusiones fuertes.
+- **mature** = ya hay base estadística suficiente para interpretar dominancia, contexto y percentiles.
+
+#### Cascade rules
+
+Una **cascade** es una ráfaga de liquidaciones en 60s. Se activa si hay al menos 10 eventos del mismo lado dentro de esa ventana.
+
+La dirección se decide por:
+1. conteo dominante, y si empatan
+2. notional liquidado (`value_usd`).
+
+Campos:
+- `liq_cascade_active`
+- `liq_cascade_direction` → `LONG_LIQUIDATION` / `SHORT_LIQUIDATION`
+- `liq_cascade_volume`
+- `liq_cascade_count`
+
+#### RAW tape vs OF summary
+
+**RAW tape (`liq_recent_list`)**
+- Solo muestra eventos reales del stream.
+- No usa etiquetas de squeeze/exhaustion.
+- En UI debe leerse como `LIVE TAPE`, `BASELINE BUILDING`, `WARM-UP` o `NO EVENTS`.
+- Puede mostrar `CASCADE` cuando aplique.
+
+**OF summary (`liq_*_{tf}`)**
+- Resume la ventana activa por TF.
+- Aquí sí aparecen dominancia, señal, contexto, severidad y percentiles.
+- Cuando el TF no es `mature`, la interpretación fuerte se degrada a lectura neutra.
+
+#### Indicadores principales y lectura de trading
+
+| Indicador | Qué significa | Lectura trading |
+|-----------|---------------|-----------------|
+| `liq_recent_list` | Tape crudo de eventos | Úsalo como trigger, no como tesis completa |
+| `liq_long_volume_{tf}` / `liq_short_volume_{tf}` | BTC liquidado por lado | Mide qué lado está siendo barrido |
+| `liq_long_count_{tf}` / `liq_short_count_{tf}` | Conteo de eventos por lado | Muestra frecuencia del flujo forzado |
+| `liq_total_volume_{tf}` / `liq_total_count_{tf}` / `liq_total_value_usd_{tf}` | Tamaño total de la ventana | Mide intensidad del episodio |
+| `liq_imbalance_pct_{tf}` | `(short - long) / total × 100` | **Positivo = dominan shorts liquidados** (sesgo alcista). **Negativo = dominan longs liquidados** (sesgo bajista). |
+| `liq_dominant_{tf}` | `LONGS` / `SHORTS` / `BALANCED` | Lado que domina la ventana; se oculta a `BALANCED` hasta madurez |
+| `liq_signal_{tf}` | `LONG_SQUEEZE` / `SHORT_SQUEEZE` / `BALANCED` | Señal interpretada; se degrada a `BALANCED` hasta madurez |
+| `liq_context_{tf}` | `CONTINUATION` / `EXHAUSTION` / `NEUTRAL` | Si el flujo forzado sigue o se agota; se degrada a `NEUTRAL` hasta madurez |
+| `liq_severity_{tf}` | `WARMING_UP` / `LOW` / `NORMAL` / `HIGH` / `EXTREME` | Intensidad estadística del episodio, no dirección |
+| `liq_above_avg_{tf}` | True si supera 1.5× el promedio de las últimas 5 snapshots | Señala aceleración anómala; solo útil con baseline madura |
+| `liq_readiness_{tf}` | `warming_up` / `preliminary` / `mature` | Nivel real de confianza estructural |
+| `liq_confidence_score_{tf}` | 0-100 | Confianza sintética; solo es fiable cuando el TF es `mature` |
+| `liq_raw_dominant_{tf}` / `liq_raw_signal_{tf}` / `liq_raw_context_{tf}` | Lectura sin gating | Útil para debug y para ver la verdad cruda aunque aún no haya madurez |
+| `liq_value_percentile_{tf}` / `liq_count_percentile_{tf}` | Percentil vs historial del mismo TF | **Solo válidos en `mature`**; antes van en `None` |
+| `liq_percentile_ready_{tf}` | Booleano de madurez estadística | Debe ser `True` antes de confiar en Pv/Pc |
+| `liq_window_label_{tf}` | `8h`, `16h`, `1d`, `7d`, `1m` | Horizonte visible para UI |
+
+#### Cómo leerlo en trading
+
+- **SHORTS dominando + precio sube** → squeeze alcista en continuación.
+- **SHORTS dominando + precio cae** → squeeze agotado; posible fade/reversión.
+- **LONGS dominando + precio cae** → flush bajista en continuación.
+- **LONGS dominando + precio sube** → venta forzada agotada; posible rebote.
+- **Cascade + HIGH/EXTREME** → evento real, no ruido.
+- **Above avg + mature + percentiles altos** → episodio excepcional; suele importar más para scalping e intradía.
+
+#### Reglas de validez de baseline, percentiles y confianza
+
+- `liq_value_percentile_{tf}` y `liq_count_percentile_{tf}` **no son válidos** en warm-up/preliminary.
+- `liq_confidence_score_{tf}` existe antes de madurez, pero **no debe interpretarse como confianza operable** hasta `mature`.
+- `liq_above_avg_{tf}` solo se activa cuando hay baseline madura.
+- La UI debe ocultar o degradar los campos de contexto fuerte hasta que `liq_readiness_{tf} == mature`.
 
 ### 3.9 LevelRejectionCalculator — Rechazos en Niveles Clave
 

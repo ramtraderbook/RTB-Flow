@@ -62,6 +62,29 @@ function normalizeLiquidation(d) {
     price: d.price ?? 0,
     quantity: d.qty ?? d.quantity ?? 0,
     side: d.side ?? '',
+    liq_type: d.liq_type ?? d.liquidation_type ?? '',
+    pressure: d.pressure ?? '',
+    signal: d.signal ?? '',
+    raw_signal: d.raw_signal ?? d.signal ?? '',
+    severity: d.severity ?? 'WARMING_UP',
+    context: d.context ?? 'NEUTRAL',
+    raw_context: d.raw_context ?? 'NEUTRAL',
+    dominant: d.dominant ?? '',
+    raw_dominant: d.raw_dominant ?? d.dominant ?? '',
+    window_label: d.window_label ?? '',
+    total_count: d.total_count ?? 0,
+    total_value_usd: d.total_value_usd ?? 0,
+    imbalance_pct: d.imbalance_pct ?? 0,
+    cascade_active: d.cascade_active ?? false,
+    cascade_direction: d.cascade_direction ?? null,
+    cascade_count: d.cascade_count ?? 0,
+    cascade_volume: d.cascade_volume ?? 0,
+    readiness: d.readiness ?? d.summary_readiness ?? 'warming_up',
+    confidence_score: d.confidence_score ?? d.summary_confidence_score ?? 0,
+    summary_readiness: d.summary_readiness ?? null,
+    summary_signal: d.summary_signal ?? null,
+    summary_context: d.summary_context ?? null,
+    summary_severity: d.summary_severity ?? null,
     value_usd: d.value_usd ?? 0,
     timestamp: d.ts ?? d.timestamp ?? Date.now(),
   }
@@ -220,6 +243,12 @@ export default function useWebSocket() {
             }
             if (data.recent_liqs) {
               snap.liquidations = data.recent_liqs.map(normalizeLiquidation)
+            }
+            if (data.liquidation_summary) {
+              snap.liquidationSummary = data.liquidation_summary
+            }
+            if (data.liquidation_summaries) {
+              snap.liquidationSummaries = data.liquidation_summaries
             }
 
             // Motor de señales

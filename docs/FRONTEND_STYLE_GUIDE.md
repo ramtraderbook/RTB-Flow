@@ -214,10 +214,43 @@ Estos colores son para estructura visual, NO para datos.
 2. VWAP Multi + Volume Profile (lado a lado)
 3. OI + Net Position (lado a lado)
 4. **Delta Order Flow + Cumulative Volume Delta (lado a lado)**
-5. Absorción, Liquidaciones, Liquidations Enhanced, Trapped Traders, Sweep
+5. Absorción, RAW LIQUIDATIONS (forceOrder tape), LIQUIDATIONS (OF) / resúmenes multi-TF, Trapped Traders, Sweep
 6. Depth Alerts, OB Depth, Depth Signals
 
+**Regla de UX para liquidaciones:**
+- **RAW panel = tape-only.** Es el stream `forceOrder` sin interpretación de squeeze/exhaustion.
+- Cabecera RAW: `NO EVENTS` cuando no hay tape; `WARM-UP` mientras acumula base; `BASELINE BUILDING` en lectura preliminar; `LIVE TAPE` cuando madura.
+- Filas RAW: solo semántica de tape (`BUY` / `SELL`, `LONG LIQ` / `SHORT LIQ`, `CASCADE` si aplica, y estado de baseline).
+- **Prohibido** en RAW: etiquetas tipo `SHORT SQUEEZE`, `LONG SQUEEZE`, `EXHAUSTION`, `CONTINUATION` o cualquier lectura interpretada.
+- **OF panel = resumen interpretado multi-timeframe.** Aquí sí van dominancia, señal, contexto, severidad, percentiles y confianza.
+- En OF, `readiness` manda la UX: `WARM-UP` / `PRELIM` / `MATURE`.
+- `Pv`, `Pc` y `Conf` se muestran solo cuando el TF es `MATURE`; antes deben ir en `—`.
+- El badge de dominancia en OF usa rojo para `LONGS` y verde para `SHORTS`; la señal usa verde para `SHORT_SQUEEZE` y rojo para `LONG_SQUEEZE`.
+- `CASCADE` siempre es rojo/alerta en ambos paneles.
+- `Liquidations Enhanced` sigue siendo el lugar para interpretación, contexto y severidad.
+
 **Paneles removidos:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel
+
+### Reglas de color y badge para liquidaciones
+
+| Elemento | Estado | Color |
+|----------|--------|-------|
+| RAW header | `LIVE TAPE` | Azul `#3b82f6` |
+| RAW header | `BASELINE BUILDING` | Amarillo `#f59e0b` |
+| RAW header | `WARM-UP` / `NO EVENTS` | Gris `#94a3b8` |
+| OF readiness | `MATURE` | Verde `#22c55e` |
+| OF readiness | `PRELIM` | Amarillo `#f59e0b` |
+| OF readiness | `WARM-UP` | Gris `#94a3b8` |
+| Dominancia `LONGS` | bearish flush | Rojo `#ef4444` |
+| Dominancia `SHORTS` | bullish squeeze | Verde `#22c55e` |
+| `CASCADE` | evento de alarma | Rojo `#ef4444` |
+
+### Semántica de baseline
+
+- `BASELINE BUILDING` significa que ya hay eventos, pero el backlog aún no alcanza la confianza necesaria para sacar conclusiones fuertes.
+- `WARM-UP` significa que el panel todavía está juntando historia suficiente para pasar de tape bruto a lectura útil.
+- `NO EVENTS` significa ausencia real de tape reciente; no debe confundirse con mercado tranquilo.
+- `MATURE` significa que la lectura OF ya puede usar percentiles, confianza y contexto sin degradación.
 
 ---
 

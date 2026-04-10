@@ -82,8 +82,8 @@ export default function TradingPage() {
 
           {/* ── Módulo 3.1 — Order Flow ── */}
           <AbsorptionTable />
-          <LiquidationsTable />
-          <LiquidationsEnhanced />
+          <LiquidationsTable /> {/* raw forceOrder tape */}
+          <LiquidationsEnhanced /> {/* interpreted TF summaries */}
           <TrappedTradersTable />
           <SweepTable />
 

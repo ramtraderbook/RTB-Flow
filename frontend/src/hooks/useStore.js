@@ -40,6 +40,8 @@ const useStore = create((set) => ({
 
   // Liquidaciones (últimas 100)
   liquidations: [],
+  liquidationSummary: null,
+  liquidationSummaries: {},
 
   // Indicadores — nested by module
   indicators: {
@@ -172,6 +174,8 @@ const useStore = create((set) => ({
       update.aggressiveOrders = data.aggressiveOrders.slice(0, 200)
     if (data.liquidations)
       update.liquidations = data.liquidations.slice(0, 100)
+    if (data.liquidationSummary) update.liquidationSummary = data.liquidationSummary
+    if (data.liquidationSummaries) update.liquidationSummaries = data.liquidationSummaries
 
     if (data.indicators) {
       const snap = data.indicators

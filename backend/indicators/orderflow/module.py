@@ -107,9 +107,42 @@ class OrderFlowModule(BaseIndicatorModule):
         for tf in TIMEFRAMES:
             self._set(f"absorption_sell_cluster_{tf}", None, timeframe=tf)
             self._set(f"absorption_buy_cluster_{tf}", None, timeframe=tf)
-            self._set(f"liq_short_volume_{tf}", None)
-            self._set(f"liq_long_volume_{tf}", None)
+            for key in (
+                f"liq_long_volume_{tf}",
+                f"liq_short_volume_{tf}",
+                f"liq_total_volume_{tf}",
+                f"liq_long_count_{tf}",
+                f"liq_short_count_{tf}",
+                f"liq_total_count_{tf}",
+                f"liq_long_value_usd_{tf}",
+                f"liq_short_value_usd_{tf}",
+                f"liq_total_value_usd_{tf}",
+                f"liq_imbalance_pct_{tf}",
+                f"liq_readiness_{tf}",
+                f"liq_confidence_score_{tf}",
+                f"liq_raw_dominant_{tf}",
+                f"liq_raw_signal_{tf}",
+                f"liq_raw_context_{tf}",
+                f"liq_dominant_{tf}",
+                f"liq_signal_{tf}",
+                f"liq_severity_{tf}",
+                f"liq_context_{tf}",
+                f"liq_price_direction_{tf}",
+                f"liq_bar_range_pct_{tf}",
+                f"liq_events_per_min_{tf}",
+                f"liq_above_avg_{tf}",
+                f"liq_history_bars_{tf}",
+                f"liq_window_label_{tf}",
+                f"liq_percentile_ready_{tf}",
+                f"liq_value_percentile_{tf}",
+                f"liq_count_percentile_{tf}",
+            ):
+                self._set(key, None)
         self._set("liq_cascade_active", None)
+        self._set("liq_cascade_direction", None)
+        self._set("liq_cascade_volume", None)
+        self._set("liq_cascade_count", None)
+        self._set("liq_recent_list", [])
 
     async def process_trade(self, trade: dict) -> None:
         """Cada trade del aggTrade stream."""
@@ -192,7 +225,7 @@ class OrderFlowModule(BaseIndicatorModule):
         self.cvd.close_period(timeframe, period_start)
         self.imbalance.close_period(timeframe)
         absorption_bar = self.absorption.close_period(timeframe)
-        self.liquidations.close_period(timeframe)
+        self.liquidations.close_period(timeframe, data)
         self.trapped.close_period(timeframe)
         self.footprint.close_period(timeframe, period_start)
 
@@ -426,9 +459,7 @@ class OrderFlowModule(BaseIndicatorModule):
             # En backtest vectorizado, el forceOrder stream no está disponible.
             # Volúmenes y cascade deben quedar como None (permisivo) para no bloquear
             # estrategias que usan liq_short_volume/liq_long_volume como P3.
-            if getattr(self, "_backtest_vectorized", False) and (
-                "volume" in k or k == "liq_cascade_active"
-            ):
+            if getattr(self, "_backtest_vectorized", False) and k.startswith("liq_"):
                 continue
             self._set(k, v)
 
