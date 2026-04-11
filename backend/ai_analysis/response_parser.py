@@ -4,35 +4,525 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from typing import Any
+
+
+# ── Mapping indicador → (frontend_section, verifiable) ────────────────────────
+#
+# Fuente de verdad: docs/AI_MODULE_ARCHITECTURE.md §6 — Trazabilidad
+# "verifiable": True  → el indicador tiene panel visible en el frontend actual
+# "verifiable": False → el indicador NO tiene panel dedicado (visible solo via snapshot raw)
+#
+# Formato: "indicador_sin_tf" → (sección_frontend, verifiable)
+# Los indicadores con TF se normalizan antes de buscar (se quita el sufijo _1h/_4h/_1D).
+
+_INDICATOR_META: dict[str, tuple[str, bool]] = {
+    # ── CVD ────────────────────────────────────────────────────────────────
+    "cvd":                          ("CVD",            True),
+    "cvd_direction":                ("CVD",            True),
+    "cvd_divergence":               ("CVD",            True),
+    "cvd_divergence_strength":      ("CVD",            True),
+    "cvd_divergence_bars":          ("CVD",            True),
+    "cvd_session":                  ("CVD",            True),
+    # ── Delta ──────────────────────────────────────────────────────────────
+    "delta":                        ("Delta",          True),
+    "delta_closed":                 ("Delta",          True),
+    "delta_buy_vol":                ("Delta",          True),
+    "delta_sell_vol":               ("Delta",          True),
+    "delta_accum_24bars":           ("Delta",          True),
+    "delta_accum_24bars_n":         ("Delta",          True),
+    "delta_direction":              ("Delta",          True),
+    # ── Volume Analysis ────────────────────────────────────────────────────
+    "volume":                       ("Volume Analysis", True),
+    "volume_avg":                   ("Volume Analysis", True),
+    "volume_sma_short":             ("Volume Analysis", True),
+    "volume_sma_long":              ("Volume Analysis", True),
+    "volume_zscore":                ("Volume Analysis", True),
+    "volume_percentile":            ("Volume Analysis", True),
+    "volume_regime":                ("Volume Analysis", True),
+    "volume_unusual":               ("Volume Analysis", True),
+    "volume_increasing":            ("Volume Analysis", True),
+    "volume_lookback":              ("Volume Analysis", True),
+    # ── Trade Activity ─────────────────────────────────────────────────────
+    "trades":                       ("Trade Activity", True),
+    "trades_avg":                   ("Trade Activity", True),
+    "trades_zscore":                ("Trade Activity", True),
+    "trades_percentile":            ("Trade Activity", True),
+    "trades_unusual":               ("Trade Activity", True),
+    "trades_increasing":            ("Trade Activity", True),
+    "trades_regime":                ("Trade Activity", True),
+    "trades_vol_divergence":        ("Trade Activity", True),
+    "trades_lookback":              ("Trade Activity", True),
+    # ── OI ─────────────────────────────────────────────────────────────────
+    "oi_current":                   ("OI",             True),
+    "oi_change_1h_pct":             ("OI",             True),
+    "oi_change_4h_pct":             ("OI",             True),
+    "oi_change_day_pct":            ("OI",             True),
+    "oi_high_24h":                  ("OI",             True),
+    "oi_low_24h":                   ("OI",             True),
+    "oi_trend_1h":                  ("OI",             True),
+    "oi_trend_4h":                  ("OI",             True),
+    "oi_percentile_24h":            ("OI",             True),
+    "oi_percentile_week":           ("OI",             True),
+    "oi_divergence":                ("OI",             True),
+    "oi_flush":                     ("OI",             True),
+    "oi_squeeze":                   ("OI",             True),
+    "oi_squeeze_bars":              ("OI",             True),
+    "oi_alignment":                 ("OI",             True),
+    # ── Net Positions ──────────────────────────────────────────────────────
+    "net_ls_ratio":                 ("Net Positions",  True),
+    "net_long_pct":                 ("Net Positions",  True),
+    "net_short_pct":                ("Net Positions",  True),
+    "net_trend_1h":                 ("Net Positions",  True),
+    "net_trend_4h":                 ("Net Positions",  True),
+    "net_percentile_7d":            ("Net Positions",  True),
+    "net_divergence":               ("Net Positions",  True),
+    # ── Absorción ──────────────────────────────────────────────────────────
+    "absorption_detected":          ("Absorción",      True),
+    "absorption_type":              ("Absorción",      True),
+    "absorption_strength":          ("Absorción",      True),
+    "absorption_signal":            ("Absorción",      True),
+    "absorption_consecutive":       ("Absorción",      True),
+    # ── Imbalance ──────────────────────────────────────────────────────────
+    "imbalance_stacked_buy":        ("Imbalance",      True),
+    "imbalance_stacked_sell":       ("Imbalance",      True),
+    "imbalance_ratio":              ("Imbalance",      True),
+    # ── Liquidaciones ──────────────────────────────────────────────────────
+    "liq_long_vol":                 ("Liquidaciones",  True),
+    "liq_short_vol":                ("Liquidaciones",  True),
+    "liq_dominant":                 ("Liquidaciones",  True),
+    "liq_cascade":                  ("Liquidaciones",  True),
+    # ── Trapped / Sweeps / Whales ──────────────────────────────────────────
+    "trapped_longs":                ("Trapped Traders", True),
+    "trapped_shorts":               ("Trapped Traders", True),
+    "sweeps_recent":                ("Sweeps",         True),
+    "aggressive_recent_whales":     ("Órdenes Agresivas", True),
+    # ── Volume Profile ─────────────────────────────────────────────────────
+    "vpoc":                         ("Volume Profile", True),
+    "vah":                          ("Volume Profile", True),
+    "val":                          ("Volume Profile", True),
+    "vpoc_position":                ("Volume Profile", True),
+    "vah_position":                 ("Volume Profile", True),
+    "val_position":                 ("Volume Profile", True),
+    "vpoc_tap":                     ("Volume Profile", True),
+    "vah_tap":                      ("Volume Profile", True),
+    "val_tap":                      ("Volume Profile", True),
+    "footprint_vpoc":               ("Volume Profile", True),
+    "footprint_vah":                ("Volume Profile", True),
+    "footprint_val":                ("Volume Profile", True),
+    "footprint_delta":              ("Volume Profile", True),
+    "naked_vpocs_daily":            ("Volume Profile", False),  # Sin panel dedicado aún
+    "naked_vpocs_weekly":           ("Volume Profile", False),
+    "naked_vpocs_monthly":          ("Volume Profile", False),
+    "naked_vpoc_daily_tap":         ("Volume Profile", False),
+    "naked_vpoc_weekly_tap":        ("Volume Profile", False),
+    "naked_vpoc_monthly_tap":       ("Volume Profile", False),
+    "naked_vpoc_nearest":           ("Volume Profile", False),
+    # ── VWAP ───────────────────────────────────────────────────────────────
+    "vwap_session":                 ("VWAP Multi",     True),
+    "price_vs_vwap_session_pct":    ("VWAP Multi",     True),
+    "vwap_session_position":        ("VWAP Multi",     True),
+    "vwap_session_tap":             ("VWAP Multi",     True),
+    "vwap_weekly":                  ("VWAP Multi",     True),  # Visible en VwapMultiTable
+    "vwap_weekly_dev":              ("VWAP Multi",     True),
+    "vwap_weekly_position":         ("VWAP Multi",     True),
+    "vwap_weekly_tap":              ("VWAP Multi",     True),
+    "vwap_monthly":                 ("VWAP Multi",     True),
+    "vwap_monthly_dev":             ("VWAP Multi",     True),
+    "vwap_monthly_position":        ("VWAP Multi",     True),
+    "vwap_monthly_tap":             ("VWAP Multi",     True),
+    "vwap_semiannual":              ("VWAP Multi",     True),
+    "vwap_semiannual_dev":          ("VWAP Multi",     True),
+    "vwap_semiannual_position":     ("VWAP Multi",     True),
+    "vwap_semiannual_tap":          ("VWAP Multi",     True),
+    "vwap_annual":                  ("VWAP Multi",     True),
+    "vwap_annual_dev":              ("VWAP Multi",     True),
+    "vwap_annual_position":         ("VWAP Multi",     True),
+    "vwap_annual_tap":              ("VWAP Multi",     True),
+    # ── Price Levels ───────────────────────────────────────────────────────
+    "price_last":                   ("Precio",         True),
+    "price_mark":                   ("Precio",         True),
+    "funding_rate":                 ("Precio",         True),
+    "next_funding_time":            ("Precio",         True),
+    "price_high_daily":             ("Price Levels",   True),
+    "price_low_daily":              ("Price Levels",   True),
+    "price_range_daily":            ("Price Levels",   True),
+    "price_position_daily_pct":     ("Price Levels",   True),
+    "price_prev_high_daily":        ("Price Levels",   True),
+    "price_prev_low_daily":         ("Price Levels",   True),
+    "price_high_daily_tap":         ("Price Levels",   True),
+    "price_low_daily_tap":          ("Price Levels",   True),
+    "price_high_daily_breakout":    ("Price Levels",   True),
+    "price_low_daily_breakout":     ("Price Levels",   True),
+    "price_high_daily_breakout_false":  ("Price Levels", True),
+    "price_low_daily_breakout_false":   ("Price Levels", True),
+    "price_high_weekly":            ("Price Levels",   True),
+    "price_low_weekly":             ("Price Levels",   True),
+    "price_range_weekly":           ("Price Levels",   True),
+    "price_position_weekly_pct":    ("Price Levels",   True),
+    "price_prev_high_weekly":       ("Price Levels",   True),
+    "price_prev_low_weekly":        ("Price Levels",   True),
+    "price_high_weekly_tap":        ("Price Levels",   True),
+    "price_low_weekly_tap":         ("Price Levels",   True),
+    "price_high_weekly_breakout":   ("Price Levels",   True),
+    "price_low_weekly_breakout":    ("Price Levels",   True),
+    "price_high_weekly_breakout_false":  ("Price Levels", True),
+    "price_low_weekly_breakout_false":   ("Price Levels", True),
+    "price_high_monthly":           ("Price Levels",   True),
+    "price_low_monthly":            ("Price Levels",   True),
+    "price_range_monthly":          ("Price Levels",   True),
+    "price_position_monthly_pct":   ("Price Levels",   True),
+    "price_prev_high_monthly":      ("Price Levels",   True),
+    "price_prev_low_monthly":       ("Price Levels",   True),
+    "price_high_monthly_tap":       ("Price Levels",   True),
+    "price_low_monthly_tap":        ("Price Levels",   True),
+    "price_high_monthly_breakout":  ("Price Levels",   True),
+    "price_low_monthly_breakout":   ("Price Levels",   True),
+    "price_high_monthly_breakout_false": ("Price Levels", True),
+    "price_low_monthly_breakout_false":  ("Price Levels", True),
+    # ── DOM / Depth ────────────────────────────────────────────────────────
+    "dom_pressure":                 ("DOM",            True),
+    "bid_ask_ratio":                ("DOM",            True),
+    "nearest_support":              ("DOM",            True),
+    "nearest_resistance":           ("DOM",            True),
+    "bid_walls":                    ("DOM",            True),
+    "ask_walls":                    ("DOM",            True),
+    "zone_analysis":                ("DOM",            True),
+    "ob_depth_bid_1pct":            ("OB Depth",       True),
+    "ob_depth_bid_2pct":            ("OB Depth",       True),
+    "ob_depth_bid_5pct":            ("OB Depth",       True),
+    "ob_depth_ask_1pct":            ("OB Depth",       True),
+    "ob_depth_ask_2pct":            ("OB Depth",       True),
+    "ob_depth_ask_5pct":            ("OB Depth",       True),
+    "ob_depth_ratio_1pct":          ("OB Depth",       True),
+    "ob_depth_ratio_2pct":          ("OB Depth",       True),
+    "ob_depth_ratio_5pct":          ("OB Depth",       True),
+    "ob_depth_pressure":            ("OB Depth",       True),
+    # ── OHLCV ──────────────────────────────────────────────────────────────
+    "ohlcv_1h_open":                ("OHLCV",          True),
+    "ohlcv_1h_high":                ("OHLCV",          True),
+    "ohlcv_1h_low":                 ("OHLCV",          True),
+    "ohlcv_1h_close":               ("OHLCV",          True),
+    "ohlcv_4h_open":                ("OHLCV",          True),
+    "ohlcv_4h_high":                ("OHLCV",          True),
+    "ohlcv_4h_low":                 ("OHLCV",          True),
+    "ohlcv_4h_close":               ("OHLCV",          True),
+    "ohlcv_1D_open":                ("OHLCV",          True),
+    "ohlcv_1D_high":                ("OHLCV",          True),
+    "ohlcv_1D_low":                 ("OHLCV",          True),
+    "ohlcv_1D_close":               ("OHLCV",          True),
+}
+
+# ── TFs conocidos (orden importa: más largos primero para evitar match parcial) ─
+_KNOWN_TFS = ["1D", "4h", "1h", "15m", "5m", "1W", "1M"]
+
+# ── Indicadores de tipo lista/dict que no tienen valor escalar útil ─────────────
+_LIST_INDICATORS = frozenset({
+    "trapped_longs", "trapped_shorts", "sweeps_recent",
+    "aggressive_recent_whales", "naked_vpocs_daily", "naked_vpocs_weekly",
+    "naked_vpocs_monthly", "oi_divergence", "oi_flush", "net_divergence",
+    "zone_analysis", "bid_walls", "ask_walls", "nearest_support",
+    "nearest_resistance", "naked_vpoc_nearest", "data_gaps",
+    "used_indicators", "omitted_indicators",
+})
+
+# ── Indicadores de metadata que no deben generar evidence blocks ─────────────────
+_META_INDICATORS = frozenset({
+    "collected_at", "system_uptime_hours", "data_gaps",
+    "used_indicators", "omitted_indicators",
+})
+
+# ── Descripciones legibles de indicadores clave (para el campo "claim") ──────────
+_INDICATOR_DESCRIPTIONS: dict[str, str] = {
+    "cvd":                      "CVD acumulado",
+    "cvd_divergence":           "Divergencia CVD vs precio",
+    "cvd_divergence_strength":  "Fuerza de la divergencia CVD",
+    "cvd_divergence_bars":      "Barras de duración de la divergencia CVD",
+    "delta":                    "Delta actual de la barra",
+    "delta_accum_24bars":       "Delta acumulado 24 barras",
+    "delta_direction":          "Dirección del delta",
+    "volume_regime":            "Régimen de volumen",
+    "volume_zscore":            "Z-score del volumen",
+    "volume_percentile":        "Percentil del volumen",
+    "volume_increasing":        "Tendencia del volumen",
+    "volume_unusual":           "Spike inusual de volumen",
+    "trades_vol_divergence":    "Divergencia volumen/trades (WHALE/RETAIL)",
+    "trades_regime":            "Régimen de actividad de trades",
+    "oi_current":               "Open Interest actual",
+    "oi_change_day_pct":        "Cambio de OI en 24h",
+    "oi_divergence":            "Divergencia OI vs precio",
+    "oi_flush":                 "Flush/liquidaciones masivas de OI",
+    "oi_squeeze":               "OI squeeze activo",
+    "oi_alignment":             "Alineación triple OI+Delta+Precio",
+    "net_ls_ratio":             "Ratio Long/Short de Top Traders",
+    "net_divergence":           "Divergencia Net Positions vs precio",
+    "net_percentile_7d":        "Percentil del ratio L/S en 7 días",
+    "absorption_detected":      "Absorción detectada",
+    "absorption_signal":        "Señal de absorción (continuación/reversión)",
+    "absorption_strength":      "Fuerza de la absorción",
+    "imbalance_stacked_buy":    "Imbalance stacked buy activo",
+    "imbalance_stacked_sell":   "Imbalance stacked sell activo",
+    "liq_cascade":              "Cascada de liquidaciones activa",
+    "liq_dominant":             "Dominancia de liquidaciones (longs/shorts)",
+    "trapped_longs":            "Traders longs atrapados",
+    "trapped_shorts":           "Traders shorts atrapados",
+    "sweeps_recent":            "Sweeps de liquidez recientes",
+    "vpoc":                     "VPOC (Punto de Control de Volumen)",
+    "vwap_session":             "VWAP de sesión",
+    "vwap_weekly":              "VWAP semanal",
+    "vwap_monthly":             "VWAP mensual",
+    "price_high_daily_breakout":    "Breakout del máximo diario previo",
+    "price_low_daily_breakout":     "Breakout del mínimo diario previo",
+    "price_high_weekly_breakout":   "Breakout del máximo semanal previo",
+    "price_low_weekly_breakout":    "Breakout del mínimo semanal previo",
+    "price_high_monthly_breakout":  "Breakout del máximo mensual previo",
+    "price_low_monthly_breakout":   "Breakout del mínimo mensual previo",
+    "naked_vpocs_daily":        "Naked VPOCs diarios (imanes históricos)",
+    "naked_vpocs_weekly":       "Naked VPOCs semanales",
+    "funding_rate":             "Funding rate actual",
+    "dom_pressure":             "Presión global del DOM (bid/ask)",
+    "ob_depth_ratio_1pct":      "Ratio bid/ask del Order Book a ±1%",
+    "ob_depth_ratio_2pct":      "Ratio bid/ask del Order Book a ±2%",
+    "ob_depth_ratio_5pct":      "Ratio bid/ask del Order Book a ±5%",
+}
+
+
+def _normalize_indicator_key(raw_key: str) -> tuple[str, str]:
+    """Elimina el sufijo de TF del nombre del indicador y devuelve (base_key, tf).
+
+    Ejemplos:
+        "cvd_divergence_4h"       → ("cvd_divergence", "4h")
+        "delta_accum_24bars_1D"   → ("delta_accum_24bars", "1D")
+        "volume_1h_zscore"        → No aplica: este formato tiene TF en el medio.
+        "volume_zscore"           → ("volume_zscore", "")
+        "oi_current"              → ("oi_current", "")
+
+    Nota: los indicadores de volumen/trades usan el formato "volume_{tf}_xxx"
+    que NO termina en _{tf} sino que tiene el TF en el medio. Estos se manejan
+    directamente como claves completas en _INDICATOR_META para los sufijos
+    significativos, o se normalizan quitando el TF del medio para la base.
+    """
+    for tf in _KNOWN_TFS:
+        if raw_key.endswith(f"_{tf}"):
+            base = raw_key[: -(len(tf) + 1)]
+            return base, tf
+    return raw_key, ""
+
+
+def _extract_tf_from_volume_key(raw_key: str) -> tuple[str, str, str]:
+    """Para claves "volume_{tf}_{stat}" devuelve (base_sin_tf, tf, stat).
+
+    Ejemplos:
+        "volume_1h_zscore"  → ("volume_zscore", "1h", "zscore")
+        "trades_4h_regime"  → ("trades_regime", "4h", "regime")
+        "volume_1h"         → ("volume", "1h", "")
+
+    Para claves que no siguen este patrón, retorna ("", "", "").
+    """
+    for prefix in ("volume", "trades"):
+        for tf in _KNOWN_TFS:
+            if raw_key == f"{prefix}_{tf}":
+                return prefix, tf, ""
+            if raw_key.startswith(f"{prefix}_{tf}_"):
+                stat = raw_key[len(f"{prefix}_{tf}_"):]
+                return f"{prefix}_{stat}", tf, stat
+    return "", "", ""
 
 
 class AnalysisResponseParser:
     """Parsea el texto completo de Claude en secciones para el frontend.
 
+    Fase 4 — Evidence blocks (trazabilidad semi-automática):
+    Construye `evidence_blocks` a partir del snapshot de indicadores enviados
+    a Claude. No intenta extraer claims del texto libre (eso es v2.1).
+    En su lugar, mapea cada indicador con valor no-None a su sección frontend
+    y genera un bloque descriptivo por indicador significativo.
+
     Si alguna sección no se detecta, retorna string vacío para ese campo.
     El raw completo siempre está disponible como fallback.
     """
 
-    def parse(self, raw_text: str) -> dict:
+    def parse(self, raw_text: str, snapshot: dict | None = None) -> dict:
         """Parsea la respuesta completa y retorna dict estructurado.
 
         Args:
             raw_text: Texto completo de la respuesta de Claude.
+            snapshot: Snapshot de indicadores recopilados por MarketDataCollector.
+                      Si se provee, se generan evidence_blocks con valores reales.
 
         Returns:
-            Dict con sections, tweets, executive y raw.
+            Dict con sections, tweets, executive, evidence_blocks y raw.
         """
         sections = self._extract_sections(raw_text)
         tweets = self._extract_tweets(sections.get("step5", ""))
         executive = self._extract_executive(sections.get("step4", ""), sections.get("summary", ""))
+        evidence_blocks = self._build_evidence_blocks(snapshot or {})
 
         return {
             "raw": raw_text,
             "sections": sections,
             "tweets": tweets,
             "executive": executive,
+            "evidence_blocks": evidence_blocks,
+            "used_indicators": [],    # Lo rellena module.py desde el snapshot
+            "omitted_indicators": [],  # Lo rellena module.py desde el snapshot
+            "confidence_metadata": {},  # Lo rellena module.py
             "parsed_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    # ── Evidence blocks ───────────────────────────────────────────────────
+
+    def _build_evidence_blocks(self, snapshot: dict) -> list[dict]:
+        """Construye la lista de evidence_blocks a partir del snapshot.
+
+        Estrategia v2.0 (semi-automática):
+        - Itera los indicadores del snapshot que tienen valor != None
+        - Los mapea a su sección frontend usando _INDICATOR_META
+        - Filtra indicadores de metadata y los poco relevantes (OHLCV abiertos, etc.)
+        - Genera un bloque por indicador con claim descriptivo y valor
+
+        No extrae claims del texto de Claude (eso es v2.1 con NLP).
+        """
+        if not snapshot:
+            return []
+
+        blocks: list[dict] = []
+        seen: set[str] = set()
+
+        # Prioridad: procesar primero los indicadores más relevantes
+        # (los que tienen descripción explícita en _INDICATOR_DESCRIPTIONS)
+        priority_keys = [k for k in snapshot if k in _INDICATOR_DESCRIPTIONS]
+        other_keys = [k for k in snapshot if k not in _INDICATOR_DESCRIPTIONS]
+        ordered_keys = priority_keys + other_keys
+
+        for raw_key in ordered_keys:
+            # Saltar claves de metadata
+            if raw_key in _META_INDICATORS:
+                continue
+
+            value = snapshot.get(raw_key)
+
+            # Saltar valores nulos — no aportan evidencia
+            if value is None:
+                continue
+
+            # Intentar resolver la clave al mapa de indicadores
+            section, verifiable, base_key, tf = self._resolve_indicator(raw_key)
+
+            if not section:
+                continue  # Indicador no mapeado — omitir
+
+            # Deduplicar por (base_key, tf) para evitar bloques redundantes
+            dedup_key = f"{base_key}|{tf}"
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            # Formatear el valor para display
+            display_value = self._format_value(raw_key, value)
+
+            # Construir el claim descriptivo
+            claim = self._build_claim(base_key, tf, value)
+            if not claim:
+                continue  # Indicador demasiado genérico — omitir silenciosamente
+
+            blocks.append({
+                "claim": claim,
+                "indicator": raw_key,
+                "value": display_value,
+                "timeframe": tf,
+                "verifiable": verifiable,
+                "frontend_section": section,
+            })
+
+        return blocks
+
+    def _resolve_indicator(self, raw_key: str) -> tuple[str, bool, str, str]:
+        """Resuelve una clave de snapshot a (section, verifiable, base_key, tf).
+
+        Devuelve ("", False, "", "") si el indicador no está mapeado.
+
+        Estrategia de resolución (en orden):
+        1. Lookup directo en _INDICATOR_META (ej: "oi_current", "funding_rate")
+        2. Lookup tras quitar sufijo de TF (ej: "cvd_divergence_4h" → "cvd_divergence")
+        3. Lookup para indicadores volume/trades con TF en el medio
+           (ej: "volume_4h_zscore" → "volume_zscore")
+        """
+        # 1. Lookup directo
+        if raw_key in _INDICATOR_META:
+            section, verifiable = _INDICATOR_META[raw_key]
+            return section, verifiable, raw_key, ""
+
+        # 2. Quitar sufijo TF estándar
+        base_key, tf = _normalize_indicator_key(raw_key)
+        if base_key and base_key in _INDICATOR_META:
+            section, verifiable = _INDICATOR_META[base_key]
+            return section, verifiable, base_key, tf
+
+        # 3. Indicadores volume_{tf}_stat y trades_{tf}_stat
+        base_vol, tf_vol, _ = _extract_tf_from_volume_key(raw_key)
+        if base_vol and base_vol in _INDICATOR_META:
+            section, verifiable = _INDICATOR_META[base_vol]
+            return section, verifiable, base_vol, tf_vol
+
+        return "", False, "", ""
+
+    def _build_claim(self, base_key: str, tf: str, value: Any) -> str:
+        """Genera el texto descriptivo del claim para un indicador.
+
+        Si hay descripción en _INDICATOR_DESCRIPTIONS, la usa.
+        Si no, genera una descripción genérica solo para indicadores con TF.
+        Para indicadores sin descripción ni TF, retorna "" (se omiten).
+        """
+        description = _INDICATOR_DESCRIPTIONS.get(base_key, "")
+        tf_label = tf.upper() if tf else ""
+
+        if description and tf_label:
+            return f"{description} [{tf_label}]: {self._value_summary(base_key, value)}"
+        if description:
+            return f"{description}: {self._value_summary(base_key, value)}"
+        if tf_label:
+            # Solo indicadores con TF y sin descripción explícita — claim genérico
+            return f"{base_key} [{tf_label}]: {self._value_summary(base_key, value)}"
+        # Sin descripción ni TF → demasiado genérico, omitir
+        return ""
+
+    def _value_summary(self, base_key: str, value: Any) -> str:
+        """Genera un resumen corto del valor para el campo claim."""
+        if isinstance(value, bool):
+            return "SÍ" if value else "NO"
+        if isinstance(value, (list, dict)):
+            if isinstance(value, list):
+                return f"{len(value)} elementos"
+            return str(list(value.keys())[:3])[1:-1] + "..."
+        if isinstance(value, float):
+            return f"{value:,.4f}"
+        return str(value)
+
+    def _format_value(self, raw_key: str, value: Any) -> Any:
+        """Formatea el valor para almacenarlo en el evidence block.
+
+        Los tipos escalares (bool, int, float, str) se devuelven directamente.
+        Las listas de dicts se resumen para no inflar el JSON de respuesta.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return round(value, 6) if isinstance(value, float) else value
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            if not value:
+                return []
+            # Para listas de trades/sweeps/etc., devolver solo count + primer item
+            if isinstance(value[0], dict):
+                return {"count": len(value), "sample": value[0]}
+            return value[:5]  # Para listas de scalars, primeros 5
+        if isinstance(value, dict):
+            return value  # Dicts (oi_divergence, oi_flush, etc.) se devuelven completos
+        return str(value)
 
     # ── Extracción de secciones ───────────────────────────────────────────
 

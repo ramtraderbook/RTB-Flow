@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
 
 
-TIMEFRAMES = ["5m", "15m", "1h", "4h", "1D"]
+TIMEFRAMES = ["1h", "4h", "1D"]
 
 
 class MarketDataCollector:
@@ -27,48 +27,157 @@ class MarketDataCollector:
         """
         self.registry = registry
         self.state = state
+        self._used_indicators: list[str] = []
+        self._omitted_indicators: list[dict[str, str]] = []
 
-    def _get(self, module: str, indicator: str, gaps: list[str]) -> Any:
+    def _get(self, module: str, indicator: str, gaps: list[str], record_gap: bool = True) -> Any:
         """Obtiene un indicador del registry con manejo de errores."""
         try:
             val = self.registry.get(module, indicator)
-            if val is None:
-                gaps.append(f"{module}.{indicator}")
-            return val
         except Exception:
-            gaps.append(f"{module}.{indicator}")
+            if record_gap:
+                gaps.append(f"{module}.{indicator}")
             return None
+
+        if val is not None:
+            self._used_indicators.append(f"{module}.{indicator}")
+        elif record_gap:
+            gaps.append(f"{module}.{indicator}")
+        return val
+
+    def _omit(self, indicator: str, reason: str) -> None:
+        """Registra una exclusión deliberada del inventario."""
+        self._omitted_indicators.append({"indicator": indicator, "reason": reason})
+
+    @staticmethod
+    def _dedupe_strings(values: list[str]) -> list[str]:
+        """Deduplica preservando el orden."""
+        return list(dict.fromkeys(values))
+
+    @staticmethod
+    def _dedupe_dicts(values: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Deduplica exclusiones por indicador y razón."""
+        seen: set[tuple[str, str]] = set()
+        items: list[dict[str, str]] = []
+        for item in values:
+            key = (item.get("indicator", ""), item.get("reason", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(item)
+        return items
 
     def collect(self) -> dict:
         """Construye y retorna el snapshot completo del mercado."""
+        self._used_indicators = []
+        self._omitted_indicators = []
         gaps: list[str] = []
         snap: dict[str, Any] = {}
 
+        # ── INVENTARIO V2 ────────────────────────────────────────────────
+        self._omit(
+            "orderflow.delta_5m",
+            "AI v2 prioriza 1H/4H/1D; 5m es ruido de scalping para narrativa macro.",
+        )
+        self._omit(
+            "orderflow.cvd_5m",
+            "AI v2 prioriza 1H/4H/1D; 5m es demasiado granular para el análisis textual.",
+        )
+        self._omit(
+            "orderflow.absorption_detected_5m",
+            "Señal de microestructura muy volátil; el análisis IA no la usa como eje principal.",
+        )
+        self._omit(
+            "orderflow.imbalance_ratio_5m",
+            "Desequilibrio 5m es demasiado ruidoso para el horizonte 1D→4H→1H.",
+        )
+        self._omit(
+            "orderflow.delta_15m",
+            "15m sigue siendo operativo; el AI v2 concentra la lectura en 1H/4H/1D.",
+        )
+        self._omit(
+            "orderflow.cvd_15m",
+            "15m aporta contexto táctico corto, pero no es prioridad frente a 1H/4H/1D.",
+        )
+        self._omit(
+            "orderflow.absorption_detected_15m",
+            "Absorción 15m puede cambiar demasiado rápido para un análisis narrativo estable.",
+        )
+        self._omit(
+            "orderflow.liq_cascade_15m",
+            "Cascadas 15m son útiles para trading inmediato, no para el análisis IA v2.",
+        )
+        self._omit(
+            "dom.pulling",
+            "Módulo 3.2 avanzado; depende de historial fino del libro y es inmaduro para IA.",
+        )
+        self._omit(
+            "dom.stacking",
+            "Módulo 3.2 avanzado; la señal es sensible al ruido de microestructura.",
+        )
+        self._omit(
+            "dom.exhaustion",
+            "Exhaustion requiere footprint histórico por nivel y no es estable desde el arranque.",
+        )
+        self._omit(
+            "dom.wall_persistence",
+            "Persistencia de muros necesita historial de duración/aparición para ser confiable.",
+        )
+        self._omit(
+            "dom.ltht",
+            "Large Trade Hidden Tracker sigue siendo experimental y de alta varianza.",
+        )
+        self._omit(
+            "dom.heatmap",
+            "Heatmap es visualización, no una señal analítica que deba entrar al prompt IA.",
+        )
+        self._omit(
+            "dom.absorption_passive",
+            "Absorción pasiva del depth es ambiguo frente a la absorción de order flow.",
+        )
+
+        def collect_many(fields: list[str], module: str = "general") -> None:
+            """Carga varios indicadores del mismo módulo."""
+            for field in fields:
+                snap[field] = self._get(module, field, gaps)
+
         # ── PRECIO Y FUNDING ──────────────────────────────────────────────
         # Intentar desde registry primero, luego fallback al state
-        price_last = self._get("general", "price_last", [])
+        price_last = self._get("general", "price_last", [], record_gap=False)
+        price_last_from_registry = price_last is not None
         if price_last is None and self.state:
             price_last = getattr(self.state, "last_price", None)
         if price_last is None:
             gaps.append("general.price_last")
+        elif not price_last_from_registry:
+            self._used_indicators.append("general.price_last")
 
-        price_mark = self._get("general", "mark_price", [])
+        price_mark = self._get("general", "mark_price", [], record_gap=False)
+        price_mark_from_registry = price_mark is not None
         if price_mark is None and self.state:
             price_mark = getattr(self.state, "last_mark_price", None)
         if price_mark is None:
             gaps.append("general.mark_price")
+        elif not price_mark_from_registry:
+            self._used_indicators.append("general.mark_price")
 
-        funding_rate = self._get("general", "funding_rate", [])
+        funding_rate = self._get("general", "funding_rate", [], record_gap=False)
+        funding_rate_from_registry = funding_rate is not None
         if funding_rate is None and self.state:
             funding_rate = getattr(self.state, "funding_rate", None)
         if funding_rate is None:
             gaps.append("general.funding_rate")
+        elif not funding_rate_from_registry:
+            self._used_indicators.append("general.funding_rate")
 
-        next_funding_time = self._get("general", "next_funding_time", [])
+        next_funding_time = self._get("general", "next_funding_time", [], record_gap=False)
+        next_funding_time_from_registry = next_funding_time is not None
         if next_funding_time is None and self.state:
             next_funding_time = getattr(self.state, "next_funding_time", None)
         if next_funding_time is None:
             gaps.append("general.next_funding_time")
+        elif not next_funding_time_from_registry:
+            self._used_indicators.append("general.next_funding_time")
 
         snap["price_last"] = price_last
         snap["price_mark"] = price_mark
@@ -76,15 +185,32 @@ class MarketDataCollector:
         snap["next_funding_time"] = next_funding_time
 
         # ── VWAPs ─────────────────────────────────────────────────────────
-        for tf in ["5m", "15m", "1h", "4h", "1d"]:
-            key = f"vwap_{tf}"
-            snap[key] = self._get("general", key, gaps)
+        collect_many([
+            "vwap_session",
+            "price_vs_vwap_session_pct",
+            "vwap_session_position",
+            "vwap_session_tap",
+            "vwap_weekly",
+            "vwap_weekly_position",
+            "vwap_weekly_tap",
+            "vwap_monthly",
+            "vwap_monthly_position",
+            "vwap_monthly_tap",
+            "vwap_semiannual",
+            "vwap_semiannual_position",
+            "vwap_semiannual_tap",
+            "vwap_annual",
+            "vwap_annual_position",
+            "vwap_annual_tap",
+        ])
 
         # ── OPEN INTEREST ─────────────────────────────────────────────────
         snap["oi_current"] = self._get("general", "oi_current", gaps)
         snap["oi_change_1h_pct"] = self._get("general", "oi_change_1h_pct", gaps)
         snap["oi_change_4h_pct"] = self._get("general", "oi_change_4h_pct", gaps)
         snap["oi_change_day_pct"] = self._get("general", "oi_change_day_pct", gaps)
+        snap["oi_high_24h"] = self._get("general", "oi_high_24h", gaps)
+        snap["oi_low_24h"] = self._get("general", "oi_low_24h", gaps)
         snap["oi_trend_1h"] = self._get("general", "oi_trend_1h", gaps)
         snap["oi_trend_4h"] = self._get("general", "oi_trend_4h", gaps)
         snap["oi_percentile_24h"] = self._get("general", "oi_percentile_24h", gaps)
@@ -94,76 +220,84 @@ class MarketDataCollector:
 
         # ── NET POSITIONS ─────────────────────────────────────────────────
         snap["net_ls_ratio"] = self._get("general", "net_ls_ratio", gaps)
-        snap["net_long_pct"] = self._get("general", "net_long_pct", gaps)
-        snap["net_short_pct"] = self._get("general", "net_short_pct", gaps)
         snap["net_trend_4h"] = self._get("general", "net_trend_4h", gaps)
+        snap["net_trend_1h"] = self._get("general", "net_trend_1h", gaps)
         snap["net_percentile_7d"] = self._get("general", "net_percentile_7d", gaps)
         snap["net_divergence"] = self._get("general", "net_divergence", gaps)
-
-        # ── OHLCV (de OHLCVCalculator, no de bar_stats) ──────────────────
-        for tf in ["1h", "4h", "1D"]:
-            for field in ["open", "high", "low", "close"]:
-                snap[f"ohlcv_{tf}_{field}"] = self._get("general", f"ohlcv_{tf}_{field}", gaps)
 
         # ── VOLUME ANALYSIS ───────────────────────────────────────────────
         for tf in ["1h", "4h", "1D"]:
             snap[f"volume_{tf}"] = self._get("general", f"volume_{tf}", gaps)
+            snap[f"volume_{tf}_avg"] = self._get("general", f"volume_{tf}_avg", gaps)
+            snap[f"volume_{tf}_sma_short"] = self._get("general", f"volume_{tf}_sma_short", gaps)
+            snap[f"volume_{tf}_sma_long"] = self._get("general", f"volume_{tf}_sma_long", gaps)
+            snap[f"volume_{tf}_zscore"] = self._get("general", f"volume_{tf}_zscore", gaps)
+            snap[f"volume_{tf}_percentile"] = self._get("general", f"volume_{tf}_percentile", gaps)
             snap[f"volume_{tf}_regime"] = self._get("general", f"volume_{tf}_regime", gaps)
             snap[f"volume_{tf}_unusual"] = self._get("general", f"volume_{tf}_unusual", gaps)
             snap[f"volume_{tf}_increasing"] = self._get("general", f"volume_{tf}_increasing", gaps)
+            snap[f"volume_{tf}_lookback"] = self._get("general", f"volume_{tf}_lookback", gaps)
 
         # ── TRADE ACTIVITY ────────────────────────────────────────────────
         for tf in ["1h", "4h", "1D"]:
             snap[f"trades_{tf}"] = self._get("general", f"trades_{tf}", gaps)
+            snap[f"trades_{tf}_avg"] = self._get("general", f"trades_{tf}_avg", gaps)
+            snap[f"trades_{tf}_zscore"] = self._get("general", f"trades_{tf}_zscore", gaps)
+            snap[f"trades_{tf}_percentile"] = self._get("general", f"trades_{tf}_percentile", gaps)
+            snap[f"trades_{tf}_unusual"] = self._get("general", f"trades_{tf}_unusual", gaps)
+            snap[f"trades_{tf}_increasing"] = self._get("general", f"trades_{tf}_increasing", gaps)
             snap[f"trades_{tf}_regime"] = self._get("general", f"trades_{tf}_regime", gaps)
             snap[f"trades_{tf}_vol_divergence"] = self._get("general", f"trades_{tf}_vol_divergence", gaps)
+            snap[f"trades_{tf}_lookback"] = self._get("general", f"trades_{tf}_lookback", gaps)
 
         # ── ORDER FLOW — DELTA ────────────────────────────────────────────
         for tf in TIMEFRAMES:
             snap[f"delta_{tf}"] = self._get("orderflow", f"delta_{tf}", gaps)
-            snap[f"delta_{tf}_closed"] = self._get("orderflow", f"delta_{tf}_closed", gaps)
-            snap[f"delta_buy_vol_{tf}"] = self._get("orderflow", f"delta_buy_vol_{tf}", gaps)
-            snap[f"delta_sell_vol_{tf}"] = self._get("orderflow", f"delta_sell_vol_{tf}", gaps)
             snap[f"delta_accum_24bars_{tf}"] = self._get("orderflow", f"delta_accum_24bars_{tf}", gaps)
             snap[f"delta_accum_24bars_{tf}_n"] = self._get("orderflow", f"delta_accum_24bars_{tf}_n", gaps)
             snap[f"delta_direction_{tf}"] = self._get("orderflow", f"delta_direction_{tf}", gaps)
+
+        snap["delta_1h_closed"] = self._get("orderflow", "delta_1h_closed", gaps)
+        snap["delta_buy_vol_1h"] = self._get("orderflow", "delta_buy_vol_1h", gaps)
+        snap["delta_sell_vol_1h"] = self._get("orderflow", "delta_sell_vol_1h", gaps)
 
         # ── ORDER FLOW — CVD ──────────────────────────────────────────────
         for tf in TIMEFRAMES:
             snap[f"cvd_{tf}"] = self._get("orderflow", f"cvd_{tf}", gaps)
             snap[f"cvd_direction_{tf}"] = self._get("orderflow", f"cvd_direction_{tf}", gaps)
             snap[f"cvd_divergence_{tf}"] = self._get("orderflow", f"cvd_divergence_{tf}", gaps)
+
+        for tf in ["1h", "4h"]:
             snap[f"cvd_divergence_strength_{tf}"] = self._get("orderflow", f"cvd_divergence_strength_{tf}", gaps)
             snap[f"cvd_divergence_bars_{tf}"] = self._get("orderflow", f"cvd_divergence_bars_{tf}", gaps)
 
-        snap["cvd_session"] = self._get("orderflow", "cvd_session", gaps)
-
         # ── ORDER FLOW — ABSORCIÓN ────────────────────────────────────────
-        for tf in TIMEFRAMES:
+        for tf in ["1h", "4h"]:
             snap[f"absorption_detected_{tf}"] = self._get("orderflow", f"absorption_detected_{tf}", gaps)
             snap[f"absorption_type_{tf}"] = self._get("orderflow", f"absorption_type_{tf}", gaps)
-            snap[f"absorption_strength_{tf}"] = self._get("orderflow", f"absorption_strength_{tf}", gaps)
             snap[f"absorption_signal_{tf}"] = self._get("orderflow", f"absorption_signal_{tf}", gaps)
-            snap[f"absorption_consecutive_{tf}"] = self._get("orderflow", f"absorption_consecutive_{tf}", gaps)
+
+        snap["absorption_strength_1h"] = self._get("orderflow", "absorption_strength_1h", gaps)
 
         # ── ORDER FLOW — IMBALANCE ────────────────────────────────────────
-        for tf in TIMEFRAMES:
+        for tf in ["1h"]:
             snap[f"imbalance_stacked_buy_{tf}"] = self._get("orderflow", f"imbalance_stacked_buy_{tf}", gaps)
             snap[f"imbalance_stacked_sell_{tf}"] = self._get("orderflow", f"imbalance_stacked_sell_{tf}", gaps)
-            snap[f"imbalance_ratio_{tf}"] = self._get("orderflow", f"imbalance_ratio_{tf}", gaps)
 
         # ── ORDER FLOW — OI SIGNALS ───────────────────────────────────────
-        for tf in TIMEFRAMES:
-            snap[f"oi_squeeze_{tf}"] = self._get("orderflow", f"oi_squeeze_{tf}", gaps)
-            snap[f"oi_squeeze_bars_{tf}"] = self._get("orderflow", f"oi_squeeze_bars_{tf}", gaps)
-            snap[f"oi_alignment_{tf}"] = self._get("orderflow", f"oi_alignment_{tf}", gaps)
+        snap["oi_alignment_1D"] = self._get("orderflow", "oi_alignment_1D", gaps)
+        snap["oi_alignment_4h"] = self._get("orderflow", "oi_alignment_4h", gaps)
+        snap["oi_squeeze_4h"] = self._get("orderflow", "oi_squeeze_4h", gaps)
+        snap["oi_squeeze_bars_4h"] = self._get("orderflow", "oi_squeeze_bars_4h", gaps)
 
         # ── ORDER FLOW — LIQUIDACIONES ────────────────────────────────────
-        for tf in TIMEFRAMES:
+        for tf in ["1h", "4h"]:
             snap[f"liq_long_vol_{tf}"] = self._get("orderflow", f"liq_long_vol_{tf}", gaps)
             snap[f"liq_short_vol_{tf}"] = self._get("orderflow", f"liq_short_vol_{tf}", gaps)
-            snap[f"liq_dominant_{tf}"] = self._get("orderflow", f"liq_dominant_{tf}", gaps)
-            snap[f"liq_cascade_{tf}"] = self._get("orderflow", f"liq_cascade_{tf}", gaps)
+            if tf == "1h":
+                snap[f"liq_dominant_{tf}"] = self._get("orderflow", f"liq_dominant_{tf}", gaps)
+            if tf == "4h":
+                snap[f"liq_cascade_{tf}"] = self._get("orderflow", f"liq_cascade_{tf}", gaps)
 
         # ── ORDER FLOW — SWEEPS ───────────────────────────────────────────
         snap["sweeps_recent"] = self._get("orderflow", "sweeps_recent", gaps) or []
@@ -173,11 +307,47 @@ class MarketDataCollector:
         snap["trapped_shorts"] = self._get("orderflow", "trapped_shorts", gaps) or []
 
         # ── ORDER FLOW — FOOTPRINT ────────────────────────────────────────
-        for tf in TIMEFRAMES:
+        for tf in ["1h", "4h"]:
             snap[f"footprint_vpoc_{tf}"] = self._get("orderflow", f"footprint_vpoc_{tf}", gaps)
             snap[f"footprint_vah_{tf}"] = self._get("orderflow", f"footprint_vah_{tf}", gaps)
             snap[f"footprint_val_{tf}"] = self._get("orderflow", f"footprint_val_{tf}", gaps)
-            snap[f"footprint_delta_{tf}"] = self._get("orderflow", f"footprint_delta_{tf}", gaps)
+
+        # ── GENERAL — VOLUME PROFILE ESTABLE ──────────────────────────────
+        for tf in ["4h", "1D", "1W", "1M"]:
+            snap[f"vpoc_{tf}"] = self._get("general", f"vpoc_{tf}", gaps)
+            snap[f"vah_{tf}"] = self._get("general", f"vah_{tf}", gaps)
+            snap[f"val_{tf}"] = self._get("general", f"val_{tf}", gaps)
+            snap[f"vpoc_{tf}_position"] = self._get("general", f"vpoc_{tf}_position", gaps)
+            snap[f"vah_{tf}_position"] = self._get("general", f"vah_{tf}_position", gaps)
+            snap[f"val_{tf}_position"] = self._get("general", f"val_{tf}_position", gaps)
+            snap[f"vpoc_{tf}_tap"] = self._get("general", f"vpoc_{tf}_tap", gaps)
+            snap[f"vah_{tf}_tap"] = self._get("general", f"vah_{tf}_tap", gaps)
+            snap[f"val_{tf}_tap"] = self._get("general", f"val_{tf}_tap", gaps)
+
+        collect_many([
+            "naked_vpocs_daily",
+            "naked_vpocs_weekly",
+            "naked_vpocs_monthly",
+            "naked_vpoc_daily_tap",
+            "naked_vpoc_weekly_tap",
+            "naked_vpoc_monthly_tap",
+            "naked_vpoc_nearest",
+        ])
+
+        # ── GENERAL — PRICE LEVELS MEDIO PLAZO ───────────────────────────
+        for period in ["daily", "weekly", "monthly"]:
+            snap[f"price_high_{period}"] = self._get("general", f"price_high_{period}", gaps)
+            snap[f"price_low_{period}"] = self._get("general", f"price_low_{period}", gaps)
+            snap[f"price_range_{period}"] = self._get("general", f"price_range_{period}", gaps)
+            snap[f"price_position_{period}_pct"] = self._get("general", f"price_position_{period}_pct", gaps)
+            snap[f"price_prev_high_{period}"] = self._get("general", f"price_prev_high_{period}", gaps)
+            snap[f"price_prev_low_{period}"] = self._get("general", f"price_prev_low_{period}", gaps)
+            snap[f"price_high_{period}_tap"] = self._get("general", f"price_high_{period}_tap", gaps)
+            snap[f"price_low_{period}_tap"] = self._get("general", f"price_low_{period}_tap", gaps)
+            snap[f"price_high_{period}_breakout"] = self._get("general", f"price_high_{period}_breakout", gaps)
+            snap[f"price_low_{period}_breakout"] = self._get("general", f"price_low_{period}_breakout", gaps)
+            snap[f"price_high_{period}_breakout_false"] = self._get("general", f"price_high_{period}_breakout_false", gaps)
+            snap[f"price_low_{period}_breakout_false"] = self._get("general", f"price_low_{period}_breakout_false", gaps)
 
         # ── ORDER FLOW — ÓRDENES AGRESIVAS (WHALES) ───────────────────────
         snap["aggressive_recent_whales"] = self._get("orderflow", "aggressive_recent_whales", gaps) or []
@@ -185,5 +355,7 @@ class MarketDataCollector:
         # ── METADATA ──────────────────────────────────────────────────────
         snap["collected_at"] = datetime.now(timezone.utc).isoformat()
         snap["data_gaps"] = list(dict.fromkeys(gaps))  # deduplicar
+        snap["used_indicators"] = self._dedupe_strings(self._used_indicators)
+        snap["omitted_indicators"] = self._dedupe_dicts(self._omitted_indicators)
 
         return snap

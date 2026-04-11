@@ -56,6 +56,138 @@ class AIAnalysisModule:
         self._analysis_in_progress: bool = False
         self._start_time: datetime = datetime.now(timezone.utc)
 
+    def _build_confidence_metadata(self, snapshot: dict, dom_analysis: dict) -> dict:
+        """Construye la metadata de confianza por dominio."""
+        uptime_h = float(snapshot.get("system_uptime_hours") or 0.0)
+        gaps = snapshot.get("data_gaps", []) or []
+
+        domain_patterns: dict[str, tuple[str, ...]] = {
+            "macro_1D": (
+                "ohlcv_1D_",
+                "volume_1D",
+                "trades_1D",
+                "delta_1D",
+                "cvd_1D",
+                "vwap_session",
+                "vwap_weekly",
+                "vwap_monthly",
+                "vpoc_1D",
+                "vpoc_1W",
+                "vpoc_1M",
+                "vah_1D",
+                "vah_1W",
+                "vah_1M",
+                "val_1D",
+                "val_1W",
+                "val_1M",
+                "naked_vpocs_",
+                "oi_",
+                "net_",
+                "funding_rate",
+                "price_high_weekly",
+                "price_low_weekly",
+                "price_high_monthly",
+                "price_low_monthly",
+            ),
+            "tactical_4H": (
+                "ohlcv_4h_",
+                "volume_4h",
+                "trades_4h",
+                "delta_4h",
+                "cvd_4h",
+                "absorption_detected_4h",
+                "absorption_type_4h",
+                "absorption_strength_4h",
+                "absorption_signal_4h",
+                "absorption_consecutive_4h",
+                "imbalance_stacked_buy_4h",
+                "imbalance_stacked_sell_4h",
+                "imbalance_ratio_4h",
+                "oi_squeeze_4h",
+                "oi_alignment_4h",
+                "liq_long_vol_4h",
+                "liq_short_vol_4h",
+                "liq_dominant_4h",
+                "liq_cascade_4h",
+                "vpoc_4h",
+                "vah_4h",
+                "val_4h",
+            ),
+            "contextual_1H": (
+                "ohlcv_1h_",
+                "volume_1h",
+                "trades_1h",
+                "delta_1h",
+                "cvd_1h",
+                "absorption_detected_1h",
+                "absorption_type_1h",
+                "absorption_strength_1h",
+                "absorption_signal_1h",
+                "absorption_consecutive_1h",
+                "imbalance_stacked_buy_1h",
+                "imbalance_stacked_sell_1h",
+                "imbalance_ratio_1h",
+                "oi_squeeze_1h",
+                "oi_alignment_1h",
+                "liq_long_vol_1h",
+                "liq_short_vol_1h",
+                "liq_dominant_1h",
+                "liq_cascade_1h",
+                "price_high_daily",
+                "price_low_daily",
+            ),
+        }
+
+        def count_gaps(patterns: tuple[str, ...]) -> int:
+            return sum(1 for gap in gaps if any(pattern in gap for pattern in patterns))
+
+        def status(uptime: float, gap_count: int, ready_h: float, partial_h: float, limited_h: float) -> str:
+            if uptime >= ready_h:
+                return "READY" if gap_count == 0 else "PARTIAL" if gap_count <= 2 else "LIMITED"
+            if uptime >= partial_h:
+                return "PARTIAL" if gap_count <= 2 else "LIMITED"
+            if uptime >= limited_h:
+                return "LIMITED" if gap_count <= 4 else "MISSING"
+            return "MISSING"
+
+        macro_gaps = count_gaps(domain_patterns["macro_1D"])
+        tactical_gaps = count_gaps(domain_patterns["tactical_4H"])
+        contextual_gaps = count_gaps(domain_patterns["contextual_1H"])
+        passive_gaps = 0 if dom_analysis and (dom_analysis.get("bid_walls") or dom_analysis.get("ask_walls") or dom_analysis.get("total_bid_btc") or dom_analysis.get("total_ask_btc")) else 1
+
+        if uptime_h >= 168:
+            overall = "ALTA"
+        elif uptime_h >= 72:
+            overall = "MEDIA"
+        elif uptime_h >= 24:
+            overall = "LIMITADA"
+        else:
+            overall = "MUY LIMITADA"
+
+        return {
+            "macro_1D": {
+                "status": status(uptime_h, macro_gaps, 168, 72, 24),
+                "uptime_h": round(uptime_h, 2),
+                "gaps": macro_gaps,
+            },
+            "tactical_4H": {
+                "status": status(uptime_h, tactical_gaps, 72, 24, 6),
+                "uptime_h": round(uptime_h, 2),
+                "gaps": tactical_gaps,
+            },
+            "contextual_1H": {
+                "status": status(uptime_h, contextual_gaps, 24, 6, 1),
+                "uptime_h": round(uptime_h, 2),
+                "gaps": contextual_gaps,
+            },
+            "passive_depth": {
+                "status": status(uptime_h, passive_gaps, 12, 1, 0.25),
+                "uptime_h": round(uptime_h, 2),
+                "gaps": passive_gaps,
+            },
+            "overall": overall,
+        }
+
     async def generate_analysis(self, user_context: str = "") -> dict:
         """Genera el análisis completo llamando a Claude.
 
@@ -100,12 +232,16 @@ class AIAnalysisModule:
             raw_response = await self.claude_client.analyze(system_prompt, user_prompt)
             logger.info("Respuesta de Claude recibida (%d chars)", len(raw_response))
 
-            # 5. Parsear respuesta
-            parsed = self.response_parser.parse(raw_response)
+            # 5. Parsear respuesta (Fase 4: pasamos snapshot para evidence_blocks)
+            parsed = self.response_parser.parse(raw_response, snapshot=snapshot)
+            confidence_metadata = self._build_confidence_metadata(snapshot, dom_analysis)
 
             # 6. Enriquecer con metadata
             parsed["snapshot"] = snapshot
             parsed["dom_analysis"] = dom_analysis
+            parsed["used_indicators"] = snapshot.get("used_indicators", [])
+            parsed["omitted_indicators"] = snapshot.get("omitted_indicators", [])
+            parsed["confidence_metadata"] = confidence_metadata
             parsed["generated_at"] = datetime.now(timezone.utc).isoformat()
 
             self._last_analysis = parsed
@@ -134,10 +270,14 @@ class AIAnalysisModule:
         dom_levels = dom_indicators.get("dom_levels", [])
         current_price = snapshot.get("price_last") or 0
         dom_analysis = self.dom_processor.process(dom_levels, current_price)
+        confidence_metadata = self._build_confidence_metadata(snapshot, dom_analysis)
 
         return {
             "snapshot": snapshot,
             "dom_analysis": dom_analysis,
+            "used_indicators": snapshot.get("used_indicators", []),
+            "omitted_indicators": snapshot.get("omitted_indicators", []),
+            "confidence_metadata": confidence_metadata,
         }
 
     def _get_uptime(self) -> float:

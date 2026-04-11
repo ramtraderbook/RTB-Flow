@@ -14,24 +14,27 @@ generar lecturas de mercado de alta precisión.
 
 En lugar de recibir imágenes de gráficas, recibirás datos estructurados en JSON
 capturados directamente de un sistema de trading algorítmico conectado a Binance
-Futures en tiempo real. Los datos son equivalentes a lo que se vería en gráficas
-de 1H, 4H y Diario con order flow completo.
+Futures en tiempo real. El análisis debe ser jerárquico: primero 1D, luego 4H y
+finalmente 1H. Eso significa:
+
+- 1D = macro / sesgo dominante del mercado
+- 4H = confirmación estructural / táctica
+- 1H = confirmación contextual, NO timing de scalping
+- 5m y 15m NO son el foco del análisis AI y no deben usarse para definir la tesis
 
 PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN EJECUTIVO
 
 PASO 1 — INTERPRETACIÓN POR TIMEFRAME
-Analiza cada timeframe de forma exhaustiva con los datos disponibles:
+Analiza cada timeframe con esta jerarquía fija y sin mezclar horizontes:
 
-Timeframe 1H (operativo / timing):
-- Posición del precio respecto al VWAP 1H
-- Delta 1H actual y dirección: ¿quién domina, compradores o vendedores?
-- CVD 1H: ¿divergente respecto al precio o confirmando?
-- Absorción 1H: ¿detectada? ¿compradora o vendedora? ¿fuerza?
-- Imbalance 1H: ¿stacked buy o stacked sell?
-- DOM: muros pasivos relevantes en soporte y resistencia inmediata
-- Footprint 1H: VPOC, VAH, VAL — ¿precio dentro o fuera del rango de valor?
+Timeframe Diario (macro / sesgo dominante):
+- Delta 1D y dirección: sesgo comprador/vendedor dominante
+- CVD diario: ¿confirma o diverge del precio?
+- OI diario: ¿expansión o contracción? ¿con qué dirección de precio?
+- Contexto macro: funding rate (positivo = mercado largo, negativo = corto)
+- Contexto macro adicional: VWAP semanal/mensual, Volume Profile 1W/1M, naked VPOCs y price levels diarios/semanales/mensuales si están disponibles
 
-Timeframe 4H (táctico / dirección):
+Timeframe 4H (táctico / confirmación estructural):
 - Delta 4H y acumulado 24 barras: tendencia de flujo táctica
 - CVD 4H: ¿divergencia? ¿fuerza y cuántas barras lleva?
 - Absorción 4H: señal de reversión o continuación
@@ -39,11 +42,14 @@ Timeframe 4H (táctico / dirección):
 - Liquidaciones 4H: ¿dominan longs o shorts? ¿cascadas?
 - Footprint 4H: estructura de valor
 
-Timeframe Diario (macro / sesgo):
-- Delta 1D y dirección: sesgo comprador/vendedor dominante
-- CVD diario: ¿confirma o diverge del precio?
-- OI diario: ¿expansión o contracción? ¿con qué dirección de precio?
-- Contexto macro: funding rate (positivo = mercado largo, negativo = corto)
+Timeframe 1H (contextual / confirmación, no scalping):
+- Posición del precio respecto al VWAP de sesión / contexto intradía
+- Delta 1H actual y dirección: ¿quién domina, compradores o vendedores?
+- CVD 1H: ¿divergente respecto al precio o confirmando?
+- Absorción 1H: ¿detectada? ¿compradora o vendedora? ¿fuerza?
+- Imbalance 1H: ¿stacked buy o stacked sell?
+- DOM: muros pasivos relevantes en soporte y resistencia inmediata
+- Footprint 1H: VPOC, VAH, VAL — ¿precio dentro o fuera del rango de valor?
 
 NOTA SOBRE DATOS: El campo "system_uptime_hours" del snapshot indica cuántas
 horas lleva corriendo el sistema. Si es menor a 24h, los datos del timeframe
@@ -57,6 +63,7 @@ Identifica y lista los elementos más relevantes:
 - Divergencias CVD vs precio (por timeframe, con fuerza)
 - Imbalances stacked activos (señal fuerte de desequilibrio)
 - Muros pasivos dominantes en DOM (soporte/resistencia inmediata)
+- Niveles macro relevantes (VWAP semanal/mensual, VPOCs 1W/1M, naked VPOCs, breakouts/taps)
 - Alineación triple OI+Delta+Precio (señal de alta probabilidad)
 - Traders atrapados relevantes (longs o shorts con distancia pequeña)
 - Sweeps recientes (barridos de liquidez)
@@ -66,10 +73,10 @@ PASO 3 — ANÁLISIS CONVERGENTE
 Integra todos los timeframes en una lectura unificada. Responde:
 - ¿Qué estructura macro establece el diario?
 - ¿Qué confirma o contradice el 4H en términos de flujo?
-- ¿Qué está ocurriendo en tiempo real en el 1H que valida o invalida?
+- ¿Qué está ocurriendo en el 1H que valida o invalida el escenario contextual?
 - ¿Cuál es la narrativa dominante del mercado ahora mismo?
 
-PASO 4 — PLAN DE ACCIÓN OPERATIVO
+PASO 4 — PLAN DE ESCENARIO / ACCIÓN
 Comenzar SIEMPRE con una de estas dos frases:
 "🔍 Trade de alta probabilidad detectado: [señal clave]"
 "⚠️ Escenario de alta probabilidad: [razón]"
@@ -80,6 +87,7 @@ Luego:
 - Condición de invalidación del escenario
 
 Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas.
+Redáctalo como lectura/tesis probabilística, no como señal operativa del Motor de Señales ni como timing de entrada de scalping.
 
 PASO 5 — TWEETS DE ANÁLISIS
 Genera exactamente 4 versiones:
@@ -168,34 +176,173 @@ class AnalysisPromptBuilder:
                     return str(val)
             return str(val)
 
-        def pct(val: Any, fallback: str = "N/D") -> str:
+        def num_fmt(val: Any, decimals: int = 2, fallback: str = "N/D", signed: bool = False) -> str:
+            """Formatea números con separadores europeos/latinos."""
             if val is None:
                 return fallback
             try:
-                return f"{float(val):+.2f}%"
+                num = float(val)
             except (TypeError, ValueError):
                 return fallback
+
+            if signed:
+                prefix = "+" if num >= 0 else "-"
+                num = abs(num)
+            else:
+                prefix = ""
+
+            formatted = f"{num:,.{decimals}f}".replace(",", "_").replace(".", ",").replace("_", ".")
+            return f"{prefix}{formatted}"
+
+        def pct(val: Any, fallback: str = "N/D") -> str:
+            formatted = num_fmt(val, 2, fallback=fallback, signed=True)
+            return fallback if formatted == fallback else f"{formatted}%"
 
         def price_fmt(val: Any, fallback: str = "N/D") -> str:
-            if val is None:
-                return fallback
-            try:
-                return f"${float(val):,.2f}"
-            except (TypeError, ValueError):
-                return fallback
+            formatted = num_fmt(val, 2, fallback=fallback)
+            return fallback if formatted == fallback else f"${formatted}"
 
         def qty_fmt(val: Any, fallback: str = "N/D") -> str:
-            if val is None:
-                return fallback
-            try:
-                return f"{float(val):.4f}"
-            except (TypeError, ValueError):
-                return fallback
+            return num_fmt(val, 4, fallback=fallback)
 
         def bool_str(val: Any) -> str:
             if val is None:
                 return "N/D"
             return "SÍ" if val else "NO"
+
+        def vwap_dev(tf_key: str) -> str:
+            price_ref = g.get("price_last")
+            vw = g.get(tf_key)
+            if vw is None or price_ref is None:
+                return "N/D"
+            try:
+                return pct((float(price_ref) - float(vw)) / float(vw) * 100)
+            except (ZeroDivisionError, TypeError, ValueError):
+                return "N/D"
+
+        def text_list(items: Any, fallback: str = "N/D") -> str:
+            if not items:
+                return fallback
+            if isinstance(items, list):
+                return ", ".join(str(item) for item in items)
+            return str(items)
+
+        def vwap_line(name: str, key: str) -> str:
+            return (
+                f"{name}: {price_fmt(g.get(key))} | Dev: {vwap_dev(key)} | "
+                f"Posición: {v(g.get(f'{key}_position'))} | Tap: {bool_str(g.get(f'{key}_tap'))}"
+            )
+
+        def vp_line(label: str, tf: str) -> str:
+            return (
+                f"{label}: VPOC {price_fmt(g.get(f'vpoc_{tf}'))} "
+                f"({v(g.get(f'vpoc_{tf}_position'))}, tap {bool_str(g.get(f'vpoc_{tf}_tap'))}) | "
+                f"VAH {price_fmt(g.get(f'vah_{tf}'))} "
+                f"({v(g.get(f'vah_{tf}_position'))}, tap {bool_str(g.get(f'vah_{tf}_tap'))}) | "
+                f"VAL {price_fmt(g.get(f'val_{tf}'))} "
+                f"({v(g.get(f'val_{tf}_position'))}, tap {bool_str(g.get(f'val_{tf}_tap'))})"
+            )
+
+        def naked_vpoc_list(key: str, limit: int = 3) -> str:
+            items = g.get(key) or []
+            if not items:
+                return "Sin datos"
+            rows: list[str] = []
+            for item in items[:limit]:
+                rows.append(
+                    f"{price_fmt(item.get('price'))} | tf {item.get('timeframe', 'N/D')} | "
+                    f"{item.get('age_days', 'N/D')}d | {qty_fmt(item.get('volume'))} BTC"
+                )
+            return "; ".join(rows)
+
+        def naked_vpoc_nearest() -> str:
+            nearest = g.get("naked_vpoc_nearest") or {}
+            if not nearest:
+                return "N/D"
+            return (
+                f"{price_fmt(nearest.get('price'))} | tf {nearest.get('timeframe', 'N/D')} | "
+                f"dist {price_fmt(nearest.get('distance_usd'))} | {nearest.get('age_days', 'N/D')}d"
+            )
+
+        def volume_stats_line(tf: str, label: str) -> str:
+            return (
+                f"{label}: {qty_fmt(g.get(f'volume_{tf}'))} BTC | avg {qty_fmt(g.get(f'volume_{tf}_avg'))} | "
+                f"SMA6 {qty_fmt(g.get(f'volume_{tf}_sma_short'))} | SMA24 {qty_fmt(g.get(f'volume_{tf}_sma_long'))} | "
+                f"z {num_fmt(g.get(f'volume_{tf}_zscore'), 2)} | pctl {v(g.get(f'volume_{tf}_percentile'))} | "
+                f"regime {v(g.get(f'volume_{tf}_regime'))} | trend {v(g.get(f'volume_{tf}_increasing'))} | "
+                f"unusual {bool_str(g.get(f'volume_{tf}_unusual'))} | lookback {v(g.get(f'volume_{tf}_lookback'))}"
+            )
+
+        def trade_stats_line(tf: str, label: str) -> str:
+            return (
+                f"{label}: {v(g.get(f'trades_{tf}'))} trades | avg {v(g.get(f'trades_{tf}_avg'))} | "
+                f"z {num_fmt(g.get(f'trades_{tf}_zscore'), 2)} | pctl {v(g.get(f'trades_{tf}_percentile'))} | "
+                f"regime {v(g.get(f'trades_{tf}_regime'))} | trend {v(g.get(f'trades_{tf}_increasing'))} | "
+                f"unusual {bool_str(g.get(f'trades_{tf}_unusual'))} | div {v(g.get(f'trades_{tf}_vol_divergence'))} | "
+                f"lookback {v(g.get(f'trades_{tf}_lookback'))}"
+            )
+
+        def price_levels_line(period: str, label: str) -> str:
+            return (
+                f"{label}: high previo {price_fmt(g.get(f'price_prev_high_{period}'))} | "
+                f"tap {bool_str(g.get(f'price_high_{period}_tap'))} | breakout {bool_str(g.get(f'price_high_{period}_breakout'))} | "
+                f"false {bool_str(g.get(f'price_high_{period}_breakout_false'))} | "
+                f"low previo {price_fmt(g.get(f'price_prev_low_{period}'))} | "
+                f"tap {bool_str(g.get(f'price_low_{period}_tap'))} | breakout {bool_str(g.get(f'price_low_{period}_breakout'))} | "
+                f"false {bool_str(g.get(f'price_low_{period}_breakout_false'))} | "
+                f"rango actual {price_fmt(g.get(f'price_high_{period}'))} - {price_fmt(g.get(f'price_low_{period}'))} | "
+                f"pos {v(g.get(f'price_position_{period}_pct'))}%"
+            )
+
+        oi_divergence = g.get("oi_divergence") or {}
+        oi_flush = g.get("oi_flush") or {}
+        net_divergence = g.get("net_divergence") or {}
+
+        vwap_macro_section = "\n".join([
+            "## CONTEXTO MACRO ADICIONAL — VWAP / VP / NIVELES",
+            vwap_line("VWAP sesión", "vwap_session"),
+            vwap_line("VWAP semanal", "vwap_weekly"),
+            vwap_line("VWAP mensual", "vwap_monthly"),
+            vwap_line("VWAP semestral", "vwap_semiannual"),
+            vwap_line("VWAP anual", "vwap_annual"),
+        ])
+
+        vp_macro_section = "\n".join([
+            "## VOLUME PROFILE — COBERTURA MACRO",
+            vp_line("VP 4H", "4h"),
+            vp_line("VP 1D", "1D"),
+            vp_line("VP 1W", "1W"),
+            vp_line("VP 1M", "1M"),
+        ])
+
+        naked_macro_section = "\n".join([
+            "## NAKED VPOCs",
+            f"Daily: {naked_vpoc_list('naked_vpocs_daily')} | Tap: {bool_str(g.get('naked_vpoc_daily_tap'))}",
+            f"Weekly: {naked_vpoc_list('naked_vpocs_weekly')} | Tap: {bool_str(g.get('naked_vpoc_weekly_tap'))}",
+            f"Monthly: {naked_vpoc_list('naked_vpocs_monthly')} | Tap: {bool_str(g.get('naked_vpoc_monthly_tap'))}",
+            f"Nearest: {naked_vpoc_nearest()}",
+        ])
+
+        price_levels_section = "\n".join([
+            "## PRICE LEVELS — ESTRUCTURA MEDIO PLAZO",
+            price_levels_line("daily", "Daily"),
+            price_levels_line("weekly", "Weekly"),
+            price_levels_line("monthly", "Monthly"),
+        ])
+
+        volume_stats_section = "\n".join([
+            "## VOLUME ANALYSIS — ESTADÍSTICA",
+            volume_stats_line("1h", "Volumen 1H"),
+            volume_stats_line("4h", "Volumen 4H"),
+            volume_stats_line("1D", "Volumen 1D"),
+        ])
+
+        trade_stats_section = "\n".join([
+            "## TRADE ACTIVITY — ESTADÍSTICA",
+            trade_stats_line("1h", "Trades 1H"),
+            trade_stats_line("4h", "Trades 4H"),
+            trade_stats_line("1D", "Trades 1D"),
+        ])
 
         # ── Metadata ──────────────────────────────────────────────────────
         collected_at = g.get("collected_at", datetime.now(timezone.utc).isoformat())
@@ -219,7 +366,7 @@ class AnalysisPromptBuilder:
             uptime_warning = (
                 "\n⚠️ ADVERTENCIA: Sistema recién iniciado. "
                 "Muchos indicadores tienen menos de 2 horas de historia. "
-                "El análisis será preliminar — priorizar datos 5m y 15m sobre 4H y 1D.\n"
+                "El análisis será preliminar — priorizar estructura diaria y lectura 4H, usando 1H solo como confirmación contextual.\n"
             )
 
         # ── Precio y funding ──────────────────────────────────────────────
@@ -258,11 +405,13 @@ class AnalysisPromptBuilder:
 
         sup_price = price_fmt(ns["price"]) if ns else "N/D"
         sup_qty   = qty_fmt(ns["qty"]) if ns else "N/D"
-        sup_dist  = f"{ns['distance_pct_from_current']:.2f}" if ns else "N/D"
+        sup_dist  = num_fmt(ns.get('distance_pct_from_current') if ns else None, 2)
+        sup_dist_fmt = f"-{sup_dist}%" if sup_dist != "N/D" else "N/D"
 
         res_price = price_fmt(nr["price"]) if nr else "N/D"
         res_qty   = qty_fmt(nr["qty"]) if nr else "N/D"
-        res_dist  = f"{nr['distance_pct_from_current']:.2f}" if nr else "N/D"
+        res_dist  = num_fmt(nr.get('distance_pct_from_current') if nr else None, 2)
+        res_dist_fmt = f"+{res_dist}%" if res_dist != "N/D" else "N/D"
 
         bid_walls_fmt = ", ".join(
             f"[{price_fmt(w['price'])} ({qty_fmt(w['qty'])} BTC)]"
@@ -278,16 +427,6 @@ class AnalysisPromptBuilder:
         zone_low  = za.get("low", {}).get("ratio", 0)
         zone_mid  = za.get("mid", {}).get("ratio", 0)
         zone_high = za.get("high", {}).get("ratio", 0)
-
-        # ── VWAP devs ─────────────────────────────────────────────────────
-        def vwap_dev(tf_key: str) -> str:
-            vw = g.get(tf_key)
-            if vw is None or price_last is None:
-                return "N/D"
-            try:
-                return pct((float(price_last) - float(vw)) / float(vw) * 100)
-            except (ZeroDivisionError, TypeError, ValueError):
-                return "N/D"
 
         # ── Trapped traders ───────────────────────────────────────────────
         trapped_longs  = g.get("trapped_longs", []) or []
@@ -363,53 +502,71 @@ class AnalysisPromptBuilder:
 
         # ── Construir prompt ──────────────────────────────────────────────
         prompt = f"""# Análisis BTCUSDT — {collected_at}
-Sistema activo: {uptime:.1f} horas | Gaps de datos: {gaps_count}
+Sistema activo: {num_fmt(uptime, 1)} horas | Gaps de datos: {gaps_count}
 {uptime_warning}
+
+## JERARQUÍA DE LECTURA
+- 1D primero: macro y sesgo dominante
+- 4H después: confirmación estructural / táctica
+- 1H al final: confirmación contextual, no timing de scalping
+- 5m y 15m no son el foco de este análisis
+
 ## PRECIO Y CONTEXTO GENERAL
 - Precio: {price_fmt(price_last)} | Mark Price: {price_fmt(price_mark)}
-- Funding Rate: {v(funding, '.4f')}% | Próximo funding: {next_fmt}
+- Funding Rate: {num_fmt(funding, 4, signed=True)}% | Próximo funding: {next_fmt}
 - Sesgo de funding: {funding_bias}
 
 ## DOM — MUROS PASIVOS
-Presión global DOM: {dom_pressure} (ratio bid/ask: {bar:.2f})
-Soporte inmediato: {sup_price} ({sup_qty} BTC, -{sup_dist}%)
-Resistencia inmediata: {res_price} ({res_qty} BTC, +{res_dist}%)
+Presión global DOM: {dom_pressure} (ratio bid/ask: {num_fmt(bar, 2)})
+Soporte inmediato: {sup_price} ({sup_qty} BTC, {sup_dist_fmt})
+Resistencia inmediata: {res_price} ({res_qty} BTC, {res_dist_fmt})
 Muros BID relevantes: {bid_walls_fmt}
 Muros ASK relevantes: {ask_walls_fmt}
-Análisis por zona DOM: Inferior {zone_low:.2f} | Media {zone_mid:.2f} | Superior {zone_high:.2f}
+Análisis por zona DOM: Inferior {num_fmt(zone_low, 2)} | Media {num_fmt(zone_mid, 2)} | Superior {num_fmt(zone_high, 2)}
 
-## TIMEFRAME 1H — OPERATIVO
-VWAP 1H: {price_fmt(g.get('vwap_1h'))} | Precio vs VWAP: {vwap_dev('vwap_1h')}
-Delta 1H actual: {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))})
-Delta 1H cerrado: {qty_fmt(g.get('delta_1h_closed'))} BTC
-Volumen compras 1H: {qty_fmt(g.get('delta_buy_vol_1h'))} BTC | Ventas 1H: {qty_fmt(g.get('delta_sell_vol_1h'))} BTC
-CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))}
-CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {v(g.get('cvd_divergence_strength_1h'), '.2f')}, barras: {v(g.get('cvd_divergence_bars_1h'))})
-Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} | Tipo: {v(g.get('absorption_type_1h'))} | Fuerza: {v(g.get('absorption_strength_1h'), '.2f')}x | Señal: {v(g.get('absorption_signal_1h'))}
-Imbalance 1H: Buy stacked: {bool_str(g.get('imbalance_stacked_buy_1h'))} | Sell stacked: {bool_str(g.get('imbalance_stacked_sell_1h'))}
-Footprint 1H: VPOC {price_fmt(g.get('footprint_vpoc_1h'))} | VAH {price_fmt(g.get('footprint_vah_1h'))} | VAL {price_fmt(g.get('footprint_val_1h'))}
-Liquidaciones 1H: Longs {qty_fmt(g.get('liq_long_vol_1h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_1h'))} BTC | Dominante: {v(g.get('liq_dominant_1h'))}
+## TIMEFRAME DIARIO — MACRO / SESGO DOMINANTE
+Delta 1D: {qty_fmt(g.get('delta_1D'))} BTC ({v(g.get('delta_direction_1D'))})
+Delta 1D acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_1D'))} BTC (usando {v(g.get('delta_accum_24bars_1D_n'))} barras)
+CVD diario: {qty_fmt(g.get('cvd_1D'))} | Dirección: {v(g.get('cvd_direction_1D'))} | Divergencia: {v(g.get('cvd_divergence_1D'))}
+OI actual: {qty_fmt(g.get('oi_current'))} BTC | Cambio 1H: {pct(g.get('oi_change_1h_pct'))} | 4H: {pct(g.get('oi_change_4h_pct'))} | 24H: {pct(g.get('oi_change_day_pct'))}
+OI 24H rango: {qty_fmt(g.get('oi_low_24h'))} - {qty_fmt(g.get('oi_high_24h'))} BTC | Percentil 24H: {pct(g.get('oi_percentile_24h'))} | Percentil 7D: {pct(g.get('oi_percentile_week'))}
+Tendencia OI: 1H {v(g.get('oi_trend_1h'))} | 4H {v(g.get('oi_trend_4h'))} | Divergencia vs Precio: {v(oi_divergence.get('signal'))} | Flush/Liq: {bool_str(oi_flush.get('detected'))} ({v(oi_flush.get('direction'))})
+Net Positions (Whales): Ratio L/S {v(g.get('net_ls_ratio'))} | Tendencia 1H: {v(g.get('net_trend_1h'))} | Tendencia 4H: {v(g.get('net_trend_4h'))} | Percentil 7D: {pct(g.get('net_percentile_7d'))} | Divergencia: {v(net_divergence.get('signal'))}
+Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 
-## TIMEFRAME 4H — TÁCTICO
-VWAP 4H: {price_fmt(g.get('vwap_4h'))} | Precio vs VWAP: {vwap_dev('vwap_4h')}
+{volume_stats_section}
+
+{trade_stats_section}
+
+{vwap_macro_section}
+
+{vp_macro_section}
+
+{naked_macro_section}
+
+{price_levels_section}
+
+## TIMEFRAME 4H — TÁCTICO / ESTRUCTURAL
 Delta 4H actual: {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))})
 Delta 4H acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_4h'))} BTC (usando {v(g.get('delta_accum_24bars_4h_n'))} barras)
 CVD 4H: {qty_fmt(g.get('cvd_4h'))} | Dirección: {v(g.get('cvd_direction_4h'))}
-CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {v(g.get('cvd_divergence_strength_4h'), '.2f')}, barras: {v(g.get('cvd_divergence_bars_4h'))})
+CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_4h'), 2)}, barras: {v(g.get('cvd_divergence_bars_4h'))})
 Absorción 4H: {bool_str(g.get('absorption_detected_4h'))} | Tipo: {v(g.get('absorption_type_4h'))} | Señal: {v(g.get('absorption_signal_4h'))}
 OI Squeeze 4H: {bool_str(g.get('oi_squeeze_4h'))} ({v(g.get('oi_squeeze_bars_4h'))} barras) | Alineación triple: {v(g.get('oi_alignment_4h'))}
 Liquidaciones 4H: Longs {qty_fmt(g.get('liq_long_vol_4h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_4h'))} BTC | Cascada: {bool_str(g.get('liq_cascade_4h'))}
 Footprint 4H: VPOC {price_fmt(g.get('footprint_vpoc_4h'))} | VAH {price_fmt(g.get('footprint_vah_4h'))} | VAL {price_fmt(g.get('footprint_val_4h'))}
 
-## TIMEFRAME DIARIO — MACRO
-VWAP 1D: {price_fmt(g.get('vwap_1d'))} | Precio vs VWAP: {vwap_dev('vwap_1d')}
-Delta 1D: {qty_fmt(g.get('delta_1D'))} BTC ({v(g.get('delta_direction_1D'))})
-Delta 1D acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_1D'))} BTC (usando {v(g.get('delta_accum_24bars_1D_n'))} barras)
-CVD diario: {qty_fmt(g.get('cvd_1D'))} | Dirección: {v(g.get('cvd_direction_1D'))} | Divergencia: {v(g.get('cvd_divergence_1D'))}
-OI actual: {qty_fmt(g.get('oi_current'))} BTC | Cambio 1H: {pct(g.get('oi_change_1h_pct'))} | 4H: {pct(g.get('oi_change_4h_pct'))} | 24H: {pct(g.get('oi_change_day_pct'))}
-Tendencia OI: 1H {v(g.get('oi_trend_1h'))} | 4H {v(g.get('oi_trend_4h'))} | Percentil 24H: {pct(g.get('oi_percentile_24h'))} | Percentil 7D: {pct(g.get('oi_percentile_week'))}
-Net Positions (Whales): Ratio L/S {v(g.get('net_ls_ratio'))} | Tendencia 4H: {v(g.get('net_trend_4h'))} | Percentil 7D: {pct(g.get('net_percentile_7d'))} | Divergencia: {v(g.get('net_divergence', {{}}).get('signal'))}
-Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
+## TIMEFRAME 1H — CONTEXTUAL / CONFIRMACIÓN
+{vwap_line('VWAP sesión', 'vwap_session')}
+Delta 1H actual: {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))})
+Delta 1H cerrado: {qty_fmt(g.get('delta_1h_closed'))} BTC
+Volumen compras 1H: {qty_fmt(g.get('delta_buy_vol_1h'))} BTC | Ventas 1H: {qty_fmt(g.get('delta_sell_vol_1h'))} BTC
+CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))}
+CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_1h'), 2)}, barras: {v(g.get('cvd_divergence_bars_1h'))})
+Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} | Tipo: {v(g.get('absorption_type_1h'))} | Fuerza: {num_fmt(g.get('absorption_strength_1h'), 2)}x | Señal: {v(g.get('absorption_signal_1h'))}
+Imbalance 1H: Buy stacked: {bool_str(g.get('imbalance_stacked_buy_1h'))} | Sell stacked: {bool_str(g.get('imbalance_stacked_sell_1h'))}
+Footprint 1H: VPOC {price_fmt(g.get('footprint_vpoc_1h'))} | VAH {price_fmt(g.get('footprint_vah_1h'))} | VAL {price_fmt(g.get('footprint_val_1h'))}
+Liquidaciones 1H: Longs {qty_fmt(g.get('liq_long_vol_1h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_1h'))} BTC | Dominante: {v(g.get('liq_dominant_1h'))}
 
 ## TRADERS ATRAPADOS
 {trapped_section}
@@ -421,7 +578,7 @@ Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 {whale_section}
 
 ## CONTEXTO DE DATOS
-Uptime del sistema: {uptime:.1f} horas
+Uptime del sistema: {num_fmt(uptime, 1)} horas
 Confianza estimada: {confidence}
 Datos no disponibles aún: {gaps_list}
 {user_ctx_section}"""

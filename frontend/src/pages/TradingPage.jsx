@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react'
+import { useLocation } from 'react-router-dom'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
@@ -22,6 +24,47 @@ import OBDepthTable from '../components/OBDepthTable'
 import DepthSignalsPanel from '../components/DepthSignalsPanel'
 
 export default function TradingPage() {
+  const location = useLocation()
+  const col3Ref = useRef(null)
+
+  // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
+  useEffect(() => {
+    const hash = location.hash // ej: "#panel-cvd"
+    if (!hash) return
+
+    // Pequeño delay para que los componentes terminen de renderizar
+    const timer = setTimeout(() => {
+      const panelId = hash.slice(1)
+      const el = document.getElementById(panelId)
+      if (!el) return
+
+      // Paneles de col3 (el contenedor scrollable): scrollear dentro de col3Ref
+      // Paneles de col1/col2 (overflow:hidden): solo hacer highlight visual
+      const col3 = col3Ref.current
+      if (col3 && col3.contains(el)) {
+        // Calcular posición relativa al contenedor scrollable
+        const containerRect = col3.getBoundingClientRect()
+        const elRect = el.getBoundingClientRect()
+        const offset = elRect.top - containerRect.top + col3.scrollTop - 8
+        col3.scrollTo({ top: offset, behavior: 'smooth' })
+      }
+
+      // Highlight breve del panel destino (funciona para cualquier panel)
+      el.style.outline = '2px solid #3b82f6'
+      el.style.outlineOffset = '2px'
+      el.style.borderRadius = '4px'
+      el.style.transition = 'outline 0.3s ease'
+      setTimeout(() => {
+        el.style.outline = ''
+        el.style.outlineOffset = ''
+        el.style.borderRadius = ''
+        el.style.transition = ''
+      }, 1800)
+    }, 150)
+
+    return () => clearTimeout(timer)
+  }, [location.hash])
+
   return (
     <>
       <div
@@ -36,17 +79,18 @@ export default function TradingPage() {
         }}
       >
         {/* Columna 1 — Órdenes Agresivas */}
-        <div style={{ overflow: 'hidden', height: '100%' }}>
+        <div id="panel-aggressive" style={{ overflow: 'hidden', height: '100%' }}>
           <AggressiveOrders />
         </div>
 
         {/* Columna 2 — DOM (ancho fijo, no tan grande) */}
-        <div style={{ overflow: 'hidden', height: '100%' }}>
+        <div id="panel-dom" style={{ overflow: 'hidden', height: '100%' }}>
           <DomTable />
         </div>
 
         {/* Columna 3 — Resto de indicadores */}
         <div
+          ref={col3Ref}
           style={{
             display: 'flex',
             flexDirection: 'column',
@@ -57,39 +101,42 @@ export default function TradingPage() {
           }}
         >
           {/* ── Volumen y estructura de precio ── */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}>
-            <div style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><VolumeAnalysisTable /></div>
-            <div style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
-            <div style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
+          <div
+            id="panel-volume-row"
+            style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}
+          >
+            <div id="panel-volume" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><VolumeAnalysisTable /></div>
+            <div id="panel-trades" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
+            <div id="panel-levels" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
           </div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
-            <div style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
-            <div style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>
+            <div id="panel-vwap" style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
+            <div id="panel-vp" style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>
           </div>
           <div style={{ display: 'flex', gap: '8px' }}>
-            <div style={{ flex: 1 }}><OITable /></div>
-            <div style={{ flex: 1 }}><NetPositionTable /></div>
+            <div id="panel-oi" style={{ flex: 1 }}><OITable /></div>
+            <div id="panel-netpos" style={{ flex: 1 }}><NetPositionTable /></div>
           </div>
 
           {/* ── Delta + CVD lado a lado ── */}
           <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
-            <div style={{ flex: 1, display: 'flex', minWidth: 0 }}><DeltaEnhancedTable /></div>
-            <div style={{ flex: 1, display: 'flex', minWidth: 0 }}><CVDTable /></div>
+            <div id="panel-delta" style={{ flex: 1, display: 'flex', minWidth: 0 }}><DeltaEnhancedTable /></div>
+            <div id="panel-cvd" style={{ flex: 1, display: 'flex', minWidth: 0 }}><CVDTable /></div>
           </div>
 
           {/* ── Imbalance ── */}
-          <ImbalanceTable />
+          <div id="panel-imbalance"><ImbalanceTable /></div>
 
           {/* ── Módulo 3.1 — Order Flow ── */}
-          <AbsorptionTable />
+          <div id="panel-absorption"><AbsorptionTable /></div>
           <LiquidationsTable /> {/* raw forceOrder tape */}
-          <LiquidationsEnhanced /> {/* interpreted TF summaries */}
-          <TrappedTradersTable />
-          <SweepTable />
+          <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
+          <div id="panel-trapped"><TrappedTradersTable /></div>
+          <div id="panel-sweeps"><SweepTable /></div>
 
           {/* ── Módulo 3.2 — Profundidad ── */}
           <DepthAlertsPanel />
-          <OBDepthTable />
+          <div id="panel-obdepth"><OBDepthTable /></div>
           <DepthSignalsPanel />
         </div>
       </div>

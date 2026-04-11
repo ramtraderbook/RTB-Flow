@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { useNavigate } from 'react-router-dom'
 import useAnalysis from '../hooks/useAnalysis'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -14,6 +15,53 @@ function fmtTime(isoStr) {
   } catch {
     return isoStr
   }
+}
+
+// ── Mapping sección frontend → panel id en TradingPage ───────────────────────
+
+const SECTION_TO_PANEL = {
+  'CVD':               'panel-cvd',
+  'Delta':             'panel-delta',
+  'Volume Analysis':   'panel-volume',
+  'Trade Activity':    'panel-trades',
+  'OI':                'panel-oi',
+  'Net Positions':     'panel-netpos',
+  'Absorción':         'panel-absorption',
+  'Imbalance':         'panel-imbalance',
+  'Liquidaciones':     'panel-liq',
+  'Trapped Traders':   'panel-trapped',
+  'Sweeps':            'panel-sweeps',
+  'Volume Profile':    'panel-vp',
+  'VWAP Multi':        'panel-vwap',
+  'Price Levels':      'panel-levels',
+  'DOM':               'panel-dom',
+  'OB Depth':          'panel-obdepth',
+  'Órdenes Agresivas': 'panel-aggressive',
+  'OHLCV':             'panel-delta',   // OHLCV está implícito en el panel Delta
+  'Precio':            null,            // Siempre visible en el Header
+}
+
+// Colores semánticos por sección (acento para chips)
+const SECTION_COLOR = {
+  'CVD':               '#22d3ee',
+  'Delta':             '#22d3ee',
+  'Volume Analysis':   '#60a5fa',
+  'Trade Activity':    '#60a5fa',
+  'OI':                '#a78bfa',
+  'Net Positions':     '#a78bfa',
+  'Absorción':         '#34d399',
+  'Imbalance':         '#34d399',
+  'Liquidaciones':     '#f43f5e',
+  'Trapped Traders':   '#f59e0b',
+  'Sweeps':            '#f59e0b',
+  'Volume Profile':    '#fb923c',
+  'VWAP Multi':        '#fb923c',
+  'Price Levels':      '#94a3b8',
+  'DOM':               '#3b82f6',
+  'OB Depth':          '#3b82f6',
+  'Órdenes Agresivas': '#f59e0b',
+  'OHLCV':             '#22d3ee',
+  'Precio':            '#94a3b8',
 }
 
 // ── Componentes internos ──────────────────────────────────────────────────────
@@ -182,9 +230,200 @@ function ExecRow({ label, value, children }) {
   )
 }
 
+// ── EvidenceBlocks ────────────────────────────────────────────────────────────
+
+function EvidenceChip({ block, onClick }) {
+  const panelId = SECTION_TO_PANEL[block.frontend_section]
+  const color = SECTION_COLOR[block.frontend_section] || '#64748b'
+  const isClickable = block.verifiable && panelId
+
+  return (
+    <button
+      onClick={isClickable ? onClick : undefined}
+      title={
+        isClickable
+          ? `Ir al panel "${block.frontend_section}" en el dashboard`
+          : `No verificable en el dashboard. Disponible via /api/analysis/snapshot`
+      }
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        padding: '3px 8px',
+        borderRadius: '4px',
+        fontSize: '10px',
+        fontFamily: 'monospace',
+        lineHeight: '1.4',
+        backgroundColor: isClickable
+          ? `${color}12`
+          : '#1e293b',
+        border: `1px solid ${isClickable ? color + '40' : '#334155'}`,
+        color: isClickable ? color : '#475569',
+        cursor: isClickable ? 'pointer' : 'default',
+        transition: 'background-color 0.15s, border-color 0.15s',
+        textAlign: 'left',
+        maxWidth: '100%',
+      }}
+      onMouseEnter={isClickable ? (e) => {
+        e.currentTarget.style.backgroundColor = `${color}22`
+        e.currentTarget.style.borderColor = `${color}80`
+      } : undefined}
+      onMouseLeave={isClickable ? (e) => {
+        e.currentTarget.style.backgroundColor = `${color}12`
+        e.currentTarget.style.borderColor = `${color}40`
+      } : undefined}
+    >
+      {/* Indicador de verifiability */}
+      <span style={{ fontSize: '8px', opacity: 0.8 }}>
+        {isClickable ? '↗' : '~'}
+      </span>
+      {/* Sección */}
+      <span style={{ opacity: 0.7, fontWeight: 600 }}>
+        {block.frontend_section}
+      </span>
+      {/* TF si existe */}
+      {block.timeframe && (
+        <span style={{
+          padding: '0 3px',
+          borderRadius: '2px',
+          backgroundColor: `${color}20`,
+          color: color,
+          fontSize: '9px',
+          fontWeight: 700,
+        }}>
+          {block.timeframe.toUpperCase()}
+        </span>
+      )}
+      {/* Valor condensado */}
+      <span style={{ opacity: 0.85, maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        {formatEvidenceValue(block.value)}
+      </span>
+    </button>
+  )
+}
+
+function formatEvidenceValue(value) {
+  if (value === null || value === undefined) return 'N/D'
+  if (typeof value === 'boolean') return value ? 'SÍ' : 'NO'
+  if (typeof value === 'string') {
+    // Limitar longitud
+    return value.length > 20 ? value.slice(0, 18) + '…' : value
+  }
+  if (typeof value === 'number') {
+    if (Math.abs(value) >= 1000) return value.toLocaleString('es', { maximumFractionDigits: 0 })
+    if (Math.abs(value) >= 1) return value.toLocaleString('es', { maximumFractionDigits: 2 })
+    return value.toFixed(4)
+  }
+  if (typeof value === 'object') {
+    // Para dicts como oi_divergence — mostrar el campo signal si existe
+    if (value.signal) return value.signal
+    if (value.count !== undefined) return `${value.count} items`
+    return '...'
+  }
+  return String(value).slice(0, 20)
+}
+
+function EvidenceBlocks({ blocks, navigate }) {
+  const [open, setOpen] = useState(false)
+
+  // Agrupar por frontend_section
+  const grouped = useMemo(() => {
+    if (!blocks?.length) return {}
+    return blocks.reduce((acc, b) => {
+      const sec = b.frontend_section
+      if (!acc[sec]) acc[sec] = []
+      acc[sec].push(b)
+      return acc
+    }, {})
+  }, [blocks])
+
+  const total = blocks?.length || 0
+  const verifiable = blocks?.filter((b) => b.verifiable && SECTION_TO_PANEL[b.frontend_section]).length || 0
+  const sections = Object.keys(grouped).length
+
+  if (!total) return null
+
+  const handleChipClick = (block) => {
+    const panelId = SECTION_TO_PANEL[block.frontend_section]
+    if (!panelId) return
+    // Navegar a TradingPage con hash → el useEffect en TradingPage hace scrollIntoView
+    navigate(`/#${panelId}`)
+  }
+
+  return (
+    <div
+      className="rounded"
+      style={{ border: '1px solid #1e293b' }}
+    >
+      {/* Header colapsable */}
+      <button
+        className="w-full flex items-center justify-between px-4 py-2 text-left"
+        style={{ backgroundColor: '#111827' }}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-semibold" style={{ color: '#94a3b8' }}>
+            🔗 Evidencia Trazable
+          </span>
+          <span
+            className="text-xs font-mono px-2 py-0.5 rounded"
+            style={{ backgroundColor: '#0a2a20', color: '#22c55e', border: '1px solid #22c55e30' }}
+          >
+            {verifiable} verificables
+          </span>
+          <span
+            className="text-xs font-mono px-2 py-0.5 rounded"
+            style={{ backgroundColor: '#0f172a', color: '#475569', border: '1px solid #1e293b' }}
+          >
+            {sections} secciones
+          </span>
+        </div>
+        <span style={{ color: '#475569', fontSize: '12px' }}>{open ? '▲' : '▼'}</span>
+      </button>
+
+      {open && (
+        <div className="px-4 py-3" style={{ backgroundColor: '#0d1117' }}>
+          {/* Leyenda */}
+          <div className="flex items-center gap-3 mb-3" style={{ fontSize: '10px', color: '#475569', fontFamily: 'monospace' }}>
+            <span style={{ color: '#22d3ee' }}>↗ verificable en dashboard</span>
+            <span>~ solo via snapshot</span>
+            <span>·</span>
+            <span>Click en chip → ir al panel</span>
+          </div>
+
+          {/* Chips agrupados por sección */}
+          <div className="flex flex-col gap-2">
+            {Object.entries(grouped).map(([section, sectionBlocks]) => (
+              <div key={section} className="flex flex-wrap items-start gap-1.5">
+                {sectionBlocks.map((block, i) => (
+                  <EvidenceChip
+                    key={`${block.indicator}-${i}`}
+                    block={block}
+                    onClick={() => handleChipClick(block)}
+                  />
+                ))}
+              </div>
+            ))}
+          </div>
+
+          {/* Footer info */}
+          <div className="mt-3 pt-2" style={{ borderTop: '1px solid #1e293b' }}>
+            <p style={{ fontSize: '10px', color: '#334155', fontFamily: 'monospace' }}>
+              {total} indicadores enviados a Claude en este análisis.
+              Los no verificables ({total - verifiable}) están disponibles via{' '}
+              <code style={{ color: '#475569' }}>GET /api/analysis/snapshot</code>.
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Panel principal ───────────────────────────────────────────────────────────
 
 export default function AIAnalysisPanel() {
+  const navigate = useNavigate()
   const {
     analysis,
     isLoading,
@@ -355,6 +594,12 @@ export default function AIAnalysisPanel() {
           <>
             {/* Resumen ejecutivo */}
             <ExecutiveSummary executive={analysis.executive} />
+
+            {/* Evidence blocks — trazabilidad Fase 5 */}
+            <EvidenceBlocks
+              blocks={analysis.evidence_blocks}
+              navigate={navigate}
+            />
 
             {/* Tweets (colapsable) */}
             <div

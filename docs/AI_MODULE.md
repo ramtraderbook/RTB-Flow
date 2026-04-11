@@ -1,34 +1,74 @@
-# Módulo AI — Analysis Engine
+# AI Analysis Engine
 
-> Este archivo contiene detalles de implementación. Para la visión general, ver `CLAUDE.md` en la raíz.
+> Para la visión general del sistema, ver `CLAUDE.md`.
 
 ---
 
-## Arquitectura del módulo
+## Propósito y restricciones
+
+El AI Analysis Engine es una herramienta de **lectura personal para Ramiro**. Analiza el mercado en horizontes de **mediano y largo plazo** (días a meses) y produce narrativas estructuradas, evidencia trazable y tweets de análisis.
+
+**Restricciones absolutas (invariantes):**
+- **SOLO LECTURA** — nunca alimenta el Motor de Señales ni los bots
+- Sin intervención en ejecución — el resultado no condiciona ningún sistema automatizado
+- Sin corto plazo — el horizonte mínimo son días; el LLM no emite señales de scalping
+- Trazabilidad obligatoria — todo claim debe poder contrastarse con el frontend
+
+---
+
+## Jerarquía temporal del análisis
+
+La jerarquía está **invertida respecto al Motor de Señales** porque el propósito es diferente: macro primero, operativo al final.
+
+| Nivel | TF | Rol | Pregunta que responde |
+|-------|----|-----|-----------------------|
+| **1 — Macro** | 1D | Estructura y sesgo dominante | ¿Cuál es la tendencia/régimen del mercado? |
+| **2 — Táctico** | 4H | Confirmación estructural | ¿El flujo de 4H confirma o contradice el macro? |
+| **3 — Contextual** | 1H | Señal de estado actual | ¿Qué está pasando ahora que sea relevante para mediano plazo? |
+
+**Fuera de scope:** 5m y 15m no participan en el análisis. Son timeframes operativos del Motor de Señales.
+
+---
+
+## Pipeline
 
 ```
 IndicatorRegistry + DOM store
          │
          ▼
-  MarketDataCollector        →  snapshot completo (~150 campos) + data_gaps + uptime
+MarketDataCollector v2      →  snapshot alineado con el prompt
+                                cobertura: 3.0/3.1 solo en los TFs y campos usados por Claude
+                                + used_indicators[] (solo recuperaciones exitosas) + omitted_indicators[]
          │
          ▼
-    DOMProcessor             →  bid/ask walls, ratio, zona low/mid/high, soporte/resistencia
+DOMProcessor                →  bid/ask walls · ratio · zona low/mid/high · soporte/resistencia
          │
          ▼
-  AnalysisPromptBuilder      →  system_prompt (protocolo 5 pasos) + user_prompt dinámico
+AIAnalysisModule             →  _build_confidence_metadata() por dominio
+                               macro_1D / tactical_4H / contextual_1H / passive_depth
+                               basado en uptime + gaps
          │
          ▼
-  ClaudeAnalysisClient       →  Anthropic API (claude-sonnet-4-6, max_tokens=4096)
+AnalysisPromptBuilder v2    →  system_prompt (jerarquía 1D→4H→1H)
+                               user_prompt jerárquico con bloques:
+                               1D macro · 4H táctico · 1H contextual
+                               + VWAP multi · VP semanal/mensual · naked VPOCs
+                               + price levels · volume stats · trade stats
          │
          ▼
-  AnalysisResponseParser     →  secciones, tweets {a,b,c,d}, resumen ejecutivo
+ClaudeAnalysisClient        →  claude-sonnet-4-6 · max_tokens=4096
          │
          ▼
-  AIAnalysisModule._last_analysis  →  caché en memoria
+AnalysisResponseParser v2   →  secciones (step1..step5, summary)
+                               tweets {a, b, c, d}
+                               executive {direction, entry, sl, sesgos, ...}
+                               evidence_blocks[] (trazabilidad semi-automática)
          │
          ▼
-  POST /api/analysis/generate  →  frontend AIAnalysisPanel
+AIAnalysisModule._last_analysis  →  caché en memoria
+         │
+         ├─→  POST /api/analysis/generate   →  AIAnalysisPanel.jsx
+         └─→  GET  /api/analysis/last       →  AIAnalysisPanel.jsx (restaurar último)
 ```
 
 ---
@@ -40,47 +80,227 @@ IndicatorRegistry + DOM store
 | POST | `/api/analysis/generate` | Genera análisis completo (20-40s). Body: `{"user_context": ""}` |
 | GET | `/api/analysis/last` | Último análisis en caché (sin llamar a Claude) |
 | GET | `/api/analysis/status` | `{in_progress, has_previous, generated_at}` |
-| GET | `/api/analysis/snapshot` | Solo el snapshot de datos + DOM (debug) |
+| GET | `/api/analysis/snapshot` | Snapshot de datos + DOM + confidence_metadata (debug) |
 
 ---
 
-## Protocolo de análisis (5 pasos)
+## Protocolo de análisis (5 pasos + resumen)
 
-1. **Paso 1** — Interpretación por timeframe: 1H (operativo), 4H (táctico), 1D (macro)
-2. **Paso 2** — Señales clave: absorción, divergencias CVD, imbalance stacked, DOM walls, OI alignment, trapped traders, sweeps, funding
-3. **Paso 3** — Análisis convergente: narrativa unificada de los 3 TF
-4. **Paso 4** — Plan de acción: dirección (LARGOS/CORTOS/ESPERAR), entrada, invalidación
-5. **Paso 5** — Tweets: 4 versiones (2 extendidos ~600 chars, 2 estándar ~260 chars)
-6. **Resumen ejecutivo** — Tabla estructurada: sesgo CP/LP, entrada, SL, rango, invalidación
+### PASO 1 — MACRO (1D)
+- Estructura diaria implícita: precio, price levels y flujo (sin panel OHLCV dedicado)
+- VWAP diario/semanal/mensual: ¿dónde está el precio relativo a estos niveles?
+- Volume Profile 1D/1W/1M: ¿dentro o fuera del área de valor?
+- Naked VPOCs: ¿imanes de precio sin visitar?
+- Delta acumulado 1D, CVD 1D: sesgo dominante del flujo
+- OI 24h/7d: ¿expansión o contracción, con qué dirección?
+- Net Positions: ¿smart money long o short?
+- Funding rate: ¿señal extrema de sentimiento?
+- Price levels: ¿ruptura de máximo/mínimo semanal o mensual?
+
+### PASO 2 — TÁCTICO (4H)
+- VP 4H: ¿precio en qué zona respecto al VPOC 4H?
+- Delta 4H acumulado 42 barras (≈ semana): tendencia de flujo táctico
+- CVD 4H: ¿divergencia vs precio? ¿fuerza? ¿cuántas barras?
+- Absorción 4H: ¿señal de continuación o reversión?
+- OI squeeze 4H + alineación triple (OI+Delta+Precio)
+- Liquidaciones 4H: ¿cascadas activas? ¿dominan longs o shorts?
+- Volume/Trade 4H: ¿régimen EXPLOSIVE o normal? ¿WHALE o RETAIL?
+
+### PASO 3 — CONTEXTUAL (1H)
+- ¿Qué está haciendo el precio en la última hora que sea relevante para la estructura macro?
+- CVD 1H + Delta 1H: ¿confirman o contradicen el flujo 4H?
+- Absorción 1H: ¿hay absorción relevante respecto a nivel de VP 4H o semanal?
+- Imbalance 1H: ¿stacked en alguna dirección?
+- Liquidaciones 1H: ¿hay presión liquidatoria activa?
+
+### PASO 4 — ESTRUCTURA PASIVA (Depth 3.2 estable)
+- DOM: muros BID/ASK activos y sus magnitudes
+- Soporte/resistencia inmediata
+- OB Depth 1%/2%/5%: ¿hay desequilibrio significativo de liquidez?
+
+### PASO 5 — SEÑALES CROSS-TF + PLAN
+- Traders atrapados, sweeps recientes, whales activos
+- Dirección: LARGOS / CORTOS / ESPERAR con justificación convergente
+- Condición de invalidación del escenario
+- 4 versiones de tweet (2 extendidos ~600 chars, 2 estándar ~260 chars)
+
+### RESUMEN EJECUTIVO
+Tabla estructurada: sesgo CP/LP · entrada · SL · rango operativo · invalidación
+
+---
+
+## Response JSON (contrato de salida)
+
+```python
+{
+    "raw": str,                         # Texto completo sin parsear
+    "sections": {
+        "step1": str, "step2": str, "step3": str,
+        "step4": str, "step5": str, "summary": str,
+    },
+    "tweets": {"a": str, "b": str, "c": str, "d": str},
+    "executive": {
+        "trade_signal": str,
+        "direction": str,               # "LARGOS" | "CORTOS" | "ESPERAR"
+        "entry": str, "stop_loss": str,
+        "range_min": str, "range_max": str,
+        "sesgo_corto": str, "sesgo_largo": str,
+        "invalidation": str,
+    },
+
+    # ── Trazabilidad ────────────────────────────────────────────────────
+    "evidence_blocks": [
+        {
+            "claim": str,               # Descripción del indicador + valor
+            "indicator": str,           # Nombre del indicador en el snapshot
+            "value": Any,               # Valor del snapshot
+            "timeframe": str,           # "1h" | "4h" | "1D" | ""
+            "verifiable": bool,         # True si tiene panel visible en el frontend
+            "frontend_section": str,    # Ej: "CVD", "OI", "Volume Analysis"
+        }
+    ],
+
+    # ── Inventario ──────────────────────────────────────────────────────
+    "used_indicators": [str],            # Solo indicadores recuperados con valor no-None
+    "omitted_indicators": [{"indicator": str, "reason": str}],
+
+    # ── Confianza por dominio ───────────────────────────────────────────
+    "confidence_metadata": {
+        "macro_1D":      {"status": str, "uptime_h": float, "gaps": int},
+        "tactical_4H":   {"status": str, "uptime_h": float, "gaps": int},
+        "contextual_1H": {"status": str, "uptime_h": float, "gaps": int},
+        "passive_depth": {"status": str, "uptime_h": float, "gaps": int},
+        "overall": str,                 # "ALTA" | "MEDIA" | "LIMITADA" | "MUY LIMITADA"
+    },
+
+    "snapshot": dict,                   # Snapshot completo de indicadores (debug)
+    "dom_analysis": dict,
+    "generated_at": str,                # ISO 8601 UTC
+    "parsed_at": str,
+}
+```
+
+### Niveles de confianza por uptime
+
+| Uptime | Overall | Implicación |
+|--------|---------|-------------|
+| ≥ 168h (7d) | ALTA | Todos los TFs con historial completo |
+| ≥ 72h (3d) | MEDIA | 1D tiene ~3 barras, 4H ~18 barras. Suficiente para tendencia |
+| ≥ 24h (1d) | LIMITADA | 4H completo, 1D preliminar (1-2 barras) |
+| < 24h | MUY LIMITADA | Sistema recién iniciado. Solo 1H es confiable |
+
+---
+
+## Cobertura de indicadores
+
+| Módulo | TFs | Indicadores clave |
+|--------|-----|-------------------|
+| 3.0 — VWAP | sesión, semanal, mensual, semestral, anual | precio, desviación %, posición, tap |
+| 3.0 — Volume Profile | 4H, 1D, 1W, 1M | VPOC, VAH, VAL, posición, tap, naked VPOCs |
+| 3.0 — Volume Analysis | 1H, 4H, 1D | regime, zscore, percentile, SMA6/24, unusual, increasing |
+| 3.0 — Trade Activity | 1H, 4H, 1D | regime, zscore, percentile, vol_divergence (WHALE/RETAIL) |
+| 3.0 — OI | global | current, change %, trend, percentile, divergencia, flush |
+| 3.0 — Net Positions | global | ratio L/S, tendencia 1H/4H, percentile 7D, divergencia |
+| 3.0 — Price Levels | daily, weekly, monthly | high/low actual/previo, tap, breakout, false breakout |
+| 3.1 — Delta | 1H, 4H, 1D | actual, accum 24bars, direction; 1H también closed + buy/sell vol |
+| 3.1 — CVD | 1H, 4H, 1D | valor, direction, divergencia; 1H/4H también fuerza y barras |
+| 3.1 — Absorción | 1H, 4H | detected, type, signal; 1H también strength |
+| 3.1 — Imbalance | 1H | stacked_buy, stacked_sell |
+| 3.1 — OI Signals | 1D, 4H | alignment, squeeze, squeeze_bars |
+| 3.1 — Liquidaciones | 1H, 4H | long/short vol, dominant (1H), cascade (4H) |
+| 3.1 — Sweeps | últimos 5 | side, qty, price_range, levels, timestamp |
+| 3.1 — Trapped | top 5 longs + 5 shorts | price, volume, distance_pct, age_minutes |
+| 3.1 — Whales | top 10 | side, price, qty, timestamp |
+| 3.2 — DOM (estable) | snapshot live | dom_pressure, bid_ask_ratio, walls BID/ASK, nearest_support/resistance, zone_analysis |
+
+**Excluidos del 3.2:** spoofing, layering, pulling, stacking, flipping, exhaustion, LTHT, wall_persistence, absorption_passive, heatmap.
+Criterio de exclusión: requieren historial del libro o son experimentales. Una señal inestable en un análisis textual produce afirmaciones que Ramiro no puede refutar mirando el frontend.
+
+---
+
+## Trazabilidad — Evidence blocks
+
+Todo claim del LLM puede verificarse en el dashboard via `evidence_blocks`.
+
+### Mapping indicador → panel frontend
+
+| Indicador | Panel | Verifiable |
+|-----------|-------|-----------|
+| `cvd_{1h,4h,1D}`, `cvd_divergence_*` | CVD | ✅ |
+| `delta_accum_24bars_*`, `delta_direction_*` | Delta | ✅ |
+| `volume_{tf}_regime`, `volume_{tf}_zscore` | Volume Analysis | ✅ |
+| `trades_{tf}_vol_divergence`, `trades_{tf}_regime` | Trade Activity | ✅ |
+| `oi_current`, `oi_change_*`, `oi_divergence` | OI | ✅ |
+| `net_ls_ratio`, `net_divergence` | Net Positions | ✅ |
+| `absorption_detected_*`, `absorption_signal_*` | Absorción | ✅ |
+| `imbalance_stacked_*`, `imbalance_ratio_*` | Imbalance | ✅ |
+| `liq_{long,short}_vol_*`, `liq_cascade_*` | Liquidaciones | ✅ |
+| `trapped_longs`, `trapped_shorts` | Trapped Traders | ✅ |
+| `sweeps_recent` | Sweeps | ✅ |
+| `vpoc_{tf}`, `vah_{tf}`, `val_{tf}` | Volume Profile | ✅ |
+| `footprint_vpoc_*`, `footprint_vah_*` | Volume Profile | ✅ |
+| `vwap_session`, `price_vs_vwap_session_pct` | VWAP Multi | ✅ |
+| `price_{period}_breakout`, `price_{period}_tap` | Price Levels | ✅ |
+| `bid_walls`, `ask_walls`, `nearest_support/resistance` | DOM | ✅ |
+| `ob_depth_ratio_*pct` | OB Depth | ❌ no recolectado por el prompt AI v2 |
+| `vwap_weekly`, `vwap_monthly`, `vwap_semiannual`, `vwap_annual` | VWAP Multi | ✅ |
+| `vpoc_1W`, `vpoc_1M`, `naked_vpocs_*` | Volume Profile | ❌ solo via snapshot |
+| `net_trend_1h` | Net Positions | ❌ solo via snapshot |
+
+Los indicadores marcados ❌ están disponibles via `GET /api/analysis/snapshot`.
+
+### Flujo de verificación
+
+```
+Claude afirma algo sobre CVD 4H
+        │
+        ▼
+evidence_blocks contiene chip [CVD | 4H | BEARISH | verifiable=true]
+        │
+   click en chip
+        │
+        ▼
+navigate('/#panel-cvd') → TradingPage detecta el hash
+        │
+col3.scrollTo(panel-cvd) + highlight azul 1.8s
+        │
+        ▼
+Ramiro verifica directamente en el panel CVD
+```
+
+**Nota v2.1:** Los claims en `evidence_blocks` son descriptivos del indicador, no extraídos del texto de Claude mediante NLP. Eso queda pendiente para v2.1.
 
 ---
 
 ## Decisiones técnicas
 
-- `ANTHROPIC_API_KEY` en `.env` — `AIAnalysisModule.__init__` falla silenciosamente si no está (backend sigue funcionando)
-- No usar streaming — respuesta completa simplifica el parser
+- `ANTHROPIC_API_KEY` en `.env` — el módulo falla silenciosamente si no está; el backend sigue funcionando
+- Sin streaming — respuesta completa simplifica el parser
 - `_analysis_in_progress: bool` → HTTP 409 si se llama mientras ya está procesando
-- `system_uptime_hours` se pasa a Claude para que calibre confianza de datos:
-  - `< 2h` → advertencia explícita en prompt (datos muy preliminares)
-  - `< 24h` → confianza MUY LIMITADA
-  - `< 72h` → confianza LIMITADA
-  - `> 168h` → confianza ALTA
-- `data_gaps[]` lista los indicadores con valor `None` — Claude ajusta su análisis
+- `system_uptime_hours` calibra la confianza de Claude: `< 2h` → advertencia explícita en prompt
+- `data_gaps[]` lista indicadores con valor `None` — Claude ajusta su análisis
 - DOM umbral de muros: `3.0x` el promedio de qty (configurable en `DOMProcessor.__init__`)
-- Costo estimado por análisis: ~$0.04 USD (~3.000 tokens input + ~4.000 output)
-- Recomendación: máximo 4-6 análisis por sesión de trading
-- Throttle en frontend: botón deshabilitado 60s después de generar
-- Al montar `AIAnalysisPanel`: llama a `GET /api/analysis/last` para restaurar último análisis
+- Costo estimado: ~$0.06 USD por análisis (~5.000 tokens input + ~4.000 output)
+- Throttle frontend: botón deshabilitado 60s después de generar
+- Al montar `AIAnalysisPanel`: carga `GET /api/analysis/last` para restaurar el último análisis
+- Los paneles de `TradingPage` tienen `id="panel-xxx"`; los chips navegan a `/#panel-xxx` y el scroll se hace en el div `col3Ref` (no en el window, que tiene `overflow: hidden`)
+
+### Por qué 1D + 4H + 1H (y no todos los TFs)
+
+| Alternativa | Resultado |
+|-------------|-----------|
+| Todos los TFs (5m–1D) | Contamina el análisis con señales de scalping; confunde el horizonte |
+| Solo 1D y 4H | Pierde contexto del estado actual del precio |
+| **1D + 4H + 1H** | Máxima cobertura de mediano plazo sin entrar en operativa de corto |
+
+### Por qué el 3.2 avanzado está excluido
+
+Los indicadores de spoofing, layering, pulling, stacking, flipping, exhaustion, LTHT y wall persistence requieren historial de cambios del libro para ser confiables. Una señal inestable en un análisis textual produce afirmaciones incorrectas que Ramiro no puede refutar mirando el frontend — exactamente lo opuesto al principio de trazabilidad.
 
 ---
 
 ## Navegación frontend
 
-- Tab **AI** (color `#f59e0b` amber) en `Header.jsx` junto a TRADING y BACKTEST
+- Tab **AI** (color `#f59e0b` amber) en `Header.jsx`
 - Ruta `/analysis` → `AnalysisPage.jsx` → `AIAnalysisPanel.jsx`
-
----
-
-## Recordatorio crítico
-
-El AI Analysis Engine es **SOLO LECTURA** para Ramiro. NO alimenta al Motor de Señales, NO influye en las decisiones de los bots, NO participa en la cadena de ejecución. Es un módulo completamente independiente de la operativa automatizada.
+- Sección **Evidencia Trazable**: chips clicables agrupados por sección con badge de verificabilidad y navegación directa al panel del dashboard
