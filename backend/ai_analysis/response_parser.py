@@ -494,7 +494,7 @@ class AnalysisResponseParser:
         if isinstance(value, (list, dict)):
             if isinstance(value, list):
                 return f"{len(value)} elementos"
-            return str(list(value.keys())[:3])[1:-1] + "..."
+            return ", ".join(list(value.keys())[:3]) + "..."
         if isinstance(value, float):
             return f"{value:,.4f}"
         return str(value)
@@ -527,15 +527,26 @@ class AnalysisResponseParser:
     # ── Extracción de secciones ───────────────────────────────────────────
 
     def _extract_sections(self, text: str) -> dict:
-        """Divide el texto en los 6 bloques principales."""
-        # Patrones de encabezados (flexibles, insensibles a case)
+        """Divide el texto en los 6 bloques principales.
+
+        Estrategia robusta:
+        - Los markers anclan el match a inicio de línea para evitar falsos
+          positivos cuando Claude menciona "PASO X" dentro del cuerpo.
+        - El patrón admite emojis, numeración con guión y texto adicional
+          en el mismo encabezado (ej: "## PASO 4 — PLAN DE ACCIÓN").
+        - Si no se encuentra un marker, la sección queda como string vacío.
+        """
+        # Patrón: inicio de línea, opcionalmente markup/emoji/espacios,
+        # luego "PASO N" como token. Admite ## y emojis por si Claude los añade.
+        # El patrón de summary captura "RESUMEN EJECUTIVO" con cualquier sufijo
+        # (FINAL, —, etc.) para ser robusto ante variantes del modelo.
         markers = [
-            ("step1", r"PASO\s*1"),
-            ("step2", r"PASO\s*2"),
-            ("step3", r"PASO\s*3"),
-            ("step4", r"PASO\s*4"),
-            ("step5", r"PASO\s*5"),
-            ("summary", r"RESUMEN\s*EJECUTIVO"),
+            ("step1",   r"(?m)^[#\s]*PASO\s*1\b"),
+            ("step2",   r"(?m)^[#\s]*PASO\s*2\b"),
+            ("step3",   r"(?m)^[#\s]*PASO\s*3\b"),
+            ("step4",   r"(?m)^[#\s]*PASO\s*4\b"),
+            ("step5",   r"(?m)^[#\s]*PASO\s*5\b"),
+            ("summary", r"(?m)^[#\s]*RESUMEN\s+EJECUTIVO"),
         ]
 
         positions: list[tuple[str, int]] = []
@@ -550,20 +561,34 @@ class AnalysisResponseParser:
         sections: dict[str, str] = {k: "" for k, _ in markers}
         for i, (key, start) in enumerate(positions):
             end = positions[i + 1][1] if i + 1 < len(positions) else len(text)
-            sections[key] = text[start:end].strip()
+            raw_section = text[start:end].strip()
+            # Quitar la primera línea (encabezado del propio paso, ej: "PASO 1 — ...")
+            # para no duplicarla con el título del acordeón en el frontend.
+            first_newline = raw_section.find("\n")
+            sections[key] = raw_section[first_newline:].strip() if first_newline != -1 else raw_section
 
         return sections
 
     def _extract_tweets(self, step5_text: str) -> dict:
-        """Extrae los 4 tweets del bloque PASO 5."""
+        """Extrae los 4 tweets del bloque PASO 5.
+
+        Robusto ante:
+        - Encabezados con emoji antes de 'Versión': "📝 Versión A — ..."
+        - Encabezados de markdown: "**📝 Versión A**"
+        - Variantes con guión largo o normal: "Versión A —", "Versión A -"
+        El contenido del tweet es el texto ENTRE el encabezado de esta versión
+        y el encabezado de la siguiente (o el fin del bloque).
+        """
         if not step5_text:
             return {"a": "", "b": "", "c": "", "d": ""}
 
+        # Anclar al inicio de línea para evitar falsos positivos dentro del texto
+        # del tweet. Admite emoji, *, espacios y markup antes de "Versión X".
         tweet_markers = [
-            ("a", r"Versión\s*A"),
-            ("b", r"Versión\s*B"),
-            ("c", r"Versión\s*C"),
-            ("d", r"Versión\s*D"),
+            ("a", r"(?m)^[^\S\r\n]*[📝#*\-\s]*Versi[oó]n\s*A\b"),
+            ("b", r"(?m)^[^\S\r\n]*[📝#*\-\s]*Versi[oó]n\s*B\b"),
+            ("c", r"(?m)^[^\S\r\n]*[📝#*\-\s]*Versi[oó]n\s*C\b"),
+            ("d", r"(?m)^[^\S\r\n]*[📝#*\-\s]*Versi[oó]n\s*D\b"),
         ]
 
         positions: list[tuple[str, int]] = []
@@ -578,11 +603,33 @@ class AnalysisResponseParser:
         for i, (key, start) in enumerate(positions):
             end = positions[i + 1][1] if i + 1 < len(positions) else len(step5_text)
             raw = step5_text[start:end].strip()
-            # Quitar el encabezado de la versión
-            raw = re.sub(r"^Versión\s*[A-D][^\n]*\n?", "", raw, flags=re.IGNORECASE).strip()
+            # Quitar la primera línea completa del encabezado (cualquier variante)
+            raw = re.sub(
+                r"^[^\n]*Versi[oó]n\s*[A-D][^\n]*\n?",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
             tweets[key] = raw
 
         return tweets
+
+    @staticmethod
+    def _strip_md(text: str) -> str:
+        """Elimina marcadores Markdown inline del texto.
+
+        Quita: ** __ * _ ` ~~ de forma que el texto quede limpio para
+        comparación y display. No toca saltos de línea ni emojis.
+        """
+        # Bold/italic/strikethrough: ** __ * _ ~~
+        # Underscore removal preserva guiones bajos dentro de palabras (ej: delta_accum_24bars)
+        text = re.sub(r"\*{1,3}|~~", "", text)
+        text = re.sub(r"(?<!\w)_{1,3}(?!\w)", "", text)
+        # Backticks
+        text = re.sub(r"`+", "", text)
+        # Corchetes [texto](url) → texto
+        text = re.sub(r"\[([^\]]+)\]\([^\)]*\)", r"\1", text)
+        return text.strip()
 
     def _extract_executive(self, step4_text: str, summary_text: str) -> dict:
         """Extrae campos clave del PASO 4 y del RESUMEN EJECUTIVO."""
@@ -600,50 +647,89 @@ class AnalysisResponseParser:
 
         # ── Desde PASO 4: trade_signal y dirección ────────────────────────
         if step4_text:
-            # Buscar la línea con 🔍 o ⚠️
+            # Limpiar markdown del paso 4 para facilitar el matching
+            step4_clean = self._strip_md(step4_text)
+
+            # Buscar la línea con 🔍 o ⚠️ y limpiar markdown de esa línea
             signal_m = re.search(r"[🔍⚠️].+", step4_text)
             if signal_m:
-                exec_data["trade_signal"] = signal_m.group(0).strip()
+                raw_signal = signal_m.group(0).strip()
+                exec_data["trade_signal"] = self._strip_md(raw_signal)
 
-            # Dirección
-            dir_m = re.search(r"\b(LARGOS|CORTOS|ESPERAR)\b", step4_text, re.IGNORECASE)
+            # Dirección: admite con y sin bold (**Dirección:**)
+            dir_m = re.search(
+                r"Direcci[oó]n\s*\*{0,2}\s*[:—\-]+\s*\*{0,2}\s*(LARGOS|CORTOS|ESPERAR)",
+                step4_text, re.IGNORECASE
+            )
             if dir_m:
                 exec_data["direction"] = dir_m.group(1).upper()
+            else:
+                # Fallback sobre texto limpio
+                dir_m2 = re.search(
+                    r"Direcci[oó]n\s*[:—\-]+\s*(LARGOS|CORTOS|ESPERAR)",
+                    step4_clean, re.IGNORECASE
+                )
+                if dir_m2:
+                    exec_data["direction"] = dir_m2.group(1).upper()
 
-            # Invalidación del escenario
+            # Condición de invalidación
             inv_m = re.search(
-                r"(?:condici[oó]n\s+de\s+invalidaci[oó]n|invalidaci[oó]n)[^\n]*\n(.+?)(?:\n\n|\Z)",
-                step4_text, re.IGNORECASE | re.DOTALL
+                r"(?:condici[oó]n\s+de\s+invalidaci[oó]n|invalidaci[oó]n\s+del\s+escenario"
+                r"|invalidaci[oó]n)[^\n]*[:—\-]\s*(.+?)(?:\n\n|\n[-*•]|\Z)",
+                step4_clean, re.IGNORECASE | re.DOTALL
             )
             if inv_m:
-                exec_data["invalidation"] = inv_m.group(1).strip()[:300]
+                inv_text = re.sub(r"\s+", " ", inv_m.group(1)).strip()
+                exec_data["invalidation"] = inv_text[:400]
+            else:
+                inv_line = re.search(r"invalidaci[oó]n[^\n]*", step4_clean, re.IGNORECASE)
+                if inv_line:
+                    exec_data["invalidation"] = inv_line.group(0).strip()[:400]
 
         # ── Desde RESUMEN EJECUTIVO ───────────────────────────────────────
         if summary_text:
+            # Limpiar markdown del resumen antes de parsear
+            summary_clean = self._strip_md(summary_text)
+
             def _line_after(pattern: str, txt: str) -> str:
-                """Extrae el texto después de un patrón en la misma línea."""
-                m = re.search(pattern + r"[:\s]*(.+)", txt, re.IGNORECASE)
-                return m.group(1).strip() if m else ""
+                """Extrae el texto después de un patrón en la misma línea.
 
-            exec_data["sesgo_corto"] = _line_after(r"Sesgo\s+corto\s+plazo", summary_text)
-            exec_data["sesgo_largo"] = _line_after(r"Sesgo\s+largo\s+plazo", summary_text)
-            exec_data["entry"] = _line_after(r"Entrada\s+sugerida", summary_text)
-            exec_data["stop_loss"] = _line_after(r"Stop\s+Loss", summary_text)
-            exec_data["range_min"] = _line_after(r"M[íi]nimo", summary_text)
-            exec_data["range_max"] = _line_after(r"M[áa]ximo", summary_text)
+                El texto capturado elimina el paréntesis descriptivo del label
+                si está pegado al valor (ej: "(días/semanas): Bajista" → "Bajista").
+                """
+                m = re.search(pattern + r"[^:\n]*:\s*(.+)", txt, re.IGNORECASE)
+                if not m:
+                    return ""
+                value = m.group(1).strip()
+                # Eliminar sufijos tipo "(días/semanas)" que quedan tras el ':'
+                value = re.sub(r"^\([^)]+\)\s*", "", value)
+                return value.strip()
 
-            # Invalidación del resumen (sobreescribe si más completa)
-            inv_sum = _line_after(r"Invalidaci[oó]n\s+del\s+escenario", summary_text)
+            exec_data["sesgo_corto"] = _line_after(r"Sesgo\s+corto\s+plazo", summary_clean)
+            exec_data["sesgo_largo"] = _line_after(r"Sesgo\s+largo\s+plazo", summary_clean)
+            exec_data["entry"]       = _line_after(r"Entrada\s+sugerida", summary_clean)
+            exec_data["stop_loss"]   = _line_after(r"Stop\s+Loss", summary_clean)
+            exec_data["range_min"]   = _line_after(r"M[íi]nimo", summary_clean)
+            exec_data["range_max"]   = _line_after(r"M[áa]ximo", summary_clean)
+
+            # Invalidación del resumen
+            inv_sum = _line_after(r"Invalidaci[oó]n\s+del\s+escenario", summary_clean)
             if inv_sum:
                 exec_data["invalidation"] = inv_sum
 
-            # Dirección del resumen (más específica)
-            dir_sum = re.search(r"Direcci[oó]n[:\s]*\[?(LARGOS|CORTOS|ESPERAR)\]?", summary_text, re.IGNORECASE)
+            # Dirección del resumen (sobreescribe la del paso 4 si existe)
+            dir_sum = re.search(
+                r"Direcci[oó]n[:\s\[]*\s*(LARGOS|CORTOS|ESPERAR)",
+                summary_clean, re.IGNORECASE
+            )
             if dir_sum:
                 exec_data["direction"] = dir_sum.group(1).upper()
 
-            # trade_signal del resumen
-            signal_sum = re.search(r"Escenario\s+de\s+alta\s+probabilidad[:\s]*(.+)", summary_text, re.IGNORECASE)
+            # trade_signal del resumen (solo si el paso 4 no lo capturó)
+            signal_sum = re.search(
+                r"Escenario\s+de\s+alta\s+probabilidad[:\s]*(.+)",
+                summary_clean, re.IGNORECASE
+            )
             if signal_sum and not exec_data["trade_signal"]:
                 exec_data["trade_signal"] = signal_sum.group(1).strip()
 

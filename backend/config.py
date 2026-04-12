@@ -2,6 +2,18 @@
 
 from pydantic_settings import BaseSettings
 
+from backend.runtime_limits import (
+    DEPTH_FRESHNESS_MAX_AGE,
+    WS_CLOSE_TIMEOUT,
+    WS_MAX_QUEUE,
+    WS_MAX_RECONNECT_DELAY,
+    WS_MAX_SIZE,
+    WS_PING_INTERVAL,
+    WS_PING_TIMEOUT,
+    WS_RECONNECT_DELAY,
+    WS_SLOW_MESSAGE_WARN_SECONDS,
+)
+
 
 class Settings(BaseSettings):
     """Configuración cargada desde variables de entorno o archivo .env."""
@@ -13,6 +25,7 @@ class Settings(BaseSettings):
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
     anthropic_api_key: str = ""
+    frontend_broadcast_pressure_enabled: bool = True
 
     @property
     def ws_url(self) -> str:
@@ -86,9 +99,6 @@ DOM_REST_INTERVAL: int = 3          # Segundos entre fetch REST del order book p
 OI_POLL_INTERVAL: int = 60
 MAX_AGGRESSIVE_ORDERS: int = 500
 MAX_LIQUIDATIONS: int = 200
-WS_RECONNECT_DELAY: int = 5
-WS_MAX_RECONNECT_DELAY: int = 60
-
 # Módulo 3.2 — Profundidad
 WALL_THRESHOLD_BTC: float = 5.0           # BTC para considerar un wall
 WALL_THRESHOLD_SIGMA: float = 2.0         # desviaciones estándar para wall

@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+from backend.runtime_limits import DEPTH_FRESHNESS_MAX_AGE
+
 
 # ── Impacto por source group (para alertas WS) ─────────────────────────────────
 
@@ -37,7 +39,7 @@ class FreshnessConfig:
     max_age: Dict[str, float] = field(default_factory=lambda: {
         # ── WebSocket streams (baja latencia) ──────────────────────────────
         "aggTrade":    10.0,   # ~100+ trades/s en BTC; stale si >10s
-        "depth":        5.0,   # cada 100ms via @depth@100ms; stale si >5s (crítico para DOM)
+        "depth":        DEPTH_FRESHNESS_MAX_AGE,  # tolera cortes breves/reconnects sin false stale
         "markPrice":   10.0,   # cada 1s; stale si >10s
 
         # ── REST polling (alta latencia) ───────────────────────────────────

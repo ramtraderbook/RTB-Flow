@@ -142,6 +142,14 @@ class TestFreshnessTracker:
         tracker.touch("aggTrade", touch_ms)
         assert tracker.is_fresh("aggTrade", _NOW_MS) is False
 
+    def test_depth_has_more_reconnect_tolerance(self):
+        """depth tolera cortes breves → 10s fresh, 16s stale."""
+        tracker = FreshnessTracker()
+        tracker.touch("depth", _NOW_MS - 10_000)
+        assert tracker.is_fresh("depth", _NOW_MS) is True
+        tracker.touch("depth", _NOW_MS - 16_000)
+        assert tracker.is_fresh("depth", _NOW_MS) is False
+
     def test_fresh_within_threshold(self):
         """Touch hace 8s, max_age aggTrade=10s → fresh."""
         tracker = FreshnessTracker()

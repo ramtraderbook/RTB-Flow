@@ -1,7 +1,16 @@
-import { useRef, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { NavLink } from 'react-router-dom'
 import useStore from '../hooks/useStore'
 import { formatNumber } from '../utils/format'
+
+const HEARTBEAT_STALE_TIMEOUT = 60000
+const MARKET_DATA_STALE_TIMEOUT = 90000
+
+function fmtAge(ms) {
+  if (!Number.isFinite(ms)) return '—'
+  if (ms < 1000) return '<1s'
+  return `${Math.floor(ms / 1000)}s`
+}
 
 function fmtCountdown(seconds) {
   if (!seconds) return '—'
@@ -15,20 +24,55 @@ export default function Header() {
   const price = useStore((s) => s.price)
   const indicators = useStore((s) => s.indicators)
   const connected = useStore((s) => s.connected)
-  const prevPrice = useRef(0)
+  const connectedAt = useStore((s) => s.connectedAt)
+  const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
+  const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
+  const [nowTs, setNowTs] = useState(() => Date.now())
   const general = indicators?.general || {}
 
   useEffect(() => {
-    if (price.last) prevPrice.current = price.last
-  }, [price.last])
+    const timer = setInterval(() => setNowTs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
 
-  const priceColorClass = !prevPrice.current
-    ? 'text-[#e2e8f0]'
-    : price.last > prevPrice.current
-      ? 'text-[#22c55e]'
-      : price.last < prevPrice.current
-        ? 'text-[#ef4444]'
-        : 'text-[#e2e8f0]'
+  const status = (() => {
+    const heartbeatRef = lastHeartbeatAt || connectedAt
+    const heartbeatAgeMs = connected && heartbeatRef ? nowTs - heartbeatRef : Number.POSITIVE_INFINITY
+    const heartbeatFresh = connected && heartbeatAgeMs <= HEARTBEAT_STALE_TIMEOUT
+
+    const marketRef = lastMarketDataAt || connectedAt
+    const marketAgeMs = connected && marketRef ? nowTs - marketRef : Number.POSITIVE_INFINITY
+    const marketFresh = connected && marketAgeMs <= MARKET_DATA_STALE_TIMEOUT
+
+    if (!connected) {
+      return { label: 'WS OFFLINE', color: '#ef4444', dot: '#ef4444', detail: 'Sin conexión al backend' }
+    }
+    if (!marketFresh && !heartbeatFresh) {
+      return {
+        label: 'WS STALE',
+        color: '#ef4444',
+        dot: '#ef4444',
+        detail: `Ping ${fmtAge(heartbeatAgeMs)} · Feed ${fmtAge(marketAgeMs)}`,
+      }
+    }
+    if (!marketFresh) {
+      return {
+        label: 'DATA STALE',
+        color: '#f59e0b',
+        dot: '#f59e0b',
+        detail: `HB ${fmtAge(heartbeatAgeMs)} · Feed ${fmtAge(marketAgeMs)}`,
+      }
+    }
+    if (!heartbeatFresh) {
+      return {
+        label: 'HEARTBEAT STALE',
+        color: '#f59e0b',
+        dot: '#f59e0b',
+        detail: `Ping ${fmtAge(heartbeatAgeMs)} · Feed ${fmtAge(marketAgeMs)}`,
+      }
+    }
+    return { label: 'LIVE', color: '#22c55e', dot: '#22c55e', detail: `HB ${fmtAge(heartbeatAgeMs)} · Feed ${fmtAge(marketAgeMs)}` }
+  })()
 
   return (
     <header
@@ -126,7 +170,7 @@ export default function Header() {
           <span className="text-sm font-medium tracking-widest" style={{ color: '#94a3b8' }}>
             BTCUSDT PERP
           </span>
-          <span className={`font-mono font-semibold text-3xl ${priceColorClass}`}>
+            <span className="font-mono font-semibold text-3xl text-[#e2e8f0]">
             {price.last ? formatNumber(price.last, 2) : '—'}
           </span>
         </div>
@@ -153,18 +197,12 @@ export default function Header() {
       </div>
 
       {/* Derecha: estado conexión */}
-      <div className="flex items-center gap-2 min-w-[180px] justify-end">
-        {connected ? (
-          <>
-            <div className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: '#22c55e' }} />
-            <span className="text-sm font-semibold" style={{ color: '#22c55e' }}>LIVE</span>
-          </>
-        ) : (
-          <>
-            <div className="blink w-2.5 h-2.5 rounded-full" style={{ backgroundColor: '#ef4444' }} />
-            <span className="text-sm font-semibold" style={{ color: '#ef4444' }}>DESCONECTADO</span>
-          </>
-        )}
+      <div className="flex flex-col items-end min-w-[220px] justify-end leading-tight">
+        <div className="flex items-center gap-2">
+          <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
+          <span className="text-sm font-semibold" style={{ color: status.color }}>{status.label}</span>
+        </div>
+        <span className="text-[10px] uppercase tracking-[0.18em]" style={{ color: '#64748b' }}>{status.detail}</span>
       </div>
     </header>
   )

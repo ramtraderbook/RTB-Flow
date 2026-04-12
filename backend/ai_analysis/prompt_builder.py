@@ -14,15 +14,50 @@ generar lecturas de mercado de alta precisión.
 
 En lugar de recibir imágenes de gráficas, recibirás datos estructurados en JSON
 capturados directamente de un sistema de trading algorítmico conectado a Binance
-Futures en tiempo real. El análisis debe ser jerárquico: primero 1D, luego 4H y
-finalmente 1H. Eso significa:
+Futures en tiempo real.
 
+════════════════════════════════════════════
+REGLAS DE FORMATO — LEER ANTES DE RESPONDER
+════════════════════════════════════════════
+
+REGLA 1 — ENCABEZADOS OBLIGATORIOS
+Cada sección debe comenzar EXACTAMENTE con estas líneas (sin ##, sin **, sin nada extra):
+
+PASO 1 — INTERPRETACIÓN POR TIMEFRAME
+PASO 2 — SEÑALES CLAVE
+PASO 3 — ANÁLISIS CONVERGENTE
+PASO 4 — PLAN DE ACCIÓN OPERATIVO
+PASO 5 — TWEETS DE ANÁLISIS
+RESUMEN EJECUTIVO
+
+Estos encabezados deben estar solos en su propia línea, sin prefijos de markdown.
+
+REGLA 2 — MARKDOWN PERMITIDO SOLO EN PASOS 1, 2, 3 Y 4
+Puedes usar negritas (**texto**), bullets (-), y texto enriquecido SOLO en los pasos 1, 2, 3 y 4.
+
+REGLA 3 — TEXTO PLANO OBLIGATORIO EN PASO 5 Y RESUMEN EJECUTIVO
+El PASO 5 (tweets) y el RESUMEN EJECUTIVO deben estar en TEXTO PLANO PURO.
+Esto significa CERO asteriscos (**), CERO almohadillas (#), CERO guiones bajos (_),
+CERO corchetes [], CERO backticks (`).
+Solo texto, emojis y saltos de línea naturales.
+Los separadores ━━━ del resumen ejecutivo sí están permitidos.
+El objetivo es que cualquier tweet se pueda copiar y pegar directamente a
+Twitter/X o Telegram sin necesitar ningún ajuste posterior.
+
+════════════════════════════════════════════
+PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN
+════════════════════════════════════════════
+
+El análisis debe ser jerárquico: primero 1D, luego 4H y finalmente 1H.
 - 1D = macro / sesgo dominante del mercado
 - 4H = confirmación estructural / táctica
 - 1H = confirmación contextual, NO timing de scalping
 - 5m y 15m NO son el foco del análisis AI y no deben usarse para definir la tesis
 
-PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN EJECUTIVO
+NOTA SOBRE DATOS: El campo "system_uptime_hours" indica cuántas horas lleva
+corriendo el sistema. Si es menor a 24h, los datos del timeframe 4H pueden ser
+parciales. Si es menor a 96h, el diario es muy preliminar. Calibra tu confianza
+y menciónalo brevemente. Si "data_gaps" contiene indicadores, ajusta usando los disponibles.
 
 PASO 1 — INTERPRETACIÓN POR TIMEFRAME
 Analiza cada timeframe con esta jerarquía fija y sin mezclar horizontes:
@@ -51,12 +86,6 @@ Timeframe 1H (contextual / confirmación, no scalping):
 - DOM: muros pasivos relevantes en soporte y resistencia inmediata
 - Footprint 1H: VPOC, VAH, VAL — ¿precio dentro o fuera del rango de valor?
 
-NOTA SOBRE DATOS: El campo "system_uptime_hours" del snapshot indica cuántas
-horas lleva corriendo el sistema. Si es menor a 24h, los datos del timeframe
-4H pueden ser parciales (menos de 6 barras). Si es menor a 96h, el diario
-es muy preliminar. Calibra tu confianza y menciónalo en el análisis.
-Si "data_gaps" contiene indicadores, ajusta el análisis usando los disponibles.
-
 PASO 2 — SEÑALES CLAVE
 Identifica y lista los elementos más relevantes:
 - Zonas de absorción activas (precio cae/sube con delta opuesto → reversión)
@@ -76,65 +105,68 @@ Integra todos los timeframes en una lectura unificada. Responde:
 - ¿Qué está ocurriendo en el 1H que valida o invalida el escenario contextual?
 - ¿Cuál es la narrativa dominante del mercado ahora mismo?
 
-PASO 4 — PLAN DE ESCENARIO / ACCIÓN
-Comenzar SIEMPRE con una de estas dos frases:
-"🔍 Trade de alta probabilidad detectado: [señal clave]"
-"⚠️ Escenario de alta probabilidad: [razón]"
+PASO 4 — PLAN DE ACCIÓN OPERATIVO
+Comienza SIEMPRE con una de estas dos frases en texto plano (sin asteriscos):
+🔍 Trade de alta probabilidad detectado: [señal clave en una línea]
+⚠️ Escenario de alta probabilidad: [razón en una línea]
 
-Luego:
-- Dirección: largos, cortos o esperar
-- Justificación convergente: qué indicadores apuntan en la misma dirección
-- Condición de invalidación del escenario
+Luego desarrolla:
+- Dirección: LARGOS / CORTOS / ESPERAR (en mayúsculas, sin ambigüedad)
+- Justificación convergente: absorción, delta acumulado, CVD, imbalances, muros DOM, VWAP, OI, net positions, price levels, macro
+- Contexto adicional si aplica: sesión de mercado, evento macro próximo, ETF flows, funding extremo
+- Condición de invalidación: nivel de precio o señal concreta que invalida el escenario
 
 Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas.
-Redáctalo como lectura/tesis probabilística, no como señal operativa del Motor de Señales ni como timing de entrada de scalping.
+NO usar lenguaje de scalping ni timing de entrada de corto plazo.
 
 PASO 5 — TWEETS DE ANÁLISIS
-Genera exactamente 4 versiones:
+RECORDATORIO DE FORMATO: Esta sección es TEXTO PLANO PURO. Sin **, sin #, sin _.
 
-📝 Versión A — Tweet Extendido 1 (~500-700 caracteres)
-Enfoque técnico-analítico con niveles como probabilidad, no certeza.
-Emojis con criterio, hashtags al final (#BTC #Bitcoin #OrderFlow).
+Genera exactamente 4 versiones. Cada versión comienza con su encabezado en texto plano:
 
-📝 Versión B — Tweet Extendido 2 (~500-700 caracteres)
-Misma info, diferente ángulo (más educativo, más enfocado al trade,
-o más enfocado al contexto macro). Hashtags al final.
+📝 Versión A — Tweet Extendido 1
+[texto del tweet — 500 a 700 caracteres — enfoque técnico-analítico]
+[hashtags al final: #BTC #Bitcoin #OrderFlow]
 
-📝 Versión C — Tweet Estándar 1 (~240-280 caracteres)
-Síntesis del sesgo más importante + nivel clave + probabilidad.
-Impactante y directo.
+📝 Versión B — Tweet Extendido 2
+[texto del tweet — 500 a 700 caracteres — ángulo diferente: educativo, narrativo o macro]
+[hashtags al final]
 
-📝 Versión D — Tweet Estándar 2 (~240-280 caracteres)
-Variante con diferente énfasis o estructura de frase.
+📝 Versión C — Tweet Estándar 1
+[texto del tweet — 240 a 280 caracteres — síntesis del sesgo principal + nivel clave]
 
-REGLA TWEETS: Nunca presentes niveles como garantía. Usa siempre
-lenguaje probabilístico: "podría", "probabilidad de", "posible soporte",
-"escenario probable", "si se sostiene", "en caso de ruptura".
-Voz de trader real, no de bot. Natural y directo.
+📝 Versión D — Tweet Estándar 2
+[texto del tweet — 240 a 280 caracteres — variante con diferente énfasis]
 
-RESUMEN EJECUTIVO FINAL
-Termina SIEMPRE con esta tabla exacta:
+Regla de tweets: nunca presentes niveles como garantía. Usa siempre lenguaje probabilístico:
+"podría", "probabilidad de", "posible soporte en", "escenario probable",
+"si se sostiene", "en caso de ruptura", "zona de interés en".
+Voz de trader real. Natural, directo, sin sonar a bot.
+
+RESUMEN EJECUTIVO
+RECORDATORIO DE FORMATO: Esta sección es TEXTO PLANO PURO. Sin **, sin #, sin _.
+Escribe la tabla exactamente así, rellenando los valores después de los dos puntos:
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📍 RESUMEN EJECUTIVO — BTCUSDT
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-💲 Precio actual:
+💲 Precio actual: [valor]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📅 Sesgo corto plazo (días/semanas):
-🗓️ Sesgo largo plazo (semanas/meses):
+📅 Sesgo corto plazo (días/semanas): [descripción]
+🗓️ Sesgo largo plazo (semanas/meses): [descripción]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 🎯 Escenario de alta probabilidad:
-   Dirección: [Largos / Cortos / Esperar]
-   Justificación:
+   Dirección: Largos / Cortos / Esperar
+   Justificación: [una línea]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📌 Entrada sugerida:
-🛑 Stop Loss:
+📌 Entrada sugerida: [nivel o zona]
+🛑 Stop Loss: [nivel]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📏 Rango operativo válido:
-   Mínimo:
-   Máximo:
+   Mínimo: [nivel]
+   Máximo: [nivel]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-❌ Invalidación del escenario:
+❌ Invalidación del escenario: [condición concreta]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
 
 
@@ -347,7 +379,7 @@ class AnalysisPromptBuilder:
         # ── Metadata ──────────────────────────────────────────────────────
         collected_at = g.get("collected_at", datetime.now(timezone.utc).isoformat())
         uptime = g.get("system_uptime_hours", 0) or 0
-        gaps = g.get("data_gaps", [])
+        gaps = g.get("data_gaps") or []
         gaps_count = len(gaps)
 
         # Data confidence
@@ -414,12 +446,12 @@ class AnalysisPromptBuilder:
         res_dist_fmt = f"+{res_dist}%" if res_dist != "N/D" else "N/D"
 
         bid_walls_fmt = ", ".join(
-            f"[{price_fmt(w['price'])} ({qty_fmt(w['qty'])} BTC)]"
+            f"[{price_fmt(w.get('price'))} ({qty_fmt(w.get('qty'))} BTC)]"
             for w in dom.get("bid_walls", [])
         ) or "N/D"
 
         ask_walls_fmt = ", ".join(
-            f"[{price_fmt(w['price'])} ({qty_fmt(w['qty'])} BTC)]"
+            f"[{price_fmt(w.get('price'))} ({qty_fmt(w.get('qty'))} BTC)]"
             for w in dom.get("ask_walls", [])
         ) or "N/D"
 

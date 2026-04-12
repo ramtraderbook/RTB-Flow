@@ -118,14 +118,42 @@ AIAnalysisModule._last_analysis  →  caché en memoria
 - Soporte/resistencia inmediata
 - OB Depth 1%/2%/5%: ¿hay desequilibrio significativo de liquidez?
 
-### PASO 5 — SEÑALES CROSS-TF + PLAN
-- Traders atrapados, sweeps recientes, whales activos
-- Dirección: LARGOS / CORTOS / ESPERAR con justificación convergente
-- Condición de invalidación del escenario
-- 4 versiones de tweet (2 extendidos ~600 chars, 2 estándar ~260 chars)
+### PASO 4 — PLAN DE ACCIÓN OPERATIVO
+
+Comienza SIEMPRE con una de estas dos frases:
+
+> 🔍 **Trade de alta probabilidad detectado:** [señal clave en una línea]
+> ⚠️ **Escenario de alta probabilidad:** [razón en una línea]
+
+Luego desarrolla obligatoriamente:
+
+- **Dirección:** ¿largos, cortos o esperar? Respuesta directa.
+- **Justificación convergente:** absorción, delta acumulado, CVD, imbalances stacked, muros DOM, VWAP, OI, net positions, price levels, macro. Solo los indicadores que confluyen.
+- **Contexto adicional** (si aplica): sesión de mercado activa, evento macro próximo, ETF flows, funding extremo.
+- **Condición de invalidación:** qué nivel de precio o señal específica invalida el escenario. Concreto.
+
+> *Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas.*
+
+### PASO 5 — TWEETS DE ANÁLISIS
+
+Genera **4 versiones** con estos encabezados exactos:
+
+**📝 Versión A — Tweet Extendido 1** *(~500-700 caracteres)*
+Enfoque técnico-analítico. Niveles con probabilidad, no certeza. Emojis con criterio. Hashtags al final.
+
+**📝 Versión B — Tweet Extendido 2** *(~500-700 caracteres)*
+Misma información, diferente ángulo (educativo / narrativo / macro). Hashtags al final.
+
+**📝 Versión C — Tweet Estándar 1** *(~240-280 caracteres)*
+Síntesis del sesgo más importante + nivel clave + probabilidad. Impactante y directo.
+
+**📝 Versión D — Tweet Estándar 2** *(~240-280 caracteres)*
+Variante con diferente énfasis o estructura de frase.
+
+> ⚠️ **Regla:** Nunca presentes niveles como garantía. Usa lenguaje probabilístico: *"podría", "probabilidad de", "posible soporte en", "escenario probable", "si se sostiene", "en caso de ruptura"*.
 
 ### RESUMEN EJECUTIVO
-Tabla estructurada: sesgo CP/LP · entrada · SL · rango operativo · invalidación
+Tabla estructurada: precio · sesgos CP/LP · escenario de alta probabilidad · entrada · SL · rango operativo · invalidación
 
 ---
 

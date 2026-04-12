@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from dataclasses import dataclass
 from collections.abc import Callable, Coroutine
 from typing import Any
 
 import websockets
-import websockets.exceptions
 
 from backend.binance.stream_parser import (
     parse_agg_trade,
@@ -16,7 +17,22 @@ from backend.binance.stream_parser import (
     parse_force_order,
     parse_mark_price,
 )
-from backend.config import WS_MAX_RECONNECT_DELAY, WS_RECONNECT_DELAY
+from backend.runtime_limits import (
+    WS_CLOSE_TIMEOUT,
+    WS_MAX_QUEUE,
+    WS_MAX_RECONNECT_DELAY,
+    WS_MAX_SIZE,
+    WS_AGG_TRADE_QUEUE_MAXSIZE,
+    WS_BACKLOG_WARN_THROTTLE_SECONDS,
+    WS_DEPTH_QUEUE_MAXSIZE,
+    WS_FORCE_ORDER_QUEUE_MAXSIZE,
+    WS_MARK_PRICE_QUEUE_MAXSIZE,
+    WS_PING_INTERVAL,
+    WS_PING_TIMEOUT,
+    WS_RECONNECT_DELAY,
+    WS_SLOW_MESSAGE_WARN_SECONDS,
+    WS_STREAM_QUEUE_MAXSIZE,
+)
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,11 +43,53 @@ MarkPriceCallback = Callable[[dict], Coroutine[Any, Any, None]]
 LiquidationCallback = Callable[[dict], Coroutine[Any, Any, None]]
 
 
+@dataclass(slots=True)
+class _QueuedMessage:
+    """Mensaje ya identificado por stream, listo para procesamiento."""
+
+    stream_name: str
+    data: dict[str, Any]
+    received_perf: float
+
+
+@dataclass(slots=True)
+class _StreamPolicy:
+    """Políticas de cola por stream para priorizar frescura."""
+
+    queue_maxsize: int
+    latest_only: bool = False
+    backlog_soft_limit: int | None = None
+    backlog_trim_to: int | None = None
+
+
+_STREAM_HANDLERS: dict[str, tuple[Callable[[dict], dict], str]] = {
+    "aggTrade": (parse_agg_trade, "_on_trade"),
+    "depth": (parse_depth, "_on_depth"),
+    "markPrice": (parse_mark_price, "_on_mark_price"),
+    "forceOrder": (parse_force_order, "_on_liquidation"),
+}
+
+
+def _new_stream_stats() -> dict[str, float | int]:
+    return {
+        "enqueued": 0,
+        "processed": 0,
+        "dropped": 0,
+        "overflowed": 0,
+        "parse_errors": 0,
+        "callback_errors": 0,
+        "max_backlog": 0,
+        "max_queue_delay_s": 0.0,
+        "max_process_s": 0.0,
+    }
+
+
 class BinanceWSManager:
     """Gestiona la conexión al combined stream de Binance Futures.
 
-    Reconexión automática con backoff exponencial.
-    Rutea cada mensaje al callback correspondiente según el nombre del stream.
+    El loop de lectura solo identifica el stream y encola el mensaje.
+    El parsing específico y los callbacks viven en workers separados y
+    con colas acotadas para no bloquear el ping/pong del socket.
     """
 
     def __init__(
@@ -41,6 +99,7 @@ class BinanceWSManager:
         on_depth: DepthCallback | None = None,
         on_mark_price: MarkPriceCallback | None = None,
         on_liquidation: LiquidationCallback | None = None,
+        queue_maxsize: int = WS_STREAM_QUEUE_MAXSIZE,
     ) -> None:
         self._url = stream_url
         self._on_trade = on_trade
@@ -48,9 +107,36 @@ class BinanceWSManager:
         self._on_mark_price = on_mark_price
         self._on_liquidation = on_liquidation
 
+        self._queue_maxsize = queue_maxsize
+        self._stream_policies: dict[str, _StreamPolicy] = {
+            "aggTrade": _StreamPolicy(
+                queue_maxsize=max(queue_maxsize, WS_AGG_TRADE_QUEUE_MAXSIZE),
+            ),
+            "depth": _StreamPolicy(
+                queue_maxsize=min(queue_maxsize, WS_DEPTH_QUEUE_MAXSIZE),
+                latest_only=True,
+            ),
+            "markPrice": _StreamPolicy(
+                queue_maxsize=min(queue_maxsize, WS_MARK_PRICE_QUEUE_MAXSIZE),
+                latest_only=True,
+            ),
+            "forceOrder": _StreamPolicy(
+                queue_maxsize=min(queue_maxsize, WS_FORCE_ORDER_QUEUE_MAXSIZE),
+            ),
+        }
+        self._queues: dict[str, asyncio.Queue[_QueuedMessage]] = {
+            stream: asyncio.Queue(maxsize=self._stream_policies[stream].queue_maxsize)
+            for stream in _STREAM_HANDLERS
+        }
+        self._stream_stats: dict[str, dict[str, float | int]] = {
+            stream: _new_stream_stats() for stream in _STREAM_HANDLERS
+        }
+        self._last_pressure_log_at: dict[str, float] = {stream: 0.0 for stream in _STREAM_HANDLERS}
+
         self._running = False
         self._connected = False
         self._task: asyncio.Task | None = None
+        self._worker_tasks: list[asyncio.Task] = []
         self._reconnect_delay = float(WS_RECONNECT_DELAY)
 
     @property
@@ -64,7 +150,11 @@ class BinanceWSManager:
         Returns:
             La Task creada.
         """
+        if self._task and not self._task.done():
+            return self._task
+
         self._running = True
+        self._ensure_workers()
         self._task = asyncio.create_task(self._run_loop(), name="binance-ws")
         return self._task
 
@@ -77,15 +167,81 @@ class BinanceWSManager:
                 await self._task
             except asyncio.CancelledError:
                 pass
+
+        await self._stop_workers()
         self._connected = False
         logger.info("BinanceWSManager detenido")
+
+    def get_stats(self) -> dict[str, Any]:
+        """Snapshot liviano de colas y consumos para observabilidad."""
+        queues: dict[str, dict[str, Any]] = {}
+        for stream_name, queue in self._queues.items():
+            stats = self._stream_stats[stream_name]
+            policy = self._stream_policies[stream_name]
+            size = queue.qsize()
+            queues[stream_name] = {
+                "size": size,
+                "maxsize": queue.maxsize,
+                "backlog_pct": round((size / queue.maxsize) * 100, 1) if queue.maxsize else 0.0,
+                "latest_only": policy.latest_only,
+                **stats,
+            }
+
+        totals = {
+            "enqueued": sum(int(stats["enqueued"]) for stats in self._stream_stats.values()),
+            "processed": sum(int(stats["processed"]) for stats in self._stream_stats.values()),
+            "dropped": sum(int(stats["dropped"]) for stats in self._stream_stats.values()),
+            "overflowed": sum(int(stats["overflowed"]) for stats in self._stream_stats.values()),
+            "parse_errors": sum(int(stats["parse_errors"]) for stats in self._stream_stats.values()),
+            "callback_errors": sum(int(stats["callback_errors"]) for stats in self._stream_stats.values()),
+        }
+
+        return {
+            "running": self._running,
+            "connected": self._connected,
+            "reconnect_delay_s": self._reconnect_delay,
+            "queue_maxsize": self._queue_maxsize,
+            "queues": queues,
+            "totals": totals,
+        }
+
+    def _ensure_workers(self) -> None:
+        """Arranca workers por stream si aún no existen."""
+        alive_workers = [task for task in self._worker_tasks if not task.done()]
+        if len(alive_workers) == len(self._worker_tasks) and alive_workers:
+            self._worker_tasks = alive_workers
+            return
+
+        self._worker_tasks = alive_workers
+        for stream_name in _STREAM_HANDLERS:
+            self._worker_tasks.append(
+                asyncio.create_task(self._stream_worker(stream_name), name=f"binance-ws-{stream_name}")
+            )
+
+    async def _stop_workers(self) -> None:
+        """Cancela workers y espera su salida limpia."""
+        if not self._worker_tasks:
+            return
+
+        for task in self._worker_tasks:
+            if not task.done():
+                task.cancel()
+
+        for task in self._worker_tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # pragma: no cover - defensivo
+                logger.debug("Worker WS terminó con error al detener: %s", exc)
+
+        self._worker_tasks.clear()
 
     async def _run_loop(self) -> None:
         """Bucle principal: conecta, recibe mensajes y reconecta si falla."""
         while self._running:
             try:
                 await self._connect_and_listen()
-                # Si llegamos aquí, la conexión cerró limpiamente
                 if self._running:
                     logger.warning("WebSocket cerrado limpiamente. Reconectando...")
             except asyncio.CancelledError:
@@ -105,14 +261,16 @@ class BinanceWSManager:
         self._connected = False
 
     async def _connect_and_listen(self) -> None:
-        """Establece la conexión WebSocket y procesa mensajes hasta desconexión."""
+        """Establece la conexión WebSocket y encola mensajes hasta desconexión."""
         logger.info("Conectando a: %s", self._url)
 
         async with websockets.connect(
             self._url,
-            ping_interval=30,
-            ping_timeout=60,
-            close_timeout=10,
+            ping_interval=WS_PING_INTERVAL,
+            ping_timeout=WS_PING_TIMEOUT,
+            close_timeout=WS_CLOSE_TIMEOUT,
+            max_queue=WS_MAX_QUEUE,
+            max_size=WS_MAX_SIZE,
         ) as ws:
             self._connected = True
             self._reconnect_delay = float(WS_RECONNECT_DELAY)  # reset al conectar
@@ -121,51 +279,165 @@ class BinanceWSManager:
             async for raw_message in ws:
                 if not self._running:
                     break
-                await self._handle_message(raw_message)
+                self._dispatch_raw_message(raw_message)
 
-    async def _handle_message(self, raw: str | bytes) -> None:
-        """Parsea y rutea un mensaje del combined stream.
-
-        Args:
-            raw: Mensaje crudo del WebSocket (str o bytes).
-        """
+    def _dispatch_raw_message(self, raw: str | bytes) -> None:
+        """Identifica el stream y encola el payload sin bloquear el reader."""
         try:
             message = json.loads(raw)
         except json.JSONDecodeError:
-            logger.warning("Mensaje no JSON recibido: %r", raw[:100])
+            preview = raw[:100] if isinstance(raw, (bytes, bytearray)) else str(raw)[:100]
+            logger.warning("Mensaje no JSON recibido: %r", preview)
             return
 
         stream_name: str = message.get("stream", "")
-        data: dict = message.get("data", {})
+        data: dict[str, Any] = message.get("data", {})
 
-        try:
-            if "aggTrade" in stream_name:
-                if self._on_trade:
-                    parsed = parse_agg_trade(data)
-                    await self._on_trade(parsed)
+        if "aggTrade" in stream_name:
+            self._enqueue("aggTrade", data)
+        elif "depth" in stream_name:
+            self._enqueue("depth", data)
+        elif "markPrice" in stream_name:
+            self._enqueue("markPrice", data)
+        elif "forceOrder" in stream_name:
+            self._enqueue("forceOrder", data)
 
-            elif "depth" in stream_name:
-                if self._on_depth:
-                    parsed = parse_depth(data)
-                    await self._on_depth(parsed)
+    def _enqueue(self, stream_name: str, data: dict[str, Any]) -> None:
+        """Encola un mensaje aplicando backpressure con drop-oldest controlado."""
+        queue = self._queues[stream_name]
+        stats = self._stream_stats[stream_name]
+        policy = self._stream_policies[stream_name]
+        item = _QueuedMessage(
+            stream_name=stream_name,
+            data=data,
+            received_perf=time.perf_counter(),
+        )
 
-            elif "markPrice" in stream_name:
-                if self._on_mark_price:
-                    parsed = parse_mark_price(data)
-                    await self._on_mark_price(parsed)
+        dropped = 0
 
-            elif "forceOrder" in stream_name:
-                if self._on_liquidation:
-                    parsed = parse_force_order(data)
-                    await self._on_liquidation(parsed)
+        if policy.latest_only:
+            dropped += self._drain_queue(queue)
 
-        except (KeyError, ValueError, TypeError) as exc:
-            logger.warning("Error parseando stream '%s': %s", stream_name, exc)
-        except Exception as exc:
-            # CRÍTICO: capturar cualquier excepción inesperada del callback
-            # para que NO propague y crashee el listener del WebSocket.
-            # Un crash aquí significa 5-60s de reconexión → pérdida de señales.
-            logger.error(
-                "Error inesperado en handler '%s': %s — mensaje descartado, listener continúa",
-                stream_name, exc, exc_info=True,
-            )
+        while True:
+            try:
+                queue.put_nowait(item)
+                break
+            except asyncio.QueueFull:
+                if stream_name == "aggTrade":
+                    stats["overflowed"] = int(stats["overflowed"]) + 1
+                    logger.error(
+                        "Backlog WS '%s' agotado (%d/%d): se rechaza el nuevo trade para evitar "
+                        "recorte silencioso de datos críticos. processed=%d",
+                        stream_name,
+                        queue.qsize(),
+                        queue.maxsize,
+                        int(stats["processed"]),
+                    )
+                    raise RuntimeError(f"aggTrade queue overflow at {queue.qsize()}/{queue.maxsize}")
+
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                    dropped += 1
+                except asyncio.QueueEmpty:
+                    continue
+
+        if dropped:
+            stats["dropped"] = int(stats["dropped"]) + dropped
+            if self._should_log_pressure(stream_name, dropped=dropped):
+                logger.warning(
+                    "Backpressure WS '%s': cola ajustada (%d/%d), se descartaron %d mensajes. "
+                    "processed=%d latest_only=%s",
+                    stream_name,
+                    queue.qsize(),
+                    queue.maxsize,
+                    dropped,
+                    int(stats["processed"]),
+                    policy.latest_only,
+                )
+
+        stats["enqueued"] = int(stats["enqueued"]) + 1
+        stats["max_backlog"] = max(int(stats["max_backlog"]), queue.qsize())
+
+    def _drain_queue(self, queue: asyncio.Queue[_QueuedMessage], keep_last: int = 0) -> int:
+        """Vacía una cola hasta dejar `keep_last` elementos pendientes."""
+        dropped = 0
+        while queue.qsize() > keep_last:
+            try:
+                queue.get_nowait()
+                queue.task_done()
+                dropped += 1
+            except asyncio.QueueEmpty:
+                break
+        return dropped
+
+    def _should_log_pressure(self, stream_name: str, *, dropped: int = 0) -> bool:
+        """Evita spam de logs sin perder observabilidad."""
+        now = time.perf_counter()
+        last_logged = self._last_pressure_log_at[stream_name]
+        if dropped <= 5 or (now - last_logged) >= WS_BACKLOG_WARN_THROTTLE_SECONDS:
+            self._last_pressure_log_at[stream_name] = now
+            return True
+        return False
+
+    async def _stream_worker(self, stream_name: str) -> None:
+        """Procesa una cola por stream sin bloquear el reader principal."""
+        queue = self._queues[stream_name]
+        parser, callback_attr = _STREAM_HANDLERS[stream_name]
+        stats = self._stream_stats[stream_name]
+
+        while self._running:
+            try:
+                item = await queue.get()
+            except asyncio.CancelledError:
+                break
+
+            started_at = time.perf_counter()
+            queue_delay_s = started_at - item.received_perf
+            stats["max_queue_delay_s"] = max(float(stats["max_queue_delay_s"]), queue_delay_s)
+
+            try:
+                if queue_delay_s >= WS_SLOW_MESSAGE_WARN_SECONDS:
+                    if self._should_log_pressure(stream_name):
+                        logger.warning(
+                            "Backlog WS '%s': espera %.3fs antes de procesar (cola=%d/%d, drops=%d)",
+                            stream_name,
+                            queue_delay_s,
+                            queue.qsize(),
+                            queue.maxsize,
+                            int(stats["dropped"]),
+                        )
+
+                parsed = parser(item.data)
+                callback = getattr(self, callback_attr)
+                if callback:
+                    await callback(parsed)
+
+                stats["processed"] = int(stats["processed"]) + 1
+            except (KeyError, ValueError, TypeError) as exc:
+                stats["parse_errors"] = int(stats["parse_errors"]) + 1
+                logger.warning("Error parseando stream '%s': %s", stream_name, exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                stats["callback_errors"] = int(stats["callback_errors"]) + 1
+                logger.error(
+                    "Error inesperado en handler '%s': %s — mensaje descartado, worker continúa",
+                    stream_name,
+                    exc,
+                    exc_info=True,
+                )
+            finally:
+                queue.task_done()
+                elapsed_s = time.perf_counter() - started_at
+                stats["max_process_s"] = max(float(stats["max_process_s"]), elapsed_s)
+                if elapsed_s >= WS_SLOW_MESSAGE_WARN_SECONDS:
+                    if self._should_log_pressure(stream_name):
+                        logger.warning(
+                            "Consumer WS lento para '%s': %.3fs (umbral=%.3fs, cola=%d/%d)",
+                            stream_name,
+                            elapsed_s,
+                            WS_SLOW_MESSAGE_WARN_SECONDS,
+                            queue.qsize(),
+                            queue.maxsize,
+                        )

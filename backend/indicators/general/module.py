@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 from backend.config import TIMEFRAMES
@@ -21,6 +22,7 @@ from backend.indicators.general.vwap_multiperiod import MultiPeriodVWAPCalculato
 
 if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
+TRADE_PUBLISH_THROTTLE_S = 0.25
 
 
 class GeneralModule(BaseIndicatorModule):
@@ -31,6 +33,7 @@ class GeneralModule(BaseIndicatorModule):
         self._rest = rest_client
         self._on_update: Any | None = None
         self._db: Any | None = None  # Database, inyectada opcionalmente via set_database()
+        self._last_trade_publish_monotonic: float = 0.0
 
         # Caché de klines para VP
         self._cached_klines_1d: list[dict] = []
@@ -396,10 +399,6 @@ class GeneralModule(BaseIndicatorModule):
 
         # Volume Profile
         vp_result = self.volume_profile.update_trade(trade)
-        vp_data = self.volume_profile.get_indicators()
-        for name, value in vp_data.items():
-            self._set(name, value)
-
         # Update trackers with latest price (for divergence calc)
         self.oi.update_price(trade["price"])
         self.net_positions.update_price(trade["price"])
@@ -407,6 +406,14 @@ class GeneralModule(BaseIndicatorModule):
         # Persistencia VP (fire-and-forget, no bloquea el loop de trades)
         if self._db:
             self._schedule_vp_persist(vp_result)
+
+        now = time.monotonic()
+        if now - self._last_trade_publish_monotonic < TRADE_PUBLISH_THROTTLE_S:
+            return
+        self._last_trade_publish_monotonic = now
+        vp_data = self.volume_profile.get_indicators()
+        for name, value in vp_data.items():
+            self._set(name, value)
 
     def _schedule_vp_persist(self, vp_result: dict) -> None:
         """Lanza tasks async para persistir barras cerradas y naked VPOCs."""

@@ -355,6 +355,7 @@ class BacktestReplay:
                     period_starts[tf] = _period_start_ms(
                         int(df['open_time'].iloc[0]), dur
                     )
+                    await self._open_footprint_period(registry, tf, period_starts[tf])
                 if new_ps > period_starts[tf]:
                     # Cerrar periodo previo si tiene trades
                     if period_trades[tf]:
@@ -362,11 +363,12 @@ class BacktestReplay:
                             registry, tf,
                             period_starts[tf], period_trades[tf],
                             period_buy_vol[tf], period_sell_vol[tf],
-                        )
+                    )
                     period_starts[tf] = new_ps
                     period_trades[tf] = []
                     period_buy_vol[tf] = 0.0
                     period_sell_vol[tf] = 0.0
+                    await self._open_footprint_period(registry, tf, period_starts[tf])
 
             # -- Crear trades sintéticos (buy + sell) --
             if taker_buy > 0:
@@ -557,6 +559,7 @@ class BacktestReplay:
 
                 if tf_ps[tf] == 0:
                     tf_ps[tf] = new_ps
+                    await self._open_footprint_period(registry, tf, tf_ps[tf])
 
                 if new_ps > tf_ps[tf]:
                     # Flushar acumulador del periodo cerrado (sin el segmento actual)
@@ -588,6 +591,7 @@ class BacktestReplay:
 
                     # Nuevo periodo — acumulador arranca con el segmento actual
                     tf_ps[tf]  = new_ps
+                    await self._open_footprint_period(registry, tf, tf_ps[tf])
                     tf_acc[tf] = {
                         "buy_vol":  buy_vol,  "sell_vol": sell_vol,
                         "pv_sum":   pv_sum,   "count":    e - s,
@@ -953,6 +957,22 @@ class BacktestReplay:
             await registry.on_period_close(timeframe, data, float(period_start))
         except Exception as exc:
             self.logger.debug("Error en on_period_close [%s]: %s", timeframe, exc)
+
+    async def _open_footprint_period(
+        self,
+        registry: IndicatorRegistry,
+        timeframe: str,
+        period_start: int,
+    ) -> None:
+        """Abre explícitamente el footprint del periodo en replay fast."""
+        orderflow = registry.get_module("orderflow")
+        if orderflow is None or not hasattr(orderflow, "on_period_open"):
+            return
+
+        try:
+            await orderflow.on_period_open(timeframe, float(period_start))
+        except Exception as exc:
+            self.logger.debug("Error en on_period_open [%s]: %s", timeframe, exc)
 
     # ── Helpers ─────────────────────────────────────────────────────────
 

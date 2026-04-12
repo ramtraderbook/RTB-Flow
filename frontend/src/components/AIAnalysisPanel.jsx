@@ -2,6 +2,9 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useAnalysis from '../hooks/useAnalysis'
 
+// ── Vista activa: 'current' | 'history' ──────────────────────────────────────
+const VIEWS = { CURRENT: 'current', HISTORY: 'history' }
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 function fmtTime(isoStr) {
@@ -187,7 +190,7 @@ function TweetPanel({ tweets }) {
 }
 
 function ExecutiveSummary({ executive }) {
-  if (!executive || !executive.trade_signal) return null
+  if (!executive) return null
 
   return (
     <div
@@ -420,6 +423,145 @@ function EvidenceBlocks({ blocks, navigate }) {
   )
 }
 
+// ── HistoryPanel ──────────────────────────────────────────────────────────────
+
+function DirectionDot({ direction }) {
+  const cfg = {
+    LARGOS:  { color: '#22c55e', icon: '▲' },
+    CORTOS:  { color: '#f43f5e', icon: '▼' },
+    ESPERAR: { color: '#f59e0b', icon: '◆' },
+  }
+  const d = direction?.toUpperCase()
+  const c = cfg[d] || { color: '#475569', icon: '·' }
+  return (
+    <span style={{ color: c.color, fontSize: '11px', fontWeight: 700 }}>
+      {c.icon} {d || 'N/D'}
+    </span>
+  )
+}
+
+function fmtDateTime(isoStr) {
+  if (!isoStr) return 'N/D'
+  try {
+    const d = new Date(isoStr)
+    const date = d.toLocaleDateString('es', { day: '2-digit', month: '2-digit' })
+    const hh = String(d.getUTCHours()).padStart(2, '0')
+    const mm = String(d.getUTCMinutes()).padStart(2, '0')
+    return `${date} ${hh}:${mm} UTC`
+  } catch {
+    return isoStr
+  }
+}
+
+function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
+  if (historyLoading) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 gap-2">
+        <span className="animate-spin text-2xl">⟳</span>
+        <p className="text-xs" style={{ color: '#475569' }}>Cargando historial...</p>
+      </div>
+    )
+  }
+
+  if (!history || history.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 gap-3">
+        <span style={{ fontSize: '40px' }}>🗂️</span>
+        <p className="text-sm text-center" style={{ color: '#334155', maxWidth: '280px' }}>
+          Sin análisis en el historial. Genera el primero con el botón <strong style={{ color: '#475569' }}>Generar Análisis</strong>.
+        </p>
+        <button
+          onClick={onBack}
+          className="mt-2 text-xs px-3 py-1.5 rounded"
+          style={{ backgroundColor: '#1e293b', color: '#64748b', border: '1px solid #334155' }}
+        >
+          ← Volver
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-1 p-5">
+      <div className="flex items-center justify-between mb-3">
+        <span className="text-sm font-semibold" style={{ color: '#94a3b8' }}>
+          🗂️ Historial de Análisis
+        </span>
+        <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#0f172a', color: '#475569', border: '1px solid #1e293b' }}>
+          {history.length} / 10
+        </span>
+      </div>
+
+      {history.map((item, idx) => {
+        const exec = item.executive || {}
+        const conf = item.confidence_metadata?.overall || 'N/D'
+        const confColor = conf === 'ALTA' ? '#22c55e' : conf === 'MEDIA' ? '#f59e0b' : '#ef4444'
+        const signal = exec.trade_signal || ''
+        // Quitar emojis de señal para truncar limpio
+        const signalClean = signal.replace(/^[🔍⚠️]\s*/, '')
+
+        return (
+          <button
+            key={idx}
+            onClick={() => onLoad(idx)}
+            className="w-full text-left rounded p-3 transition-colors"
+            style={{
+              backgroundColor: '#111827',
+              border: '1px solid #1e293b',
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.backgroundColor = '#1a2332'
+              e.currentTarget.style.borderColor = '#3b82f650'
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.backgroundColor = '#111827'
+              e.currentTarget.style.borderColor = '#1e293b'
+            }}
+          >
+            {/* Fila 1: timestamp + dirección + confianza */}
+            <div className="flex items-center justify-between mb-1">
+              <span className="font-mono text-xs" style={{ color: '#475569' }}>
+                #{idx + 1} · {fmtDateTime(item.generated_at)}
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-mono px-1.5 rounded" style={{ backgroundColor: `${confColor}15`, color: confColor, border: `1px solid ${confColor}30` }}>
+                  {conf}
+                </span>
+                <DirectionDot direction={exec.direction} />
+              </div>
+            </div>
+
+            {/* Fila 2: señal / trade_signal */}
+            {signalClean ? (
+              <p className="text-xs font-mono" style={{ color: '#64748b', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>
+                {signal.startsWith('🔍') ? '🔍' : '⚠️'} {signalClean.length > 80 ? signalClean.slice(0, 78) + '…' : signalClean}
+              </p>
+            ) : (
+              <p className="text-xs" style={{ color: '#334155' }}>Sin señal</p>
+            )}
+
+            {/* Fila 3: sesgos */}
+            {(exec.sesgo_corto || exec.sesgo_largo) && (
+              <div className="flex gap-3 mt-1">
+                {exec.sesgo_corto && (
+                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
+                    CP: <span style={{ color: '#64748b' }}>{exec.sesgo_corto.slice(0, 30)}{exec.sesgo_corto.length > 30 ? '…' : ''}</span>
+                  </span>
+                )}
+                {exec.sesgo_largo && (
+                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
+                    LP: <span style={{ color: '#64748b' }}>{exec.sesgo_largo.slice(0, 30)}{exec.sesgo_largo.length > 30 ? '…' : ''}</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 // ── Panel principal ───────────────────────────────────────────────────────────
 
 export default function AIAnalysisPanel() {
@@ -429,35 +571,56 @@ export default function AIAnalysisPanel() {
     isLoading,
     error,
     lastGeneratedAt,
+    latestGeneratedAt,
     userContext,
+    history,
+    historyLoading,
     generateAnalysis,
     setUserContext,
     clearAnalysis,
+    loadHistoryItem,
   } = useAnalysis()
 
+  const [view, setView] = useState(VIEWS.CURRENT)
   // Countdown de 60s tras generar (throttle del botón)
+  // Un único interval iniciado al generar — no se recrea en cada tick
   const [countdown, setCountdown] = useState(0)
   const countdownRef = useRef(null)
   const [tweetsExpanded, setTweetsExpanded] = useState(false)
 
   const handleGenerate = useCallback(async () => {
-    await generateAnalysis()
+    const success = await generateAnalysis()
+    setView(VIEWS.CURRENT)
+    // El countdown solo arranca si el análisis se generó exitosamente
+    if (!success) return
     setCountdown(60)
-  }, [generateAnalysis])
-
-  useEffect(() => {
-    if (countdown <= 0) return
+    if (countdownRef.current) clearInterval(countdownRef.current)
     countdownRef.current = setInterval(() => {
       setCountdown((c) => {
         if (c <= 1) {
           clearInterval(countdownRef.current)
+          countdownRef.current = null
           return 0
         }
         return c - 1
       })
     }, 1000)
-    return () => clearInterval(countdownRef.current)
-  }, [countdown])
+  }, [generateAnalysis])
+
+  const handleLoadHistory = useCallback(async (idx) => {
+    await loadHistoryItem(idx)
+    setView(VIEWS.CURRENT)
+  }, [loadHistoryItem])
+
+  // Cleanup del interval al desmontar
+  useEffect(() => {
+    return () => {
+      if (countdownRef.current) {
+        clearInterval(countdownRef.current)
+        countdownRef.current = null
+      }
+    }
+  }, [])
 
   const btnDisabled = isLoading || countdown > 0
 
@@ -478,25 +641,54 @@ export default function AIAnalysisPanel() {
           </span>
         </div>
 
-        {/* Badge de estado */}
-        {isLoading && (
-          <span className="text-xs font-mono animate-pulse" style={{ color: '#475569' }}>
-            ⏳ Analizando mercado...
-          </span>
-        )}
-        {!isLoading && lastGeneratedAt && !error && (
-          <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#052e16', color: '#22c55e' }}>
-            ✓ Generado: {fmtTime(lastGeneratedAt)}
-          </span>
-        )}
-        {!isLoading && error && (
-          <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#2d0a0a', color: '#f43f5e' }}>
-            ✗ {error}
-          </span>
-        )}
+        {/* Botones de vista + estado */}
+        <div className="flex items-center gap-2">
+          {isLoading && (
+            <span className="text-xs font-mono animate-pulse" style={{ color: '#475569' }}>
+              ⏳ Analizando...
+            </span>
+          )}
+          {!isLoading && lastGeneratedAt && !error && view === VIEWS.CURRENT && (
+            <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#052e16', color: '#22c55e' }}>
+              ✓ {fmtTime(lastGeneratedAt)}
+            </span>
+          )}
+          {!isLoading && error && (
+            <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#2d0a0a', color: '#f43f5e' }}>
+              ✗ {error}
+            </span>
+          )}
+          {/* Toggle historial */}
+          <button
+            onClick={() => setView((v) => v === VIEWS.HISTORY ? VIEWS.CURRENT : VIEWS.HISTORY)}
+            className="flex items-center gap-1 text-xs px-2.5 py-1 rounded transition-colors"
+            style={{
+              backgroundColor: view === VIEWS.HISTORY ? '#1e3a5f' : '#1e293b',
+              color: view === VIEWS.HISTORY ? '#3b82f6' : '#64748b',
+              border: '1px solid ' + (view === VIEWS.HISTORY ? '#3b82f6' : '#334155'),
+            }}
+            title="Historial de análisis"
+          >
+            🗂️
+            {history.length > 0 && (
+              <span className="font-mono font-bold">{history.length}</span>
+            )}
+          </button>
+        </div>
       </div>
 
-      {/* ── CONTENIDO ──────────────────────────────────────────────────── */}
+      {/* ── VISTA HISTORIAL ────────────────────────────────────────────── */}
+      {view === VIEWS.HISTORY && (
+        <HistoryPanel
+          history={history}
+          historyLoading={historyLoading}
+          onLoad={handleLoadHistory}
+          onBack={() => setView(VIEWS.CURRENT)}
+        />
+      )}
+
+      {/* ── VISTA PRINCIPAL (CURRENT) ───────────────────────────────────── */}
+      {view === VIEWS.CURRENT && (
       <div className="flex flex-col gap-4 p-5">
 
         {/* INPUT */}
@@ -592,6 +784,26 @@ export default function AIAnalysisPanel() {
         {/* ANÁLISIS */}
         {analysis && (
           <>
+            {/* Badge "viendo historial": compara contra latestGeneratedAt
+                (solo se actualiza al generar, no al cargar del historial) */}
+            {latestGeneratedAt && analysis.generated_at && analysis.generated_at !== latestGeneratedAt && (
+              <div
+                className="flex items-center justify-between rounded px-3 py-2"
+                style={{ backgroundColor: '#1c1507', border: '1px solid #f59e0b30' }}
+              >
+                <span className="text-xs font-mono" style={{ color: '#f59e0b' }}>
+                  📂 Viendo análisis del historial · {fmtTime(analysis.generated_at)}
+                </span>
+                <button
+                  onClick={() => loadHistoryItem(0)}
+                  className="text-xs px-2 py-0.5 rounded"
+                  style={{ backgroundColor: '#1e293b', color: '#64748b', border: '1px solid #334155' }}
+                >
+                  Ver el más reciente
+                </button>
+              </div>
+            )}
+
             {/* Resumen ejecutivo */}
             <ExecutiveSummary executive={analysis.executive} />
 
@@ -626,7 +838,7 @@ export default function AIAnalysisPanel() {
             {/* Acordeón de secciones */}
             <div>
               <Accordion title="📊 Paso 1 — Interpretación por Timeframe" defaultOpen={true}>
-                {analysis.sections?.step1 || analysis.raw?.split('PASO 2')[0] || 'Sin datos'}
+                {analysis.sections?.step1 || 'Sin datos'}
               </Accordion>
               <Accordion title="🔍 Paso 2 — Señales Clave" defaultOpen={true}>
                 {analysis.sections?.step2 || ''}
@@ -647,6 +859,7 @@ export default function AIAnalysisPanel() {
           </>
         )}
       </div>
+      )}
     </div>
   )
 }

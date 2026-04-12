@@ -89,6 +89,49 @@ async def get_status() -> dict:
     }
 
 
+@router.get("/history")
+async def get_history() -> list:
+    """Retorna el historial de los últimos análisis generados (máx 10).
+
+    Cada entrada incluye sections, tweets, executive, evidence_blocks,
+    confidence_metadata y generated_at. El snapshot de indicadores se omite
+    para reducir el tamaño de la respuesta.
+    """
+    if not _ai_module:
+        raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
+
+    return _ai_module.get_analysis_history()
+
+
+@router.get("/history/{index}")
+async def get_history_item(index: int) -> dict:
+    """Retorna un análisis específico del historial por índice (0 = más reciente).
+
+    Incluye el análisis completo con snapshot y dom_analysis.
+    """
+    if not _ai_module:
+        raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
+
+    history = _ai_module.get_analysis_history()
+    if not history:
+        raise HTTPException(status_code=404, detail="No hay análisis en el historial.")
+
+    if index < 0 or index >= len(history):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Índice {index} fuera de rango. Historial tiene {len(history)} entradas.",
+        )
+
+    # Para el item individual, retornamos el análisis completo (con snapshot)
+    item = _ai_module.get_full_history_item(index)
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Índice {index} fuera de rango. Historial tiene {len(history)} entradas.",
+        )
+    return item
+
+
 @router.get("/snapshot")
 async def get_snapshot() -> dict:
     """Retorna solo el snapshot de datos del mercado (sin llamar a Claude).

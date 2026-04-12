@@ -3342,7 +3342,7 @@ level_rejection_watching = False
 
 #### Concepto
 
-El **Footprint** es el Volume Profile por barra, mostrando el desglose de buy/sell volume en cada nivel de precio:
+El **Footprint** es el Volume Profile por barra. Muestra, para la barra viva en formación, el desglose de buy/sell volume en cada nivel de precio y permite ver cómo se construye la huella hasta el cierre del timeframe:
 
 ```
                     ▲
@@ -3360,20 +3360,375 @@ B = Buy volume en ese nivel
 S = Sell volume en ese nivel
 ```
 
-#### Indicadores que Produce
+El `FootprintCalculator` responde la pregunta:
 
-| Indicador | Descripción |
-|-----------|-------------|
-| `footprint_vpoc_{tf}` | VPOC del footprint |
-| `footprint_vah_{tf}` | VAH del footprint |
-| `footprint_val_{tf}` | VAL del footprint |
-| `footprint_profile_{tf}` | Perfil completo buy/sell por nivel |
-| `footprint_single_prints_{tf}` | Gaps (single prints) en el perfil |
-| `footprint_high_vol_nodes_{tf}` | Niveles con >2× promedio de vol |
-| `footprint_low_vol_nodes_{tf}` | Niveles con <0.5× promedio de vol |
-| `naked_vpoc_count_{tf}` | Conteo de naked VPOCs en TF |
-| `naked_vpoc_nearest_above_{tf}` | Naked VPOC más cercano arriba del precio |
-| `naked_vpoc_nearest_below_{tf}` | Naked VPOC más cercano abajo del precio |
+> **¿En qué niveles exactos de precio se ejecutó el volumen agresivo dentro de cada barra, y quién dominó en cada nivel: compradores o vendedores?**
+
+A diferencia de un volume profile clásico agregado por sesión o por día, aquí el profile está **anclado a cada barra individual**. Eso permite leer:
+
+- **VPOC** de la barra (nivel con mayor aceptación de volumen)
+- **VAH / VAL** de la barra (área de valor del 70%)
+- **delta por nivel** (`buy_vol - sell_vol`)
+- **single prints** (vacíos/gaps entre niveles operados)
+- **high volume nodes / low volume nodes**
+- **naked VPOCs** que quedan como niveles de referencia para barras futuras
+
+En la arquitectura actual, el lifecycle temporal del Footprint está gobernado por el **Aggregator**. Es decir:
+
+- el **Aggregator** decide cuándo una barra abre y cuándo una barra cierra
+- el **FootprintCalculator** ya **no** hace rollover autónomo por timestamp del trade
+- el footprint solo:
+  - abre una barra cuando el Aggregator lo ordena
+  - acumula trades dentro de esa barra
+  - la cierra cuando el Aggregator confirma el cierre del periodo
+
+Este punto es importante porque evita corrupción de estado cuando un trade cruza de periodo antes de que el cierre del Aggregator llegue al módulo.
+
+#### Barras vivas vs barras cerradas
+
+El calculador mantiene dos vistas separadas:
+
+| Vista | Qué contiene | Retención | Reset |
+|-------|--------------|-----------|-------|
+| **Viva** | Perfil actual por nivel (`buy_vol`, `sell_vol`, `total_vol`, `delta`) + timing + estado de la barra (`AWAITING_TRADES` / `ACTIVE`) | **Solo 1 barra activa por timeframe** | Se reinicia cuando el Aggregator abre el nuevo bloque |
+| **Cerrada** | Resumen final de la barra (`VPOC`, `VAH`, `VAL`, `profile`, `single_prints`, `high_vol_nodes`, `low_vol_nodes`, `poc_delta`) | **`deque(maxlen=20)` por timeframe** | FIFO: al entrar una barra cerrada nueva, la más antigua sale del deque |
+
+#### Timeframes en los que funciona
+
+El backend calcula footprint cerrado y `current VPOC live` para todos los timeframes del módulo Order Flow:
+
+| Timeframe | Duración real | ¿Hay `footprint_vpoc_live_*`? | ¿Hay panel live completo en frontend? | Retención de barras cerradas |
+|-----------|---------------|-------------------------------|---------------------------------------|-------------------------------|
+| `5m` | 5 minutos | Sí | No | 20 barras |
+| `15m` | 15 minutos | Sí | No | 20 barras |
+| `1h` | 1 hora | Sí | Sí | 20 barras |
+| `4h` | 4 horas | Sí | Sí | 20 barras |
+| `1D` | 1 día | Sí | Sí | 20 barras |
+
+Resumen práctico:
+
+- **Footprint cerrado**: funciona en `5m`, `15m`, `1h`, `4h`, `1D`
+- **Live VPOC mínimo** (`footprint_vpoc_live_*`, `footprint_poc_delta_live_*`): funciona en `5m`, `15m`, `1h`, `4h`, `1D`
+- **Live footprint completo del panel**: solo en `1h`, `4h`, `1D`
+
+La razón de esta separación es visual y operativa:
+
+- `5m` y `15m` son útiles para cálculo y señal interna, pero para un panel visual de huella viva suelen ser demasiado rápidos y ruidosos
+- `1h`, `4h` y `1D` permiten ver la formación progresiva de la huella con lectura más limpia y más útil para contexto
+
+#### Cómo se almacena la data
+
+El almacenamiento NO es ilimitado. El módulo usa dos capas:
+
+##### 1) Barra viva activa
+
+Por cada timeframe existe una sola estructura activa:
+
+```python
+_active[tf] = _ActiveBar(...)
+```
+
+Esa estructura contiene:
+
+- `period_start_ms`
+- `period_end_ms`
+- `fp` → bucket por nivel de precio (bins de `$10`)
+- `awaiting` → si todavía no entró el primer trade del bloque
+- `last_trade_ts_ms`
+
+Eso significa que la vista viva **solo guarda la barra actual**. No guarda 2, 3 o 10 barras en formación. Solo la actual.
+
+##### 2) Historial de barras cerradas
+
+Cada timeframe tiene:
+
+```python
+deque(maxlen=20)
+```
+
+Por lo tanto:
+
+- `5m` → 20 footprints cerrados ≈ **100 minutos**
+- `15m` → 20 footprints cerrados ≈ **5 horas**
+- `1h` → 20 footprints cerrados ≈ **20 horas**
+- `4h` → 20 footprints cerrados ≈ **80 horas (~3,3 días)**
+- `1D` → 20 footprints cerrados ≈ **20 días**
+
+Esto aplica al footprint cerrado (`footprint_vpoc_{tf}`, `footprint_profile_{tf}`, etc.).
+
+#### En qué horario / día se resetea
+
+El reset del footprint está **alineado a UTC** porque el Aggregator calcula el inicio del periodo con:
+
+```python
+(timestamp // duration) * duration
+```
+
+Eso produce bloques fijos anclados al reloj UTC.
+
+| TF | Reset / cierre de la barra viva | Observación |
+|----|----------------------------------|-------------|
+| `5m` | Cada múltiplo de 5 minutos UTC | Ej: 10:00, 10:05, 10:10, ... |
+| `15m` | Cada múltiplo de 15 minutos UTC | Ej: 10:00, 10:15, 10:30, 10:45 |
+| `1h` | Cada hora UTC | Ej: 09:00, 10:00, 11:00 |
+| `4h` | Cada bloque UTC de 4 horas | **00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC** |
+| `1D` | Cada día a las **00:00 UTC** | Un bloque diario completo |
+
+Importante:
+
+- la barra viva se cierra cuando el Aggregator detecta que llegó un trade del siguiente bloque
+- inmediatamente después se abre la nueva barra viva de ese timeframe
+- si la nueva barra aún no recibió trades, queda en estado `AWAITING_TRADES`
+
+O sea: el reset no depende de un cron separado ni de `time.time()`. Depende del flujo temporal del Aggregator basado en timestamps UTC de los trades.
+
+#### Timeframes soportados en la vista live
+
+La visualización live del dashboard expone solo **1h / 4h / 1D** para mantener la lectura interpretable:
+
+| TF | Horizonte | Barras cerradas almacenadas | Reset de barra viva |
+|----|-----------|----------------------------|---------------------|
+| 1h | 1 día | 20 | En cada cierre de hora UTC |
+| 4h | 7 días | 20 | En cada cierre de bloque de 4h UTC (`00:00`, `04:00`, `08:00`, `12:00`, `16:00`, `20:00`) |
+| 1D | 1 mes | 20 | A las 00:00 UTC |
+
+> Nota: el backend sigue calculando el footprint cerrado para todos los TF del sistema, y el VPOC live mínimo para todos los TF. Pero el panel live completo solo se publica y renderiza en `1h / 4h / 1D`.
+
+#### Exports live reales
+
+**Footprint vivo completo (solo panel live):** se publica únicamente para `1h`, `4h` y `1D`.
+
+| Indicador | Timeframes | Descripción |
+|-----------|------------|-------------|
+| `footprint_live_profile_{tf}` | `1h` / `4h` / `1D` | Perfil vivo completo por nivel (buy/sell/total/delta/share) |
+| `footprint_live_vpoc_{tf}` | `1h` / `4h` / `1D` | VPOC de la barra viva |
+| `footprint_live_poc_delta_{tf}` | `1h` / `4h` / `1D` | Delta en el nivel VPOC vivo |
+| `footprint_live_state_{tf}` | `1h` / `4h` / `1D` | Estado explícito (`ACTIVE` / `AWAITING_TRADES`) |
+| `footprint_live_start_ts_{tf}` / `footprint_live_end_ts_{tf}` | `1h` / `4h` / `1D` | Inicio / fin del bloque vivo (ms UTC) |
+| `footprint_live_elapsed_s_{tf}` / `footprint_live_remaining_s_{tf}` | `1h` / `4h` / `1D` | Tiempo transcurrido / restante |
+| `footprint_live_progress_pct_{tf}` | `1h` / `4h` / `1D` | Progreso del bloque vivo |
+| `footprint_live_duration_s_{tf}` | `1h` / `4h` / `1D` | Duración total del timeframe en segundos |
+| `footprint_live_total_buy_{tf}` / `footprint_live_total_sell_{tf}` | `1h` / `4h` / `1D` | Volumen agresivo acumulado buy/sell |
+| `footprint_live_total_vol_{tf}` | `1h` / `4h` / `1D` | Volumen total vivo |
+| `footprint_live_trade_count_{tf}` | `1h` / `4h` / `1D` | Cantidad total de trades contenidos en la barra viva |
+| `footprint_live_last_trade_ts_{tf}` | `1h` / `4h` / `1D` | Timestamp del último trade visto (ms UTC) |
+| `footprint_live_levels_{tf}` | `1h` / `4h` / `1D` | Cantidad de niveles de precio activos |
+
+**Footprint current-VPOC live (todos los TFs):**
+
+| Indicador | Timeframes | Descripción |
+|-----------|------------|-------------|
+| `footprint_vpoc_live_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | VPOC de la barra en curso |
+| `footprint_poc_delta_live_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Delta en el nivel VPOC de la barra en curso |
+
+**Footprint cerrado (todos los TFs):**
+
+| Indicador | Timeframes | Descripción |
+|-----------|------------|-------------|
+| `footprint_vpoc_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | VPOC del footprint cerrado |
+| `footprint_vah_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | VAH del footprint cerrado |
+| `footprint_val_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | VAL del footprint cerrado |
+| `footprint_profile_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Perfil completo buy/sell por nivel |
+| `footprint_single_prints_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Gaps (single prints) en el perfil |
+| `footprint_poc_delta_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Delta en el nivel VPOC de la barra cerrada |
+| `footprint_high_vol_nodes_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Niveles con >2× promedio de vol |
+| `footprint_low_vol_nodes_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Niveles con <0.5× promedio de vol |
+
+**Naked VPOCs (expuestos por TF):**
+
+| Indicador | Timeframes | Descripción |
+|-----------|------------|-------------|
+| `naked_vpoc_count_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Conteo de naked VPOCs en TF |
+| `naked_vpoc_nearest_above_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Naked VPOC más cercano arriba del precio |
+| `naked_vpoc_nearest_below_{tf}` | `5m` / `15m` / `1h` / `4h` / `1D` | Naked VPOC más cercano abajo del precio |
+
+#### Cómo leer el panel live
+
+El frontend muestra una sola barra viva con selector **1h / 4h / 1D**:
+
+- **Header superior**
+  - título `LIVE FOOTPRINT`
+  - timeframe activo (`1h`, `4h`, `1D`)
+  - ventana temporal `start → end` en formato `UTC`
+- **Selector de timeframe**
+  - `1h` con color de rol **Intradía-L**
+  - `4h` con color de rol **Contexto/IA**
+  - `1D` con color de rol **Macro/IA**
+- **Barra de progreso**
+  - progreso visual de la barra viva
+  - tiempo **restante**
+  - tiempo **transcurrido**
+- **Métricas resumen**
+  - `VPOC`
+  - `Delta VPOC`
+  - `Buy`
+  - `Sell`
+  - `Volumen`
+  - `Niveles`
+- **Tabla de niveles**
+  - **Precio**
+  - **Huella** (barra horizontal buy/sell)
+  - **Buy / Sell / Δ** del nivel
+  - subtítulo de cada nivel con `trade_count`
+  - resaltado visual del nivel VPOC
+
+#### Qué significa cada cosa que muestra el frontend
+
+##### 1) Precio
+
+Es el bin de precio del footprint. El sistema agrupa en **niveles de `$10`**:
+
+```python
+TICK_SIZE = 10.0
+```
+
+Ejemplo:
+
+- trade en `95.432` → cae en bin `95.430`
+- trade en `95.439` → mismo bin `95.430`
+- trade en `95.441` → bin `95.440`
+
+##### 2) Huella (barra horizontal)
+
+La barra horizontal muestra, dentro de cada nivel:
+
+- tramo **verde** = porcentaje buy aggressor
+- tramo **rojo** = porcentaje sell aggressor
+
+Además, el ancho relativo de la barra depende de `share_pct`, o sea, de cuánto pesa ese nivel dentro del volumen total de la barra viva.
+
+Lectura práctica:
+
+- barra ancha + verde dominante → nivel importante con presión compradora agresiva
+- barra ancha + roja dominante → nivel importante con presión vendedora agresiva
+- barra angosta → nivel de poco peso relativo en esa barra
+
+##### 3) Buy / Sell / Δ
+
+En la columna derecha el frontend muestra:
+
+- buy volume del nivel
+- sell volume del nivel
+- delta del nivel
+
+Con eso podés distinguir:
+
+- aceptación con agresión compradora
+- aceptación con agresión vendedora
+- niveles neutros
+
+##### 4) VPOC
+
+Es el nivel con más volumen total dentro de la barra viva o cerrada.
+
+En frontend:
+
+- aparece en el resumen superior
+- la fila del nivel VPOC se pinta con destaque amarillo
+
+Uso práctico:
+
+- si el VPOC migra hacia arriba entre barras, suele indicar aceptación más alta
+- si el precio queda rechazado lejos del VPOC, puede sugerir desplazamiento poco aceptado
+
+##### 5) Delta VPOC
+
+Es el delta del nivel VPOC:
+
+```text
+buy_vol_vpoc - sell_vol_vpoc
+```
+
+Interpretación:
+
+- positivo → en el nivel más negociado dominó agresión compradora
+- negativo → en el nivel más negociado dominó agresión vendedora
+
+##### 6) Estado live: `AWAITING_TRADES` vs `ACTIVE`
+
+- `AWAITING_TRADES`:
+  - el bloque ya está abierto
+  - pero todavía no entró el primer trade de ese timeframe
+- `ACTIVE`:
+  - ya hay al menos un trade dentro de la barra viva
+
+Esto es importante para no confundir:
+
+- “no hay trades todavía”
+- con “el sistema está roto”
+
+##### 7) Timing (`start`, `end`, `elapsed`, `remaining`, `progress`)
+
+Backend:
+
+- publica `start_ts`, `end_ts`, `elapsed_s`, `remaining_s`, `progress_pct`
+
+Frontend:
+
+- usa `start_ts` y `end_ts` para interpolar visualmente el progreso con el reloj local del navegador (`Date.now()`) cuando esos timestamps están presentes
+- si no tiene esos timestamps, usa los valores ya calculados por backend
+
+Entonces, técnicamente:
+
+- el **marco temporal** del bloque viene del backend/aggregator y está anclado a UTC
+- pero la **animación del progreso live** puede reflejar una pequeña desviación si el reloj del navegador está desincronizado respecto al exchange
+
+Eso normalmente no afecta la lectura operativa en `1h`, `4h`, `1D`, pero conviene documentarlo correctamente.
+
+#### Ejemplos de uso
+
+##### Ejemplo 1 — Absorción compradora en 1h
+
+Supongamos una barra `1h` viva con:
+
+- VPOC en `95.400`
+- fuerte `buy_vol` en `95.390` y `95.400`
+- precio no cae pese a agresión vendedora previa
+
+Lectura:
+
+- están absorbiendo ventas en una zona específica
+- si además DOM muestra bids defendiendo y delta general deja de caer, puede ser setup de continuación o rebote
+
+##### Ejemplo 2 — Rechazo vendedor en 4h
+
+La barra `4h` muestra:
+
+- varios niveles altos con dominancia roja
+- VPOC alto pero precio cerrando por debajo
+- `Delta VPOC` negativo
+
+Lectura:
+
+- hubo aceptación de volumen arriba, pero con dominio vendedor
+- si coincide con VAH/VPOC/naked VPOC mayor, puede usarse como confirmación de short o de rechazo
+
+##### Ejemplo 3 — Contexto macro en 1D
+
+En `1D`, aunque el panel se vea más lento:
+
+- podés observar dónde se construye la aceptación del día
+- si el VPOC diario queda subiendo día a día, eso sugiere migración de valor hacia arriba
+- si el día termina con muchas filas altas rojas pero el precio no cae, puede haber absorción institucional
+
+#### Reglas prácticas de interpretación
+
+- **No usar footprint solo** para disparar una entrada automática
+- usarlo como:
+  - confirmación
+  - timing adicional
+  - lectura de aceptación/rechazo
+- combinar con:
+  - `delta`
+  - `CVD`
+  - `DOM`
+  - `VWAP / VAH / VAL`
+  - `naked VPOCs`
+
+Regla de oro:
+
+> El footprint te dice **dónde se peleó el mercado dentro de la barra**.  
+> El DOM te dice **si todavía queda liquidez defendiendo o soltando ese nivel**.
 
 ---
 

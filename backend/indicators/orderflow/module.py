@@ -22,6 +22,10 @@ from backend.indicators.orderflow.sweep import SweepDetector
 from backend.indicators.orderflow.footprint import FootprintCalculator
 from backend.indicators.orderflow.level_rejection import LevelRejectionCalculator
 
+FOOTPRINT_LIVE_TFS = ("1h", "4h", "1D")
+FOOTPRINT_LIVE_PUBLISH_THROTTLE_S = 0.25
+TRADE_PUBLISH_THROTTLE_S = 0.25
+
 
 class OrderFlowModule(BaseIndicatorModule):
     """Módulo 3.1 — Order Flow: delta, CVD, imbalance, absorción, etc."""
@@ -47,9 +51,11 @@ class OrderFlowModule(BaseIndicatorModule):
         # Estado del último trade (timestamp y precio del exchange, no time.time())
         self._last_trade_ts_s: float = 0.0
         self._last_trade_price: float = 0.0
+        self._last_trade_publish_monotonic: float = 0.0
 
         # Callback para alertas P1
         self._on_alert: Any | None = None
+        self._footprint_live_last_publish_trade_ts: dict[str, float] = {tf: 0.0 for tf in FOOTPRINT_LIVE_TFS}
 
     def set_alert_callback(self, callback: Any) -> None:
         """Registra callback para alertas P1 inmediatas."""
@@ -66,7 +72,7 @@ class OrderFlowModule(BaseIndicatorModule):
             "trapped": {"type": "dict", "description": "Traders atrapados"},
             "oi_signals": {"type": "dict", "description": "Señales OI"},
             "sweep": {"type": "dict", "description": "Sweeps detectados"},
-            "footprint": {"type": "dict", "description": "Footprint por barra"},
+            "footprint": {"type": "dict", "description": "Footprint por barra (vivo + cerrado)"},
             "level_rejection": {"type": "dict", "description": "Rechazo de precio en niveles clave"},
         }
 
@@ -169,12 +175,17 @@ class OrderFlowModule(BaseIndicatorModule):
 
         # Guardar estado del trade para _update_realtime_indicators()
         # Usar timestamp del exchange (correcto en backtest, no usa time.time())
-        ts_ms = trade.get("timestamp", 0)
-        self._last_trade_ts_s = ts_ms / 1000 if ts_ms else time.time()
-        self._last_trade_price = float(trade.get("price", 0.0))
+        ts_ms = float(trade.get("timestamp", 0) or 0.0)
+        self._last_trade_ts_s = ts_ms / 1000 if ts_ms else 0.0
+        self._last_trade_price = float(trade.get("price", 0.0) or 0.0)
 
-        # Actualizar indicadores en tiempo real (solo los livianos)
-        self._update_realtime_indicators()
+        # Publicar solo el delta corriente en la ruta caliente; el resto de
+        # indicadores se refresca con throttle para no frenar el event loop.
+        self._update_delta_current()
+        now = time.monotonic()
+        if now - self._last_trade_publish_monotonic >= TRADE_PUBLISH_THROTTLE_S:
+            self._last_trade_publish_monotonic = now
+            self._update_realtime_indicators()
 
     async def process_liquidation(self, data: dict) -> None:
         """Cada liquidación del forceOrder stream."""
@@ -228,6 +239,8 @@ class OrderFlowModule(BaseIndicatorModule):
         self.liquidations.close_period(timeframe, data)
         self.trapped.close_period(timeframe)
         self.footprint.close_period(timeframe, period_start)
+        if timeframe in FOOTPRINT_LIVE_TFS:
+            self._update_footprint_live_indicators(timeframe, force=True)
 
         # Guardar snapshots para percentiles — aggressive orders y sweep detector
         # Solo para TFs que tienen historial de snapshots (5m, 15m, 1h)
@@ -291,6 +304,12 @@ class OrderFlowModule(BaseIndicatorModule):
                     },
                 })
 
+    async def on_period_open(self, timeframe: str, period_start: float) -> None:
+        """Abre explícitamente el footprint vivo del periodo siguiente."""
+        self.footprint.open_period(timeframe, int(period_start))
+        if timeframe in FOOTPRINT_LIVE_TFS:
+            self._update_footprint_live_indicators(timeframe, force=True)
+
     async def reset_daily(self) -> None:
         self.delta.reset_daily()
         self.cvd.reset_daily()
@@ -303,13 +322,14 @@ class OrderFlowModule(BaseIndicatorModule):
         """Resetea indicadores de ciclo largo (CVD 4h, 1D)."""
         self.cvd.reset_quarterly()
 
-    def _update_realtime_indicators(self) -> None:
-        """Actualiza indicadores que cambian con cada trade."""
-        # Delta corriente
+    def _update_delta_current(self) -> None:
+        """Publica el delta en curso, que es el indicador más sensible al trade."""
         for tf in TIMEFRAMES:
             current = self.delta.get_current(tf)
             self._set(f"delta_current_{tf}", current["delta"], timeframe=tf)
 
+    def _update_realtime_indicators(self) -> None:
+        """Actualiza indicadores que cambian con cada trade."""
         # Imbalance live (barra en curso)
         for tf in TIMEFRAMES:
             imb_live = self.imbalance.get_current_indicators(tf)
@@ -327,6 +347,9 @@ class OrderFlowModule(BaseIndicatorModule):
             fp_live = self.footprint.get_current_vpoc(tf)
             for k, v in fp_live.items():
                 self._set(k, v, timeframe=tf)
+
+        for tf in FOOTPRINT_LIVE_TFS:
+            self._update_footprint_live_indicators(tf)
 
         # Sweep (usa timestamp del exchange para sweep_detected activo/expirado)
         now_ts_ms = self._last_trade_ts_s * 1000 if self._last_trade_ts_s > 0 else None
@@ -483,6 +506,42 @@ class OrderFlowModule(BaseIndicatorModule):
         self._set("level_rejection_type", None)
         self._set("level_rejection_watching", False)
         self._set("level_rejection_watch_type", None)
+
+        for tf in TIMEFRAMES:
+            self._set(f"footprint_vpoc_live_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_poc_delta_live_{tf}", 0.0, timeframe=tf)
+
+        for tf in FOOTPRINT_LIVE_TFS:
+            self._set(f"footprint_live_profile_{tf}", [], timeframe=tf)
+            self._set(f"footprint_live_vpoc_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_poc_delta_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_state_{tf}", "AWAITING_TRADES", timeframe=tf)
+            self._set(f"footprint_live_start_ts_{tf}", None, timeframe=tf)
+            self._set(f"footprint_live_end_ts_{tf}", None, timeframe=tf)
+            self._set(f"footprint_live_elapsed_s_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_remaining_s_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_progress_pct_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_duration_s_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_trade_count_{tf}", 0, timeframe=tf)
+            self._set(f"footprint_live_total_buy_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_total_sell_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_total_vol_{tf}", 0.0, timeframe=tf)
+            self._set(f"footprint_live_last_trade_ts_{tf}", None, timeframe=tf)
+            self._set(f"footprint_live_levels_{tf}", 0, timeframe=tf)
+
+    def _update_footprint_live_indicators(self, timeframe: str, force: bool = False) -> None:
+        """Publica el footprint vivo para el timeframe indicado."""
+        if timeframe not in FOOTPRINT_LIVE_TFS:
+            return
+        trade_ts_s = self._last_trade_ts_s
+        last_publish_s = self._footprint_live_last_publish_trade_ts.get(timeframe, 0.0)
+        if not force and trade_ts_s > 0 and last_publish_s > 0 and (trade_ts_s - last_publish_s) < FOOTPRINT_LIVE_PUBLISH_THROTTLE_S:
+            return
+        fp_live = self.footprint.get_live_indicators(timeframe)
+        for k, v in fp_live.items():
+            self._set(k, v, timeframe=timeframe)
+        if trade_ts_s > 0:
+            self._footprint_live_last_publish_trade_ts[timeframe] = trade_ts_s
 
     async def _seed_delta_from_klines(self, rest_client: "BinanceRESTClient") -> None:
         """Pre-carga el historial del DeltaCalculator desde klines REST de Binance.

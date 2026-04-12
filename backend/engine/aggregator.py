@@ -14,6 +14,7 @@ from backend.utils.logger import get_logger
 logger = get_logger(__name__)
 
 PeriodCloseCallback = Callable[[str, dict], Coroutine[Any, Any, None]]
+PeriodOpenCallback = Callable[[str, int], Coroutine[Any, Any, None]]
 
 
 def _period_start(timestamp_ms: int, duration_seconds: int) -> int:
@@ -71,9 +72,11 @@ class TimeframeAggregator:
     def __init__(
         self,
         delta_accumulator: DeltaAccumulator,
+        on_period_open: PeriodOpenCallback | None = None,
         on_period_close: PeriodCloseCallback | None = None,
     ) -> None:
         self._delta_acc = delta_accumulator
+        self._on_period_open = on_period_open
         self._on_period_close = on_period_close
 
         # Un buffer por timeframe
@@ -88,6 +91,10 @@ class TimeframeAggregator:
             callback: Coroutine function(timeframe, data) llamada al cerrar.
         """
         self._on_period_close = callback
+
+    def set_period_open_callback(self, callback: PeriodOpenCallback) -> None:
+        """Registra el callback que se llama al abrir un periodo."""
+        self._on_period_open = callback
 
     async def process_trade(self, trade: dict) -> None:
         """Procesa un trade y lo agrega a los buffers de cada timeframe.
@@ -105,12 +112,16 @@ class TimeframeAggregator:
             if buf.period_start_ms == 0:
                 # Primera inicialización
                 buf.reset(period_start)
+                if self._on_period_open:
+                    await self._on_period_open(tf, period_start)
 
             if period_start > buf.period_start_ms:
                 # Cambio de periodo: cerrar el actual
                 if buf.trades:
                     await self._close_period(buf)
                 buf.reset(period_start)
+                if self._on_period_open:
+                    await self._on_period_open(tf, period_start)
 
             buf.add_trade(trade)
 

@@ -7,11 +7,17 @@ export default function useAnalysis() {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState(null)
   const [lastGeneratedAt, setLastGeneratedAt] = useState(null)
+  // latestGeneratedAt: solo se actualiza cuando generateAnalysis tiene éxito
+  // (no al cargar desde historial) — usado para el badge "viendo historial"
+  const [latestGeneratedAt, setLatestGeneratedAt] = useState(null)
   const [userContext, setUserContext] = useState('')
+  const [history, setHistory] = useState([])
+  const [historyLoading, setHistoryLoading] = useState(false)
 
-  // Al montar: intentar cargar el último análisis si existe
+  // Al montar: cargar último análisis e historial
   useEffect(() => {
     fetchLastAnalysis()
+    fetchHistory()
   }, [])
 
   const fetchLastAnalysis = useCallback(async () => {
@@ -25,6 +31,37 @@ export default function useAnalysis() {
       // 404 = no hay análisis previo, es normal al inicio
     } catch {
       // Error de red — ignorar silenciosamente al montar
+    }
+  }, [])
+
+  const fetchHistory = useCallback(async () => {
+    setHistoryLoading(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/analysis/history`)
+      if (res.ok) {
+        const data = await res.json()
+        setHistory(data)
+      }
+    } catch {
+      // Silencioso
+    } finally {
+      setHistoryLoading(false)
+    }
+  }, [])
+
+  const loadHistoryItem = useCallback(async (index) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/analysis/history/${index}`)
+      if (res.ok) {
+        const data = await res.json()
+        setAnalysis(data)
+        setLastGeneratedAt(data.generated_at || null)
+        setError(null)
+      } else {
+        setError('Error cargando análisis del historial')
+      }
+    } catch {
+      setError('Error cargando análisis del historial')
     }
   }, [])
 
@@ -53,16 +90,18 @@ export default function useAnalysis() {
       const data = await res.json()
       setAnalysis(data)
       setLastGeneratedAt(data.generated_at || null)
+      // latestGeneratedAt solo se actualiza al generar (no al cargar historial)
+      setLatestGeneratedAt(data.generated_at || null)
+      // Refrescar historial tras generar
+      fetchHistory()
+      return true   // señal de éxito para el caller
     } catch (err) {
-      if (err.name === 'AbortError') {
-        setError('Tiempo de espera agotado. Intenta de nuevo.')
-      } else {
-        setError('Error de conexión con el backend')
-      }
+      setError('Error de conexión con el backend')
     } finally {
       setIsLoading(false)
     }
-  }, [userContext])
+    return false
+  }, [userContext, fetchHistory])
 
   const clearAnalysis = useCallback(() => {
     setAnalysis(null)
@@ -74,9 +113,14 @@ export default function useAnalysis() {
     isLoading,
     error,
     lastGeneratedAt,
+    latestGeneratedAt,
     userContext,
+    history,
+    historyLoading,
     generateAnalysis,
     setUserContext,
     clearAnalysis,
+    loadHistoryItem,
+    refreshHistory: fetchHistory,
   }
 }

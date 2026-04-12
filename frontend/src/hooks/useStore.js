@@ -70,6 +70,9 @@ const useStore = create((set) => ({
 
   // Estado de conexión
   connected: false,
+  connectedAt: 0,
+  lastHeartbeatAt: 0,
+  lastMarketDataAt: 0,
   lastUpdate: 0,
 
   // Actions
@@ -157,7 +160,22 @@ const useStore = create((set) => ({
       lastSignal: signal,
     })),
 
-  setConnected: (val) => set({ connected: val, lastUpdate: Date.now() }),
+  setConnected: (val) =>
+    set((state) => ({
+      connected: val,
+      connectedAt: val ? Date.now() : state.connectedAt,
+      lastHeartbeatAt: val ? 0 : state.lastHeartbeatAt,
+      lastMarketDataAt: val ? 0 : state.lastMarketDataAt,
+      lastUpdate: val ? Date.now() : state.lastUpdate,
+    })),
+
+  touchConnection: () => set({ lastUpdate: Date.now() }),
+
+  touchHeartbeat: (timestamp = Date.now()) =>
+    set({ lastHeartbeatAt: timestamp, lastUpdate: Date.now() }),
+
+  touchMarketData: (timestamp = Date.now()) =>
+    set({ lastMarketDataAt: timestamp, lastUpdate: Date.now() }),
 
   // Paso 7 — Generator (Zustand slice para WS progress)
   generatorProgress: null,
@@ -165,24 +183,46 @@ const useStore = create((set) => ({
 
   // loadSnapshot recibe datos ya normalizados desde useWebSocket.js
   loadSnapshot: (data) => {
-    const update = { connected: true, lastUpdate: Date.now() }
+    const now = Date.now()
+    const update = { connected: true, lastUpdate: now }
+    let hasMarketData = false
 
-    if (data.price) update.price = data.price
-    if (data.oi) update.oi = data.oi
-    if (data.dom) update.dom = data.dom
+    if (data.price) {
+      update.price = data.price
+      hasMarketData = true
+    }
+    if (data.oi) {
+      update.oi = data.oi
+      hasMarketData = true
+    }
+    if (data.dom) {
+      update.dom = data.dom
+      hasMarketData = true
+    }
     if (data.aggressiveOrders)
       update.aggressiveOrders = data.aggressiveOrders.slice(0, 200)
+    if (data.aggressiveOrders && data.aggressiveOrders.length > 0) hasMarketData = true
     if (data.liquidations)
       update.liquidations = data.liquidations.slice(0, 100)
+    if (data.liquidations && data.liquidations.length > 0) hasMarketData = true
     if (data.liquidationSummary) update.liquidationSummary = data.liquidationSummary
     if (data.liquidationSummaries) update.liquidationSummaries = data.liquidationSummaries
 
     if (data.indicators) {
       const snap = data.indicators
       const merged = { general: {}, orderflow: {}, depth: {} }
-      if (snap.general && Object.keys(snap.general).length > 0) merged.general = snap.general
-      if (snap.orderflow && Object.keys(snap.orderflow).length > 0) merged.orderflow = snap.orderflow
-      if (snap.depth && Object.keys(snap.depth).length > 0) merged.depth = snap.depth
+      if (snap.general && Object.keys(snap.general).length > 0) {
+        merged.general = snap.general
+        hasMarketData = true
+      }
+      if (snap.orderflow && Object.keys(snap.orderflow).length > 0) {
+        merged.orderflow = snap.orderflow
+        hasMarketData = true
+      }
+      if (snap.depth && Object.keys(snap.depth).length > 0) {
+        merged.depth = snap.depth
+        hasMarketData = true
+      }
       // Only set indicators if we have actual data
       if (Object.keys(merged.general).length > 0 || Object.keys(merged.orderflow).length > 0 || Object.keys(merged.depth).length > 0) {
         update.indicators = merged
@@ -194,11 +234,14 @@ const useStore = create((set) => ({
       for (const [tf, val] of Object.entries(data.metrics)) {
         if (update.metrics[tf] !== undefined) {
           update.metrics[tf] = { ...update.metrics[tf], ...val }
+          hasMarketData = true
         }
       }
     }
 
     if (data.signalEngine) update.signalEngine = data.signalEngine
+
+    if (hasMarketData) update.lastMarketDataAt = now
 
     set(update)
   },

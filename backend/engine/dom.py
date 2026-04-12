@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict
+from typing import Any
+import logging
 
 from backend.utils.logger import get_logger
 
@@ -38,6 +40,7 @@ class DOMProcessor:
         self._asks: dict[float, float] = {}   # price → qty
         self._last_snapshot: dict = {}
         self._current_price: float = 0.0
+        self._last_depth_timestamp: float = 0.0
 
         # Footprint: acumulación de trades agresivos por bucket de precio
         self._buys: dict[int, float] = defaultdict(float)   # bucket → qty bought
@@ -65,6 +68,23 @@ class DOMProcessor:
                 self._asks.pop(price, None)
             else:
                 self._asks[price] = qty
+
+    def apply_depth_update(self, depth_data: dict[str, Any]) -> None:
+        """Aplica un update depth sin construir la vista agrupada.
+
+        Mantiene el libro crudo siempre al día y pospone el cálculo caro de
+        buckets/footprint hasta que realmente haya que exponer el snapshot.
+        """
+        self.apply_diff(depth_data.get("bids", []), depth_data.get("asks", []))
+        self._last_depth_timestamp = float(depth_data.get("timestamp", 0) or 0.0)
+
+    def get_book_snapshot(self) -> dict:
+        """Devuelve una vista ligera del libro crudo para cálculos internos."""
+        return {
+            "bids": [[price, round(qty, 4)] for price, qty in self._bids.items() if qty > 0],
+            "asks": [[price, round(qty, 4)] for price, qty in self._asks.items() if qty > 0],
+            "timestamp": self._last_depth_timestamp,
+        }
 
     def process_trade(self, trade: dict) -> None:
         """Acumula un trade agresivo en el footprint por nivel de precio.
@@ -145,13 +165,13 @@ class DOMProcessor:
                 if b > 0 or s > 0:
                     footprint[key] = [b, s]  # [buys, sells]
 
-        # DEBUG: log footprint status
-        total_buys = sum(v[0] for v in footprint.values())
-        total_sells = sum(v[1] for v in footprint.values())
-        logger.debug(
-            "get_raw_levels: footprint entries=%d, total_buys=%.4f, total_sells=%.4f, range=[%.2f, %.2f]",
-            len(footprint), total_buys, total_sells, lo, hi
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            total_buys = sum(v[0] for v in footprint.values())
+            total_sells = sum(v[1] for v in footprint.values())
+            logger.debug(
+                "get_raw_levels: footprint entries=%d, total_buys=%.4f, total_sells=%.4f, range=[%.2f, %.2f]",
+                len(footprint), total_buys, total_sells, lo, hi
+            )
 
         bid_total = sum(v for _, v in raw_bids)
         ask_total = sum(v for _, v in raw_asks)
@@ -168,14 +188,21 @@ class DOMProcessor:
             "footprint_start": self._footprint_start,  # epoch seg del último reset
         }
 
-    async def process(self, depth_data: dict) -> dict:
-        """Aplica diff WS y actualiza el snapshot."""
-        self.apply_diff(depth_data["bids"], depth_data["asks"])
+    def build_snapshot(self) -> dict:
+        """Construye y cachea el snapshot completo del DOM."""
         result = self.get_raw_levels()
         if result:
-            result["timestamp"] = depth_data.get("timestamp", 0)
+            result["timestamp"] = self._last_depth_timestamp or result.get("timestamp", 0)
             self._last_snapshot = result
+            return self._last_snapshot
+
+        self._last_snapshot = {}
         return self._last_snapshot
+
+    async def process(self, depth_data: dict) -> dict:
+        """Aplica diff WS y actualiza el snapshot."""
+        self.apply_depth_update(depth_data)
+        return self.build_snapshot()
 
     @property
     def last_snapshot(self) -> dict:

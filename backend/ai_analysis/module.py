@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import pathlib
+from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +19,8 @@ if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
 
 logger = logging.getLogger(__name__)
+
+HISTORY_MAX = 10  # Máximo de análisis almacenados en memoria
 
 
 class AIAnalysisModule:
@@ -53,6 +58,7 @@ class AIAnalysisModule:
         self.response_parser = AnalysisResponseParser()
 
         self._last_analysis: dict | None = None
+        self._analysis_history: deque[dict] = deque(maxlen=HISTORY_MAX)
         self._analysis_in_progress: bool = False
         self._start_time: datetime = datetime.now(timezone.utc)
 
@@ -232,9 +238,38 @@ class AIAnalysisModule:
             raw_response = await self.claude_client.analyze(system_prompt, user_prompt)
             logger.info("Respuesta de Claude recibida (%d chars)", len(raw_response))
 
+            # Debug: volcar raw al disco para diagnóstico (no-blocking)
+            try:
+                _debug_dir = pathlib.Path("logs")
+                _debug_dir.mkdir(exist_ok=True)
+                _debug_file = _debug_dir / "ai_last_raw.txt"
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    None,
+                    lambda: _debug_file.write_text(raw_response, encoding="utf-8"),
+                )
+                logger.info("Raw volcado a logs/ai_last_raw.txt (%d chars)", len(raw_response))
+            except Exception as _e:
+                logger.warning("No se pudo volcar raw: %s", _e)
+
             # 5. Parsear respuesta (Fase 4: pasamos snapshot para evidence_blocks)
             parsed = self.response_parser.parse(raw_response, snapshot=snapshot)
             confidence_metadata = self._build_confidence_metadata(snapshot, dom_analysis)
+
+            # Debug: loguear qué secciones se parsearon y longitud de tweets
+            _secs = parsed.get("sections", {})
+            _twts = parsed.get("tweets", {})
+            logger.info(
+                "Secciones parseadas — step1:%d step2:%d step3:%d step4:%d step5:%d summary:%d",
+                len(_secs.get("step1", "")), len(_secs.get("step2", "")),
+                len(_secs.get("step3", "")), len(_secs.get("step4", "")),
+                len(_secs.get("step5", "")), len(_secs.get("summary", "")),
+            )
+            logger.info(
+                "Tweets parseados — a:%d b:%d c:%d d:%d",
+                len(_twts.get("a", "")), len(_twts.get("b", "")),
+                len(_twts.get("c", "")), len(_twts.get("d", "")),
+            )
 
             # 6. Enriquecer con metadata
             parsed["snapshot"] = snapshot
@@ -245,6 +280,7 @@ class AIAnalysisModule:
             parsed["generated_at"] = datetime.now(timezone.utc).isoformat()
 
             self._last_analysis = parsed
+            self._analysis_history.appendleft(parsed)
             return parsed
 
         finally:
@@ -253,6 +289,30 @@ class AIAnalysisModule:
     def get_last_analysis(self) -> dict | None:
         """Retorna el último análisis generado sin llamar a Claude."""
         return self._last_analysis
+
+    def get_analysis_history(self) -> list[dict]:
+        """Retorna el historial de análisis (máx HISTORY_MAX) del más reciente al más antiguo.
+
+        Cada entrada incluye todos los campos del análisis completo.
+        El snapshot de indicadores se excluye para reducir el tamaño de la respuesta.
+        """
+        result = []
+        for entry in self._analysis_history:
+            # Excluir snapshot (pesado) y dom_analysis del listado — se incluyen
+            # solo al cargar el análisis completo via /last o al generarlo.
+            slim = {k: v for k, v in entry.items() if k not in ("snapshot", "dom_analysis")}
+            result.append(slim)
+        return result
+
+    def get_full_history_item(self, index: int) -> dict | None:
+        """Retorna un análisis completo del historial (con snapshot) por índice.
+
+        El índice 0 es el más reciente. Retorna None si el índice está fuera de rango.
+        """
+        full = list(self._analysis_history)
+        if index < 0 or index >= len(full):
+            return None
+        return full[index]
 
     def is_analysis_in_progress(self) -> bool:
         """Retorna True si hay un análisis en curso."""

@@ -2,8 +2,14 @@ import { useEffect, useRef } from 'react'
 import useStore from './useStore'
 import useBacktestStore from './useBacktestStore'
 
-const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/api/ws'
+/* eslint-disable react-hooks/exhaustive-deps */
+
+const WS_PATH = '/api/ws'
 const RECONNECT_DELAY = 3000
+const CONNECT_TIMEOUT = 10000
+const HEARTBEAT_INTERVAL = 5000
+const DEAD_SOCKET_TIMEOUT = 180000
+const WATCHDOG_INTERVAL = 5000
 
 // ── Normalización backend → store ────────────────────────────────────────────
 // El backend usa nombres distintos a los del store. Mapeamos aquí.
@@ -90,39 +96,262 @@ function normalizeLiquidation(d) {
   }
 }
 
+function normalizeWsUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null
+
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+
+  try {
+    if (trimmed.startsWith('/')) {
+      if (typeof window === 'undefined') return null
+      const base = new URL(window.location.origin)
+      base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
+      base.pathname = trimmed
+      base.search = ''
+      base.hash = ''
+      return base.toString()
+    }
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      const url = new URL(trimmed)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      return url.toString()
+    }
+
+    if (!/^wss?:\/\//i.test(trimmed)) {
+      return new URL(`ws://${trimmed}`).toString()
+    }
+
+    return new URL(trimmed).toString()
+  } catch {
+    return null
+  }
+}
+
+function buildWsCandidates() {
+  const candidates = []
+  const envUrl = normalizeWsUrl(import.meta.env.VITE_WS_URL)
+  if (envUrl) candidates.push(envUrl)
+
+  if (typeof window !== 'undefined') {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const host = window.location.hostname || 'localhost'
+    const currentPort = window.location.port
+
+    if (currentPort !== '8000') {
+      candidates.push(`${protocol}//${host}:8000${WS_PATH}`)
+    }
+
+    candidates.push(`${protocol}//localhost:8000${WS_PATH}`)
+    candidates.push(`${protocol}//127.0.0.1:8000${WS_PATH}`)
+
+    // Same-origin proxy de Vite queda como fallback final.
+    if (currentPort === '5173' || currentPort === '4173') {
+      candidates.push(`${protocol}//${window.location.host}${WS_PATH}`)
+    }
+
+    candidates.push(`${protocol}//${window.location.host}${WS_PATH}`)
+  } else {
+    candidates.push('ws://localhost:8000/api/ws')
+    candidates.push('ws://127.0.0.1:8000/api/ws')
+  }
+
+  return [...new Set(candidates.filter(Boolean))]
+}
+
 // ── Hook ─────────────────────────────────────────────────────────────────────
 
 export default function useWebSocket() {
   const wsRef = useRef(null)
+  const wsCandidatesRef = useRef(buildWsCandidates())
   const reconnectTimer = useRef(null)
+  const connectTimeoutTimer = useRef(null)
+  const heartbeatTimer = useRef(null)
+  const watchdogTimer = useRef(null)
+  const socketIdRef = useRef(0)
+  const activeCandidateIndexRef = useRef(0)
+  const shouldReconnectRef = useRef(true)
 
-  const connect = () => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) return
+  const clearReconnectTimer = () => {
+    if (reconnectTimer.current) {
+      clearTimeout(reconnectTimer.current)
+      reconnectTimer.current = null
+    }
+  }
+
+  const clearConnectTimeout = () => {
+    if (connectTimeoutTimer.current) {
+      clearTimeout(connectTimeoutTimer.current)
+      connectTimeoutTimer.current = null
+    }
+  }
+
+  const clearHeartbeatTimer = () => {
+    if (heartbeatTimer.current) {
+      clearInterval(heartbeatTimer.current)
+      heartbeatTimer.current = null
+    }
+  }
+
+  const releaseSocket = (socket, { close = false, code = 1000, reason = 'cleanup' } = {}) => {
+    if (!socket) return
+
+    socket.onclose = null
+    socket.onerror = null
+    socket.onopen = null
+    socket.onmessage = null
+
+    if (!close) return
 
     try {
-      const ws = new WebSocket(WS_URL)
+      if (socket.readyState === WebSocket.CONNECTING) {
+        socket.addEventListener('open', () => {
+          try {
+            socket.close(code, reason)
+          } catch (err) {
+            console.warn('[WS] No se pudo cerrar socket diferido:', err)
+          }
+        }, { once: true })
+      } else if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CLOSING) {
+        socket.close(code, reason)
+      }
+    } catch (err) {
+      console.warn('[WS] No se pudo cerrar socket:', err)
+    }
+  }
+
+  const invalidateCurrentSocket = () => {
+    socketIdRef.current += 1
+    wsRef.current = null
+    clearConnectTimeout()
+    clearHeartbeatTimer()
+  }
+
+  const nextCandidateIndex = () => {
+    const total = wsCandidatesRef.current.length
+    if (!total) return 0
+    activeCandidateIndexRef.current = (activeCandidateIndexRef.current + 1) % total
+    return activeCandidateIndexRef.current
+  }
+
+  const scheduleReconnect = () => {
+    if (!shouldReconnectRef.current) return
+
+    clearReconnectTimer()
+
+    reconnectTimer.current = setTimeout(() => {
+      reconnectTimer.current = null
+      connect({ force: true })
+    }, RECONNECT_DELAY)
+  }
+
+  const failConnection = (reason, socket, socketId, error = null) => {
+    if (socketId !== socketIdRef.current) return
+
+    if (error) {
+      console.error(`[WS] ${reason}`, error)
+    } else {
+      console.warn(`[WS] ${reason}`)
+    }
+
+    invalidateCurrentSocket()
+    useStore.getState().setConnected(false)
+
+    nextCandidateIndex()
+
+    try {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.close(4001, reason)
+      } else if (socket && socket.readyState === WebSocket.CONNECTING) {
+        releaseSocket(socket, { close: true, code: 4001, reason })
+      }
+    } catch (err) {
+      console.warn('[WS] No se pudo cerrar socket defectuoso:', err)
+    }
+
+    scheduleReconnect(reason)
+  }
+
+  const connect = ({ force = false } = {}) => {
+    if (!shouldReconnectRef.current) return
+
+    const candidates = wsCandidatesRef.current
+    if (!candidates.length) {
+      console.error('[WS] No hay candidatos válidos para WebSocket')
+      return
+    }
+
+    const existing = wsRef.current
+    if (existing && existing.readyState !== WebSocket.CLOSED) {
+      if (existing.readyState === WebSocket.OPEN && !force) return
+
+      if (existing.readyState === WebSocket.CONNECTING && !force) return
+
+      invalidateCurrentSocket()
+      releaseSocket(existing, { close: true, reason: force ? 'superseded connection' : 'cleanup' })
+    }
+
+    clearReconnectTimer()
+
+    try {
+      const candidateIndex = activeCandidateIndexRef.current % candidates.length
+      const wsUrl = candidates[candidateIndex]
+      console.log(`[WS] Intentando candidato ${candidateIndex + 1}/${candidates.length}: ${wsUrl}`)
+      const ws = new WebSocket(wsUrl)
       wsRef.current = ws
+      const socketId = socketIdRef.current
+
+      clearConnectTimeout()
+      connectTimeoutTimer.current = setTimeout(() => {
+        if (wsRef.current === ws && ws.readyState === WebSocket.CONNECTING) {
+          failConnection('Timeout de conexión WebSocket', ws, socketId)
+        }
+      }, CONNECT_TIMEOUT)
 
       ws.onopen = () => {
-        console.log('[WS] Conectado a', WS_URL)
+        if (socketId !== socketIdRef.current) return
+
+        console.log('[WS] Conectado a', wsUrl)
+        clearConnectTimeout()
         useStore.getState().setConnected(true)
-        if (reconnectTimer.current) {
-          clearTimeout(reconnectTimer.current)
-          reconnectTimer.current = null
+        clearReconnectTimer()
+
+        const sendHeartbeat = () => {
+          if (socketId !== socketIdRef.current) return
+          if (ws.readyState !== WebSocket.OPEN) return
+
+          try {
+            ws.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }))
+          } catch (err) {
+            console.warn('[WS] No se pudo enviar heartbeat:', err)
+          }
         }
+
+        sendHeartbeat()
+        clearHeartbeatTimer()
+        heartbeatTimer.current = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL)
       }
 
       ws.onclose = () => {
+        if (socketId !== socketIdRef.current) return
+
         console.log('[WS] Desconectado, reconectando en 3s...')
+        invalidateCurrentSocket()
         useStore.getState().setConnected(false)
-        reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY)
+
+        if (shouldReconnectRef.current) {
+          scheduleReconnect('close')
+        }
       }
 
-      ws.onerror = () => {
-        console.error('[WS] Error de conexión a', WS_URL)
+      ws.onerror = (event) => {
+        failConnection('Error de conexión a WebSocket', ws, socketId, event)
       }
 
       ws.onmessage = (event) => {
+        if (socketId !== socketIdRef.current) return
+
         let msg
         try {
           msg = JSON.parse(event.data)
@@ -136,35 +365,47 @@ export default function useWebSocket() {
         if (!type || data === undefined) return
 
         const s = useStore.getState()
+        s.touchConnection()
 
         switch (type) {
+          case 'pong':
+            s.touchHeartbeat()
+            break
+
           case 'price':
+            s.touchMarketData()
             s.updatePrice(normalizePrice(data))
             break
 
           case 'delta_update': {
+            s.touchMarketData()
             const nd = normalizeDelta(data)
             s.updateMetrics(nd.timeframe, nd)
             break
           }
 
           case 'vwap_update':
+            s.touchMarketData()
             s.updateMetrics(data.timeframe, { vwap: data.vwap ?? 0 })
             break
 
           case 'oi_update':
+            s.touchMarketData()
             s.updateOI(normalizeOI(data))
             break
 
           case 'dom_update':
+            s.touchMarketData()
             s.updateDOM(data)
             break
 
           case 'trade':
+            s.touchMarketData()
             s.addAggressiveOrder(normalizeTrade(data))
             break
 
           case 'liquidation':
+            s.touchMarketData()
             s.addLiquidation(normalizeLiquidation(data))
             break
 
@@ -174,6 +415,7 @@ export default function useWebSocket() {
             console.log('[WS] indicator_update keys:', Object.keys(data),
               'general keys count:', data.general ? Object.keys(data.general).length : 0
             )
+            s.touchMarketData()
             if (data.general || data.orderflow || data.depth) {
               s.loadIndicators(data)  // loadIndicators now handles nested modules
             } else if (data.indicators) {
@@ -189,10 +431,12 @@ export default function useWebSocket() {
           case 'orderflow_cascade':
           case 'orderflow_sweep':
             // Store as alert in the store
+            s.touchMarketData()
             s.addOrderflowAlert({ type, data, timestamp: Date.now() })
             break
 
           case 'depth_alert':
+            s.touchMarketData()
             s.addDepthAlert({ type: data.alert_type, data, timestamp: Date.now() })
             break
 
@@ -280,18 +524,60 @@ export default function useWebSocket() {
       }
     } catch (err) {
       console.error('[WS] No se pudo conectar:', err)
-      reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY)
+      invalidateCurrentSocket()
+      useStore.getState().setConnected(false)
+      nextCandidateIndex()
+      scheduleReconnect('connect-failure')
     }
   }
 
   useEffect(() => {
+    watchdogTimer.current = setInterval(() => {
+      const ws = wsRef.current
+      const { connected, connectedAt, lastUpdate } = useStore.getState()
+
+      // Recovery loop: si estamos offline y no hay reconnect pendiente,
+      // reintentar activamente en vez de depender solo de onclose/onerror.
+      if (!connected) {
+        const isSocketInactive = !ws || ws.readyState === WebSocket.CLOSED
+        if (isSocketInactive && !reconnectTimer.current) {
+          connect({ force: true })
+        }
+        return
+      }
+
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+
+      const activityRef = lastUpdate || connectedAt
+      const inactivityAgeMs = activityRef ? Date.now() - activityRef : Number.POSITIVE_INFINITY
+
+      // Solo forzamos reconexión si el socket lleva demasiado tiempo sin
+      // cualquier actividad real. Un pong ausente por sí solo no basta.
+      if (inactivityAgeMs > DEAD_SOCKET_TIMEOUT) {
+        console.warn('[WS] Socket inactivo demasiado tiempo, forzando reconexión')
+        try {
+          ws.close(4000, 'dead socket watchdog')
+        } catch (err) {
+          console.warn('[WS] No se pudo cerrar WS por watchdog:', err)
+        }
+      }
+    }, WATCHDOG_INTERVAL)
+
+      return () => {
+        if (watchdogTimer.current) clearInterval(watchdogTimer.current)
+      }
+    }, [])
+
+  useEffect(() => {
     connect()
     return () => {
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
-      if (wsRef.current) {
-        wsRef.current.onclose = null
-        wsRef.current.close()
-      }
+      shouldReconnectRef.current = false
+      clearReconnectTimer()
+      clearConnectTimeout()
+      clearHeartbeatTimer()
+      if (watchdogTimer.current) clearInterval(watchdogTimer.current)
+      releaseSocket(wsRef.current, { close: true, code: 1000, reason: 'component unmounted' })
+      wsRef.current = null
     }
   }, [])
 }

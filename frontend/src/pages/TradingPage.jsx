@@ -12,6 +12,7 @@ import VolumeProfileTable from '../components/VolumeProfileTable'
 import NetPositionTable from '../components/NetPositionTable'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
+import FootprintLiveTable from '../components/FootprintLiveTable'
 import DeltaEnhancedTable from '../components/DeltaEnhancedTable'
 import CVDTable from '../components/CVDTable'
 import ImbalanceTable from '../components/ImbalanceTable'
@@ -109,6 +110,7 @@ export default function TradingPage() {
             <div id="panel-trades" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
             <div id="panel-levels" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
           </div>
+          <div id="panel-footprint-live" style={{ display: 'flex', minWidth: 0 }}><FootprintLiveTable /></div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
             <div id="panel-vwap" style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
             <div id="panel-vp" style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>

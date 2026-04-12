@@ -59,6 +59,75 @@ async def health() -> dict:
     }
 
 
+@router.get("/telemetry")
+async def get_runtime_telemetry(limit: int = Query(default=10, ge=1, le=50)) -> dict:
+    """Snapshot de telemetría runtime para profiling live."""
+    if not _app_state or not getattr(_app_state, "telemetry", None):
+        raise HTTPException(status_code=503, detail="Telemetría no disponible")
+
+    telemetry = _app_state.telemetry.snapshot(limit=limit)
+    queues = {}
+    for name, queue in (
+        ("critical_event", getattr(_app_state, "_critical_event_queue", None)),
+        ("critical_ui", getattr(_app_state, "_critical_ui_queue", None)),
+        ("discardable_ui", getattr(_app_state, "_discardable_ui_queue", None)),
+    ):
+        if queue is None:
+            continue
+        size = queue.qsize()
+        maxsize = queue.maxsize
+        queues[name] = {
+            "size": size,
+            "maxsize": maxsize,
+            "backlog_pct": round((size / maxsize) * 100, 1) if maxsize else 0.0,
+        }
+
+    runtime = {
+        "uptime_seconds": int(time.time() - _app_state.start_time),
+        "ws_clients": _app_state.ws_manager_server.client_count if _app_state.ws_manager_server else 0,
+        "frontend_broadcast_pressure_enabled": getattr(_app_state, "frontend_broadcast_pressure_enabled", True),
+        "depth_indicator_throttle_s": getattr(_app_state, "_depth_indicator_throttle_s", None),
+        "last_dom_broadcast_age_ms": round((time.monotonic() - getattr(_app_state, "_last_dom_broadcast", 0.0)) * 1000.0, 3)
+        if getattr(_app_state, "_last_dom_broadcast", 0.0)
+        else None,
+        "last_depth_indicator_age_ms": round((time.monotonic() - getattr(_app_state, "_last_depth_indicator_update", 0.0)) * 1000.0, 3)
+        if getattr(_app_state, "_last_depth_indicator_update", 0.0)
+        else None,
+        "queues": queues,
+    }
+
+    return {"runtime": runtime, "telemetry": telemetry}
+
+
+@router.get("/runtime/frontend-pressure")
+async def get_frontend_pressure_state() -> dict:
+    """Estado actual del switch de presión de broadcasts del frontend."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    return {
+        "frontend_broadcast_pressure_enabled": getattr(_app_state, "frontend_broadcast_pressure_enabled", True),
+        "ws_clients": _app_state.ws_manager_server.client_count if _app_state.ws_manager_server else 0,
+        "ws_runtime": _app_state.ws_manager_server.get_runtime_state() if _app_state.ws_manager_server else {},
+    }
+
+
+@router.post("/runtime/frontend-pressure")
+async def set_frontend_pressure_state(
+    enabled: bool = Query(..., description="Activa o suprime la presión de broadcasts al frontend"),
+) -> dict:
+    """Actualiza en caliente el switch de presión de broadcasts del frontend."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    _app_state.set_frontend_broadcast_pressure_enabled(enabled)
+    return {
+        "frontend_broadcast_pressure_enabled": _app_state.frontend_broadcast_pressure_enabled,
+        "ws_clients": _app_state.ws_manager_server.client_count if _app_state.ws_manager_server else 0,
+        "ws_runtime": _app_state.ws_manager_server.get_runtime_state() if _app_state.ws_manager_server else {},
+    }
+
+
 @router.get("/price")
 async def get_price() -> dict:
     """Retorna el precio actual, mark price, funding rate y próximo funding."""
