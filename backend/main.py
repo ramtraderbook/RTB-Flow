@@ -43,7 +43,9 @@ from backend.runtime_limits import (
 )
 from backend.storage.database import Database
 from backend.telemetry import RuntimeTelemetry
+from backend.utils.eventloop_monitor import EventLoopMonitor
 from backend.utils.logger import get_logger, configure_noisy_loggers
+from backend.utils.write_queue import WriteQueue
 
 logger = get_logger(__name__)
 
@@ -57,6 +59,13 @@ class AppState:
     def __init__(self) -> None:
         self.start_time: float = time.time()
         self.telemetry: RuntimeTelemetry = RuntimeTelemetry()
+        self.eventloop_monitor: EventLoopMonitor = EventLoopMonitor()
+        self.write_queue: WriteQueue = WriteQueue(
+            maxsize=settings.write_queue_maxsize,
+            stats_interval_s=settings.write_queue_stats_interval_s,
+        )
+        self._write_queue_worker_task: asyncio.Task[None] | None = None
+        self._write_queue_stats_task: asyncio.Task[None] | None = None
 
         # Componentes inicializados en lifespan
         self.db: Database | None = None
@@ -95,6 +104,7 @@ class AppState:
         self.funding_rate: float = 0.0
         self.next_funding_time: int = 0
         self.price_timestamp: int = 0
+        self.last_aggtrade_ts_ms: int | None = None
 
         # Throttle del DOM (enviar al frontend cada 500ms)
         self._last_dom_broadcast: float = 0.0
@@ -516,6 +526,10 @@ state = AppState()
 
 async def _on_trade(trade: dict) -> None:
     """Maneja cada trade del stream aggTrade."""
+    timestamp = trade.get("timestamp")
+    if timestamp is None:
+        timestamp = time.time() * 1000
+    state.last_aggtrade_ts_ms = int(timestamp)
     state.enqueue_critical_event("trade", trade)
 
 
@@ -541,10 +555,24 @@ async def _on_period_close(timeframe: str, data: dict) -> None:
         oi = state.oi_tracker.current
         data["oi"] = oi.get("oi", 0.0)
 
-    # Guardar en SQLite
+    # Guardar en SQLite (desacoplado con WriteQueue)
     if state.db:
-        with state._telemetry_span("runtime.period_close.db.insert_metrics", {"timeframe": timeframe}):
-            await state.db.insert_metrics(timeframe, data)
+        payload = dict(data)
+
+        async def _persist_metrics() -> None:
+            with state._telemetry_span("runtime.period_close.db.insert_metrics", {"timeframe": timeframe}):
+                await state.db.insert_metrics(timeframe, payload)
+
+        enqueued = False
+        if state.write_queue:
+            enqueued = state.write_queue.enqueue(
+                lambda: _persist_metrics(),
+                description=f"metrics_{timeframe}",
+                allow_drop=True,
+            )
+        if not enqueued:
+            logger.warning("WriteQueue llena para metrics %s — persistiendo sin cola", timeframe)
+            await _persist_metrics()
 
     # Módulo 3.0: notificar cierre de período
     if state.indicator_registry:
@@ -788,28 +816,44 @@ async def _on_signal(signal) -> None:
     })
 
     if state.db:
-        # Retry con backoff: 3 intentos. Delays entre reintentos: 1s y 3s.
-        # El primer intento es inmediato (sin sleep). Una señal perdida en DB
-        # es información de trading irrecuperable.
-        _max_retries = 3
-        _retry_delays = [1, 3]   # delays entre intento 1→2 y 2→3
-        for attempt in range(_max_retries):
-            try:
-                await state.db.insert_signal(signal)
-                break  # éxito
-            except Exception as exc:
-                if attempt < _max_retries - 1:
-                    delay = _retry_delays[attempt]
-                    logger.warning(
-                        "Error guardando señal en DB (intento %d/%d): %s — reintentando en %ds",
-                        attempt + 1, _max_retries, exc, delay,
-                    )
-                    await asyncio.sleep(delay)
-                else:
-                    logger.error(
-                        "Error guardando señal en DB: %d intentos fallidos — señal perdida: %s %s @ %.2f",
-                        _max_retries, signal.type.value, signal.strategy_name, signal.price,
-                    )
+        async def _persist_signal_history() -> None:
+            _max_retries = 3
+            _retry_delays = [1, 3]
+            for attempt in range(_max_retries):
+                try:
+                    await state.db.insert_signal(signal)
+                    break
+                except Exception as exc:
+                    if attempt < _max_retries - 1:
+                        delay = _retry_delays[attempt]
+                        logger.warning(
+                            "Error guardando señal en DB (intento %d/%d): %s — reintentando en %ds",
+                            attempt + 1,
+                            _max_retries,
+                            exc,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                    else:
+                        logger.error(
+                            "Error guardando señal en DB: %d intentos fallidos — señal perdida: %s %s @ %.2f",
+                            _max_retries,
+                            signal.type.value,
+                            signal.strategy_name,
+                            signal.price,
+                        )
+
+        scheduled = False
+        if state.write_queue:
+            scheduled = state.write_queue.enqueue(
+                lambda: _persist_signal_history(),
+                description="signal_history",
+                allow_drop=False,
+            )
+        if not scheduled:
+            if state.write_queue:
+                logger.warning("WriteQueue llena para historial de señales — persistiendo directo")
+            await _persist_signal_history()
 
 
 # ── Lifespan ───────────────────────────────────────────────────────────
@@ -882,7 +926,10 @@ async def lifespan(app: FastAPI):
 
     # 4. Paso 4 — Motor de señales
     import os
-    state.signal_engine = SignalEngine(state.indicator_registry)
+    state.signal_engine = SignalEngine(
+        state.indicator_registry,
+        write_queue=state.write_queue,
+    )
     strategies_dir = os.path.join(os.path.dirname(__file__), "signals", "strategies")
     state.signal_engine.load_strategies_from_dir(strategies_dir)
     state.signal_engine.register_signal_callback(_on_signal)
@@ -906,6 +953,7 @@ async def lifespan(app: FastAPI):
 
     # Telemetría runtime: probe de lag del event loop + ventanas rodantes
     state.telemetry.start()
+    await state.eventloop_monitor.start()
 
     # 5. WebSocket manager hacia Binance
     state.ws_manager = BinanceWSManager(
@@ -964,11 +1012,21 @@ async def lifespan(app: FastAPI):
         name="discardable-ui-worker",
     )
     state._ui_update_task = state._discardable_ui_task
+    state._write_queue_worker_task = asyncio.create_task(
+        state.write_queue.worker(),
+        name="write-queue-worker",
+    )
+    state._write_queue_stats_task = asyncio.create_task(
+        state.write_queue.stats_loop(),
+        name="write-queue-stats",
+    )
     tasks = [
         state._critical_event_task,
         state._critical_ui_task,
         state._discardable_ui_task,
         state.ws_manager.start(),
+        state._write_queue_worker_task,
+        state._write_queue_stats_task,
         state.oi_tracker.start_polling(),
         asyncio.create_task(_daily_reset_utc(), name="daily-reset"),
         asyncio.create_task(_periodic_delta_broadcast(), name="delta-broadcast"),
@@ -998,6 +1056,7 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*tasks, return_exceptions=True)
 
     # Detener telemetría runtime
+    await state.eventloop_monitor.stop()
     await state.telemetry.stop()
 
     # Detener DepthRecorder 30s/SQLite

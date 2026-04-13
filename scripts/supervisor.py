@@ -114,6 +114,7 @@ def _load_state() -> dict:
                 ts for ts in state.get("restart_timestamps", [])
                 if ts > window_start
             ]
+            state.setdefault("hot_path_degraded_count", 0)
             return state
         except Exception:
             pass
@@ -125,6 +126,7 @@ def _load_state() -> dict:
         "restart_count": 0,
         "last_restart": None,
         "restart_timestamps": [],
+        "hot_path_degraded_count": 0,
         "cooldown_count": 0,
         "in_cooldown": False,
         "cooldown_until": None,
@@ -229,6 +231,16 @@ def _kill_port(port: int) -> int | None:
     if pid:
         _kill_pid(pid)
     return pid
+
+
+def _record_successful_restart(state: dict) -> None:
+    """Actualiza el estado del supervisor tras un reinicio exitoso del backend."""
+    state["restart_count"] = state.get("restart_count", 0) + 1
+    timestamps = state.get("restart_timestamps", [])
+    timestamps = timestamps + [time.time()]
+    state["restart_timestamps"] = timestamps
+    state["last_restart"] = _now_iso()
+    _save_state(state)
 
 
 BACKEND_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB por archivo de log del backend
@@ -341,12 +353,12 @@ def _start_frontend() -> subprocess.Popen | None:
 def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S) -> bool:
     """Polling hasta que el backend responda en /health o se agote el tiempo.
 
-    Usa /health (200 = backend listo) en lugar de un endpoint de módulo
+    Usa /health/hot-path (200 = backend listo) en lugar de un endpoint de módulo
     específico para no confundir "recorder activo" con "backend levantado".
     """
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        if _get("/health") is not None:
+        if _get("/health/hot-path") is not None:
             return True
         time.sleep(2)
     return False
@@ -630,14 +642,28 @@ def _run_supervisor_loop() -> None:
 
     # ── Verificación / arranque inicial ──
     logger.info("Verificando estado inicial del backend...")
-    data = _get("/health")
-    if data is not None:
+    data = _get("/health/hot-path")
+    if data is not None and data.get("healthy", False):
         backend_pid = _get_pid_from_port(8000)
         if backend_pid:
             state["backend_pid"] = backend_pid
             _save_state(state)
         logger.info("Backend ya corriendo (PID %s) — no se necesita reinicio", state.get("backend_pid"))
         _ensure_recorder(state)
+    elif data is not None:
+        issues = data.get("issues") or ["sin detalles"]
+        logger.warning(
+            "Backend responde pero hot path está degradado al inicio — reiniciando (%s)",
+            "; ".join(issues),
+        )
+        if _restart_backend(state):
+            state["last_restart"] = _now_iso()
+            _save_state(state)
+            _ensure_recorder(state)
+        else:
+            logger.error(
+                "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
+            )
     else:
         logger.info("Backend no disponible — arrancando...")
         # El arranque inicial NO cuenta como restart para el cooldown:
@@ -672,33 +698,55 @@ def _run_supervisor_loop() -> None:
             logger.info("En cooldown — %d min restantes", int(remaining // 60))
             continue
 
-        # Health check — usa /health (200 = backend OK, cualquier otro = caído)
-        data = _get("/health")
+        # Health check — usa /health/hot-path (200 = backend OK, cualquier otro = caído)
+        data = _get("/health/hot-path")
         now = time.time()
 
         if data is not None:
-            # Backend OK — verificar recorder por separado
-            rec_data = _get("/recorder/depth-hf/status", timeout=3)
-            if not rec_data or not rec_data.get("running"):
-                logger.warning("HFRecorder detenido — reiniciando...")
-                _ensure_recorder(state)
+            healthy = data.get("healthy", False)
+            if healthy:
+                state["hot_path_degraded_count"] = 0
+                _save_state(state)
+                rec_data = _get("/recorder/depth-hf/status", timeout=3)
+                if not rec_data or not rec_data.get("running"):
+                    logger.warning("HFRecorder detenido — reiniciando...")
+                    _ensure_recorder(state)
 
-            # Log periódico de status
-            if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
-                _log_periodic_status(state)
-                last_status_log_ts = now
+                if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
+                    _log_periodic_status(state)
+                    last_status_log_ts = now
+            else:
+                issues = data.get("issues") or []
+                issue_summary = "; ".join(issues) if issues else "sin detalles"
+                degraded = state.get("hot_path_degraded_count", 0) + 1
+                state["hot_path_degraded_count"] = degraded
+                _save_state(state)
+                logger.warning(
+                    "Hot path degradado (%d/3) — %s",
+                    degraded,
+                    issue_summary,
+                )
+                if degraded >= 3:
+                    logger.warning("Hot path degradado 3 veces seguidas — reiniciando backend")
+                    state["hot_path_degraded_count"] = 0
+                    _save_state(state)
+                    if _restart_backend(state):
+                        _record_successful_restart(state)
+                        logger.info(
+                            "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
+                        )
+                        _ensure_recorder(state)
+                    else:
+                        logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
+                        _save_state(state)
+                continue
         else:
-            # Backend caído
             logger.warning("Health check falló — backend no disponible")
+            state["hot_path_degraded_count"] = 0
+            _save_state(state)
 
             if _restart_backend(state):
-                # Solo los reinicios EXITOSOS cuentan para el cooldown.
-                # Un reinicio fallido no es evidencia de inestabilidad del backend,
-                # sino de un problema en el arranque (config, puerto ocupado, etc.)
-                state["restart_count"] = state.get("restart_count", 0) + 1
-                state["restart_timestamps"] = state.get("restart_timestamps", []) + [time.time()]
-                state["last_restart"] = _now_iso()
-                _save_state(state)
+                _record_successful_restart(state)
                 logger.info(
                     "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                 )

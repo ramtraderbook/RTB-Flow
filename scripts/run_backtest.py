@@ -112,7 +112,7 @@ def show_data_info(data_dir: str, symbol: str) -> None:
     print(f"{'='*50}")
     for mode, info in ranges.items():
         if info["days"] > 0:
-            print(f"  {mode:10s} {info['from']} → {info['to']}  ({info['days']} días, {info['size_mb']:.1f} MB)")
+            print(f"  {mode:10s} {info['from']} -> {info['to']}  ({info['days']} dias, {info['size_mb']:.1f} MB)")
         else:
             print(f"  {mode:10s} Sin datos")
     print()

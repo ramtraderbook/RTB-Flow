@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     backend_port: int = 8000
     anthropic_api_key: str = ""
     frontend_broadcast_pressure_enabled: bool = True
+    write_queue_maxsize: int = 256
+    write_queue_stats_interval_s: float = 60.0
 
     @property
     def ws_url(self) -> str:

@@ -146,6 +146,19 @@ class RuntimeTelemetry:
             "top_stages": top_stages,
         }
 
+    def get_event_loop_stats(self) -> dict[str, Any]:
+        """Snapshot liviano del lag del event loop."""
+        values = [lag for _, lag in self._lag_samples]
+        current_lag_ms = round(values[-1], 3) if values else 0.0
+        max_lag_ms = round(max(values), 3) if values else 0.0
+        return {
+            "running": self.running,
+            "current_lag_ms": current_lag_ms,
+            "max_lag_ms": max_lag_ms,
+            "sample_count": len(values),
+            "interval_s": self.lag_interval_s,
+        }
+
     async def _lag_probe(self) -> None:
         """Probe continuo de lag del event loop."""
         loop = asyncio.get_running_loop()

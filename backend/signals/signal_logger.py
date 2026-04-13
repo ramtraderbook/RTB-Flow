@@ -9,6 +9,7 @@ from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from backend.signals.models import Signal
+    from backend.utils.write_queue import WriteQueue
 
 logger = get_logger("signals.signal_logger")
 
@@ -16,8 +17,9 @@ logger = get_logger("signals.signal_logger")
 class SignalLogger:
     """Log estructurado de señales a consola y archivo."""
 
-    def __init__(self, log_dir: str = "logs/signals") -> None:
+    def __init__(self, log_dir: str = "logs/signals", write_queue: WriteQueue | None = None) -> None:
         self.log_dir = log_dir
+        self._write_queue = write_queue
         os.makedirs(log_dir, exist_ok=True)
 
     def log_signal(self, signal: "Signal") -> None:
@@ -25,7 +27,7 @@ class SignalLogger:
         try:
             text = self._format_signal(signal)
             logger.info(text)
-            self._write_to_file(text, signal.timestamp)
+            self._schedule_file_write(text, signal.timestamp)
         except Exception as exc:
             logger.warning("Error al loguear señal: %s", exc)
 
@@ -85,6 +87,22 @@ class SignalLogger:
 
         lines.append("")
         return "\n".join(lines)
+
+    def _schedule_file_write(self, text: str, timestamp: float) -> None:
+        if self._write_queue:
+            def write_entry() -> None:
+                self._write_to_file(text, timestamp)
+
+            enqueued = self._write_queue.enqueue(
+                write_entry,
+                description="signal_log",
+                allow_drop=False,
+            )
+            if not enqueued:
+                logger.warning("WriteQueue llena para log de señal — escribiendo directo")
+                self._write_to_file(text, timestamp)
+            return
+        self._write_to_file(text, timestamp)
 
     def _write_to_file(self, text: str, timestamp: float) -> None:
         try:

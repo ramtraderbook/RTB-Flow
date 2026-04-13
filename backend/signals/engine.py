@@ -23,6 +23,7 @@ from backend.signals.strategy_loader import load_strategies
 from backend.signals.strategy_validator import validate_strategy
 from backend.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend.utils.logger import get_logger
+from backend.utils.write_queue import WriteQueue
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
@@ -47,11 +48,11 @@ class SignalEngine:
     AGNÓSTICO AL ORIGEN DE DATOS: funciona igual con datos live o backtest.
     """
 
-    def __init__(self, registry: "IndicatorRegistry") -> None:
+    def __init__(self, registry: "IndicatorRegistry", write_queue: WriteQueue | None = None) -> None:
         self.registry = registry
         self.strategies: Dict[str, Strategy] = {}
         self.market_mode_classifier = MarketModeClassifier(registry)
-        self.signal_logger = SignalLogger()
+        self.signal_logger = SignalLogger(write_queue=write_queue)
 
         self._backtest_mode: bool = False
         # ── Freshness Tracker ──────────────────────────────────────────
@@ -627,6 +628,7 @@ class SignalEngine:
         if self._db is None:
             return
         try:
+            # HOT_PATH_WRITE: asegurar persistencia de la posición abierta para crash recovery.
             await self._db.save_open_position(position)
         except Exception as exc:
             logger.error("Error persistiendo posición abierta en DB: %s", exc)

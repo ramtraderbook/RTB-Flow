@@ -59,6 +59,116 @@ async def health() -> dict:
     }
 
 
+@router.get("/health/hot-path")
+async def get_hot_path_health() -> dict:
+    """Reporte liviano del health del hot path (telemetría + fuentes críticas)."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    now_ms = int(time.time() * 1000)
+    event_loop_monitor = getattr(_app_state, "eventloop_monitor", None)
+    event_loop = event_loop_monitor.stats() if event_loop_monitor else {"running": False}
+    last_aggtrade_ts_ms = getattr(_app_state, "last_aggtrade_ts_ms", None)
+
+    aggtrade_age_ms: float | None = None
+    if last_aggtrade_ts_ms is not None:
+        aggtrade_age_ms = round(max(0.0, now_ms - last_aggtrade_ts_ms), 1)
+
+    signal_engine = _app_state.signal_engine
+    freshness = getattr(signal_engine, "freshness", None) if signal_engine else None
+
+    has_critical = False
+    critical_stale: list[str] = []
+    stale_sources: list[str] = []
+    freshness_report: dict[str, object] = {}
+    if freshness:
+        has_critical, critical_stale = freshness.has_critical_stale(now_ms)
+        stale_sources = freshness.get_stale_sources(now_ms)
+        freshness_report = freshness.get_health_report(now_ms)
+        aggtrade_age = freshness.get_age_seconds("aggTrade", now_ms)
+        if aggtrade_age is not None:
+            aggtrade_age_ms = round(aggtrade_age * 1000.0, 1)
+
+    broadcast_queue_stats = None
+    broadcast_queue = getattr(_app_state, "broadcast_queue", None)
+    if broadcast_queue:
+        queue_size, dropped, drop_rate = broadcast_queue.stats(reset=False)
+        broadcast_queue_stats = {
+            "queue_size": queue_size,
+            "dropped": dropped,
+            "drop_rate_pct": round(drop_rate, 2),
+        }
+
+    write_queue_stats = None
+    write_queue = getattr(_app_state, "write_queue", None)
+    if write_queue and hasattr(write_queue, "stats"):
+        queue_size, dropped, total_ops, drop_rate = write_queue.stats(reset=False)
+        write_queue_stats = {
+            "queue_size": queue_size,
+            "dropped": dropped,
+            "total_ops": total_ops,
+            "drop_rate_pct": round(drop_rate, 2),
+        }
+
+    ws_manager = _app_state.ws_manager
+    websocket_stats = None
+    if ws_manager:
+        stats = ws_manager.get_stats()
+        websocket_stats = {
+            "running": stats.get("running"),
+            "connected": stats.get("connected"),
+            "reconnect_delay_s": stats.get("reconnect_delay_s"),
+            "queue_maxsize": stats.get("queue_maxsize"),
+            "totals": stats.get("totals"),
+        }
+
+    issues: list[str] = []
+    if not event_loop.get("running", True):
+        issues.append("Event loop lag probe inactivo")
+    elif event_loop.get("current_lag_ms", 0.0) > 5000.0:
+        issues.append(f"Event loop lag: {event_loop['current_lag_ms']}ms")
+
+    if aggtrade_age_ms is not None and aggtrade_age_ms > 15000.0:
+        issues.append(f"aggTrade stale: {aggtrade_age_ms}ms")
+
+    if has_critical:
+        if critical_stale:
+            issues.append(f"Freshness crítica: {', '.join(critical_stale)}")
+        else:
+            issues.append("Freshness crítica sin fuentes listadas")
+
+    if websocket_stats and not websocket_stats.get("connected", False):
+        issues.append("Binance WebSocket desconectado")
+
+    if broadcast_queue_stats and broadcast_queue_stats["drop_rate_pct"] > 10.0:
+        issues.append(
+            f"BroadcastQueue drop rate: {broadcast_queue_stats['drop_rate_pct']}%"
+        )
+
+    if write_queue_stats and write_queue_stats["drop_rate_pct"] > 10.0:
+        issues.append(f"WriteQueue drop rate: {write_queue_stats['drop_rate_pct']}%")
+
+    healthy = len(issues) == 0
+
+    return {
+        "healthy": healthy,
+        "timestamp_ms": now_ms,
+        "eventloop": event_loop,
+        "aggtrade_age_ms": aggtrade_age_ms,
+        "last_aggtrade_ts_ms": last_aggtrade_ts_ms,
+        "freshness": {
+            "has_critical_stale": has_critical,
+            "critical_stale": critical_stale,
+            "stale_sources": stale_sources,
+            "report": freshness_report,
+        },
+        "broadcast_queue": broadcast_queue_stats,
+        "write_queue": write_queue_stats,
+        "websocket": websocket_stats,
+        "issues": issues,
+    }
+
+
 @router.get("/telemetry")
 async def get_runtime_telemetry(limit: int = Query(default=10, ge=1, le=50)) -> dict:
     """Snapshot de telemetría runtime para profiling live."""

@@ -30,6 +30,72 @@ BROADCAST_TIMEOUT = 3.5
 MAX_CONSECUTIVE_FAILURES = 6
 
 
+class BroadcastQueue:
+    """Buffer que desacopla la encolación de mensajes del envío a los clientes."""
+
+    def __init__(self, maxsize: int = 256) -> None:
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
+        self._total_dropped: int = 0
+        self._interval_dropped: int = 0
+        self._interval_enqueued: int = 0
+
+    def enqueue(self, message: dict[str, Any]) -> None:
+        """Inserta sin bloquear; si está llena, elimina el mensaje más antiguo."""
+        self._interval_enqueued += 1
+        while True:
+            try:
+                self._queue.put_nowait(message)
+                break
+            except asyncio.QueueFull:
+                self._drop_oldest()
+
+    def _drop_oldest(self) -> None:
+        try:
+            self._queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return
+        self._total_dropped += 1
+        self._interval_dropped += 1
+
+    def stats(self, *, reset: bool = True) -> tuple[int, int, float]:
+        """Retorna stats actuales (queue_size, dropped, drop_rate_pct)."""
+        queue_size = self._queue.qsize()
+        dropped = self._interval_dropped
+        enqueued = self._interval_enqueued
+        drop_rate_pct = (dropped / enqueued * 100.0) if enqueued else 0.0
+        if reset:
+            self._interval_dropped = 0
+            self._interval_enqueued = 0
+        return queue_size, dropped, drop_rate_pct
+
+    async def worker(self, manager: "ConnectionManager") -> None:
+        """Task que consume mensajes y los envía al ConnectionManager."""
+        try:
+            while True:
+                message = await self._queue.get()
+                try:
+                    await manager._broadcast_impl(message)
+                except Exception as exc:  # pragma: no cover - telemetry guard
+                    logger.warning("Error entregando mensaje de broadcast: %s", exc)
+        except asyncio.CancelledError:
+            raise
+
+    async def stats_loop(self) -> None:
+        """Loggea estado de la cola cada ~60 segundos (queue_size, dropped, drop_rate)."""
+        try:
+            while True:
+                await asyncio.sleep(60)
+                queue_size, dropped, drop_rate = self.stats()
+                logger.info(
+                    "BroadcastQueue stats: queue_size=%d, dropped=%d, drop_rate=%.2f%%",
+                    queue_size,
+                    dropped,
+                    drop_rate,
+                )
+        except asyncio.CancelledError:
+            return
+
+
 def sanitize_json_payload(obj: Any) -> Any:
     """Reemplaza NaN e Infinity por None para evitar errores en JSON.parse del frontend."""
     if isinstance(obj, float):
@@ -73,6 +139,7 @@ class ConnectionManager:
         self._state_provider: Any | None = None
         self._indicator_registry: Any | None = None
         self._telemetry: Any | None = None
+        self._broadcast_queue: BroadcastQueue | None = None
         # Mensajes de alta frecuencia que se coalescen al último valor
         self._coalesced_message_types: set[str] = {
             "price",
@@ -106,6 +173,10 @@ class ConnectionManager:
     def set_telemetry(self, telemetry: Any) -> None:
         """Registra la telemetría runtime para medir broadcasts y snapshots."""
         self._telemetry = telemetry
+
+    def set_broadcast_queue(self, queue: BroadcastQueue) -> None:
+        """Enlaza la cola de broadcast que alimenta el worker."""
+        self._broadcast_queue = queue
 
     def set_broadcast_pressure_enabled(self, enabled: bool) -> None:
         """Activa o suprime la presión de broadcasts hacia el frontend.
@@ -384,7 +455,9 @@ class ConnectionManager:
                 message = self._pending_coalesced.pop(message_type, None)
                 if message is None:
                     break
-                await self._broadcast_impl(message)
+                if self._broadcast_queue:
+                    self._broadcast_queue.enqueue(message)
+                await asyncio.sleep(0)
         finally:
             self._coalesced_tasks.pop(message_type, None)
 
@@ -394,7 +467,7 @@ class ConnectionManager:
         Este es el método principal que usan todos los helpers (send_price,
         send_trade, etc.). No es async — retorna inmediatamente.
         """
-        if not self._clients:
+        if not self._clients or not self._broadcast_queue:
             return
 
         if not self._broadcast_pressure_enabled:
@@ -417,14 +490,11 @@ class ConnectionManager:
                 return
             self._coalesced_tasks[message_type] = asyncio.create_task(
                 self._drain_coalesced_type(message_type),
-                name=f"ws-broadcast-{message_type}",
+                name=f"ws-coalesce-{message_type}",
             )
             return
 
-        asyncio.create_task(
-            self._broadcast_impl(message),
-            name="ws-broadcast",
-        )
+        self._broadcast_queue.enqueue(message)
 
     # ── Helpers de broadcast por tipo (NINGUNO es async, todos fire-and-forget) ──
 
