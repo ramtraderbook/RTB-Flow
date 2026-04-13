@@ -252,17 +252,21 @@ class ConnectionManager:
             return
 
         try:
+            if not self._state_provider:
+                return
+
+            snapshot: dict[str, Any] = {}
             # Esperar hasta 10s a que los indicadores estén populados
             for _ in range(20):
                 await asyncio.sleep(0.5)
                 if is_websocket_disconnected(websocket):
                     return
-                snapshot = self._state_provider.get_snapshot()
+                snapshot = await self._gather_state_snapshot()
                 general = snapshot.get("indicators", {}).get("general", {})
                 if general.get("price_high_daily", 0) or general.get("vwap_session", 0):
                     break
             else:
-                snapshot = self._state_provider.get_snapshot()
+                snapshot = await self._gather_state_snapshot()
 
             if is_websocket_disconnected(websocket):
                 return
@@ -301,6 +305,13 @@ class ConnectionManager:
             else:
                 logger.warning("Error al enviar snapshot inicial: %s", exc)
             self._remove_client(websocket)
+
+    async def _gather_state_snapshot(self) -> dict[str, Any]:
+        """Obtiene el snapshot global sin bloquear el loop principal."""
+        if not self._state_provider:
+            return {}
+        with self._telemetry_span("ws.snapshot.gather", {"clients": len(self._clients)}):
+            return await asyncio.to_thread(self._state_provider.get_snapshot)
 
     def disconnect(self, websocket: WebSocket) -> None:
         """Elimina un cliente desconectado del conjunto."""

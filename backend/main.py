@@ -727,7 +727,7 @@ async def _periodic_indicator_broadcast() -> None:
                 "runtime.periodic.indicator_broadcast.total",
                 {"clients": state.ws_manager_server.client_count},
             ):
-                snapshot = state.indicator_registry.get_snapshot()
+                snapshot = state.indicator_registry.get_frontend_snapshot()
                 general_count = len(snapshot.get("general", {}))
                 # Log diagnostics every 60s
                 now = asyncio.get_event_loop().time()
