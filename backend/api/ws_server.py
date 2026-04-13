@@ -81,6 +81,11 @@ class ConnectionManager:
             "oi_update",
             "dom_update",
             "indicator_update",
+            "orderflow_absorption",
+            "orderflow_squeeze",
+            "orderflow_cascade",
+            "orderflow_sweep",
+            "depth_alert",
             "signal_engine_status",
             "context_update",
             "data_health_alert",
@@ -209,7 +214,7 @@ class ConnectionManager:
 
             # Forzar indicator_update inmediato con indicadores completos
             if self._indicator_registry:
-                ind_snapshot = self._indicator_registry.get_snapshot()
+                ind_snapshot = self._indicator_registry.get_frontend_snapshot()
                 if ind_snapshot:
                     await asyncio.sleep(0.1)
                     await self._send_to_single(

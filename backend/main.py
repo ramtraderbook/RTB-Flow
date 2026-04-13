@@ -195,7 +195,7 @@ class AppState:
             "recent_liqs": self.liq_tracker.get_recent(limit=10),
             "liquidation_summary": self.liq_tracker.get_summary(),
             "liquidation_summaries": self.liq_tracker.get_all_summaries(),
-            "indicators": self.indicator_registry.get_snapshot() if self.indicator_registry else {},
+            "indicators": self.indicator_registry.get_frontend_snapshot() if self.indicator_registry else {},
             "signal_engine": self.signal_engine.get_status() if self.signal_engine else {},
             "binance_ws": self.ws_manager.get_stats() if self.ws_manager else {},
         }
@@ -437,7 +437,7 @@ class AppState:
             if message_type == "indicator_update":
                 if payload is None and self.indicator_registry:
                     with self._telemetry_span("runtime.ui_event.indicator_update.get_snapshot"):
-                        payload = await asyncio.to_thread(self.indicator_registry.get_snapshot)
+                        payload = await asyncio.to_thread(self.indicator_registry.get_frontend_snapshot)
                 if payload:
                     self.ws_manager_server.send_indicator_update(payload)
                 return
@@ -842,6 +842,7 @@ async def lifespan(app: FastAPI):
     general_module = GeneralModule(state.rest_client)
     general_module.set_database(state.db)  # persistencia Volume Profile en SQLite
     state.indicator_registry = IndicatorRegistry()
+    state.indicator_registry.set_telemetry(state.telemetry)
     state.indicator_registry.register_module(general_module)
     await state.indicator_registry.initialize_all()
 

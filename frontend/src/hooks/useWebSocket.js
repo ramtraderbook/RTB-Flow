@@ -10,6 +10,7 @@ const CONNECT_TIMEOUT = 10000
 const HEARTBEAT_INTERVAL = 5000
 const DEAD_SOCKET_TIMEOUT = 180000
 const WATCHDOG_INTERVAL = 5000
+const INDICATOR_FLUSH_INTERVAL = 150
 
 // ── Normalización backend → store ────────────────────────────────────────────
 // El backend usa nombres distintos a los del store. Mapeamos aquí.
@@ -169,6 +170,10 @@ export default function useWebSocket() {
   const connectTimeoutTimer = useRef(null)
   const heartbeatTimer = useRef(null)
   const watchdogTimer = useRef(null)
+  const tradeBufferRef = useRef([])
+  const tradeFlushTimerRef = useRef(null)
+  const indicatorBufferRef = useRef(null)
+  const indicatorFlushTimerRef = useRef(null)
   const socketIdRef = useRef(0)
   const activeCandidateIndexRef = useRef(0)
   const shouldReconnectRef = useRef(true)
@@ -192,6 +197,64 @@ export default function useWebSocket() {
       clearInterval(heartbeatTimer.current)
       heartbeatTimer.current = null
     }
+  }
+
+  const clearTradeFlushTimer = () => {
+    if (tradeFlushTimerRef.current) {
+      clearTimeout(tradeFlushTimerRef.current)
+      tradeFlushTimerRef.current = null
+    }
+  }
+
+  const clearIndicatorFlushTimer = () => {
+    if (indicatorFlushTimerRef.current) {
+      clearTimeout(indicatorFlushTimerRef.current)
+      indicatorFlushTimerRef.current = null
+    }
+  }
+
+  const flushAggressiveOrdersBuffer = () => {
+    clearTradeFlushTimer()
+    const buffered = tradeBufferRef.current
+    if (!buffered.length) return
+    tradeBufferRef.current = []
+    useStore.getState().addAggressiveOrdersBatch(buffered)
+  }
+
+  const scheduleAggressiveOrdersFlush = () => {
+    if (tradeFlushTimerRef.current) return
+    tradeFlushTimerRef.current = setTimeout(() => {
+      tradeFlushTimerRef.current = null
+      flushAggressiveOrdersBuffer()
+    }, 100)
+  }
+
+  const flushIndicatorBuffer = () => {
+    clearIndicatorFlushTimer()
+    const buffered = indicatorBufferRef.current
+    if (!buffered) return
+    indicatorBufferRef.current = null
+
+    const s = useStore.getState()
+    if (buffered.general || buffered.orderflow || buffered.depth) {
+      s.loadIndicators(buffered)
+      return
+    }
+
+    if (buffered.indicators) {
+      s.loadIndicators({ general: buffered.indicators })
+      return
+    }
+
+    s.updateIndicators({ general: buffered })
+  }
+
+  const scheduleIndicatorFlush = () => {
+    if (indicatorFlushTimerRef.current) return
+    indicatorFlushTimerRef.current = setTimeout(() => {
+      indicatorFlushTimerRef.current = null
+      flushIndicatorBuffer()
+    }, INDICATOR_FLUSH_INTERVAL)
   }
 
   const releaseSocket = (socket, { close = false, code = 1000, reason = 'cleanup' } = {}) => {
@@ -226,6 +289,8 @@ export default function useWebSocket() {
     wsRef.current = null
     clearConnectTimeout()
     clearHeartbeatTimer()
+    clearTradeFlushTimer()
+    clearIndicatorFlushTimer()
   }
 
   const nextCandidateIndex = () => {
@@ -248,6 +313,9 @@ export default function useWebSocket() {
 
   const failConnection = (reason, socket, socketId, error = null) => {
     if (socketId !== socketIdRef.current) return
+
+    flushAggressiveOrdersBuffer()
+    flushIndicatorBuffer()
 
     if (error) {
       console.error(`[WS] ${reason}`, error)
@@ -337,6 +405,8 @@ export default function useWebSocket() {
         if (socketId !== socketIdRef.current) return
 
         console.log('[WS] Desconectado, reconectando en 3s...')
+        flushAggressiveOrdersBuffer()
+        flushIndicatorBuffer()
         invalidateCurrentSocket()
         useStore.getState().setConnected(false)
 
@@ -401,7 +471,8 @@ export default function useWebSocket() {
 
           case 'trade':
             s.touchMarketData()
-            s.addAggressiveOrder(normalizeTrade(data))
+            tradeBufferRef.current.push(normalizeTrade(data))
+            scheduleAggressiveOrdersFlush()
             break
 
           case 'liquidation':
@@ -412,18 +483,9 @@ export default function useWebSocket() {
           case 'indicator_update':
             // data is { general: {...}, orderflow: {...}, depth: {...} }
             // or could be just { indicators: {...} }
-            console.log('[WS] indicator_update keys:', Object.keys(data),
-              'general keys count:', data.general ? Object.keys(data.general).length : 0
-            )
             s.touchMarketData()
-            if (data.general || data.orderflow || data.depth) {
-              s.loadIndicators(data)  // loadIndicators now handles nested modules
-            } else if (data.indicators) {
-              s.loadIndicators({ general: data.indicators })
-            } else {
-              // Legacy: flat dict → put in general
-              s.updateIndicators({ general: data })
-            }
+            indicatorBufferRef.current = data
+            scheduleIndicatorFlush()
             break
 
           case 'orderflow_absorption':
@@ -510,10 +572,6 @@ export default function useWebSocket() {
               }
             }
 
-            console.log('[WS] Snapshot indicators keys:', 
-              data.indicators ? Object.keys(data.indicators) : 'NONE',
-              'general keys count:', data.indicators?.general ? Object.keys(data.indicators.general).length : 0
-            )
             s.loadSnapshot(snap)
             break
           }
@@ -575,6 +633,10 @@ export default function useWebSocket() {
       clearReconnectTimer()
       clearConnectTimeout()
       clearHeartbeatTimer()
+      flushAggressiveOrdersBuffer()
+      flushIndicatorBuffer()
+      clearTradeFlushTimer()
+      clearIndicatorFlushTimer()
       if (watchdogTimer.current) clearInterval(watchdogTimer.current)
       releaseSocket(wsRef.current, { close: true, code: 1000, reason: 'component unmounted' })
       wsRef.current = null

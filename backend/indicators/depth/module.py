@@ -34,6 +34,7 @@ class DepthModule(BaseIndicatorModule):
         self._current_price: float = 0.0
         self._last_indicator_update: float = 0.0
         self._indicator_throttle: float = 0.5  # segundos
+        self._last_alert_emit_ms: dict[str, float] = {}
 
         # Core
         self.book_tracker = BookTracker()
@@ -196,71 +197,92 @@ class DepthModule(BaseIndicatorModule):
         # SAT ON BID
         ind = self.absorption_passive.get_indicators()
         if ind.get("sat_on_bid"):
-            asyncio.create_task(self._alert_callback({
-                "type": "depth_alert",
-                "data": {
+            price = ind.get("sat_on_bid_price")
+            self._emit_depth_alert(
+                key=f"SAT_ON_BID:{round(float(price or 0), 2)}",
+                data={
                     "alert_type": "SAT_ON_BID",
-                    "price": ind.get("sat_on_bid_price"),
+                    "price": price,
                     "volume_absorbed": ind.get("passive_absorption_volume_bid", 0),
-                }
-            }))
+                },
+                cooldown_ms=3_000,
+            )
 
         # SAT ON OFFER
         if ind.get("sat_on_offer"):
-            asyncio.create_task(self._alert_callback({
-                "type": "depth_alert",
-                "data": {
+            price = ind.get("sat_on_offer_price")
+            self._emit_depth_alert(
+                key=f"SAT_ON_OFFER:{round(float(price or 0), 2)}",
+                data={
                     "alert_type": "SAT_ON_OFFER",
-                    "price": ind.get("sat_on_offer_price"),
+                    "price": price,
                     "volume_absorbed": ind.get("passive_absorption_volume_ask", 0),
-                }
-            }))
+                },
+                cooldown_ms=3_000,
+            )
 
         # SPOOFING
         spoof = self.spoofing.get_indicators()
         if spoof.get("spoofing_detected"):
             last = spoof.get("spoofing_last")
             if last:
-                asyncio.create_task(self._alert_callback({
-                    "type": "depth_alert",
-                    "data": {"alert_type": "SPOOFING_DETECTED", **last}
-                }))
+                self._emit_depth_alert(
+                    key=f"SPOOFING:{last.get('side')}:{round(float(last.get('price', 0) or 0), 2)}",
+                    data={"alert_type": "SPOOFING_DETECTED", **last},
+                    cooldown_ms=5_000,
+                )
 
         # LAYERING DYNAMIC
         lay = self.layering.get_indicators()
         if lay.get("layering_dynamic_active"):
-            asyncio.create_task(self._alert_callback({
-                "type": "depth_alert",
-                "data": {
+            side = lay.get("layering_dynamic_side")
+            direction = lay.get("layering_dynamic_direction")
+            self._emit_depth_alert(
+                key=f"LAYERING_DYNAMIC:{side}:{direction}",
+                data={
                     "alert_type": "LAYERING_DYNAMIC",
-                    "side": lay.get("layering_dynamic_side"),
-                    "direction": lay.get("layering_dynamic_direction"),
+                    "side": side,
+                    "direction": direction,
                     "moves": lay.get("layering_dynamic_moves"),
-                }
-            }))
+                },
+                cooldown_ms=5_000,
+            )
 
         # FLIPPING
         flip = self.flipping.get_indicators()
         if flip.get("flipping_detected"):
             last = flip.get("flipping_last")
             if last:
-                asyncio.create_task(self._alert_callback({
-                    "type": "depth_alert",
-                    "data": {"alert_type": "FLIPPING", **last}
-                }))
+                self._emit_depth_alert(
+                    key=f"FLIPPING:{last.get('from_side')}:{last.get('to_side')}:{round(float(last.get('price', 0) or 0), 2)}",
+                    data={"alert_type": "FLIPPING", **last},
+                    cooldown_ms=5_000,
+                )
 
         # CHANNELING
         ltht = self.ltht.get_indicators()
         if ltht.get("channeling_active"):
-            asyncio.create_task(self._alert_callback({
-                "type": "depth_alert",
-                "data": {
+            high = ltht.get("channeling_high")
+            low = ltht.get("channeling_low")
+            self._emit_depth_alert(
+                key=f"CHANNELING_ACTIVE:{round(float(high or 0), 2)}:{round(float(low or 0), 2)}",
+                data={
                     "alert_type": "CHANNELING_ACTIVE",
-                    "high": ltht.get("channeling_high"),
-                    "low": ltht.get("channeling_low"),
+                    "high": high,
+                    "low": low,
                     "range": ltht.get("channeling_range"),
-                }
-            }))
+                },
+                cooldown_ms=10_000,
+            )
+
+    def _emit_depth_alert(self, key: str, data: dict[str, Any], cooldown_ms: int) -> None:
+        """Emite una alerta depth con cooldown por firma para evitar spam repetitivo."""
+        now_ms = time.monotonic() * 1000.0
+        last_emit = self._last_alert_emit_ms.get(key, 0.0)
+        if now_ms - last_emit < cooldown_ms:
+            return
+        self._last_alert_emit_ms[key] = now_ms
+        asyncio.create_task(self._alert_callback({"type": "depth_alert", "data": data}))
 
     async def _periodic_persistence_analysis(self) -> None:
         """Analiza muros persistentes cada 5 minutos y publica indicadores."""

@@ -95,6 +95,13 @@ const useStore = create((set) => ({
       aggressiveOrders: [order, ...state.aggressiveOrders].slice(0, 200),
     })),
 
+  addAggressiveOrdersBatch: (orders) => {
+    if (!Array.isArray(orders) || !orders.length) return
+    set((state) => ({
+      aggressiveOrders: [...orders.slice().reverse(), ...state.aggressiveOrders].slice(0, 200),
+    }))
+  },
+
   addLiquidation: (liq) =>
     set((state) => ({
       liquidations: [liq, ...state.liquidations].slice(0, 100),

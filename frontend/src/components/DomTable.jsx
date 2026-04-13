@@ -4,6 +4,7 @@ import useStore from '../hooks/useStore'
 // ── Presets de agrupación ──────────────────────────────────────────
 const GROUP_PRESETS = [10, 25, 50, 100, 250, 500, 1000]
 const DEFAULT_GROUP = 10  // Debe coincidir con DOM_BASE_GROUP del backend ($10)
+const DOM_RENDER_THROTTLE_MS = 750
 
 // ── Helpers ────────────────────────────────────────────────────────
 function formatQty(val) {
@@ -21,13 +22,6 @@ function formatElapsed(footprintStart, now) {
   const m = Math.floor((secs % 3600) / 60)
   if (h > 0) return `${h}h ${m}m`
   return `${m}m`
-}
-
-// Estilo común para celdas que evita desbordamiento
-const cellStyle = {
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
 }
 
 // Helper para barra de volumen (color gris neutro)
@@ -147,16 +141,70 @@ function fpCellBg(val, maxVal, isBuy) {
 
 // ── Componente ────────────────────────────────────────────────────
 export default function DomTable() {
-  const dom = useStore((s) => s.dom)
-  const currentPrice = useStore((s) => s.price.last)
+  const [domView, setDomView] = useState(() => {
+    const state = useStore.getState()
+    return {
+      dom: state.dom,
+      currentPrice: state.price.last,
+    }
+  })
   const scrollRef = useRef(null)
   const priceRowRef = useRef(null)
   const hasScrolled = useRef(false)
+  const pendingDomViewRef = useRef(null)
+  const domFlushTimerRef = useRef(null)
+  const lastDomFlushAtRef = useRef(0)
 
   const [groupSize, setGroupSize] = useState(DEFAULT_GROUP)
   const [customInput, setCustomInput] = useState('')
   const [showCustom, setShowCustom] = useState(false)
-  const [now, setNow] = useState(Math.floor(Date.now() / 1000))
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
+
+  const flushDomView = useCallback(() => {
+    if (domFlushTimerRef.current) {
+      clearTimeout(domFlushTimerRef.current)
+      domFlushTimerRef.current = null
+    }
+
+    const pending = pendingDomViewRef.current
+    if (!pending) return
+
+    pendingDomViewRef.current = null
+    lastDomFlushAtRef.current = Date.now()
+    setDomView(pending)
+  }, [])
+
+  useEffect(() => {
+    const unsubscribe = useStore.subscribe((state, prevState) => {
+      if (state.dom === prevState.dom && state.price.last === prevState.price.last) return
+
+      pendingDomViewRef.current = {
+        dom: state.dom,
+        currentPrice: state.price.last,
+      }
+
+      const elapsed = Date.now() - lastDomFlushAtRef.current
+      if (elapsed >= DOM_RENDER_THROTTLE_MS) {
+        flushDomView()
+        return
+      }
+
+      if (domFlushTimerRef.current) return
+
+      domFlushTimerRef.current = setTimeout(() => {
+        flushDomView()
+      }, DOM_RENDER_THROTTLE_MS - elapsed)
+    })
+
+    return () => {
+      unsubscribe()
+      if (domFlushTimerRef.current) {
+        clearTimeout(domFlushTimerRef.current)
+        domFlushTimerRef.current = null
+      }
+      pendingDomViewRef.current = null
+    }
+  }, [flushDomView])
 
   // Actualizar reloj cada 30s para elapsed time del footprint
   useEffect(() => {
@@ -164,15 +212,14 @@ export default function DomTable() {
     return () => clearInterval(id)
   }, [])
 
-  const rawBids = dom.bids || []
-  const rawAsks = dom.asks || []
-  const footprint = dom.footprint || {}
-  const hasData = rawBids.length > 0 || rawAsks.length > 0
+  const dom = domView.dom
+  const currentPrice = domView.currentPrice
+  const hasData = (dom.bids?.length || 0) > 0 || (dom.asks?.length || 0) > 0
 
   // Reagrupar en el frontend según el groupSize seleccionado
   const { askLevels, bidLevels } = useMemo(
-    () => groupRawLevels(rawBids, rawAsks, footprint, groupSize, currentPrice),
-    [rawBids, rawAsks, footprint, groupSize, currentPrice]
+    () => groupRawLevels(dom.bids || [], dom.asks || [], dom.footprint || {}, groupSize, currentPrice),
+    [dom, groupSize, currentPrice]
   )
 
   // Max quantities for bar scaling

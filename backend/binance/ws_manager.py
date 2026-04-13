@@ -375,7 +375,7 @@ class BinanceWSManager:
         """Evita spam de logs sin perder observabilidad."""
         now = time.perf_counter()
         last_logged = self._last_pressure_log_at[stream_name]
-        if dropped <= 5 or (now - last_logged) >= WS_BACKLOG_WARN_THROTTLE_SECONDS:
+        if dropped > 5 or (now - last_logged) >= WS_BACKLOG_WARN_THROTTLE_SECONDS:
             self._last_pressure_log_at[stream_name] = now
             return True
         return False

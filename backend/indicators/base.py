@@ -10,6 +10,28 @@ from typing import Any
 from backend.utils.logger import get_logger
 
 
+GENERAL_FRONTEND_EXCLUDE_PREFIXES = (
+    "ohlcv_",
+)
+
+GENERAL_FRONTEND_EXCLUDE_KEYS = {
+    "bar_stats_4h_history",
+}
+
+ORDERFLOW_FRONTEND_EXCLUDE_KEYS = {
+    "liq_recent_list",
+}
+
+DEPTH_FRONTEND_EXCLUDE_KEYS = {
+    "bid_walls",
+    "ask_walls",
+    "dom_levels",
+    "heatmap_data",
+    "persistent_bid_walls",
+    "persistent_ask_walls",
+}
+
+
 @dataclass
 class IndicatorValue:
     """Wrapper para un valor de indicador con metadata."""
@@ -59,11 +81,12 @@ class BaseIndicatorModule(ABC):
 
     def get_all_indicators(self) -> dict[str, IndicatorValue]:
         """Retorna todos los indicadores del módulo."""
-        return self._indicators.copy()
+        return dict(self._indicators)
 
     def get_all_values(self) -> dict[str, Any]:
         """Retorna dict {nombre: valor} de todos los indicadores."""
-        return {k: v.value for k, v in self._indicators.items()}
+        items = list(self._indicators.items())
+        return {k: v.value for k, v in items}
 
     @abstractmethod
     def get_metadata(self) -> dict[str, dict]:
@@ -100,6 +123,11 @@ class IndicatorRegistry:
     def __init__(self) -> None:
         self._modules: dict[str, BaseIndicatorModule] = {}
         self.logger = get_logger("indicators.registry")
+        self._telemetry: Any | None = None
+
+    def set_telemetry(self, telemetry: Any) -> None:
+        """Inyecta RuntimeTelemetry opcional para profiling fino."""
+        self._telemetry = telemetry
 
     def register_module(self, module: BaseIndicatorModule) -> None:
         """Registra un módulo de indicadores."""
@@ -127,9 +155,47 @@ class IndicatorRegistry:
         """Estado completo de todos los indicadores de todos los módulos."""
         return {name: mod.get_all_values() for name, mod in self._modules.items()}
 
+    def get_frontend_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Snapshot filtrado para frontend, excluyendo payloads pesados no usados por UI."""
+        snapshot = self.get_snapshot()
+
+        general = snapshot.get("general")
+        if general:
+            snapshot["general"] = {
+                key: value
+                for key, value in general.items()
+                if key not in GENERAL_FRONTEND_EXCLUDE_KEYS
+                and not key.startswith(GENERAL_FRONTEND_EXCLUDE_PREFIXES)
+            }
+
+        orderflow = snapshot.get("orderflow")
+        if orderflow:
+            snapshot["orderflow"] = {
+                key: value
+                for key, value in orderflow.items()
+                if key not in ORDERFLOW_FRONTEND_EXCLUDE_KEYS
+            }
+
+        depth = snapshot.get("depth")
+        if depth:
+            snapshot["depth"] = {
+                key: value
+                for key, value in depth.items()
+                if key not in DEPTH_FRONTEND_EXCLUDE_KEYS
+            }
+
+        return snapshot
+
     async def process_trade(self, trade: dict) -> None:
         for module in self._modules.values():
-            await module.process_trade(trade)
+            if self._telemetry:
+                await self._telemetry.measure_async(
+                    f"runtime.indicators.{module.module_name}.process_trade",
+                    module.process_trade(trade),
+                    metadata={"module": module.module_name},
+                )
+            else:
+                await module.process_trade(trade)
 
     async def process_depth(self, depth: dict) -> None:
         for module in self._modules.values():

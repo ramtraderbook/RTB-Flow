@@ -354,56 +354,24 @@ class GeneralModule(BaseIndicatorModule):
 
     async def process_trade(self, trade: dict) -> None:
         """Actualiza todos los sub-calculadores con el trade."""
-        # OHLCV
         ohlcv_data = self.ohlcv.update(trade)
-        for tf_data in ohlcv_data.values():
-            for name, value in tf_data.items():
-                self._set(name, value)
 
-        # Price Levels
         price_data = self.price_levels.update(trade["price"], trade["timestamp"])
-        for name, value in price_data.items():
-            self._set(name, value)
 
-        # Price Levels: tap y breakout (state machine activo entre updates)
         breakout_data = self.price_levels.get_breakout_indicators(trade["timestamp"])
-        for name, value in breakout_data.items():
-            self._set(name, value)
 
-        # VWAP sesión
         self.vwap.update_trade(trade)
-        for name, value in self.vwap.get_indicators().items():
-            self._set(name, value)
 
-        # VWAP multiperiodo (actualiza mensual por trade)
         self.vwap_multiperiod.update_with_trade(
             trade["price"], trade["quantity"], trade.get("timestamp", 0)
         )
-        for name, value in self.vwap_multiperiod.get_indicators().items():
-            self._set(name, value)
 
-        # Bar Stats
         bs_data = self.bar_stats.update_trade(trade)
-        for tf_data in bs_data.values():
-            for name, value in tf_data.items():
-                self._set(name, value)
-        self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
 
-        # Volume Analyzer & Trade Activity — actualizar barra en formación
-        for tf in TIMEFRAMES:
-            current_bar = self.bar_stats._current.get(tf)
-            if current_bar:
-                self.volume_analyzer.update_current(
-                    tf, current_bar.buy_volume, current_bar.sell_volume
-                )
-
-        # Volume Profile
         vp_result = self.volume_profile.update_trade(trade)
-        # Update trackers with latest price (for divergence calc)
         self.oi.update_price(trade["price"])
         self.net_positions.update_price(trade["price"])
 
-        # Persistencia VP (fire-and-forget, no bloquea el loop de trades)
         if self._db:
             self._schedule_vp_persist(vp_result)
 
@@ -411,6 +379,35 @@ class GeneralModule(BaseIndicatorModule):
         if now - self._last_trade_publish_monotonic < TRADE_PUBLISH_THROTTLE_S:
             return
         self._last_trade_publish_monotonic = now
+
+        for tf_data in ohlcv_data.values():
+            for name, value in tf_data.items():
+                self._set(name, value)
+
+        for name, value in price_data.items():
+            self._set(name, value)
+
+        for name, value in breakout_data.items():
+            self._set(name, value)
+
+        for name, value in self.vwap.get_indicators().items():
+            self._set(name, value)
+
+        for name, value in self.vwap_multiperiod.get_indicators().items():
+            self._set(name, value)
+
+        for tf_data in bs_data.values():
+            for name, value in tf_data.items():
+                self._set(name, value)
+        self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
+
+        for tf in TIMEFRAMES:
+            current_bar = self.bar_stats._current.get(tf)
+            if current_bar:
+                self.volume_analyzer.update_current(
+                    tf, current_bar.buy_volume, current_bar.sell_volume
+                )
+
         vp_data = self.volume_profile.get_indicators()
         for name, value in vp_data.items():
             self._set(name, value)
