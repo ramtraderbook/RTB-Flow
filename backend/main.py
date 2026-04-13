@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api import routes
-from backend.api.ws_server import ConnectionManager
+from backend.api.ws_server import BroadcastQueue, ConnectionManager
 from backend.binance.rest_client import BinanceRESTClient
 from backend.binance.ws_manager import BinanceWSManager
 from backend.config import settings, DOM_REST_INTERVAL
@@ -60,10 +60,13 @@ class AppState:
         self.start_time: float = time.time()
         self.telemetry: RuntimeTelemetry = RuntimeTelemetry()
         self.eventloop_monitor: EventLoopMonitor = EventLoopMonitor()
+        self.broadcast_queue: BroadcastQueue = BroadcastQueue()
         self.write_queue: WriteQueue = WriteQueue(
             maxsize=settings.write_queue_maxsize,
             stats_interval_s=settings.write_queue_stats_interval_s,
         )
+        self._broadcast_queue_worker_task: asyncio.Task[None] | None = None
+        self._broadcast_queue_stats_task: asyncio.Task[None] | None = None
         self._write_queue_worker_task: asyncio.Task[None] | None = None
         self._write_queue_stats_task: asyncio.Task[None] | None = None
 
@@ -949,6 +952,7 @@ async def lifespan(app: FastAPI):
     state.ws_manager_server.set_state_provider(state)
     state.ws_manager_server.set_indicator_registry(state.indicator_registry)
     state.ws_manager_server.set_telemetry(state.telemetry)
+    state.ws_manager_server.set_broadcast_queue(state.broadcast_queue)
     state.set_frontend_broadcast_pressure_enabled(settings.frontend_broadcast_pressure_enabled)
 
     # Telemetría runtime: probe de lag del event loop + ventanas rodantes
@@ -1016,6 +1020,14 @@ async def lifespan(app: FastAPI):
         state.write_queue.worker(),
         name="write-queue-worker",
     )
+    state._broadcast_queue_worker_task = asyncio.create_task(
+        state.broadcast_queue.worker(state.ws_manager_server),
+        name="broadcast-queue-worker",
+    )
+    state._broadcast_queue_stats_task = asyncio.create_task(
+        state.broadcast_queue.stats_loop(),
+        name="broadcast-queue-stats",
+    )
     state._write_queue_stats_task = asyncio.create_task(
         state.write_queue.stats_loop(),
         name="write-queue-stats",
@@ -1024,6 +1036,8 @@ async def lifespan(app: FastAPI):
         state._critical_event_task,
         state._critical_ui_task,
         state._discardable_ui_task,
+        state._broadcast_queue_worker_task,
+        state._broadcast_queue_stats_task,
         state.ws_manager.start(),
         state._write_queue_worker_task,
         state._write_queue_stats_task,

@@ -610,6 +610,9 @@ class AnalysisResponseParser:
                 raw,
                 flags=re.IGNORECASE,
             ).strip()
+            # Normalizar dobles espacios → espacio simple (Claude usa convención
+            # tipográfica antigua de 2 espacios tras punto)
+            raw = re.sub(r" {2,}", " ", raw)
             tweets[key] = raw
 
         return tweets

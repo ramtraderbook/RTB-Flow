@@ -20,7 +20,10 @@ class ClaudeAnalysisClient:
     """
 
     MODEL = "claude-sonnet-4-6"
-    MAX_TOKENS = 4096
+    MAX_TOKENS = 8000  # claude-sonnet-4-6 soporta hasta 8192 output tokens.
+    # 4096 era insuficiente — el análisis completo (5 pasos + tweets + resumen)
+    # consume ~5000-7000 tokens con datos ricos. Subir a 8000 asegura que
+    # Claude pueda completar siempre los 4 tweets y el resumen ejecutivo.
 
     def __init__(self) -> None:
         from backend.config import settings
@@ -70,6 +73,15 @@ class ClaudeAnalysisClient:
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_prompt}],
             )
+            stop_reason = response.stop_reason
+            if stop_reason == "max_tokens":
+                logger.warning(
+                    "Claude alcanzó el límite de tokens (%d). "
+                    "La respuesta está truncada — tweets y resumen pueden estar incompletos.",
+                    self.MAX_TOKENS,
+                )
+            else:
+                logger.info("Claude terminó normalmente (stop_reason=%s)", stop_reason)
             return response.content[0].text
 
         except anthropic.AuthenticationError as exc:

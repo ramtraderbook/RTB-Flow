@@ -56,19 +56,25 @@ AnalysisPromptBuilder v2    →  system_prompt (jerarquía 1D→4H→1H)
                                + price levels · volume stats · trade stats
          │
          ▼
-ClaudeAnalysisClient        →  claude-sonnet-4-6 · max_tokens=4096
+ClaudeAnalysisClient        →  claude-sonnet-4-6 · max_tokens=8000
+                               (stop_reason="max_tokens" loguea WARNING si se trunca)
          │
          ▼
 AnalysisResponseParser v2   →  secciones (step1..step5, summary)
-                               tweets {a, b, c, d}
+                               tweets {a, b, c, d}  ← texto plano, sin markdown, dobles espacios normalizados
                                executive {direction, entry, sl, sesgos, ...}
                                evidence_blocks[] (trazabilidad semi-automática)
          │
          ▼
-AIAnalysisModule._last_analysis  →  caché en memoria
+AIAnalysisModule             →  _last_analysis (caché del más reciente)
+                               _analysis_history: deque(maxlen=10)  ← últimos 10 análisis en memoria
+                                 • get_analysis_history() → lista slim (sin snapshot/dom)
+                                 • get_full_history_item(index) → análisis completo
          │
-         ├─→  POST /api/analysis/generate   →  AIAnalysisPanel.jsx
-         └─→  GET  /api/analysis/last       →  AIAnalysisPanel.jsx (restaurar último)
+         ├─→  POST /api/analysis/generate      →  AIAnalysisPanel.jsx
+         ├─→  GET  /api/analysis/last          →  AIAnalysisPanel.jsx (restaurar último)
+         ├─→  GET  /api/analysis/history       →  HistoryPanel (listado slim, máx 10)
+         └─→  GET  /api/analysis/history/{i}   →  HistoryPanel (análisis completo por índice)
 ```
 
 ---
@@ -77,9 +83,11 @@ AIAnalysisModule._last_analysis  →  caché en memoria
 
 | Método | Ruta | Descripción |
 |--------|------|-------------|
-| POST | `/api/analysis/generate` | Genera análisis completo (20-40s). Body: `{"user_context": ""}` |
+| POST | `/api/analysis/generate` | Genera análisis completo (25-45s). Body: `{"user_context": ""}` |
 | GET | `/api/analysis/last` | Último análisis en caché (sin llamar a Claude) |
 | GET | `/api/analysis/status` | `{in_progress, has_previous, generated_at}` |
+| GET | `/api/analysis/history` | Listado de los últimos 10 análisis (sin snapshot/dom) |
+| GET | `/api/analysis/history/{index}` | Análisis completo por índice (0 = más reciente, incluye snapshot) |
 | GET | `/api/analysis/snapshot` | Snapshot de datos + DOM + confidence_metadata (debug) |
 
 ---
@@ -113,47 +121,49 @@ AIAnalysisModule._last_analysis  →  caché en memoria
 - Imbalance 1H: ¿stacked en alguna dirección?
 - Liquidaciones 1H: ¿hay presión liquidatoria activa?
 
-### PASO 4 — ESTRUCTURA PASIVA (Depth 3.2 estable)
-- DOM: muros BID/ASK activos y sus magnitudes
-- Soporte/resistencia inmediata
-- OB Depth 1%/2%/5%: ¿hay desequilibrio significativo de liquidez?
-
 ### PASO 4 — PLAN DE ACCIÓN OPERATIVO
 
-Comienza SIEMPRE con una de estas dos frases:
+Comienza SIEMPRE con una de estas dos frases en **texto plano** (sin asteriscos):
 
-> 🔍 **Trade de alta probabilidad detectado:** [señal clave en una línea]
-> ⚠️ **Escenario de alta probabilidad:** [razón en una línea]
+```
+🔍 Trade de alta probabilidad detectado: [señal clave en una línea]
+⚠️ Escenario de alta probabilidad: [razón en una línea]
+```
 
-Luego desarrolla obligatoriamente:
+Luego desarrolla obligatoriamente estos 4 bullets:
 
-- **Dirección:** ¿largos, cortos o esperar? Respuesta directa.
+- **Dirección:** `LARGOS` / `CORTOS` / `ESPERAR` en mayúsculas, sin ambigüedad.
 - **Justificación convergente:** absorción, delta acumulado, CVD, imbalances stacked, muros DOM, VWAP, OI, net positions, price levels, macro. Solo los indicadores que confluyen.
 - **Contexto adicional** (si aplica): sesión de mercado activa, evento macro próximo, ETF flows, funding extremo.
-- **Condición de invalidación:** qué nivel de precio o señal específica invalida el escenario. Concreto.
+- **Condición de invalidación:** nivel de precio o señal concreta que invalida el escenario.
 
-> *Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas.*
+> *Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas. No usar lenguaje de scalping.*
 
 ### PASO 5 — TWEETS DE ANÁLISIS
 
-Genera **4 versiones** con estos encabezados exactos:
+**Formato obligatorio: TEXTO PLANO PURO** — sin `**`, sin `##`, sin `_`. Listo para copiar/pegar directo en Twitter/X o Telegram sin modificar.
 
-**📝 Versión A — Tweet Extendido 1** *(~500-700 caracteres)*
-Enfoque técnico-analítico. Niveles con probabilidad, no certeza. Emojis con criterio. Hashtags al final.
+Genera exactamente 4 versiones con estos encabezados en texto plano:
 
-**📝 Versión B — Tweet Extendido 2** *(~500-700 caracteres)*
-Misma información, diferente ángulo (educativo / narrativo / macro). Hashtags al final.
+**📝 Versión A — Tweet Extendido 1** *(500-700 caracteres)*
+Enfoque técnico-analítico. Niveles con probabilidad, no certeza. Emojis con criterio. Hashtags al final: `#BTC #Bitcoin #OrderFlow`
 
-**📝 Versión C — Tweet Estándar 1** *(~240-280 caracteres)*
-Síntesis del sesgo más importante + nivel clave + probabilidad. Impactante y directo.
+**📝 Versión B — Tweet Extendido 2** *(500-700 caracteres)*
+Misma información, ángulo diferente: educativo / narrativo / macro. Hashtags al final.
 
-**📝 Versión D — Tweet Estándar 2** *(~240-280 caracteres)*
+**📝 Versión C — Tweet Estándar 1** *(240-280 caracteres)*
+Síntesis del sesgo + nivel clave + probabilidad. Impactante y directo.
+
+**📝 Versión D — Tweet Estándar 2** *(240-280 caracteres)*
 Variante con diferente énfasis o estructura de frase.
 
-> ⚠️ **Regla:** Nunca presentes niveles como garantía. Usa lenguaje probabilístico: *"podría", "probabilidad de", "posible soporte en", "escenario probable", "si se sostiene", "en caso de ruptura"*.
+> ⚠️ **Regla absoluta:** Lenguaje probabilístico siempre: *"podría", "probabilidad de", "posible soporte en", "escenario probable", "si se sostiene", "en caso de ruptura"*. Voz de trader real, no de bot.
 
 ### RESUMEN EJECUTIVO
-Tabla estructurada: precio · sesgos CP/LP · escenario de alta probabilidad · entrada · SL · rango operativo · invalidación
+
+**Formato obligatorio: TEXTO PLANO PURO** — sin markdown. Solo texto, emojis y separadores `━━━`.
+
+Tabla estructurada: precio · sesgos CP/LP · escenario de alta probabilidad (dirección + justificación) · entrada · SL · rango operativo (mínimo/máximo) · invalidación.
 
 ---
 
@@ -304,14 +314,29 @@ Ramiro verifica directamente en el panel CVD
 
 - `ANTHROPIC_API_KEY` en `.env` — el módulo falla silenciosamente si no está; el backend sigue funcionando
 - Sin streaming — respuesta completa simplifica el parser
+- `MAX_TOKENS = 8000` — análisis completo consume ~5.000-7.000 tokens output; con 4096 Claude truncaba la respuesta antes de completar tweets y resumen ejecutivo
+- Si `stop_reason == "max_tokens"` → log WARNING para detectar truncamiento temprano
 - `_analysis_in_progress: bool` → HTTP 409 si se llama mientras ya está procesando
 - `system_uptime_hours` calibra la confianza de Claude: `< 2h` → advertencia explícita en prompt
-- `data_gaps[]` lista indicadores con valor `None` — Claude ajusta su análisis
+- `data_gaps[]` lista indicadores con valor `None` — usa `g.get("data_gaps") or []` para manejar `None` explícito
 - DOM umbral de muros: `3.0x` el promedio de qty (configurable en `DOMProcessor.__init__`)
-- Costo estimado: ~$0.06 USD por análisis (~5.000 tokens input + ~4.000 output)
-- Throttle frontend: botón deshabilitado 60s después de generar
-- Al montar `AIAnalysisPanel`: carga `GET /api/analysis/last` para restaurar el último análisis
+- Costo estimado: ~$0.08 USD por análisis (~5.000 tokens input + ~6.000 output)
+- Throttle frontend: botón deshabilitado 60s **solo si el análisis se generó exitosamente** (no en errores 409/500)
+- Al montar `AIAnalysisPanel`: carga `GET /api/analysis/last` e `GET /api/analysis/history` para restaurar estado
+- `latestGeneratedAt` ≠ `lastGeneratedAt`: el badge "viendo historial" compara contra `latestGeneratedAt` (solo se actualiza al generar, no al cargar del historial)
+- Raw de Claude volcado a `logs/ai_last_raw.txt` en cada análisis — útil para diagnosticar truncamiento o errores de parser
 - Los paneles de `TradingPage` tienen `id="panel-xxx"`; los chips navegan a `/#panel-xxx` y el scroll se hace en el div `col3Ref` (no en el window, que tiene `overflow: hidden`)
+
+### Historial en memoria
+
+`AIAnalysisModule` mantiene `_analysis_history: deque(maxlen=10)` con los últimos 10 análisis. El historial **no persiste** si el backend reinicia — es solo para la sesión activa. Cada entrada ocupa ~50-100KB (raw + secciones + evidencia).
+
+| Método | Descripción |
+|--------|-------------|
+| `get_analysis_history()` | Lista slim sin `snapshot`/`dom_analysis` para el listado del panel |
+| `get_full_history_item(index)` | Análisis completo por índice (0 = más reciente) |
+
+El `HistoryPanel` en el frontend muestra timestamp UTC, dirección (▲/▼/◆), nivel de confianza y señal de cada análisis. Al hacer click carga el análisis completo y regresa a la vista principal con un badge naranja si no es el más reciente.
 
 ### Por qué 1D + 4H + 1H (y no todos los TFs)
 
