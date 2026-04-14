@@ -12,6 +12,8 @@ const ACCUM_WINDOW = {
   '1D':  { label: '1m',  role: 'Macro/IA' },
 }
 
+const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
+
 function fmtBTC(val) {
   if (!val && val !== 0) return '—'
   const abs = Math.abs(val)
@@ -67,7 +69,7 @@ export default function CVDTable() {
   })
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', display: 'flex', flexDirection: 'column' }}>
+    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}>
       {/* Header */}
       <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
         <div className="flex items-center gap-2">
@@ -82,7 +84,7 @@ export default function CVDTable() {
       <div
         className="grid px-3 py-1 font-semibold"
         style={{
-          gridTemplateColumns: '50px 78px 68px 68px 90px 90px',
+          gridTemplateColumns: CVD_GRID_COLUMNS,
           borderBottom: '1px solid #1e293b',
           color: '#475569',
           fontSize: '10px',
@@ -98,7 +100,7 @@ export default function CVDTable() {
       </div>
 
       {/* Rows */}
-      <div style={{ flex: 1 }}>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
         {rows.map(({ tf, win, cvd, change, direction, divergence, divStrength, divBarsAgo }, i) => {
           const dir = directionBadge(direction)
           const div = divergenceBadge(divergence, divStrength)
@@ -113,7 +115,7 @@ export default function CVDTable() {
               <div
                 className="grid px-3 py-1 items-center"
                 style={{
-                  gridTemplateColumns: '50px 78px 68px 68px 90px 90px',
+                  gridTemplateColumns: CVD_GRID_COLUMNS,
                   backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                   borderBottom: '1px solid #0d1520',
                   fontSize: '11px',

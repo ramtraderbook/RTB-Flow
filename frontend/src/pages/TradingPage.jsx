@@ -74,7 +74,7 @@ export default function TradingPage() {
           height: '100%',
           overflow: 'hidden',
           display: 'grid',
-          gridTemplateColumns: '300px minmax(380px, 440px) 1fr',
+          gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) 1fr',
           gap: '8px',
           padding: '8px',
         }}
@@ -84,12 +84,22 @@ export default function TradingPage() {
           <AggressiveOrders />
         </div>
 
-        {/* Columna 2 — DOM (ancho fijo, no tan grande) */}
-        <div id="panel-dom" style={{ overflow: 'hidden', height: '100%' }}>
-          <DomTable />
+        {/* Columna 2 — DOM + OB Depth */}
+        <div style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
+            <DomTable />
+          </div>
+          <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
+            <OBDepthTable />
+          </div>
         </div>
 
-        {/* Columna 3 — Resto de indicadores */}
+        {/* Columna 3 — Footprint Live */}
+        <div id="panel-footprint-live" style={{ overflow: 'hidden', height: '100%' }}>
+          <FootprintLiveTable />
+        </div>
+
+        {/* Columna 4 — Resto de indicadores */}
         <div
           ref={col3Ref}
           style={{
@@ -110,35 +120,39 @@ export default function TradingPage() {
             <div id="panel-trades" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
             <div id="panel-levels" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
           </div>
-          <div id="panel-footprint-live" style={{ display: 'flex', minWidth: 0 }}><FootprintLiveTable /></div>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
             <div id="panel-vwap" style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
             <div id="panel-vp" style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <div id="panel-oi" style={{ flex: 1 }}><OITable /></div>
-            <div id="panel-netpos" style={{ flex: 1 }}><NetPositionTable /></div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
+            <div id="panel-oi" style={{ minWidth: 0 }}><OITable /></div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 }}>
+              <div id="panel-netpos" style={{ minWidth: 0 }}><NetPositionTable /></div>
+              <div id="panel-raw-liq" style={{ minWidth: 0 }}><LiquidationsTable /></div>
+            </div>
           </div>
 
           {/* ── Delta + CVD lado a lado ── */}
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
-            <div id="panel-delta" style={{ flex: 1, display: 'flex', minWidth: 0 }}><DeltaEnhancedTable /></div>
-            <div id="panel-cvd" style={{ flex: 1, display: 'flex', minWidth: 0 }}><CVDTable /></div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
+            <div id="panel-delta" style={{ display: 'flex', minWidth: 0, height: '100%' }}><DeltaEnhancedTable /></div>
+            <div id="panel-cvd" style={{ display: 'flex', minWidth: 0, height: '100%' }}><CVDTable /></div>
           </div>
 
-          {/* ── Imbalance ── */}
-          <div id="panel-imbalance"><ImbalanceTable /></div>
+          {/* ── Imbalance + Absorción ── */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+            <div id="panel-imbalance" style={{ minWidth: 0 }}><ImbalanceTable /></div>
+            <div id="panel-absorption" style={{ minWidth: 0 }}><AbsorptionTable /></div>
+          </div>
 
           {/* ── Módulo 3.1 — Order Flow ── */}
-          <div id="panel-absorption"><AbsorptionTable /></div>
-          <LiquidationsTable /> {/* raw forceOrder tape */}
           <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
-          <div id="panel-trapped"><TrappedTradersTable /></div>
-          <div id="panel-sweeps"><SweepTable /></div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+            <div id="panel-trapped" style={{ minWidth: 0 }}><TrappedTradersTable /></div>
+            <div id="panel-sweeps" style={{ minWidth: 0 }}><SweepTable /></div>
+          </div>
 
           {/* ── Módulo 3.2 — Profundidad ── */}
           <DepthAlertsPanel />
-          <div id="panel-obdepth"><OBDepthTable /></div>
           <DepthSignalsPanel />
         </div>
       </div>
@@ -146,7 +160,7 @@ export default function TradingPage() {
       <style>{`
         @media (max-width: 1400px) {
           .responsive-grid {
-            grid-template-columns: 260px 1fr 1fr !important;
+            grid-template-columns: 260px minmax(340px, 1fr) minmax(300px, 380px) 1fr !important;
           }
         }
         @media (max-width: 1200px) {

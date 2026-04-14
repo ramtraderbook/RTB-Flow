@@ -14,6 +14,7 @@ const ACCUM_WINDOW = {
 
 // Colores por timeframe para la badge — definidos en utils/colors.js
 const ROLE_COLORS = TF_ROLE_COLORS
+const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1fr) minmax(96px, 1.15fr) minmax(64px, 0.9fr) minmax(64px, 0.9fr) minmax(88px, 1fr)'
 
 function fmtBTC(val) {
   if (val === null || val === undefined) return '—'
@@ -96,7 +97,7 @@ export default function DeltaEnhancedTable() {
   return (
     <div
       className="rounded"
-      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}
+      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}
     >
       {/* Header */}
       <div
@@ -118,7 +119,7 @@ export default function DeltaEnhancedTable() {
       <div
         className="grid px-3 py-1 font-semibold"
         style={{
-          gridTemplateColumns: '50px 68px 68px 88px 68px 72px 65px',
+          gridTemplateColumns: DELTA_GRID_COLUMNS,
           borderBottom: '1px solid #1e293b',
           color: '#475569',
           fontSize: '10px',
@@ -135,6 +136,7 @@ export default function DeltaEnhancedTable() {
       </div>
 
       {/* Filas */}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
       {rows.map(({ tf, win, delta, deltaCur, accum, accumN, ratio24, strength, dominance, buyVol, sellVol }, i) => {
         const dom = domBadge(dominance)
         const role = ROLE_COLORS[win.role]
@@ -146,7 +148,7 @@ export default function DeltaEnhancedTable() {
             <div
               className="grid px-3 py-1 items-center"
               style={{
-                gridTemplateColumns: '50px 68px 68px 88px 68px 72px 65px',
+                gridTemplateColumns: DELTA_GRID_COLUMNS,
                 backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                 borderBottom: '1px solid #0d1520',
                 fontSize: '11px',
@@ -276,6 +278,7 @@ export default function DeltaEnhancedTable() {
           </div>
         )
       })}
+      </div>
 
       {/* Footer: leyenda */}
       <div

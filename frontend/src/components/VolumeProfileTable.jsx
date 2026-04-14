@@ -42,6 +42,8 @@ const KLINE_TFS = [
   { key: '1Y',  label: '1Y (Anual)' },
 ]
 
+const VP_GRID_COLUMNS = 'minmax(112px, 1.15fr) minmax(78px, 1fr) minmax(78px, 1fr) minmax(78px, 1fr) minmax(86px, 0.95fr) minmax(86px, 0.95fr) minmax(86px, 0.95fr)'
+
 /* --- Tap keys por timeframe --- */
 const TAP_KEYS = {
   vpoc: (tf) => `vpoc_${tf}_tap`,
@@ -118,7 +120,7 @@ export default function VolumeProfileTable() {
         key={key}
         className="grid py-1.5 px-3 items-center"
         style={{
-          gridTemplateColumns: '100px 1fr 1fr 1fr 90px 90px 90px',
+          gridTemplateColumns: VP_GRID_COLUMNS,
           borderBottom: `1px solid ${C.borderDark}`,
         }}
       >
@@ -134,7 +136,7 @@ export default function VolumeProfileTable() {
   }
 
   return (
-    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', display: 'flex', flexDirection: 'column' }}>
+    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}>
       <style>{tapStyle}</style>
 
       {/* Header */}
@@ -149,7 +151,7 @@ export default function VolumeProfileTable() {
         <div
           className="grid px-3 py-1 tracking-widest"
           style={{
-            gridTemplateColumns: '100px 1fr 1fr 1fr 90px 90px 90px',
+            gridTemplateColumns: VP_GRID_COLUMNS,
             borderBottom: `1px solid ${C.border}`,
             color: C.muted,
             fontSize: '9px',

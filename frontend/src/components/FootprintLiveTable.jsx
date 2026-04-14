@@ -24,6 +24,79 @@ const FOOTPRINT_TFS = [
   { tf: '1D', role: 'Macro/IA' },
 ]
 
+const FOOTPRINT_VISUAL_GROUP_BY_TF = {
+  '1h': 10,
+  '4h': 100,
+  '1D': 250,
+}
+
+function regroupFootprintProfile(profile, visualGroup) {
+  if (!Array.isArray(profile) || profile.length === 0) {
+    return {
+      profile: [],
+      levels: 0,
+      vpoc: 0,
+      pocDelta: 0,
+      maxShare: 1,
+    }
+  }
+
+  const grouped = new Map()
+
+  for (const row of profile) {
+    const price = Number(row.price || 0)
+    const bucket = Math.floor(price / visualGroup) * visualGroup
+    const current = grouped.get(bucket) || {
+      price: bucket,
+      buy_vol: 0,
+      sell_vol: 0,
+      total_vol: 0,
+      trade_count: 0,
+    }
+
+    current.buy_vol += Number(row.buy_vol || 0)
+    current.sell_vol += Number(row.sell_vol || 0)
+    current.total_vol += Number(row.total_vol || 0)
+    current.trade_count += Number(row.trade_count || 0)
+
+    grouped.set(bucket, current)
+  }
+
+  const groupedProfile = Array.from(grouped.values())
+    .sort((a, b) => a.price - b.price)
+
+  const totalVol = groupedProfile.reduce((sum, row) => sum + row.total_vol, 0)
+  const vpocRow = groupedProfile.reduce((best, row) => {
+    if (!best || row.total_vol > best.total_vol) return row
+    return best
+  }, null)
+
+  const enriched = groupedProfile.map((row) => {
+    const delta = row.buy_vol - row.sell_vol
+    const sharePct = totalVol > 0 ? (row.total_vol / totalVol) * 100 : 0
+    const buyPct = row.total_vol > 0 ? (row.buy_vol / row.total_vol) * 100 : 0
+    const sellPct = row.total_vol > 0 ? (row.sell_vol / row.total_vol) * 100 : 0
+    return {
+      ...row,
+      delta,
+      share_pct: sharePct,
+      buy_pct: buyPct,
+      sell_pct: sellPct,
+      is_vpoc: vpocRow ? row.price === vpocRow.price : false,
+    }
+  })
+
+  const maxShare = enriched.reduce((max, row) => Math.max(max, row.share_pct || 0), 0) || 1
+
+  return {
+    profile: enriched,
+    levels: enriched.length,
+    vpoc: vpocRow?.price || 0,
+    pocDelta: vpocRow ? (vpocRow.buy_vol - vpocRow.sell_vol) : 0,
+    maxShare,
+  }
+}
+
 function formatDuration(seconds) {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—'
   const total = Math.max(0, Math.round(seconds))
@@ -97,13 +170,10 @@ export default function FootprintLiveTable() {
 
   const state = useMemo(() => {
     const module = orderflow || EMPTY_OBJECT
-    const profile = module[`footprint_live_profile_${safeActiveTf}`] || []
-    const totalBuy = module[`footprint_live_total_buy_${safeActiveTf}`] ?? profile.reduce((sum, row) => sum + (row.buy_vol || 0), 0)
-    const totalSell = module[`footprint_live_total_sell_${safeActiveTf}`] ?? profile.reduce((sum, row) => sum + (row.sell_vol || 0), 0)
-    const totalVol = module[`footprint_live_total_vol_${safeActiveTf}`] ?? profile.reduce((sum, row) => sum + (row.total_vol || 0), 0)
-    const levels = module[`footprint_live_levels_${safeActiveTf}`] ?? profile.length
-    const vpoc = module[`footprint_live_vpoc_${safeActiveTf}`] || 0
-    const pocDelta = module[`footprint_live_poc_delta_${safeActiveTf}`] || 0
+    const rawProfile = module[`footprint_live_profile_${safeActiveTf}`] || []
+    const totalBuy = module[`footprint_live_total_buy_${safeActiveTf}`] ?? rawProfile.reduce((sum, row) => sum + (row.buy_vol || 0), 0)
+    const totalSell = module[`footprint_live_total_sell_${safeActiveTf}`] ?? rawProfile.reduce((sum, row) => sum + (row.sell_vol || 0), 0)
+    const totalVol = module[`footprint_live_total_vol_${safeActiveTf}`] ?? rawProfile.reduce((sum, row) => sum + (row.total_vol || 0), 0)
     const progress = module[`footprint_live_progress_pct_${safeActiveTf}`] ?? 0
     const remaining = module[`footprint_live_remaining_s_${safeActiveTf}`] ?? 0
     const elapsed = module[`footprint_live_elapsed_s_${safeActiveTf}`] ?? 0
@@ -111,17 +181,17 @@ export default function FootprintLiveTable() {
     const endTs = module[`footprint_live_end_ts_${safeActiveTf}`] || null
     const stateLabel = module[`footprint_live_state_${safeActiveTf}`] || 'AWAITING_TRADES'
     const lastTradeTs = module[`footprint_live_last_trade_ts_${safeActiveTf}`] || null
-
-    const maxShare = profile.reduce((max, row) => Math.max(max, row.share_pct || 0), 0)
+    const visualGroup = FOOTPRINT_VISUAL_GROUP_BY_TF[safeActiveTf] || 10
+    const visual = regroupFootprintProfile(rawProfile, visualGroup)
 
     return {
-      profile,
+      profile: visual.profile,
       totalBuy,
       totalSell,
       totalVol,
-      levels,
-      vpoc,
-      pocDelta,
+      levels: visual.levels,
+      vpoc: visual.vpoc,
+      pocDelta: visual.pocDelta,
       progress,
       remaining,
       elapsed,
@@ -129,7 +199,8 @@ export default function FootprintLiveTable() {
       endTs,
       stateLabel,
       lastTradeTs,
-      maxShare: maxShare || 1,
+      maxShare: visual.maxShare,
+      visualGroup,
     }
   }, [safeActiveTf, orderflow])
 
@@ -175,7 +246,7 @@ export default function FootprintLiveTable() {
           <div className="min-w-0">
             <div className="text-sm font-semibold tracking-widest" style={{ color: TEXT }}>LIVE FOOTPRINT</div>
             <div className="text-[10px] uppercase tracking-[0.18em]" style={{ color: TEXT_DIM }}>
-              Barra por nivel de precio · {activeConfig.role}
+              Barra por nivel de precio · {activeConfig.role} · Grupo visual ${state.visualGroup}
             </div>
           </div>
         </div>
