@@ -657,28 +657,31 @@ Antes de trabajar en un módulo específico, lee el archivo correspondiente en `
 
 ### Layout del TradingPage
 
-El dashboard utiliza un layout de **3 columnas**:
+El dashboard utiliza un layout de **4 columnas**:
 
 ```
-┌─────────────────┬─────────────────┬─────────────────────────────┐
-│ ÓRDENES         │      DOM        │    INDICADORES              │
-│ AGRESIVAS       │   (Footprint)   │   (panel derecho)           │
-│ (300px)         │  (380-440px)    │    (flex: 1)                │
-└─────────────────┴─────────────────┴─────────────────────────────┘
+┌─────────────────┬──────────────────────┬──────────────────────┬─────────────────────────────┐
+│ ÓRDENES         │ DOM + OB DEPTH       │ LIVE FOOTPRINT       │ INDICADORES                 │
+│ AGRESIVAS       │ (stack vertical)     │ (columna dedicada)   │ (panel derecho scrollable)  │
+│ (300px)         │ (380-440px aprox.)   │ (320-420px aprox.)   │ (flex: 1)                   │
+└─────────────────┴──────────────────────┴──────────────────────┴─────────────────────────────┘
 ```
 
-- **Columna 1 (izquierda):** Órdenes Agresivas con filtro de threshold
-- **Columna 2 (centro):** DOM con Footprint (7 columnas)
-- **Columna 3 (derecha):** Todos los demás indicadores
+- **Columna 1:** Órdenes Agresivas con filtro de threshold
+- **Columna 2:** DOM arriba + **OB DEPTH — LIQUIDEZ** abajo
+- **Columna 3:** **LIVE FOOTPRINT** en columna propia
+- **Columna 4:** resto de indicadores en columna scrollable
 
-**Orden de paneles en columna 3 (de arriba a abajo):**
-1. Volume Analysis + Trade Activity + Price Levels (3-columnas)
+**Orden de paneles en columna 4 (de arriba a abajo):**
+1. Volume Analysis + Trade Activity + Price Levels (3 columnas)
 2. VWAP Multi + Volume Profile (lado a lado)
-3. OI + Net Position (lado a lado)
-4. **Delta Order Flow + Cumulative Volume Delta (lado a lado)**
-5. **Imbalance** (tabla separada, ancho completo)
-6. Absorción, Liquidaciones, Liquidaciones Enhanced, Trapped Traders, Sweep
-6. Depth Alerts, OB Depth, Depth Signals
+3. Open Interest | (Top Traders L/S arriba + RAW LIQUIDATIONS abajo)
+4. **Delta Order Flow + Cumulative Volume Delta** (lado a lado, Delta más ancho)
+5. **Imbalance + Absorción** (lado a lado)
+6. Liquidations Enhanced
+7. **Traders Atrapados + Sweeps** (lado a lado)
+8. Depth Alerts
+9. Depth Signals
 
 **Paneles removidos del dashboard:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel (funcionalidad de señales disponible vía backend, no en UI)
 
@@ -768,6 +771,28 @@ La tabla CVD muestra el flujo neto de volumen acumulado por timeframe, lado a la
 - `BAJISTA ↓` — divergencia débil
 
 **Sub-fila:** Cuando hay divergencia activa, muestra la fuerza y antigüedad en barras.
+
+---
+
+### Live Footprint — Agrupación visual por timeframe
+
+El backend del footprint live mantiene bins base de **$10** para todos los timeframes, pero el frontend reagrupa la visualización para reducir ruido en horizontes más altos.
+
+**Agrupación visual actual en frontend:**
+
+| TF | Grupo visual |
+|----|--------------|
+| 1h | $10 |
+| 4h | $100 |
+| 1D | $250 |
+
+**Regla importante:** esta agrupación es **solo visual**. No cambia la lógica interna del backend ni el cálculo base del footprint. Para evitar inconsistencias, el frontend recalcula sobre la vista agrupada:
+- `VPOC` visible
+- `Delta VPOC` visible
+- `levels` visibles
+- porcentajes de participación por nivel
+
+Esto permite que 4H y 1D sean más legibles sin introducir mezcla entre timeframes.
 
 ---
 

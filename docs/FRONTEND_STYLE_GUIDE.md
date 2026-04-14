@@ -207,15 +207,22 @@ Estos colores son para estructura visual, NO para datos.
 
 ## 10.5. Layout del Dashboard (TradingPage)
 
-**3 columnas:** Órdenes Agresivas (300px) | DOM (380-440px) | Indicadores (flex)
+**4 columnas:** Órdenes Agresivas (300px) | DOM + OB Depth (380-440px aprox.) | Live Footprint (320-420px aprox.) | Indicadores (flex)
 
-**Orden de paneles en columna derecha:**
-1. Volume Analysis + Trade Activity + Price Levels (3-col)
-2. VWAP Multi + Volume Profile (lado a lado)
-3. OI + Net Position (lado a lado)
-4. **Delta Order Flow + Cumulative Volume Delta (lado a lado)**
-5. Absorción, RAW LIQUIDATIONS (forceOrder tape), LIQUIDATIONS (OF) / resúmenes multi-TF, Trapped Traders, Sweep
-6. Depth Alerts, OB Depth, Depth Signals
+**Orden actual de paneles:**
+1. **Columna 1:** Órdenes Agresivas
+2. **Columna 2:** DOM arriba + OB DEPTH — LIQUIDEZ abajo
+3. **Columna 3:** LIVE FOOTPRINT en columna dedicada
+4. **Columna 4:**
+   - Volume Analysis + Trade Activity + Price Levels
+   - VWAP Multi + Volume Profile
+   - Open Interest | (Top Traders L/S arriba + RAW LIQUIDATIONS abajo)
+   - Delta Order Flow + Cumulative Volume Delta
+   - Imbalance + Absorción
+   - Liquidations Enhanced
+   - Traders Atrapados + Sweeps
+   - Depth Alerts
+   - Depth Signals
 
 **Regla de UX para liquidaciones:**
 - **RAW panel = tape-only.** Es el stream `forceOrder` sin interpretación de squeeze/exhaustion.
@@ -230,6 +237,32 @@ Estos colores son para estructura visual, NO para datos.
 - `Liquidations Enhanced` sigue siendo el lugar para interpretación, contexto y severidad.
 
 **Paneles removidos:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel
+
+### Reglas actuales de composición del layout
+
+- **Delta** ocupa más ancho que **CVD** en su fila.
+- **Imbalance** y **Absorción** se comparan en paralelo (misma fila).
+- **Traders Atrapados** y **Sweeps** se comparan en paralelo (misma fila).
+- **RAW LIQUIDATIONS** vive debajo de **Top Traders L/S**, no en el bloque inferior de Order Flow.
+- **OB DEPTH** vive debajo de **DOM**, no en el bloque final de profundidad.
+
+### LIVE FOOTPRINT — Agrupación visual por timeframe
+
+El backend entrega el profile base del footprint live en bins de **$10**, pero el frontend reagrupa la visualización por timeframe para reducir ruido:
+
+| TF | Grupo visual |
+|----|--------------|
+| 1h | $10 |
+| 4h | $100 |
+| 1D | $250 |
+
+**Regla:** esta agrupación es solo de presentación. Para que la tabla siga siendo coherente, el frontend recalcula sobre la vista agrupada:
+- `VPOC`
+- `Delta VPOC`
+- `levels`
+- `share_pct`, `buy_pct`, `sell_pct`
+
+Esto permite una lectura más limpia en 4H y 1D sin tocar el backend.
 
 ### Reglas de color y badge para liquidaciones
 
