@@ -159,6 +159,16 @@ export default function TradingPage() {
       </div>
 
       <style>{`
+        @media (max-width: 1850px) {
+          .responsive-grid {
+            grid-template-columns: 260px minmax(300px, 340px) minmax(280px, 320px) minmax(520px, 1fr) !important;
+          }
+        }
+        @media (max-width: 1650px) {
+          .responsive-grid {
+            grid-template-columns: 240px minmax(280px, 320px) minmax(260px, 300px) minmax(480px, 1fr) !important;
+          }
+        }
         @media (max-width: 1400px) {
           .responsive-grid {
             grid-template-columns: 260px minmax(340px, 1fr) minmax(300px, 380px) 1fr !important;
