@@ -114,17 +114,18 @@ export default function TradingPage() {
           {/* ── Volumen y estructura de precio ── */}
           <div
             id="panel-volume-row"
+            className="responsive-volume-row"
             style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}
           >
             <div id="panel-volume" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><VolumeAnalysisTable /></div>
             <div id="panel-trades" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
             <div id="panel-levels" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
           </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
+          <div className="responsive-vwap-vp-row" style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
             <div id="panel-vwap" style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
             <div id="panel-vp" style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
+          <div className="responsive-oi-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
             <div id="panel-oi" style={{ minWidth: 0 }}><OITable /></div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 }}>
               <div id="panel-netpos" style={{ minWidth: 0 }}><NetPositionTable /></div>
@@ -133,20 +134,20 @@ export default function TradingPage() {
           </div>
 
           {/* ── Delta + CVD lado a lado ── */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
+          <div className="responsive-delta-cvd-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
             <div id="panel-delta" style={{ display: 'flex', minWidth: 0, height: '100%' }}><DeltaEnhancedTable /></div>
             <div id="panel-cvd" style={{ display: 'flex', minWidth: 0, height: '100%' }}><CVDTable /></div>
           </div>
 
           {/* ── Imbalance + Absorción ── */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+          <div className="responsive-paired-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
             <div id="panel-imbalance" style={{ minWidth: 0 }}><ImbalanceTable /></div>
             <div id="panel-absorption" style={{ minWidth: 0 }}><AbsorptionTable /></div>
           </div>
 
           {/* ── Módulo 3.1 — Order Flow ── */}
           <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+          <div className="responsive-paired-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
             <div id="panel-trapped" style={{ minWidth: 0 }}><TrappedTradersTable /></div>
             <div id="panel-sweeps" style={{ minWidth: 0 }}><SweepTable /></div>
           </div>
@@ -161,6 +162,24 @@ export default function TradingPage() {
         @media (max-width: 1400px) {
           .responsive-grid {
             grid-template-columns: 260px minmax(340px, 1fr) minmax(300px, 380px) 1fr !important;
+          }
+        }
+        @media (max-width: 1800px) {
+          .responsive-vwap-vp-row,
+          .responsive-delta-cvd-row,
+          .responsive-oi-row,
+          .responsive-paired-row {
+            display: flex !important;
+            flex-direction: column !important;
+          }
+
+          .responsive-delta-cvd-row {
+            min-height: 0 !important;
+          }
+        }
+        @media (max-width: 1700px) {
+          .responsive-volume-row {
+            grid-template-columns: minmax(0, 1fr) !important;
           }
         }
         @media (max-width: 1200px) {
