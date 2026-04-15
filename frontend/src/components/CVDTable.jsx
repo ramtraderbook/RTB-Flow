@@ -57,6 +57,7 @@ function divergenceBadge(div, strength) {
 export default function CVDTable() {
   const indicators = useStore((s) => s.indicators)
   const of = indicators?.orderflow || {}
+  const PANEL_MIN_WIDTH = '520px'
 
   const rows = TIMEFRAMES.map((tf) => {
     const cvd = of[`cvd_${tf}`]
@@ -69,134 +70,136 @@ export default function CVDTable() {
   })
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}>
-      {/* Header */}
-      <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
-        <div className="flex items-center gap-2">
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#14b8a6' }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
-            CUMULATIVE VOLUME DELTA
-          </span>
+    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflowX: 'auto', overflowY: 'hidden' }}>
+      <div style={{ minWidth: PANEL_MIN_WIDTH, minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
+        {/* Header */}
+        <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+          <div className="flex items-center gap-2">
+            <div className="w-1 h-4 rounded" style={{ backgroundColor: '#14b8a6' }} />
+            <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+              CUMULATIVE VOLUME DELTA
+            </span>
+          </div>
         </div>
-      </div>
 
-      {/* Column Headers */}
-      <div
-        className="grid px-3 py-1 font-semibold"
-        style={{
-          gridTemplateColumns: CVD_GRID_COLUMNS,
-          borderBottom: '1px solid #1e293b',
-          color: '#475569',
-          fontSize: '10px',
-          letterSpacing: '0.05em',
-        }}
-      >
-        <span>TF</span>
-        <span className="text-right pr-1">CVD</span>
-        <span className="text-right pr-1">Delta</span>
-        <span className="text-right pr-1">Cambio</span>
-        <span className="text-center">Dirección</span>
-        <span className="text-center">Divergencia</span>
-      </div>
+        {/* Column Headers */}
+        <div
+          className="grid px-3 py-1 font-semibold"
+          style={{
+            gridTemplateColumns: CVD_GRID_COLUMNS,
+            borderBottom: '1px solid #1e293b',
+            color: '#475569',
+            fontSize: '10px',
+            letterSpacing: '0.05em',
+          }}
+        >
+          <span>TF</span>
+          <span className="text-right pr-1">CVD</span>
+          <span className="text-right pr-1">Delta</span>
+          <span className="text-right pr-1">Cambio</span>
+          <span className="text-center">Dirección</span>
+          <span className="text-center">Divergencia</span>
+        </div>
 
-      {/* Rows */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-        {rows.map(({ tf, win, cvd, change, direction, divergence, divStrength, divBarsAgo }, i) => {
-          const dir = directionBadge(direction)
-          const div = divergenceBadge(divergence, divStrength)
-          const cvdColor = cvd == null ? '#475569' : cvd > 0 ? '#22c55e' : cvd < 0 ? '#ef4444' : '#64748b'
-          const changeColor = change == null ? '#475569' : change > 0 ? '#22c55e' : change < 0 ? '#ef4444' : '#64748b'
-          const delta = of[`delta_${tf}`]
-          const deltaColor = delta == null ? '#475569' : delta > 0 ? '#22c55e' : delta < 0 ? '#ef4444' : '#64748b'
+        {/* Rows */}
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+          {rows.map(({ tf, win, cvd, change, direction, divergence, divStrength, divBarsAgo }, i) => {
+            const dir = directionBadge(direction)
+            const div = divergenceBadge(divergence, divStrength)
+            const cvdColor = cvd == null ? '#475569' : cvd > 0 ? '#22c55e' : cvd < 0 ? '#ef4444' : '#64748b'
+            const changeColor = change == null ? '#475569' : change > 0 ? '#22c55e' : change < 0 ? '#ef4444' : '#64748b'
+            const delta = of[`delta_${tf}`]
+            const deltaColor = delta == null ? '#475569' : delta > 0 ? '#22c55e' : delta < 0 ? '#ef4444' : '#64748b'
 
-          return (
-            <div key={tf}>
-              {/* Fila principal */}
-              <div
-                className="grid px-3 py-1 items-center"
-                style={{
-                  gridTemplateColumns: CVD_GRID_COLUMNS,
-                  backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                  borderBottom: '1px solid #0d1520',
-                  fontSize: '11px',
-                  fontFamily: 'monospace',
-                }}
-              >
-                {/* TF */}
-                <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
-
-                {/* CVD value */}
-                <span className="text-right pr-1" style={{ color: cvdColor, fontWeight: 600 }}>
-                  {fmtCVD(cvd)}
-                </span>
-
-                {/* Delta barra actual */}
-                <span className="text-right pr-1" style={{ color: deltaColor }}>
-                  {delta != null ? fmtCVD(delta) : '—'}
-                </span>
-
-                {/* Cambio (CVD bar-to-bar) */}
-                <span className="text-right pr-1" style={{ color: changeColor }}>
-                  {fmtCVD(change)}
-                </span>
-
-                {/* Dirección badge */}
-                <div className="flex justify-center">
-                  <span
-                    style={{
-                      color: dir.color,
-                      backgroundColor: dir.bg,
-                      borderRadius: '3px',
-                      padding: '1px 6px',
-                      fontSize: '9px',
-                      fontWeight: 600,
-                      letterSpacing: '0.03em',
-                    }}
-                  >
-                    {dir.icon} {dir.text}
-                  </span>
-                </div>
-
-                {/* Divergencia badge */}
-                <div className="flex justify-center">
-                  <span
-                    style={{
-                      color: div.color,
-                      backgroundColor: div.bg,
-                      borderRadius: '3px',
-                      padding: '1px 6px',
-                      fontSize: '9px',
-                      fontWeight: 600,
-                      letterSpacing: '0.03em',
-                    }}
-                  >
-                    {div.text}
-                  </span>
-                </div>
-              </div>
-
-              {/* Sub-fila: divergencia recencia */}
-              {divergence && divBarsAgo != null && (
+            return (
+              <div key={tf}>
+                {/* Fila principal */}
                 <div
-                  className="px-3 pb-1 flex items-center"
+                  className="grid px-3 py-1 items-center"
                   style={{
+                    gridTemplateColumns: CVD_GRID_COLUMNS,
                     backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                    borderBottom: i < rows.length - 1 ? '1px solid #1e293b' : 'none',
-                    fontSize: '9px',
-                    color: '#475569',
+                    borderBottom: '1px solid #0d1520',
+                    fontSize: '11px',
+                    fontFamily: 'monospace',
                   }}
                 >
-                  <span>
-                    Divergencia {divStrength === 'STRONG' ? 'fuerte' : 'débil'} — hace{' '}
-                    <span style={{ color: divStrength === 'STRONG' ? div.color : '#64748b' }}>
-                      {divBarsAgo} barras
-                    </span>
+                  {/* TF */}
+                  <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
+
+                  {/* CVD value */}
+                  <span className="text-right pr-1" style={{ color: cvdColor, fontWeight: 600 }}>
+                    {fmtCVD(cvd)}
                   </span>
+
+                  {/* Delta barra actual */}
+                  <span className="text-right pr-1" style={{ color: deltaColor }}>
+                    {delta != null ? fmtCVD(delta) : '—'}
+                  </span>
+
+                  {/* Cambio (CVD bar-to-bar) */}
+                  <span className="text-right pr-1" style={{ color: changeColor }}>
+                    {fmtCVD(change)}
+                  </span>
+
+                  {/* Dirección badge */}
+                  <div className="flex justify-center">
+                    <span
+                      style={{
+                        color: dir.color,
+                        backgroundColor: dir.bg,
+                        borderRadius: '3px',
+                        padding: '1px 6px',
+                        fontSize: '9px',
+                        fontWeight: 600,
+                        letterSpacing: '0.03em',
+                      }}
+                    >
+                      {dir.icon} {dir.text}
+                    </span>
+                  </div>
+
+                  {/* Divergencia badge */}
+                  <div className="flex justify-center">
+                    <span
+                      style={{
+                        color: div.color,
+                        backgroundColor: div.bg,
+                        borderRadius: '3px',
+                        padding: '1px 6px',
+                        fontSize: '9px',
+                        fontWeight: 600,
+                        letterSpacing: '0.03em',
+                      }}
+                    >
+                      {div.text}
+                    </span>
+                  </div>
                 </div>
-              )}
-            </div>
-          )
-        })}
+
+                {/* Sub-fila: divergencia recencia */}
+                {divergence && divBarsAgo != null && (
+                  <div
+                    className="px-3 pb-1 flex items-center"
+                    style={{
+                      backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
+                      borderBottom: i < rows.length - 1 ? '1px solid #1e293b' : 'none',
+                      fontSize: '9px',
+                      color: '#475569',
+                    }}
+                  >
+                    <span>
+                      Divergencia {divStrength === 'STRONG' ? 'fuerte' : 'débil'} — hace{' '}
+                      <span style={{ color: divStrength === 'STRONG' ? div.color : '#64748b' }}>
+                        {divBarsAgo} barras
+                      </span>
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
       </div>
     </div>
   )

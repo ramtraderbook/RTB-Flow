@@ -91,6 +91,7 @@ function TapAlertRow({ label, color, isActive }) {
 
 export default function VolumeProfileTable() {
   const general = useStore((s) => s.indicators?.general) || {}
+  const PANEL_MIN_WIDTH = '640px'
 
   /* --- Recopilar taps activos --- */
   const activeTaps = []
@@ -136,93 +137,95 @@ export default function VolumeProfileTable() {
   }
 
   return (
-    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column' }}>
-      <style>{tapStyle}</style>
+    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflowX: 'auto', overflowY: 'hidden' }}>
+      <div style={{ minWidth: PANEL_MIN_WIDTH, minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
+        <style>{tapStyle}</style>
 
-      {/* Header */}
-      <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
-        <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>Volume Profile</span>
-      </div>
-
-      {/* Section 1: VP Levels by Timeframe */}
-      <div className="font-mono text-xs" style={{ flex: 1 }}>
-        {/* Columnas */}
-        <div
-          className="grid px-3 py-1 tracking-widest"
-          style={{
-            gridTemplateColumns: VP_GRID_COLUMNS,
-            borderBottom: `1px solid ${C.border}`,
-            color: C.muted,
-            fontSize: '9px',
-            fontWeight: 600,
-          }}
-        >
-          <span>TF</span>
-          <span className="text-right" style={{ color: C.yellow }}>VPOC</span>
-          <span className="text-right" style={{ color: C.green }}>VAH</span>
-          <span className="text-right" style={{ color: C.red }}>VAL</span>
-          <span className="text-center">Pos. VPOC</span>
-          <span className="text-center">Pos. VAH</span>
-          <span className="text-center">Pos. VAL</span>
+        {/* Header */}
+        <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
+          <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
+          <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>Volume Profile</span>
         </div>
 
-        {/* Trade-based (4H, 1D, 1W) */}
-        {TRADE_TFS.map(renderTfRow)}
+        {/* Section 1: VP Levels by Timeframe */}
+        <div className="font-mono text-xs" style={{ flex: 1 }}>
+          {/* Columnas */}
+          <div
+            className="grid px-3 py-1 tracking-widest"
+            style={{
+              gridTemplateColumns: VP_GRID_COLUMNS,
+              borderBottom: `1px solid ${C.border}`,
+              color: C.muted,
+              fontSize: '9px',
+              fontWeight: 600,
+            }}
+          >
+            <span>TF</span>
+            <span className="text-right" style={{ color: C.yellow }}>VPOC</span>
+            <span className="text-right" style={{ color: C.green }}>VAH</span>
+            <span className="text-right" style={{ color: C.red }}>VAL</span>
+            <span className="text-center">Pos. VPOC</span>
+            <span className="text-center">Pos. VAH</span>
+            <span className="text-center">Pos. VAL</span>
+          </div>
 
-        {/* Separador */}
-        <div
-          className="px-3 py-0.5 text-center tracking-widest"
-          style={{
-            color: C.muted,
-            fontSize: '8px',
-            borderBottom: `1px solid ${C.border}`,
-            backgroundColor: C.bgHeader,
-            fontWeight: 600,
-            letterSpacing: '2px',
-          }}
-        >
-          KLINE-BASED
+          {/* Trade-based (4H, 1D, 1W) */}
+          {TRADE_TFS.map(renderTfRow)}
+
+          {/* Separador */}
+          <div
+            className="px-3 py-0.5 text-center tracking-widest"
+            style={{
+              color: C.muted,
+              fontSize: '8px',
+              borderBottom: `1px solid ${C.border}`,
+              backgroundColor: C.bgHeader,
+              fontWeight: 600,
+              letterSpacing: '2px',
+            }}
+          >
+            KLINE-BASED
+          </div>
+
+          {/* Kline-based (1M, 6M, 1Y) */}
+          {KLINE_TFS.map(renderTfRow)}
         </div>
 
-        {/* Kline-based (1M, 6M, 1Y) */}
-        {KLINE_TFS.map(renderTfRow)}
-      </div>
-
-      {/* Section 2: Tap Alerts */}
-      {activeTaps.length > 0 && (
-        <div>
-          {activeTaps.map((tap) => (
-            <TapAlertRow key={tap.key} label={tap.label} color={tap.color} isActive={true} />
-          ))}
-        </div>
-      )}
-
-      {/* Section 3: Naked VPOCs Summary */}
-      <div
-        className="px-3 py-2"
-        style={{ borderTop: `1px solid ${C.border}` }}
-      >
-        <div className="text-[10px] font-semibold tracking-widest mb-1" style={{ color: C.muted }}>
-          NAKED VPOCs
-        </div>
-
-        {/* Nearest */}
-        {nearest && (
-          <div className="flex items-center gap-3 mb-1 text-[10px]">
-            <span style={{ color: C.dimLabel }}>Más cercano:</span>
-            <span className="font-mono" style={{ color: C.yellow }}>{fmtPrice(nearest.price)}</span>
-            <span style={{ color: C.label }}>({nearest.timeframe})</span>
-            <span style={{ color: C.dimLabel }}>{nearest.distance_usd != null ? `$${nearest.distance_usd.toLocaleString('es-AR')}` : ''}</span>
-            <span style={{ color: C.dimLabel }}>{fmtAge(nearest.age_days)}</span>
+        {/* Section 2: Tap Alerts */}
+        {activeTaps.length > 0 && (
+          <div>
+            {activeTaps.map((tap) => (
+              <TapAlertRow key={tap.key} label={tap.label} color={tap.color} isActive={true} />
+            ))}
           </div>
         )}
 
-        {/* Counts */}
-        <div className="flex gap-4 text-[10px]">
-          <span style={{ color: C.label }}>Daily: <span style={{ color: C.yellow }}>{dailyCount}</span></span>
-          <span style={{ color: C.label }}>Weekly: <span style={{ color: C.yellow }}>{weeklyCount}</span></span>
-          <span style={{ color: C.label }}>Monthly: <span style={{ color: C.yellow }}>{monthlyCount}</span></span>
+        {/* Section 3: Naked VPOCs Summary */}
+        <div
+          className="px-3 py-2"
+          style={{ borderTop: `1px solid ${C.border}` }}
+        >
+          <div className="text-[10px] font-semibold tracking-widest mb-1" style={{ color: C.muted }}>
+            NAKED VPOCs
+          </div>
+
+          {/* Nearest */}
+          {nearest && (
+            <div className="flex items-center gap-3 mb-1 text-[10px]">
+              <span style={{ color: C.dimLabel }}>Más cercano:</span>
+              <span className="font-mono" style={{ color: C.yellow }}>{fmtPrice(nearest.price)}</span>
+              <span style={{ color: C.label }}>({nearest.timeframe})</span>
+              <span style={{ color: C.dimLabel }}>{nearest.distance_usd != null ? `$${nearest.distance_usd.toLocaleString('es-AR')}` : ''}</span>
+              <span style={{ color: C.dimLabel }}>{fmtAge(nearest.age_days)}</span>
+            </div>
+          )}
+
+          {/* Counts */}
+          <div className="flex gap-4 text-[10px]">
+            <span style={{ color: C.label }}>Daily: <span style={{ color: C.yellow }}>{dailyCount}</span></span>
+            <span style={{ color: C.label }}>Weekly: <span style={{ color: C.yellow }}>{weeklyCount}</span></span>
+            <span style={{ color: C.label }}>Monthly: <span style={{ color: C.yellow }}>{monthlyCount}</span></span>
+          </div>
         </div>
       </div>
     </div>

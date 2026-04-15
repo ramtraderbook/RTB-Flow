@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
@@ -27,6 +27,8 @@ import DepthSignalsPanel from '../components/DepthSignalsPanel'
 export default function TradingPage() {
   const location = useLocation()
   const col3Ref = useRef(null)
+  const col4Ref = useRef(null)
+  const [col4Width, setCol4Width] = useState(0)
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
   useEffect(() => {
@@ -66,137 +68,184 @@ export default function TradingPage() {
     return () => clearTimeout(timer)
   }, [location.hash])
 
+  useEffect(() => {
+    if (!col4Ref.current || typeof ResizeObserver === 'undefined') return
+
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      const inlineSize = Array.isArray(entry.contentBoxSize)
+        ? entry.contentBoxSize[0]?.inlineSize
+        : entry.contentBoxSize?.inlineSize
+
+      setCol4Width(Math.round(inlineSize || entry.contentRect.width || 0))
+    })
+
+    ro.observe(col4Ref.current)
+    return () => ro.disconnect()
+  }, [])
+
   return (
     <>
       <div
-        className="responsive-grid"
+        className="trading-layout-scroll"
         style={{
           height: '100%',
-          overflow: 'hidden',
-          display: 'grid',
-          gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) 1fr',
-          gap: '8px',
-          padding: '8px',
+          overflowX: 'auto',
+          overflowY: 'hidden',
         }}
       >
-        {/* Columna 1 — Órdenes Agresivas */}
-        <div id="panel-aggressive" style={{ overflow: 'hidden', height: '100%' }}>
-          <AggressiveOrders />
-        </div>
-
-        {/* Columna 2 — DOM + OB Depth */}
-        <div style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
-            <DomTable />
-          </div>
-          <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
-            <OBDepthTable />
-          </div>
-        </div>
-
-        {/* Columna 3 — Footprint Live */}
-        <div id="panel-footprint-live" style={{ overflow: 'hidden', height: '100%' }}>
-          <FootprintLiveTable />
-        </div>
-
-        {/* Columna 4 — Resto de indicadores */}
         <div
-          ref={col3Ref}
+          className="responsive-grid"
           style={{
-            display: 'flex',
-            flexDirection: 'column',
+            height: '100%',
+            display: 'grid',
+            gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) minmax(760px, 1fr)',
             gap: '8px',
-            overflowY: 'auto',
-            overflowX: 'hidden',
-            minWidth: 0,
+            padding: '8px',
+            width: '100%',
+            minWidth: '1800px',
+            boxSizing: 'border-box',
           }}
         >
-          {/* ── Volumen y estructura de precio ── */}
-          <div
-            id="panel-volume-row"
-            className="responsive-volume-row"
-            style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}
-          >
-            <div id="panel-volume" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><VolumeAnalysisTable /></div>
-            <div id="panel-trades" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><TradeActivityTable /></div>
-            <div id="panel-levels" style={{ display: 'flex', overflow: 'hidden', minWidth: 0 }}><PriceLevelsTable /></div>
+          {/* Columna 1 — Órdenes Agresivas */}
+          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '300px' }}>
+            <AggressiveOrders />
           </div>
-          <div className="responsive-vwap-vp-row" style={{ display: 'flex', gap: '8px', alignItems: 'stretch' }}>
-            <div id="panel-vwap" style={{ flex: 1, display: 'flex' }}><VwapMultiTable /></div>
-            <div id="panel-vp" style={{ flex: 1, display: 'flex' }}><VolumeProfileTable /></div>
-          </div>
-          <div className="responsive-oi-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
-            <div id="panel-oi" style={{ minWidth: 0 }}><OITable /></div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 }}>
-              <div id="panel-netpos" style={{ minWidth: 0 }}><NetPositionTable /></div>
-              <div id="panel-raw-liq" style={{ minWidth: 0 }}><LiquidationsTable /></div>
+
+          {/* Columna 2 — DOM + OB Depth */}
+          <div className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
+            <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
+              <DomTable />
+            </div>
+            <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
+              <OBDepthTable />
             </div>
           </div>
 
-          {/* ── Delta + CVD lado a lado ── */}
-          <div className="responsive-delta-cvd-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
-            <div id="panel-delta" style={{ display: 'flex', minWidth: 0, height: '100%' }}><DeltaEnhancedTable /></div>
-            <div id="panel-cvd" style={{ display: 'flex', minWidth: 0, height: '100%' }}><CVDTable /></div>
+          {/* Columna 3 — Footprint Live */}
+          <div id="panel-footprint-live" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', minWidth: '320px' }}>
+            <FootprintLiveTable />
           </div>
 
-          {/* ── Imbalance + Absorción ── */}
-          <div className="responsive-paired-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
-            <div id="panel-imbalance" style={{ minWidth: 0 }}><ImbalanceTable /></div>
-            <div id="panel-absorption" style={{ minWidth: 0 }}><AbsorptionTable /></div>
-          </div>
+          {/* Columna 4 — Resto de indicadores */}
+          <div
+            ref={(node) => {
+              col3Ref.current = node
+              col4Ref.current = node
+            }}
+            className="indicator-column-container"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              overflowY: 'auto',
+              overflowX: 'hidden',
+              minWidth: '760px',
+              width: '100%',
+              containerType: 'inline-size',
+              containerName: 'indicator-column',
+            }}
+          >
+            <div
+              style={{
+                position: 'sticky',
+                top: 0,
+                zIndex: 999,
+                background: '#1e293b',
+                padding: '4px 8px',
+                fontSize: '11px',
+                fontFamily: 'JetBrains Mono, monospace',
+                color: '#f59e0b',
+                borderBottom: '1px solid #334155',
+              }}
+            >
+              COL4: {col4Width}px | pairs-stack: {col4Width <= 1380 ? 'YES' : 'NO'} | triple-stack: {col4Width <= 1180 ? 'YES' : 'NO'}
+            </div>
+            {/* ── Volumen y estructura de precio ── */}
+            <div
+              id="panel-volume-row"
+              className="indicator-row indicator-row--triple"
+              style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}
+            >
+              <div id="panel-volume" className="indicator-panel-shell indicator-panel-shell--compact"><VolumeAnalysisTable /></div>
+              <div id="panel-trades" className="indicator-panel-shell indicator-panel-shell--compact"><TradeActivityTable /></div>
+              <div id="panel-levels" className="indicator-panel-shell indicator-panel-shell--compact"><PriceLevelsTable /></div>
+            </div>
+            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+              <div id="panel-vwap" className="indicator-panel-shell indicator-panel-shell--wide"><VwapMultiTable /></div>
+              <div id="panel-vp" className="indicator-panel-shell indicator-panel-shell--wide"><VolumeProfileTable /></div>
+            </div>
+            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
+              <div id="panel-oi" className="indicator-panel-shell indicator-panel-shell--wide"><OITable /></div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 }}>
+                <div id="panel-netpos" className="indicator-panel-shell indicator-panel-shell--wide"><NetPositionTable /></div>
+                <div id="panel-raw-liq" className="indicator-panel-shell indicator-panel-shell--wide"><LiquidationsTable /></div>
+              </div>
+            </div>
 
-          {/* ── Módulo 3.1 — Order Flow ── */}
-          <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
-          <div className="responsive-paired-row" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
-            <div id="panel-trapped" style={{ minWidth: 0 }}><TrappedTradersTable /></div>
-            <div id="panel-sweeps" style={{ minWidth: 0 }}><SweepTable /></div>
-          </div>
+            {/* ── Delta + CVD lado a lado ── */}
+            <div className="indicator-row indicator-row--pair indicator-row--delta" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
+              <div id="panel-delta" className="indicator-panel-shell indicator-panel-shell--delta"><DeltaEnhancedTable /></div>
+              <div id="panel-cvd" className="indicator-panel-shell indicator-panel-shell--wide"><CVDTable /></div>
+            </div>
 
-          {/* ── Módulo 3.2 — Profundidad ── */}
-          <DepthAlertsPanel />
-          <DepthSignalsPanel />
+            {/* ── Imbalance + Absorción ── */}
+            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+              <div id="panel-imbalance" className="indicator-panel-shell indicator-panel-shell--wide"><ImbalanceTable /></div>
+              <div id="panel-absorption" className="indicator-panel-shell indicator-panel-shell--wide"><AbsorptionTable /></div>
+            </div>
+
+            {/* ── Módulo 3.1 — Order Flow ── */}
+            <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
+            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
+              <div id="panel-trapped" className="indicator-panel-shell indicator-panel-shell--wide"><TrappedTradersTable /></div>
+              <div id="panel-sweeps" className="indicator-panel-shell indicator-panel-shell--wide"><SweepTable /></div>
+            </div>
+
+            {/* ── Módulo 3.2 — Profundidad ── */}
+            <DepthAlertsPanel />
+            <DepthSignalsPanel />
+          </div>
         </div>
       </div>
 
       <style>{`
-        @media (max-width: 1850px) {
-          .responsive-grid {
-            grid-template-columns: 260px minmax(300px, 340px) minmax(280px, 320px) minmax(520px, 1fr) !important;
-          }
+        .fixed-dashboard-column {
+          flex-shrink: 0;
         }
-        @media (max-width: 1650px) {
-          .responsive-grid {
-            grid-template-columns: 240px minmax(280px, 320px) minmax(260px, 300px) minmax(480px, 1fr) !important;
-          }
-        }
-        @media (max-width: 1400px) {
-          .responsive-grid {
-            grid-template-columns: 260px minmax(340px, 1fr) minmax(300px, 380px) 1fr !important;
-          }
-        }
-        @media (max-width: 1800px) {
-          .responsive-vwap-vp-row,
-          .responsive-delta-cvd-row,
-          .responsive-oi-row,
-          .responsive-paired-row {
-            display: flex !important;
-            flex-direction: column !important;
-          }
 
-          .responsive-delta-cvd-row {
-            min-height: 0 !important;
-          }
+        .indicator-panel-shell {
+          min-width: 0;
+          width: 100%;
+          overflow-x: auto;
+          overflow-y: hidden;
         }
-        @media (max-width: 1700px) {
-          .responsive-volume-row {
+
+        .indicator-panel-shell--compact {
+          min-width: 280px;
+        }
+
+        .indicator-panel-shell--wide {
+          min-width: 340px;
+        }
+
+        .indicator-panel-shell--delta {
+          min-width: 420px;
+        }
+
+        @container indicator-column (max-width: 1180px) {
+          .indicator-row--triple {
             grid-template-columns: minmax(0, 1fr) !important;
           }
         }
-        @media (max-width: 1200px) {
-          .responsive-grid {
-            grid-template-columns: 1fr !important;
-            overflow-y: auto !important;
-            overflow-x: hidden !important;
+
+        @container indicator-column (max-width: 1380px) {
+          .indicator-row--pair {
+            grid-template-columns: minmax(0, 1fr) !important;
+          }
+
+          .indicator-row--delta {
+            min-height: 0 !important;
           }
         }
       `}</style>
