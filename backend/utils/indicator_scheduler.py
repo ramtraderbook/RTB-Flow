@@ -12,6 +12,9 @@ from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+SLOW_CYCLE_THRESHOLD_MS = 500.0
+SUMMARY_LOG_INTERVAL_S = 300.0
+
 
 class IndicatorScheduler:
     """Acumula datos crudos en el event loop y computa fuera de él."""
@@ -52,6 +55,14 @@ class IndicatorScheduler:
         self._total_cycle_ms = 0.0
         self._max_cycle_ms = 0.0
         self._last_cycle_completed_at_ms: int | None = None
+        self._last_cycle_ts: float | None = None
+        self._started_ts: float | None = None
+        self._summary_started_ts = time.time()
+        self._summary_cycles = 0
+        self._summary_cycle_ms_total = 0.0
+        self._summary_max_cycle_ms = 0.0
+        self._summary_trades = 0
+        self._summary_bars = 0
 
     def push_depth(self, depth_data: dict) -> None:
         """Almacena solo el snapshot más reciente de depth."""
@@ -81,7 +92,16 @@ class IndicatorScheduler:
             return
 
         self._running = True
+        with self._snapshot_lock:
+            self._started_ts = time.time()
+            self._summary_started_ts = time.time()
+            self._summary_cycles = 0
+            self._summary_cycle_ms_total = 0.0
+            self._summary_max_cycle_ms = 0.0
+            self._summary_trades = 0
+            self._summary_bars = 0
         self._timer_task = asyncio.create_task(self._timer_loop(), name="indicator-scheduler")
+        logger.info("IndicatorScheduler started (interval=%.1fs)", self._interval_s)
 
     async def stop(self) -> None:
         """Detiene el timer del scheduler de forma limpia."""
@@ -96,6 +116,14 @@ class IndicatorScheduler:
             await task
         except asyncio.CancelledError:
             pass
+
+        stats = self.get_stats()
+        logger.info(
+            "IndicatorScheduler stopped (cycles=%d, avg=%.1fms, max=%.1fms)",
+            int(stats["cycles_total"]),
+            float(stats["avg_cycle_ms"]),
+            float(stats["max_cycle_ms"]),
+        )
 
     async def _timer_loop(self) -> None:
         """Loop periódico que dispara el cómputo pesado fuera del event loop."""
@@ -194,6 +222,8 @@ class IndicatorScheduler:
             trades_count = len(trades)
             depth_pending = depth_data is not None
             bars_count = len(bars)
+            completed_at_ts = time.time()
+            summary_payload: tuple[float, float, int, int, int] | None = None
 
             with self._snapshot_lock:
                 self._cycles_total += 1
@@ -202,14 +232,59 @@ class IndicatorScheduler:
                 if cycle_ms > self._max_cycle_ms:
                     self._max_cycle_ms = cycle_ms
                 self._last_cycle_completed_at_ms = computed_at_ms
+                self._last_cycle_ts = completed_at_ts
 
-            logger.info(
+                self._summary_cycles += 1
+                self._summary_cycle_ms_total += cycle_ms
+                self._summary_trades += trades_count
+                self._summary_bars += bars_count
+                if cycle_ms > self._summary_max_cycle_ms:
+                    self._summary_max_cycle_ms = cycle_ms
+
+                elapsed_summary_s = completed_at_ts - self._summary_started_ts
+                if elapsed_summary_s >= SUMMARY_LOG_INTERVAL_S and self._summary_cycles:
+                    avg_summary_ms = self._summary_cycle_ms_total / self._summary_cycles
+                    summary_payload = (
+                        round(avg_summary_ms, 1),
+                        round(self._summary_max_cycle_ms, 1),
+                        self._summary_cycles,
+                        self._summary_trades,
+                        self._summary_bars,
+                    )
+                    self._summary_started_ts = completed_at_ts
+                    self._summary_cycles = 0
+                    self._summary_cycle_ms_total = 0.0
+                    self._summary_max_cycle_ms = 0.0
+                    self._summary_trades = 0
+                    self._summary_bars = 0
+
+            logger.debug(
                 "IndicatorScheduler cycle: %.1fms, %d trades, depth=%s, bars=%d",
                 cycle_ms,
                 trades_count,
                 "yes" if depth_pending else "no",
                 bars_count,
             )
+
+            if cycle_ms > SLOW_CYCLE_THRESHOLD_MS:
+                logger.info(
+                    "IndicatorScheduler slow cycle: %.1fms, %d trades, depth=%s, bars=%d",
+                    cycle_ms,
+                    trades_count,
+                    "yes" if depth_pending else "no",
+                    bars_count,
+                )
+
+            if summary_payload is not None:
+                avg_ms, max_ms, cycles, total_trades, total_bars = summary_payload
+                logger.info(
+                    "IndicatorScheduler 5min stats: avg=%.1fms, max=%.1fms, cycles=%d, trades=%s, bars=%d",
+                    avg_ms,
+                    max_ms,
+                    cycles,
+                    f"{total_trades:,}".replace(",", "."),
+                    total_bars,
+                )
 
             return snapshot
 
@@ -231,6 +306,8 @@ class IndicatorScheduler:
             avg_cycle_ms = round(self._total_cycle_ms / cycles_total, 3) if cycles_total else 0.0
             max_cycle_ms = round(self._max_cycle_ms, 3)
             last_cycle_completed_at_ms = self._last_cycle_completed_at_ms
+            last_cycle_ts = self._last_cycle_ts
+            started_ts = self._started_ts
 
         running = self._running and self._timer_task is not None and not self._timer_task.done()
         return {
@@ -243,4 +320,6 @@ class IndicatorScheduler:
             "depth_pending": depth_pending,
             "running": running,
             "last_cycle_completed_at_ms": last_cycle_completed_at_ms,
+            "last_cycle_ts": last_cycle_ts,
+            "started_ts": started_ts,
         }

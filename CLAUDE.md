@@ -597,6 +597,19 @@ python scripts/depth_recorder_cli.py status
 python scripts/depth_recorder_cli.py clean --before 2025-03-15
 ```
 
+### IndicatorScheduler — Desacoplamiento de cómputo
+
+El `IndicatorScheduler` (`backend/utils/indicator_scheduler.py`) desacopla la ingesta de datos de Binance del cálculo de indicadores:
+
+- **Event loop**: solo acumula datos crudos (depth snapshots, trades, mark price) en buffers O(1)
+- **Thread pool**: cada 2 segundos (configurable via `INDICATOR_SCHEDULER_INTERVAL_S`), un ciclo de cómputo procesa los buffers acumulados, calcula todos los indicadores (Módulos 3.0, 3.1, 3.2), evalúa el Signal Engine, y produce un snapshot listo para broadcast
+- **Broadcast**: el event loop envía el snapshot pre-serializado a los clientes WS (fire-and-forget)
+
+Ciclo típico: ~100-150ms. Esto deja ~1850ms de headroom por ciclo para futuras expansiones de indicadores.
+
+Endpoint de métricas: `GET /api/scheduler/stats`
+Constante de intervalo: `INDICATOR_SCHEDULER_INTERVAL_S` en `config.py`
+
 ---
 
 ## Limitaciones Conocidas

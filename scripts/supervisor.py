@@ -511,6 +511,8 @@ def _log_periodic_status(state: dict) -> None:
         logger.info("[STATUS] Backend no disponible")
         return
 
+    scheduler_data = _get("/scheduler/stats", timeout=5)
+
     running = data.get("running", False)
     if running:
         dur = data.get("current_session_duration_minutes", 0)
@@ -525,16 +527,24 @@ def _log_periodic_status(state: dict) -> None:
     total_mb = data.get("total_size_mb", 0.0)
     fe_pid = state.get("frontend_pid")
     fe_alive = fe_pid and _pid_alive(fe_pid)
+    scheduler_status = "N/A"
+    if scheduler_data and scheduler_data.get("running"):
+        scheduler_status = (
+            f"avg={float(scheduler_data.get('avg_cycle_ms', 0.0)):.1f}ms "
+            f"max={float(scheduler_data.get('max_cycle_ms', 0.0)):.1f}ms "
+            f"cycles={int(scheduler_data.get('cycles_total', 0))}"
+        )
 
     logger.info(
         "[STATUS] Recorder: %s | Sesión: %s (%d snaps) | Total: %d snaps (%.1f MB) | "
-        "Frontend: %s | Reinicios: %d",
+        "Frontend: %s | Scheduler: %s | Reinicios: %d",
         "GRABANDO" if running else "DETENIDO",
         dur_str,
         session_snaps,
         total_snaps,
         total_mb,
         f"PID {fe_pid}" if fe_alive else "no disponible",
+        scheduler_status,
         state.get("restart_count", 0),
     )
 

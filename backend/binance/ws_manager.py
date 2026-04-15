@@ -345,7 +345,8 @@ class BinanceWSManager:
         if dropped:
             stats["dropped"] = int(stats["dropped"]) + dropped
             if self._should_log_pressure(stream_name, dropped=dropped):
-                logger.warning(
+                log_fn = logger.debug if stream_name == "depth" else logger.warning
+                log_fn(
                     "Backpressure WS '%s': cola ajustada (%d/%d), se descartaron %d mensajes. "
                     "processed=%d latest_only=%s",
                     stream_name,

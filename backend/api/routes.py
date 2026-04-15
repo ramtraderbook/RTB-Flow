@@ -110,6 +110,20 @@ async def get_hot_path_health() -> dict:
             "drop_rate_pct": round(drop_rate, 2),
         }
 
+    scheduler_stats = None
+    scheduler_last_cycle_age_s: float | None = None
+    scheduler = getattr(_app_state, "indicator_scheduler", None)
+    if scheduler and hasattr(scheduler, "get_stats"):
+        scheduler_stats = scheduler.get_stats()
+        last_cycle_ts = scheduler_stats.get("last_cycle_ts")
+        if last_cycle_ts:
+            scheduler_last_cycle_age_s = round(max(0.0, time.time() - float(last_cycle_ts)), 3)
+        elif scheduler_stats.get("running") and scheduler_stats.get("started_ts"):
+            scheduler_last_cycle_age_s = round(
+                max(0.0, time.time() - float(scheduler_stats["started_ts"])),
+                3,
+            )
+
     ws_manager = _app_state.ws_manager
     websocket_stats = None
     if ws_manager:
@@ -125,8 +139,11 @@ async def get_hot_path_health() -> dict:
     issues: list[str] = []
     if not event_loop.get("running", True):
         issues.append("Event loop lag probe inactivo")
-    elif event_loop.get("current_lag_ms", 0.0) > 15000.0:
+    elif event_loop.get("current_lag_ms", 0.0) > 5000.0:
         issues.append(f"Event loop lag: {event_loop['current_lag_ms']}ms")
+
+    if scheduler_stats and scheduler_last_cycle_age_s is not None and scheduler_last_cycle_age_s > 10.0:
+        issues.append(f"Scheduler stale: {scheduler_last_cycle_age_s}s")
 
     if aggtrade_age_ms is not None and aggtrade_age_ms > 15000.0:
         issues.append(f"aggTrade stale: {aggtrade_age_ms}ms")
@@ -152,10 +169,18 @@ async def get_hot_path_health() -> dict:
 
     return {
         "healthy": healthy,
+        "status": "healthy" if healthy else "degraded",
+        "reason": "scheduler_stale"
+        if scheduler_stats and scheduler_last_cycle_age_s is not None and scheduler_last_cycle_age_s > 10.0
+        else None,
         "timestamp_ms": now_ms,
         "eventloop": event_loop,
         "aggtrade_age_ms": aggtrade_age_ms,
         "last_aggtrade_ts_ms": last_aggtrade_ts_ms,
+        "scheduler": {
+            "stats": scheduler_stats,
+            "last_cycle_age_s": scheduler_last_cycle_age_s,
+        },
         "freshness": {
             "has_critical_stale": has_critical,
             "critical_stale": critical_stale,

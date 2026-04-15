@@ -77,6 +77,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   - **No se reinicia si se cae** — el frontend no es crítico para la grabación
 - **Protección anti-loop:** 3 reinicios en 10 min → cooldown de 30 min con alerta en log
 - **Log periódico cada 2h:** estado compacto (recorder on/off, snapshots, MB, frontend, reinicios)
+- **Scheduler health:** El supervisor verifica que el IndicatorScheduler complete ciclos cada <10s. Si se traba, reporta degradación.
 - **Apagado limpio (Ctrl+C / stop):** flush recorder → kill frontend (puerto 5173) → kill backend
 
 ### Archivos generados
