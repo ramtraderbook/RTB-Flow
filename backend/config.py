@@ -110,6 +110,7 @@ PAY_MOVE_MIN_BTC: float = 1.0            # BTC mínimo para pay up/down
 LTHT_THRESHOLD_MINUTES: int = 10         # minutos para clasificar como LTHT
 SPOOFING_QTY_MIN_BTC: float = 2.0        # BTC mínimo para spoofing
 DEPTH_INDICATOR_THROTTLE_S: float = 0.5  # segundos entre actualizaciones de indicadores
+INDICATOR_SCHEDULER_INTERVAL_S: float = 2.0
 
 # Instancia global de settings (se carga al importar)
 settings = Settings()

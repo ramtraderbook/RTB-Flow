@@ -56,10 +56,15 @@ class OrderFlowModule(BaseIndicatorModule):
         # Callback para alertas P1
         self._on_alert: Any | None = None
         self._footprint_live_last_publish_trade_ts: dict[str, float] = {tf: 0.0 for tf in FOOTPRINT_LIVE_TFS}
+        self._runtime_loop: asyncio.AbstractEventLoop | None = None
 
     def set_alert_callback(self, callback: Any) -> None:
         """Registra callback para alertas P1 inmediatas."""
         self._on_alert = callback
+
+    def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Registra el loop principal para despachar alertas desde threads."""
+        self._runtime_loop = loop
 
     def get_metadata(self) -> dict[str, dict]:
         """Metadata de indicadores disponibles."""
@@ -152,6 +157,10 @@ class OrderFlowModule(BaseIndicatorModule):
 
     async def process_trade(self, trade: dict) -> None:
         """Cada trade del aggTrade stream."""
+        self.process_trade_sync(trade)
+
+    def process_trade_sync(self, trade: dict) -> None:
+        """Versión síncrona de process_trade para el scheduler."""
         self.delta.add_trade(trade)
         self.cvd.add_trade(trade)
         self.imbalance.add_trade(trade)
@@ -165,7 +174,7 @@ class OrderFlowModule(BaseIndicatorModule):
         # Sweep detection (retorna sweep si detecta)
         sweep = self.sweep.add_trade(trade)
         if sweep and self._on_alert:
-            await self._on_alert({
+            self._dispatch_alert_sync({
                 "type": "orderflow_sweep",
                 "data": sweep,
             })
@@ -187,6 +196,12 @@ class OrderFlowModule(BaseIndicatorModule):
             self._last_trade_publish_monotonic = now
             self._update_realtime_indicators()
 
+    def _dispatch_alert_sync(self, payload: dict[str, Any]) -> None:
+        """Despacha una alerta async sobre el loop principal desde código sync."""
+        if not self._on_alert or not self._runtime_loop or self._runtime_loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self._on_alert(payload), self._runtime_loop)
+
     async def process_liquidation(self, data: dict) -> None:
         """Cada liquidación del forceOrder stream."""
         self.liquidations.add_liquidation(data)
@@ -206,6 +221,10 @@ class OrderFlowModule(BaseIndicatorModule):
 
     async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
         """Al cerrar un periodo, calcular métricas finales."""
+        self.on_period_close_sync(timeframe, data, period_start)
+
+    def on_period_close_sync(self, timeframe: str, data: dict, period_start: float) -> None:
+        """Versión síncrona del cierre de periodo para el scheduler."""
         # Extraer datos pre-calculados del data dict ANTES de close_period
         # (en backtest vectorizado, process_trade() nunca se llama, por lo que
         # los sub-calculadores tienen datos vacíos. Hay que inyectar los valores
@@ -285,7 +304,7 @@ class OrderFlowModule(BaseIndicatorModule):
             cluster = self.absorption.detect_cluster(timeframe)
             if cluster["buy_cluster"] or cluster["sell_cluster"]:
                 direction = "BUY" if cluster["buy_cluster"] else "SELL"
-                await self._on_alert({
+                self._dispatch_alert_sync({
                     "type": "orderflow_absorption",
                     "data": {
                         "direction": direction,
@@ -296,7 +315,7 @@ class OrderFlowModule(BaseIndicatorModule):
 
             squeeze = oi_results.get(f"oi_squeeze_{timeframe}", False)
             if squeeze and self._on_alert:
-                await self._on_alert({
+                self._dispatch_alert_sync({
                     "type": "orderflow_squeeze",
                     "data": {
                         "timeframe": timeframe,

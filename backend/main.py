@@ -16,6 +16,7 @@ from backend.api.ws_server import BroadcastQueue, ConnectionManager
 from backend.binance.rest_client import BinanceRESTClient
 from backend.binance.ws_manager import BinanceWSManager
 from backend.config import settings, DOM_REST_INTERVAL
+from backend.config import INDICATOR_SCHEDULER_INTERVAL_S
 from backend.engine.aggregator import TimeframeAggregator
 from backend.engine.aggressive_orders import AggressiveOrderTracker
 from backend.engine.delta import DeltaAccumulator
@@ -44,6 +45,7 @@ from backend.runtime_limits import (
 from backend.storage.database import Database
 from backend.telemetry import RuntimeTelemetry
 from backend.utils.eventloop_monitor import EventLoopMonitor
+from backend.utils.indicator_scheduler import IndicatorScheduler
 from backend.utils.logger import get_logger, configure_noisy_loggers
 from backend.utils.write_queue import WriteQueue
 
@@ -96,6 +98,7 @@ class AppState:
 
         # Paso 4 — Motor de señales
         self.signal_engine: SignalEngine | None = None
+        self.indicator_scheduler: IndicatorScheduler | None = None
 
         # Paso 7 — Generador de estrategias
         self.generator_engine: GeneratorEngine | None = None
@@ -341,7 +344,9 @@ class AppState:
                     self.aggregator.process_trade(trade),
                 )
 
-                if self.indicator_registry:
+                if self.indicator_scheduler:
+                    self.indicator_scheduler.push_trades([trade])
+                elif self.indicator_registry:
                     await self._telemetry_measure_async(
                         "runtime.critical_event.trade.indicators.process_trade",
                         self.indicator_registry.process_trade(trade),
@@ -375,11 +380,14 @@ class AppState:
                         self.depth_hf_recorder.on_depth()
 
                 now = time.monotonic()
-                depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
                 dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
 
-                if depth_indicator_due:
-                    self.queue_depth_indicator_update(self.dom_processor.get_book_snapshot())
+                if self.indicator_scheduler:
+                    self.indicator_scheduler.push_depth(depth)
+                else:
+                    depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
+                    if depth_indicator_due:
+                        self.queue_depth_indicator_update(self.dom_processor.get_book_snapshot())
 
                 if dom_broadcast_due:
                     self._last_dom_broadcast = now
@@ -396,7 +404,9 @@ class AppState:
                 if self.signal_engine:
                     self.signal_engine.touch_source("markPrice", data["timestamp"])
 
-                if self.indicator_registry:
+                if self.indicator_scheduler:
+                    self.indicator_scheduler.push_mark_price(data)
+                elif self.indicator_registry:
                     await self._telemetry_measure_async(
                         "runtime.critical_event.mark_price.indicators.process_mark_price",
                         self.indicator_registry.process_mark_price(data),
@@ -448,9 +458,13 @@ class AppState:
                 return
 
             if message_type == "indicator_update":
-                if payload is None and self.indicator_registry:
-                    with self._telemetry_span("runtime.ui_event.indicator_update.get_snapshot"):
-                        payload = await asyncio.to_thread(self.indicator_registry.get_frontend_snapshot)
+                if payload is None:
+                    if self.indicator_scheduler:
+                        with self._telemetry_span("runtime.ui_event.indicator_update.get_scheduler_snapshot"):
+                            payload = self.indicator_scheduler.get_latest_snapshot()
+                    elif self.indicator_registry:
+                        with self._telemetry_span("runtime.ui_event.indicator_update.get_snapshot"):
+                            payload = await asyncio.to_thread(self.indicator_registry.get_frontend_snapshot)
                 if payload:
                     self.ws_manager_server.send_indicator_update(payload)
                 return
@@ -577,8 +591,9 @@ async def _on_period_close(timeframe: str, data: dict) -> None:
             logger.warning("WriteQueue llena para metrics %s — persistiendo sin cola", timeframe)
             await _persist_metrics()
 
-    # Módulo 3.0: notificar cierre de período
-    if state.indicator_registry:
+    if state.indicator_scheduler:
+        state.indicator_scheduler.push_bar_closed(timeframe, dict(data))
+    elif state.indicator_registry:
         await state._telemetry_measure_async(
             "runtime.period_close.indicators.on_period_close",
             state.indicator_registry.on_period_close(timeframe, data, data.get("period_start", 0)),
@@ -596,11 +611,12 @@ async def _on_period_close(timeframe: str, data: dict) -> None:
         _period_ts = period_end_ms or time.time() * 1000
         # Freshness: registrar cierre de vela (los bar_stats de este TF son frescos)
         state.signal_engine.touch_source(f"bar_close_{timeframe}", _period_ts)
-        await state._telemetry_measure_async(
-            "runtime.period_close.signals.on_period_close",
-            state.signal_engine.on_period_close(timeframe, _period_ts),
-            metadata={"timeframe": timeframe},
-        )
+        if not state.indicator_scheduler:
+            await state._telemetry_measure_async(
+                "runtime.period_close.signals.on_period_close",
+                state.signal_engine.on_period_close(timeframe, _period_ts),
+                metadata={"timeframe": timeframe},
+            )
 
     # Notificar al frontend (fire-and-forget, no bloquea el pipeline)
     state.enqueue_ui_update("delta_update", data)
@@ -722,12 +738,18 @@ async def _periodic_indicator_broadcast() -> None:
     _last_diag = 0
     while True:
         await asyncio.sleep(5)
-        if state.ws_manager_server and state.indicator_registry and state.ws_manager_server.client_count > 0:
+        if state.ws_manager_server and state.ws_manager_server.client_count > 0:
             with state._telemetry_span(
                 "runtime.periodic.indicator_broadcast.total",
                 {"clients": state.ws_manager_server.client_count},
             ):
-                snapshot = state.indicator_registry.get_frontend_snapshot()
+                snapshot = None
+                if state.indicator_scheduler:
+                    snapshot = state.indicator_scheduler.get_latest_snapshot()
+                elif state.indicator_registry:
+                    snapshot = state.indicator_registry.get_frontend_snapshot()
+                if not snapshot:
+                    continue
                 general_count = len(snapshot.get("general", {}))
                 # Log diagnostics every 60s
                 now = asyncio.get_event_loop().time()
@@ -741,7 +763,7 @@ async def _periodic_indicator_broadcast() -> None:
                         len(snapshot.get("depth", {})),
                     )
                 if general_count > 0:
-                    state.enqueue_ui_update("indicator_update")
+                    state.enqueue_ui_update("indicator_update", snapshot)
 
 
 async def _signal_evaluation_loop() -> None:
@@ -898,6 +920,9 @@ async def lifespan(app: FastAPI):
         registry=state.indicator_registry,
         config=settings,
     )
+    runtime_loop = asyncio.get_running_loop()
+    general_module.set_runtime_loop(runtime_loop)
+    orderflow_module.set_runtime_loop(runtime_loop)
     orderflow_module.set_alert_callback(_on_orderflow_alert)
     state.aggregator.set_period_open_callback(orderflow_module.on_period_open)
     state.indicator_registry.register_module(orderflow_module)
@@ -908,6 +933,7 @@ async def lifespan(app: FastAPI):
         registry=state.indicator_registry,
         rest_client=state.rest_client,
     )
+    depth_module.set_runtime_loop(runtime_loop)
     depth_module.set_alert_callback(_on_depth_alert)
     state.indicator_registry.register_module(depth_module)
     await depth_module.initialize()
@@ -946,6 +972,17 @@ async def lifespan(app: FastAPI):
         logger.warning(
             "CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar."
         )
+
+    state.indicator_scheduler = IndicatorScheduler(
+        interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
+        general_module=general_module,
+        orderflow_module=orderflow_module,
+        depth_module=depth_module,
+        signal_engine=state.signal_engine,
+        indicator_registry=state.indicator_registry,
+        main_loop=runtime_loop,
+    )
+    await state.indicator_scheduler.start()
 
     # 4. WebSocket server para el frontend
     state.ws_manager_server = ConnectionManager()
@@ -989,6 +1026,7 @@ async def lifespan(app: FastAPI):
 
     # 7. Inyectar estado en las rutas REST
     routes.set_app_state(state)
+    app.state.indicator_scheduler = state.indicator_scheduler
 
     # Paso 7 — Generador de estrategias
     import os as _os
@@ -1047,7 +1085,6 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_periodic_db_flush(), name="db-flush"),
         asyncio.create_task(_periodic_depth_rest_fetch(), name="depth-rest"),
         asyncio.create_task(_periodic_indicator_broadcast(), name="indicator-broadcast"),
-        asyncio.create_task(_signal_evaluation_loop(), name="signal-eval"),
         asyncio.create_task(_aggressive_snapshot_loop(), name="aggr-snapshots"),
     ]
 
@@ -1068,6 +1105,9 @@ async def lifespan(app: FastAPI):
         if task and not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+
+    if state.indicator_scheduler:
+        await state.indicator_scheduler.stop()
 
     # Detener telemetría runtime
     await state.eventloop_monitor.stop()

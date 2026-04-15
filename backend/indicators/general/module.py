@@ -34,6 +34,7 @@ class GeneralModule(BaseIndicatorModule):
         self._on_update: Any | None = None
         self._db: Any | None = None  # Database, inyectada opcionalmente via set_database()
         self._last_trade_publish_monotonic: float = 0.0
+        self._runtime_loop: asyncio.AbstractEventLoop | None = None
 
         # Caché de klines para VP
         self._cached_klines_1d: list[dict] = []
@@ -60,6 +61,10 @@ class GeneralModule(BaseIndicatorModule):
     def set_database(self, db: Any) -> None:
         """Inyecta la instancia de Database para persistencia."""
         self._db = db
+
+    def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Registra el loop principal para follow-ups async desde threads."""
+        self._runtime_loop = loop
 
     async def initialize(self) -> None:
         """Carga datos históricos y arranca polling tasks."""
@@ -354,6 +359,10 @@ class GeneralModule(BaseIndicatorModule):
 
     async def process_trade(self, trade: dict) -> None:
         """Actualiza todos los sub-calculadores con el trade."""
+        self.process_trade_sync(trade)
+
+    def process_trade_sync(self, trade: dict) -> None:
+        """Versión síncrona de process_trade para uso desde el scheduler."""
         ohlcv_data = self.ohlcv.update(trade)
 
         price_data = self.price_levels.update(trade["price"], trade["timestamp"])
@@ -419,10 +428,12 @@ class GeneralModule(BaseIndicatorModule):
         removed = vp_result.get("naked_vpocs_removed", [])
 
         if closed_bars or new_naked or removed:
-            asyncio.create_task(
-                self._persist_vp(closed_bars, new_naked, removed),
-                name="vp-persist",
-            )
+            coroutine = self._persist_vp(closed_bars, new_naked, removed)
+            try:
+                asyncio.get_running_loop().create_task(coroutine, name="vp-persist")
+            except RuntimeError:
+                if self._runtime_loop and not self._runtime_loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(coroutine, self._runtime_loop)
 
     async def _persist_vp(
         self,
@@ -443,6 +454,10 @@ class GeneralModule(BaseIndicatorModule):
 
     async def process_mark_price(self, data: dict) -> None:
         """Actualiza funding rate."""
+        self.process_mark_price_sync(data)
+
+    def process_mark_price_sync(self, data: dict) -> None:
+        """Versión síncrona de process_mark_price para el scheduler."""
         funding_data = self.funding.update(data)
         for name, value in funding_data.items():
             self._set(name, value)
@@ -450,41 +465,17 @@ class GeneralModule(BaseIndicatorModule):
     async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
         """Actualiza bar_stats con datos de cierre de período del aggregator."""
         if timeframe == "1D":
-            await self.vwap_multiperiod.update_daily(self._rest)
-            for name, value in self.vwap_multiperiod.get_indicators().items():
-                self._set(name, value)
+            await self._run_daily_close_followups(data, period_start)
+        self.on_period_close_sync(timeframe, data, period_start)
 
-            # Actualizar klines de vwap.py (fix: on_daily_close no se llamaba antes)
-            # y guardar la nueva kline en SQLite
-            volume = data.get("volume") or (
-                data.get("buy_volume", 0.0) + data.get("sell_volume", 0.0)
-            )
-            if data.get("close") and data.get("high") and data.get("low") and volume > 0:
-                kline = {
-                    "open":   data.get("open",  data["close"]),
-                    "high":   data["high"],
-                    "low":    data["low"],
-                    "close":  data["close"],
-                    "volume": volume,
-                }
-                self.vwap.on_daily_close(kline)
-                for name, value in self.vwap.get_indicators().items():
-                    self._set(name, value)
-
-                if self._db:
-                    asyncio.create_task(
-                        self._db.save_vwap_kline({
-                            "timestamp_ms": int(period_start * 1000),
-                            **kline,
-                        }),
-                        name="vwap-kline-persist",
-                    )
-
-            # Re-frescar VP 1M con los últimos 720 klines 1h
-            # (el perfil mensual necesita actualizarse cada día de cierre)
-            await self._load_vp_klines_1h()
-            for name, value in self.volume_profile.get_indicators().items():
-                self._set(name, value)
+    def on_period_close_sync(self, timeframe: str, data: dict, period_start: float) -> None:
+        """Versión síncrona del cierre de período para el scheduler."""
+        if timeframe == "1D":
+            if self._runtime_loop and not self._runtime_loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    self._run_daily_close_followups(data, period_start),
+                    self._runtime_loop,
+                )
 
         oi_current = self.oi.get_current()
         self.bar_stats.update_oi(oi_current.get("oi_current", 0.0))
@@ -519,7 +510,7 @@ class GeneralModule(BaseIndicatorModule):
                 ohlcv_bar["close"],
                 ohlcv_bar["high"],
                 ohlcv_bar["low"],
-                ohlcv_bar.get("timestamp", 0) or period_start * 1000,
+                ohlcv_bar.get("timestamp", 0) or period_start,
             )
             for name, value in breakout_indicators.items():
                 self._set(name, value)
@@ -542,6 +533,37 @@ class GeneralModule(BaseIndicatorModule):
                 self._set("vwap_session", vwap)
                 self._set(f"vwap_{timeframe}", vwap)
                 self._set("price_above_vwap_session", close > vwap)
+
+    async def _run_daily_close_followups(self, data: dict, period_start: float) -> None:
+        """Ejecuta follow-ups async del cierre diario fuera del hot path."""
+        await self.vwap_multiperiod.update_daily(self._rest)
+        for name, value in self.vwap_multiperiod.get_indicators().items():
+            self._set(name, value)
+
+        volume = data.get("volume") or (
+            data.get("buy_volume", 0.0) + data.get("sell_volume", 0.0)
+        )
+        if data.get("close") and data.get("high") and data.get("low") and volume > 0:
+            kline = {
+                "open": data.get("open", data["close"]),
+                "high": data["high"],
+                "low": data["low"],
+                "close": data["close"],
+                "volume": volume,
+            }
+            self.vwap.on_daily_close(kline)
+            for name, value in self.vwap.get_indicators().items():
+                self._set(name, value)
+
+            if self._db:
+                await self._db.save_vwap_kline({
+                    "timestamp_ms": int(period_start),
+                    **kline,
+                })
+
+        await self._load_vp_klines_1h()
+        for name, value in self.volume_profile.get_indicators().items():
+            self._set(name, value)
 
     async def reset_daily(self) -> None:
         """Reinicia indicadores de sesión."""

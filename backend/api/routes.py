@@ -8,7 +8,7 @@ import uuid
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 
 from backend.config import TIMEFRAMES
 from backend.utils.logger import get_logger
@@ -125,7 +125,7 @@ async def get_hot_path_health() -> dict:
     issues: list[str] = []
     if not event_loop.get("running", True):
         issues.append("Event loop lag probe inactivo")
-    elif event_loop.get("current_lag_ms", 0.0) > 5000.0:
+    elif event_loop.get("current_lag_ms", 0.0) > 15000.0:
         issues.append(f"Event loop lag: {event_loop['current_lag_ms']}ms")
 
     if aggtrade_age_ms is not None and aggtrade_age_ms > 15000.0:
@@ -167,6 +167,26 @@ async def get_hot_path_health() -> dict:
         "websocket": websocket_stats,
         "issues": issues,
     }
+
+
+@router.get("/scheduler/stats")
+async def get_scheduler_stats(request: Request) -> dict:
+    """Métricas del IndicatorScheduler desacoplado del hot path."""
+    scheduler = getattr(request.app.state, "indicator_scheduler", None)
+    if not scheduler:
+        return {
+            "interval_s": 0.0,
+            "cycles_total": 0,
+            "last_cycle_ms": 0.0,
+            "avg_cycle_ms": 0.0,
+            "max_cycle_ms": 0.0,
+            "trades_buffered": 0,
+            "depth_pending": False,
+            "running": False,
+            "message": "IndicatorScheduler no inicializado",
+        }
+
+    return scheduler.get_stats()
 
 
 @router.get("/telemetry")

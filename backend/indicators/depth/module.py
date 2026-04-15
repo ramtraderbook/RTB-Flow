@@ -31,6 +31,7 @@ class DepthModule(BaseIndicatorModule):
         self.registry = registry
         self.rest_client = rest_client
         self._alert_callback: Callable | None = None
+        self._runtime_loop: asyncio.AbstractEventLoop | None = None
         self._current_price: float = 0.0
         self._last_indicator_update: float = 0.0
         self._indicator_throttle: float = 0.5  # segundos
@@ -87,6 +88,10 @@ class DepthModule(BaseIndicatorModule):
     def set_alert_callback(self, callback: Callable) -> None:
         self._alert_callback = callback
 
+    def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Registra el loop principal para emitir alertas desde threads."""
+        self._runtime_loop = loop
+
     def set_wall_persistence(self, analyzer: WallPersistenceAnalyzer) -> None:
         """Inyecta el WallPersistenceAnalyzer y arranca su tarea periódica."""
         self.wall_persistence = analyzer
@@ -107,6 +112,10 @@ class DepthModule(BaseIndicatorModule):
 
     async def process_trade(self, trade: dict) -> None:
         """Acumula trade para correlación con el book."""
+        self.process_trade_sync(trade)
+
+    def process_trade_sync(self, trade: dict) -> None:
+        """Versión síncrona de process_trade para el scheduler."""
         self.book_tracker.add_trade(trade)
         self.absorption_passive.add_trade(trade)
         price = float(trade.get("price", 0))
@@ -117,6 +126,10 @@ class DepthModule(BaseIndicatorModule):
 
     async def process_depth(self, depth: dict) -> None:
         """Procesa snapshot del orderbook."""
+        self.process_depth_sync(depth)
+
+    def process_depth_sync(self, depth: dict) -> None:
+        """Versión síncrona de process_depth para el scheduler."""
         self.book_tracker.process_depth(depth)
 
     async def on_period_close(self, timeframe: str, data: dict, period_start: float) -> None:
@@ -282,7 +295,12 @@ class DepthModule(BaseIndicatorModule):
         if now_ms - last_emit < cooldown_ms:
             return
         self._last_alert_emit_ms[key] = now_ms
-        asyncio.create_task(self._alert_callback({"type": "depth_alert", "data": data}))
+        coroutine = self._alert_callback({"type": "depth_alert", "data": data})
+        try:
+            asyncio.get_running_loop().create_task(coroutine)
+        except RuntimeError:
+            if self._runtime_loop and not self._runtime_loop.is_closed():
+                asyncio.run_coroutine_threadsafe(coroutine, self._runtime_loop)
 
     async def _periodic_persistence_analysis(self) -> None:
         """Analiza muros persistentes cada 5 minutos y publica indicadores."""
