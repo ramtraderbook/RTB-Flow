@@ -347,3 +347,15 @@ const SEMANTIC = {
   warning:   '#f59e0b',  // alerta, datos insuficientes
 }
 ```
+
+---
+
+## 13. Layout Responsive
+
+El `TradingPage` mantiene siempre la arquitectura de 4 columnas y resuelve la responsividad con tres capas complementarias:
+
+1. **Scroll horizontal del layout principal:** la grilla usa `width: '100%'` con `minWidth: '1800px'`. Si el viewport es menor a 1800px, el contenedor padre habilita scroll horizontal sin reordenar las columnas 1-3.
+2. **Container Queries en columna 4:** la columna de indicadores declara `container-type: inline-size` con `@container indicator-column` para apilar filas automáticamente cuando el ancho real de esa columna no alcanza.
+3. **Overflow por panel:** los wrappers `.indicator-panel-shell` usan `overflow-x: auto` como fallback para tablas anchas, evitando cortes visuales cuando un panel individual necesita más ancho.
+
+**Regla crítica:** no usar `width: max-content` en la grilla principal del dashboard. Esa configuración genera expansión artificial del grid e inconsistencias con las container queries de la columna 4.

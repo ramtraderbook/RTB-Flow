@@ -683,6 +683,8 @@ El dashboard utiliza un layout de **4 columnas**:
 8. Depth Alerts
 9. Depth Signals
 
+**Nota responsive:** La grilla usa `width: '100%'` con `minWidth: '1800px'`. Si el viewport es menor a 1800px, el contenedor padre hace scroll horizontal. La columna 4 usa CSS Container Queries (`@container indicator-column`) para apilar filas automáticamente cuando el espacio real es insuficiente. No usar `width: max-content` en la grilla — causa expansión artificial e inconsistencias con los container queries.
+
 **Paneles removidos del dashboard:** SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel (funcionalidad de señales disponible vía backend, no en UI)
 
 ### DOM Table — Columnas y Funcionalidad

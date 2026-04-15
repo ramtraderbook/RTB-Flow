@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useLocation } from 'react-router-dom'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
@@ -27,8 +27,6 @@ import DepthSignalsPanel from '../components/DepthSignalsPanel'
 export default function TradingPage() {
   const location = useLocation()
   const col3Ref = useRef(null)
-  const col4Ref = useRef(null)
-  const [col4Width, setCol4Width] = useState(0)
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
   useEffect(() => {
@@ -67,22 +65,6 @@ export default function TradingPage() {
 
     return () => clearTimeout(timer)
   }, [location.hash])
-
-  useEffect(() => {
-    if (!col4Ref.current || typeof ResizeObserver === 'undefined') return
-
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[0]
-      const inlineSize = Array.isArray(entry.contentBoxSize)
-        ? entry.contentBoxSize[0]?.inlineSize
-        : entry.contentBoxSize?.inlineSize
-
-      setCol4Width(Math.round(inlineSize || entry.contentRect.width || 0))
-    })
-
-    ro.observe(col4Ref.current)
-    return () => ro.disconnect()
-  }, [])
 
   return (
     <>
@@ -129,10 +111,7 @@ export default function TradingPage() {
 
           {/* Columna 4 — Resto de indicadores */}
           <div
-            ref={(node) => {
-              col3Ref.current = node
-              col4Ref.current = node
-            }}
+            ref={col3Ref}
             className="indicator-column-container"
             style={{
               display: 'flex',
@@ -146,21 +125,6 @@ export default function TradingPage() {
               containerName: 'indicator-column',
             }}
           >
-            <div
-              style={{
-                position: 'sticky',
-                top: 0,
-                zIndex: 999,
-                background: '#1e293b',
-                padding: '4px 8px',
-                fontSize: '11px',
-                fontFamily: 'JetBrains Mono, monospace',
-                color: '#f59e0b',
-                borderBottom: '1px solid #334155',
-              }}
-            >
-              COL4: {col4Width}px | pairs-stack: {col4Width <= 1380 ? 'YES' : 'NO'} | triple-stack: {col4Width <= 1180 ? 'YES' : 'NO'}
-            </div>
             {/* ── Volumen y estructura de precio ── */}
             <div
               id="panel-volume-row"
