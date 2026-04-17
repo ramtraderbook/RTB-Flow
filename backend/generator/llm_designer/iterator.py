@@ -186,89 +186,122 @@ class StrategyIterator:
         best_fitness_seen = 0.0
         last_result: IterationResult | None = None
 
+        # Contadores acumulados accesibles desde el except (para mark_run_completed en fallo)
+        self._best_fitness = 0.0
+        self._passed_count = 0
+        self._failed_count = 0
+
         logger.info(
             "[StrategyIterator] Iniciando loop run_id=%s max_iter=%d target_passed=%d budget=$%.4f",
             run_id, max_iter, self._cfg.target_passed, self._cfg.max_budget_usd,
         )
 
-        for iteration in range(1, max_iter + 1):
+        try:
+            for iteration in range(1, max_iter + 1):
 
-            # ── Check criterios de parada ANTES de la iteración ──────────────
-            stop = self._check_stop_criteria(
-                iteration, summary, consecutive_failures, no_improvement_count
-            )
-            if stop:
-                summary.stop_reason = stop
-                break
+                # ── Check criterios de parada ANTES de la iteración ──────────────
+                stop = self._check_stop_criteria(
+                    iteration, summary, consecutive_failures, no_improvement_count
+                )
+                if stop:
+                    summary.stop_reason = stop
+                    break
 
-            # ── Check de detención externa ────────────────────────────────────
-            if self._stop_flag.is_set():
-                summary.stop_reason = StopReason.STOPPED
-                logger.info("[StrategyIterator] Loop detenido externamente en iteración %d", iteration)
-                break
+                # ── Check de detención externa ────────────────────────────────────
+                if self._stop_flag.is_set():
+                    summary.stop_reason = StopReason.STOPPED
+                    logger.info("[StrategyIterator] Loop detenido externamente en iteración %d", iteration)
+                    break
 
-            # ── Ejecutar iteración ────────────────────────────────────────────
-            logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
-            iter_result = await self._run_iteration(
-                iteration=iteration,
-                last_result=last_result,
-                data_dir=data_dir,
-                output_dir=output_dir,
-            )
+                # ── Ejecutar iteración ────────────────────────────────────────────
+                logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
+                iter_result = await self._run_iteration(
+                    iteration=iteration,
+                    last_result=last_result,
+                    data_dir=data_dir,
+                    output_dir=output_dir,
+                )
 
-            # ── Actualizar contadores ──────────────────────────────────────────
-            summary.iterations.append(iter_result)
-            summary.total_iterations = iteration
-            summary.total_cost_usd += iter_result.cost_usd
-            summary.total_prompt_tokens += iter_result.prompt_tokens
-            summary.total_completion_tokens += iter_result.completion_tokens
-            summary.total_latency_ms += iter_result.latency_ms
-            self._total_cost = summary.total_cost_usd
+                # ── Actualizar contadores ──────────────────────────────────────────
+                summary.iterations.append(iter_result)
+                summary.total_iterations = iteration
+                summary.total_cost_usd += iter_result.cost_usd
+                summary.total_prompt_tokens += iter_result.prompt_tokens
+                summary.total_completion_tokens += iter_result.completion_tokens
+                summary.total_latency_ms += iter_result.latency_ms
+                self._total_cost = summary.total_cost_usd
 
-            if iter_result.passed:
-                summary.passed_count += 1
-                consecutive_failures = 0
-                if iter_result.fitness_score > summary.best_fitness:
-                    summary.best_fitness = iter_result.fitness_score
-                    summary.best_strategy_name = iter_result.strategy_name
-            elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
-                summary.failed_count += 1
-                consecutive_failures += 1
+                if iter_result.passed:
+                    summary.passed_count += 1
+                    consecutive_failures = 0
+                    if iter_result.fitness_score > summary.best_fitness:
+                        summary.best_fitness = iter_result.fitness_score
+                        summary.best_strategy_name = iter_result.strategy_name
+                elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
+                    summary.failed_count += 1
+                    consecutive_failures += 1
 
-            # Paciencia: mejora del fitness
-            if iter_result.fitness_score > best_fitness_seen:
-                best_fitness_seen = iter_result.fitness_score
-                no_improvement_count = 0
+                # Paciencia: mejora del fitness
+                if iter_result.fitness_score > best_fitness_seen:
+                    best_fitness_seen = iter_result.fitness_score
+                    no_improvement_count = 0
+                else:
+                    no_improvement_count += 1
+
+                # Sincronizar contadores de instancia (usados en el except)
+                self._best_fitness = summary.best_fitness
+                self._passed_count = summary.passed_count
+                self._failed_count = summary.failed_count
+
+                # Actualizar best en storage
+                if iter_result.fitness_score > 0:
+                    try:
+                        await self._storage.update_run_stats(
+                            run_id=run_id,
+                            best_fitness=summary.best_fitness,
+                            passed_count=summary.passed_count,
+                            failed_count=summary.failed_count,
+                        )
+                    except Exception as exc:
+                        logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
+
+                last_result = iter_result
+
+                # ── Log progreso ──────────────────────────────────────────────────
+                status = "PASS" if iter_result.passed else iter_result.outcome.value
+                logger.info(
+                    "[StrategyIterator] iter=%d status=%s fitness=%.4f cost_total=$%.4f "
+                    "passed=%d failed=%d",
+                    iteration, status, iter_result.fitness_score,
+                    summary.total_cost_usd, summary.passed_count, summary.failed_count,
+                )
+
             else:
-                no_improvement_count += 1
+                # Loop terminó por max_iterations
+                summary.stop_reason = StopReason.MAX_ITERATIONS
+                summary.total_iterations = max_iter
 
-            # Actualizar best en storage
-            if iter_result.fitness_score > 0:
-                try:
-                    await self._storage.update_run_stats(
-                        run_id=run_id,
-                        best_fitness=summary.best_fitness,
-                        passed_count=summary.passed_count,
-                        failed_count=summary.failed_count,
-                    )
-                except Exception as exc:
-                    logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
-
-            last_result = iter_result
-
-            # ── Log progreso ──────────────────────────────────────────────────
-            status = "PASS" if iter_result.passed else iter_result.outcome.value
-            logger.info(
-                "[StrategyIterator] iter=%d status=%s fitness=%.4f cost_total=$%.4f "
-                "passed=%d failed=%d",
-                iteration, status, iter_result.fitness_score,
-                summary.total_cost_usd, summary.passed_count, summary.failed_count,
+        except Exception as exc:
+            logger.exception(
+                "[StrategyIterator] Loop LLM abortado por excepción no manejada en run %s",
+                run_id,
             )
-
-        else:
-            # Loop terminó por max_iterations
-            summary.stop_reason = StopReason.MAX_ITERATIONS
-            summary.total_iterations = max_iter
+            try:
+                await self._storage.mark_run_completed(
+                    run_id=run_id,
+                    final_status="failed",
+                    best_fitness=self._best_fitness if self._best_fitness else None,
+                    passed_count=self._passed_count,
+                    failed_count=self._failed_count,
+                )
+            except Exception as storage_exc:
+                logger.warning(
+                    "[StrategyIterator] No se pudo marcar run como failed tras excepción: %s",
+                    storage_exc,
+                )
+            raise
+        finally:
+            pass  # placeholder para cleanup futuro (ej: cerrar conexiones externas)
 
         summary.elapsed_seconds = time.time() - start_time
 
@@ -559,9 +592,22 @@ class StrategyIterator:
                 llm_reasoning=result.llm_reasoning,
             )
         except Exception as exc:
-            logger.warning(
-                "[StrategyIterator] No se pudo persistir iteración %d: %s",
-                iteration_number, exc,
+            # Resumen de datos intentados (truncado, sin campos sensibles)
+            iteration_data_summary = {
+                "run_id": self._run.run_id,
+                "iteration_number": iteration_number,
+                "strategy_name": result.strategy_name,
+                "outcome": result.outcome.value,
+                "fitness_score": result.fitness_score,
+                "passed": result.passed,
+                "yaml_len": len(result.yaml_content or "") if result.yaml_content else 0,
+                "reasoning_preview": (result.llm_reasoning or "")[:200],
+            }
+            logger.exception(
+                "[StrategyIterator] save_llm_iteration falló en iter %d del run %s. "
+                "Datos que se intentaban guardar: %s. "
+                "Tipo de error: %s",
+                iteration_number, self._run.run_id, iteration_data_summary, type(exc).__name__,
             )
 
     # ── Criterios de parada ───────────────────────────────────────────────────

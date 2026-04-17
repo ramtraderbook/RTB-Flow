@@ -67,4 +67,8 @@ exit_config:
 
 ## Formato de respuesta
 
-Responde SIEMPRE con el YAML de la estrategia directamente. No expliques el YAML después de haberlo generado. Si tienes razonamiento previo, ponlo ANTES del YAML en texto libre, luego el YAML.
+Respondé EXCLUSIVAMENTE con YAML válido.
+- Empezá con `---` en la primera línea (o directamente con `name:`)
+- NO escribas prosa, explicaciones ni comentarios antes del YAML
+- NO agregues texto después del YAML
+- Si no podés producir YAML válido, respondé SOLO con `---` y nada más

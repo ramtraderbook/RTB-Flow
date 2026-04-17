@@ -34,3 +34,11 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 6. NO incluyas `position_size` — se inyecta automáticamente.
 
 Genera el YAML ahora:
+
+---
+
+IMPORTANTE: respondé EXCLUSIVAMENTE con YAML válido.
+- Empezá con `---` en la primera línea
+- NO escribas prosa, explicaciones ni comentarios antes del YAML
+- NO agregues texto después del YAML
+- Si no podés producir YAML válido, respondé SOLO con `---` y nada más
