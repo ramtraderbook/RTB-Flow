@@ -10,8 +10,9 @@ from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Cache de instancias por nombre de proveedor
-_provider_cache: dict[str, LLMProvider] = {}
+# Cache de instancias por (provider, model) — evita retornar la instancia
+# de un modelo diferente cuando se solicita el mismo proveedor con otro modelo.
+_provider_cache: dict[tuple[str, str], LLMProvider] = {}
 
 
 def get_provider(
@@ -30,6 +31,8 @@ def get_provider(
         provider_name: 'anthropic' | 'opencode_zen'.
               Si None, usa LLM_DEFAULT_PROVIDER de settings.
         model: Modelo opcional para override del default del provider.
+              La clave de cache es (provider, model_resuelto) para evitar que
+              dos llamadas con distinto modelo compartan la misma instancia.
         api_key: API key opcional. Si None, usa settings.
         force_new: Si True, ignora el cache y crea una instancia nueva.
 
@@ -40,15 +43,33 @@ def get_provider(
         LLMConfigError: Si el proveedor no existe o la API key no esta configurada.
     """
     from backend.config import settings
+    from backend.llm.catalog import get_provider_info as catalog_provider_info
 
     resolved = (provider_name or settings.llm_default_provider).lower().strip()
 
-    if not force_new and resolved in _provider_cache:
-        return _provider_cache[resolved]
+    # Resolver el modelo efectivo ANTES de consultar el cache para que
+    # (provider, "claude-sonnet-4-6") y (provider, None→"claude-sonnet-4-6")
+    # compartan la misma entrada.
+    effective_model: str
+    if model:
+        effective_model = model
+    elif settings.llm_default_model:
+        effective_model = settings.llm_default_model
+    else:
+        try:
+            pinfo = catalog_provider_info(resolved)
+            effective_model = pinfo.default_model
+        except Exception:
+            effective_model = ""
 
-    provider = _create_provider(resolved, settings, api_key=api_key, model=model)
-    _provider_cache[resolved] = provider
-    logger.info("Proveedor LLM inicializado: %s", resolved)
+    cache_key = (resolved, effective_model)
+
+    if not force_new and cache_key in _provider_cache:
+        return _provider_cache[cache_key]
+
+    provider = _create_provider(resolved, settings, api_key=api_key, model=effective_model or None)
+    _provider_cache[cache_key] = provider
+    logger.info("Proveedor LLM inicializado: %s model=%s", resolved, effective_model)
     return provider
 
 

@@ -12,6 +12,7 @@
  */
 
 import { create } from 'zustand'
+import { useShallow } from 'zustand/react/shallow'
 
 const API = '/api/generator'
 
@@ -550,7 +551,23 @@ export const useGeneratorStore = create((set, get) => ({
 }))
 
 // ── Hook por defecto ──────────────────────────────────────────────────────────
+// Usa useShallow para evitar re-renders cuando el store cambia en campos
+// que el componente no consume. Los selectores atómicos de abajo son más
+// eficientes para componentes que solo necesitan uno o dos campos.
 
 export default function useGenerator() {
-  return useGeneratorStore()
+  return useGeneratorStore(useShallow((s) => s))
 }
+
+// ── Selectores atómicos (zero re-render penalty) ──────────────────────────────
+
+export const useGeneratorStatus     = () => useGeneratorStore((s) => s.status)
+export const useGeneratorRunId      = () => useGeneratorStore((s) => s.runId)
+export const useGeneratorRunType    = () => useGeneratorStore((s) => s.runType)
+export const useGeneratorProgress   = () => useGeneratorStore((s) => s.progress)
+export const useGeneratorLoading    = () => useGeneratorStore((s) => s.loading)
+export const useGeneratorToast      = () => useGeneratorStore((s) => s.toast)
+export const useGeneratorResults    = () => useGeneratorStore((s) => s.results)
+export const useGeneratorAllResults = () => useGeneratorStore((s) => s.allResults)
+export const useGeneratorConfig     = () => useGeneratorStore(useShallow((s) => s.config))
+export const useGeneratorLLMConfig  = () => useGeneratorStore(useShallow((s) => s.config.llm))

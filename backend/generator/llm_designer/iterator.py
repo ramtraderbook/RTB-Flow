@@ -341,8 +341,17 @@ class StrategyIterator:
         user_msg = request.messages[-1] if request.messages else None
         if user_msg:
             self._ctx_manager.add_message(user_msg)
-        # Añadir la respuesta del asistente
-        self._ctx_manager.add_assistant(response.content)
+        # Añadir la respuesta del asistente al historial.
+        # Para YAML_STRATEGY con prefill, el contenido devuelto por la API
+        # es la continuación posterior al prefill "---\n". Guardamos el mensaje
+        # completo (prefill + contenido) para que el historial sea coherente y
+        # el LLM en la siguiente iteración vea una respuesta YAML válida, no
+        # un fragmento que empieza a mitad del documento.
+        from backend.llm.base import ResponseFormat
+        if request.response_format == ResponseFormat.YAML_STRATEGY and not response.content.startswith("---"):
+            self._ctx_manager.add_assistant("---\n" + response.content)
+        else:
+            self._ctx_manager.add_assistant(response.content)
 
         # ── 3. Parsear la respuesta ───────────────────────────────────────────
         parse_result = self._parser.parse(response.content)

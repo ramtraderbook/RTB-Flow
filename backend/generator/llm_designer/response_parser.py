@@ -152,12 +152,27 @@ class ResponseParser:
         return None
 
     def _try_direct_yaml(self, content: str) -> str | None:
-        """Detecta YAML directo: el contenido comienza con 'name:'."""
-        # Buscar la primera línea que inicie 'name:'
-        match = self._NAME_START_RE.search(content)
-        if match:
-            # Tomar desde esa posición hasta el final
-            return content[match.start():].strip()
+        """Detecta YAML directo: busca 'name:' solo dentro de un bloque YAML delimitado.
+
+        Estrategia:
+        1. Si hay delimitador '---', extraer el bloque desde ahí y buscar 'name:' dentro.
+        2. Si no hay delimitador, solo aceptar si 'name:' está al inicio del texto (sin prose previo).
+        Esto evita capturar 'name:' mencionado en el razonamiento libre del LLM.
+        """
+        # Estrategia 1: bloque delimitado con '---'
+        dash_pattern = re.compile(r"^---\s*$", re.MULTILINE)
+        dash_match = dash_pattern.search(content)
+        if dash_match:
+            block = content[dash_match.start():].strip()
+            if self._NAME_START_RE.search(block):
+                return block
+            return None
+
+        # Estrategia 2: 'name:' al inicio absoluto del texto (sin prose previo)
+        # Solo si el texto comienza (tras posible whitespace) con 'name:'
+        stripped = content.lstrip()
+        if stripped and self._NAME_START_RE.match(stripped):
+            return stripped
         return None
 
     def _try_json(self, content: str) -> str | None:
@@ -188,24 +203,28 @@ class ResponseParser:
         """Extrae texto de razonamiento previo al YAML.
 
         El reasoning es cualquier texto antes del primer bloque de código
-        o antes de la primera línea 'name:'.
+        o antes del delimitador '---'. No busca 'name:' en texto libre para
+        evitar capturar 'name:' mencionado en el razonamiento del LLM.
         """
-        # Si hay bloque yaml explícito, el reasoning es todo lo previo
+        # Si hay bloque yaml explícito (```yaml), el reasoning es todo lo previo
         match = self._YAML_BLOCK_RE.search(content)
         if match and match.start() > 0:
             return content[:match.start()].strip()
-
-        # Si el YAML comienza directamente con 'name:', no hay reasoning
-        name_match = self._NAME_START_RE.search(content)
-        if name_match and name_match.start() == 0:
-            return ""
-
-        if name_match and name_match.start() > 0:
-            return content[:name_match.start()].strip()
 
         # Si hay bloque de código genérico
         code_match = self._CODE_BLOCK_RE.search(content)
         if code_match and code_match.start() > 0:
             return content[:code_match.start()].strip()
+
+        # Si hay delimitador '---', el reasoning es lo previo al delimitador
+        dash_pattern = re.compile(r"^---\s*$", re.MULTILINE)
+        dash_match = dash_pattern.search(content)
+        if dash_match and dash_match.start() > 0:
+            return content[:dash_match.start()].strip()
+
+        # Si el texto empieza directamente con 'name:' (sin prose), no hay reasoning
+        stripped = content.lstrip()
+        if stripped and self._NAME_START_RE.match(stripped):
+            return ""
 
         return ""
