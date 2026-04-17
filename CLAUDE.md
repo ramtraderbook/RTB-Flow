@@ -101,6 +101,7 @@ MOTOR DE SEÑALES (Paso 4) — Modo Mercado, Convergencia de Indicadores
 | Módulo AI | AI Analysis Engine (claude-sonnet-4-6) | ✅ Completado |
 | DepthRecorders | DepthRecorder 30s/SQLite + DepthHFRecorder 1s/Parquet | ✅ Completado |
 | Supervisor | Script supervisor 24/7 (backend + HFRecorder + frontend) | ✅ Completado |
+| LLM Generator | Generación autónoma de estrategias con LLMs (StrategyIterator + loop autónomo + frontend completo) | ✅ Completado |
 | Paso 6 | Análisis Sensibilidad y Robustez | Pendiente |
 | Paso 7 | Crear y probar estrategias | Pendiente |
 | Paso 8 | Motor de Ejecución (trading real) | Pendiente |
@@ -123,7 +124,8 @@ RTB-Flow-v1.0/
 ├── docs/                         # Documentación detallada por módulo
 │   ├── DEPTH_AND_SUPERVISOR.md   # DepthRecorders + Supervisor 24/7
 │   ├── SIGNAL_ENGINE.md          # Motor de Señales + Freshness + ExitManager
-│   └── AI_MODULE.md              # AI Analysis Engine completo
+│   ├── AI_MODULE.md              # AI Analysis Engine completo
+│   └── LLM_GENERATOR.md          # LLM Generator: loop autónomo, modelos, endpoints, CLI
 │
 ├── backend/
 │   ├── main.py                   # FastAPI app, lifespan, wiring de callbacks
@@ -144,14 +146,17 @@ RTB-Flow-v1.0/
 │   │   └── strategies/           # YAMLs: momentum, absorption_fade, squeeze_breakout
 │   ├── backtest/                 # config, data_downloader, data_loader, replay, simulator, metrics, report
 │   ├── ai_analysis/              # collector, dom_processor, prompt_builder, claude_client, response_parser, module, routes
-│   ├── api/                      # routes.py + ws_server.py
+│   ├── generator/                # GeneratorEngine, GeneratorStorage, Combinator, Fitness, LLMRunConfig
+│   │   └── llm_designer/         # StrategyIterator, DesignerConfig, PromptBuilder, ResponseParser, ContextManager
+│   ├── llm/                      # LLMProvider ABC, AnthropicProvider, OpenCodeZenProvider, factory, catalog
+│   ├── api/                      # routes.py + ws_server.py + generator_routes.py
 │   ├── storage/                  # database.py (SQLite)
 │   └── utils/                    # logger.py, formatters.py
 │
 ├── frontend/src/
 │   ├── components/               # Tablas y paneles por módulo
-│   ├── hooks/                    # useStore.js, useWebSocket.js, useAnalysis.js
-│   ├── pages/                    # TradingPage, BacktestPage, AnalysisPage
+│   ├── hooks/                    # useStore.js, useWebSocket.js, useAnalysis.js, useGenerator.js
+│   ├── pages/                    # TradingPage, BacktestPage, AnalysisPage, GeneratorPage
 │   └── styles/
 │
 ├── data/
@@ -164,6 +169,7 @@ RTB-Flow-v1.0/
     ├── download_history.py       # CLI descarga datos históricos
     ├── run_backtest.py           # CLI backtesting
     ├── depth_recorder_cli.py     # CLI control del DepthHFRecorder
+    ├── llm_generator.py          # CLI stateless para runs LLM
     └── supervisor.py             # Supervisor 24/7
 ```
 
@@ -663,6 +669,7 @@ Antes de trabajar en un módulo específico, lee el archivo correspondiente en `
 | `docs/DEPTH_AND_SUPERVISOR.md` | DepthRecorders (30s + HF), Supervisor 24/7, CLI, endpoints, decisiones técnicas | Trabajo en recorders, supervisor, grabación de datos |
 | `docs/SIGNAL_ENGINE.md` | Motor de señales, FreshnessTracker, ExitManager, flujo evaluate(), backtesting | Trabajo en estrategias, señales, backtesting, salidas |
 | `docs/AI_MODULE.md` | AI Analysis Engine completo: arquitectura, endpoints, protocolo 5 pasos, decisiones | Trabajo en el módulo de análisis AI |
+| `docs/LLM_GENERATOR.md` | LLM Generator: loop autónomo, modelos, endpoints, CLI, integración con GeneratorEngine | Trabajo en generación LLM de estrategias |
 
 ---
 
