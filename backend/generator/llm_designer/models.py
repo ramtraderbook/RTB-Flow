@@ -1,0 +1,189 @@
+"""
+Modelos del LLM Designer — RTB-Flow v1.0
+
+Define los dataclasses del loop autónomo de generación de estrategias:
+  DesignerConfig  — parámetros del loop (presupuesto, paciencia, dry-run, etc.)
+  IterationOutcome — resultado de una iteración individual
+  StopReason      — razón de detención del loop
+  LoopSummary     — resumen final del loop completo
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+# ─── Enums ────────────────────────────────────────────────────────────────────
+
+
+class StopReason(str, Enum):
+    """Razones por las que el loop puede detenerse."""
+    TARGET_REACHED   = "target_reached"    # Se alcanzaron N estrategias aprobadas
+    MAX_ITERATIONS   = "max_iterations"    # Se agotaron todas las iteraciones del run
+    BUDGET_EXCEEDED  = "budget_exceeded"   # Se superó el presupuesto USD
+    MAX_FAILURES     = "max_failures"      # Demasiados fallos consecutivos
+    PATIENCE_REACHED = "patience_reached"  # N iteraciones sin mejorar el mejor fitness
+    STOPPED          = "stopped"           # stop() llamado externamente
+    ERROR            = "error"             # Error fatal no recuperable
+
+
+class IterationOutcome(str, Enum):
+    """Resultado de una iteración individual."""
+    PASS         = "pass"          # Fitness aprobado
+    FAIL_FITNESS = "fail_fitness"  # Backtest OK pero no pasó fitness
+    FAIL_BACKTEST = "fail_backtest" # Backtest falló (datos, replay error)
+    FAIL_PARSE   = "fail_parse"    # YAML inválido o no parseable
+    FAIL_VALIDATE = "fail_validate" # YAML parseable pero estrategia inválida
+    SKIPPED      = "skipped"       # dry_run=True, no se ejecutó backtest
+
+
+# ─── DesignerConfig ───────────────────────────────────────────────────────────
+
+
+@dataclass
+class DesignerConfig:
+    """Parámetros de control del loop autónomo del LLM Designer.
+
+    Estos parámetros son independientes de LLMRunConfig (que contiene los
+    parámetros de backtest, fitness, timeframes, etc.). DesignerConfig solo
+    controla el comportamiento del loop: cuándo parar, cuánto gastar, etc.
+    """
+
+    # ── Proveedor LLM ─────────────────────────────────────────────────────────
+    provider: str = "anthropic"
+    """Proveedor LLM a usar: 'anthropic' | 'opencode_zen'."""
+
+    model: str | None = None
+    """Modelo específico. Si None, usa el default_model del proveedor."""
+
+    temperature: float = 0.7
+    """Creatividad del LLM (0.0 = determinista, 1.0 = muy creativo)."""
+
+    max_tokens: int = 4096
+    """Tokens máximos de salida por request."""
+
+    response_format: str = "yaml_strategy"
+    """Formato de respuesta: 'yaml_strategy' | 'json' | 'text'."""
+
+    # ── Criterios de parada ───────────────────────────────────────────────────
+    target_passed: int = 1
+    """Número de estrategias aprobadas que detienen el loop."""
+
+    max_budget_usd: float = 1.0
+    """Presupuesto máximo en USD. El loop para antes de excederlo."""
+
+    max_failures: int = 5
+    """Máximo de fallos CONSECUTIVOS antes de parar el loop."""
+
+    patience: int = 10
+    """Máximo de iteraciones sin mejorar best_fitness antes de parar."""
+
+    # ── Comportamiento ────────────────────────────────────────────────────────
+    dry_run: bool = False
+    """Si True, ejecuta el loop y genera YAMLs pero NO corre backtest ni evalúa fitness."""
+
+    context_window_budget: float = 0.85
+    """Fracción del context window del modelo que puede usarse antes de trimear historial."""
+
+    max_context_turns: int = 20
+    """Número máximo de turnos (user+assistant) a mantener en el historial trimado."""
+
+
+# ─── IterationResult ──────────────────────────────────────────────────────────
+
+
+@dataclass
+class IterationResult:
+    """Resultado de una iteración completa del loop."""
+
+    iteration: int
+    """Número de iteración (1-based)."""
+
+    outcome: IterationOutcome
+    """Resultado de esta iteración."""
+
+    # ── YAML generado ─────────────────────────────────────────────────────────
+    yaml_raw: str = ""
+    """YAML crudo devuelto por el LLM (sin procesar)."""
+
+    yaml_content: str = ""
+    """YAML válido listo para usar (puede diferir de yaml_raw si hubo limpieza)."""
+
+    strategy_name: str = ""
+    """Nombre de la estrategia extraído del YAML."""
+
+    # ── Backtest / Fitness ────────────────────────────────────────────────────
+    fitness_score: float = 0.0
+    """Fitness score (0.0–1.0). 0.0 si no se ejecutó backtest."""
+
+    passed: bool = False
+    """True si la estrategia pasó todos los filtros de fitness."""
+
+    filter_failures: list[str] = field(default_factory=list)
+    """Razones por las que falló fitness. Vacío si passed=True."""
+
+    backtest_metrics: dict[str, Any] = field(default_factory=dict)
+    """Métricas clave del backtest para el prompt de siguiente iteración."""
+
+    # ── LLM metadata ──────────────────────────────────────────────────────────
+    llm_reasoning: str = ""
+    """Razonamiento del LLM (si usa <thinking> o similar)."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+
+    # ── Error ─────────────────────────────────────────────────────────────────
+    error_msg: str = ""
+    """Mensaje de error si outcome es FAIL_* o hay excepción."""
+
+    def is_pass(self) -> bool:
+        return self.outcome == IterationOutcome.PASS
+
+    def is_recoverable(self) -> bool:
+        """True si el error es recuperable y el loop puede continuar."""
+        return self.outcome not in (IterationOutcome.SKIPPED,)
+
+
+# ─── LoopSummary ──────────────────────────────────────────────────────────────
+
+
+@dataclass
+class LoopSummary:
+    """Resumen final del loop autónomo al terminar."""
+
+    run_id: str
+    stop_reason: StopReason
+
+    total_iterations: int = 0
+    passed_count: int = 0
+    failed_count: int = 0
+
+    best_fitness: float = 0.0
+    best_strategy_name: str = ""
+
+    total_cost_usd: float = 0.0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_latency_ms: float = 0.0
+
+    elapsed_seconds: float = 0.0
+
+    iterations: list[IterationResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "stop_reason": self.stop_reason.value,
+            "total_iterations": self.total_iterations,
+            "passed_count": self.passed_count,
+            "failed_count": self.failed_count,
+            "best_fitness": round(self.best_fitness, 4),
+            "best_strategy_name": self.best_strategy_name,
+            "total_cost_usd": round(self.total_cost_usd, 6),
+            "total_tokens": self.total_prompt_tokens + self.total_completion_tokens,
+            "elapsed_seconds": round(self.elapsed_seconds, 2),
+        }

@@ -1,0 +1,277 @@
+"""Proveedor Anthropic — RTB-Flow v1.0."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from backend.llm.base import LLMProvider, LLMRequest, LLMResponse, LLMUsage, ResponseFormat
+from backend.llm.catalog import get_provider_info, get_model_info
+from backend.llm.cost_tracker import calculate_cost, cost_tracker
+from backend.llm.exceptions import (
+    LLMAPIError,
+    LLMConfigError,
+    LLMConnectionError,
+    LLMContentFilterError,
+    LLMInvalidResponseError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMTokenLimitError,
+)
+from backend.llm.retry import retry_llm
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Aproximacion: 1 token ~ 4 caracteres para Claude
+_CHARS_PER_TOKEN = 4
+
+
+class AnthropicProvider(LLMProvider):
+    """Proveedor LLM usando AsyncAnthropic (lazy import).
+
+    Soporta:
+    - Texto libre (ResponseFormat.TEXT)
+    - JSON mode via beta header (ResponseFormat.JSON)
+    - YAML prefill para ResponseFormat.YAML_STRATEGY
+    - Timeout por request desde request.timeout_seconds
+
+    Los modelos disponibles y pricing se leen de catalog.yaml.
+    """
+
+    def __init__(self, api_key: str, default_model: str | None = None) -> None:
+        """
+        Args:
+            api_key: ANTHROPIC_API_KEY. Nunca se loguea.
+            default_model: Modelo por defecto. Si None, usa el del catalogo.
+        """
+        if not api_key:
+            raise LLMConfigError(
+                "ANTHROPIC_API_KEY no configurada. "
+                "Agrega ANTHROPIC_API_KEY=sk-ant-... al archivo .env"
+            )
+        self._api_key = api_key
+        self._catalog_info = get_provider_info("anthropic")
+        self._default_model = default_model or self._catalog_info.default_model
+        self._client: Any = None  # lazy init
+
+    @property
+    def provider_name(self) -> str:
+        return "anthropic"
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
+
+    def list_models(self) -> list[str]:
+        return [m for m, info in self._catalog_info.models.items() if not info.deprecated]
+
+    def validate_model(self, model: str) -> bool:
+        return model in self._catalog_info.models
+
+    def count_tokens(self, text: str, model: str | None = None) -> int:
+        """Estimacion aproximada: len(text) / 4 caracteres por token."""
+        return max(1, len(text) // _CHARS_PER_TOKEN)
+
+    def estimate_cost(self, prompt_tokens: int, completion_tokens: int, model: str | None = None) -> float:
+        return calculate_cost(model or self._default_model, prompt_tokens, completion_tokens)
+
+    def _get_client(self) -> Any:
+        """Lazy init del cliente AsyncAnthropic."""
+        if self._client is None:
+            try:
+                import anthropic
+                self._client = anthropic.AsyncAnthropic(api_key=self._api_key)
+            except ImportError as exc:
+                raise LLMConfigError(
+                    "Libreria 'anthropic' no instalada. "
+                    "Ejecuta: pip install anthropic>=0.40.0"
+                ) from exc
+        return self._client
+
+    def _build_api_kwargs(
+        self, request: LLMRequest, target_model: str
+    ) -> dict[str, Any]:
+        """Construye el dict de kwargs para client.messages.create()."""
+        messages = request.get_effective_messages()
+
+        # Extraer system y messages de usuario
+        system_text: str | None = None
+        chat_messages: list[dict[str, str]] = []
+        for msg in messages:
+            from backend.llm.base import LLMRole
+            if msg.role == LLMRole.SYSTEM:
+                system_text = msg.content
+            else:
+                chat_messages.append({"role": msg.role.value, "content": msg.content})
+
+        if not chat_messages:
+            # Fallback: crear mensaje de usuario desde system_prompt o vacio
+            chat_messages = [{"role": "user", "content": request.system_prompt or "ping"}]
+
+        kwargs: dict[str, Any] = {
+            "model": target_model,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "messages": chat_messages,
+        }
+
+        if system_text:
+            kwargs["system"] = system_text
+
+        # Stop sequences
+        if request.stop_sequences:
+            kwargs["stop_sequences"] = request.stop_sequences
+
+        # JSON mode via beta header
+        if request.response_format == ResponseFormat.JSON:
+            kwargs["betas"] = ["json-object-2024-12-01"]
+
+        # YAML prefill: fuerza que la respuesta comience con "---\n"
+        if request.response_format == ResponseFormat.YAML_STRATEGY:
+            kwargs["messages"] = chat_messages + [
+                {"role": "assistant", "content": "---\n"}
+            ]
+
+        # Timeout por request (la SDK acepta timeout como parametro directo)
+        timeout = request.timeout_seconds
+        if timeout and timeout > 0:
+            kwargs["timeout"] = timeout
+
+        return kwargs
+
+    @retry_llm(caller="anthropic")
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        """Ejecuta la solicitud contra la API de Anthropic."""
+        import anthropic
+
+        target_model = request.model or self._default_model
+        client = self._get_client()
+        kwargs = self._build_api_kwargs(request, target_model)
+
+        t0 = self._now_ms()
+        try:
+            response = await client.messages.create(**kwargs)
+        except anthropic.AuthenticationError as exc:
+            raise LLMConfigError("API key de Anthropic invalida.") from exc
+        except anthropic.PermissionDeniedError as exc:
+            raise LLMConfigError(f"Acceso denegado por Anthropic: {exc}") from exc
+        except anthropic.RateLimitError as exc:
+            raise LLMRateLimitError(
+                "Rate limit de Anthropic alcanzado. Espera unos minutos.",
+                provider="anthropic",
+            ) from exc
+        except anthropic.APITimeoutError as exc:
+            raise LLMTimeoutError("Timeout en la conexion con Anthropic.") from exc
+        except anthropic.APIConnectionError as exc:
+            raise LLMConnectionError(
+                "Error de conexion con Anthropic. Verifica la red."
+            ) from exc
+        except anthropic.BadRequestError as exc:
+            msg = str(exc).lower()
+            if "token" in msg and ("limit" in msg or "exceed" in msg):
+                raise LLMTokenLimitError(
+                    f"Prompt supera el limite de tokens del modelo {target_model}."
+                ) from exc
+            raise LLMAPIError(
+                f"Solicitud invalida a Anthropic: {exc}",
+                status_code=400,
+                provider="anthropic",
+            ) from exc
+        except anthropic.APIStatusError as exc:
+            raise LLMAPIError(
+                f"Error de API Anthropic (HTTP {exc.status_code}): {exc.message}",
+                status_code=exc.status_code,
+                provider="anthropic",
+            ) from exc
+        except Exception as exc:
+            logger.error("[anthropic] Error inesperado: %s", exc)
+            raise LLMAPIError(f"Error inesperado con Anthropic: {exc}", provider="anthropic") from exc
+
+        latency = self._now_ms() - t0
+
+        finish_reason = response.stop_reason
+        if finish_reason == "max_tokens":
+            logger.warning(
+                "[anthropic] Respuesta truncada por max_tokens=%d model=%s",
+                request.max_tokens, target_model,
+            )
+
+        # Extraer texto — puede ser vacio si fue bloqueado internamente
+        if not response.content:
+            raise LLMInvalidResponseError(
+                "Anthropic retorno una respuesta sin contenido."
+            )
+        content = response.content[0].text
+
+        # Prefill YAML: el contenido ya empieza con "---\n" por el prefill
+        # No necesitamos agregar nada extra.
+
+        usage = LLMUsage.from_counts(
+            prompt=response.usage.input_tokens if response.usage else None,
+            completion=response.usage.output_tokens if response.usage else None,
+            estimated_cost_usd=self.estimate_cost(
+                response.usage.input_tokens if response.usage else 0,
+                response.usage.output_tokens if response.usage else 0,
+                response.model or target_model,
+            ),
+        )
+
+        cost_tracker.record(
+            usage,
+            response.model or target_model,
+            provider=self.provider_name,
+            caller=str(request.metadata.get("caller", "llm")),
+            latency_ms=latency,
+        )
+
+        logger.info(
+            "LLM request provider=%s model=%s input_tokens=%d output_tokens=%d latency_ms=%.1f cost_usd=%.6f",
+            self.provider_name,
+            response.model or target_model,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            latency,
+            usage.estimated_cost_usd,
+        )
+
+        return LLMResponse(
+            content=content,
+            model=response.model or target_model,
+            provider=self.provider_name,
+            usage=usage,
+            finish_reason=finish_reason,
+            latency_ms=latency,
+            raw_response={
+                "stop_reason": finish_reason,
+                "model": response.model,
+                "usage": {"input": usage.prompt_tokens, "output": usage.completion_tokens},
+            },
+        )
+
+    async def health_check(self) -> dict[str, Any]:
+        """Verifica conectividad enviando un mensaje minimo."""
+        t0 = self._now_ms()
+        try:
+            client = self._get_client()
+            await client.messages.create(
+                model=self._default_model,
+                max_tokens=10,
+                messages=[{"role": "user", "content": "ping"}],
+            )
+            latency = self._now_ms() - t0
+            return {
+                "ok": True,
+                "provider": self.provider_name,
+                "model": self._default_model,
+                "detail": "OK",
+                "latency_ms": round(latency, 1),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "provider": self.provider_name,
+                "model": self._default_model,
+                "detail": str(exc),
+                "latency_ms": round(self._now_ms() - t0, 1),
+            }

@@ -1,0 +1,132 @@
+"""Helper de reintentos con backoff exponencial + jitter — RTB-Flow v1.0."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
+
+from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMError
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+T = TypeVar("T")
+
+
+async def with_retry(
+    fn: Callable[[], Awaitable[T]],
+    *,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+    backoff_multiplier: float = 2.0,
+    max_delay: float = 60.0,
+    jitter: bool = True,
+    caller: str = "llm",
+) -> T:
+    """Ejecuta fn con backoff exponencial + jitter para errores transitorios.
+
+    Estrategia:
+    - Reintenta solo errores en RETRYABLE_ERRORS (RateLimit, Timeout, Connection).
+    - Falla inmediatamente para NON_RETRYABLE_ERRORS (Config, ContentFilter,
+      InvalidResponse, TokenLimit).
+    - Para LLMRateLimitError con retry_after, respeta ese valor como delay minimo.
+    - Jitter aleatorio del 20% para evitar thundering herd.
+    - Errores no-LLM se propagan inmediatamente sin reintentar.
+
+    Args:
+        fn: Coroutine factory sin argumentos que sera invocada en cada intento.
+        max_retries: Numero total de intentos (1 = sin reintentos).
+        base_delay: Delay base en segundos para el primer reintento.
+        backoff_multiplier: Factor multiplicador del backoff exponencial (default 2.0).
+        max_delay: Techo del delay entre reintentos (segundos).
+        jitter: Si True, agrega jitter +-20% al delay calculado.
+        caller: Identificador del llamador para logs.
+
+    Returns:
+        Resultado de fn en el primer intento exitoso.
+
+    Raises:
+        El ultimo error reintentable si se agotaron los intentos.
+        El error inmediato si no es reintentable.
+    """
+    from backend.llm.exceptions import LLMRateLimitError
+
+    last_exc: LLMError | None = None
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            return await fn()
+
+        except NON_RETRYABLE_ERRORS:
+            # Propagar inmediatamente — no hay punto en reintentar
+            raise
+
+        except RETRYABLE_ERRORS as exc:
+            last_exc = exc
+
+            if attempt >= max_retries:
+                logger.warning(
+                    "[retry][%s] Intento %d/%d agotado (%s): %s",
+                    caller, attempt, max_retries, type(exc).__name__, exc,
+                )
+                raise
+
+            # Calcular delay: respetar retry_after si el proveedor lo indica
+            retry_after: float | None = getattr(exc, "retry_after", None)
+            if retry_after and retry_after > 0:
+                raw_delay = float(retry_after)
+            else:
+                raw_delay = min(base_delay * (backoff_multiplier ** (attempt - 1)), max_delay)
+
+            if jitter:
+                raw_delay *= 1.0 + random.uniform(-0.2, 0.2)
+
+            delay = max(0.1, min(raw_delay, max_delay))
+
+            logger.warning(
+                "[retry][%s] Intento %d/%d fallido (%s). Reintentando en %.2fs...",
+                caller, attempt, max_retries, type(exc).__name__, delay,
+            )
+            await asyncio.sleep(delay)
+
+        except LLMError:
+            # Otros LLMError no clasificados — propagar inmediatamente
+            raise
+
+        except Exception as exc:
+            # Errores del sistema no-LLM — propagar siempre inmediatamente
+            logger.error("[retry][%s] Error inesperado no reintentable: %s", caller, exc)
+            raise
+
+    # Nunca se alcanza, pero satisface al type checker
+    raise last_exc  # type: ignore[misc]
+
+
+def retry_llm(
+    *,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+    backoff_multiplier: float = 2.0,
+    max_delay: float = 60.0,
+    jitter: bool = True,
+    caller: str = "llm",
+) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
+    """Decorator async para aplicar with_retry() a metodos LLM."""
+
+    def _decorator(fn: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
+        async def _wrapped(*args, **kwargs):
+            return await with_retry(
+                lambda: fn(*args, **kwargs),
+                max_retries=max_retries,
+                base_delay=base_delay,
+                backoff_multiplier=backoff_multiplier,
+                max_delay=max_delay,
+                jitter=jitter,
+                caller=caller,
+            )
+
+        return _wrapped
+
+    return _decorator

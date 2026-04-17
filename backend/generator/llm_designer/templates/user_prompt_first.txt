@@ -1,0 +1,36 @@
+Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpetual Futures.
+
+## Configuración del run
+
+- **Dirección**: {direction}
+- **Timeframes de trigger**: {trigger_timeframes}
+- **Timeframes de contexto**: {context_timeframes}
+- **Modo de backtest**: {backtest_mode}
+- **Período de evaluación**: {date_from} → {date_to}
+
+## Objetivos de fitness (deben cumplirse TODOS)
+
+{fitness_targets_text}
+
+## Restricciones de salida
+
+{exit_constraints_text}
+
+## Indicadores disponibles
+
+### Indicadores REQUERIDOS (elige al menos 1 para required_conditions)
+{required_indicators_text}
+
+### Indicadores OPCIONALES (elige 2-4 para optional_conditions)
+{optional_indicators_text}
+
+## Instrucciones
+
+1. Diseña una estrategia {direction} que explote señales de Order Flow en timeframes cortos.
+2. Usa al menos 2 indicadores de `required_conditions` que estén altamente correlacionados con el movimiento de precio en {trigger_timeframes}.
+3. Agrega 3-5 opciones en `optional_conditions` con `min_required: 2` para aumentar la confianza sin sobrefiltrar.
+4. El SL debe estar entre {sl_range_text}. Elige el valor más apropiado según la volatilidad esperada.
+5. Usa `context_invalidation: true` en el exit_config para cerrar si el contexto macro se invalida.
+6. NO incluyas `position_size` — se inyecta automáticamente.
+
+Genera el YAML ahora:

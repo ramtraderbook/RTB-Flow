@@ -4,7 +4,9 @@ Modelos de configuración para el generador de estrategias — RTB-Flow v1.0
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -180,3 +182,184 @@ class GeneratorConfig:
 
     shuffle: bool = True
     """Mezcla las estrategias antes de backtest para muestreo aleatorio del espacio."""
+
+
+# ─── LLMRunConfig ─────────────────────────────────────────────────────────────
+
+
+@dataclass
+class LLMRunConfig:
+    """Configuración persistida para runs LLM compatibles con CLI + web UI."""
+
+    run_id: str
+    run_type: str = "llm"
+    source: str = "cli"
+
+    # Basic
+    direction: str = "BOTH"
+    trigger_timeframes: list[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
+    context_timeframes: list[str] = field(default_factory=lambda: ["4h", "1D"])
+    backtest_mode: str = "fast"
+    date_from: str = ""
+    date_to: str = ""
+    max_iterations: int = 25
+
+    # Capital
+    initial_capital: float = 10000.0
+    leverage: int = 10
+    sizing_mode: str = "fixed_usd"
+    sizing_params: dict[str, Any] = field(default_factory=dict)
+
+    # Constraints / targets / filters
+    exit_constraints: dict[str, Any] = field(default_factory=dict)
+    fitness_targets: dict[str, Any] = field(default_factory=dict)
+    indicator_filters: dict[str, Any] = field(default_factory=dict)
+
+    # Snapshot / state
+    catalog_snapshot: dict[str, Any] = field(default_factory=dict)
+    status: str = "in_progress"
+    best_fitness: float = 0.0
+    passed_count: int = 0
+    failed_count: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+
+    # Backtest extras
+    slippage_pct: float = 0.01
+    taker_fee: float = 0.00055
+    maker_fee: float = 0.00020
+    label: str = ""
+
+    @property
+    def timeframes(self) -> list[str]:
+        """Alias backward-compatible para código previo."""
+        return self.trigger_timeframes
+
+    @property
+    def modules(self) -> list[str]:
+        return list(self.indicator_filters.get("modules", []))
+
+    @property
+    def families(self) -> list[str] | None:
+        return self.indicator_filters.get("families")
+
+    @property
+    def excludes(self) -> list[str]:
+        return list(self.indicator_filters.get("exclude", []))
+
+    def validate(self) -> list[str]:
+        """Valida la configuración para persistencia segura."""
+        errors: list[str] = []
+        if not self.run_id:
+            errors.append("run_id vacío")
+        if self.run_type != "llm":
+            errors.append(f"run_type='{self.run_type}' inválido")
+        if self.source not in ("cli", "web"):
+            errors.append(f"source='{self.source}' inválido")
+        if self.direction not in ("LONG", "SHORT", "BOTH"):
+            errors.append(f"direction='{self.direction}' inválido")
+        if self.backtest_mode not in ("fast", "precise", "full"):
+            errors.append(f"backtest_mode='{self.backtest_mode}' inválido")
+        if self.sizing_mode not in ("fixed_usd", "pct_capital", "convergence"):
+            errors.append(f"sizing_mode='{self.sizing_mode}' inválido")
+        if self.max_iterations < 1:
+            errors.append("max_iterations debe ser >= 1")
+        if self.initial_capital <= 0:
+            errors.append("initial_capital debe ser > 0")
+        if self.leverage <= 0:
+            errors.append("leverage debe ser > 0")
+        if not self.trigger_timeframes:
+            errors.append("trigger_timeframes no puede estar vacío")
+        if not self.indicator_filters.get("modules"):
+            errors.append("indicator_filters.modules no puede estar vacío")
+        return errors
+
+    def to_db_dict(self) -> dict[str, Any]:
+        """Serializa la config completa a un dict persistible."""
+        return {
+            "run_id": self.run_id,
+            "run_type": self.run_type,
+            "source": self.source,
+            "direction": self.direction,
+            "trigger_timeframes": self.trigger_timeframes,
+            "context_timeframes": self.context_timeframes,
+            "backtest_mode": self.backtest_mode,
+            "date_from": self.date_from,
+            "date_to": self.date_to,
+            "max_iterations": self.max_iterations,
+            "initial_capital": self.initial_capital,
+            "leverage": self.leverage,
+            "sizing_mode": self.sizing_mode,
+            "sizing_params": self.sizing_params,
+            "exit_constraints": self.exit_constraints,
+            "fitness_targets": self.fitness_targets,
+            "indicator_filters": self.indicator_filters,
+            "catalog_snapshot": self.catalog_snapshot,
+            "status": self.status,
+            "best_fitness": self.best_fitness,
+            "passed_count": self.passed_count,
+            "failed_count": self.failed_count,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "slippage_pct": self.slippage_pct,
+            "taker_fee": self.taker_fee,
+            "maker_fee": self.maker_fee,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_db_row(cls, row: dict[str, Any]) -> "LLMRunConfig":
+        """Reconstruye config desde una fila de DB tolerando DBs viejas."""
+        config_json = row.get("config_json") or "{}"
+        try:
+            payload = json.loads(config_json) if isinstance(config_json, str) else dict(config_json)
+        except Exception:
+            payload = {}
+
+        def _json_field(name: str, default: Any) -> Any:
+            raw = row.get(name)
+            if raw in (None, ""):
+                return payload.get(name, default)
+            if isinstance(raw, str):
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return payload.get(name, default)
+            return raw
+
+        def _field(name: str, default: Any) -> Any:
+            value = row.get(name)
+            if value not in (None, ""):
+                return value
+            return payload.get(name, default)
+
+        return cls(
+            run_id=_field("run_id", payload.get("run_id", "")),
+            run_type=_field("run_type", "llm"),
+            source=_field("source", "cli"),
+            direction=_field("direction", "BOTH"),
+            trigger_timeframes=_json_field("trigger_timeframes", payload.get("trigger_timeframes", payload.get("timeframes", ["5m", "15m", "1h"]))),
+            context_timeframes=_json_field("context_timeframes", payload.get("context_timeframes", ["4h", "1D"])),
+            backtest_mode=_field("backtest_mode", "fast"),
+            date_from=_field("date_from", ""),
+            date_to=_field("date_to", ""),
+            max_iterations=int(_field("max_iterations", 25) or 25),
+            initial_capital=float(_field("initial_capital", 10000.0) or 10000.0),
+            leverage=int(_field("leverage", 10) or 10),
+            sizing_mode=_field("sizing_mode", payload.get("sizing_mode", "fixed_usd")),
+            sizing_params=_json_field("sizing_params", payload.get("sizing_params", {})),
+            exit_constraints=_json_field("exit_constraints", payload.get("exit_constraints", {})),
+            fitness_targets=_json_field("fitness_targets", payload.get("fitness_targets", {})),
+            indicator_filters=_json_field("indicator_filters", payload.get("indicator_filters", {})),
+            catalog_snapshot=_json_field("catalog_snapshot", payload.get("catalog_snapshot", {})),
+            status=_field("status", "in_progress"),
+            best_fitness=float(_field("best_fitness", 0.0) or 0.0),
+            passed_count=int(_field("passed_count", 0) or 0),
+            failed_count=int(_field("failed_count", 0) or 0),
+            created_at=_field("created_at", ""),
+            updated_at=_field("updated_at", ""),
+            slippage_pct=float(payload.get("slippage_pct", 0.01)),
+            taker_fee=float(payload.get("taker_fee", 0.00055)),
+            maker_fee=float(payload.get("maker_fee", 0.00020)),
+            label=payload.get("label", ""),
+        )

@@ -1,0 +1,21 @@
+## Resultado de la iteración {iteration_number}
+
+**Estrategia**: `{strategy_name}`
+**Outcome**: {outcome}
+**Fitness score**: {fitness_score:.4f}
+
+### Métricas del backtest
+
+{metrics_text}
+
+### {result_header}
+
+{result_detail}
+
+---
+
+## Instrucciones para la siguiente iteración
+
+{iteration_instructions}
+
+Genera una nueva estrategia YAML mejorada ahora:

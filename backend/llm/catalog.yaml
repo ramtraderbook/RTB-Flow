@@ -1,0 +1,317 @@
+# backend/llm/catalog.yaml
+#
+# UNICA fuente de verdad para modelos y pricing de LLM providers.
+# Editar este archivo cuando un provider agregue/quite modelos o cambie precios.
+#
+# Actualizado: 2026-04-16
+#
+# Campos:
+#   id               - ID del modelo tal como lo acepta la API
+#   family           - familia de endpoint: claude | gpt | gemini | oss
+#   context_window   - ventana de contexto en tokens
+#                      NOTA: valores de context_window en GPT (400000) son una
+#                      estimacion razonable para la familia GPT-5 ya que la doc
+#                      de Zen no los especifica. Actualizar tras testing real.
+#   input_price_per_1m  - USD por 1M tokens de entrada
+#   output_price_per_1m - USD por 1M tokens de salida
+#   capabilities     - lista: chat, json_mode, vision, tool_use, code
+#   deprecated       - true si ya no esta disponible (mantener para costos retroactivos)
+#   notes            - comentario opcional
+
+providers:
+
+  # ============================================================
+  # Anthropic -- API directa
+  # ============================================================
+  anthropic:
+    display_name: "Anthropic"
+    base_url: "https://api.anthropic.com"
+    api_key_env: "ANTHROPIC_API_KEY"
+    auth_type: "x-api-key"
+    default_model: "claude-sonnet-4-6"
+    notes: "Direct Anthropic API. Official SDK."
+    models:
+      - id: "claude-sonnet-4-6"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Default model for RTB-Flow AI and LLM generator."
+      - id: "claude-sonnet-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-opus-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 15.00
+        output_price_per_1m: 75.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-haiku-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 0.80
+        output_price_per_1m: 4.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+
+  # ============================================================
+  # OpenCode Zen -- AI Gateway (4 endpoints, 4 formatos)
+  # ============================================================
+  opencode_zen:
+    display_name: "OpenCode Zen"
+    base_url: "https://opencode.ai/zen/v1"
+    api_key_env: "OPENCODE_ZEN_API_KEY"
+    auth_type: "bearer"
+    default_model: "qwen3.6-plus"
+    notes: "AI gateway routing to multiple providers. 4 endpoints based on model family."
+    # Mapeo familia -> endpoint path (relativo al base_url)
+    endpoints:
+      gpt: "/responses"
+      claude: "/messages"
+      gemini: "/models/{model_id}"
+      oss: "/chat/completions"
+    models:
+      # --- GPT family (endpoint: /responses, formato OpenAI Responses API) ---
+      - id: "gpt-5.4"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 2.50
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.4-pro"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 30.00
+        output_price_per_1m: 180.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Premium reasoning model, very expensive."
+      - id: "gpt-5.4-mini"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 0.75
+        output_price_per_1m: 4.50
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.4-nano"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 0.20
+        output_price_per_1m: 1.25
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.3-codex"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.75
+        output_price_per_1m: 14.00
+        capabilities: ["chat", "json_mode", "code"]
+      - id: "gpt-5.3-codex-spark"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.75
+        output_price_per_1m: 14.00
+        capabilities: ["chat", "code"]
+      - id: "gpt-5.2"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.75
+        output_price_per_1m: 14.00
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.2-codex"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.75
+        output_price_per_1m: 14.00
+        capabilities: ["chat", "code"]
+      - id: "gpt-5.1"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.07
+        output_price_per_1m: 8.50
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.1-codex"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.07
+        output_price_per_1m: 8.50
+        capabilities: ["chat", "code"]
+      - id: "gpt-5.1-codex-max"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.25
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "code"]
+      - id: "gpt-5.1-codex-mini"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 0.25
+        output_price_per_1m: 2.00
+        capabilities: ["chat", "code"]
+      - id: "gpt-5"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.07
+        output_price_per_1m: 8.50
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5-codex"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 1.07
+        output_price_per_1m: 8.50
+        capabilities: ["chat", "code"]
+      - id: "gpt-5-nano"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "Free tier - may have rate limits."
+
+      # --- Claude family (endpoint: /messages, formato Anthropic) ---
+      - id: "claude-opus-4-7"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 5.00
+        output_price_per_1m: 25.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-opus-4-6"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 5.00
+        output_price_per_1m: 25.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-opus-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 5.00
+        output_price_per_1m: 25.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Zen pricing differs from direct Anthropic ($15/$75 direct vs $5/$25 via Zen)."
+      - id: "claude-opus-4-1"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 15.00
+        output_price_per_1m: 75.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-sonnet-4-6"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-sonnet-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Extended context >200K priced at $6/$22.50. Implement as single model at base pricing."
+      - id: "claude-sonnet-4"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-haiku-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 1.00
+        output_price_per_1m: 5.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      - id: "claude-3-5-haiku"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 0.80
+        output_price_per_1m: 4.00
+        capabilities: ["chat"]
+        notes: "Used internally by OpenCode for session titles. Low cost."
+
+      # --- Gemini family (endpoint: /models/{id}, formato Google) ---
+      - id: "gemini-3.1-pro"
+        family: "gemini"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 12.00
+        capabilities: ["chat", "json_mode", "vision"]
+        notes: "Extended context >200K priced at $4/$18. Implement as single model at base pricing."
+      - id: "gemini-3-flash"
+        family: "gemini"
+        context_window: 1000000
+        input_price_per_1m: 0.50
+        output_price_per_1m: 3.00
+        capabilities: ["chat", "json_mode", "vision"]
+
+      # --- OSS family (endpoint: /chat/completions, formato OpenAI-compatible) ---
+      - id: "qwen3.6-plus"
+        family: "oss"
+        context_window: 131072
+        input_price_per_1m: 0.50
+        output_price_per_1m: 3.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Default model for RTB-Flow Zen. Cheap and capable."
+      - id: "qwen3.5-plus"
+        family: "oss"
+        context_window: 131072
+        input_price_per_1m: 0.20
+        output_price_per_1m: 1.20
+        capabilities: ["chat", "json_mode"]
+      - id: "minimax-m2.5"
+        family: "oss"
+        context_window: 256000
+        input_price_per_1m: 0.30
+        output_price_per_1m: 1.20
+        capabilities: ["chat", "json_mode"]
+      - id: "minimax-m2.5-free"
+        family: "oss"
+        context_window: 256000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "Limited-time free. Collects data for model improvement."
+      - id: "glm-5.1"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 1.40
+        output_price_per_1m: 4.40
+        capabilities: ["chat", "json_mode"]
+      - id: "glm-5"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 1.00
+        output_price_per_1m: 3.20
+        capabilities: ["chat", "json_mode"]
+      - id: "kimi-k2.5"
+        family: "oss"
+        context_window: 200000
+        input_price_per_1m: 0.60
+        output_price_per_1m: 3.00
+        capabilities: ["chat", "json_mode"]
+      - id: "big-pickle"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "Stealth model. Limited-time free."
+      - id: "mimo-v2-pro-free"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "Limited-time free. Collects data."
+      - id: "mimo-v2-omni-free"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "Limited-time free. Collects data."
+      - id: "nemotron-3-super-free"
+        family: "oss"
+        context_window: 128000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat"]
+        notes: "NVIDIA endpoint. Limited-time free."

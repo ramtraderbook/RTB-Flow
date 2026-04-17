@@ -25,6 +25,17 @@ class Settings(BaseSettings):
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
     anthropic_api_key: str = ""
+    # ── Claves de proveedores LLM ──────────────────────────────────────────────
+    opencode_zen_api_key: str = ""
+    opencode_zen_base_url: str = "https://opencode.ai/zen/v1"
+    # ── Configuracion global LLM ───────────────────────────────────────────────
+    llm_default_provider: str = "anthropic"
+    llm_default_model: str = "claude-sonnet-4-6"
+    llm_max_retries: int = 3
+    llm_timeout_seconds: float = 120.0
+    llm_temperature: float = 0.7
+    llm_max_tokens: int = 8192
+    # ── Config existente ───────────────────────────────────────────────────────
     frontend_broadcast_pressure_enabled: bool = True
     write_queue_maxsize: int = 256
     write_queue_stats_interval_s: float = 60.0

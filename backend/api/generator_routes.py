@@ -126,6 +126,58 @@ class SaveBody(BaseModel):
     pass   # sin body extra; usa el strategies_dir del engine
 
 
+# ── Modelos Pydantic — LLM runs ───────────────────────────────────────────────
+
+class LLMRunConfigBody(BaseModel):
+    """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
+    direction: str = "BOTH"
+    trigger_timeframes: list[str] = ["5m", "15m", "1h"]
+    context_timeframes: list[str] = ["4h", "1D"]
+    backtest_mode: str = "fast"
+    date_from: str = "2026-01-01"
+    date_to: str = "2026-03-10"
+    max_iterations: int = 25
+    initial_capital: float = 10000.0
+    leverage: int = 10
+    sizing_mode: str = "fixed_usd"
+    sizing_params: dict = {}
+    exit_constraints: dict = {}
+    fitness_targets: dict = {}
+    indicator_filters: dict = {}
+    slippage_pct: float = 0.01
+    taker_fee: float = 0.00055
+    maker_fee: float = 0.00020
+    label: str = ""
+    source: str = "web"
+
+
+class LLMDesignerConfigBody(BaseModel):
+    """Parámetros del loop autónomo del LLM Designer."""
+    provider: str = "anthropic"
+    model: str | None = None
+    temperature: float = 0.7
+    max_tokens: int = 4096
+    response_format: str = "yaml_strategy"
+    target_passed: int = 1
+    max_budget_usd: float = 1.0
+    # Nombres de UI → mapean a DesignerConfig.max_failures y .patience
+    max_consecutive_failures: int = 5
+    no_improvement_patience: int = 10
+    dry_run: bool = False
+    context_window_budget: float = 0.85
+    max_context_turns: int = 20
+
+
+class LLMRunBody(BaseModel):
+    """Body completo para iniciar un run LLM autónomo."""
+    run_config: LLMRunConfigBody = LLMRunConfigBody()
+    designer: LLMDesignerConfigBody = LLMDesignerConfigBody()
+
+
+class LLMStopBody(BaseModel):
+    run_id: str
+
+
 # ── Helper: convertir Pydantic → GeneratorConfig ──────────────────────────────
 
 def _body_to_generator_config(body: RunBody):
@@ -177,6 +229,63 @@ def _body_to_generator_config(body: RunBody):
     )
 
 
+def _build_llm_run_config(body: LLMRunBody, run_id: str):
+    """Convierte LLMRunBody → LLMRunConfig dataclass."""
+    from backend.generator.models import LLMRunConfig
+
+    rc = body.run_config
+    return LLMRunConfig(
+        run_id=run_id,
+        run_type="llm",
+        source=rc.source,
+        direction=rc.direction,
+        trigger_timeframes=list(rc.trigger_timeframes),
+        context_timeframes=list(rc.context_timeframes),
+        backtest_mode=rc.backtest_mode,
+        date_from=rc.date_from,
+        date_to=rc.date_to,
+        max_iterations=rc.max_iterations,
+        initial_capital=rc.initial_capital,
+        leverage=rc.leverage,
+        sizing_mode=rc.sizing_mode,
+        sizing_params=dict(rc.sizing_params),
+        exit_constraints=dict(rc.exit_constraints),
+        fitness_targets=dict(rc.fitness_targets),
+        indicator_filters=dict(rc.indicator_filters),
+        slippage_pct=rc.slippage_pct,
+        taker_fee=rc.taker_fee,
+        maker_fee=rc.maker_fee,
+        label=rc.label,
+    )
+
+
+def _build_designer_config(body: LLMRunBody):
+    """Convierte LLMDesignerConfigBody → DesignerConfig dataclass.
+
+    Mapeo de nombres de UI → nombres reales del dataclass:
+      max_consecutive_failures → max_failures
+      no_improvement_patience  → patience
+      enforce_diversity        → NO existe, ignorar
+    """
+    from backend.generator.llm_designer.models import DesignerConfig
+
+    d = body.designer
+    return DesignerConfig(
+        provider=d.provider,
+        model=d.model,
+        temperature=d.temperature,
+        max_tokens=d.max_tokens,
+        response_format=d.response_format,
+        target_passed=d.target_passed,
+        max_budget_usd=d.max_budget_usd,
+        max_failures=d.max_consecutive_failures,
+        patience=d.no_improvement_patience,
+        dry_run=d.dry_run,
+        context_window_budget=d.context_window_budget,
+        max_context_turns=d.max_context_turns,
+    )
+
+
 def _manual_body_to_generator_config(body: RunManualBody):
     """Convierte RunManualBody → GeneratorConfig en modo manual."""
     run_body = RunBody(
@@ -202,7 +311,7 @@ def _manual_body_to_generator_config(body: RunManualBody):
     return _body_to_generator_config(run_body)
 
 
-# ── Background runner ─────────────────────────────────────────────────────────
+# ── Background runners ────────────────────────────────────────────────────────
 
 async def _run_in_background(config, run_id: str) -> None:
     """Corre el engine en background y persiste el resultado."""
@@ -248,6 +357,75 @@ async def _run_in_background(config, run_id: str) -> None:
                     "total_strategies": 0, "tested": 0, "passed": 0, "failed": 0,
                     "current_strategy": "", "elapsed_seconds": 0,
                     "estimated_remaining_seconds": 0,
+                    "error_message": str(exc),
+                })
+            except Exception:
+                pass
+    finally:
+        _current_run_id = None
+        _current_task = None
+        if engine:
+            engine._progress_callbacks.clear()
+
+
+async def _run_llm_in_background(run_config, designer_config, run_id: str) -> None:
+    """Corre el LLM loop en background y persiste el resultado en SQLite."""
+    global _current_run_id, _current_task
+
+    engine = _engine
+    storage = _storage
+
+    try:
+        summary = await engine.run_llm(run_config, designer_config, storage)
+
+        # Persistir resultado final
+        if storage:
+            try:
+                await storage.mark_run_completed(
+                    run_id=run_id,
+                    final_status="completed",
+                    best_fitness=summary.best_fitness,
+                    passed_count=summary.passed_count,
+                    failed_count=summary.failed_count,
+                )
+            except Exception as exc:
+                logger.error("Error finalizando run LLM %s en DB: %s", run_id, exc)
+
+        # Broadcast WS con resumen final
+        if _ws_manager:
+            try:
+                stop_reason = summary.stop_reason.value if summary.stop_reason else "completed"
+                _ws_manager.send_generator_progress({
+                    "run_id": run_id,
+                    "status": "completed",
+                    "run_type": "llm",
+                    "iteration": summary.total_iterations,
+                    "total_iterations": run_config.max_iterations,
+                    "passed": summary.total_passed,
+                    "failed": summary.total_failed,
+                    "best_fitness": summary.best_fitness,
+                    "cost_usd": summary.total_cost_usd,
+                    "stop_reason": stop_reason,
+                    "elapsed_seconds": round(summary.elapsed_seconds, 2),
+                })
+            except Exception:
+                pass
+
+    except Exception as exc:
+        logger.error("Error en background LLM run %s: %s", run_id, exc)
+
+        if storage:
+            try:
+                await storage.mark_run_failed(run_id, str(exc))
+            except Exception:
+                pass
+
+        if _ws_manager:
+            try:
+                _ws_manager.send_generator_progress({
+                    "run_id": run_id,
+                    "status": "error",
+                    "run_type": "llm",
                     "error_message": str(exc),
                 })
             except Exception:
@@ -565,6 +743,247 @@ async def get_catalog() -> list[dict]:
     return result
 
 
+# ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
+
+@router.get("/llm/providers")
+async def llm_list_providers() -> dict:
+    """Lista todos los proveedores LLM y si estan configurados.
+
+    No expone ni loguea API keys.
+    """
+    from backend.config import settings
+    from backend.llm.factory import list_available_providers
+
+    return {
+        "providers": list_available_providers(),
+        "default": settings.llm_default_provider,
+    }
+
+
+@router.get("/llm/models")
+async def llm_list_models(provider: str = Query(..., description="Nombre del proveedor")) -> dict:
+    """Lista los modelos disponibles de un proveedor especifico.
+
+    Query param: provider=anthropic|openai|google
+    """
+    from backend.llm.factory import list_available_models, list_providers
+
+    supported = list_providers()
+    if provider not in supported:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Proveedor '{provider}' no soportado. Disponibles: {supported}",
+        )
+
+    models = list_available_models(provider)
+    return {"provider": provider, "models": models}
+
+
+class LLMHealthBody(BaseModel):
+    provider: str
+
+
+@router.post("/llm/health-check")
+async def llm_health_check(body: LLMHealthBody) -> dict:
+    """Ejecuta health-check sobre un provider especifico."""
+    from backend.llm.factory import get_provider
+
+    try:
+        provider = get_provider(body.provider)
+        result = await provider.health_check()
+        return {
+            "ok": result.get("ok", False),
+            "provider": body.provider,
+            "latency_ms": result.get("latency_ms", 0.0),
+            "detail": result.get("detail", ""),
+        }
+    except Exception as exc:
+        return {"ok": False, "provider": body.provider, "latency_ms": 0.0, "detail": str(exc)}
+
+
+@router.get("/llm/cost")
+async def llm_cost_report() -> dict:
+    """Retorna el reporte de uso y costo estimado de llamadas LLM en esta sesion."""
+    from backend.llm.cost_tracker import cost_tracker
+    return cost_tracker.get_report()
+
+
+# ── Endpoints LLM — runs autónomos ───────────────────────────────────────────
+
+@router.post("/llm/runs")
+async def start_llm_run(body: LLMRunBody) -> dict:
+    """Inicia un run LLM autónomo en background.
+
+    El loop genera, backtestea y evalúa estrategias hasta cumplir criterios
+    de parada (target_passed, max_iterations, budget, etc.).
+    Progreso via WebSocket type='generator_progress' con run_type='llm'.
+    """
+    global _current_run_id, _current_task
+
+    if _current_run_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /llm/runs/{{id}}/stop primero.",
+        )
+
+    engine = _get_engine()
+    storage = _get_storage()
+
+    import time
+    run_id = f"llm_{int(time.time())}"
+
+    # Construir configs
+    try:
+        run_config = _build_llm_run_config(body, run_id)
+        designer_config = _build_designer_config(body)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
+
+    # Validar antes de persistir
+    errors = run_config.validate()
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+
+    # Persistir el run en DB (status=in_progress)
+    try:
+        await storage.save_llm_run(run_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Error creando LLM run en DB: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+
+    # Registrar WS progress callback
+    def _ws_progress_callback(progress_data: dict) -> None:
+        if _ws_manager:
+            try:
+                _ws_manager.send_generator_progress(progress_data)
+            except Exception:
+                pass
+
+    engine._progress_callbacks.clear()
+    engine.register_progress_callback(_ws_progress_callback)
+
+    # Iniciar en background
+    _current_run_id = run_id
+    task = asyncio.create_task(
+        _run_llm_in_background(run_config, designer_config, run_id),
+        name=f"llm-run-{run_id}",
+    )
+    _current_task = task
+
+    return {
+        "run_id": run_id,
+        "status": "started",
+        "run_type": "llm",
+        "max_iterations": run_config.max_iterations,
+        "direction": run_config.direction,
+        "backtest_mode": run_config.backtest_mode,
+    }
+
+
+@router.post("/llm/runs/{run_id}/stop")
+async def stop_llm_run(run_id: str) -> dict:
+    """Solicita parar el run LLM en curso."""
+    if _current_run_id is None:
+        raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
+
+    if run_id != _current_run_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"run_id '{run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    engine = _get_engine()
+    engine.request_stop()
+
+    return {"status": "stop_requested", "run_id": run_id}
+
+
+@router.get("/llm/runs/{run_id}/status")
+async def llm_run_status(run_id: str) -> dict:
+    """Estado del run LLM: si está activo retorna progreso en vivo, si no lee DB."""
+    # Run activo en memoria
+    if _current_run_id == run_id and _engine is not None:
+        progress = getattr(_engine, "_current_run", None)
+        if progress is not None:
+            return {
+                "run_id": run_id,
+                "status": "running",
+                "run_type": "llm",
+                "progress": progress.to_dict() if hasattr(progress, "to_dict") else progress,
+            }
+
+    # Run ya completado → leer desde DB
+    storage = _get_storage()
+    try:
+        run_config = await storage.get_llm_run_config(run_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
+
+    return {
+        "run_id": run_id,
+        "status": run_config.status,
+        "run_type": "llm",
+        "passed_count": run_config.passed_count,
+        "failed_count": run_config.failed_count,
+        "best_fitness": run_config.best_fitness,
+    }
+
+
+@router.get("/llm/runs/{run_id}/iterations")
+async def llm_run_iterations(
+    run_id: str,
+    only_passed: bool = Query(default=False),
+) -> list[dict]:
+    """Lista las iteraciones de un run LLM desde llm_iterations."""
+    storage = _get_storage()
+
+    # Verificar que el run existe
+    detail = await storage.get_run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+
+    return await storage.get_run_iterations(run_id, only_passed=only_passed)
+
+
+@router.get("/llm/runs/{run_id}/top")
+async def llm_run_top(
+    run_id: str,
+    limit: int = Query(default=5, ge=1, le=50),
+) -> list[dict]:
+    """Retorna las top N estrategias aprobadas de un run LLM, ordenadas por fitness."""
+    storage = _get_storage()
+
+    detail = await storage.get_run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+
+    return await storage.get_top_strategies(run_id, limit=limit)
+
+
+@router.get("/llm/runs")
+async def list_llm_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    """Lista los últimos N runs LLM (run_type='llm')."""
+    storage = _get_storage()
+    return await storage.list_runs_by_type(run_type="llm", limit=limit)
+
+
+@router.delete("/llm/runs/{run_id}")
+async def delete_llm_run(run_id: str) -> dict:
+    """Elimina un run LLM y todas sus iteraciones/estrategias."""
+    if _current_run_id == run_id:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
+        )
+    storage = _get_storage()
+    deleted = await storage.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
+    return {"run_id": run_id, "status": "deleted"}
+
+
 # ── Ejemplos de uso (curl) ────────────────────────────────────────────────────
 #
 # POST /api/generator/run (auto mode, LONG, orderflow):
@@ -624,3 +1043,43 @@ async def get_catalog() -> list[dict]:
 #
 # GET /api/generator/catalog:
 # curl http://localhost:8000/api/generator/catalog
+#
+# POST /api/generator/llm/runs (iniciar run LLM autónomo):
+# curl -X POST http://localhost:8000/api/generator/llm/runs \
+#   -H "Content-Type: application/json" \
+#   -d '{
+#     "run_config": {
+#       "direction": "LONG",
+#       "trigger_timeframes": ["5m", "15m"],
+#       "backtest_mode": "fast",
+#       "date_from": "2026-01-01",
+#       "date_to": "2026-03-10",
+#       "max_iterations": 10,
+#       "indicator_filters": {"modules": ["orderflow", "general"]},
+#       "source": "web"
+#     },
+#     "designer": {
+#       "provider": "anthropic",
+#       "target_passed": 3,
+#       "max_budget_usd": 2.0,
+#       "max_consecutive_failures": 5
+#     }
+#   }'
+#
+# POST /api/generator/llm/runs/{run_id}/stop:
+# curl -X POST http://localhost:8000/api/generator/llm/runs/llm_1711234567/stop
+#
+# GET /api/generator/llm/runs/{run_id}/status:
+# curl http://localhost:8000/api/generator/llm/runs/llm_1711234567/status
+#
+# GET /api/generator/llm/runs/{run_id}/iterations:
+# curl "http://localhost:8000/api/generator/llm/runs/llm_1711234567/iterations?only_passed=false"
+#
+# GET /api/generator/llm/runs/{run_id}/top:
+# curl "http://localhost:8000/api/generator/llm/runs/llm_1711234567/top?limit=5"
+#
+# GET /api/generator/llm/runs:
+# curl "http://localhost:8000/api/generator/llm/runs?limit=10"
+#
+# DELETE /api/generator/llm/runs/{run_id}:
+# curl -X DELETE http://localhost:8000/api/generator/llm/runs/llm_1711234567

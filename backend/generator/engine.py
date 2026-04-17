@@ -31,7 +31,16 @@ from backend.backtest.config import BacktestConfig
 from backend.backtest.replay import BacktestReplay
 from backend.generator.combinator import StrategyCombinator
 from backend.generator.fitness import FitnessEvaluator, FitnessFilters, FitnessResult
-from backend.generator.models import GeneratorConfig
+from backend.generator.llm_designer.iterator import StrategyIterator
+from backend.generator.llm_designer.models import (
+    DesignerConfig,
+    IterationOutcome,
+    IterationResult as LLMIterationResult,
+    LoopSummary,
+    StopReason,
+)
+from backend.generator.models import GeneratorConfig, LLMRunConfig
+from backend.generator.storage import GeneratorStorage
 
 logger = logging.getLogger("generator.engine")
 
@@ -118,6 +127,7 @@ class GeneratorEngine:
         self._pause_event.set()  # set = running (not paused)
         self._current_run: Optional[GeneratorProgress] = None
         self._progress_callbacks: list[Callable] = []
+        self._current_iterator: Optional[StrategyIterator] = None
 
     # ── Interfaz pública ──────────────────────────────────────────────────────
 
@@ -130,7 +140,9 @@ class GeneratorEngine:
         self._stop_requested = True
         # Si estaba pausado, despausar para que pueda procesar el stop
         self._pause_event.set()
-        logger.info("Stop solicitado — se detendrá al terminar la estrategia actual.")
+        if self._current_iterator is not None:
+            self._current_iterator.stop()
+        logger.info("Stop solicitado — se detendrá al terminar la iteración actual.")
 
     def request_pause(self) -> None:
         """Solicita pausar el run actual (se pausa entre backtests)."""
@@ -405,6 +417,118 @@ class GeneratorEngine:
         )
         return await self.run(manual_config)
 
+    async def run_llm(
+        self,
+        run_config: LLMRunConfig,
+        designer_config: DesignerConfig,
+        storage: GeneratorStorage,
+        output_dir: str = "results",
+    ) -> LoopSummary:
+        """Ejecuta un run LLM autónomo vía StrategyIterator.
+
+        Wiring:
+          - El iterator usa run_config.run_id como identificador persistente.
+          - Cada iteración emite GeneratorProgress vía self._notify_progress
+            para que los WS callbacks existentes sigan funcionando.
+          - request_stop() del engine dispara iterator.stop() cooperativo.
+          - Los resultados se persisten en storage vía el propio iterator;
+            este método retorna solo el LoopSummary final.
+
+        NO emite GeneratorResult para no mezclar el contrato combinatorio
+        con el contrato LLM. La API layer (Prompt 6) adapta LoopSummary al
+        shape que necesite el frontend.
+
+        Retorna:
+            LoopSummary — agregado final (run_id, stop_reason, counters,
+                          total_cost, total_iterations, best_result).
+        """
+        # 1. Reset de flags
+        self._stop_requested = False
+        self._pause_event.set()
+
+        # 2. Validar input mínimo
+        errors = run_config.validate()
+        if errors:
+            raise ValueError(f"LLMRunConfig inválido: {errors}")
+
+        start_time = time.time()
+        run_id = run_config.run_id
+
+        # 3. Notificar estado inicial
+        await self._notify_progress(GeneratorProgress(
+            run_id=run_id,
+            status="generating",   # reusamos el vocabulario existente
+            total_strategies=run_config.max_iterations,
+            tested=0, passed=0, failed=0,
+            current_strategy="",
+            elapsed_seconds=0,
+            estimated_remaining_seconds=0,
+        ))
+
+        # 4. Crear iterator
+        iterator = StrategyIterator(
+            run_config=run_config,
+            designer_config=designer_config,
+            storage=storage,
+        )
+        self._current_iterator = iterator
+
+        # 5. Registrar puente progreso iterator → engine
+        #    Si el StrategyIterator expone register_iteration_callback, usarlo.
+        try:
+            if hasattr(iterator, "register_iteration_callback"):
+                async def _on_iteration(iter_result: LLMIterationResult) -> None:
+                    await self._emit_llm_progress(run_id, iter_result, start_time, run_config)
+                iterator.register_iteration_callback(_on_iteration)  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.warning("No se pudo registrar iteration callback: %s", exc)
+
+        # 6. Ejecutar el loop
+        try:
+            summary = await iterator.run(
+                data_dir=self.data_dir,
+                output_dir=output_dir,
+            )
+        except Exception as exc:
+            logger.exception("run_llm falló: %s", exc)
+            await self._notify_progress(GeneratorProgress(
+                run_id=run_id, status="error",
+                total_strategies=run_config.max_iterations,
+                tested=0, passed=0, failed=0,
+                current_strategy="",
+                elapsed_seconds=time.time() - start_time,
+                estimated_remaining_seconds=0,
+                error_message=str(exc),
+            ))
+            raise
+        finally:
+            self._current_iterator = None
+
+        # 7. Notificar progreso final
+        elapsed = time.time() - start_time
+        status = "stopped" if summary.stop_reason in (
+            StopReason.STOPPED, StopReason.ERROR,
+        ) else "completed"
+        await self._notify_progress(GeneratorProgress(
+            run_id=run_id,
+            status=status,
+            total_strategies=run_config.max_iterations,
+            tested=summary.total_iterations,
+            passed=summary.passed_count,
+            failed=summary.total_iterations - summary.passed_count,
+            current_strategy="",
+            elapsed_seconds=elapsed,
+            estimated_remaining_seconds=0,
+        ))
+
+        logger.info(
+            "run_llm terminado: run_id=%s stop=%s iters=%d passed=%d cost=$%.4f",
+            run_id, summary.stop_reason.value,
+            summary.total_iterations, summary.passed_count,
+            summary.total_cost_usd,
+        )
+        return summary
+
     # ── Backtest individual ───────────────────────────────────────────────────
 
     async def _backtest_single(
@@ -484,6 +608,45 @@ class GeneratorEngine:
         )
 
     # ── Notificaciones ────────────────────────────────────────────────────────
+
+    async def _emit_llm_progress(
+        self,
+        run_id: str,
+        iter_result: LLMIterationResult,
+        start_time: float,
+        run_config: LLMRunConfig,
+    ) -> None:
+        """Convierte un IterationResult del loop LLM a GeneratorProgress y lo emite.
+
+        Permite que los callbacks WS registrados con register_progress_callback
+        reciban actualizaciones de progreso durante un run LLM, usando el mismo
+        shape que los modos auto/manual.
+        """
+        elapsed = time.time() - start_time
+        tested = iter_result.iteration
+        avg_per = elapsed / max(tested, 1)
+        remaining = avg_per * max(run_config.max_iterations - tested, 0)
+
+        # Determinar status legible
+        outcome = iter_result.outcome
+        if outcome == IterationOutcome.PASS:
+            status = "backtesting"   # iteración exitosa — reutilizamos "backtesting"
+        elif outcome == IterationOutcome.SKIPPED:
+            status = "generating"
+        else:
+            status = "backtesting"   # failed también cuenta como iteración procesada
+
+        await self._notify_progress(GeneratorProgress(
+            run_id=run_id,
+            status=status,
+            total_strategies=run_config.max_iterations,
+            tested=tested,
+            passed=1 if iter_result.passed else 0,   # solo esta iteración — acumulado lo lleva el caller
+            failed=0 if iter_result.passed else 1,
+            current_strategy=iter_result.strategy_name or f"iter_{iter_result.iteration}",
+            elapsed_seconds=elapsed,
+            estimated_remaining_seconds=remaining,
+        ))
 
     async def _notify_progress(self, progress: GeneratorProgress) -> None:
         """Envía progreso a todos los callbacks registrados."""

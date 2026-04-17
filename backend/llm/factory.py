@@ -1,0 +1,165 @@
+"""Factory de proveedores LLM — RTB-Flow v1.0."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from backend.llm.base import LLMProvider
+from backend.llm.exceptions import LLMConfigError
+from backend.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Cache de instancias por nombre de proveedor
+_provider_cache: dict[str, LLMProvider] = {}
+
+
+def get_provider(
+    provider_name: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    force_new: bool = False,
+    **_: Any,
+) -> LLMProvider:
+    """Retorna una instancia del proveedor solicitado (con cache).
+
+    Lee la configuracion de settings automaticamente.
+    Las API keys nunca se loguean.
+
+    Args:
+        provider_name: 'anthropic' | 'opencode_zen'.
+              Si None, usa LLM_DEFAULT_PROVIDER de settings.
+        model: Modelo opcional para override del default del provider.
+        api_key: API key opcional. Si None, usa settings.
+        force_new: Si True, ignora el cache y crea una instancia nueva.
+
+    Returns:
+        Instancia del proveedor solicitado.
+
+    Raises:
+        LLMConfigError: Si el proveedor no existe o la API key no esta configurada.
+    """
+    from backend.config import settings
+
+    resolved = (provider_name or settings.llm_default_provider).lower().strip()
+
+    if not force_new and resolved in _provider_cache:
+        return _provider_cache[resolved]
+
+    provider = _create_provider(resolved, settings, api_key=api_key, model=model)
+    _provider_cache[resolved] = provider
+    logger.info("Proveedor LLM inicializado: %s", resolved)
+    return provider
+
+
+def _create_provider(name: str, settings: Any, *, api_key: str | None = None, model: str | None = None) -> LLMProvider:
+    """Crea una nueva instancia del proveedor sin cache."""
+    from backend.llm.catalog import get_provider_info as catalog_provider_info, list_providers as catalog_list
+
+    supported = catalog_list()
+    if name not in supported:
+        raise LLMConfigError(
+            f"Proveedor LLM desconocido: '{name}'. "
+            f"Proveedores soportados: {', '.join(supported)}"
+        )
+
+    pinfo = catalog_provider_info(name)
+    default_model = model or settings.llm_default_model or pinfo.default_model
+
+    if name == "anthropic":
+        from backend.llm.anthropic_provider import AnthropicProvider
+        return AnthropicProvider(
+            api_key=api_key or settings.anthropic_api_key,
+            default_model=default_model,
+        )
+
+    # name == "opencode_zen"
+    from backend.llm.opencode_zen_provider import OpenCodeZenProvider
+    return OpenCodeZenProvider(
+        api_key=api_key or settings.opencode_zen_api_key,
+        default_model=default_model,
+        base_url=getattr(settings, "opencode_zen_base_url", "") or "https://opencode.ai/zen/v1",
+    )
+
+
+def list_providers() -> list[str]:
+    """Lista de proveedores LLM soportados (leidos del catalog)."""
+    from backend.llm.catalog import list_providers as catalog_list
+    return catalog_list()
+
+
+def list_available_providers() -> list[dict[str, Any]]:
+    """Lista providers con estado de configuracion y defaults."""
+    return get_provider_info()
+
+
+def list_available_models(provider_name: str | None = None) -> list[dict[str, Any]]:
+    """Lista modelos disponibles, opcionalmente filtrado por provider.
+
+    Args:
+        provider_name: Nombre del proveedor ('anthropic'|'opencode_zen') o None para todos.
+
+    Returns:
+        Lista de dicts con provider, model, family, costs y context_window.
+    """
+    from backend.llm.catalog import list_models, list_providers as catalog_list
+
+    providers_to_list = [provider_name.lower().strip()] if provider_name else catalog_list()
+
+    result: list[dict[str, Any]] = []
+    for pname in providers_to_list:
+        try:
+            models = list_models(pname, include_deprecated=True)
+        except Exception:
+            continue
+        for m in models:
+            result.append({
+                "provider": pname,
+                "model": m.id,
+                "family": getattr(m, "family", None),
+                "input_cost": m.input_price_per_1m,
+                "output_cost": m.output_price_per_1m,
+                "context_window": getattr(m, "context_window", None),
+                "deprecated": getattr(m, "deprecated", False),
+            })
+    return result
+
+
+def get_provider_info() -> list[dict[str, Any]]:
+    """Retorna info de cada proveedor: nombre, modelos, si esta configurado.
+
+    No expone ni loguea API keys.
+    """
+    from backend.config import settings
+    from backend.llm.catalog import list_providers as catalog_list, get_provider_info as cpinfo
+
+    result: list[dict[str, Any]] = []
+    for name in catalog_list():
+        pinfo = cpinfo(name)
+
+        if name == "anthropic":
+            key_val = settings.anthropic_api_key or ""
+        else:  # opencode_zen
+            key_val = getattr(settings, "opencode_zen_api_key", "") or ""
+
+        # Solo listar modelos no deprecated
+        active_models = [
+            mid for mid, minfo in pinfo.models.items()
+            if not getattr(minfo, "deprecated", False)
+        ]
+
+        result.append({
+            "provider": name,
+            "configured": bool(key_val),
+            "name": name,
+            "default_model": pinfo.default_model,
+            "models": active_models,
+        })
+
+    return result
+
+
+def clear_cache() -> None:
+    """Limpia el cache de instancias (util para tests o recarga de config)."""
+    _provider_cache.clear()
+    logger.debug("Cache de proveedores LLM limpiado.")

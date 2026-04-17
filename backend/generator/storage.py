@@ -4,6 +4,12 @@ GeneratorStorage — Persistencia SQLite para resultados del generador de estrat
 Tablas:
   - generator_runs:       Un run completo (config, estado, totales)
   - generator_strategies: Estrategias individuales con fitness, YAML y equity curve
+  - llm_iterations:       Metadata por iteración de runs LLM (timing, yaml path, etc.)
+
+Schema version: PRAGMA user_version
+  v0 → tablas originales (combinator)
+  v1 → columnas run_type/source en generator_runs, tabla llm_iterations, WAL mode
+  v2 → columnas LLM completas en generator_runs y generator_strategies
 """
 
 from __future__ import annotations
@@ -12,16 +18,22 @@ import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from backend.generator.engine import GeneratorResult
+    from backend.generator.models import LLMRunConfig
     from backend.storage.database import Database
 
 logger = get_logger(__name__)
 
+# ─── Schema versioning ────────────────────────────────────────────────────────
+
+SCHEMA_VERSION = 2
+
+# ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
 CREATE_GENERATOR_RUNS = """
 CREATE TABLE IF NOT EXISTS generator_runs (
@@ -74,6 +86,80 @@ CREATE_GENERATOR_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_gen_strats_fitness ON generator_strategies(fitness_score DESC);",
 ]
 
+# ─── DDL llm_iterations (v1) ──────────────────────────────────────────────────
+
+CREATE_LLM_ITERATIONS = """
+CREATE TABLE IF NOT EXISTS llm_iterations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    iteration INTEGER NOT NULL,
+    strategy_name TEXT NOT NULL,
+    yaml_path TEXT,
+    yaml_content TEXT,
+    elapsed_seconds REAL,
+    passes_filters INTEGER NOT NULL DEFAULT 0,
+    filter_failures TEXT,
+    fitness_score REAL,
+    profit_factor REAL,
+    win_rate REAL,
+    max_drawdown_pct REAL,
+    total_trades INTEGER,
+    net_profit REAL,
+    exit_reasons_json TEXT,
+    fitness_breakdown_json TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, iteration)
+);
+"""
+
+CREATE_LLM_ITERATIONS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_llm_iter_run_id ON llm_iterations(run_id);"
+)
+
+# Migraciones incrementales v1: nuevas columnas en generator_runs
+_MIGRATIONS_V1 = [
+    "ALTER TABLE generator_runs ADD COLUMN run_type TEXT DEFAULT 'combinator';",
+    "ALTER TABLE generator_runs ADD COLUMN source TEXT DEFAULT 'web';",
+]
+
+RUN_COLUMNS_V2: list[tuple[str, str]] = [
+    ("direction", "TEXT"),
+    ("trigger_timeframes", "TEXT"),
+    ("context_timeframes", "TEXT"),
+    ("backtest_mode", "TEXT"),
+    ("date_from", "TEXT"),
+    ("date_to", "TEXT"),
+    ("max_iterations", "INTEGER"),
+    ("initial_capital", "REAL"),
+    ("leverage", "INTEGER"),
+    ("sizing_mode", "TEXT"),
+    ("sizing_params", "TEXT"),
+    ("exit_constraints", "TEXT"),
+    ("fitness_targets", "TEXT"),
+    ("indicator_filters", "TEXT"),
+    ("catalog_snapshot", "TEXT"),
+    ("best_fitness", "REAL DEFAULT 0"),
+    ("passed_count", "INTEGER DEFAULT 0"),
+    ("failed_count", "INTEGER DEFAULT 0"),
+    ("updated_at", "TEXT"),
+    ("error_message", "TEXT"),
+]
+
+STRATEGY_COLUMNS_V2: list[tuple[str, str]] = [
+    ("iteration_number", "INTEGER"),
+    ("yaml_path", "TEXT"),
+    ("backtest_duration_seconds", "REAL"),
+    ("fitness_passed", "INTEGER"),
+    ("fitness_failures", "TEXT"),
+    ("exit_breakdown", "TEXT"),
+    ("trade_distribution", "TEXT"),
+    ("equity_summary", "TEXT"),
+    ("llm_provider", "TEXT"),
+    ("llm_model", "TEXT"),
+    ("llm_reasoning", "TEXT"),
+    ("submission_source", "TEXT DEFAULT 'cli'"),
+]
+
 
 class GeneratorStorage:
     """Persistencia SQLite para runs y estrategias del generador."""
@@ -82,15 +168,74 @@ class GeneratorStorage:
         self._db = db
 
     async def initialize(self) -> None:
-        """Crea las tablas si no existen."""
+        """Crea las tablas si no existen y aplica migraciones incrementales."""
         conn = self._db._conn
         assert conn is not None
+
+        # Habilitar WAL para mejor concurrencia (idempotente)
+        await conn.execute("PRAGMA journal_mode=WAL;")
+
+        # Crear tablas base
         for stmt in [CREATE_GENERATOR_RUNS, CREATE_GENERATOR_STRATEGIES]:
             await conn.execute(stmt)
         for idx in CREATE_GENERATOR_INDEXES:
             await conn.execute(idx)
+
+        # Leer versión actual del schema
+        async with conn.execute("PRAGMA user_version;") as cur:
+            row = await cur.fetchone()
+            current_version: int = row[0] if row else 0
+
+        # Aplicar migraciones incrementales
+        if current_version < 1:
+            await self._migrate_to_v1(conn)
+            current_version = 1
+        if current_version < 2:
+            await self._migrate_to_v2(conn)
+
         await conn.commit()
-        logger.info("GeneratorStorage: tablas inicializadas")
+        logger.info(
+            "GeneratorStorage: tablas inicializadas (schema_version=%d)", SCHEMA_VERSION
+        )
+
+    async def _migrate_to_v1(self, conn: Any) -> None:
+        """Migración v0->v1: columnas run_type/source + tabla llm_iterations."""
+        logger.info("GeneratorStorage: aplicando migracion v0->v1")
+
+        # Agregar columnas nuevas en generator_runs (ignorar si ya existen)
+        for stmt in _MIGRATIONS_V1:
+            try:
+                await conn.execute(stmt)
+            except Exception:
+                pass  # columna ya existe en DB anterior
+
+        # Crear tabla llm_iterations
+        await conn.execute(CREATE_LLM_ITERATIONS)
+        await conn.execute(CREATE_LLM_ITERATIONS_INDEX)
+
+        # Actualizar user_version
+        await conn.execute("PRAGMA user_version = 1;")
+
+    async def _get_table_columns(self, conn: Any, table_name: str) -> set[str]:
+        """Retorna las columnas existentes de una tabla."""
+        async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
+            rows = await cur.fetchall()
+        return {str(row[1]) for row in rows}
+
+    async def _migrate_to_v2(self, conn: Any) -> None:
+        """Migración v1->v2: columnas LLM completas en runs/strategies."""
+        logger.info("GeneratorStorage: aplicando migracion v1->v2")
+        run_columns = await self._get_table_columns(conn, "generator_runs")
+        for name, ddl in RUN_COLUMNS_V2:
+            if name not in run_columns:
+                await conn.execute(f"ALTER TABLE generator_runs ADD COLUMN {name} {ddl};")
+
+        strategy_columns = await self._get_table_columns(conn, "generator_strategies")
+        for name, ddl in STRATEGY_COLUMNS_V2:
+            if name not in strategy_columns:
+                await conn.execute(f"ALTER TABLE generator_strategies ADD COLUMN {name} {ddl};")
+
+        await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     async def save_run(self, result: "GeneratorResult") -> int:
         """Guarda un run completo (run + todas las estrategias evaluadas).
@@ -183,14 +328,555 @@ class GeneratorStorage:
         )
         return run_db_id
 
+    # ── Métodos LLM ───────────────────────────────────────────────────────────
+
+    async def save_llm_run(self, run_config: "LLMRunConfig") -> str:
+        """Persiste un nuevo run LLM en generator_runs. Retorna run_id."""
+        errors = run_config.validate()
+        if errors:
+            raise ValueError("; ".join(errors))
+
+        conn = self._db._conn
+        assert conn is not None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        config_dict = run_config.to_db_dict()
+        config_json = json.dumps(config_dict, default=str)
+
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO generator_runs (
+                run_id, status, mode, config_json, run_type, source,
+                direction, trigger_timeframes, context_timeframes, backtest_mode,
+                date_from, date_to, max_iterations, initial_capital, leverage,
+                sizing_mode, sizing_params, exit_constraints, fitness_targets,
+                indicator_filters, catalog_snapshot, best_fitness, passed_count,
+                failed_count, updated_at,
+                total_generated, total_tested, total_passed, total_failed,
+                elapsed_seconds, created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, NULL)
+            """,
+            (
+                run_config.run_id,
+                run_config.status,
+                "manual",
+                config_json,
+                run_config.run_type,
+                run_config.source,
+                run_config.direction,
+                json.dumps(run_config.trigger_timeframes, default=str),
+                json.dumps(run_config.context_timeframes, default=str),
+                run_config.backtest_mode,
+                run_config.date_from,
+                run_config.date_to,
+                run_config.max_iterations,
+                run_config.initial_capital,
+                run_config.leverage,
+                run_config.sizing_mode,
+                json.dumps(run_config.sizing_params, default=str),
+                json.dumps(run_config.exit_constraints, default=str),
+                json.dumps(run_config.fitness_targets, default=str),
+                json.dumps(run_config.indicator_filters, default=str),
+                json.dumps(run_config.catalog_snapshot, default=str),
+                run_config.best_fitness,
+                run_config.passed_count,
+                run_config.failed_count,
+                now_iso,
+                now_iso,
+            ),
+        )
+        await conn.commit()
+        logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
+        return run_config.run_id
+
+    async def get_llm_run_config(self, run_id: str) -> "LLMRunConfig":
+        """Reconstruye un LLMRunConfig desde la fila completa de DB.
+
+        Raises:
+            KeyError: si el run_id no existe.
+        """
+        from backend.generator.models import LLMRunConfig
+
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise KeyError(f"Run '{run_id}' no encontrado en la DB")
+            cols = [d[0] for d in cursor.description]
+        return LLMRunConfig.from_db_row(dict(zip(cols, row)))
+
+    async def save_llm_iteration(
+        self,
+        run_id: str,
+        iteration_number: int,
+        strategy_yaml: str,
+        yaml_content: str,
+        backtest_result: dict,
+        fitness_result: dict,
+        source: str = "cli",
+        yaml_path: str | None = None,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
+        llm_reasoning: str | None = None,
+    ) -> int:
+        """Guarda una iteración completa de run LLM de forma atómica."""
+        conn = self._db._conn
+        assert conn is not None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        strategy_name = fitness_result.get("strategy_name") or backtest_result.get("strategy_name") or "llm_strategy"
+        direction = fitness_result.get("direction") or backtest_result.get("direction") or "LONG"
+        yaml_path = yaml_path or strategy_yaml
+        passes_filters = bool(fitness_result.get("passes_filters") or fitness_result.get("fitness_passed"))
+        passed_int = 1 if passes_filters else 0
+        filter_failures = list(fitness_result.get("filter_failures") or fitness_result.get("fitness_failures") or [])
+        metrics = backtest_result.get("metrics") or {}
+        equity_curve = backtest_result.get("equity_curve") or []
+        trades = backtest_result.get("trades") or []
+
+        # NOTA: No usar BEGIN IMMEDIATE con aiosqlite — el primer INSERT abre
+        # la transacción implícitamente. BEGIN IMMEDIATE causaría "cannot start
+        # a transaction within a transaction".
+        try:
+            async with conn.execute(
+                """
+                INSERT INTO generator_strategies (
+                    run_id, strategy_name, direction, yaml_content,
+                    fitness_score, profit_factor, win_rate, max_drawdown_pct,
+                    total_trades, net_profit, ret_dd_ratio, stagnation_pct,
+                    stability, sharpe, avg_duration_minutes, payout_ratio,
+                    max_consecutive_losses, passes_filters, filter_failures,
+                    fitness_json, equity_curve_json, created_at,
+                    iteration_number, yaml_path, backtest_duration_seconds,
+                    fitness_passed, fitness_failures, exit_breakdown,
+                    trade_distribution, equity_summary, llm_provider,
+                    llm_model, llm_reasoning, submission_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    strategy_name,
+                    direction,
+                    yaml_content,
+                    fitness_result.get("fitness_score"),
+                    fitness_result.get("profit_factor"),
+                    fitness_result.get("win_rate"),
+                    fitness_result.get("max_drawdown_pct"),
+                    fitness_result.get("total_trades"),
+                    fitness_result.get("net_profit"),
+                    fitness_result.get("ret_dd_ratio"),
+                    fitness_result.get("stagnation_pct"),
+                    fitness_result.get("stability"),
+                    fitness_result.get("sharpe"),
+                    fitness_result.get("avg_duration_minutes"),
+                    fitness_result.get("payout_ratio"),
+                    fitness_result.get("max_consecutive_losses"),
+                    passed_int,
+                    json.dumps(filter_failures, default=str),
+                    json.dumps(fitness_result, default=str),
+                    json.dumps(equity_curve, default=str),
+                    now_iso,
+                    iteration_number,
+                    yaml_path,
+                    backtest_result.get("backtest_duration_seconds"),
+                    passed_int,
+                    json.dumps(filter_failures, default=str),
+                    json.dumps(backtest_result.get("exit_breakdown") or metrics.get("by_exit_reason") or {}, default=str),
+                    json.dumps(backtest_result.get("trade_distribution") or {}, default=str),
+                    json.dumps(backtest_result.get("equity_summary") or {}, default=str),
+                    llm_provider,
+                    llm_model,
+                    llm_reasoning,
+                    source,
+                ),
+            ) as cur:
+                strategy_id = cur.lastrowid or 0
+
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO llm_iterations (
+                    run_id, iteration, strategy_name, yaml_path, yaml_content,
+                    elapsed_seconds, passes_filters, filter_failures,
+                    fitness_score, profit_factor, win_rate, max_drawdown_pct,
+                    total_trades, net_profit, exit_reasons_json,
+                    fitness_breakdown_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    iteration_number,
+                    strategy_name,
+                    yaml_path,
+                    yaml_content,
+                    backtest_result.get("backtest_duration_seconds", 0.0),
+                    passed_int,
+                    json.dumps(filter_failures, default=str),
+                    fitness_result.get("fitness_score"),
+                    fitness_result.get("profit_factor"),
+                    fitness_result.get("win_rate"),
+                    fitness_result.get("max_drawdown_pct"),
+                    fitness_result.get("total_trades"),
+                    fitness_result.get("net_profit"),
+                    json.dumps(backtest_result.get("exit_breakdown") or metrics.get("by_exit_reason") or {}, default=str),
+                    json.dumps(fitness_result, default=str),
+                    now_iso,
+                ),
+            )
+
+            await self.update_run_stats(run_id, commit=False)
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+
+        return int(strategy_id)
+
+    async def update_run_stats(
+        self,
+        run_id: str,
+        commit: bool = True,
+        best_fitness: float | None = None,
+        passed_count: int | None = None,
+        failed_count: int | None = None,
+    ) -> None:
+        """Actualiza estadísticas del run.
+
+        - Si best_fitness/passed_count/failed_count vienen: UPDATE directo.
+        - Si son None: recalcula agregando sobre generator_strategies como
+          hace hoy.
+        - Si vienen parciales (algunos sí, otros no): recalcula todo
+          (defensivo, evita inconsistencia) y loguea warning.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Determinar si tenemos datos suficientes para UPDATE directo
+        has_all = (
+            best_fitness is not None
+            and passed_count is not None
+            and failed_count is not None
+        )
+        has_none = (
+            best_fitness is None
+            and passed_count is None
+            and failed_count is None
+        )
+
+        if has_all:
+            # UPDATE directo con valores provistos
+            await conn.execute(
+                """
+                UPDATE generator_runs
+                SET total_tested = ?, total_passed = ?, total_failed = ?,
+                    passed_count = ?, failed_count = ?, best_fitness = ?,
+                    status = CASE
+                        WHEN status IN ('completed', 'failed', 'cancelled') THEN status
+                        ELSE 'in_progress'
+                    END,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    passed_count + failed_count,  # total_tested
+                    passed_count,
+                    failed_count,
+                    passed_count,
+                    failed_count,
+                    best_fitness,
+                    now_iso,
+                    run_id,
+                ),
+            )
+        elif has_none:
+            # Recalcular desde generator_strategies (comportamiento original)
+            async with conn.execute(
+                """
+                SELECT COUNT(*), SUM(COALESCE(fitness_passed, passes_filters)),
+                       SUM(1 - COALESCE(fitness_passed, passes_filters)),
+                       MAX(fitness_score)
+                FROM generator_strategies WHERE run_id = ?
+                """,
+                (run_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                if not row or row[0] is None:
+                    return
+                total = int(row[0])
+                passed = int(row[1] or 0)
+                failed = int(row[2] or 0)
+                best_fitness_calc = float(row[3] or 0.0)
+
+            await conn.execute(
+                """
+                UPDATE generator_runs
+                SET total_tested = ?, total_passed = ?, total_failed = ?,
+                    passed_count = ?, failed_count = ?, best_fitness = ?,
+                    status = CASE
+                        WHEN status IN ('completed', 'failed', 'cancelled') THEN status
+                        ELSE 'in_progress'
+                    END,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    total,
+                    passed,
+                    failed,
+                    passed,
+                    failed,
+                    best_fitness_calc,
+                    now_iso,
+                    run_id,
+                ),
+            )
+        else:
+            # Parciales — defensivo: recalcular todo
+            logger.warning(
+                "update_run_stats: kwargs parciales (best_fitness=%s, passed_count=%s, "
+                "failed_count=%s) — recalculando desde strategies",
+                best_fitness, passed_count, failed_count,
+            )
+            async with conn.execute(
+                """
+                SELECT COUNT(*), SUM(COALESCE(fitness_passed, passes_filters)),
+                       SUM(1 - COALESCE(fitness_passed, passes_filters)),
+                       MAX(fitness_score)
+                FROM generator_strategies WHERE run_id = ?
+                """,
+                (run_id,),
+            ) as cur:
+                row = await cur.fetchone()
+                if not row or row[0] is None:
+                    return
+                total = int(row[0])
+                passed = int(row[1] or 0)
+                failed = int(row[2] or 0)
+                best_fitness_calc = float(row[3] or 0.0)
+
+            await conn.execute(
+                """
+                UPDATE generator_runs
+                SET total_tested = ?, total_passed = ?, total_failed = ?,
+                    passed_count = ?, failed_count = ?, best_fitness = ?,
+                    status = CASE
+                        WHEN status IN ('completed', 'failed', 'cancelled') THEN status
+                        ELSE 'in_progress'
+                    END,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    total,
+                    passed,
+                    failed,
+                    passed,
+                    failed,
+                    best_fitness_calc,
+                    now_iso,
+                    run_id,
+                ),
+            )
+
+        if commit:
+            await conn.commit()
+
+    async def get_run_iterations(
+        self, run_id: str, only_passed: bool = False
+    ) -> list[dict]:
+        """Lista iteraciones de un run LLM (desde llm_iterations).
+
+        Args:
+            run_id: ID del run.
+            only_passed: Si True, solo retorna las que pasaron fitness.
+
+        Returns:
+            Lista de dicts ordenados por iteration ASC.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        where = "WHERE run_id = ?" + (" AND passes_filters = 1" if only_passed else "")
+        async with conn.execute(
+            f"""
+            SELECT id, run_id, iteration, strategy_name, yaml_path, yaml_content,
+                   elapsed_seconds, passes_filters, filter_failures,
+                   fitness_score, profit_factor, win_rate, max_drawdown_pct,
+                   total_trades, net_profit, exit_reasons_json,
+                   fitness_breakdown_json, created_at
+            FROM llm_iterations
+            {where}
+            ORDER BY iteration ASC
+            """,
+            (run_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            results = []
+            for row in rows:
+                d = dict(zip(cols, row))
+                # Deserializar campos JSON
+                for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json"):
+                    raw = d.get(field)
+                    if raw and isinstance(raw, str):
+                        try:
+                            d[field] = json.loads(raw)
+                        except Exception:
+                            pass
+                results.append(d)
+            return results
+
+    async def get_top_strategies(self, run_id: str, limit: int = 5) -> list[dict]:
+        """Retorna las top N estrategias aprobadas de un run, ordenadas por fitness desc."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """
+            SELECT id, strategy_name, direction, fitness_score, profit_factor,
+                   win_rate, max_drawdown_pct, total_trades, net_profit, passes_filters,
+                   filter_failures, created_at
+            FROM generator_strategies
+            WHERE run_id = ? AND passes_filters = 1
+            ORDER BY fitness_score DESC
+            LIMIT ?
+            """,
+            (run_id, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in rows]
+
+    async def mark_run_completed(
+        self,
+        run_id: str,
+        final_status: str = "completed",
+        best_fitness: float | None = None,
+        passed_count: int | None = None,
+        failed_count: int | None = None,
+    ) -> None:
+        """Marca el run como terminado.
+
+        Si best_fitness/passed_count/failed_count se pasan, los persiste
+        directamente. Si son None, se recalculan llamando update_run_stats.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Si los 3 campos numéricos vienen nil → recalcular desde strategies
+        if best_fitness is None and passed_count is None and failed_count is None:
+            await self.update_run_stats(run_id)
+            await conn.execute(
+                "UPDATE generator_runs SET status = ?, completed_at = ?, updated_at = ? WHERE run_id = ?",
+                (final_status, now_iso, now_iso, run_id),
+            )
+        else:
+            # Persistir directamente los valores provistos
+            await conn.execute(
+                """
+                UPDATE generator_runs
+                SET status = ?, best_fitness = ?, passed_count = ?, failed_count = ?,
+                    completed_at = ?, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    final_status,
+                    best_fitness if best_fitness is not None else 0.0,
+                    passed_count if passed_count is not None else 0,
+                    failed_count if failed_count is not None else 0,
+                    now_iso,
+                    now_iso,
+                    run_id,
+                ),
+            )
+
+        await conn.commit()
+
+    async def mark_run_failed(self, run_id: str, error: str) -> None:
+        """Marca el run como fallido y guarda el mensaje de error en config_json."""
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Adjuntar error al config_json existente sin sobreescribir
+        async with conn.execute(
+            "SELECT config_json FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            existing_json = row[0] if row else "{}"
+
+        try:
+            config_data = json.loads(existing_json or "{}")
+        except Exception:
+            config_data = {}
+        config_data["_error"] = error
+        config_data["_error_at"] = now_iso
+
+        await conn.execute(
+            """
+            UPDATE generator_runs
+            SET status = 'failed', completed_at = ?, updated_at = ?, config_json = ?, error_message = ?
+            WHERE run_id = ?
+            """,
+            (now_iso, now_iso, json.dumps(config_data, default=str), error, run_id),
+        )
+        await conn.commit()
+
+    async def list_runs_by_type(
+        self, run_type: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        """Lista runs filtrando opcionalmente por run_type ('llm' | 'combinator').
+
+        Compatible con DBs antiguas donde run_type puede ser NULL.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        if run_type is not None:
+            query = """
+            SELECT id, run_id, status, mode, total_generated, total_tested,
+                   total_passed, total_failed, elapsed_seconds, created_at, completed_at,
+                   run_type, source
+            FROM generator_runs
+            WHERE run_type = ? OR (run_type IS NULL AND ? = 'combinator')
+            ORDER BY id DESC LIMIT ?
+            """
+            params = (run_type, run_type, limit)
+        else:
+            query = """
+            SELECT id, run_id, status, mode, total_generated, total_tested,
+                   total_passed, total_failed, elapsed_seconds, created_at, completed_at,
+                   run_type, source
+            FROM generator_runs
+            ORDER BY id DESC LIMIT ?
+            """
+            params = (limit,)
+        async with conn.execute(query, params) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in rows]
+
+    async def list_runs(self, limit: int = 50) -> list[dict]:
+        """Alias compat para listados genéricos de runs."""
+        return await self.list_runs_by_type(run_type=None, limit=limit)
+
+    # ── Métodos combinator (sin cambios) ──────────────────────────────────────
+
     async def get_runs(self, limit: int = 20) -> list[dict]:
-        """Lista los últimos runs (sin estrategias detalladas)."""
+        """Lista los últimos runs (sin estrategias detalladas).
+
+        Incluye run_type y source para badges de UI.
+        Tolerante con DBs antiguas donde esos campos pueden ser NULL.
+        """
         conn = self._db._conn
         assert conn is not None
         async with conn.execute(
             """
             SELECT id, run_id, status, mode, total_generated, total_tested,
-                   total_passed, total_failed, elapsed_seconds, created_at, completed_at
+                   total_passed, total_failed, elapsed_seconds, created_at, completed_at,
+                   run_type, source, direction, backtest_mode, date_from, date_to,
+                   best_fitness, passed_count, failed_count, updated_at
             FROM generator_runs
             ORDER BY id DESC LIMIT ?
             """,
@@ -198,7 +884,16 @@ class GeneratorStorage:
         ) as cursor:
             rows = await cursor.fetchall()
             cols = [d[0] for d in cursor.description]
-            return [dict(zip(cols, row)) for row in rows]
+            result = []
+            for row in rows:
+                d = dict(zip(cols, row))
+                # Defaults seguros para filas antiguas
+                if d.get("run_type") is None:
+                    d["run_type"] = "combinator"
+                if d.get("source") is None:
+                    d["source"] = "web"
+                result.append(d)
+            return result
 
     async def get_run_detail(self, run_id: str) -> dict | None:
         """Detalle de un run con lista resumida de estrategias (sin equity curves)."""
@@ -220,7 +915,11 @@ class GeneratorStorage:
                    win_rate, max_drawdown_pct, total_trades, net_profit,
                    ret_dd_ratio, stagnation_pct, stability, sharpe,
                    avg_duration_minutes, payout_ratio, max_consecutive_losses,
-                   passes_filters, filter_failures, created_at
+                   passes_filters, filter_failures, created_at,
+                   iteration_number, yaml_path, backtest_duration_seconds,
+                   fitness_passed, fitness_failures, exit_breakdown,
+                   trade_distribution, equity_summary, llm_provider,
+                   llm_model, llm_reasoning, submission_source
             FROM generator_strategies
             WHERE run_id = ?
             ORDER BY fitness_score DESC
@@ -236,6 +935,25 @@ class GeneratorStorage:
                 run["config"] = json.loads(run["config_json"])
             except Exception:
                 run["config"] = {}
+
+        for field in (
+            "trigger_timeframes",
+            "context_timeframes",
+            "sizing_params",
+            "exit_constraints",
+            "fitness_targets",
+            "indicator_filters",
+            "catalog_snapshot",
+        ):
+            raw = run.get(field)
+            if isinstance(raw, str) and raw:
+                try:
+                    run[field] = json.loads(raw)
+                except Exception:
+                    pass
+
+        run.setdefault("run_type", "combinator")
+        run.setdefault("source", "web")
 
         return run
 
@@ -253,7 +971,10 @@ class GeneratorStorage:
             result = dict(zip(cols, row))
 
         # Parsear campos JSON
-        for field in ("filter_failures", "fitness_json", "equity_curve_json"):
+        for field in (
+            "filter_failures", "fitness_json", "equity_curve_json",
+            "fitness_failures", "exit_breakdown", "trade_distribution", "equity_summary"
+        ):
             if result.get(field):
                 try:
                     result[field] = json.loads(result[field])
@@ -276,6 +997,10 @@ class GeneratorStorage:
         """Elimina un run y todas sus estrategias."""
         conn = self._db._conn
         assert conn is not None
+
+        cursor = await conn.execute(
+            "DELETE FROM llm_iterations WHERE run_id = ?", (run_id,)
+        )
 
         cursor = await conn.execute(
             "DELETE FROM generator_strategies WHERE run_id = ?", (run_id,)
