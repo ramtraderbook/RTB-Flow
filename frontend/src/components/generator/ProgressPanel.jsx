@@ -101,7 +101,7 @@ function fmtSeconds(s) {
 }
 
 export default function ProgressPanel() {
-  const { status, progress, runId } = useGeneratorStore()
+  const { status, progress, runId, runType } = useGeneratorStore()
   // Sync WS → store generator
   const wsProgress = useStore((s) => s.generatorProgress)
   const { syncProgress } = useGeneratorStore()
@@ -140,7 +140,7 @@ export default function ProgressPanel() {
       </div>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 10, color: '#6b7280' }}>
         <span>{pct}%</span>
-        <span>{tested}/{total} estrategias</span>
+        <span>{tested}/{total} {runType === 'llm' ? 'iteraciones' : 'estrategias'}</span>
         {(status === 'generating' || status === 'backtesting') && remaining > 0 && (
           <span>~{fmtSeconds(remaining)} restantes</span>
         )}
@@ -151,26 +151,26 @@ export default function ProgressPanel() {
       <div style={S.statsRow}>
         <div style={S.stat}>
           <div style={S.statVal('#93c5fd')}>{total}</div>
-          <div style={S.statLabel}>GENERADAS</div>
+          <div style={S.statLabel}>{runType === 'llm' ? 'TOTAL' : 'GENERADAS'}</div>
         </div>
         <div style={S.stat}>
           <div style={S.statVal('#a78bfa')}>{tested}</div>
-          <div style={S.statLabel}>TESTEADAS</div>
+          <div style={S.statLabel}>{runType === 'llm' ? 'ITERS' : 'TESTEADAS'}</div>
         </div>
         <div style={S.stat}>
           <div style={S.statVal('#4ade80')}>{passed}</div>
-          <div style={S.statLabel}>PASARON</div>
+          <div style={S.statLabel}>{runType === 'llm' ? 'PASS' : 'PASARON'}</div>
         </div>
         <div style={S.stat}>
           <div style={S.statVal('#6b7280')}>{failed}</div>
-          <div style={S.statLabel}>FALLARON</div>
+          <div style={S.statLabel}>{runType === 'llm' ? 'FAIL' : 'FALLARON'}</div>
         </div>
       </div>
 
       {/* Estrategia actual */}
       {current && (status === 'generating' || status === 'backtesting' || status === 'paused') && (
         <div style={S.currentStrategy}>
-          {status === 'paused' ? '⏸ Pausado en:' : 'Testeando:'} <span style={{ color: '#e5e7eb' }}>{current}</span>
+          {status === 'paused' ? 'Pausado en:' : runType === 'llm' ? 'Iteracion:' : 'Testeando:'} <span style={{ color: '#e5e7eb' }}>{current}</span>
         </div>
       )}
 

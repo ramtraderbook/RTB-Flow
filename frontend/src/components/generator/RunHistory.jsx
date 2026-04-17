@@ -26,6 +26,23 @@ const S = {
   },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 12 },
   body: { padding: '0 14px 12px 14px' },
+  tabs: {
+    display: 'flex',
+    gap: 4,
+    marginBottom: 8,
+  },
+  tab: (active) => ({
+    background: active ? '#1e293b' : 'transparent',
+    color: active ? '#f9fafb' : '#6b7280',
+    border: '1px solid',
+    borderColor: active ? '#3b82f6' : '#374151',
+    borderRadius: 4,
+    padding: '4px 10px',
+    fontSize: 11,
+    fontFamily: 'monospace',
+    cursor: 'pointer',
+    transition: 'all 0.15s',
+  }),
   item: (selected) => ({
     background: selected ? '#1e3a5f' : '#0f172a',
     border: `1px solid ${selected ? '#3b82f6' : '#1f2937'}`,
@@ -56,6 +73,18 @@ const S = {
     background: STATUS_COLOR[status] || '#6b7280',
     display: 'inline-block',
     marginRight: 4,
+  }),
+  typeBadge: (meta) => ({
+    display: 'inline-block',
+    fontSize: 9,
+    padding: '1px 5px',
+    borderRadius: 3,
+    background: meta.bg,
+    color: meta.color,
+    marginRight: 4,
+    fontWeight: 'bold',
+    letterSpacing: '0.03em',
+    verticalAlign: 'middle',
   }),
   delBtn: {
     background: 'transparent',
@@ -92,6 +121,18 @@ const STATUS_COLOR = {
   backtesting: '#a78bfa',
 }
 
+const TYPE_BADGE_META = {
+  llm:     { bg: '#2d1f4a', color: '#a78bfa', label: 'LLM' },
+  manual:  { bg: '#0a2a30', color: '#22d3ee', label: 'MANUAL' },
+  auto:    { bg: '#1e3a5f', color: '#60a5fa', label: 'AUTO' },
+}
+
+function getTypeMeta(runId) {
+  if (runId?.startsWith('llm_')) return TYPE_BADGE_META.llm
+  if (runId?.startsWith('gen_manual_')) return TYPE_BADGE_META.manual
+  return TYPE_BADGE_META.auto
+}
+
 function fmtDate(iso) {
   if (!iso) return '—'
   try {
@@ -109,16 +150,23 @@ function fmtElapsed(seconds) {
 }
 
 export default function RunHistory() {
-  const { runHistory, selectedRunId, loadHistory, loadRun, deleteRun } = useGeneratorStore()
+  const { runHistory, llmHistory, selectedRunId, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
   const [open, setOpen] = useState(false)
+  const [histTab, setHistTab] = useState('all')
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
 
   useEffect(() => {
     loadHistory()
   }, [])
 
-  const handleLoad = (runId) => {
-    loadRun(runId)
+  const rows = histTab === 'llm' ? (llmHistory || []) : (runHistory || [])
+
+  const handleLoad = (run) => {
+    if (run.run_id?.startsWith('llm_')) {
+      selectLLMRun(run.run_id)
+    } else {
+      loadRun(run.run_id)
+    }
   }
 
   const handleDelete = (e, runId) => {
@@ -137,9 +185,9 @@ export default function RunHistory() {
       <button style={S.headerBtn} onClick={() => setOpen((v) => !v)}>
         <div style={S.title}>
           Historial de Runs
-          {runHistory.length > 0 && (
+          {rows.length > 0 && (
             <span style={{ color: '#4b5563', fontWeight: 'normal', marginLeft: 6 }}>
-              ({runHistory.length})
+              ({rows.length})
             </span>
           )}
         </div>
@@ -148,26 +196,49 @@ export default function RunHistory() {
 
       {open && (
         <div style={S.body}>
-          {runHistory.length === 0 ? (
-            <div style={S.emptyMsg}>Sin runs registrados aun</div>
+          {/* Tabs */}
+          <div style={S.tabs}>
+            <button
+              style={S.tab(histTab === 'all')}
+              onClick={() => setHistTab('all')}
+            >
+              Todos
+            </button>
+            <button
+              style={S.tab(histTab === 'llm')}
+              onClick={() => setHistTab('llm')}
+            >
+              LLM
+            </button>
+          </div>
+
+          {rows.length === 0 ? (
+            <div style={S.emptyMsg}>
+              {histTab === 'llm' ? 'Sin runs LLM registrados' : 'Sin runs registrados aun'}
+            </div>
           ) : (
-            runHistory.map((run) => {
+            rows.map((run) => {
               const isSelected = run.run_id === selectedRunId
+              const typeMeta = getTypeMeta(run.run_id)
+              const isLLM = run.run_id?.startsWith('llm_')
               return (
                 <div
                   key={run.run_id}
                   style={S.item(isSelected)}
-                  onClick={() => handleLoad(run.run_id)}
+                  onClick={() => handleLoad(run)}
                 >
                   <div style={S.itemLeft}>
                     <div style={S.runId(isSelected)}>
                       <span style={S.statusDot(run.status)} />
+                      <span style={S.typeBadge(typeMeta)}>{typeMeta.label}</span>
                       {run.run_id}
                     </div>
                     <div style={S.meta}>
                       {fmtDate(run.created_at)} &nbsp;|&nbsp;
-                      Modo: {run.mode?.toUpperCase()} &nbsp;|&nbsp;
-                      {run.total_passed ?? 0}/{run.total_tested ?? 0} pasaron &nbsp;|&nbsp;
+                      {isLLM
+                        ? `${run.iters_passed ?? 0}/${run.iters_total ?? 0} aprobadas`
+                        : `Modo: ${run.mode?.toUpperCase()} | ${run.total_passed ?? 0}/${run.total_tested ?? 0} pasaron`
+                      } &nbsp;|&nbsp;
                       {fmtElapsed(run.elapsed_seconds)}
                     </div>
                   </div>
@@ -185,7 +256,7 @@ export default function RunHistory() {
           <div style={{ textAlign: 'right', marginTop: 4 }}>
             <button
               style={{ ...S.delBtn, color: '#93c5fd', borderColor: '#1e3a5f' }}
-              onClick={() => loadHistory()}
+              onClick={() => histTab === 'llm' ? useGeneratorStore.getState().loadLLMHistory() : loadHistory()}
             >
               Recargar
             </button>

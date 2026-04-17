@@ -4,6 +4,8 @@
  * Provee:
  *   - Estado: status, progress, results, runHistory, config, loading, toast, sort, expanded
  *   - Acciones: startRun, runManual, stopRun, loadRun, loadHistory, deleteRun, saveStrategy, downloadYaml
+ *   - Estado LLM: runType, llmHistory, llmProviders, llmModels, llmIterations, llmTopResults
+ *   - Acciones LLM: startLLMRun, stopLLMRun, loadLLMHistory, loadLLMProviders, loadLLMModels
  *
  * El WS sync llega vía useWebSocket.js → useStore.js (generatorProgress).
  * Este hook se suscribe a ese campo y reacciona en useEffect del componente.
@@ -57,6 +59,32 @@ export const DEFAULT_CONFIG = {
   max_stagnation_pct: 30.0,
   seed: null,
   shuffle: true,
+  llm: {
+    direction: 'LONG',
+    trigger_timeframes: ['5m', '15m', '1h'],
+    context_timeframes: ['4h', '1D'],
+    backtest_mode: 'fast',
+    max_iterations: 25,
+    label: '',
+    initial_capital: 10000,
+    leverage: 10,
+    sizing_mode: 'fixed_usd',
+    sizing_params: { fixed_usd_amount: 100 },
+    exit_constraints: { sl_range_pct: [0.3, 0.8], tp_rr_range: [1.0, 2.5], max_hold_seconds: 1800 },
+    fitness_targets: { min_pf: 1.2, max_dd: 15.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.0, max_stagnation: 30.0 },
+    indicator_filters: { modules: ['orderflow'], families: null, exclude: [] },
+    provider: 'anthropic',
+    model: null,
+    temperature: 0.7,
+    max_tokens: 4096,
+    response_format: 'json',
+    target_passed: 3,
+    max_budget_usd: 5.0,
+    max_consecutive_failures: 5,
+    no_improvement_patience: 10,
+    enforce_diversity: true,
+    dry_run: false,
+  },
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────────
@@ -66,6 +94,7 @@ export const useGeneratorStore = create((set, get) => ({
   status: 'idle',          // 'idle'|'generating'|'backtesting'|'paused'|'completed'|'stopped'|'error'
   progress: null,          // GeneratorProgress dict del backend
   runId: null,
+  runType: null,           // 'auto' | 'manual' | 'llm' | null
 
   // Resultados del run actual o seleccionado
   results: [],             // estrategias que pasaron filtros
@@ -87,6 +116,15 @@ export const useGeneratorStore = create((set, get) => ({
   expandedId: null,        // strategy id expandido en la tabla
   showAllResults: false,   // mostrar todas o solo las que pasaron
 
+  // Estado LLM
+  llmHistory: [],
+  llmProviders: [],
+  llmModels: {},           // { [provider]: [model1, model2, ...] }
+  llmIterations: [],
+  llmTopResults: [],
+  llmLoadingProviders: false,
+  llmLoadingModels: false,
+
   // ── Acciones UI ──────────────────────────────────────────────────────────
 
   setConfig: (partial) =>
@@ -96,6 +134,9 @@ export const useGeneratorStore = create((set, get) => ({
     set((s) => ({
       config: { ...s.config, combinator: { ...s.config.combinator, ...partial } },
     })),
+
+  setLLMConfig: (partial) =>
+    set((s) => ({ config: { ...s.config, llm: { ...s.config.llm, ...partial } } })),
 
   setSort: (key) =>
     set((s) => ({
@@ -119,11 +160,23 @@ export const useGeneratorStore = create((set, get) => ({
   // ── Sync con WebSocket (llamado desde useWebSocket.js vía useStore) ───────
 
   syncProgress: (data) => {
-    set({ status: data.status, progress: data, runId: data.run_id })
+    // Detectar runType por prefijo del run_id
+    let runType = get().runType
+    if (data.run_id) {
+      if (data.run_id.startsWith('llm_')) runType = 'llm'
+      else if (data.run_id.startsWith('gen_manual_')) runType = 'manual'
+      else if (data.run_id.startsWith('gen_')) runType = 'auto'
+    }
+    set({ status: data.status, progress: data, runId: data.run_id, runType })
     if (data.status === 'completed' || data.status === 'stopped') {
-      // Cargar resultados automáticamente al terminar
-      get().loadRun(data.run_id)
-      get().loadHistory()
+      if (runType === 'llm') {
+        get().loadLLMIterations(data.run_id)
+        get().loadLLMTop(data.run_id)
+        get().loadLLMHistory()
+      } else {
+        get().loadRun(data.run_id)
+        get().loadHistory()
+      }
     }
   },
 
@@ -182,8 +235,12 @@ export const useGeneratorStore = create((set, get) => ({
   },
 
   stopRun: async () => {
-    const { runId } = get()
+    const { runId, runType } = get()
     if (!runId) return
+    if (runType === 'llm') {
+      await get().stopLLMRun(runId)
+      return
+    }
     try {
       await fetch(`${API}/stop`, {
         method: 'POST',
@@ -197,8 +254,12 @@ export const useGeneratorStore = create((set, get) => ({
   },
 
   pauseRun: async () => {
-    const { runId } = get()
+    const { runId, runType } = get()
     if (!runId) return
+    if (runType === 'llm') {
+      get().showToast('Pause no disponible para runs LLM — usá Stop', 'info')
+      return
+    }
     try {
       await fetch(`${API}/pause`, {
         method: 'POST',
@@ -212,8 +273,12 @@ export const useGeneratorStore = create((set, get) => ({
   },
 
   resumeRun: async () => {
-    const { runId } = get()
+    const { runId, runType } = get()
     if (!runId) return
+    if (runType === 'llm') {
+      get().showToast('Resume no disponible para runs LLM', 'info')
+      return
+    }
     try {
       await fetch(`${API}/resume`, {
         method: 'POST',
@@ -251,14 +316,22 @@ export const useGeneratorStore = create((set, get) => ({
       const ACTIVE_STATUSES = ['running', 'backtesting', 'paused', 'generating']
       if (ACTIVE_STATUSES.includes(data.status) && data.progress) {
         const p = data.progress
+        const rid = p.run_id || null
+        let runType = null
+        if (rid) {
+          if (rid.startsWith('llm_')) runType = 'llm'
+          else if (rid.startsWith('gen_manual_')) runType = 'manual'
+          else if (rid.startsWith('gen_')) runType = 'auto'
+        }
         set({
           status: p.status || 'generating',
           progress: p,
-          runId: p.run_id || null,
+          runId: rid,
+          runType,
         })
       } else {
         // Backend no tiene run activo — limpiar estado completo
-        set({ status: 'idle', progress: null, runId: null, results: [], allResults: [] })
+        set({ status: 'idle', progress: null, runId: null, runType: null, results: [], allResults: [] })
       }
     } catch (err) {
       console.error('[Generator] Error al recuperar status:', err)
@@ -320,6 +393,158 @@ export const useGeneratorStore = create((set, get) => ({
       URL.revokeObjectURL(url)
     } catch (err) {
       get().showToast(err.message, 'error')
+    }
+  },
+
+  // ── Acciones LLM ─────────────────────────────────────────────────────────
+
+  selectLLMRun: (runId) => {
+    set({ selectedRunId: runId, runId, runType: 'llm' })
+    get().loadLLMIterations(runId)
+    get().loadLLMTop(runId, 5)
+  },
+
+  loadLLMProviders: async () => {
+    set({ llmLoadingProviders: true })
+    try {
+      const res = await fetch(`${API}/llm/providers`)
+      if (!res.ok) return
+      const data = await res.json()
+      // El endpoint devuelve objetos {provider, name, configured, ...}; extraer solo el string del nombre
+      const providers = (data.providers || []).map((p) =>
+        typeof p === 'string' ? p : p.provider
+      )
+      set({ llmProviders: providers })
+    } catch (err) {
+      console.error('[Generator] Error cargando providers:', err)
+    } finally {
+      set({ llmLoadingProviders: false })
+    }
+  },
+
+  loadLLMModels: async (provider) => {
+    // Cache: si ya tenemos modelos para este provider, no volver a pedir
+    const cached = get().llmModels[provider]
+    if (cached && cached.length > 0) return
+    set({ llmLoadingModels: true })
+    try {
+      const res = await fetch(`${API}/llm/models?provider=${encodeURIComponent(provider)}`)
+      if (!res.ok) return
+      const data = await res.json()
+      // El endpoint devuelve objetos {model, provider, family, ...}; extraer solo el string del modelo
+      const models = (data.models || []).map((m) =>
+        typeof m === 'string' ? m : m.model
+      )
+      set((s) => ({ llmModels: { ...s.llmModels, [provider]: models } }))
+    } catch (err) {
+      console.error('[Generator] Error cargando modelos:', err)
+    } finally {
+      set({ llmLoadingModels: false })
+    }
+  },
+
+  startLLMRun: async () => {
+    const { config } = get()
+    const llm = config.llm
+    set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null })
+    try {
+      // Mapear campos UI → campos reales del backend (DesignerConfig)
+      const body = {
+        run_config: {
+          direction: llm.direction,
+          trigger_timeframes: llm.trigger_timeframes,
+          context_timeframes: llm.context_timeframes,
+          backtest_mode: llm.backtest_mode,
+          max_iterations: llm.max_iterations,
+          ...(llm.label ? { label: llm.label } : {}),
+          initial_capital: llm.initial_capital,
+          leverage: llm.leverage,
+          sizing_mode: llm.sizing_mode,
+          sizing_params: llm.sizing_params,
+          exit_constraints: llm.exit_constraints,
+          fitness_targets: llm.fitness_targets,
+          indicator_filters: llm.indicator_filters,
+        },
+        designer: {
+          provider: llm.provider,
+          model: llm.model || null,
+          temperature: llm.temperature,
+          max_tokens: llm.max_tokens,
+          response_format: llm.response_format,
+          target_passed: llm.target_passed,
+          max_budget_usd: llm.max_budget_usd,
+          max_failures: llm.max_consecutive_failures,
+          patience: llm.no_improvement_patience,
+          dry_run: llm.dry_run,
+        },
+      }
+      const res = await fetch(`${API}/llm/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      set({ runId: data.run_id, status: 'generating', runType: 'llm' })
+      const dryLabel = llm.dry_run ? ' (dry-run)' : ''
+      get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
+    } catch (err) {
+      set({ error: err.message, status: 'error' })
+      get().showToast(err.message, 'error')
+    } finally {
+      set({ loading: false })
+    }
+  },
+
+  stopLLMRun: async (runId) => {
+    const rid = runId || get().runId
+    if (!rid) return
+    try {
+      const res = await fetch(`${API}/llm/runs/${rid}/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: rid }),
+      })
+      if (!res.ok) {
+        const d = await res.json()
+        throw new Error(d.detail || 'Error al detener')
+      }
+      get().showToast('LLM run detenido', 'info')
+    } catch (err) {
+      get().showToast(err.message, 'error')
+    }
+  },
+
+  loadLLMHistory: async () => {
+    try {
+      const res = await fetch(`${API}/llm/runs?limit=20`)
+      if (!res.ok) return
+      const runs = await res.json()
+      set({ llmHistory: runs })
+    } catch (err) {
+      console.error('[Generator] Error cargando historial LLM:', err)
+    }
+  },
+
+  loadLLMIterations: async (runId) => {
+    try {
+      const res = await fetch(`${API}/llm/runs/${runId}/iterations`)
+      if (!res.ok) return
+      const data = await res.json()
+      set({ llmIterations: data })
+    } catch (err) {
+      console.error('[Generator] Error cargando iteraciones LLM:', err)
+    }
+  },
+
+  loadLLMTop: async (runId, limit = 5) => {
+    try {
+      const res = await fetch(`${API}/llm/runs/${runId}/top?limit=${limit}`)
+      if (!res.ok) return
+      const data = await res.json()
+      set({ llmTopResults: data })
+    } catch (err) {
+      console.error('[Generator] Error cargando top LLM:', err)
     }
   },
 }))

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import useStore from '../../hooks/useStore'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
@@ -142,6 +142,12 @@ const S = {
     cursor: 'pointer',
     accentColor: '#3b82f6',
   },
+  checkBoxEmerald: {
+    width: 13,
+    height: 13,
+    cursor: 'pointer',
+    accentColor: '#34d399',
+  },
   yamlError: {
     background: '#1c1917',
     border: '1px solid #7f1d1d',
@@ -273,11 +279,375 @@ const MM_OPTIONS = [
   { value: 'TRANSITION', label: 'TRANS' },
 ]
 
+// ── LLM Config Section ────────────────────────────────────────────────────────
+
+const TF_TRIGGER_OPTIONS = [
+  { value: '1m', label: '1m' },
+  { value: '3m', label: '3m' },
+  { value: '5m', label: '5m' },
+  { value: '15m', label: '15m' },
+  { value: '1h', label: '1h' },
+]
+const TF_CONTEXT_OPTIONS = [
+  { value: '1h', label: '1h' },
+  { value: '4h', label: '4h' },
+  { value: '1D', label: '1D' },
+]
+const LLM_MODULE_OPTIONS = [
+  { value: 'orderflow', label: 'Order Flow' },
+  { value: 'general', label: 'General' },
+  { value: 'depth', label: 'Depth' },
+]
+
+function LLMConfigSection() {
+  const llm = useGeneratorStore((s) => s.config.llm)
+  const setLLMConfig = useGeneratorStore((s) => s.setLLMConfig)
+  const llmProviders = useGeneratorStore((s) => s.llmProviders)
+  const llmModels = useGeneratorStore((s) => s.llmModels)
+  const llmLoadingProviders = useGeneratorStore((s) => s.llmLoadingProviders)
+  const llmLoadingModels = useGeneratorStore((s) => s.llmLoadingModels)
+  const loadLLMProviders = useGeneratorStore((s) => s.loadLLMProviders)
+  const loadLLMModels = useGeneratorStore((s) => s.loadLLMModels)
+
+  // Cargar providers al montar si no tenemos
+  useEffect(() => {
+    if (llmProviders.length === 0) loadLLMProviders()
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Cuando cambia provider, cargar sus modelos
+  useEffect(() => {
+    if (llm.provider) loadLLMModels(llm.provider)
+  }, [llm.provider]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const modelsForProvider = llmModels[llm.provider] || []
+
+  const handleTriggerTF = (tf) => {
+    const cur = llm.trigger_timeframes
+    if (cur.includes(tf)) {
+      if (cur.length === 1) return
+      setLLMConfig({ trigger_timeframes: cur.filter((v) => v !== tf) })
+    } else {
+      setLLMConfig({ trigger_timeframes: [...cur, tf] })
+    }
+  }
+
+  const handleContextTF = (tf) => {
+    const cur = llm.context_timeframes
+    if (cur.includes(tf)) {
+      if (cur.length === 1) return
+      setLLMConfig({ context_timeframes: cur.filter((v) => v !== tf) })
+    } else {
+      setLLMConfig({ context_timeframes: [...cur, tf] })
+    }
+  }
+
+  const handleModule = (mod) => {
+    const cur = llm.indicator_filters.modules
+    if (cur.includes(mod)) {
+      if (cur.length === 1) return
+      setLLMConfig({ indicator_filters: { ...llm.indicator_filters, modules: cur.filter((v) => v !== mod) } })
+    } else {
+      setLLMConfig({ indicator_filters: { ...llm.indicator_filters, modules: [...cur, mod] } })
+    }
+  }
+
+  return (
+    <div>
+      {/* Provider + Model */}
+      <div style={S.section}>MODELO LLM</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>PROVIDER</div>
+          <select
+            style={S.select}
+            value={llm.provider}
+            onChange={(e) => setLLMConfig({ provider: e.target.value, model: null })}
+            disabled={llmLoadingProviders}
+          >
+            {llmLoadingProviders && <option value="">Cargando...</option>}
+            {llmProviders.length === 0 && !llmLoadingProviders && (
+              <>
+                <option value="anthropic">anthropic</option>
+                <option value="openai">openai</option>
+              </>
+            )}
+            {llmProviders.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+          </select>
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MODEL</div>
+          <select
+            style={S.select}
+            value={llm.model || ''}
+            onChange={(e) => setLLMConfig({ model: e.target.value || null })}
+            disabled={llmLoadingModels}
+          >
+            <option value="">{llmLoadingModels ? 'Cargando...' : '— default —'}</option>
+            {modelsForProvider.map((m) => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Temperature */}
+      <div style={S.row}>
+        <div style={{ ...S.col, maxWidth: 120 }}>
+          <div style={S.label}>TEMPERATURA</div>
+          <input
+            type="number" step={0.1} min={0} max={2}
+            style={S.input}
+            value={llm.temperature}
+            onChange={(e) => setLLMConfig({ temperature: +e.target.value })}
+          />
+        </div>
+        <div style={{ ...S.col, maxWidth: 120 }}>
+          <div style={S.label}>MAX TOKENS</div>
+          <input
+            type="number" step={256} min={512}
+            style={S.input}
+            value={llm.max_tokens}
+            onChange={(e) => setLLMConfig({ max_tokens: +e.target.value })}
+          />
+        </div>
+      </div>
+
+      {/* Dirección + Backtest Mode */}
+      <div style={S.section}>ESTRATEGIA</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>DIRECCION</div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {['LONG', 'SHORT', 'BOTH'].map((d) => (
+              <label key={d} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="llm_direction"
+                  style={{ accentColor: d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#3b82f6', cursor: 'pointer' }}
+                  checked={llm.direction === d}
+                  onChange={() => setLLMConfig({ direction: d })}
+                />
+                <span style={{
+                  color: llm.direction === d
+                    ? (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
+                    : '#6b7280',
+                  fontSize: 11,
+                }}>
+                  {d}
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div style={{ ...S.col, maxWidth: 100 }}>
+          <div style={S.label}>MODO BACKTEST</div>
+          <select
+            style={S.select}
+            value={llm.backtest_mode}
+            onChange={(e) => setLLMConfig({ backtest_mode: e.target.value })}
+          >
+            <option value="fast">Fast</option>
+            <option value="precise">Precise</option>
+            <option value="full">Full</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Trigger TFs */}
+      <div style={{ marginBottom: 8 }}>
+        <div style={S.label}>TIMEFRAMES TRIGGER</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          {TF_TRIGGER_OPTIONS.map(({ value, label }) => (
+            <button
+              key={value}
+              style={S.chip(llm.trigger_timeframes.includes(value), '#34d399')}
+              onClick={() => handleTriggerTF(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Context TFs */}
+      <div style={{ marginBottom: 8 }}>
+        <div style={S.label}>TIMEFRAMES CONTEXTO</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          {TF_CONTEXT_OPTIONS.map(({ value, label }) => (
+            <button
+              key={value}
+              style={S.chip(llm.context_timeframes.includes(value), '#a78bfa')}
+              onClick={() => handleContextTF(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Módulos */}
+      <div style={{ marginBottom: 8 }}>
+        <div style={S.label}>MODULOS DE INDICADORES</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          {LLM_MODULE_OPTIONS.map(({ value, label }) => (
+            <label key={value} style={S.checkRow}>
+              <input
+                type="checkbox"
+                style={S.checkBox}
+                checked={llm.indicator_filters.modules.includes(value)}
+                onChange={() => handleModule(value)}
+              />
+              <span style={{ color: llm.indicator_filters.modules.includes(value) ? '#e5e7eb' : '#6b7280' }}>
+                {label}
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      {/* Iteraciones + Targets */}
+      <div style={S.section}>CONTROL DE RUN</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>MAX ITERACIONES</div>
+          <input
+            type="number" step={5} min={1}
+            style={S.input}
+            value={llm.max_iterations}
+            onChange={(e) => setLLMConfig({ max_iterations: +e.target.value })}
+          />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>TARGET PASADAS</div>
+          <input
+            type="number" step={1} min={1}
+            style={S.input}
+            value={llm.target_passed}
+            onChange={(e) => setLLMConfig({ target_passed: +e.target.value })}
+          />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX BUDGET USD</div>
+          <input
+            type="number" step={0.5} min={0.1}
+            style={S.input}
+            value={llm.max_budget_usd}
+            onChange={(e) => setLLMConfig({ max_budget_usd: +e.target.value })}
+          />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>MAX FALLOS CONSEC</div>
+          <input
+            type="number" step={1} min={1}
+            style={S.input}
+            value={llm.max_consecutive_failures}
+            onChange={(e) => setLLMConfig({ max_consecutive_failures: +e.target.value })}
+          />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>PATIENCE (iter)</div>
+          <input
+            type="number" step={1} min={1}
+            style={S.input}
+            value={llm.no_improvement_patience}
+            onChange={(e) => setLLMConfig({ no_improvement_patience: +e.target.value })}
+          />
+        </div>
+      </div>
+
+      {/* Fitness targets */}
+      <div style={S.section}>FITNESS TARGETS</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>MIN PF</div>
+          <input type="number" step={0.1} style={S.input}
+            value={llm.fitness_targets.min_pf}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_pf: +e.target.value } })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX DD %</div>
+          <input type="number" step={1} style={S.input}
+            value={llm.fitness_targets.max_dd}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_dd: +e.target.value } })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MIN TRADES</div>
+          <input type="number" step={5} style={S.input}
+            value={llm.fitness_targets.min_trades}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_trades: +e.target.value } })} />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>MIN WR %</div>
+          <input type="number" step={1} style={S.input}
+            value={llm.fitness_targets.min_win_rate}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_win_rate: +e.target.value } })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX CONSEC</div>
+          <input type="number" style={S.input}
+            value={llm.fitness_targets.max_consec_loss}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_consec_loss: +e.target.value } })} />
+        </div>
+      </div>
+
+      {/* Capital + Leverage */}
+      <div style={S.section}>BACKTEST CAPITAL</div>
+      <div style={S.row}>
+        <div style={{ ...S.col, maxWidth: 120 }}>
+          <div style={S.label}>CAPITAL USDT</div>
+          <input type="number" step={100} style={S.input}
+            value={llm.initial_capital}
+            onChange={(e) => setLLMConfig({ initial_capital: +e.target.value })} />
+        </div>
+        <div style={{ ...S.col, maxWidth: 80 }}>
+          <div style={S.label}>LEVERAGE</div>
+          <input type="number" min={1} max={50} style={S.input}
+            value={llm.leverage}
+            onChange={(e) => setLLMConfig({ leverage: +e.target.value })} />
+        </div>
+      </div>
+
+      {/* Dry Run */}
+      <div style={{ marginTop: 10 }}>
+        <label style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          cursor: 'pointer',
+          padding: '6px 10px',
+          borderRadius: 6,
+          border: `1px solid ${llm.dry_run ? '#34d399' : '#374151'}`,
+          background: llm.dry_run ? '#0a2a20' : 'transparent',
+          transition: 'all 0.2s',
+        }}>
+          <input
+            type="checkbox"
+            style={S.checkBoxEmerald}
+            checked={llm.dry_run}
+            onChange={(e) => setLLMConfig({ dry_run: e.target.checked })}
+          />
+          <span style={{ color: llm.dry_run ? '#34d399' : '#6b7280', fontSize: 11, fontWeight: llm.dry_run ? 'bold' : 'normal' }}>
+            DRY RUN — generar YAML sin backtest (solo prueba de diseño LLM)
+          </span>
+        </label>
+      </div>
+    </div>
+  )
+}
+
 // ── Componente principal ──────────────────────────────────────────────────────
 
 export default function ConfigPanel() {
   const { config, status, loading, setConfig, setCombinator, startRun, runManual, stopRun, pauseRun, resumeRun } =
     useGeneratorStore()
+  const startLLMRun = useGeneratorStore((s) => s.startLLMRun)
+  const runType = useGeneratorStore((s) => s.runType)
 
   const [activeTab, setActiveTab] = useState('auto')
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -304,7 +674,9 @@ export default function ConfigPanel() {
   }
 
   const handleRun = async () => {
-    if (activeTab === 'manual') {
+    if (activeTab === 'llm') {
+      await startLLMRun()
+    } else if (activeTab === 'manual') {
       const errors = validateYaml(config.manual_yaml)
       if (errors.length > 0) { setYamlErrors(errors); return }
       // Config manual: manda yaml_content + fechas + fees
@@ -355,9 +727,9 @@ export default function ConfigPanel() {
 
       {/* Tabs */}
       <div style={{ display: 'flex', borderBottom: '1px solid #1f2937', marginBottom: 10, gap: 2 }}>
-        {['auto', 'manual'].map((t) => (
+        {['auto', 'manual', 'llm'].map((t) => (
           <button key={t} style={S.tab(activeTab === t)} onClick={() => setActiveTab(t)}>
-            {t === 'auto' ? 'AUTO' : 'MANUAL'}
+            {t === 'auto' ? 'AUTO' : t === 'manual' ? 'MANUAL' : 'LLM'}
           </button>
         ))}
       </div>
@@ -727,7 +1099,11 @@ export default function ConfigPanel() {
         </div>
       )}
 
-      {/* ── Sección común: Backtest Config ───────────────────────────── */}
+      {/* ── Tab: LLM ──────────────────────────────────────────────── */}
+      {activeTab === 'llm' && <LLMConfigSection />}
+
+      {/* ── Sección común: Backtest Config (solo auto/manual) ────────── */}
+      {activeTab !== 'llm' && (<div>
       <div style={S.section}>BACKTEST</div>
       <div style={S.row}>
         <div style={S.col}>
@@ -846,34 +1222,38 @@ export default function ConfigPanel() {
         </div>
       )}
 
+      </div>)}
+
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-          {status === 'paused' ? (
-            <button
-              style={{
-                ...S.btnRun(false),
-                flex: 1,
-                marginTop: 0,
-                background: '#22c55e',
-              }}
-              onClick={resumeRun}
-            >
-              ▶ REANUDAR
-            </button>
-          ) : (
-            <button
-              style={{
-                ...S.btnRun(false),
-                flex: 1,
-                marginTop: 0,
-                background: '#f59e0b',
-                color: '#000',
-              }}
-              onClick={pauseRun}
-            >
-              ⏸ PAUSAR
-            </button>
+          {runType !== 'llm' && (
+            status === 'paused' ? (
+              <button
+                style={{
+                  ...S.btnRun(false),
+                  flex: 1,
+                  marginTop: 0,
+                  background: '#22c55e',
+                }}
+                onClick={resumeRun}
+              >
+                ▶ REANUDAR
+              </button>
+            ) : (
+              <button
+                style={{
+                  ...S.btnRun(false),
+                  flex: 1,
+                  marginTop: 0,
+                  background: '#f59e0b',
+                  color: '#000',
+                }}
+                onClick={pauseRun}
+              >
+                ⏸ PAUSAR
+              </button>
+            )
           )}
           <button
             style={{ ...S.btnStop, flex: 1, marginTop: 0 }}
@@ -888,7 +1268,13 @@ export default function ConfigPanel() {
           onClick={handleRun}
           disabled={loading || (activeTab === 'auto' && !hasRequiredModules)}
         >
-          {loading ? '...' : activeTab === 'manual' ? '▶ RUN BACKTEST MANUAL' : '▶ GENERATE & BACKTEST'}
+          {loading
+            ? '...'
+            : activeTab === 'manual'
+            ? '▶ RUN BACKTEST MANUAL'
+            : activeTab === 'llm'
+            ? (config.llm.dry_run ? '▶ INICIAR LLM (dry)' : '▶ INICIAR LLM')
+            : '▶ GENERATE & BACKTEST'}
         </button>
       )}
     </div>

@@ -1,0 +1,265 @@
+import { useState } from 'react'
+import LLMOutcomeBadge from './LLMOutcomeBadge'
+import LLMReasoningPanel from './LLMReasoningPanel'
+import { formatNumber } from '../../utils/format'
+
+// ── Estilos ────────────────────────────────────────────────────────────────────
+
+const S = {
+  wrap: {
+    background: '#111827',
+    border: '1px solid #1f2937',
+    borderRadius: 8,
+    padding: '12px 14px',
+    fontFamily: 'monospace',
+    fontSize: 12,
+    color: '#e5e7eb',
+  },
+  header: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
+  title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13 },
+  count: { color: '#6b7280', fontWeight: 'normal', marginLeft: 8, fontSize: 11 },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: 11 },
+  th: {
+    color: '#6b7280',
+    padding: '4px 6px',
+    textAlign: 'left',
+    borderBottom: '1px solid #1f2937',
+    background: '#0f172a',
+    whiteSpace: 'nowrap',
+    fontWeight: 'normal',
+    fontSize: 10,
+  },
+  td: {
+    padding: '4px 6px',
+    borderBottom: '1px solid #0f172a',
+    verticalAlign: 'middle',
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    maxWidth: 160,
+  },
+  tdActions: {
+    padding: '4px 6px',
+    borderBottom: '1px solid #0f172a',
+    verticalAlign: 'middle',
+    whiteSpace: 'nowrap',
+  },
+  rowPass: {
+    background: 'rgba(34, 197, 94, 0.05)',
+    cursor: 'pointer',
+  },
+  rowDefault: {
+    cursor: 'pointer',
+  },
+  rowAlt: {
+    background: '#0f172a',
+    cursor: 'pointer',
+  },
+  emptyMsg: { color: '#4b5563', fontSize: 11, padding: '12px 0', textAlign: 'center' },
+  dlBtn: {
+    background: 'transparent',
+    border: '1px solid #374151',
+    borderRadius: 3,
+    color: '#93c5fd',
+    padding: '1px 6px',
+    fontFamily: 'monospace',
+    fontSize: 10,
+    cursor: 'pointer',
+  },
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+
+const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
+const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
+const fmtUSD = (v) => (v == null ? '—' : `$${formatNumber(v, 3)}`)
+const fmtMs = (v) => (v == null ? '—' : `${formatNumber(v / 1000, 1)}s`)
+const fmtTokens = (v) => (v == null ? '—' : formatNumber(v, 0))
+
+const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const ddColor = (v) => {
+  if (v == null) return '#6b7280'
+  const abs = Math.abs(v)
+  return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
+}
+
+// ── Download YAML helper ────────────────────────────────────────────────────────
+
+function downloadYaml(iteration) {
+  if (!iteration.yaml_content) return
+  const blob = new Blob([iteration.yaml_content], { type: 'text/yaml' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${iteration.strategy_name || `iter_${iteration.iteration_number}`}.yaml`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
+// ── Columns ────────────────────────────────────────────────────────────────────
+
+const COLUMNS = [
+  { key: 'iteration_number', label: '#',          width: 30 },
+  { key: 'outcome',          label: 'OUTCOME',    width: 95 },
+  { key: 'strategy_name',    label: 'NOMBRE',     width: 160 },
+  { key: 'profit_factor',    label: 'PF',         width: 50 },
+  { key: 'win_rate',         label: 'WR%',        width: 50 },
+  { key: 'max_drawdown_pct', label: 'DD%',        width: 50 },
+  { key: 'total_trades',     label: 'TRADES',     width: 50 },
+  { key: 'fitness_score',    label: 'FITNESS',    width: 60 },
+  { key: 'cost_usd',         label: 'COST$',      width: 60 },
+  { key: 'latency_ms',       label: 'LATENCY',    width: 60 },
+  { key: 'tokens',           label: 'TOKENS',      width: 60 },
+  { key: 'actions',          label: '',            width: 60 },
+]
+
+// ── Component ──────────────────────────────────────────────────────────────────
+
+export default function LLMIterationsTable({ iterations }) {
+  const [expandedId, setExpandedId] = useState(null)
+
+  if (!iterations || iterations.length === 0) {
+    return (
+      <div style={S.wrap}>
+        <div style={S.header}>
+          <div style={S.title}>Iteraciones</div>
+        </div>
+        <div style={S.emptyMsg}>Sin iteraciones aun</div>
+      </div>
+    )
+  }
+
+  const sorted = [...iterations].sort((a, b) => (a.iteration_number ?? 0) - (b.iteration_number ?? 0))
+
+  return (
+    <div style={S.wrap}>
+      <div style={S.header}>
+        <div style={S.title}>
+          Iteraciones
+          <span style={S.count}>({sorted.length})</span>
+        </div>
+      </div>
+
+      <div style={{ overflowX: 'auto' }}>
+        <table style={S.table}>
+          <thead>
+            <tr>
+              {COLUMNS.map(col => (
+                <th key={col.key} style={{ ...S.th, width: col.width }}>
+                  {col.label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map((iter, idx) => {
+              const isExpanded = expandedId === iter.id
+              const isPass = iter.outcome === 'pass'
+              const isAlt = idx % 2 === 1
+              const rowStyle = isPass
+                ? S.rowPass
+                : isAlt
+                  ? S.rowAlt
+                  : S.rowDefault
+
+              const m = iter.metrics || {}
+              const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
+
+              return [
+                <tr
+                  key={`row-${iter.id}`}
+                  style={rowStyle}
+                  onClick={() => setExpandedId(isExpanded ? null : iter.id)}
+                >
+                  {/* # */}
+                  <td style={{ ...S.td, color: '#4b5563', textAlign: 'center' }}>
+                    {iter.iteration_number ?? idx + 1}
+                  </td>
+
+                  {/* OUTCOME */}
+                  <td style={S.td}>
+                    <LLMOutcomeBadge outcome={iter.outcome} />
+                  </td>
+
+                  {/* NOMBRE */}
+                  <td style={S.td} title={iter.strategy_name}>
+                    <span style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      display: 'block',
+                      maxWidth: 160,
+                      color: isPass ? '#e5e7eb' : '#6b7280',
+                    }}>
+                      {iter.strategy_name || '—'}
+                    </span>
+                  </td>
+
+                  {/* PF */}
+                  <td style={{ ...S.td, color: pfColor(m.profit_factor) }}>
+                    {fmt(m.profit_factor)}
+                  </td>
+
+                  {/* WR% */}
+                  <td style={{ ...S.td, color: m.win_rate >= 55 ? '#4ade80' : m.win_rate >= 45 ? '#fbbf24' : '#f87171' }}>
+                    {fmtPct(m.win_rate)}
+                  </td>
+
+                  {/* DD% */}
+                  <td style={{ ...S.td, color: ddColor(m.max_drawdown_pct) }}>
+                    {fmt(m.max_drawdown_pct, 1)}%
+                  </td>
+
+                  {/* TRADES */}
+                  <td style={{ ...S.td, color: (m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24' }}>
+                    {m.total_trades ?? '—'}
+                  </td>
+
+                  {/* FITNESS */}
+                  <td style={{ ...S.td, color: fitnessColor(iter.fitness_score), fontWeight: 'bold' }}>
+                    {fmt(iter.fitness_score, 3)}
+                  </td>
+
+                  {/* COST$ */}
+                  <td style={{ ...S.td, color: '#fbbf24' }}>
+                    {fmtUSD(iter.cost_usd)}
+                  </td>
+
+                  {/* LATENCY */}
+                  <td style={{ ...S.td, color: '#93c5fd' }}>
+                    {fmtMs(iter.latency_ms)}
+                  </td>
+
+                  {/* TOKENS */}
+                  <td style={{ ...S.td, color: '#6b7280' }}>
+                    {totalTokens > 0 ? fmtTokens(totalTokens) : '—'}
+                  </td>
+
+                  {/* Actions */}
+                  <td style={S.tdActions} onClick={(e) => e.stopPropagation()}>
+                    {iter.yaml_content && (
+                      <button style={S.dlBtn} onClick={() => downloadYaml(iter)} title="Descargar YAML">
+                        YAML
+                      </button>
+                    )}
+                  </td>
+                </tr>,
+
+                // Expanded row
+                isExpanded && (
+                  <tr key={`exp-${iter.id}`}>
+                    <td colSpan={COLUMNS.length} style={{ padding: '4px 0 8px 0', border: 'none' }}>
+                      <LLMReasoningPanel iteration={iter} />
+                    </td>
+                  </tr>
+                ),
+              ]
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}

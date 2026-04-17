@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import ConfigPanel from '../components/generator/ConfigPanel'
 import ProgressPanel from '../components/generator/ProgressPanel'
 import ResultsTable from '../components/generator/ResultsTable'
+import LLMResultsPanel from '../components/generator/LLMResultsPanel'
 import RunHistory from '../components/generator/RunHistory'
 import { useGeneratorStore } from '../hooks/useGenerator'
 
@@ -41,12 +42,15 @@ export default function GeneratorPage() {
   const toast = useGeneratorStore((s) => s.toast)
   const loadStatus = useGeneratorStore((s) => s.loadStatus)
   const loadHistory = useGeneratorStore((s) => s.loadHistory)
+  const loadLLMHistory = useGeneratorStore((s) => s.loadLLMHistory)
+  const runType = useGeneratorStore((s) => s.runType)
 
   // Al montar: recuperar estado del run activo (si hubo reload) + cargar historial
   useEffect(() => {
     loadStatus()
     loadHistory()
-  }, [loadStatus, loadHistory])
+    loadLLMHistory()
+  }, [loadStatus, loadHistory, loadLLMHistory])
 
   return (
     <div
@@ -73,7 +77,7 @@ export default function GeneratorPage() {
         {/* ── Columna derecha: Progress + Results + History ───────────── */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <ProgressPanel />
-          <ResultsTable />
+          {runType === 'llm' ? <LLMResultsPanel /> : <ResultsTable />}
           <RunHistory />
         </div>
       </div>
