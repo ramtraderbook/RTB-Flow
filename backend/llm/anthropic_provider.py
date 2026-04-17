@@ -127,10 +127,12 @@ class AnthropicProvider(LLMProvider):
         if request.response_format == ResponseFormat.JSON:
             kwargs["betas"] = ["json-object-2024-12-01"]
 
-        # YAML prefill: fuerza que la respuesta comience con "---\n"
+        # YAML prefill: fuerza que la respuesta comience con "---"
+        # NOTA: Anthropic rechaza assistant content con trailing whitespace.
+        # Usamos "---" sin \n — el modelo continua desde ahi igualmente.
         if request.response_format == ResponseFormat.YAML_STRATEGY:
             kwargs["messages"] = chat_messages + [
-                {"role": "assistant", "content": "---\n"}
+                {"role": "assistant", "content": "---"}
             ]
 
         # Timeout por request (la SDK acepta timeout como parametro directo)

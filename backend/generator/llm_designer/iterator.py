@@ -343,7 +343,7 @@ class StrategyIterator:
             self._ctx_manager.add_message(user_msg)
         # Añadir la respuesta del asistente al historial.
         # Para YAML_STRATEGY con prefill, el contenido devuelto por la API
-        # es la continuación posterior al prefill "---\n". Guardamos el mensaje
+        # es la continuación posterior al prefill "---". Guardamos el mensaje
         # completo (prefill + contenido) para que el historial sea coherente y
         # el LLM en la siguiente iteración vea una respuesta YAML válida, no
         # un fragmento que empieza a mitad del documento.
