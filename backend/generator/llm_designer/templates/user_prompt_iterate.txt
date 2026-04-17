@@ -18,4 +18,10 @@
 
 {iteration_instructions}
 
-Genera una nueva estrategia YAML mejorada ahora:
+---
+
+IMPORTANTE: respondé EXCLUSIVAMENTE con YAML válido.
+- Empezá con `---` en la primera línea
+- NO escribas prosa, explicaciones ni comentarios antes del YAML
+- NO agregues texto después del YAML
+- Si no podés producir YAML válido, respondé SOLO con `---` y nada más

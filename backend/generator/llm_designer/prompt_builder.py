@@ -132,21 +132,32 @@ class PromptBuilder:
                 "- Puedes aumentar o reducir la agresividad del filtro de condiciones."
             )
         elif last.outcome in (IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_VALIDATE):
-            result_header = "❌ Error en el YAML"
-            result_detail = f"El YAML generado no es válido:\n```\n{last.error_msg}\n```"
+            result_header = "❌ YAML inválido"
+            result_detail = (
+                f"La iteración anterior falló:\n"
+                f"- Motivo: {last.outcome.value}\n"
+                f"- Error: {last.error_msg}\n\n"
+                f"Corregí el YAML y reemitilo."
+            )
             iteration_instructions = (
-                "- Revisa la estructura del YAML cuidadosamente.\n"
-                "- Asegúrate de que todos los campos obligatorios estén presentes.\n"
-                "- Los operadores válidos son: >, <, >=, <=, ==, !=, between.\n"
+                "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
+                "- operator debe ser uno de: >, <, >=, <=, ==, !=, between.\n"
+                "- Campos obligatorios: name, direction, required_conditions, exit_config.\n"
                 "- NO incluyas position_size."
             )
         elif last.outcome == IterationOutcome.FAIL_BACKTEST:
-            result_header = "⚠️ Error en el backtest"
-            result_detail = f"El backtest no pudo ejecutarse:\n{last.error_msg}"
+            result_header = "❌ Backtest fallido"
+            result_detail = (
+                f"La iteración anterior falló:\n"
+                f"- Motivo: {last.outcome.value}\n"
+                f"- Error: {last.error_msg}\n\n"
+                f"Corregí el YAML y reemitilo."
+            )
             iteration_instructions = (
-                "- Verifica que los nombres de indicadores sean exactamente los del catálogo.\n"
-                "- Asegúrate de que los timeframes sean: 5m, 15m, 1h, 4h o 1D.\n"
-                "- Prueba con condiciones más simples."
+                "- Verificá que los nombres de indicadores coincidan EXACTAMENTE con el catálogo.\n"
+                "- timeframe debe ser uno de: `5m`, `15m`, `1h`, `4h`, `1D`.\n"
+                "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
+                "- Simplificá las condiciones si el error persiste."
             )
         else:
             # FAIL_FITNESS — el caso más común
@@ -225,7 +236,7 @@ class PromptBuilder:
         key = f"{role}_indicators"
         indicators: list[dict[str, Any]] = snapshot.get(key, [])
         if not indicators:
-            return "(catálogo no disponible — usa indicadores estándar de Order Flow)"
+            return "(catálogo no disponible — usa indicadores estándar del módulo orderflow)"
 
         lines = []
         # Agrupar por módulo para legibilidad
@@ -235,7 +246,7 @@ class PromptBuilder:
             by_module.setdefault(mod, []).append(ind)
 
         for mod, items in sorted(by_module.items()):
-            lines.append(f"\n**{mod.upper()}**")
+            lines.append(f"\n**{mod}**")
             for item in items[:25]:  # máx 25 por módulo para no saturar
                 name = item.get("name", "")
                 desc = item.get("description", "")

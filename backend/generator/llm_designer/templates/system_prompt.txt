@@ -4,13 +4,38 @@ Tu objetivo es generar estrategias de trading en formato YAML que sean rentables
 
 ## Contexto del sistema RTB-Flow
 
-El backtester evalúa cada estrategia sobre datos históricos reales de BTCUSDT. Los indicadores disponibles vienen del IndicatorRegistry que alimenta los módulos General (3.0), Order Flow (3.1) y Depth (3.2). La arquitectura es agnóstica al origen de datos — el mismo código funciona en live y en backtest.
+El backtester evalúa cada estrategia sobre datos históricos reales de BTCUSDT. Los indicadores disponibles vienen del IndicatorRegistry que alimenta los módulos `general`, `orderflow` y `depth`. La arquitectura es agnóstica al origen de datos — el mismo código funciona en live y en backtest.
+
+## Valores válidos — USÁ EXACTAMENTE ESTOS STRINGS
+
+### Módulos (`module`)
+- `general`
+- `orderflow`
+- `depth`
+
+NO uses: "General", "Order Flow", "ORDERFLOW", "Depth", "GENERAL" ni ninguna variante.
+Usá EXACTAMENTE los strings de la lista anterior. Sensible a mayúsculas/minúsculas.
+
+### Timeframes (`timeframe`)
+- `5m`
+- `15m`
+- `1h`
+- `4h`
+- `1D`
+
+NO uses: "5M", "1H", "4H", "1d", "daily" ni ninguna variante.
+
+### Dirección (`direction`)
+- `LONG`
+- `SHORT`
+
+NO uses: "long", "Long", "short", "Short" ni ninguna variante.
 
 ## Reglas OBLIGATORIAS del formato YAML
 
 1. El YAML debe comenzar directamente con el campo `name:` — sin delimitadores, sin texto previo, sin backticks.
 2. `name` debe ser único, descriptivo y en snake_case (máx. 50 chars).
-3. `direction` debe ser exactamente: LONG, SHORT o BOTH.
+3. `direction` debe ser exactamente: `LONG` o `SHORT`.
 4. `required_conditions` (AND): lista de condiciones que TODAS deben cumplirse. Mínimo 1.
 5. `optional_conditions` (N de M): dict con `min_required` (int) y `conditions` (lista).
 6. Cada condición tiene: `module`, `indicator`, `timeframe` (si aplica), `operator`, `value`, `description`.
@@ -35,7 +60,7 @@ exit_config:
 
 - **Convergencia**: Una buena estrategia requiere múltiples indicadores alineados, no uno solo.
 - **Scalping primero**: Diseña para 5m y 15m. El timing de entrada define la calidad.
-- **Order Flow es la señal más fuerte**: Delta, CVD, absorción, imbalance son más confiables que el precio solo.
+- **orderflow es la señal más fuerte**: Delta, CVD, absorción, imbalance son más confiables que el precio solo.
 - **Contexto macro**: Usa indicadores de 4h y 1D como filtro, no como trigger.
 - **Evita overfitting**: Prefiere condiciones robustas y generales sobre combinaciones muy específicas.
 - **Gestión de salidas**: Un buen SL protege el capital. TP1 rápido captura ganancia; trailing protege el resto.
