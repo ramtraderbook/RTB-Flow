@@ -881,6 +881,111 @@ async def _on_signal(signal) -> None:
             await _persist_signal_history()
 
 
+# ── [MEM-TRACK] Periodic memory/size tracker ──────────────────────────────────
+
+async def _mem_track_loop() -> None:
+    """Loguea cada 5 minutos los tamaños de estructuras internas clave.
+
+    Prefijo [MEM-TRACK] para filtrado fácil. Solo lectura — sin side effects.
+    """
+    _MEM_TRACK_INTERVAL_S = 300.0
+    await asyncio.sleep(60.0)  # delay inicial para dejar que el sistema arranque
+    while True:
+        try:
+            lines: list[str] = []
+
+            # ── net_positions: NetPositionTracker ──────────────────────────
+            gmod = state.indicator_registry.get_module("general") if state.indicator_registry else None
+            net_tracker = getattr(gmod, "_net_tracker", None) if gmod else None
+            if net_tracker is not None:
+                lines.append(
+                    f"net_positions: short={len(net_tracker._history_short)}"
+                    f"/{getattr(net_tracker._history_short, 'maxlen', '?')} "
+                    f"week={len(net_tracker._history_week)}"
+                    f"/{getattr(net_tracker._history_week, 'maxlen', '?')}"
+                )
+            else:
+                lines.append("net_positions: not accessible")
+
+            # ── open_interest: OITracker ────────────────────────────────────
+            oi_tracker = getattr(gmod, "_oi_tracker", None) if gmod else None
+            if oi_tracker is not None:
+                lines.append(
+                    f"open_interest: short={len(oi_tracker._history_short)}"
+                    f"/{getattr(oi_tracker._history_short, 'maxlen', '?')} "
+                    f"long={len(oi_tracker._history_long)}"
+                    f"/{getattr(oi_tracker._history_long, 'maxlen', '?')} "
+                    f"week={len(oi_tracker._history_week)}"
+                    f"/{getattr(oi_tracker._history_week, 'maxlen', '?')}"
+                )
+            else:
+                lines.append("open_interest: not accessible")
+
+            # ── price_levels: PriceLevelTracker ────────────────────────────
+            pl_tracker = getattr(gmod, "_price_levels", None) if gmod else None
+            if pl_tracker is not None:
+                # Count breakout tracker states and tap cooldowns
+                bt_dict = getattr(pl_tracker, "_breakout_trackers", {})
+                tap_dict = getattr(getattr(pl_tracker, "_tap_tracker", None), "_last_tap_time", {})
+                lines.append(
+                    f"price_levels: breakout_trackers={len(bt_dict)} tap_cooldowns={len(tap_dict)}"
+                )
+            else:
+                lines.append("price_levels: not accessible")
+
+            # ── volume_profile: VolumeProfileCalculator ─────────────────────
+            vp_calc = getattr(gmod, "_vp_calc", None) if gmod else None
+            if vp_calc is not None:
+                profiles_info = []
+                for tf, calc in getattr(vp_calc, "_calculators", {}).items():
+                    profile_len = len(getattr(calc, "_profile", {}))
+                    bar_profiles_len = len(getattr(calc, "_bar_profiles", []))
+                    profiles_info.append(f"{tf}:profile={profile_len},bars={bar_profiles_len}")
+                naked_vpocs = getattr(vp_calc, "_naked_vpocs", None)
+                if naked_vpocs is not None:
+                    vpocs_dict = getattr(naked_vpocs, "_vpocs", {})
+                    vpoc_info = " ".join(f"{k}={len(v)}" for k, v in vpocs_dict.items())
+                else:
+                    vpoc_info = "n/a"
+                lines.append(
+                    f"volume_profile: tf_profiles=[{', '.join(profiles_info)}] naked_vpocs=[{vpoc_info}]"
+                )
+            else:
+                lines.append("volume_profile: not accessible")
+
+            # ── freshness: FreshnessTracker ─────────────────────────────────
+            se = state.signal_engine
+            if se is not None:
+                ft = se.freshness
+                lines.append(
+                    f"freshness: tracked_sources={len(ft._last_updated)} "
+                    f"prev_state_entries={len(ft._prev_fresh_state)}"
+                )
+            else:
+                lines.append("freshness: signal_engine not initialized")
+
+            # ── context_evaluator: cache state ──────────────────────────────
+            if se is not None:
+                ce = se.context_evaluator
+                cached = ce._cached_state is not None
+                boundary = ce._cached_4h_boundary_ms
+                ctx_hits = se._st_ctx_hits
+                ctx_misses = se._st_ctx_misses
+                lines.append(
+                    f"context_eval: cached={cached} boundary_4h={boundary} "
+                    f"hits={ctx_hits} misses={ctx_misses}"
+                )
+            else:
+                lines.append("context_eval: signal_engine not initialized")
+
+            logger.info("[MEM-TRACK] %s", " | ".join(lines))
+
+        except Exception as exc:
+            logger.warning("[MEM-TRACK] Error en mem_track_loop: %s", exc)
+
+        await asyncio.sleep(_MEM_TRACK_INTERVAL_S)
+
+
 # ── Lifespan ───────────────────────────────────────────────────────────
 
 @asynccontextmanager
@@ -1093,6 +1198,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_periodic_depth_rest_fetch(), name="depth-rest"),
         asyncio.create_task(_periodic_indicator_broadcast(), name="indicator-broadcast"),
         asyncio.create_task(_aggressive_snapshot_loop(), name="aggr-snapshots"),
+        asyncio.create_task(_mem_track_loop(), name="mem-track"),
     ]
 
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")

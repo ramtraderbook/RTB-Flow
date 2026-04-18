@@ -13,10 +13,13 @@ También extrae el reasoning del LLM si está presente (texto previo al YAML).
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 
 # ─── ParseResult ──────────────────────────────────────────────────────────────
@@ -165,6 +168,14 @@ class ResponseParser:
         if dash_match:
             block = content[dash_match.start():].strip()
             if self._NAME_START_RE.search(block):
+                # Si hay texto antes del '---', es una recovery path — loguear WARNING
+                if dash_match.start() > 0:
+                    preamble_preview = content[:dash_match.start()].strip()[:120]
+                    logger.warning(
+                        "[ResponseParser] Prefill recovery: se encontró texto antes del '---'. "
+                        "El YAML se extrae desde el delimitador. Preámbulo (truncado): %r",
+                        preamble_preview,
+                    )
                 return block
             return None
 

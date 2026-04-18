@@ -15,6 +15,9 @@ logger = get_logger(__name__)
 SLOW_CYCLE_THRESHOLD_MS = 500.0
 SUMMARY_LOG_INTERVAL_S = 300.0
 
+# [SCHED-TIMING] — log per-phase breakdown every N cycles (~2 min at 2s interval)
+_SCHED_TIMING_LOG_INTERVAL_CYCLES = 60
+
 
 class IndicatorScheduler:
     """Acumula datos crudos en el event loop y computa fuera de él."""
@@ -47,7 +50,7 @@ class IndicatorScheduler:
         self._pending_depth: dict[str, Any] | None = None
         self._pending_mark_price: dict[str, Any] | None = None
         self._pending_bars: dict[str, dict[str, Any]] = {}
-        self._pending_trades: deque[dict[str, Any]] = deque()
+        self._pending_trades: deque[dict[str, Any]] = deque(maxlen=50_000)  # ~5x peak BTC trade rate at 2s cycle
 
         self._latest_snapshot: dict[str, Any] | None = None
         self._cycles_total = 0
@@ -63,6 +66,19 @@ class IndicatorScheduler:
         self._summary_max_cycle_ms = 0.0
         self._summary_trades = 0
         self._summary_bars = 0
+
+        # ── [SCHED-TIMING] per-phase accumulators ──────────────────────────
+        # Running max per phase (across all cycles since startup, never reset)
+        self._phase_max_ms: dict[str, float] = {
+            "module_3_0": 0.0,
+            "module_3_1": 0.0,
+            "module_3_2": 0.0,
+            "signal_eval": 0.0,
+            "serialize": 0.0,
+        }
+        # Accumulator for averaging over the timing window
+        self._phase_sum_ms: dict[str, float] = {k: 0.0 for k in self._phase_max_ms}
+        self._timing_window_cycles: int = 0
 
     def push_depth(self, depth_data: dict) -> None:
         """Almacena solo el snapshot más reciente de depth."""
@@ -102,6 +118,87 @@ class IndicatorScheduler:
             self._summary_bars = 0
         self._timer_task = asyncio.create_task(self._timer_loop(), name="indicator-scheduler")
         logger.info("IndicatorScheduler started (interval=%.1fs)", self._interval_s)
+        # ── [MEM-DISCOVER] one-shot at startup ─────────────────────────────
+        self._run_mem_discover()
+
+    def _run_mem_discover(self) -> None:
+        """Inspects real tracker objects and logs [MEM-DISCOVER] once at startup.
+
+        Patterns searched: _history, _buffer, _deque, _cache, _state, _window, _snap.
+        Logs attribute name, type, current size, and maxlen (if deque).
+        Targets: net_positions, oi, price_levels, volume_profile, freshness, context_evaluator.
+        """
+        import inspect
+
+        def _deque_info(attr_name: str, obj: object) -> str | None:
+            from collections import deque as _deque
+            if not isinstance(obj, (_deque, dict, list)):
+                return None
+            if isinstance(obj, _deque):
+                ml = obj.maxlen
+                flag = "!!!" if ml is None else ""
+                return f"{attr_name}(deque,{len(obj)},maxlen={ml}){flag}"
+            if isinstance(obj, dict):
+                # dict of deques (e.g. _windows, _snap_history)
+                total = sum(len(v) for v in obj.values() if isinstance(v, _deque))
+                no_maxlen = any(
+                    v.maxlen is None for v in obj.values() if isinstance(v, _deque)
+                )
+                flag = "!!!" if no_maxlen else ""
+                return f"{attr_name}(dict[deque],n={len(obj)},items={total}){flag}"
+            if isinstance(obj, list):
+                return f"{attr_name}(list,{len(obj)})"
+            return None
+
+        _PATTERNS = ("_history", "_buffer", "_deque", "_cache", "_state", "_window", "_snap", "_windows")
+
+        def _discover(label: str, target: object) -> None:
+            if target is None:
+                return
+            parts = []
+            for name in dir(target):
+                if not any(name.startswith(p) or p in name for p in _PATTERNS):
+                    continue
+                if name.startswith("__"):
+                    continue
+                try:
+                    val = getattr(target, name)
+                except Exception:
+                    continue
+                if callable(val):
+                    continue
+                info = _deque_info(name, val)
+                if info:
+                    parts.append(info)
+            if parts:
+                logger.info("[MEM-DISCOVER] %s: %s", label, ", ".join(parts))
+
+        # General module sub-trackers
+        gm = self._general_module
+        if gm is not None:
+            _discover("net_positions", getattr(gm, "net_positions", None))
+            _discover("open_interest", getattr(gm, "oi", None))
+            _discover("price_levels", getattr(gm, "price_levels", None))
+            _discover("volume_profile", getattr(gm, "volume_profile", None))
+            _discover("volume_analyzer", getattr(gm, "volume_analyzer", None))
+            _discover("trade_activity", getattr(gm, "trade_activity", None))
+            _discover("bar_stats", getattr(gm, "bar_stats", None))
+
+        # Depth module sub-trackers
+        dm = self._depth_module
+        if dm is not None:
+            _discover("book_tracker", getattr(dm, "book_tracker", None))
+            _discover("wall_persistence", getattr(dm, "wall_persistence", None))
+
+        # Signal engine freshness + context_evaluator
+        se = self._signal_engine
+        if se is not None:
+            _discover("signal_engine.freshness", getattr(se, "freshness", None))
+            _discover("signal_engine.context_evaluator", getattr(se, "context_evaluator", None))
+
+        # ── MEM-TRACK setup ─────────────────────────────────────────────────
+        self._mem_track_last_ts: float = time.time()
+        self._MEM_TRACK_INTERVAL_S: float = 300.0  # 5 minutes
 
     async def stop(self) -> None:
         """Detiene el timer del scheduler de forma limpia."""
@@ -171,6 +268,9 @@ class IndicatorScheduler:
 
             depth_data, trades, mark_price, bars = self._swap_buffers()
 
+            # ── [SCHED-TIMING] Phase 1: Module 3.0 (General) ───────────────
+            _p0 = time.perf_counter()
+
             if trades and self._depth_module and hasattr(self._depth_module, "process_trade_sync"):
                 for trade in trades:
                     self._depth_module.process_trade_sync(trade)
@@ -186,8 +286,18 @@ class IndicatorScheduler:
             if mark_price and self._general_module and hasattr(self._general_module, "process_mark_price_sync"):
                 self._general_module.process_mark_price_sync(mark_price)
 
+            _t_mod30 = (time.perf_counter() - _p0) * 1000.0
+
+            # ── [SCHED-TIMING] Phase 2: Module 3.2 (Depth) ─────────────────
+            _p1 = time.perf_counter()
+
             if depth_data and self._depth_module and hasattr(self._depth_module, "process_depth_sync"):
                 self._depth_module.process_depth_sync(depth_data)
+
+            _t_mod32 = (time.perf_counter() - _p1) * 1000.0
+
+            # ── [SCHED-TIMING] Phase 3: Module 3.1 (OrderFlow bar closes) ──
+            _p2 = time.perf_counter()
 
             for timeframe, bar_data in bars:
                 period_start = float(bar_data.get("period_start", 0) or 0)
@@ -205,6 +315,11 @@ class IndicatorScheduler:
                     except Exception as exc:  # pragma: no cover - guard de runtime
                         logger.warning("IndicatorScheduler signal on_period_close error: %s", exc)
 
+            _t_mod31 = (time.perf_counter() - _p2) * 1000.0
+
+            # ── [SCHED-TIMING] Phase 4: Signal evaluation ───────────────────
+            _p3 = time.perf_counter()
+
             if self._signal_engine:
                 try:
                     self._run_async_on_main_loop(
@@ -214,9 +329,16 @@ class IndicatorScheduler:
                 except Exception as exc:  # pragma: no cover - guard de runtime
                     logger.warning("IndicatorScheduler signal evaluate error: %s", exc)
 
+            _t_signal = (time.perf_counter() - _p3) * 1000.0
+
+            # ── [SCHED-TIMING] Phase 5: Serialize snapshot ──────────────────
+            _p4 = time.perf_counter()
+
             snapshot: dict[str, Any] = {}
             if self._indicator_registry:
                 snapshot = self._indicator_registry.get_frontend_snapshot()
+
+            _t_serialize = (time.perf_counter() - _p4) * 1000.0
 
             cycle_ms = round((time.perf_counter() - started) * 1000.0, 3)
             trades_count = len(trades)
@@ -224,6 +346,7 @@ class IndicatorScheduler:
             bars_count = len(bars)
             completed_at_ts = time.time()
             summary_payload: tuple[float, float, int, int, int] | None = None
+            timing_payload: dict | None = None
 
             with self._snapshot_lock:
                 self._cycles_total += 1
@@ -241,6 +364,43 @@ class IndicatorScheduler:
                 if cycle_ms > self._summary_max_cycle_ms:
                     self._summary_max_cycle_ms = cycle_ms
 
+                # ── [SCHED-TIMING] accumulate per-phase stats ───────────────
+                _phases_this = {
+                    "module_3_0": _t_mod30,
+                    "module_3_1": _t_mod31,
+                    "module_3_2": _t_mod32,
+                    "signal_eval": _t_signal,
+                    "serialize": _t_serialize,
+                }
+                for ph, ms in _phases_this.items():
+                    self._phase_sum_ms[ph] += ms
+                    if ms > self._phase_max_ms[ph]:
+                        self._phase_max_ms[ph] = ms
+                self._timing_window_cycles += 1
+
+                if self._timing_window_cycles >= _SCHED_TIMING_LOG_INTERVAL_CYCLES:
+                    n = self._timing_window_cycles
+                    timing_payload = {
+                        "cycle": self._cycles_total,
+                        "n": n,
+                        "module_3_0_avg": round(self._phase_sum_ms["module_3_0"] / n, 2),
+                        "module_3_1_avg": round(self._phase_sum_ms["module_3_1"] / n, 2),
+                        "module_3_2_avg": round(self._phase_sum_ms["module_3_2"] / n, 2),
+                        "signal_eval_avg": round(self._phase_sum_ms["signal_eval"] / n, 2),
+                        "serialize_avg": round(self._phase_sum_ms["serialize"] / n, 2),
+                        "total_avg": round(self._total_cycle_ms / self._cycles_total, 2),
+                        "module_3_0_max": round(self._phase_max_ms["module_3_0"], 2),
+                        "module_3_1_max": round(self._phase_max_ms["module_3_1"], 2),
+                        "module_3_2_max": round(self._phase_max_ms["module_3_2"], 2),
+                        "signal_eval_max": round(self._phase_max_ms["signal_eval"], 2),
+                        "serialize_max": round(self._phase_max_ms["serialize"], 2),
+                        "total_max": round(self._max_cycle_ms, 2),
+                    }
+                    # Reset window accumulators (keep lifetime maxes)
+                    for ph in self._phase_sum_ms:
+                        self._phase_sum_ms[ph] = 0.0
+                    self._timing_window_cycles = 0
+
                 elapsed_summary_s = completed_at_ts - self._summary_started_ts
                 if elapsed_summary_s >= SUMMARY_LOG_INTERVAL_S and self._summary_cycles:
                     avg_summary_ms = self._summary_cycle_ms_total / self._summary_cycles
@@ -257,6 +417,8 @@ class IndicatorScheduler:
                     self._summary_max_cycle_ms = 0.0
                     self._summary_trades = 0
                     self._summary_bars = 0
+                    # ── [MEM-TRACK] emit every 5 minutes alongside summary ──────
+                    self._emit_mem_track()
 
             logger.debug(
                 "IndicatorScheduler cycle: %.1fms, %d trades, depth=%s, bars=%d",
@@ -275,6 +437,22 @@ class IndicatorScheduler:
                     bars_count,
                 )
 
+            if timing_payload is not None:
+                tp = timing_payload
+                logger.info(
+                    "[SCHED-TIMING] cycle=%d n=%d | "
+                    "3_0=%.1fms(max %.1f) 3_1=%.1fms(max %.1f) 3_2=%.1fms(max %.1f) "
+                    "signal=%.1fms(max %.1f) serial=%.1fms(max %.1f) | "
+                    "total_avg=%.1fms total_max=%.1fms",
+                    tp["cycle"], tp["n"],
+                    tp["module_3_0_avg"], tp["module_3_0_max"],
+                    tp["module_3_1_avg"], tp["module_3_1_max"],
+                    tp["module_3_2_avg"], tp["module_3_2_max"],
+                    tp["signal_eval_avg"], tp["signal_eval_max"],
+                    tp["serialize_avg"], tp["serialize_max"],
+                    tp["total_avg"], tp["total_max"],
+                )
+
             if summary_payload is not None:
                 avg_ms, max_ms, cycles, total_trades, total_bars = summary_payload
                 logger.info(
@@ -287,6 +465,75 @@ class IndicatorScheduler:
                 )
 
             return snapshot
+
+    def _emit_mem_track(self) -> None:
+        """Logs [MEM-TRACK] with current sizes of known deques.
+
+        Uses attribute names discovered at startup via _run_mem_discover.
+        Flags deques with no maxlen (unbounded) with !!!.
+        """
+        from collections import deque as _deque
+
+        def _fmt_deque(obj: object, name: str) -> str:
+            if isinstance(obj, _deque):
+                ml = obj.maxlen
+                flag = "!!!" if ml is None else ""
+                return f"{name}={len(obj)}/{ml}{flag}"
+            if isinstance(obj, dict):
+                parts = []
+                for k, v in obj.items():
+                    if isinstance(v, _deque):
+                        ml = v.maxlen
+                        flag = "!!!" if ml is None else ""
+                        parts.append(f"{k}={len(v)}/{ml}{flag}")
+                return f"{name}={{" + ",".join(parts) + "}"
+            return ""
+
+        gm = self._general_module
+        if gm is not None:
+            net = getattr(gm, "net_positions", None)
+            oi  = getattr(gm, "oi", None)
+            vp  = getattr(gm, "volume_profile", None)
+
+            parts_net: list[str] = []
+            if net:
+                for attr in ("_history_short", "_history_week", "_price_history_short"):
+                    v = getattr(net, attr, None)
+                    if v is not None:
+                        parts_net.append(_fmt_deque(v, attr))
+            if parts_net:
+                logger.info("[MEM-TRACK] net_positions: %s", " ".join(parts_net))
+
+            parts_oi: list[str] = []
+            if oi:
+                for attr in ("_history_short", "_history_long", "_history_week", "_price_history_short"):
+                    v = getattr(oi, attr, None)
+                    if v is not None:
+                        parts_oi.append(_fmt_deque(v, attr))
+            if parts_oi:
+                logger.info("[MEM-TRACK] open_interest: %s", " ".join(parts_oi))
+
+            if vp:
+                for attr in ("_naked_vpocs", "_bar_history"):
+                    v = getattr(vp, attr, None)
+                    if v is not None:
+                        if isinstance(v, dict):
+                            sizes = {k2: len(v2) for k2, v2 in v.items()}
+                            logger.info("[MEM-TRACK] volume_profile.%s: %s", attr, sizes)
+                        elif isinstance(v, _deque):
+                            logger.info("[MEM-TRACK] volume_profile.%s: %s", attr, _fmt_deque(v, attr))
+
+        dm = self._depth_module
+        if dm is not None:
+            bt = getattr(dm, "book_tracker", None)
+            if bt:
+                for attr in ("_bids", "_asks", "_trade_buffer", "_changes_buffer"):
+                    v = getattr(bt, attr, None)
+                    if v is not None:
+                        if isinstance(v, dict):
+                            logger.info("[MEM-TRACK] book_tracker.%s: len=%d", attr, len(v))
+                        elif isinstance(v, _deque):
+                            logger.info("[MEM-TRACK] book_tracker.%s: %s", attr, _fmt_deque(v, attr))
 
     def get_latest_snapshot(self) -> dict[str, Any] | None:
         """Retorna el último snapshot computado de forma thread-safe."""

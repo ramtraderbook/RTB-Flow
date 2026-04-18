@@ -63,16 +63,17 @@ class SweepDetector:
     """
 
     def __init__(self):
-        self._buffer: deque = deque()              # trades recientes < 500ms
+        self._buffer: deque = deque(maxlen=5_000)      # 500ms window, BTC peak ~5k trades/s
         self._recent_sweeps: deque = deque(maxlen=20)  # últimos 20 sweeps
         self._last_sweep: dict | None = None
         self._last_sweep_ts: float = 0.0
         self._last_analyze_ts_ms: float = 0.0
 
         # Ventanas deslizantes de sweeps por duración
-        self._window_5m:  deque = deque()   # últimos 5 min
-        self._window_15m: deque = deque()   # últimos 15 min
-        self._window_1h:  deque = deque()   # última hora
+        # TODO: revisar maxlen — sweeps son raros (<1/s), valores son conservadores
+        self._window_5m:  deque = deque(maxlen=1_000)   # últimos 5 min
+        self._window_15m: deque = deque(maxlen=3_000)   # últimos 15 min
+        self._window_1h:  deque = deque(maxlen=12_000)  # última hora
 
         # Historial de snapshots para percentiles (al cierre de barra)
         self._snap_history: dict[str, deque] = {

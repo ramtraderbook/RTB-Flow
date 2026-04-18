@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from backend.config import TIMEFRAMES
@@ -53,6 +54,17 @@ class GeneralModule(BaseIndicatorModule):
         self.vwap_multiperiod = MultiPeriodVWAPCalculator()
 
         self._tasks: list[asyncio.Task] = []
+
+        # ── [MODULE30-TIMING] sub-instrumentation ──────────────────────────
+        # Accumulate elapsed ms per sub-calculator; log top-3 every ~60 cycles.
+        _TIMING_CALCS = [
+            "ohlcv", "price_levels", "vwap", "vwap_multiperiod",
+            "bar_stats", "volume_profile", "volume_analyzer",
+            "trade_activity", "funding",
+        ]
+        self._m30_sum_ms: dict[str, float] = {k: 0.0 for k in _TIMING_CALCS}
+        self._m30_cycles: int = 0
+        self._M30_LOG_INTERVAL = 60  # log every ~60 cycles
 
     def set_update_callback(self, callback: Any) -> None:
         """Registra callback para notificar al frontend."""
@@ -363,26 +375,46 @@ class GeneralModule(BaseIndicatorModule):
 
     def process_trade_sync(self, trade: dict) -> None:
         """Versión síncrona de process_trade para uso desde el scheduler."""
+        _t0 = time.perf_counter()
         ohlcv_data = self.ohlcv.update(trade)
+        _t1 = time.perf_counter()
 
         price_data = self.price_levels.update(trade["price"], trade["timestamp"])
-
         breakout_data = self.price_levels.get_breakout_indicators(trade["timestamp"])
+        _t2 = time.perf_counter()
 
         self.vwap.update_trade(trade)
+        _t3 = time.perf_counter()
 
         self.vwap_multiperiod.update_with_trade(
             trade["price"], trade["quantity"], trade.get("timestamp", 0)
         )
+        _t4 = time.perf_counter()
 
         bs_data = self.bar_stats.update_trade(trade)
+        _t5 = time.perf_counter()
 
         vp_result = self.volume_profile.update_trade(trade)
+        _t6 = time.perf_counter()
+
         self.oi.update_price(trade["price"])
         self.net_positions.update_price(trade["price"])
 
         if self._db:
             self._schedule_vp_persist(vp_result)
+
+        # ── [MODULE30-TIMING] accumulate per-calc ms ───────────────────────
+        _ms = 1000.0
+        self._m30_sum_ms["ohlcv"]           += (_t1 - _t0) * _ms
+        self._m30_sum_ms["price_levels"]    += (_t2 - _t1) * _ms
+        self._m30_sum_ms["vwap"]            += (_t3 - _t2) * _ms
+        self._m30_sum_ms["vwap_multiperiod"]+= (_t4 - _t3) * _ms
+        self._m30_sum_ms["bar_stats"]       += (_t5 - _t4) * _ms
+        self._m30_sum_ms["volume_profile"]  += (_t6 - _t5) * _ms
+        self._m30_cycles += 1
+        if self._m30_cycles % self._M30_LOG_INTERVAL == 0:
+            self._log_m30_timing()
+        # ──────────────────────────────────────────────────────────────────
 
         now = time.monotonic()
         if now - self._last_trade_publish_monotonic < TRADE_PUBLISH_THROTTLE_S:
@@ -420,6 +452,21 @@ class GeneralModule(BaseIndicatorModule):
         vp_data = self.volume_profile.get_indicators()
         for name, value in vp_data.items():
             self._set(name, value)
+
+    def _log_m30_timing(self) -> None:
+        """Logs top-3 slowest sub-calculators averaged over the last ~60 cycles."""
+        cycles = max(self._m30_cycles, 1)
+        avg = {k: v / cycles for k, v in self._m30_sum_ms.items()}
+        total = sum(avg.values())
+        top3 = sorted(avg.items(), key=lambda x: x[1], reverse=True)[:3]
+        top3_str = ", ".join(f"{k}:{v:.1f}ms" for k, v in top3)
+        self.logger.info(
+            "[MODULE30-TIMING] cycle=%d | top3=[%s] | total=%.1fms",
+            self._m30_cycles, top3_str, total,
+        )
+        # Reset accumulators for next window
+        for k in self._m30_sum_ms:
+            self._m30_sum_ms[k] = 0.0
 
     def _schedule_vp_persist(self, vp_result: dict) -> None:
         """Lanza tasks async para persistir barras cerradas y naked VPOCs."""
@@ -488,7 +535,9 @@ class GeneralModule(BaseIndicatorModule):
         total_vol = float(data.get("buy_volume", 0) or 0) + float(data.get("sell_volume", 0) or 0)
         if total_vol <= 0:
             total_vol = float(data.get("volume", 0) or 0)
+        _tva0 = time.perf_counter()
         vol_indicators = self.volume_analyzer.update_bar(timeframe, total_vol)
+        _tva1 = time.perf_counter()
         for name, value in vol_indicators.items():
             self._set(name, value)
 
@@ -498,8 +547,14 @@ class GeneralModule(BaseIndicatorModule):
         trade_indicators = self.trade_activity.update_bar(
             timeframe, trade_count, volume_percentile=vol_percentile
         )
+        _tva2 = time.perf_counter()
         for name, value in trade_indicators.items():
             self._set(name, value)
+
+        # Accumulate bar-close timings into same window
+        _ms = 1000.0
+        self._m30_sum_ms["volume_analyzer"] += (_tva1 - _tva0) * _ms
+        self._m30_sum_ms["trade_activity"]  += (_tva2 - _tva1) * _ms
 
         # ── Price Level Breakout: confirmar/rechazar breakouts ──────────
         # Obtener OHLCV de la barra cerrada desde el calculator

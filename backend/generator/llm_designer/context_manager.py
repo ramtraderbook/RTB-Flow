@@ -12,8 +12,12 @@ Estrategia de trim:
 
 from __future__ import annotations
 
+import logging
+
 from backend.generator.llm_designer.models import DesignerConfig
 from backend.llm.base import LLMMessage, LLMRole, LLMProvider
+
+logger = logging.getLogger(__name__)
 
 
 class ContextManager:
@@ -38,15 +42,31 @@ class ContextManager:
         return list(self._history)
 
     def add_user(self, content: str) -> None:
-        """Añade un mensaje de usuario al historial."""
+        """Añade un mensaje de usuario al historial. Omite duplicados consecutivos."""
+        if self._history and self._history[-1].role == LLMRole.USER and self._history[-1].content == content:
+            logger.warning("[ContextManager] Mensaje USER duplicado ignorado (mismo contenido consecutivo).")
+            return
         self._history.append(LLMMessage(role=LLMRole.USER, content=content))
 
     def add_assistant(self, content: str) -> None:
-        """Añade un mensaje de asistente al historial."""
+        """Añade un mensaje de asistente al historial. Omite duplicados consecutivos."""
+        if self._history and self._history[-1].role == LLMRole.ASSISTANT and self._history[-1].content == content:
+            logger.warning("[ContextManager] Mensaje ASSISTANT duplicado ignorado (mismo contenido consecutivo).")
+            return
         self._history.append(LLMMessage(role=LLMRole.ASSISTANT, content=content))
 
     def add_message(self, message: LLMMessage) -> None:
-        """Añade un mensaje ya construido al historial."""
+        """Añade un mensaje ya construido al historial. Omite duplicados consecutivos."""
+        if (
+            self._history
+            and self._history[-1].role == message.role
+            and self._history[-1].content == message.content
+        ):
+            logger.warning(
+                "[ContextManager] Mensaje %s duplicado ignorado (mismo contenido consecutivo).",
+                message.role,
+            )
+            return
         self._history.append(message)
 
     def get_history_for_request(self, system_prompt: str = "") -> list[LLMMessage]:

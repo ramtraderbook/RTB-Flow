@@ -382,9 +382,15 @@ class StrategyIterator:
         # un fragmento que empieza a mitad del documento.
         from backend.llm.base import ResponseFormat
         if request.response_format == ResponseFormat.YAML_STRATEGY and not response.content.startswith("---"):
-            self._ctx_manager.add_assistant("---\n" + response.content)
+            assistant_content = "---\n" + response.content
+            logger.warning(
+                "[StrategyIterator] Prefill recovery activado en iter=%d: "
+                "respuesta no comenzaba con '---', se antepuso el prefill.",
+                iteration,
+            )
         else:
-            self._ctx_manager.add_assistant(response.content)
+            assistant_content = response.content
+        self._ctx_manager.add_assistant(assistant_content)
 
         # ── 3. Parsear la respuesta ───────────────────────────────────────────
         parse_result = self._parser.parse(response.content)
@@ -494,9 +500,17 @@ class StrategyIterator:
                 )
                 replay = BacktestReplay()
                 try:
-                    bt_result = asyncio.run(
-                        replay.run(bt_config, strategies_dir=tmpdir)
-                    )
+                    # asyncio.run() no puede usarse dentro de asyncio.to_thread() porque
+                    # el thread worker puede ya tener un event loop activo en algunas
+                    # implementaciones. Creamos explícitamente un loop nuevo, aislado del
+                    # loop principal, para evitar RuntimeError "cannot run nested event loop".
+                    _loop = asyncio.new_event_loop()
+                    try:
+                        bt_result = _loop.run_until_complete(
+                            replay.run(bt_config, strategies_dir=tmpdir)
+                        )
+                    finally:
+                        _loop.close()
                     metrics_l = bt_result.get("metrics", {})
                     equity_l = bt_result.get("equity_curve", [])
                     trades_l = bt_result.get("trades", [])
@@ -551,81 +565,6 @@ class StrategyIterator:
         )
 
         return result
-
-    # ── Backtest ──────────────────────────────────────────────────────────────
-
-    async def _run_backtest(
-        self,
-        yaml_dict: dict,
-        strategy_name: str,
-        data_dir: str,
-        output_dir: str,
-    ) -> tuple[dict, list, list, str | None]:
-        """Ejecuta el backtest. Retorna (metrics, equity_curve, trades, error_msg)."""
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in strategy_name)
-        tmpdir = tempfile.mkdtemp(prefix="rtb_designer_")
-        try:
-            yaml_path = os.path.join(tmpdir, f"{safe_name}.yaml")
-            with open(yaml_path, "w", encoding="utf-8") as fh:
-                yaml.dump(
-                    yaml_dict, fh, default_flow_style=False,
-                    allow_unicode=True, sort_keys=False
-                )
-
-            bt_config = BacktestConfig(
-                strategy_file=yaml_path,
-                strategy_name=None,
-                date_from=self._run.date_from,
-                date_to=self._run.date_to,
-                mode=self._run.backtest_mode,
-                initial_capital=self._run.initial_capital,
-                leverage=self._run.leverage,
-                slippage_pct=self._run.slippage_pct,
-                taker_fee=self._run.taker_fee,
-                maker_fee=self._run.maker_fee,
-                entry_fee_type="taker",
-                exit_fee_type="taker",
-                max_position_size_pct=100.0,
-                allow_shorts=True,
-                timeframes=["5m", "15m", "1h", "4h", "1D"],
-                output_dir=output_dir,
-                save_trades=False,
-                save_equity_curve=False,
-                verbose=False,
-                indicator_update_interval=5,
-                max_trades=0,
-                symbol="btcusdt",
-                data_dir=data_dir,
-            )
-
-            replay = BacktestReplay()
-            try:
-                # El backtest es CPU-bound puro (pandas/numpy + módulos de indicadores
-                # + signal engine). Aunque replay.run() es una coroutine con yields
-                # cooperativos (await asyncio.sleep(0) cada 1000 klines), entre yields
-                # corren 2-7 segundos de trabajo sincrónico que bloquean el main event
-                # loop y tiran abajo /api/health, WS broadcasts y el IndicatorScheduler.
-                #
-                # Solución: ejecutar replay.run en un thread worker con su propio
-                # event loop vía asyncio.run. El main loop queda 100% libre mientras
-                # el backtest ejecuta. Los yields internos se vuelven no-ops dentro
-                # del loop del thread, lo cual es correcto.
-                def _run_replay_in_thread() -> dict:
-                    return asyncio.run(replay.run(bt_config, strategies_dir=tmpdir))
-
-                bt_result = await asyncio.to_thread(_run_replay_in_thread)
-            except (RuntimeError, Exception) as exc:
-                return {}, [], [], str(exc)
-
-            return (
-                bt_result.get("metrics", {}),
-                bt_result.get("equity_curve", []),
-                bt_result.get("trades", []),
-                None,
-            )
-
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
 
     # ── Persistencia ──────────────────────────────────────────────────────────
 

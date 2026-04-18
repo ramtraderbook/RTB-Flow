@@ -338,6 +338,7 @@ class BacktestReplay:
 
         self._last_timestamp = 0
         last_eval_ts = 0
+        ts_ms = 0  # guard: definido antes del loop por si df es degenerado
 
         for idx, row in enumerate(df.itertuples(index=False), start=1):
             ts_ms = int(row.close_time)
@@ -446,7 +447,9 @@ class BacktestReplay:
                 )
 
         # Evaluación final
-        await signal_engine.evaluate(float(ts_ms))
+        # Evaluación final — ts_ms inicializado a 0 antes del loop como guard
+        if ts_ms:
+            await signal_engine.evaluate(float(ts_ms))
 
     # ── Replay precise (aggTrades vectorizado) ───────────────────────────
 
@@ -524,6 +527,7 @@ class BacktestReplay:
         last_eval_ts = 0
         prev_day     = -1
         last_price   = 0.0
+        ts_last      = 0  # guard: definido antes del loop por si n_segs es 0
 
         for seg_i in range(n_segs):
             s = int(seg_s[seg_i])
@@ -676,7 +680,9 @@ class BacktestReplay:
                 except Exception as exc:
                     self.logger.debug("Error en on_period_close [%s]: %s", tf, exc)
 
-        await signal_engine.evaluate(float(ts_last))
+        # Evaluación final — ts_last inicializado a 0 antes del loop como guard
+        if ts_last:
+            await signal_engine.evaluate(float(ts_last))
 
     # ── Replay full (aggTrades + depth snapshots 1s) ─────────────────────
 
@@ -771,6 +777,7 @@ class BacktestReplay:
         last_price = 0.0
         depth_idx = 0  # índice en depth_ts_arr
         self._last_timestamp = 0
+        ts_last = 0  # guard: definido antes del loop por si n_segs es 0
 
         for seg_i in range(n_segs):
             s = int(seg_s[seg_i])
@@ -917,7 +924,10 @@ class BacktestReplay:
                 except Exception as exc:
                     self.logger.debug("Error on_period_close final [%s]: %s", tf, exc)
 
-        await signal_engine.evaluate(float(self._last_timestamp or ts_last))
+        # Evaluación final — ambos guards inicializados a 0 antes del loop
+        _final_ts = self._last_timestamp or ts_last
+        if _final_ts:
+            await signal_engine.evaluate(float(_final_ts))
 
     # ── Cierre de periodo ────────────────────────────────────────────────
 

@@ -132,9 +132,11 @@ class LiquidationTracker:
 
     def __init__(self) -> None:
         self._history: deque[dict[str, Any]] = deque(maxlen=MAX_LIQUIDATIONS)
-        self._cascade_window: deque[dict[str, Any]] = deque()
+        self._cascade_window: deque[dict[str, Any]] = deque(maxlen=500)  # TODO: revisar maxlen — ventana 60s, liquidaciones son raras
 
-        self._windows: dict[str, deque[dict[str, Any]]] = {tf: deque() for tf in TIMEFRAMES}
+        self._windows: dict[str, deque[dict[str, Any]]] = {
+            tf: deque(maxlen=5_000) for tf in TIMEFRAMES  # TODO: revisar maxlen — ventana time-based, 5k conservador
+        }
         self._snapshots: dict[str, deque[dict[str, Any]]] = {
             tf: deque(maxlen=DELTA_ACCUM_BARS_BY_TF[tf]) for tf in TIMEFRAMES
         }

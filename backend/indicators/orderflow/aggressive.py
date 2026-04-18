@@ -55,7 +55,7 @@ class AggressiveOrderTracker:
     def __init__(self):
         self._orders: deque = deque(maxlen=5000)
         self._recent: deque = deque(maxlen=100)
-        self._burst_window: deque = deque()  # ventana deslizante 60s
+        self._burst_window: deque = deque(maxlen=2_000)  # TODO: revisar maxlen — ventana 60s, ~500 large/min en BTC peak
 
         # Historial de snapshots de ventanas rolling para percentiles
         # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}

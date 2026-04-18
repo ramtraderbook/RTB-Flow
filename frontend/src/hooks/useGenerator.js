@@ -551,12 +551,69 @@ export const useGeneratorStore = create((set, get) => ({
 }))
 
 // ── Hook por defecto ──────────────────────────────────────────────────────────
-// Usa useShallow para evitar re-renders cuando el store cambia en campos
-// que el componente no consume. Los selectores atómicos de abajo son más
-// eficientes para componentes que solo necesitan uno o dos campos.
+// Selecciona solo los campos de estado (no las funciones — son referencias estables).
+// Esto evita re-renders cuando otros campos del store cambian sin afectar a estos.
+// useShallow hace comparación shallow de cada campo del objeto retornado.
 
 export default function useGenerator() {
-  return useGeneratorStore(useShallow((s) => s))
+  return useGeneratorStore(
+    useShallow((s) => ({
+      // Estado de ejecución
+      status:       s.status,
+      progress:     s.progress,
+      runId:        s.runId,
+      runType:      s.runType,
+      // Resultados
+      results:      s.results,
+      allResults:   s.allResults,
+      // Historial
+      runHistory:   s.runHistory,
+      selectedRunId: s.selectedRunId,
+      // Config
+      config:       s.config,
+      // UI
+      loading:      s.loading,
+      error:        s.error,
+      toast:        s.toast,
+      sortKey:      s.sortKey,
+      sortDir:      s.sortDir,
+      expandedId:   s.expandedId,
+      showAllResults: s.showAllResults,
+      // Estado LLM
+      llmHistory:          s.llmHistory,
+      llmProviders:        s.llmProviders,
+      llmModels:           s.llmModels,
+      llmIterations:       s.llmIterations,
+      llmTopResults:       s.llmTopResults,
+      llmLoadingProviders: s.llmLoadingProviders,
+      llmLoadingModels:    s.llmLoadingModels,
+      // Acciones (referencias estables — incluirlas no causa re-renders extra)
+      setConfig:        s.setConfig,
+      setCombinator:    s.setCombinator,
+      setLLMConfig:     s.setLLMConfig,
+      startRun:         s.startRun,
+      runManual:        s.runManual,
+      stopRun:          s.stopRun,
+      loadRun:          s.loadRun,
+      loadHistory:      s.loadHistory,
+      deleteRun:        s.deleteRun,
+      saveStrategy:     s.saveStrategy,
+      downloadYaml:     s.downloadYaml,
+      setSort:          s.setSort,
+      setExpanded:      s.setExpanded,
+      setShowAllResults: s.setShowAllResults,
+      showToast:        s.showToast,
+      clearResults:     s.clearResults,
+      syncProgress:     s.syncProgress,
+      startLLMRun:      s.startLLMRun,
+      stopLLMRun:       s.stopLLMRun,
+      loadLLMHistory:   s.loadLLMHistory,
+      loadLLMProviders: s.loadLLMProviders,
+      loadLLMModels:    s.loadLLMModels,
+      loadLLMIterations: s.loadLLMIterations,
+      loadLLMTop:       s.loadLLMTop,
+    }))
+  )
 }
 
 // ── Selectores atómicos (zero re-render penalty) ──────────────────────────────

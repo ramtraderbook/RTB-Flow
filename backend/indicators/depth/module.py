@@ -66,6 +66,16 @@ class DepthModule(BaseIndicatorModule):
         # Registrar listeners en BookTracker
         self.book_tracker.register_listener(self._on_book_changes)
 
+        # ── [MODULE32-TIMING] sub-instrumentation ──────────────────────────
+        _TIMING_CALCS_32 = [
+            "dom", "ob_depth", "heatmap", "pulling", "stacking",
+            "walls", "layering", "pay_movement", "absorption_passive",
+            "exhaustion", "ltht", "spoofing", "flipping",
+        ]
+        self._m32_sum_ms: dict[str, float] = {k: 0.0 for k in _TIMING_CALCS_32}
+        self._m32_cycles: int = 0
+        self._M32_LOG_INTERVAL = 60  # log every ~60 throttled publishes
+
     def get_metadata(self) -> dict[str, dict]:
         return {
             "dom_levels": {"type": "list", "description": "Niveles DOM agrupados por $100"},
@@ -163,44 +173,93 @@ class DepthModule(BaseIndicatorModule):
 
     def _publish_indicators(self, bids, asks, mid_price, wall_bids, wall_asks) -> None:
         """Registra todos los indicadores calculados."""
+        _ms = 1000.0
+
+        _t0 = time.perf_counter()
         for k, v in self.dom.get_indicators().items():
             self._set(k, v)
+        _t1 = time.perf_counter()
 
         for k, v in self.ob_depth.get_indicators().items():
             self._set(k, v)
+        _t2 = time.perf_counter()
 
         for k, v in self.pulling.get_indicators().items():
             self._set(k, v)
+        _t3 = time.perf_counter()
 
         for k, v in self.stacking.get_indicators().items():
             self._set(k, v)
+        _t4 = time.perf_counter()
 
         for k, v in self.walls.get_indicators().items():
             self._set(k, v)
+        _t5 = time.perf_counter()
 
         for k, v in self.ltht.get_indicators().items():
             self._set(k, v)
+        _t6 = time.perf_counter()
 
         for k, v in self.spoofing.get_indicators().items():
             self._set(k, v)
+        _t7 = time.perf_counter()
 
         for k, v in self.layering.get_indicators().items():
             self._set(k, v)
+        _t8 = time.perf_counter()
 
         for k, v in self.flipping.get_indicators().items():
             self._set(k, v)
+        _t9 = time.perf_counter()
 
         for k, v in self.pay_movement.get_indicators().items():
             self._set(k, v)
+        _t10 = time.perf_counter()
 
         for k, v in self.absorption_passive.get_indicators().items():
             self._set(k, v)
+        _t11 = time.perf_counter()
 
         for k, v in self.exhaustion.get_indicators().items():
             self._set(k, v)
+        _t12 = time.perf_counter()
 
         for k, v in self.heatmap.get_indicators().items():
             self._set(k, v)
+        _t13 = time.perf_counter()
+
+        # ── [MODULE32-TIMING] accumulate ───────────────────────────────────
+        self._m32_sum_ms["dom"]                += (_t1  - _t0 ) * _ms
+        self._m32_sum_ms["ob_depth"]           += (_t2  - _t1 ) * _ms
+        self._m32_sum_ms["pulling"]            += (_t3  - _t2 ) * _ms
+        self._m32_sum_ms["stacking"]           += (_t4  - _t3 ) * _ms
+        self._m32_sum_ms["walls"]              += (_t5  - _t4 ) * _ms
+        self._m32_sum_ms["ltht"]               += (_t6  - _t5 ) * _ms
+        self._m32_sum_ms["spoofing"]           += (_t7  - _t6 ) * _ms
+        self._m32_sum_ms["layering"]           += (_t8  - _t7 ) * _ms
+        self._m32_sum_ms["flipping"]           += (_t9  - _t8 ) * _ms
+        self._m32_sum_ms["pay_movement"]       += (_t10 - _t9 ) * _ms
+        self._m32_sum_ms["absorption_passive"] += (_t11 - _t10) * _ms
+        self._m32_sum_ms["exhaustion"]         += (_t12 - _t11) * _ms
+        self._m32_sum_ms["heatmap"]            += (_t13 - _t12) * _ms
+        self._m32_cycles += 1
+        if self._m32_cycles % self._M32_LOG_INTERVAL == 0:
+            self._log_m32_timing()
+
+    def _log_m32_timing(self) -> None:
+        """Logs top-3 slowest sub-calculators averaged over the last ~60 publishes."""
+        cycles = max(self._m32_cycles, 1)
+        avg = {k: v / cycles for k, v in self._m32_sum_ms.items()}
+        total = sum(avg.values())
+        top3 = sorted(avg.items(), key=lambda x: x[1], reverse=True)[:3]
+        top3_str = ", ".join(f"{k}:{v:.1f}ms" for k, v in top3)
+        self.logger.info(
+            "[MODULE32-TIMING] cycle=%d | top3=[%s] | total=%.1fms",
+            self._m32_cycles, top3_str, total,
+        )
+        # Reset accumulators for next window
+        for k in self._m32_sum_ms:
+            self._m32_sum_ms[k] = 0.0
 
     def _check_alerts(self) -> None:
         """Emite alertas P1 de depth."""

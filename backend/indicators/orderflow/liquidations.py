@@ -138,7 +138,7 @@ class LiquidationTracker:
     def __init__(self) -> None:
         self._liqs: deque[dict[str, Any]] = deque(maxlen=200)
         self._recent: deque[dict[str, Any]] = deque(maxlen=50)
-        self._cascade_window: deque[dict[str, Any]] = deque()
+        self._cascade_window: deque[dict[str, Any]] = deque(maxlen=500)  # TODO: revisar maxlen — ventana 60s, liquidaciones raras
 
         self._period: dict[str, dict[str, Any]] = {
             tf: self._empty_period(tf) for tf in TIMEFRAMES
@@ -210,7 +210,10 @@ class LiquidationTracker:
 
     def _period_window(self, timeframe: str) -> deque[dict[str, Any]]:
         if not hasattr(self, "_windows"):
-            self._windows: dict[str, deque[dict[str, Any]]] = {tf: deque() for tf in TIMEFRAMES}
+            # TODO: revisar maxlen — ventana time-based por TF, 5k conservador para liquidaciones
+            self._windows: dict[str, deque[dict[str, Any]]] = {
+                tf: deque(maxlen=5_000) for tf in TIMEFRAMES
+            }
         return self._windows[timeframe]
 
     def _window_snapshot(self, timeframe: str, *, now_ts_s: float | None = None) -> dict[str, Any]:

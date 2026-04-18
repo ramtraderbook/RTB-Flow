@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 logger = get_logger("signals.engine")
 
+# [SIGNAL-TIMING] — log per-phase breakdown every N evaluations (~2 min at 2s interval)
+_SIGNAL_TIMING_LOG_INTERVAL = 60
+
 _OPS = {
     ">": lambda a, b: a > b,
     "<": lambda a, b: a < b,
@@ -96,6 +99,22 @@ class SignalEngine:
 
         # Base de datos para persistencia de posición abierta (crash recovery)
         self._db: Optional["Database"] = None
+
+        # ── [SIGNAL-TIMING] per-phase accumulators ─────────────────────────
+        self._st_eval_count: int = 0          # total calls to evaluate()
+        self._st_window_count: int = 0        # calls in current window
+        self._st_sum: dict[str, float] = {
+            "market_mode": 0.0,
+            "context_eval": 0.0,
+            "trigger_eval": 0.0,
+            "signal_log": 0.0,
+            "exit_eval": 0.0,
+        }
+        self._st_max: dict[str, float] = {k: 0.0 for k in self._st_sum}
+        self._st_ctx_hits: int = 0
+        self._st_ctx_misses: int = 0
+        # Per-strategy timing (dict: name → cumulative ms)
+        self._st_strategy_ms: dict[str, float] = {}
 
     # ── PositionManager integration ────────────────────────────────────
 
@@ -220,9 +239,15 @@ class SignalEngine:
         signals: List[Signal] = []
         now_ms = timestamp_ms if timestamp_ms is not None else time.time() * 1000
 
+        # ── [SIGNAL-TIMING] start ───────────────────────────────────────────
+        _st_started = time.perf_counter()
+
         price = self._get_current_price()
         if not price or price <= 0:
             return signals
+
+        # ── [SIGNAL-TIMING] Phase: freshness + market mode ──────────────────
+        _st_p0 = time.perf_counter()
 
         # Freshness check — detectar si fuentes críticas (aggTrade/depth) están stale.
         # En _backtest_mode, touch_source() nunca se llama → omitir el check.
@@ -248,14 +273,26 @@ class SignalEngine:
                     except Exception as exc:
                         logger.error("Error en health callback: %s", exc)
 
+        _t_market_mode = (time.perf_counter() - _st_p0) * 1000.0
+
+        # ── [SIGNAL-TIMING] Phase: context eval ─────────────────────────────
+        _st_p1 = time.perf_counter()
+        _ctx_was_valid = self._context.is_valid(now_ms) and not self._context.is_stale(now_ms)
+
         # CAPA 1: Recalcular contexto 4H si expiró o está stale
-        if not self._context.is_valid(now_ms) or self._context.is_stale(now_ms):
+        if not _ctx_was_valid:
             await self._update_context(now_ms)
+            self._st_ctx_misses += 1
+        else:
+            self._st_ctx_hits += 1
+
+        _t_context = (time.perf_counter() - _st_p1) * 1000.0
 
         self._last_evaluation = now_ms
 
         # CAPA EXIT: evaluar salidas si hay posición abierta
         # (siempre corre aunque sources estén stale — proteger posición abierta)
+        _st_p2 = time.perf_counter()
         if self._current_position is not None:
             self._current_position.update_extremes(price)
 
@@ -268,26 +305,40 @@ class SignalEngine:
             if exit_signal is not None:
                 close_sigs = await self._process_exit(exit_signal, price, now_ms)
                 signals.extend(close_sigs)
+                self._st_sum["exit_eval"] += (time.perf_counter() - _st_p2) * 1000.0
                 if exit_signal.close_pct >= 100.0:
+                    self._signal_timing_flush(now_ms)
                     return signals  # posición cerrada — no buscar nueva entrada este tick
                 # Salida parcial (TP1): posición sigue abierta, no evaluar triggers
+                self._signal_timing_flush(now_ms)
                 return signals
             else:
                 # ExitManager no cerró → exit_conditions YAML como complemento
                 yaml_exits = await self._check_exit_conditions(price, now_ms)
                 if yaml_exits:
                     signals.extend(yaml_exits)
+                    self._st_sum["exit_eval"] += (time.perf_counter() - _st_p2) * 1000.0
+                    self._signal_timing_flush(now_ms)
                     return signals  # posición cerrada por condición YAML
+
+        _t_exit = (time.perf_counter() - _st_p2) * 1000.0
+        self._st_sum["exit_eval"] += _t_exit
+        if _t_exit > self._st_max["exit_eval"]:
+            self._st_max["exit_eval"] = _t_exit
 
         # Si hay posición (parcial o sin salida este tick), no buscar nueva entrada
         if self._current_position is not None:
+            self._signal_timing_flush(now_ms)
             return signals
 
         # Degradar a HOLD si fuentes críticas están stale — no abrir nuevas posiciones.
         if not self._backtest_mode and _has_critical_stale:
+            self._signal_timing_flush(now_ms)
             return signals
 
         # CAPA 2: Triggers — solo si no hay posición abierta
+        _t_trigger_total = 0.0
+        _t_signal_log_total = 0.0
         for name, strategy in self.strategies.items():
             if self._current_position is not None:
                 break  # una posición a la vez
@@ -299,9 +350,13 @@ class SignalEngine:
                 continue
 
             # CAPA 2: Evaluar condiciones usando el contexto cacheado
+            _st_strat = time.perf_counter()
             evaluation = self.trigger_evaluator.evaluate_strategy(
                 strategy, self._context, now_ms
             )
+            _strat_ms = (time.perf_counter() - _st_strat) * 1000.0
+            _t_trigger_total += _strat_ms
+            self._st_strategy_ms[name] = self._st_strategy_ms.get(name, 0.0) + _strat_ms
 
             if evaluation.signal != "HOLD":
                 signal = self._create_signal(strategy, evaluation, price, now_ms)
@@ -324,14 +379,66 @@ class SignalEngine:
                         self._position_manager.set_position(new_position)
                     # Persistir posición para sobrevivir crashes
                     await self._persist_position(new_position)
+                _st_log = time.perf_counter()
                 self.signal_logger.log_signal(signal)
+                _t_signal_log_total += (time.perf_counter() - _st_log) * 1000.0
                 for cb in self._signal_callbacks:
                     try:
                         await cb(signal)
                     except Exception as exc:
                         logger.error("Error en signal callback: %s", exc)
 
+        self._st_sum["trigger_eval"] += _t_trigger_total
+        if _t_trigger_total > self._st_max["trigger_eval"]:
+            self._st_max["trigger_eval"] = _t_trigger_total
+        self._st_sum["signal_log"] += _t_signal_log_total
+        if _t_signal_log_total > self._st_max["signal_log"]:
+            self._st_max["signal_log"] = _t_signal_log_total
+
+        # Accumulate market_mode and context_eval sums/maxes
+        self._st_sum["market_mode"] += _t_market_mode
+        if _t_market_mode > self._st_max["market_mode"]:
+            self._st_max["market_mode"] = _t_market_mode
+        self._st_sum["context_eval"] += _t_context
+        if _t_context > self._st_max["context_eval"]:
+            self._st_max["context_eval"] = _t_context
+
+        self._signal_timing_flush(now_ms)
         return signals
+
+    def _signal_timing_flush(self, now_ms: float) -> None:
+        """[SIGNAL-TIMING] Incrementa contadores y emite log cada N evaluaciones."""
+        self._st_eval_count += 1
+        self._st_window_count += 1
+        if self._st_window_count < _SIGNAL_TIMING_LOG_INTERVAL:
+            return
+
+        n = self._st_window_count
+        # Top-3 slowest strategies in the window
+        sorted_strats = sorted(self._st_strategy_ms.items(), key=lambda x: x[1], reverse=True)
+        top3 = sorted_strats[:3]
+        top3_str = ", ".join(f"{nm}={round(ms/n, 2)}ms" for nm, ms in top3) if top3 else "none"
+
+        logger.info(
+            "[SIGNAL-TIMING] eval=%d n=%d ctx=hits:%d/misses:%d | "
+            "mktmode=%.2fms(max %.2f) ctx_eval=%.2fms(max %.2f) "
+            "trigger=%.2fms(max %.2f) exit=%.2fms(max %.2f) sig_log=%.2fms(max %.2f) | "
+            "top3_strategies=[%s]",
+            self._st_eval_count, n,
+            self._st_ctx_hits, self._st_ctx_misses,
+            self._st_sum["market_mode"] / n, self._st_max["market_mode"],
+            self._st_sum["context_eval"] / n, self._st_max["context_eval"],
+            self._st_sum["trigger_eval"] / n, self._st_max["trigger_eval"],
+            self._st_sum["exit_eval"] / n, self._st_max["exit_eval"],
+            self._st_sum["signal_log"] / n, self._st_max["signal_log"],
+            top3_str,
+        )
+
+        # Reset window accumulators; keep lifetime maxes and hit/miss counters
+        for k in self._st_sum:
+            self._st_sum[k] = 0.0
+        self._st_strategy_ms.clear()
+        self._st_window_count = 0
 
     async def _update_context(self, now_ms: float) -> None:
         """Recalcula el contexto 4H y actualiza el estado cacheado.
