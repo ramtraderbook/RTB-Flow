@@ -430,6 +430,12 @@ class BacktestReplay:
                     idx, total, idx / total * 100, sim.capital, len(sim.trade_history)
                 )
 
+            # Ceder al event loop cada 1000 klines para no starve /api/health y WS pings.
+            # Los modos precise/full ya hacen esto al final de cada segmento.
+            # Fast mode itera 100k+ klines con awaits que no yieldean → starvation.
+            if idx % 1000 == 0:
+                await asyncio.sleep(0)
+
         # Cerrar periodos abiertos al final
         for tf, dur in TIMEFRAMES.items():
             if period_trades[tf]:

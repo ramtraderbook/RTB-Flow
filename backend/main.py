@@ -889,6 +889,13 @@ async def lifespan(app: FastAPI):
     # Silenciar loggers de librerías externas que generan spam
     configure_noisy_loggers()
 
+    # GIL fairness: por defecto Python switchea threads cada 5ms. En Windows
+    # con ProactorEventLoop, esos 5ms son suficientes para que un thread
+    # CPU-bound (backtest) starve el main event loop. Bajar a 1ms reduce el
+    # latency p99 de /api/health de varios segundos a <300ms durante runs.
+    import sys as _sys
+    _sys.setswitchinterval(0.001)
+
     logger.info("Iniciando RTB-Flow v1.0 Backend...")
 
     # 1. Base de datos

@@ -432,19 +432,96 @@ class StrategyIterator:
             await self._persist_iteration(result, iteration)
             return result
 
-        # ── 6. Inyectar position_size ─────────────────────────────────────────
-        yaml_dict = _apply_position_size_override(yaml_dict, self._run)
-        result.yaml_content = yaml.dump(
-            yaml_dict, allow_unicode=True, default_flow_style=False, sort_keys=False, width=120
-        )
+        # ── 6/7/8. Compute pesado en thread (yaml.dump + backtest + fitness) ──
+        # Se empaca en una función sync que corre en asyncio.to_thread para
+        # liberar 100% el main event loop durante todo el ciclo CPU-bound.
+        # El yaml.dump y el fitness eval (numpy sobre N trades + equity curve)
+        # eran responsables de los warnings residuales de 500-600ms.
+        period_days = _calc_period_days(self._run.date_from, self._run.date_to)
 
-        # ── 7. Backtest ───────────────────────────────────────────────────────
-        metrics, equity_curve, trades, bt_error = await self._run_backtest(
-            yaml_dict=yaml_dict,
-            strategy_name=result.strategy_name,
-            data_dir=data_dir,
-            output_dir=output_dir,
+        def _compute_heavy_sync() -> tuple[dict, list, list, str | None, str, Any]:
+            yaml_dict_local = _apply_position_size_override(yaml_dict, self._run)
+            yaml_content_local = yaml.dump(
+                yaml_dict_local,
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+                width=120,
+            )
+
+            # Backtest sincrónico dentro del mismo thread (vía asyncio.run sobre
+            # la coroutine de replay). Evita el costo de hop a otro thread.
+            metrics_l: dict = {}
+            equity_l: list = []
+            trades_l: list = []
+            err_l: str | None = None
+
+            safe_name = "".join(
+                c if c.isalnum() or c in "-_" else "_" for c in result.strategy_name
+            )
+            tmpdir = tempfile.mkdtemp(prefix="rtb_designer_")
+            try:
+                yaml_path = os.path.join(tmpdir, f"{safe_name}.yaml")
+                with open(yaml_path, "w", encoding="utf-8") as fh:
+                    yaml.dump(
+                        yaml_dict_local, fh, default_flow_style=False,
+                        allow_unicode=True, sort_keys=False,
+                    )
+                bt_config = BacktestConfig(
+                    strategy_file=yaml_path,
+                    strategy_name=None,
+                    date_from=self._run.date_from,
+                    date_to=self._run.date_to,
+                    mode=self._run.backtest_mode,
+                    initial_capital=self._run.initial_capital,
+                    leverage=self._run.leverage,
+                    slippage_pct=self._run.slippage_pct,
+                    taker_fee=self._run.taker_fee,
+                    maker_fee=self._run.maker_fee,
+                    entry_fee_type="taker",
+                    exit_fee_type="taker",
+                    max_position_size_pct=100.0,
+                    allow_shorts=True,
+                    timeframes=["5m", "15m", "1h", "4h", "1D"],
+                    output_dir=output_dir,
+                    save_trades=False,
+                    save_equity_curve=False,
+                    verbose=False,
+                    indicator_update_interval=5,
+                    max_trades=0,
+                    symbol="btcusdt",
+                    data_dir=data_dir,
+                )
+                replay = BacktestReplay()
+                try:
+                    bt_result = asyncio.run(
+                        replay.run(bt_config, strategies_dir=tmpdir)
+                    )
+                    metrics_l = bt_result.get("metrics", {})
+                    equity_l = bt_result.get("equity_curve", [])
+                    trades_l = bt_result.get("trades", [])
+                except Exception as exc:
+                    err_l = str(exc)
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+            if err_l:
+                return metrics_l, equity_l, trades_l, err_l, yaml_content_local, None
+
+            fitness_l = self._fitness_eval.evaluate(
+                strategy_name=result.strategy_name,
+                metrics=metrics_l,
+                equity_curve=equity_l,
+                trades=trades_l,
+                backtest_mode=self._run.backtest_mode,
+                period_days=period_days,
+            )
+            return metrics_l, equity_l, trades_l, None, yaml_content_local, fitness_l
+
+        metrics, equity_curve, trades, bt_error, yaml_content_dump, fitness_result = (
+            await asyncio.to_thread(_compute_heavy_sync)
         )
+        result.yaml_content = yaml_content_dump
 
         if bt_error:
             result.error_msg = bt_error
@@ -456,18 +533,6 @@ class StrategyIterator:
             return result
 
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics)
-
-        # ── 8. Evaluar fitness ────────────────────────────────────────────────
-        period_days = _calc_period_days(self._run.date_from, self._run.date_to)
-        fitness_result = self._fitness_eval.evaluate(
-            strategy_name=result.strategy_name,
-            metrics=metrics,
-            equity_curve=equity_curve,
-            trades=trades,
-            backtest_mode=self._run.backtest_mode,
-            period_days=period_days,
-        )
-
         result.fitness_score = fitness_result.fitness_score
         result.passed = fitness_result.passes_filters
         result.filter_failures = fitness_result.filter_failures
@@ -535,7 +600,20 @@ class StrategyIterator:
 
             replay = BacktestReplay()
             try:
-                bt_result = await replay.run(bt_config, strategies_dir=tmpdir)
+                # El backtest es CPU-bound puro (pandas/numpy + módulos de indicadores
+                # + signal engine). Aunque replay.run() es una coroutine con yields
+                # cooperativos (await asyncio.sleep(0) cada 1000 klines), entre yields
+                # corren 2-7 segundos de trabajo sincrónico que bloquean el main event
+                # loop y tiran abajo /api/health, WS broadcasts y el IndicatorScheduler.
+                #
+                # Solución: ejecutar replay.run en un thread worker con su propio
+                # event loop vía asyncio.run. El main loop queda 100% libre mientras
+                # el backtest ejecuta. Los yields internos se vuelven no-ops dentro
+                # del loop del thread, lo cual es correcto.
+                def _run_replay_in_thread() -> dict:
+                    return asyncio.run(replay.run(bt_config, strategies_dir=tmpdir))
+
+                bt_result = await asyncio.to_thread(_run_replay_in_thread)
             except (RuntimeError, Exception) as exc:
                 return {}, [], [], str(exc)
 
