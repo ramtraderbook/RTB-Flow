@@ -72,18 +72,15 @@ class EventLoopMonitor:
 
     async def _monitor_loop(self) -> None:
         loop = asyncio.get_running_loop()
-        expected = loop.time() + self.interval_s
         try:
             while True:
+                start = loop.time()
                 await asyncio.sleep(self.interval_s)
-                now = loop.time()
-                lag_ms = max(0.0, (now - expected) * 1000.0)
+                elapsed = loop.time() - start
+                lag_ms = max(0.0, (elapsed - self.interval_s) * 1000.0)
                 self._lag_ms = round(lag_ms, 3)
                 if self._lag_ms > self._max_lag_ms:
                     self._max_lag_ms = self._lag_ms
                 self._sample_count += 1
-                expected += self.interval_s
-                if now - expected > self.interval_s * 4:
-                    expected = now + self.interval_s
         except asyncio.CancelledError:
             raise

@@ -160,18 +160,15 @@ class RuntimeTelemetry:
         }
 
     async def _lag_probe(self) -> None:
-        """Probe continuo de lag del event loop."""
+        """Probe continuo de lag del event loop (medición por-iteración)."""
         loop = asyncio.get_running_loop()
-        expected = loop.time() + self.lag_interval_s
         try:
             while True:
+                start = loop.time()
                 await asyncio.sleep(self.lag_interval_s)
-                now = loop.time()
-                lag_ms = max(0.0, (now - expected) * 1000.0)
+                elapsed = loop.time() - start
+                lag_ms = max(0.0, (elapsed - self.lag_interval_s) * 1000.0)
                 self.record_lag(lag_ms, {"interval_s": self.lag_interval_s})
-                expected += self.lag_interval_s
-                if now - expected > self.lag_interval_s * 4:
-                    expected = now + self.lag_interval_s
         except asyncio.CancelledError:
             raise
 
