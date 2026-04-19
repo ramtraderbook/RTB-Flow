@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -890,6 +891,7 @@ async def _mem_track_loop() -> None:
     """
     _MEM_TRACK_INTERVAL_S = 300.0
     await asyncio.sleep(60.0)  # delay inicial para dejar que el sistema arranque
+
     while True:
         try:
             lines: list[str] = []
@@ -984,6 +986,60 @@ async def _mem_track_loop() -> None:
             logger.warning("[MEM-TRACK] Error en mem_track_loop: %s", exc)
 
         await asyncio.sleep(_MEM_TRACK_INTERVAL_S)
+
+
+# ── [LOOP-LAG] Event loop lag monitor ─────────────────────────────────
+
+async def _loop_lag_monitor() -> None:
+    """Monitorea el lag del event loop cada 100ms y loguea histograma cada 60s.
+
+    Prefijo [LOOP-LAG]. Solo diagnóstico — sin side effects.
+    """
+    _INTERVAL_S = 0.1
+    _REPORT_INTERVAL_S = 60.0
+    _BUCKET_KEYS = ("<200ms", "200-500ms", "500ms-1s", "1-3s", ">3s")
+    _counts: dict[str, int] = {k: 0 for k in _BUCKET_KEYS}
+    _last_report = time.monotonic()
+
+    while True:
+        _t0 = time.monotonic()
+        await asyncio.sleep(_INTERVAL_S)
+        lag_ms = (time.monotonic() - _t0 - _INTERVAL_S) * 1000.0
+
+        # Bucket
+        if lag_ms < 200:
+            _counts["<200ms"] += 1
+        elif lag_ms < 500:
+            _counts["200-500ms"] += 1
+        elif lag_ms < 1000:
+            _counts["500ms-1s"] += 1
+        elif lag_ms < 3000:
+            _counts["1-3s"] += 1
+        else:
+            _counts[">3s"] += 1
+
+        if lag_ms >= 500:
+            all_tasks = asyncio.all_tasks()
+            names = [t.get_name() for t in all_tasks]
+            top5 = collections.Counter(names).most_common(5)
+            logger.warning(
+                "[LOOP-LAG] lag=%.1fms active_tasks=%d top5=%s",
+                lag_ms,
+                len(all_tasks),
+                top5,
+            )
+
+        now = time.monotonic()
+        if now - _last_report >= _REPORT_INTERVAL_S:
+            all_tasks = asyncio.all_tasks()
+            logger.info(
+                "[LOOP-LAG] histogram last 60s: %s | active_tasks=%d",
+                dict(_counts),
+                len(all_tasks),
+            )
+            for k in _counts:
+                _counts[k] = 0
+            _last_report = now
 
 
 # ── Lifespan ───────────────────────────────────────────────────────────
@@ -1199,6 +1255,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_periodic_indicator_broadcast(), name="indicator-broadcast"),
         asyncio.create_task(_aggressive_snapshot_loop(), name="aggr-snapshots"),
         asyncio.create_task(_mem_track_loop(), name="mem-track"),
+        asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"),
     ]
 
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")

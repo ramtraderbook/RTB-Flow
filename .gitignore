@@ -18,6 +18,8 @@ build/
 
 # Logs y datos
 *.log
+logs/*.log
+logs/ai_last_raw.txt
 data/
 *.csv
 
