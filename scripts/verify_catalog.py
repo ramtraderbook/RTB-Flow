@@ -1,12 +1,15 @@
 """
-verify_catalog.py — Verifica que el catálogo de indicadores sea consistente con el runtime.
+verify_catalog.py — Valida que el catálogo de indicadores sea runtime-only.
 
 Tests:
-  1. Sin registry: catálogo estático tiene 0 placeholders {tf}
-  2. Con registry: build_from_registry() retorna claves reales del módulo
-  3. Con registry: toda clave del catálogo existe en get_all_indicators()
-  4. Nombres conocidos reales aparecen en el catálogo estático
-  5. No hay crash al serializar para prompt
+  1. indicator_catalog.py no exporta FULL_CATALOG ni build_allowed_catalog
+  2. build_allowed_catalog_from_registry() retorna indicadores reales post-warm-up
+  3. Las claves del catálogo existen en get_all_indicators() del módulo
+  4. Indicadores ricos (post-period-close) están presentes: delta_accum_24bars, imbalance_stacked
+  5. Ninguna clave de historial (_history, _recent_list) expuesta
+  6. serialize_catalog_for_prompt() no crashea y no tiene placeholders {tf}
+  7. Con registry=None, build_allowed_catalog_from_registry() lanza ValueError
+  8. PromptBuilder sin registry lanza RuntimeError
 
 Uso:
     python scripts/verify_catalog.py
@@ -14,22 +17,14 @@ Uso:
 from __future__ import annotations
 
 import asyncio
+import importlib
 import sys
 import os
 
-# Asegurar que el root del proyecto esté en el path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.generator.llm_designer.indicator_catalog import (
-    build_allowed_catalog,
-    build_allowed_catalog_from_registry,
-    serialize_catalog_for_prompt,
-    get_allowed_names_set,
-    FULL_CATALOG,
-)
-
-PASS = "✅"
-FAIL = "❌"
+PASS = "[PASS]"
+FAIL = "[FAIL]"
 results: list[tuple[str, bool, str]] = []
 
 
@@ -39,74 +34,62 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {status} {name}" + (f": {detail}" if detail else ""))
 
 
-# ─── TEST 1: Sin placeholders {tf} en catálogo estático ───────────────────────
-print("\n[TEST 1] Catálogo estático — sin placeholders {tf}")
-placeholders = [ind["name"] for ind in FULL_CATALOG if "{" in ind["name"] or "}" in ind["name"]]
-check("0 placeholders en FULL_CATALOG", len(placeholders) == 0,
-      f"encontrados: {placeholders}" if placeholders else "")
+# ─── TEST 1: No hay FULL_CATALOG ni build_allowed_catalog en el módulo ─────────
+print("\n[TEST 1] indicator_catalog.py es runtime-only (sin hardcoded inventory)")
+
+import backend.generator.llm_designer.indicator_catalog as _cat_mod
+
+has_full_catalog = hasattr(_cat_mod, "FULL_CATALOG")
+has_build_static = hasattr(_cat_mod, "build_allowed_catalog")
+
+check("FULL_CATALOG no existe en el módulo", not has_full_catalog,
+      "FULL_CATALOG todavía presente — eliminarla" if has_full_catalog else "")
+check("build_allowed_catalog() no existe en el módulo", not has_build_static,
+      "build_allowed_catalog() todavía presente — eliminarla" if has_build_static else "")
+
+# Verificar que tampoco hay helpers internos _expand / _expand_mid / _exact
+has_expand = hasattr(_cat_mod, "_expand")
+has_expand_mid = hasattr(_cat_mod, "_expand_mid")
+has_exact = hasattr(_cat_mod, "_exact")
+has_all = hasattr(_cat_mod, "_ALL")
+check("Helper _expand() no existe", not has_expand, "todavía presente" if has_expand else "")
+check("Helper _expand_mid() no existe", not has_expand_mid, "todavía presente" if has_expand_mid else "")
+check("Helper _exact() no existe", not has_exact, "todavía presente" if has_exact else "")
+check("Variable _ALL no existe", not has_all, "todavía presente" if has_all else "")
 
 
-# ─── TEST 2: Nombres conocidos reales están en el catálogo estático ───────────
-print("\n[TEST 2] Nombres conocidos reales en catálogo estático")
-KNOWN_REAL = [
-    "delta_5m", "delta_accum_24bars_5m", "delta_ratio_24bars_5m", "delta_dominance_5m",
-    "cvd_5m", "cvd_direction_5m", "cvd_divergence_5m", "cvd_change_5m",
-    "absorption_active_5m", "absorption_sell_cluster_5m", "absorption_buy_cluster_5m",
-    "imbalance_stacked_buy_5m", "imbalance_stacked_sell_5m",
-    "trapped_longs_active_4h", "trapped_shorts_active_5m",
-    "sweep_detected", "liq_cascade_active",
-    "vwap_session", "vpoc_4h", "oi_trend_1h", "net_ls_ratio",
-    "volume_5m_regime", "trades_5m_vol_divergence",
-    "price_high_daily_breakout", "price_low_weekly_tap",
-]
-static_names = {ind["name"] for ind in FULL_CATALOG}
-missing_known = [n for n in KNOWN_REAL if n not in static_names]
-check("Todos los nombres conocidos están en FULL_CATALOG", len(missing_known) == 0,
-      f"faltantes: {missing_known}" if missing_known else "")
+# ─── TEST 2: ValueError con registry=None ─────────────────────────────────────
+print("\n[TEST 2] build_allowed_catalog_from_registry(None) lanza ValueError")
 
+from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
 
-# ─── TEST 3: build_allowed_catalog() no crashea y filtra modos ────────────────
-print("\n[TEST 3] build_allowed_catalog() funcional")
-for mode in ["fast", "precise", "full"]:
-    cat = build_allowed_catalog(modules=["orderflow", "general"], backtest_mode=mode)
-    total = sum(len(v) for v in cat.values())
-    check(f"mode={mode} retorna indicadores", total > 0, f"{total} indicadores")
-    depth_cat = build_allowed_catalog(modules=["depth"], backtest_mode=mode)
-    depth_count = sum(len(v) for v in depth_cat.values())
-    if mode == "full":
-        check(f"depth en mode=full tiene indicadores", depth_count > 0, f"{depth_count}")
-    else:
-        check(f"depth excluido en mode={mode}", depth_count == 0, f"{depth_count}")
-
-
-# ─── TEST 4: Serialización sin crash ──────────────────────────────────────────
-print("\n[TEST 4] serialize_catalog_for_prompt() funcional")
-cat = build_allowed_catalog(modules=["orderflow", "general"], backtest_mode="precise")
 try:
-    text = serialize_catalog_for_prompt(cat)
-    check("serialize_catalog_for_prompt no crashea", True, f"{len(text)} chars")
-    check("texto tiene indicadores", "delta_5m" in text, "")
-    check("sin placeholders en texto serializado", "{tf}" not in text, "")
+    build_allowed_catalog_from_registry(None, ["orderflow"])  # type: ignore[arg-type]
+    check("ValueError lanzado con registry=None", False, "no lanzó excepción")
+except ValueError as e:
+    check("ValueError lanzado con registry=None", True, str(e)[:80])
 except Exception as e:
-    check("serialize_catalog_for_prompt no crashea", False, str(e))
+    check("ValueError lanzado con registry=None", False, f"lanzó {type(e).__name__}: {e}")
 
 
-# ─── TEST 5: build_from_registry() con módulos reales ────────────────────────
-print("\n[TEST 5] build_allowed_catalog_from_registry() con módulos reales")
+# ─── TEST 3-7: Con módulos reales ─────────────────────────────────────────────
+print("\n[TEST 3-7] build_allowed_catalog_from_registry() con módulos reales")
 
-async def test_registry():
+
+async def test_registry() -> None:
     from backend.indicators.base import IndicatorRegistry
     from backend.indicators.orderflow.module import OrderFlowModule
-    from backend.indicators.general.module import GeneralModule
+    from backend.generator.llm_designer.indicator_catalog import (
+        build_allowed_catalog_from_registry,
+        serialize_catalog_for_prompt,
+        get_allowed_names_set,
+    )
 
     registry = IndicatorRegistry()
-
-    # Instanciar y registrar orderflow (sin REST — inicialización mínima)
     of_module = OrderFlowModule(registry=registry)
     registry.register_module(of_module)
     await of_module.initialize_for_backtest()
 
-    # General module requiere más setup — solo testar con orderflow
     cat = build_allowed_catalog_from_registry(
         registry=registry,
         modules=["orderflow"],
@@ -116,35 +99,81 @@ async def test_registry():
     of_entries = cat.get("orderflow", [])
     of_names = {e["name"] for e in of_entries}
 
-    # Verificar que las claves del catálogo existen realmente en el módulo
+    # TEST 3: retorna indicadores
+    check("[3] build_from_registry retorna indicadores de orderflow", len(of_entries) > 0,
+          f"{len(of_entries)} indicadores")
+
+    # TEST 4: claves existen en get_all_indicators() (0 inventadas)
     real_keys = set(of_module.get_all_indicators().keys())
     invented = [n for n in of_names if n not in real_keys]
-
-    check("build_from_registry retorna indicadores de orderflow", len(of_entries) > 0,
-          f"{len(of_entries)} indicadores")
-    check("0 nombres inventados vs runtime", len(invented) == 0,
+    check("[4] 0 nombres inventados vs get_all_indicators()", len(invented) == 0,
           f"inventados: {invented}" if invented else "")
 
-    # Verificar nombres conocidos están presentes (solo los que existen post-init)
-    # delta_accum_24bars y imbalance_stacked solo aparecen después del primer periodo cerrado
-    must_have_post_init = [
-        "delta_5m", "cvd_5m", "absorption_active_5m",
+    # TEST 5: indicadores ricos (solo disponibles post-warm-up / post-period-close)
+    rich_indicators = [
+        "delta_accum_24bars_5m",
+        "delta_ratio_24bars_5m",
+        "delta_dominance_5m",
+        "cvd_direction_5m",
+        "cvd_divergence_5m",
+        "imbalance_stacked_buy_5m",
+        "imbalance_stacked_sell_5m",
         "trapped_longs_active_4h",
+        "trapped_shorts_count_5m",
     ]
-    missing = [n for n in must_have_post_init if n not in of_names]
-    check("Nombres post-init presentes en catálogo from_registry", len(missing) == 0,
-          f"faltantes: {missing}" if missing else "")
+    missing_rich = [n for n in rich_indicators if n not in of_names]
+    check("[5] Indicadores ricos (post-warm-up) presentes en catálogo", len(missing_rich) == 0,
+          f"faltantes: {missing_rich}" if missing_rich else "")
 
-    # Verificar que delta_history no está expuesto (es lista)
-    history_keys = [n for n in of_names if "_history" in n]
-    check("Ningún _history expuesto en catálogo", len(history_keys) == 0,
+    # TEST 6: sin claves de historial expuestas
+    history_keys = [n for n in of_names if "_history" in n or n.endswith("_recent_list")]
+    check("[6] Ningún _history ni _recent_list expuesto", len(history_keys) == 0,
           f"encontrados: {history_keys}" if history_keys else "")
+
+    # TEST 7: serialización sin placeholders
+    try:
+        text = serialize_catalog_for_prompt(cat)
+        has_placeholder = "{tf}" in text or "{" in text
+        check("[7] serialize_catalog_for_prompt: sin placeholders {tf}", not has_placeholder,
+              f"{len(text)} chars")
+    except Exception as e:
+        check("[7] serialize_catalog_for_prompt no crashea", False, str(e))
+
 
 asyncio.run(test_registry())
 
 
+# ─── TEST 8: PromptBuilder sin registry lanza RuntimeError ────────────────────
+print("\n[TEST 8] PromptBuilder(indicator_registry=None) lanza RuntimeError")
+
+from backend.generator.llm_designer.models import DesignerConfig
+from backend.generator.models import LLMRunConfig
+from backend.generator.llm_designer.prompt_builder import PromptBuilder
+
+run_cfg = LLMRunConfig(
+    run_id="test-verify",
+    direction="long",
+    trigger_timeframes=["5m"],
+    context_timeframes=["1h"],
+    backtest_mode="precise",
+    date_from="2025-01-01",
+    date_to="2025-01-07",
+)
+designer_cfg = DesignerConfig()
+
+try:
+    pb = PromptBuilder(run_cfg, designer_cfg, indicator_registry=None)
+    check("PromptBuilder sin registry lanza RuntimeError", False,
+          "no lanzó excepción — falta la guardia")
+except RuntimeError as e:
+    check("PromptBuilder sin registry lanza RuntimeError", True, str(e)[:80])
+except Exception as e:
+    check("PromptBuilder sin registry lanza RuntimeError", False,
+          f"lanzó {type(e).__name__}: {e}")
+
+
 # ─── Resumen ──────────────────────────────────────────────────────────────────
-print("\n" + "─" * 60)
+print("\n" + "-" * 60)
 passed = sum(1 for _, ok, _ in results if ok)
 failed = sum(1 for _, ok, _ in results if not ok)
 print(f"RESULTADO: {passed} pasaron, {failed} fallaron")
@@ -155,4 +184,4 @@ if failed > 0:
             print(f"  {FAIL} {name}: {detail}")
     sys.exit(1)
 else:
-    print(f"\n{PASS} Todos los tests pasaron. El catálogo es consistente con el runtime.")
+    print(f"\n{PASS} Todos los tests pasaron. El catálogo es 100% runtime-only.")

@@ -1,8 +1,8 @@
 """
 indicator_catalog.py — Catálogo de indicadores para el LLM Generator.
 
-REGLA ÚNICA: cada entrada tiene un nombre EXACTO tal como aparece en el registry.
-No hay placeholders {tf}, no hay patrones, no hay alias.
+FUENTE ÚNICA DE VERDAD: el IndicatorRegistry en runtime.
+No hay listas hardcodeadas, no hay FULL_CATALOG estático, no hay _expand() helpers.
 
 El LLM SIEMPRE escribe el nombre completo en `indicator` y NUNCA agrega campo `timeframe`.
 Ejemplos:
@@ -11,13 +11,23 @@ Ejemplos:
   ✅  indicator: oi_trend_1h
   ❌  indicator: delta  + timeframe: 5m   ← RECHAZADO
   ❌  indicator: volume_regime + timeframe: 5m  ← NO EXISTE
+
+Uso:
+    catalog = build_allowed_catalog_from_registry(registry, modules, backtest_mode)
+    text    = serialize_catalog_for_prompt(catalog)
+    names   = get_allowed_names_set(catalog)
 """
 
 from __future__ import annotations
+
+import logging
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
+
+logger = logging.getLogger(__name__)
 
 ALL_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1D"]
 
@@ -30,8 +40,8 @@ _SKIP_SUFFIXES = (
     "_window",        # parámetros de configuración
     "_horizon",       # labels de ventana
     "_bars_ago",      # metadata de divergencia (int auxiliar)
-    "_strength",      # puede quedar — es str útil, pero divergence_strength es redundante con bars_ago
     "_bars_",         # liq_history_bars_tf — contadores de historial, no útiles en YAML
+    "_lookback",      # label del período de referencia del VolumeAnalyzer (str descriptivo)
 )
 
 _SKIP_SUBSTRINGS = (
@@ -49,6 +59,13 @@ _SKIP_SUBSTRINGS = (
 _SKIP_EXACT = {
     "liq_recent_list",
     "bar_stats_4h_history",
+}
+
+# Backtest modes disponibles por módulo
+_MODULE_MODES: dict[str, list[str]] = {
+    "general": ["fast", "precise", "full"],
+    "orderflow": ["fast", "precise", "full"],
+    "depth": ["full"],
 }
 
 
@@ -81,296 +98,205 @@ def _should_skip_key(key: str, value: object) -> bool:
         return True
     return False
 
-# ─── Helpers internos ─────────────────────────────────────────────────────────
 
+def _warm_up_orderflow_module(module: object) -> None:
+    """Simula el cierre de una barra por cada TF para poblar todos los indicadores.
 
-def _expand(base: str, tfs: list[str], module: str, type_: str, description: str, modes: list[str]) -> list[dict]:
-    """Genera una entrada por TF con nombre exacto {base}_{tf}."""
-    return [
-        {
-            "name": f"{base}_{tf}",
-            "module": module,
-            "type": type_,
-            "description": f"{description} [{tf}]",
-            "backtest_modes": modes,
-        }
-        for tf in tfs
-    ]
+    OrderFlowModule solo publica los indicadores ricos (delta_accum_24bars,
+    imbalance_stacked, cvd_direction, etc.) después del primer on_period_close_sync().
+    Sin este warm-up, get_all_indicators() solo retorna un subconjunto mínimo.
 
-
-def _expand_mid(prefix: str, suffix: str, tfs: list[str], module: str, type_: str, description: str, modes: list[str]) -> list[dict]:
-    """Genera una entrada por TF con nombre exacto {prefix}_{tf}_{suffix}."""
-    return [
-        {
-            "name": f"{prefix}_{tf}_{suffix}",
-            "module": module,
-            "type": type_,
-            "description": f"{description} [{tf}]",
-            "backtest_modes": modes,
-        }
-        for tf in tfs
-    ]
-
-
-def _exact(name: str, module: str, type_: str, description: str, modes: list[str]) -> dict:
-    return {
-        "name": name,
-        "module": module,
-        "type": type_,
-        "description": description,
-        "backtest_modes": modes,
+    Este warm-up usa datos dummy (0.0) — el objetivo es POBLAR las claves en el
+    registry interno del módulo, no obtener valores reales.
+    """
+    from backend.config import TIMEFRAMES as _TFS
+    dummy_data = {
+        "delta": 0.0,
+        "buy_volume": 0.0,
+        "sell_volume": 0.0,
+        "open": 80000.0,
+        "close": 80000.0,
+        "vwap": 80000.0,
     }
+    dummy_ts = time.time()
+    for tf in _TFS:
+        try:
+            module.on_period_close_sync(tf, dummy_data, dummy_ts)
+        except Exception as exc:
+            logger.debug("warm_up_orderflow tf=%s: %s", tf, exc)
 
 
-# ─── Catálogo completo ────────────────────────────────────────────────────────
-
-_ALL: list[dict] = []
-
-# ──────────────────────────────────────────────────────────────────────────────
-# MÓDULO: orderflow
-# ──────────────────────────────────────────────────────────────────────────────
-
-# Delta (suffix pattern: delta_{tf})
-_ALL += _expand("delta", ALL_TIMEFRAMES, "orderflow", "float",
-                "Delta de la barra cerrada (buys - sells en BTC)", ["fast", "precise", "full"])
-_ALL += _expand("delta_current", ALL_TIMEFRAMES, "orderflow", "float",
-                "Delta live de la barra en curso (parcial)", ["precise", "full"])
-_ALL += _expand("delta_accum_24bars", ALL_TIMEFRAMES, "orderflow", "float",
-                "Delta acumulado ~24 barras (8h en 5m, 16h en 15m, 1d en 1h, 7d en 4h, 1m en 1D)",
-                ["fast", "precise", "full"])
-_ALL += _expand("delta_ratio_24bars", ALL_TIMEFRAMES, "orderflow", "float",
-                "Ratio delta/volumen acumulado ~24 barras (rango -1 a 1)", ["fast", "precise", "full"])
-_ALL += _expand("delta_ratio", ALL_TIMEFRAMES, "orderflow", "float",
-                "Ratio delta/volumen de la barra actual (rango -1 a 1)", ["fast", "precise", "full"])
-_ALL += _expand("delta_dominance", ALL_TIMEFRAMES, "orderflow", "str",
-                "Dominancia: STRONG_BUY | BUY | NEUTRAL | SELL | STRONG_SELL", ["fast", "precise", "full"])
-_ALL += _expand("delta_strength", ALL_TIMEFRAMES, "orderflow", "str",
-                "Fuerza: STRONG | MODERATE | WEAK", ["fast", "precise", "full"])
-_ALL += _expand("delta_buy_volume", ALL_TIMEFRAMES, "orderflow", "float",
-                "Volumen comprador de la barra (BTC)", ["fast", "precise", "full"])
-_ALL += _expand("delta_sell_volume", ALL_TIMEFRAMES, "orderflow", "float",
-                "Volumen vendedor de la barra (BTC)", ["fast", "precise", "full"])
-
-# CVD (suffix pattern: cvd_{tf})
-_ALL += _expand("cvd", ALL_TIMEFRAMES, "orderflow", "float",
-                "Cumulative Volume Delta acumulado (resetea por ciclo de TF)", ["fast", "precise", "full"])
-_ALL += _expand("cvd_direction", ALL_TIMEFRAMES, "orderflow", "str",
-                "Dirección del CVD: RISING | FALLING | FLAT", ["fast", "precise", "full"])
-_ALL += _expand("cvd_divergence", ALL_TIMEFRAMES, "orderflow", "str",
-                "Divergencia CVD vs precio: BULLISH | BEARISH | NONE", ["fast", "precise", "full"])
-_ALL += _expand("cvd_change", ALL_TIMEFRAMES, "orderflow", "float",
-                "Cambio del CVD respecto a la barra anterior", ["fast", "precise", "full"])
-
-# Absorción (suffix pattern: absorption_{type}_{tf})
-_ALL += _expand("absorption_active", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Absorción activa en el TF (compra o venta absorbida)", ["precise", "full"])
-_ALL += _expand("absorption_sell_cluster", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Clúster de absorción vendedora detectado (ventas absorbidas por bids)", ["precise", "full"])
-_ALL += _expand("absorption_buy_cluster", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Clúster de absorción compradora detectado (compras absorbidas por asks)", ["precise", "full"])
-
-# Imbalance (suffix pattern: imbalance_{type}_{tf})
-_ALL += _expand("imbalance_stacked_buy", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Imbalance alcista apilado: zona donde compras > ventas en ratio significativo", ["precise", "full"])
-_ALL += _expand("imbalance_stacked_sell", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Imbalance bajista apilado: zona donde ventas > compras en ratio significativo", ["precise", "full"])
-_ALL += _expand("imbalance_dominant", ALL_TIMEFRAMES, "orderflow", "str",
-                "Dominancia de imbalance: BUY | SELL | NEUTRAL", ["precise", "full"])
-
-# Trapped (suffix pattern: trapped_{type}_{tf})
-_ALL += _expand("trapped_longs_active", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Longs atrapados activos (precio rompió a la baja su zona de entrada)", ["fast", "precise", "full"])
-_ALL += _expand("trapped_shorts_active", ALL_TIMEFRAMES, "orderflow", "bool",
-                "Shorts atrapados activos (precio rompió al alza su zona de entrada)", ["fast", "precise", "full"])
-_ALL += _expand("trapped_longs_count", ALL_TIMEFRAMES, "orderflow", "int",
-                "Número de eventos de trapped longs en el TF", ["fast", "precise", "full"])
-_ALL += _expand("trapped_shorts_count", ALL_TIMEFRAMES, "orderflow", "int",
-                "Número de eventos de trapped shorts en el TF", ["fast", "precise", "full"])
-
-# Liquidaciones por TF (suffix pattern: liq_{type}_{tf})
-_ALL += _expand("liq_long_volume", ALL_TIMEFRAMES, "orderflow", "float",
-                "Volumen de liquidaciones long en el TF (BTC)", ["precise", "full"])
-_ALL += _expand("liq_short_volume", ALL_TIMEFRAMES, "orderflow", "float",
-                "Volumen de liquidaciones short en el TF (BTC)", ["precise", "full"])
-_ALL += _expand("liq_dominant", ALL_TIMEFRAMES, "orderflow", "str",
-                "Tipo dominante de liquidación: LONGS | SHORTS | NEUTRAL", ["precise", "full"])
-_ALL += _expand("liq_signal", ALL_TIMEFRAMES, "orderflow", "str",
-                "Señal de liquidación: LONG_LIQ | SHORT_LIQ | NEUTRAL", ["precise", "full"])
-
-# Indicadores exactos (sin TF) — sweep, burst, cascade
-_ALL += [
-    _exact("sweep_detected", "orderflow", "bool",
-           "Sweep de liquidez detectado recientemente", ["precise", "full"]),
-    _exact("aggressive_burst_detected", "orderflow", "bool",
-           "Burst de órdenes agresivas detectado (spike de actividad reciente)", ["precise", "full"]),
-    _exact("liq_cascade_active", "orderflow", "bool",
-           "Cascada de liquidaciones activa en este momento", ["precise", "full"]),
-]
-
-# ──────────────────────────────────────────────────────────────────────────────
-# MÓDULO: general
-# ──────────────────────────────────────────────────────────────────────────────
-
-# VWAP (exact)
-_ALL += [
-    _exact("price_above_vwap_session", "general", "bool",
-           "True si el precio está por encima del VWAP de la sesión actual", ["fast", "precise", "full"]),
-    _exact("vwap_session", "general", "float",
-           "VWAP de la sesión actual (precio)", ["fast", "precise", "full"]),
-    _exact("price_above_vwap_weekly", "general", "bool",
-           "True si el precio está por encima del VWAP semanal", ["fast", "precise", "full"]),
-    _exact("vwap_weekly", "general", "float",
-           "VWAP semanal (precio)", ["fast", "precise", "full"]),
-    _exact("vwap_monthly", "general", "float",
-           "VWAP mensual (precio)", ["fast", "precise", "full"]),
-]
-
-# Volume Profile (exact)
-_ALL += [
-    _exact("vpoc_4h", "general", "float", "Volume Point of Control en 4h", ["fast", "precise", "full"]),
-    _exact("vah_4h", "general", "float", "Value Area High en 4h", ["fast", "precise", "full"]),
-    _exact("val_4h", "general", "float", "Value Area Low en 4h", ["fast", "precise", "full"]),
-    _exact("vpoc_1D", "general", "float", "Volume Point of Control diario", ["fast", "precise", "full"]),
-    _exact("vah_1D", "general", "float", "Value Area High diario", ["fast", "precise", "full"]),
-    _exact("val_1D", "general", "float", "Value Area Low diario", ["fast", "precise", "full"]),
-    _exact("vpoc_1W", "general", "float", "Volume Point of Control semanal", ["fast", "precise", "full"]),
-]
-
-# OI (exact — TF incrustado en el nombre)
-_ALL += [
-    _exact("oi_trend_1h", "general", "str",
-           "Tendencia de OI en 1h: rising | falling | flat", ["fast", "precise", "full"]),
-    _exact("oi_trend_4h", "general", "str",
-           "Tendencia de OI en 4h: rising | falling | flat", ["fast", "precise", "full"]),
-    _exact("oi_change_1h_pct", "general", "float",
-           "Cambio porcentual de OI en la última hora", ["fast", "precise", "full"]),
-    _exact("oi_change_4h_pct", "general", "float",
-           "Cambio porcentual de OI en las últimas 4 horas", ["fast", "precise", "full"]),
-    _exact("oi_current", "general", "float",
-           "Open Interest actual en BTC", ["fast", "precise", "full"]),
-    _exact("oi_percentile_24h", "general", "float",
-           "Percentil del OI actual en las últimas 24h (0-100)", ["fast", "precise", "full"]),
-]
-
-# Net L/S Ratio (exact)
-_ALL += [
-    _exact("net_ls_ratio", "general", "float",
-           "Ratio Long/Short de top traders (>1 = más longs)", ["fast", "precise", "full"]),
-    _exact("net_trend_1h", "general", "str",
-           "Tendencia del ratio L/S en 1h: rising | falling | flat", ["fast", "precise", "full"]),
-    _exact("net_trend_4h", "general", "str",
-           "Tendencia del ratio L/S en 4h: rising | falling | flat", ["fast", "precise", "full"]),
-    _exact("net_percentile_7d", "general", "float",
-           "Percentil del ratio L/S en 7 días (0-100)", ["fast", "precise", "full"]),
-]
-
-# Volume Analysis (mid pattern: volume_{tf}_{suffix})
-for _suffix, _type, _desc in [
-    ("unusual",    "bool",  "True si el volumen es inusualmente alto (z>2 o p99)"),
-    ("regime",     "str",   "Régimen de volumen: EXPLOSIVE | HIGH | NORMAL | LOW | DEAD"),
-    ("increasing", "str",   "Tendencia de volumen: SURGE | RISING | NORMAL | DECLINING | DRY"),
-    ("zscore",     "float", "Z-score del volumen actual vs promedio del período"),
-    ("percentile", "float", "Percentil del volumen (0-100)"),
-]:
-    _ALL += _expand_mid("volume", _suffix, ALL_TIMEFRAMES, "general", _type, _desc,
-                        ["fast", "precise", "full"])
-
-# Trade Activity (mid pattern: trades_{tf}_{suffix})
-for _suffix, _type, _desc in [
-    ("unusual",       "bool",  "True si el número de trades es inusualmente alto"),
-    ("regime",        "str",   "Régimen de actividad: FRENZY | ACTIVE | NORMAL | QUIET | DEAD"),
-    ("increasing",    "str",   "Tendencia de trades: SURGE | RISING | NORMAL | DECLINING | DRY"),
-    ("vol_divergence","str",   "Divergencia volumen/trades: WHALE (institucional) | RETAIL | NEUTRAL"),
-]:
-    _ALL += _expand_mid("trades", _suffix, ALL_TIMEFRAMES, "general", _type, _desc,
-                        ["fast", "precise", "full"])
-
-# Price Levels (exact)
-_ALL += [
-    _exact("price_high_daily_breakout",      "general", "bool", "Breakout confirmado sobre el máximo del día anterior", ["fast", "precise", "full"]),
-    _exact("price_low_daily_breakout",       "general", "bool", "Breakout confirmado bajo el mínimo del día anterior", ["fast", "precise", "full"]),
-    _exact("price_high_weekly_breakout",     "general", "bool", "Breakout confirmado sobre el máximo de la semana anterior", ["fast", "precise", "full"]),
-    _exact("price_low_weekly_breakout",      "general", "bool", "Breakout confirmado bajo el mínimo de la semana anterior", ["fast", "precise", "full"]),
-    _exact("price_high_daily_tap",           "general", "bool", "Tap activo al máximo del día anterior (ventana 5min)", ["fast", "precise", "full"]),
-    _exact("price_low_daily_tap",            "general", "bool", "Tap activo al mínimo del día anterior (ventana 5min)", ["fast", "precise", "full"]),
-    _exact("price_high_weekly_tap",          "general", "bool", "Tap activo al máximo de la semana anterior", ["fast", "precise", "full"]),
-    _exact("price_low_weekly_tap",           "general", "bool", "Tap activo al mínimo de la semana anterior", ["fast", "precise", "full"]),
-    _exact("price_high_daily_breakout_false","general", "bool", "False breakout del máximo del día anterior", ["fast", "precise", "full"]),
-    _exact("price_low_daily_breakout_false", "general", "bool", "False breakout del mínimo del día anterior", ["fast", "precise", "full"]),
-]
-
-# ──────────────────────────────────────────────────────────────────────────────
-# MÓDULO: depth  (solo disponible en backtest_mode=full)
-# Claves exactas del registry — verificadas contra los sub-módulos reales.
-# ──────────────────────────────────────────────────────────────────────────────
-
-_ALL += [
-    # DOM
-    _exact("dom_imbalance_pct",       "depth", "float", "% de imbalance del DOM (positivo = más bids; negativo = más asks)", ["full"]),
-    _exact("dom_pressure",            "depth", "str",   "Presión dominante del DOM: STRONG_BID | BID | STRONG_ASK | ASK | NEUTRAL", ["full"]),
-    _exact("dom_ratio",               "depth", "float", "Ratio bids/asks del DOM", ["full"]),
-    # Stacking / Pulling
-    _exact("stacking_direction_signal","depth", "str",  "Dirección del stacking: BUY | SELL | NEUTRAL", ["full"]),
-    _exact("pulling_direction_signal", "depth", "str",  "Señal por pulling de órdenes: BUY | SELL | NEUTRAL", ["full"]),
-    _exact("stacking_near_price",      "depth", "bool", "Stacking activo en niveles cercanos al precio", ["full"]),
-    _exact("refreshing_active",        "depth", "bool", "Niveles de precio siendo refrescados (refreshing detectado)", ["full"]),
-    # Absorción pasiva
-    _exact("sat_on_bid",              "depth", "bool",  "Absorción pasiva activa en el lado bid (precio chocando con muro bid grande)", ["full"]),
-    _exact("sat_on_offer",            "depth", "bool",  "Absorción pasiva activa en el lado offer (precio chocando con muro ask grande)", ["full"]),
-    _exact("passive_absorption_active","depth","bool",  "Absorción pasiva activa en cualquier lado (sat_on_bid OR sat_on_offer)", ["full"]),
-    _exact("passive_absorption_direction","depth","str","Dirección de la absorción pasiva dominante: BUY | SELL | NEUTRAL", ["full"]),
-    # Exhaustion
-    _exact("exhaustion_signal",       "depth", "str",   "Señal de agotamiento de liquidez: BUY_EXHAUSTION | SELL_EXHAUSTION | NONE", ["full"]),
-    _exact("exhaustion_above",        "depth", "bool",  "Agotamiento de liquidez por encima del precio actual", ["full"]),
-    _exact("exhaustion_below",        "depth", "bool",  "Agotamiento de liquidez por debajo del precio actual", ["full"]),
-    # Spoofing
-    _exact("spoofing_detected",       "depth", "bool",  "Spoofing detectado en los últimos 2 minutos", ["full"]),
-    _exact("spoofing_direction",      "depth", "str",   "Dirección implicada por el spoofing: BUY | SELL | NEUTRAL", ["full"]),
-    # Layering
-    _exact("layering_dynamic_active", "depth", "bool",  "Layering dinámico activo en el order book", ["full"]),
-    _exact("layering_signal",         "depth", "str",   "Señal de layering: BUY | SELL | NEUTRAL", ["full"]),
-    # Flipping
-    _exact("flipping_detected",       "depth", "bool",  "Flipping detectado en los últimos 5 minutos", ["full"]),
-    _exact("flipping_direction",      "depth", "str",   "Dirección del flipping: BUY | SELL | NEUTRAL", ["full"]),
-    # Persistent walls (nearest)
-    _exact("nearest_persistent_bid_price",    "depth", "float", "Precio del muro bid persistente más cercano por debajo del precio actual", ["full"]),
-    _exact("nearest_persistent_ask_price",    "depth", "float", "Precio del muro ask persistente más cercano por encima del precio actual", ["full"]),
-    _exact("nearest_persistent_bid_dist",     "depth", "float", "Distancia % al muro bid persistente más cercano", ["full"]),
-    _exact("nearest_persistent_ask_dist",     "depth", "float", "Distancia % al muro ask persistente más cercano", ["full"]),
-    _exact("nearest_persistent_bid_strength", "depth", "float", "Fuerza del muro bid persistente más cercano", ["full"]),
-    _exact("nearest_persistent_ask_strength", "depth", "float", "Fuerza del muro ask persistente más cercano", ["full"]),
-]
-
-# ─── Catálogo público ─────────────────────────────────────────────────────────
-
-FULL_CATALOG: list[dict] = _ALL
+# ─── Construcción desde IndicatorRegistry en runtime ─────────────────────────
 
 
-# ─── Helpers públicos ─────────────────────────────────────────────────────────
-
-
-def build_allowed_catalog(
+def build_allowed_catalog_from_registry(
+    registry: "IndicatorRegistry",
     modules: list[str],
     backtest_mode: str = "precise",
 ) -> dict[str, list[dict]]:
-    """Construye el catálogo filtrado de indicadores permitidos para un run.
+    """Construye el catálogo ÚNICAMENTE desde el IndicatorRegistry en runtime.
+
+    Itera los módulos registrados, realiza warm-up de period-close para obtener
+    todos los indicadores ricos (no solo los mínimos post-init), y filtra las
+    claves que no son útiles en YAML.
+
+    IMPORTANTE: esta función requiere un registry con módulos inicializados.
+    Si el registry no tiene un módulo en `modules`, emite un ERROR y lo omite.
 
     Args:
-        modules: Lista de módulos permitidos, ej: ["orderflow", "general"]
-        backtest_mode: Modo de backtest ("fast" | "precise" | "full").
+        registry: IndicatorRegistry ya inicializado con módulos registrados.
+        modules: Módulos a incluir, ej: ["orderflow", "general"].
+        backtest_mode: Modo de backtest para filtrar disponibilidad.
 
     Returns:
-        Dict {module_name: [indicator_dict, ...]} solo con indicadores permitidos.
+        Dict {module_name: [{"name", "module", "type", "description"}, ...]}
+
+    Raises:
+        ValueError: Si registry es None (no debe llamarse sin registry).
     """
+    if registry is None:
+        raise ValueError(
+            "build_allowed_catalog_from_registry() requiere un IndicatorRegistry inicializado. "
+            "No hay fallback estático — asegúrate de pasar el registry al PromptBuilder."
+        )
+
     result: dict[str, list[dict]] = {}
-    for ind in FULL_CATALOG:
-        mod = ind["module"]
-        if mod not in modules:
+
+    for mod_name in modules:
+        # Verificar que el modo es compatible con este módulo
+        allowed_modes = _MODULE_MODES.get(mod_name, ["fast", "precise", "full"])
+        if backtest_mode not in allowed_modes:
             continue
-        if backtest_mode not in ind["backtest_modes"]:
+
+        module = registry.get_module(mod_name)
+        if module is None:
+            logger.error(
+                "build_allowed_catalog_from_registry: módulo '%s' NO está registrado en el "
+                "IndicatorRegistry. Las estrategias que usen indicadores de este módulo "
+                "serán rechazadas en validación. Registra el módulo antes de construir el catálogo.",
+                mod_name,
+            )
             continue
-        result.setdefault(mod, []).append(ind)
+
+        # Warm-up: simular cierre de período para orderflow (publica indicadores ricos)
+        if mod_name == "orderflow":
+            _warm_up_orderflow_module(module)
+
+        # Obtener metadata (tipos y descripciones) si está disponible
+        try:
+            metadata = module.get_metadata()
+        except Exception:
+            metadata = {}
+
+        # Obtener todos los indicadores del módulo
+        try:
+            all_indicators = module.get_all_indicators()
+        except Exception as exc:
+            logger.error("Error al obtener indicadores del módulo '%s': %s", mod_name, exc)
+            all_indicators = {}
+
+        # Para general: expandir dinámicamente volume/trades por TF desde metadata
+        # (get_metadata solo documenta 5m como ejemplo, pero el runtime registra todos los TFs)
+        if mod_name == "general" and metadata and not all_indicators:
+            # GeneralModule no tiene indicadores registrados sin datos live —
+            # usar metadata directamente como fuente de claves
+            entries = _build_general_from_metadata(metadata, mod_name, allowed_modes)
+            if entries:
+                result[mod_name] = entries
+            continue
+
+        entries: list[dict] = []
+        for key, ind_value in all_indicators.items():
+            value = ind_value.value if ind_value is not None else None
+
+            if _should_skip_key(key, value):
+                continue
+
+            # Tipo: desde el valor actual o desde metadata
+            type_hint = _infer_type_from_value(value)
+            meta = metadata.get(key, {})
+            if type_hint is None:
+                type_hint = meta.get("type", "str")
+
+            # Omitir si el tipo final es dict/list (no útil en YAML)
+            if type_hint in ("dict", "list"):
+                continue
+
+            description = meta.get("desc") or meta.get("description") or f"Indicador {key} del módulo {mod_name}"
+
+            entries.append({
+                "name": key,
+                "module": mod_name,
+                "type": type_hint,
+                "description": description,
+                "backtest_modes": allowed_modes,
+            })
+
+        if entries:
+            result[mod_name] = entries
+
     return result
+
+
+def _build_general_from_metadata(
+    metadata: dict[str, dict],
+    mod_name: str,
+    allowed_modes: list[str],
+) -> list[dict]:
+    """Construye entradas para el módulo general desde get_metadata().
+
+    Expande dinámicamente los patrones volume/trades a todos los TFs.
+    Filtra claves de tipo dict/list que no son útiles en YAML.
+    """
+    # Sufijos a expandir por TF para volume y trades (los que sí son útiles)
+    _VOLUME_SUFFIXES = ["", "_avg", "_zscore", "_percentile", "_unusual", "_increasing", "_regime", "_atr", "_sma_short", "_sma_long"]
+    _TRADES_SUFFIXES = ["", "_avg", "_zscore", "_percentile", "_unusual", "_increasing", "_regime", "_vol_divergence"]
+
+    # Construir set expandido de claves volume/trades para todos los TFs
+    expanded_keys: dict[str, dict] = {}
+    for tf in ALL_TIMEFRAMES:
+        for sfx in _VOLUME_SUFFIXES:
+            k = f"volume_{tf}{sfx}"
+            # Tomar metadata de la versión 5m como template
+            tmpl = metadata.get(f"volume_5m{sfx}", {})
+            desc_tmpl = tmpl.get("desc", f"Volumen {sfx.lstrip('_')} {tf}" if sfx else f"Volumen última barra {tf}")
+            type_ = tmpl.get("type", "float")
+            # Reemplazar "5m" con tf en la descripción
+            desc = desc_tmpl.replace("5m", tf)
+            expanded_keys[k] = {"type": type_, "desc": desc}
+
+        for sfx in _TRADES_SUFFIXES:
+            k = f"trades_{tf}{sfx}"
+            tmpl = metadata.get(f"trades_5m{sfx}", {})
+            desc_tmpl = tmpl.get("desc", f"Trades {sfx.lstrip('_')} {tf}" if sfx else f"Trades última barra {tf}")
+            type_ = tmpl.get("type", "int" if not sfx else "float")
+            desc = desc_tmpl.replace("5m", tf)
+            expanded_keys[k] = {"type": type_, "desc": desc}
+
+    # Merge: metadata base + expanded_keys (expanded_keys tiene prioridad para sus patrones)
+    merged = dict(metadata)
+    merged.update(expanded_keys)
+
+    entries: list[dict] = []
+    for key, meta in merged.items():
+        if _should_skip_key(key, None):
+            continue
+        type_ = meta.get("type", "str")
+        if type_ in ("dict", "list"):
+            continue
+        desc = meta.get("desc") or meta.get("description") or f"Indicador {key} del módulo {mod_name}"
+        entries.append({
+            "name": key,
+            "module": mod_name,
+            "type": type_,
+            "description": desc,
+            "backtest_modes": allowed_modes,
+        })
+
+    return entries
+
+
+# ─── Helpers públicos ─────────────────────────────────────────────────────────
 
 
 def serialize_catalog_for_prompt(
@@ -383,7 +309,7 @@ def serialize_catalog_for_prompt(
     No hay campo `timeframe`. No hay patrones. El nombre incluye el TF si lo tiene.
 
     Args:
-        catalog: Resultado de build_allowed_catalog()
+        catalog: Resultado de build_allowed_catalog_from_registry()
         max_per_module: Límite de indicadores por módulo.
 
     Returns:
@@ -413,95 +339,3 @@ def get_allowed_names_set(catalog: dict[str, list[dict]]) -> set[str]:
         for ind in indicators:
             names.add(ind["name"])
     return names
-
-
-# ─── Construcción desde IndicatorRegistry en runtime ─────────────────────────
-
-# Backtest modes disponibles por módulo
-# General y orderflow están en fast/precise/full; depth solo full.
-_MODULE_MODES: dict[str, list[str]] = {
-    "general": ["fast", "precise", "full"],
-    "orderflow": ["fast", "precise", "full"],
-    "depth": ["full"],
-}
-
-
-def build_allowed_catalog_from_registry(
-    registry: "IndicatorRegistry",
-    modules: list[str],
-    backtest_mode: str = "precise",
-) -> dict[str, list[dict]]:
-    """Construye el catálogo desde el IndicatorRegistry en runtime.
-
-    Itera los módulos registrados, lee sus indicadores actuales con
-    get_all_indicators() y filtra las claves que no son útiles en YAML.
-    Los tipos se infieren desde el valor actual o desde get_metadata() si está
-    disponible.
-
-    Args:
-        registry: IndicatorRegistry ya inicializado con módulos registrados.
-        modules: Módulos a incluir, ej: ["orderflow", "general"].
-        backtest_mode: Modo de backtest para filtrar disponibilidad.
-
-    Returns:
-        Dict {module_name: [{"name", "module", "type", "description"}, ...]}
-    """
-    result: dict[str, list[dict]] = {}
-
-    for mod_name in modules:
-        # Verificar que el modo es compatible con este módulo
-        allowed_modes = _MODULE_MODES.get(mod_name, ["fast", "precise", "full"])
-        if backtest_mode not in allowed_modes:
-            continue
-
-        module = registry.get_module(mod_name)
-        if module is None:
-            # Módulo no registrado — fallback al catálogo estático
-            static = build_allowed_catalog(modules=[mod_name], backtest_mode=backtest_mode)
-            if mod_name in static:
-                result[mod_name] = static[mod_name]
-            continue
-
-        # Obtener metadata (tipos y descripciones) si está disponible
-        try:
-            metadata = module.get_metadata()
-        except Exception:
-            metadata = {}
-
-        # Obtener todos los indicadores del módulo
-        try:
-            all_indicators = module.get_all_indicators()
-        except Exception:
-            all_indicators = {}
-
-        entries: list[dict] = []
-        for key, ind_value in all_indicators.items():
-            value = ind_value.value if ind_value is not None else None
-
-            if _should_skip_key(key, value):
-                continue
-
-            # Tipo: desde get_all_indicators() valor o desde metadata
-            type_hint = _infer_type_from_value(value)
-            meta = metadata.get(key, {})
-            if type_hint is None:
-                type_hint = meta.get("type", "str")
-
-            # Omitir si el tipo final es dict/list (no útil en YAML)
-            if type_hint in ("dict", "list"):
-                continue
-
-            description = meta.get("desc") or meta.get("description") or f"Indicador {key} del módulo {mod_name}"
-
-            entries.append({
-                "name": key,
-                "module": mod_name,
-                "type": type_hint,
-                "description": description,
-                "backtest_modes": allowed_modes,
-            })
-
-        if entries:
-            result[mod_name] = entries
-
-    return result

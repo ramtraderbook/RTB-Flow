@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 
 from backend.generator.llm_designer.models import DesignerConfig, IterationResult, IterationOutcome
 from backend.generator.llm_designer.indicator_catalog import (
-    build_allowed_catalog,
     build_allowed_catalog_from_registry,
     serialize_catalog_for_prompt,
 )
@@ -125,14 +124,24 @@ class PromptBuilder:
         modules = list(self._run.indicator_filters.get("modules", ["orderflow", "general"]))
         backtest_mode = self._run.backtest_mode
 
-        if self._indicator_registry is not None:
-            allowed = build_allowed_catalog_from_registry(
-                registry=self._indicator_registry,
-                modules=modules,
-                backtest_mode=backtest_mode,
+        if self._indicator_registry is None:
+            import logging as _logging
+            _logging.getLogger(__name__).error(
+                "PromptBuilder: indicator_registry es None. "
+                "El catálogo de indicadores NO puede construirse desde el runtime. "
+                "Pasa el IndicatorRegistry al instanciar PromptBuilder para garantizar "
+                "que el LLM solo use indicadores que realmente existen en el sistema."
             )
-        else:
-            allowed = build_allowed_catalog(modules=modules, backtest_mode=backtest_mode)
+            raise RuntimeError(
+                "PromptBuilder requiere un IndicatorRegistry inicializado. "
+                "No hay fallback estático — el catálogo se construye exclusivamente desde el runtime."
+            )
+
+        allowed = build_allowed_catalog_from_registry(
+            registry=self._indicator_registry,
+            modules=modules,
+            backtest_mode=backtest_mode,
+        )
 
         # Guardar en catalog_snapshot para persistencia/audit
         self._run.catalog_snapshot["allowed_catalog"] = {
