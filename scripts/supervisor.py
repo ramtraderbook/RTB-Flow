@@ -143,8 +143,17 @@ def _save_state(state: dict) -> None:
     """
     LOGS_DIR.mkdir(exist_ok=True)
     tmp_path = STATE_PATH.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp_path, STATE_PATH)
+    for attempt in range(3):
+        try:
+            tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(tmp_path, STATE_PATH)
+            return
+        except PermissionError as e:
+            if attempt < 2:
+                time.sleep(0.05)
+                continue
+            logging.warning(f"[_save_state] PermissionError tras 3 intentos: {e}. Skip este save.")
+            return
 
 
 def _now_iso() -> str:
@@ -802,8 +811,9 @@ def cmd_start(daemon: bool) -> None:
     state = _load_state()
     sup_pid = state.get("supervisor_pid")
     if sup_pid and _pid_alive(sup_pid) and sup_pid != os.getpid():
-        print(f"Advertencia: El supervisor ya parece estar corriendo (PID {sup_pid}).")
-        print("Usa 'stop' para detenerlo o ignora esta advertencia si es incorrecto.")
+        print(f"Error: ya hay un supervisor corriendo (PID {sup_pid}).")
+        print("Usá 'python scripts/supervisor.py stop' primero.")
+        sys.exit(1)
 
     _setup_logging()
     _run_supervisor_loop()
