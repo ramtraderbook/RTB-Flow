@@ -569,6 +569,10 @@ class ConnectionManager:
         """Envía progreso del generador de estrategias al frontend."""
         self.broadcast_fire_and_forget({"type": "generator_progress", "data": data})
 
+    def send_llm_activity(self, data: dict) -> None:
+        """Envía actividad granular del loop LLM al frontend (step-level)."""
+        self.broadcast_fire_and_forget({"type": "llm_activity", "data": data})
+
     def send_backtest_progress(self, data: dict) -> None:
         """Envía progreso del backtester al frontend."""
         self.broadcast_fire_and_forget({"type": "backtest_progress", "data": data})

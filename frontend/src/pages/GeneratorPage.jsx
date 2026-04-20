@@ -43,7 +43,10 @@ export default function GeneratorPage() {
   const loadStatus = useGeneratorStore((s) => s.loadStatus)
   const loadHistory = useGeneratorStore((s) => s.loadHistory)
   const loadLLMHistory = useGeneratorStore((s) => s.loadLLMHistory)
+  const loadLLMIterations = useGeneratorStore((s) => s.loadLLMIterations)
+  const loadLLMTop = useGeneratorStore((s) => s.loadLLMTop)
   const runType = useGeneratorStore((s) => s.runType)
+  const runId = useGeneratorStore((s) => s.runId)
 
   // Al montar: recuperar estado del run activo (si hubo reload) + cargar historial
   useEffect(() => {
@@ -51,6 +54,15 @@ export default function GeneratorPage() {
     loadHistory()
     loadLLMHistory()
   }, [loadStatus, loadHistory, loadLLMHistory])
+
+  // Tras rehydration: si hay un run LLM activo, cargar iteraciones/top
+  // Se ejecuta cuando loadStatus() termina y el store tiene runId + runType='llm'
+  useEffect(() => {
+    if (runType === 'llm' && runId) {
+      loadLLMIterations(runId)
+      loadLLMTop(runId, 5)
+    }
+  }, [runId, runType, loadLLMIterations, loadLLMTop])
 
   return (
     <div

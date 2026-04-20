@@ -15,6 +15,7 @@ import { create } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
 
 const API = '/api/generator'
+const LS_KEY = 'rtbflow_active_llm_run_id'
 
 // ── Config por defecto ────────────────────────────────────────────────────────
 
@@ -169,7 +170,9 @@ export const useGeneratorStore = create((set, get) => ({
       else if (data.run_id.startsWith('gen_')) runType = 'auto'
     }
     set({ status: data.status, progress: data, runId: data.run_id, runType })
-    if (data.status === 'completed' || data.status === 'stopped') {
+    const TERMINAL = ['completed', 'stopped', 'failed', 'error']
+    if (TERMINAL.includes(data.status)) {
+      try { localStorage.removeItem(LS_KEY) } catch (_) {}
       if (runType === 'llm') {
         get().loadLLMIterations(data.run_id)
         get().loadLLMTop(data.run_id)
@@ -308,8 +311,40 @@ export const useGeneratorStore = create((set, get) => ({
   },
 
   loadStatus: async () => {
-    // Consulta al backend si hay un run activo y restaura el estado del store.
-    // Se llama al montar la página para recuperar el estado tras un reload.
+    // 1. Recuperar candidato de localStorage
+    let lsRunId = null
+    try { lsRunId = localStorage.getItem(LS_KEY) } catch (_) {}
+
+    // 2. Consultar fuente de verdad: /api/generator/llm/runs/active
+    let backendActive = false
+    let backendRunId = null
+    try {
+      const res = await fetch(`${API}/llm/runs/active`)
+      if (res.ok) {
+        const data = await res.json()
+        backendActive = data.active === true
+        backendRunId = data.run_id || null
+      }
+    } catch (_) {}
+
+    if (backendActive && backendRunId) {
+      // Backend confirma run en progreso → restaurar estado
+      try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) {}
+      set({
+        status: 'generating',
+        runId: backendRunId,
+        runType: 'llm',
+        progress: null,
+      })
+      return
+    }
+
+    // 3. Backend dice no hay run LLM activo → limpiar localStorage
+    if (lsRunId) {
+      try { localStorage.removeItem(LS_KEY) } catch (_) {}
+    }
+
+    // 4. Fallback: consultar status general (para runs auto/manual activos)
     try {
       const res = await fetch(`${API}/status`)
       if (!res.ok) return
@@ -456,6 +491,8 @@ export const useGeneratorStore = create((set, get) => ({
           trigger_timeframes: llm.trigger_timeframes,
           context_timeframes: llm.context_timeframes,
           backtest_mode: llm.backtest_mode,
+          date_from: config.date_from,
+          date_to: config.date_to,
           max_iterations: llm.max_iterations,
           ...(llm.label ? { label: llm.label } : {}),
           initial_capital: llm.initial_capital,
@@ -487,6 +524,7 @@ export const useGeneratorStore = create((set, get) => ({
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       set({ runId: data.run_id, status: 'generating', runType: 'llm' })
+      try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) {}
       const dryLabel = llm.dry_run ? ' (dry-run)' : ''
       get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
     } catch (err) {

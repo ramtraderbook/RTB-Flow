@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
+import useStore from '../../hooks/useStore'
 import LLMSummaryBar from './LLMSummaryBar'
 import LLMTopPanel from './LLMTopPanel'
 import LLMIterationsTable from './LLMIterationsTable'
@@ -33,15 +34,205 @@ const S = {
     alignItems: 'center',
     gap: 4,
   },
+  progressSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    background: '#111827',
+    border: '1px solid #1f2937',
+    borderRadius: 6,
+    padding: '10px 12px',
+    fontFamily: 'monospace',
+    fontSize: 11,
+  },
+  barRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  barLabel: {
+    color: '#6b7280',
+    minWidth: 120,
+    flexShrink: 0,
+  },
+  barTrack: {
+    flex: 1,
+    height: 6,
+    background: '#1f2937',
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  activityRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+    color: '#9ca3af',
+    fontSize: 11,
+    fontFamily: 'monospace',
+  },
+  activityLabel: {
+    color: '#6b7280',
+    flexShrink: 0,
+  },
+  activityValue: {
+    color: '#d1d5db',
+  },
+  staleAlert: {
+    color: '#f59e0b',
+    fontSize: 11,
+    fontFamily: 'monospace',
+    marginTop: 2,
+  },
+}
+
+const STEP_LABELS = {
+  prompting: 'prompting LLM',
+  parsing: 'parsing YAML',
+  validating: 'validating',
+  backtesting: 'backtesting',
+  evaluating_fitness: 'evaluating fitness',
+  saving: 'saving',
 }
 
 const API = '/api/generator'
+const STALE_THRESHOLD_MS = 90_000
+
+// ── Spinner SVG ───────────────────────────────────────────────────────────────
+
+function Spinner() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="#34d399"
+      strokeWidth="2.5"
+      strokeLinecap="round"
+      style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }}
+    >
+      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+      <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+    </svg>
+  )
+}
+
+// ── Progress bars + activity ───────────────────────────────────────────────────
+
+function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivity }) {
+  const lastActivityTs = useRef(null)
+  const [staleSecs, setStaleSecs] = useState(null)
+
+  const targetPassed = runStatus?.target_passed ?? runStatus?.config?.target_passed ?? null
+  const maxIter = runStatus?.max_iterations ?? runStatus?.config?.max_iterations ?? null
+
+  // Track activity timestamp
+  useEffect(() => {
+    if (llmActivity) {
+      lastActivityTs.current = Date.now()
+      setStaleSecs(null)
+    }
+  }, [llmActivity])
+
+  // Stale timer — only when generating
+  useEffect(() => {
+    if (status !== 'generating' && status !== 'backtesting') {
+      setStaleSecs(null)
+      return
+    }
+    const iv = setInterval(() => {
+      if (lastActivityTs.current !== null) {
+        const elapsed = Date.now() - lastActivityTs.current
+        if (elapsed >= STALE_THRESHOLD_MS) {
+          setStaleSecs(Math.floor(elapsed / 1000))
+        } else {
+          setStaleSecs(null)
+        }
+      }
+    }, 5000)
+    return () => clearInterval(iv)
+  }, [status])
+
+  const isGenerating = status === 'generating' || status === 'backtesting'
+
+  // bar fill helpers
+  const passedPct = targetPassed != null && targetPassed > 0
+    ? Math.min(100, (passedCount / targetPassed) * 100) : 0
+  const iterPct = maxIter != null && maxIter > 0
+    ? Math.min(100, (iterCount / maxIter) * 100) : 0
+
+  const passedLabel = targetPassed != null
+    ? `${passedCount}/${targetPassed} aprobadas`
+    : `${passedCount} aprobadas`
+  const iterLabel = maxIter != null
+    ? `${iterCount}/${maxIter} iters`
+    : `${iterCount} iters`
+
+  // activity text
+  let activityText = null
+  if (llmActivity) {
+    const step = STEP_LABELS[llmActivity.step] || llmActivity.step
+    const detail = llmActivity.detail ? ` · ${llmActivity.detail}` : ''
+    activityText = `Iter ${llmActivity.iteration} · ${step}${detail}`
+  }
+
+  return (
+    <div style={S.progressSection}>
+      {/* Bar 1: Objetivo */}
+      <div style={S.barRow}>
+        <span style={S.barLabel}>Objetivo: {passedLabel}</span>
+        <div style={S.barTrack}>
+          <div style={{
+            height: '100%',
+            width: `${passedPct}%`,
+            background: '#22c55e',
+            borderRadius: 3,
+            transition: 'width 0.4s ease',
+          }} />
+        </div>
+      </div>
+
+      {/* Bar 2: Iteraciones */}
+      <div style={S.barRow}>
+        <span style={S.barLabel}>Iteraciones: {iterLabel}</span>
+        <div style={S.barTrack}>
+          <div style={{
+            height: '100%',
+            width: `${iterPct}%`,
+            background: '#3b82f6',
+            borderRadius: 3,
+            transition: 'width 0.4s ease',
+          }} />
+        </div>
+      </div>
+
+      {/* Activity line */}
+      <div style={S.activityRow}>
+        <span style={S.activityLabel}>Actividad:</span>
+        {isGenerating && <Spinner />}
+        {activityText
+          ? <span style={S.activityValue}>{activityText}</span>
+          : <span style={{ color: '#4b5563' }}>—</span>
+        }
+      </div>
+
+      {/* Stale alert */}
+      {staleSecs !== null && (
+        <div style={S.staleAlert}>
+          ⚠ Sin actividad hace {staleSecs}s
+        </div>
+      )}
+    </div>
+  )
+}
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export default function LLMResultsPanel() {
   const { runId, llmIterations, llmTopResults, loadLLMIterations, loadLLMTop } = useGeneratorStore()
   const status = useGeneratorStore((s) => s.status)
+  const llmActivity = useStore((s) => s.llmActivity)
   const [runStatus, setRunStatus] = useState(null)
   const [onlyPassed, setOnlyPassed] = useState(false)
   const [displayIterations, setDisplayIterations] = useState([])
@@ -110,6 +301,10 @@ export default function LLMResultsPanel() {
     setSelectedIteration((prev) => (prev?.id === iter.id ? null : iter))
   }
 
+  // Compute iter/passed counts from store iterations
+  const iterCount = llmIterations.length
+  const passedCount = llmIterations.filter((i) => i.outcome === 'pass').length
+
   // ── No run active ──────────────────────────────────────────────────────────
 
   if (!runId) {
@@ -125,6 +320,15 @@ export default function LLMResultsPanel() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <LLMSummaryBar runStatus={runStatus} iterations={llmIterations} />
+
+      <LLMProgressBars
+        runStatus={runStatus}
+        iterCount={iterCount}
+        passedCount={passedCount}
+        status={status}
+        llmActivity={llmActivity}
+      />
+
       <LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} />
 
       {selectedIteration && (

@@ -308,10 +308,33 @@ function LLMConfigSection() {
   const llmLoadingModels = useGeneratorStore((s) => s.llmLoadingModels)
   const loadLLMProviders = useGeneratorStore((s) => s.loadLLMProviders)
   const loadLLMModels = useGeneratorStore((s) => s.loadLLMModels)
+  const config = useGeneratorStore((s) => s.config)
+  const setConfig = useGeneratorStore((s) => s.setConfig)
+
+  // Rango de datos disponibles
+  const [dataRange, setDataRange] = useState(null)
 
   // Cargar providers al montar si no tenemos
   useEffect(() => {
     if (llmProviders.length === 0) loadLLMProviders()
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Cargar rango de datos disponibles al montar
+  useEffect(() => {
+    fetch('/api/generator/data-range')
+      .then((r) => r.json())
+      .then((d) => {
+        if (!d.min_date || !d.max_date) return
+        setDataRange(d)
+        // Resetear fechas si están fuera del rango disponible
+        const from = config.date_from
+        const to = config.date_to
+        const updates = {}
+        if (from < d.min_date || from > d.max_date) updates.date_from = d.min_date
+        if (to > d.max_date || to < d.min_date) updates.date_to = d.max_date
+        if (Object.keys(updates).length > 0) setConfig(updates)
+      })
+      .catch(() => {/* silencioso si no hay backend */})
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Cuando cambia provider, cargar sus modelos
@@ -508,6 +531,37 @@ function LLMConfigSection() {
       </div>
 
       {/* Iteraciones + Targets */}
+      <div style={S.section}>RANGO DE BACKTEST</div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>FECHA DESDE</div>
+          <input
+            type="date"
+            style={S.input}
+            value={config.date_from}
+            min={dataRange?.min_date || undefined}
+            max={dataRange?.max_date || undefined}
+            onChange={(e) => setConfig({ date_from: e.target.value })}
+          />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>FECHA HASTA</div>
+          <input
+            type="date"
+            style={S.input}
+            value={config.date_to}
+            min={dataRange?.min_date || undefined}
+            max={dataRange?.max_date || undefined}
+            onChange={(e) => setConfig({ date_to: e.target.value })}
+          />
+        </div>
+      </div>
+      {dataRange?.min_date && (
+        <div style={{ color: '#6b7280', fontSize: 10, marginBottom: 8, marginTop: -4 }}>
+          Data disponible: {dataRange.min_date} a {dataRange.max_date} ({dataRange.available_days} días)
+        </div>
+      )}
+
       <div style={S.section}>CONTROL DE RUN</div>
       <div style={S.row}>
         <div style={S.col}>

@@ -514,6 +514,10 @@ export default function useWebSocket() {
             s.updateGeneratorProgress(data)
             break
 
+          case 'llm_activity':
+            s.updateLLMActivity(data)
+            break
+
           case 'backtest_progress':
             useBacktestStore.getState().syncProgress(data)
             break

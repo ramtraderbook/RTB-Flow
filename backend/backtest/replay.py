@@ -55,6 +55,7 @@ class BacktestReplay:
         config: BacktestConfig,
         strategies_dir: str,
         db: Optional["Database"] = None,
+        data_cache: Optional[dict] = None,
     ) -> dict:
         """Ejecuta un backtest completo.
 
@@ -62,6 +63,9 @@ class BacktestReplay:
             config: Configuración del backtest.
             strategies_dir: Directorio con los archivos YAML de estrategias.
             db: Instancia de Database para persistir resultados (opcional).
+            data_cache: DataFrame precargado para evitar I/O repetido. Formato:
+                {"klines": df, "agg_trades": df, "oi_lookup": dict}.
+                Si se provee, se salta la carga de disco (sólo para modos fast/precise).
 
         Returns:
             Dict con keys: metrics, trades, equity_curve, report_dir, run_id.
@@ -171,7 +175,7 @@ class BacktestReplay:
 
         if config.mode == "fast":
             await self._replay_fast(
-                config, loader, registry, signal_engine, sim
+                config, loader, registry, signal_engine, sim, data_cache=data_cache
             )
         elif config.mode == "full":
             await self._replay_full(
@@ -179,7 +183,7 @@ class BacktestReplay:
             )
         else:
             await self._replay_precise(
-                config, loader, registry, signal_engine, sim
+                config, loader, registry, signal_engine, sim, data_cache=data_cache
             )
 
         # 6. Cerrar posición abierta al final
@@ -314,6 +318,7 @@ class BacktestReplay:
         registry: IndicatorRegistry,
         signal_engine: SignalEngine,
         sim: TradeSimulator,
+        data_cache: Optional[dict] = None,
     ) -> None:
         """Replay usando klines de 1 minuto."""
         # Inicializar módulos
@@ -322,7 +327,12 @@ class BacktestReplay:
         await general.initialize_for_backtest()
         await orderflow.initialize_for_backtest()
 
-        df = loader.load_klines_1m(config.date_from, config.date_to, config.symbol)
+        # Usar caché si está disponible (evita I/O repetido en el LLM generator loop)
+        if data_cache is not None and "klines" in data_cache:
+            df = data_cache["klines"]
+            self.logger.info("Usando klines desde caché en memoria (%d filas).", len(df))
+        else:
+            df = loader.load_klines_1m(config.date_from, config.date_to, config.symbol)
         if df.empty:
             self.logger.warning("DataFrame de klines vacío.")
             return
@@ -460,6 +470,7 @@ class BacktestReplay:
         registry: IndicatorRegistry,
         signal_engine: SignalEngine,
         sim: TradeSimulator,
+        data_cache: Optional[dict] = None,
     ) -> None:
         """Replay aggTrades vectorizado con numpy.
 
@@ -476,7 +487,12 @@ class BacktestReplay:
         await general.initialize_for_backtest()
         await orderflow.initialize_for_backtest()
 
-        df = loader.load_agg_trades(config.date_from, config.date_to, config.symbol)
+        # Usar caché si está disponible
+        if data_cache is not None and "agg_trades" in data_cache:
+            df = data_cache["agg_trades"]
+            self.logger.info("Usando aggTrades desde caché en memoria (%d filas).", len(df))
+        else:
+            df = loader.load_agg_trades(config.date_from, config.date_to, config.symbol)
         if df.empty:
             self.logger.warning("DataFrame de aggTrades vacío.")
             return
@@ -485,18 +501,23 @@ class BacktestReplay:
         self.logger.info("Procesando %d aggTrades (modo vectorizado)...", total)
 
         # Cargar OI history para inyectarlo en on_period_close (detección de squeeze)
-        oi_lookup: dict[int, float] = {}  # ts_ms (5m boundary) → sum_open_interest
-        oi_dir = os.path.join(config.data_dir, config.symbol.lower(), "oi_history")
-        if os.path.isdir(oi_dir):
-            for fname in sorted(os.listdir(oi_dir)):
-                if fname.endswith(".parquet"):
-                    try:
-                        df_oi = pd.read_parquet(os.path.join(oi_dir, fname))
-                        for row in df_oi.itertuples(index=False):
-                            oi_lookup[int(row.timestamp)] = float(row.sum_open_interest)
-                    except Exception:
-                        pass
-            self.logger.info("OI history cargado: %d puntos de datos", len(oi_lookup))
+        # Usar caché si está disponible
+        if data_cache is not None and "oi_lookup" in data_cache:
+            oi_lookup: dict[int, float] = data_cache["oi_lookup"]
+            self.logger.info("Usando oi_lookup desde caché (%d puntos).", len(oi_lookup))
+        else:
+            oi_lookup = {}
+            oi_dir = os.path.join(config.data_dir, config.symbol.lower(), "oi_history")
+            if os.path.isdir(oi_dir):
+                for fname in sorted(os.listdir(oi_dir)):
+                    if fname.endswith(".parquet"):
+                        try:
+                            df_oi = pd.read_parquet(os.path.join(oi_dir, fname))
+                            for row in df_oi.itertuples(index=False):
+                                oi_lookup[int(row.timestamp)] = float(row.sum_open_interest)
+                        except Exception:
+                            pass
+                self.logger.info("OI history cargado: %d puntos de datos", len(oi_lookup))
 
         # Convertir a arrays numpy para acceso O(1)
         ts_arr    = df["timestamp"].values.astype(np.int64)

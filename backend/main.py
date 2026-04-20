@@ -530,6 +530,11 @@ class AppState:
                     self.ws_manager_server.send_generator_progress(payload)
                 return
 
+            if message_type == "llm_activity":
+                if payload is not None:
+                    self.ws_manager_server.send_llm_activity(payload)
+                return
+
             if message_type == "backtest_progress":
                 if payload is not None:
                     self.ws_manager_server.send_backtest_progress(payload)
@@ -1202,6 +1207,7 @@ async def lifespan(app: FastAPI):
     state.generator_engine = GeneratorEngine(
         data_dir="data",
         strategies_dir=_strategies_dir,
+        indicator_registry=state.indicator_registry,
     )
     state.generator_storage = GeneratorStorage(state.db)
     await state.generator_storage.initialize()

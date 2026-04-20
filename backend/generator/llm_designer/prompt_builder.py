@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from backend.generator.llm_designer.models import DesignerConfig, IterationResult, IterationOutcome
+from backend.generator.llm_designer.indicator_catalog import (
+    build_allowed_catalog,
+    serialize_catalog_for_prompt,
+)
 from backend.generator.models import LLMRunConfig
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
 
@@ -48,6 +52,9 @@ class PromptBuilder:
         self._system_tpl = _load_template("system_prompt.txt")
         self._first_tpl = _load_template("user_prompt_first.txt")
         self._iterate_tpl = _load_template("user_prompt_iterate.txt")
+
+        # Construir catálogo permitido y persistirlo en run_config para audit
+        self._ensure_catalog_snapshot()
 
     # ── Interfaz pública ──────────────────────────────────────────────────────
 
@@ -90,6 +97,46 @@ class PromptBuilder:
         """Crea un mensaje de usuario para añadir al historial."""
         return LLMMessage(role=LLMRole.USER, content=content)
 
+    # ── Catalog management ────────────────────────────────────────────────────
+
+    def _ensure_catalog_snapshot(self) -> None:
+        """Construye el catálogo filtrado y lo persiste en run_config.catalog_snapshot.
+
+        Si catalog_snapshot ya tiene la clave 'allowed_catalog' (run reiniciado desde DB),
+        no lo reconstruye — respeta el snapshot original para consistencia de audit.
+        """
+        snap = self._run.catalog_snapshot
+        if snap.get("allowed_catalog"):
+            # Ya fue construido (run recuperado de DB o constructor previo)
+            return
+
+        modules = list(self._run.indicator_filters.get("modules", ["orderflow", "general"]))
+        backtest_mode = self._run.backtest_mode
+
+        allowed = build_allowed_catalog(modules=modules, backtest_mode=backtest_mode)
+
+        # Guardar en catalog_snapshot para persistencia/audit
+        self._run.catalog_snapshot["allowed_catalog"] = {
+            mod: [
+                {
+                    "name": ind["name"],
+                    "module": ind["module"],
+                    "tf_suffix": ind["tf_suffix"],
+                    "timeframes": ind["timeframes"],
+                    "type": ind["type"],
+                    "description": ind["description"],
+                }
+                for ind in indicators
+            ]
+            for mod, indicators in allowed.items()
+        }
+        self._run.catalog_snapshot["allowed_modules"] = modules
+        self._run.catalog_snapshot["backtest_mode"] = backtest_mode
+
+    def _get_allowed_catalog(self) -> dict[str, list[dict]]:
+        """Retorna el catálogo permitido desde el snapshot (ya construido en __init__)."""
+        return self._run.catalog_snapshot.get("allowed_catalog", {})
+
     # ── System prompt ─────────────────────────────────────────────────────────
 
     def _build_system_prompt(self) -> str:
@@ -101,6 +148,7 @@ class PromptBuilder:
     def _build_first_user_prompt(self) -> str:
         """Construye el user prompt para la primera iteración."""
         run = self._run
+        catalog_text = serialize_catalog_for_prompt(self._get_allowed_catalog())
         return self._first_tpl.format(
             direction=run.direction,
             trigger_timeframes=", ".join(run.trigger_timeframes),
@@ -110,8 +158,10 @@ class PromptBuilder:
             date_to=run.date_to,
             fitness_targets_text=self._format_fitness_targets(),
             exit_constraints_text=self._format_exit_constraints(),
-            required_indicators_text=self._format_indicators("required"),
-            optional_indicators_text=self._format_indicators("optional"),
+            allowed_catalog_text=catalog_text,
+            allowed_modules_text=", ".join(
+                self._run.catalog_snapshot.get("allowed_modules", ["orderflow", "general"])
+            ),
             sl_range_text=self._format_sl_range(),
         )
 
@@ -229,34 +279,6 @@ class PromptBuilder:
         if isinstance(sl_range, (list, tuple)) and len(sl_range) >= 2:
             return f"{sl_range[0]}% y {sl_range[1]}%"
         return "0.3% y 0.8%"
-
-    def _format_indicators(self, role: str) -> str:
-        """Formatea la lista de indicadores del catálogo (required u optional)."""
-        snapshot = self._run.catalog_snapshot
-        key = f"{role}_indicators"
-        indicators: list[dict[str, Any]] = snapshot.get(key, [])
-        if not indicators:
-            return "(catálogo no disponible — usa indicadores estándar del módulo orderflow)"
-
-        lines = []
-        # Agrupar por módulo para legibilidad
-        by_module: dict[str, list[dict]] = {}
-        for ind in indicators:
-            mod = ind.get("module", "general")
-            by_module.setdefault(mod, []).append(ind)
-
-        for mod, items in sorted(by_module.items()):
-            lines.append(f"\n**{mod}**")
-            for item in items[:25]:  # máx 25 por módulo para no saturar
-                name = item.get("name", "")
-                desc = item.get("description", "")
-                tf_suffix = item.get("tf_suffix", False)
-                tf_hint = " `_{tf}`" if tf_suffix else ""
-                lines.append(f"  - `{name}{tf_hint}` — {desc}")
-            if len(items) > 25:
-                lines.append(f"  - ... y {len(items) - 25} más")
-
-        return "\n".join(lines).strip()
 
     def _format_metrics(self, metrics: dict[str, Any]) -> str:
         """Formatea las métricas de backtest de forma compacta."""

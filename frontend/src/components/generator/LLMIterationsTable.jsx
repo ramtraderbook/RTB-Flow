@@ -181,7 +181,7 @@ export default function LLMIterationsTable({ iterations }) {
 
                   {/* OUTCOME */}
                   <td style={S.td}>
-                    <LLMOutcomeBadge outcome={iter.outcome} />
+                    <LLMOutcomeBadge outcome={iter.outcome} iter={iter} />
                   </td>
 
                   {/* NOMBRE */}

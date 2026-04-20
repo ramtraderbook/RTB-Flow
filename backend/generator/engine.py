@@ -23,7 +23,7 @@ import shutil
 import tempfile
 import time
 from datetime import datetime
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import yaml
 
@@ -41,6 +41,9 @@ from backend.generator.llm_designer.models import (
 )
 from backend.generator.models import GeneratorConfig, LLMRunConfig
 from backend.generator.storage import GeneratorStorage
+
+if TYPE_CHECKING:
+    from backend.indicators.base import IndicatorRegistry
 
 logger = logging.getLogger("generator.engine")
 
@@ -118,15 +121,18 @@ class GeneratorEngine:
         self,
         data_dir: str = "data",
         strategies_dir: str = "backend/signals/strategies",
+        indicator_registry: "IndicatorRegistry | None" = None,
     ) -> None:
         self.data_dir = data_dir
         self.strategies_dir = strategies_dir
+        self._indicator_registry = indicator_registry
         self.combinator = StrategyCombinator()
         self._stop_requested = False
         self._pause_event: asyncio.Event = asyncio.Event()
         self._pause_event.set()  # set = running (not paused)
         self._current_run: Optional[GeneratorProgress] = None
         self._progress_callbacks: list[Callable] = []
+        self._activity_callbacks: list[Callable] = []
         self._current_iterator: Optional[StrategyIterator] = None
 
     # ── Interfaz pública ──────────────────────────────────────────────────────
@@ -134,6 +140,10 @@ class GeneratorEngine:
     def register_progress_callback(self, callback: Callable) -> None:
         """Registra callback para reporting de progreso (WebSocket)."""
         self._progress_callbacks.append(callback)
+
+    def register_activity_callback(self, callback: Callable) -> None:
+        """Registra callback para actividad granular del loop LLM (step-level)."""
+        self._activity_callbacks.append(callback)
 
     def request_stop(self) -> None:
         """Solicita detener el run actual (se procesa entre backtests)."""
@@ -470,6 +480,7 @@ class GeneratorEngine:
             run_config=run_config,
             designer_config=designer_config,
             storage=storage,
+            indicator_registry=self._indicator_registry,
         )
         self._current_iterator = iterator
 
@@ -482,6 +493,12 @@ class GeneratorEngine:
                 iterator.register_iteration_callback(_on_iteration)  # type: ignore[attr-defined]
         except Exception as exc:
             logger.warning("No se pudo registrar iteration callback: %s", exc)
+
+        # 5b. Registrar puente de actividad granular iterator → engine
+        if self._activity_callbacks:
+            async def _on_activity(activity_data: dict) -> None:
+                await self._notify_activity(activity_data)
+            iterator.register_activity_callback(_on_activity)
 
         # 6. Ejecutar el loop
         try:
@@ -659,6 +676,17 @@ class GeneratorEngine:
                     cb(progress.to_dict())
             except Exception as exc:
                 logger.error("Error en progress callback: %s", exc)
+
+    async def _notify_activity(self, activity: dict) -> None:
+        """Envía actividad granular del loop LLM a todos los activity callbacks."""
+        for cb in self._activity_callbacks:
+            try:
+                if inspect.iscoroutinefunction(cb):
+                    await cb(activity)
+                else:
+                    cb(activity)
+            except Exception as exc:
+                logger.error("Error en activity callback: %s", exc)
 
 
 # ─── Funciones auxiliares ─────────────────────────────────────────────────────

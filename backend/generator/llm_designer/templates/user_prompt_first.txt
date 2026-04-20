@@ -7,6 +7,7 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 - **Timeframes de contexto**: {context_timeframes}
 - **Modo de backtest**: {backtest_mode}
 - **Período de evaluación**: {date_from} → {date_to}
+- **Módulos permitidos**: {allowed_modules_text}
 
 ## Objetivos de fitness (deben cumplirse TODOS)
 
@@ -16,29 +17,44 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 
 {exit_constraints_text}
 
-## Indicadores disponibles
+## ALLOWED INDICATORS — SOLO USA ESTOS, cualquier otro será rechazado
 
-### Indicadores REQUERIDOS (elige al menos 1 para required_conditions)
-{required_indicators_text}
+Estos son los ÚNICOS indicadores válidos para este run. Están filtrados por los módulos [{allowed_modules_text}] y por el modo de backtest `{backtest_mode}`.
 
-### Indicadores OPCIONALES (elige 2-4 para optional_conditions)
-{optional_indicators_text}
+{allowed_catalog_text}
+
+## Cómo usar los indicadores
+
+Existen TRES patrones de naming. Cada indicador en la lista indica cuál aplica:
+
+**A — `suffix_tf`** (TF al final): `indicator: nombre_base` + `timeframe: "5m"`
+  - Ejemplo: `indicator: delta` + `timeframe: "5m"` → resuelve a `delta_5m`
+  - Ejemplo: `indicator: cvd_direction` + `timeframe: "15m"` → resuelve a `cvd_direction_15m`
+
+**B — `mid_tf`** (TF en el MEDIO): escribir el nombre COMPLETO en `indicator`, SIN campo `timeframe`
+  - Aplica a: `volume_*` y `trades_*`
+  - Ejemplo: `indicator: volume_5m_regime` SIN timeframe
+  - Ejemplo: `indicator: trades_15m_vol_divergence` SIN timeframe
+  - ⚠️ NUNCA escribir `indicator: volume_regime` + `timeframe: 5m` — ese nombre NO EXISTE
+
+**C — `exact`**: nombre fijo, SIN campo `timeframe` (el TF puede estar incrustado en el nombre)
+  - Ejemplo: `indicator: oi_trend_1h` SIN timeframe
+  - Ejemplo: `indicator: price_high_daily_breakout` SIN timeframe
+  - ⚠️ NUNCA agregar `timeframe` a estos indicadores
+
+Nunca uses un nombre que no aparezca en la lista ALLOWED INDICATORS de arriba.
+Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 
 ## Instrucciones
 
-1. Diseña una estrategia {direction} que explote señales de Order Flow en timeframes cortos.
-2. Usa al menos 2 indicadores de `required_conditions` que estén altamente correlacionados con el movimiento de precio en {trigger_timeframes}.
-3. Agrega 3-5 opciones en `optional_conditions` con `min_required: 2` para aumentar la confianza sin sobrefiltrar.
-4. El SL debe estar entre {sl_range_text}. Elige el valor más apropiado según la volatilidad esperada.
-5. Usa `context_invalidation: true` en el exit_config para cerrar si el contexto macro se invalida.
+1. Diseña una estrategia {direction} que explote señales de Order Flow en timeframes cortos ({trigger_timeframes}).
+2. Usa 2-3 indicadores en `required_conditions` (AND lógico) — deben ser señales core de alta confianza.
+3. Agrega 3-5 opciones en `optional_conditions` con `min_required: 2` para aumentar confianza sin sobrefiltrar.
+4. El SL debe estar entre {sl_range_text} dentro de `exit_config.stop_loss`.
+5. Usa `context_invalidation: true` en el exit_config.
 6. NO incluyas `position_size` — se inyecta automáticamente.
+7. `stop_loss` VA DENTRO de `exit_config`, nunca como campo top-level.
 
 Genera el YAML ahora:
 
----
-
-IMPORTANTE: respondé EXCLUSIVAMENTE con YAML válido.
-- Empezá con `---` en la primera línea
-- NO escribas prosa, explicaciones ni comentarios antes del YAML
-- NO agregues texto después del YAML
-- Si no podés producir YAML válido, respondé SOLO con `---` y nada más
+Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.

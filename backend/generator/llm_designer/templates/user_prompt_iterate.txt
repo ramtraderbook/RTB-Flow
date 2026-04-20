@@ -20,8 +20,6 @@
 
 ---
 
-IMPORTANTE: respondé EXCLUSIVAMENTE con YAML válido.
-- Empezá con `---` en la primera línea
-- NO escribas prosa, explicaciones ni comentarios antes del YAML
-- NO agregues texto después del YAML
-- Si no podés producir YAML válido, respondé SOLO con `---` y nada más
+**Recuerda**: solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial. No inventes nombres. No uses módulos no listados. `stop_loss` siempre dentro de `exit_config`, nunca a nivel top-level. `exit_config` debe contener al menos uno de: `sl_pct`, `sl_range`, `sl_atr_multiple`.
+
+Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.

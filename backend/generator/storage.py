@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS llm_iterations (
     exit_reasons_json TEXT,
     fitness_breakdown_json TEXT,
     created_at TEXT NOT NULL,
+    outcome TEXT,
     UNIQUE(run_id, iteration)
 );
 """
@@ -192,6 +193,9 @@ class GeneratorStorage:
             current_version = 1
         if current_version < 2:
             await self._migrate_to_v2(conn)
+            current_version = 2
+        if current_version < 3:
+            await self._migrate_to_v3(conn)
 
         await conn.commit()
         logger.info(
@@ -235,6 +239,14 @@ class GeneratorStorage:
             if name not in strategy_columns:
                 await conn.execute(f"ALTER TABLE generator_strategies ADD COLUMN {name} {ddl};")
 
+        await conn.execute(f"PRAGMA user_version = 2;")
+
+    async def _migrate_to_v3(self, conn: Any) -> None:
+        """Migración v2->v3: columna outcome en llm_iterations."""
+        logger.info("GeneratorStorage: aplicando migracion v2->v3")
+        iter_cols = await self._get_table_columns(conn, "llm_iterations")
+        if "outcome" not in iter_cols:
+            await conn.execute("ALTER TABLE llm_iterations ADD COLUMN outcome TEXT;")
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     async def save_run(self, result: "GeneratorResult") -> int:
@@ -436,6 +448,8 @@ class GeneratorStorage:
         metrics = backtest_result.get("metrics") or {}
         equity_curve = backtest_result.get("equity_curve") or []
         trades = backtest_result.get("trades") or []
+        # outcome viene explícito desde iterator._persist_iteration via backtest_result
+        outcome = backtest_result.get("outcome")
 
         # NOTA: No usar BEGIN IMMEDIATE con aiosqlite — el primer INSERT abre
         # la transacción implícitamente. BEGIN IMMEDIATE causaría "cannot start
@@ -502,8 +516,8 @@ class GeneratorStorage:
                     elapsed_seconds, passes_filters, filter_failures,
                     fitness_score, profit_factor, win_rate, max_drawdown_pct,
                     total_trades, net_profit, exit_reasons_json,
-                    fitness_breakdown_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fitness_breakdown_json, created_at, outcome
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -523,6 +537,7 @@ class GeneratorStorage:
                     json.dumps(backtest_result.get("exit_breakdown") or metrics.get("by_exit_reason") or {}, default=str),
                     json.dumps(fitness_result, default=str),
                     now_iso,
+                    outcome,
                 ),
             )
 
@@ -705,7 +720,7 @@ class GeneratorStorage:
                    elapsed_seconds, passes_filters, filter_failures,
                    fitness_score, profit_factor, win_rate, max_drawdown_pct,
                    total_trades, net_profit, exit_reasons_json,
-                   fitness_breakdown_json, created_at
+                   fitness_breakdown_json, created_at, outcome
             FROM llm_iterations
             {where}
             ORDER BY iteration ASC

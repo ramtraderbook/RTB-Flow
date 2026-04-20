@@ -188,6 +188,10 @@ const useStore = create((set) => ({
   generatorProgress: null,
   updateGeneratorProgress: (data) => set({ generatorProgress: data }),
 
+  // LLM activity (step-level granular events)
+  llmActivity: null,
+  updateLLMActivity: (data) => set({ llmActivity: data }),
+
   // loadSnapshot recibe datos ya normalizados desde useWebSocket.js
   loadSnapshot: (data) => {
     const now = Date.now()

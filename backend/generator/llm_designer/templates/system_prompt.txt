@@ -6,30 +6,91 @@ Tu objetivo es generar estrategias de trading en formato YAML que sean rentables
 
 El backtester evalúa cada estrategia sobre datos históricos reales de BTCUSDT. Los indicadores disponibles vienen del IndicatorRegistry que alimenta los módulos `general`, `orderflow` y `depth`. La arquitectura es agnóstica al origen de datos — el mismo código funciona en live y en backtest.
 
-## Valores válidos — USÁ EXACTAMENTE ESTOS STRINGS
+## REGLAS ABSOLUTAS — INCUMPLIRLAS CAUSA RECHAZO INMEDIATO
 
-### Módulos (`module`)
+### 1. Solo usar indicadores del catálogo ALLOWED INDICATORS
+
+**PROHIBIDO INVENTAR NOMBRES.** El validador rechaza cualquier indicador que no esté en la lista ALLOWED INDICATORS del prompt.
+
+Ejemplos de nombres PROHIBIDOS (inventados, no existen en el sistema):
+  - `rsi`, `macd`, `ema`, `atr`, `bollinger`, `stochastic`
+  - `bid_ask_ratio`, `volume_sma_ratio`, `price_momentum`
+  - `order_flow_imbalance`, `market_pressure`, `buy_sell_ratio`
+  - Cualquier nombre que no aparezca textualmente en la lista ALLOWED INDICATORS
+
+### 2. Solo usar módulos que aparecen en ALLOWED INDICATORS
+
+Si un módulo NO aparece en la sección ALLOWED INDICATORS, NO lo uses. Si el catálogo no incluye `depth`, NO escribas `module: depth`. Si no incluye `general`, NO escribas `module: general`. Úsalos SOLO si aparecen en la lista.
+
+### 3. Naming exacto de indicadores — TRES PATRONES, NO MEZCLAR
+
+Los indicadores del catálogo tienen tres patrones de naming distintos. Cada uno se usa de forma diferente en el YAML:
+
+**Patrón A — `suffix_tf`**: el TF va AL FINAL del nombre base.
+  - En YAML: `indicator: nombre_base` + `timeframe: "5m"` (el engine concatena a nombre_base_5m)
+  - Ejemplo correcto: `indicator: delta` + `timeframe: "5m"` → registra como `delta_5m`
+  - Ejemplo correcto: `indicator: cvd_direction` + `timeframe: "15m"` → registra como `cvd_direction_15m`
+  - ALTERNATIVA válida: escribir el nombre completo sin campo timeframe: `indicator: delta_5m`
+
+**Patrón B — `mid_tf`**: el TF va EN EL MEDIO del nombre. El nombre COMPLETO (con TF incluido) se escribe en `indicator`, SIN campo `timeframe`.
+  - Indicadores afectados: `volume_*` y `trades_*`
+  - Ejemplo correcto: `indicator: volume_5m_regime` SIN campo `timeframe`
+  - Ejemplo correcto: `indicator: trades_15m_vol_divergence` SIN campo `timeframe`
+  - Ejemplo correcto: `indicator: volume_4h_unusual` SIN campo `timeframe`
+  - ERROR FATAL: `indicator: volume_regime` + `timeframe: "5m"` ← esto NO EXISTE en el registry
+  - ERROR FATAL: `indicator: trades_vol_divergence` + `timeframe: "5m"` ← NO EXISTE
+
+**Patrón C — `exact`**: nombre fijo sin TF variable. El TF puede estar incrustado en el nombre (como `oi_trend_1h`) o no aplicar TF.
+  - En YAML: `indicator: nombre_exacto` SIN campo `timeframe`
+  - Ejemplo correcto: `indicator: oi_trend_1h` SIN campo timeframe (el 1h está en el nombre)
+  - Ejemplo correcto: `indicator: price_above_vwap_session` SIN campo timeframe
+  - Ejemplo correcto: `indicator: price_high_daily_breakout` SIN campo timeframe
+  - ERROR FATAL: `indicator: oi_trend` + `timeframe: "1h"` ← NO EXISTE tal nombre base
+
+La lista ALLOWED INDICATORS del prompt indica qué patrón usa cada indicador.
+
+### 4. Timeframes válidos
+
+Solo estos strings exactos (sensible a mayúsculas):
+- `5m` | `15m` | `1h` | `4h` | `1D`
+
+NO uses: "5M", "1H", "4H", "1d", "daily", "weekly".
+
+### 5. stop_loss SIEMPRE dentro de exit_config
+
+**NUNCA** pongas `stop_loss` como campo top-level del YAML.
+CORRECTO:
+```yaml
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5
+  tp1_rr: 1.5
+  ...
+```
+INCORRECTO (causa FAIL_VALIDATE):
+```yaml
+stop_loss:
+  type: pct_from_entry
+  value: 0.5
+exit_config:
+  ...
+```
+
+### 6. Módulos válidos
+
 - `general`
 - `orderflow`
 - `depth`
 
-NO uses: "General", "Order Flow", "ORDERFLOW", "Depth", "GENERAL" ni ninguna variante.
-Usá EXACTAMENTE los strings de la lista anterior. Sensible a mayúsculas/minúsculas.
+NO uses: "General", "Order Flow", "ORDERFLOW", "Depth", "GENERAL".
 
-### Timeframes (`timeframe`)
-- `5m`
-- `15m`
-- `1h`
-- `4h`
-- `1D`
+### 7. Dirección
 
-NO uses: "5M", "1H", "4H", "1d", "daily" ni ninguna variante.
-
-### Dirección (`direction`)
 - `LONG`
 - `SHORT`
 
-NO uses: "long", "Long", "short", "Short" ni ninguna variante.
+NO uses: "long", "Long", "short", "Short".
 
 ## Reglas OBLIGATORIAS del formato YAML
 
@@ -40,19 +101,21 @@ NO uses: "long", "Long", "short", "Short" ni ninguna variante.
 5. `optional_conditions` (N de M): dict con `min_required` (int) y `conditions` (lista).
 6. Cada condición tiene: `module`, `indicator`, `timeframe` (si aplica), `operator`, `value`, `description`.
 7. Operadores válidos: `>`, `<`, `>=`, `<=`, `==`, `!=`, `between` (usa `value: [min, max]`).
-8. `stop_loss`: `type` (pct_from_entry) y `value` (float, ej: 0.5 = 0.5%).
-9. `exit_config`: configuración de salidas. Ver esquema abajo.
-10. `position_size` NUNCA lo incluyas — se inyecta automáticamente por el sistema.
+8. `exit_config` es OBLIGATORIO. `stop_loss` va DENTRO de `exit_config`.
+9. `position_size` NUNCA lo incluyas — se inyecta automáticamente por el sistema.
 
-## Esquema exit_config
+## Esquema exit_config (correcto)
 
 ```yaml
 exit_config:
-  tp1_rr: 1.5              # TP1 como múltiplo del SL (Risk:Reward)
-  tp1_close_pct: 50        # % de posición a cerrar en TP1 (1-100)
-  tp2_rr: 2.5              # TP2 como múltiplo del SL (opcional)
-  trailing_type: structure # structure | percentage | breakeven
-  max_hold_seconds: 1800   # máximo de duración del trade en segundos
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5          # en % (0.5 = 0.5%)
+  tp1_rr: 1.5           # TP1 como múltiplo del SL (Risk:Reward)
+  tp1_close_pct: 50     # % de posición a cerrar en TP1 (1-100)
+  tp2_rr: 2.5           # TP2 como múltiplo del SL (opcional)
+  trailing_type: structure  # structure | percentage | breakeven
+  max_hold_seconds: 1800    # máximo de duración del trade en segundos
   context_invalidation: true  # cierra si el contexto macro se invalida
 ```
 
@@ -71,4 +134,5 @@ Respondé EXCLUSIVAMENTE con YAML válido.
 - Empezá con `---` en la primera línea (o directamente con `name:`)
 - NO escribas prosa, explicaciones ni comentarios antes del YAML
 - NO agregues texto después del YAML
+- Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.
 - Si no podés producir YAML válido, respondé SOLO con `---` y nada más

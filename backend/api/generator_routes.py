@@ -435,6 +435,7 @@ async def _run_llm_in_background(run_config, designer_config, run_id: str) -> No
         _current_task = None
         if engine:
             engine._progress_callbacks.clear()
+            engine._activity_callbacks.clear()
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -861,8 +862,18 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             except Exception:
                 pass
 
+    # Registrar WS activity callback (llm_activity step-level)
+    def _ws_activity_callback(activity_data: dict) -> None:
+        if _ws_manager:
+            try:
+                _ws_manager.send_llm_activity(activity_data)
+            except Exception:
+                pass
+
     engine._progress_callbacks.clear()
+    engine._activity_callbacks.clear()
     engine.register_progress_callback(_ws_progress_callback)
+    engine.register_activity_callback(_ws_activity_callback)
 
     # Iniciar en background
     _current_run_id = run_id
@@ -962,11 +973,79 @@ async def llm_run_top(
     return await storage.get_top_strategies(run_id, limit=limit)
 
 
+@router.get("/llm/runs/active")
+async def get_active_llm_run() -> dict:
+    """Retorna el run LLM actualmente en ejecución (si existe).
+
+    Fuente de verdad para rehydration del frontend tras F5 o cambio de tab.
+    Solo retorna active=true cuando:
+      - _current_run_id no es None
+      - el run_id empieza con 'llm_' (es run_type='llm')
+      - el status en DB es efectivamente in_progress (o hay task viva en memoria)
+
+    Response: { active: bool, run_id: str | null, status: str | null }
+    """
+    # Sin run en memoria → idle seguro
+    if _current_run_id is None or not _current_run_id.startswith("llm_"):
+        return {"active": False, "run_id": None, "status": None}
+
+    # Verificar que la task de background sigue viva
+    task_alive = _current_task is not None and not _current_task.done()
+    if not task_alive:
+        return {"active": False, "run_id": None, "status": None}
+
+    # Confirmar en DB que el status es in_progress
+    if _storage is not None:
+        try:
+            run_config = await _storage.get_llm_run_config(_current_run_id)
+            db_status = getattr(run_config, "status", "in_progress")
+            if db_status not in ("in_progress", "running"):
+                return {"active": False, "run_id": _current_run_id, "status": db_status}
+        except Exception:
+            pass  # Si no hay dato en DB aún, confiar en la task viva
+
+    return {"active": True, "run_id": _current_run_id, "status": "in_progress"}
+
+
 @router.get("/llm/runs")
 async def list_llm_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     """Lista los últimos N runs LLM (run_type='llm')."""
     storage = _get_storage()
     return await storage.list_runs_by_type(run_type="llm", limit=limit)
+
+
+@router.get("/data-range")
+async def get_data_range() -> dict:
+    """Inspecciona data/btcusdt/aggTrades/ y retorna el rango de fechas disponible.
+
+    Busca archivos con nombre YYYY-MM-DD.parquet o YYYY-MM-DD.csv.
+    No requiere leer el contenido de los archivos — solo inspecciona los nombres.
+    """
+    import re
+    from pathlib import Path
+
+    agg_dir = Path("data/btcusdt/aggTrades")
+
+    if not agg_dir.exists():
+        return {"min_date": None, "max_date": None, "available_days": 0}
+
+    date_pattern = re.compile(r"^(\d{4}-\d{2}-\d{2})\.(parquet|csv)$")
+    dates: list[str] = []
+
+    for f in agg_dir.iterdir():
+        m = date_pattern.match(f.name)
+        if m:
+            dates.append(m.group(1))
+
+    if not dates:
+        return {"min_date": None, "max_date": None, "available_days": 0}
+
+    dates.sort()
+    return {
+        "min_date": dates[0],
+        "max_date": dates[-1],
+        "available_days": len(dates),
+    }
 
 
 @router.delete("/llm/runs/{run_id}")

@@ -20,7 +20,7 @@ import shutil
 import tempfile
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
@@ -41,7 +41,10 @@ from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
 from backend.llm.factory import get_provider
-from backend.signals.strategy_validator import validate_strategy_dict
+from backend.signals.strategy_validator import validate_strategy_dict, validate_strategy_dict_strict
+
+if TYPE_CHECKING:
+    from backend.indicators.base import IndicatorRegistry, validate_strategy_dict_strict
 
 logger = logging.getLogger(__name__)
 
@@ -133,10 +136,12 @@ class StrategyIterator:
         designer_config: DesignerConfig,
         storage: GeneratorStorage,
         provider: LLMProvider | None = None,
+        indicator_registry: "IndicatorRegistry | None" = None,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
         self._storage = storage
+        self._indicator_registry = indicator_registry
 
         # Proveedor LLM
         self._provider: LLMProvider = provider or get_provider(
@@ -154,12 +159,51 @@ class StrategyIterator:
         self._stop_flag = asyncio.Event()
         self._total_cost: float = 0.0
 
+        # Callback de actividad granular (inyectado desde GeneratorEngine)
+        self._activity_callback: Callable | None = None
+
+        # Caché de datos del backtester: evita I/O repetido entre iteraciones
+        # Formato: {"klines": df, "agg_trades": df, "oi_lookup": dict}
+        # Invalidado si cambia (date_from, date_to, mode)
+        self._data_cache: dict | None = None
+        self._data_cache_key: tuple | None = None  # (date_from, date_to, mode)
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
         """Solicita detención cooperative del loop al final de la iteración en curso."""
         self._stop_flag.set()
         logger.info("[StrategyIterator] Detención solicitada externamente.")
+
+    def register_activity_callback(self, callback: Callable) -> None:
+        """Registra callback para emitir actividad granular por step (DI desde GeneratorEngine)."""
+        self._activity_callback = callback
+
+    async def _emit_activity(
+        self,
+        run_id: str,
+        iteration: int,
+        step: str,
+        detail: str = "",
+    ) -> None:
+        """Emite un evento llm_activity si hay callback registrado."""
+        if self._activity_callback is None:
+            return
+        payload = {
+            "type": "llm_activity",
+            "run_id": run_id,
+            "iteration": iteration,
+            "step": step,
+            "detail": detail,
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+        }
+        try:
+            if asyncio.iscoroutinefunction(self._activity_callback):
+                await self._activity_callback(payload)
+            else:
+                self._activity_callback(payload)
+        except Exception as exc:
+            logger.warning("[StrategyIterator] Error en activity callback: %s", exc)
 
     # ── Loop principal ────────────────────────────────────────────────────────
 
@@ -332,6 +376,102 @@ class StrategyIterator:
 
         return summary
 
+    # ── Caché de datos del backtester ─────────────────────────────────────────
+
+    def _get_or_build_data_cache(self, data_dir: str) -> dict | None:
+        """Retorna caché de datos cargado en memoria, construyéndolo si es necesario.
+
+        Evita recargar klines/aggTrades/oi desde disco en cada iteración del loop.
+        El caché es invalidado si cambian date_from, date_to o backtest_mode.
+
+        Returns:
+            dict con los datos precargados, o None si ocurre error al cargar.
+        """
+        cache_key = (self._run.date_from, self._run.date_to, self._run.backtest_mode)
+
+        # Validar si el caché actual sigue siendo válido
+        if self._data_cache is not None and self._data_cache_key == cache_key:
+            return self._data_cache
+
+        # Invalidar caché anterior si los parámetros cambiaron
+        if self._data_cache is not None:
+            logger.info(
+                "[StrategyIterator] Caché de datos invalidado: params cambiaron de %s a %s",
+                self._data_cache_key, cache_key,
+            )
+            self._data_cache = None
+
+        logger.info(
+            "[StrategyIterator] Cargando datos en caché para modo=%s rango=%s→%s ...",
+            self._run.backtest_mode, self._run.date_from, self._run.date_to,
+        )
+        t_load_start = time.time()
+
+        try:
+            from backend.backtest.data_loader import DataLoader
+            import os
+            import pandas as pd
+
+            loader = DataLoader(data_dir)
+            mode = self._run.backtest_mode
+            symbol = "btcusdt"
+            cache: dict = {}
+
+            if mode == "fast":
+                df = loader.load_klines_1m(
+                    self._run.date_from, self._run.date_to, symbol
+                )
+                cache["klines"] = df
+                logger.info(
+                    "[StrategyIterator] Caché klines cargado: %d filas (%.2fs)",
+                    len(df), time.time() - t_load_start,
+                )
+            elif mode == "precise":
+                df = loader.load_agg_trades(
+                    self._run.date_from, self._run.date_to, symbol
+                )
+                cache["agg_trades"] = df
+                logger.info(
+                    "[StrategyIterator] Caché aggTrades cargado: %d filas (%.2fs)",
+                    len(df), time.time() - t_load_start,
+                )
+                # También cachear OI history para _replay_precise
+                oi_lookup: dict[int, float] = {}
+                oi_dir = os.path.join(data_dir, symbol, "oi_history")
+                if os.path.isdir(oi_dir):
+                    for fname in sorted(os.listdir(oi_dir)):
+                        if fname.endswith(".parquet"):
+                            try:
+                                df_oi = pd.read_parquet(os.path.join(oi_dir, fname))
+                                for row in df_oi.itertuples(index=False):
+                                    oi_lookup[int(row.timestamp)] = float(row.sum_open_interest)
+                            except Exception:
+                                pass
+                cache["oi_lookup"] = oi_lookup
+            else:
+                # modo "full": no cachear (requiere depth snapshots, demasiado grande)
+                logger.info(
+                    "[StrategyIterator] Modo 'full': sin caché en memoria (datos demasiado grandes)."
+                )
+                return None
+
+            elapsed = time.time() - t_load_start
+            logger.info(
+                "[StrategyIterator] Caché de datos listo en %.2fs (modo=%s)",
+                elapsed, mode,
+            )
+            self._data_cache = cache
+            self._data_cache_key = cache_key
+            return cache
+
+        except Exception as exc:
+            logger.warning(
+                "[StrategyIterator] No se pudo construir caché de datos: %s. "
+                "El backtester cargará datos en cada iteración.",
+                exc,
+            )
+            return None
+
     # ── Ejecución de una iteración ────────────────────────────────────────────
 
     async def _run_iteration(
@@ -345,6 +485,7 @@ class StrategyIterator:
 
         result = IterationResult(iteration=iteration, outcome=IterationOutcome.FAIL_PARSE)
         t0 = time.time()
+        run_id = self._run.run_id
 
         # ── 1. Construir request para el LLM ─────────────────────────────────
         history = self._ctx_manager.get_history_for_request()
@@ -355,6 +496,9 @@ class StrategyIterator:
         )
 
         # ── 2. Llamar al LLM ─────────────────────────────────────────────────
+        await self._emit_activity(run_id, iteration, "prompting",
+                                  f"{self._cfg.provider}/{self._cfg.model or 'default'}")
+        t_llm_start = time.time()
         try:
             response = await self._provider.generate(request)
         except Exception as exc:
@@ -363,6 +507,7 @@ class StrategyIterator:
             result.latency_ms = (time.time() - t0) * 1000
             logger.error("[StrategyIterator] LLM request fallido en iter=%d: %s", iteration, exc)
             return result
+        t_llm_call = time.time() - t_llm_start
 
         result.prompt_tokens = response.usage.prompt_tokens
         result.completion_tokens = response.usage.completion_tokens
@@ -393,7 +538,10 @@ class StrategyIterator:
         self._ctx_manager.add_assistant(assistant_content)
 
         # ── 3. Parsear la respuesta ───────────────────────────────────────────
+        await self._emit_activity(run_id, iteration, "parsing", "")
+        t_parse_start = time.time()
         parse_result = self._parser.parse(response.content)
+        t_parse = time.time() - t_parse_start
         result.llm_reasoning = parse_result.reasoning
         result.yaml_raw = parse_result.yaml_raw
 
@@ -402,6 +550,11 @@ class StrategyIterator:
             result.outcome = IterationOutcome.FAIL_PARSE
             logger.warning(
                 "[StrategyIterator] FAIL_PARSE iter=%d: %s", iteration, parse_result.error
+            )
+            logger.info(
+                "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
+                "outcome=FAIL_PARSE total=%.2fs",
+                iteration, t_llm_call, t_parse, time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
             return result
@@ -422,13 +575,35 @@ class StrategyIterator:
             return result
 
         # ── 5. Validar estructura del YAML ────────────────────────────────────
+        await self._emit_activity(run_id, iteration, "validating",
+                                  result.strategy_name or "")
+        t_validate_start = time.time()
         try:
-            validate_errors = validate_strategy_dict(yaml_dict)
+            allowed_modules: list[str] = list(
+                self._run.indicator_filters.get("modules", ["general", "orderflow"])
+            )
+            if self._indicator_registry is not None:
+                validate_errors = validate_strategy_dict_strict(
+                    yaml_dict,
+                    allowed_modules=allowed_modules,
+                    indicator_registry=self._indicator_registry,
+                )
+            else:
+                validate_errors = validate_strategy_dict(yaml_dict)
             if validate_errors:
-                result.error_msg = "; ".join(validate_errors)
+                # Formatear como lista numerada para que el LLM vea cada error claramente
+                numbered = "\n".join(f"{i+1}. {e}" for i, e in enumerate(validate_errors))
+                result.error_msg = f"Previous YAML was rejected by validator:\n{numbered}"
                 result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.filter_failures = validate_errors  # exponer errores detallados
+                t_validate = time.time() - t_validate_start
                 logger.warning(
                     "[StrategyIterator] FAIL_VALIDATE iter=%d: %s", iteration, result.error_msg
+                )
+                logger.info(
+                    "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
+                    "t_validate=%.2fs outcome=FAIL_VALIDATE total=%.2fs",
+                    iteration, t_llm_call, t_parse, t_validate, time.time() - t0,
                 )
                 await self._persist_iteration(result, iteration)
                 return result
@@ -437,6 +612,7 @@ class StrategyIterator:
             result.outcome = IterationOutcome.FAIL_VALIDATE
             await self._persist_iteration(result, iteration)
             return result
+        t_validate = time.time() - t_validate_start
 
         # ── 6/7/8. Compute pesado en thread (yaml.dump + backtest + fitness) ──
         # Se empaca en una función sync que corre en asyncio.to_thread para
@@ -444,8 +620,22 @@ class StrategyIterator:
         # El yaml.dump y el fitness eval (numpy sobre N trades + equity curve)
         # eran responsables de los warnings residuales de 500-600ms.
         period_days = _calc_period_days(self._run.date_from, self._run.date_to)
+        await self._emit_activity(
+            run_id, iteration, "backtesting",
+            f"{self._run.date_from} → {self._run.date_to}",
+        )
 
-        def _compute_heavy_sync() -> tuple[dict, list, list, str | None, str, Any]:
+        # Obtener caché de datos (carga desde disco solo en la primera iteración)
+        # Se pasa al hilo de cómputo como referencia de solo lectura.
+        data_cache_ref = self._get_or_build_data_cache(data_dir)
+
+        # Timestamp de inicio del bloque de cómputo pesado (fuera del thread)
+        t_heavy_start = time.time()
+
+        def _compute_heavy_sync() -> tuple[dict, list, list, str | None, str, Any, dict]:
+            """Retorna (metrics, equity, trades, error, yaml_content, fitness, timings)."""
+            _timings: dict = {}
+
             yaml_dict_local = _apply_position_size_override(yaml_dict, self._run)
             yaml_content_local = yaml.dump(
                 yaml_dict_local,
@@ -493,12 +683,16 @@ class StrategyIterator:
                     save_trades=False,
                     save_equity_curve=False,
                     verbose=False,
+                    # indicator_update_interval es sobreescrito por BacktestReplay.run()
+                    # según el modo (60s para fast, 5s para precise/full). El valor
+                    # por defecto de BacktestConfig (5) es irrelevante aquí.
                     indicator_update_interval=5,
                     max_trades=0,
                     symbol="btcusdt",
                     data_dir=data_dir,
                 )
                 replay = BacktestReplay()
+                _t_bt_load = time.time()
                 try:
                     # asyncio.run() no puede usarse dentro de asyncio.to_thread() porque
                     # el thread worker puede ya tener un event loop activo en algunas
@@ -507,21 +701,24 @@ class StrategyIterator:
                     _loop = asyncio.new_event_loop()
                     try:
                         bt_result = _loop.run_until_complete(
-                            replay.run(bt_config, strategies_dir=tmpdir)
+                            replay.run(bt_config, strategies_dir=tmpdir, data_cache=data_cache_ref)
                         )
                     finally:
                         _loop.close()
+                    _timings["t_backtest_run"] = time.time() - _t_bt_load
                     metrics_l = bt_result.get("metrics", {})
                     equity_l = bt_result.get("equity_curve", [])
                     trades_l = bt_result.get("trades", [])
                 except Exception as exc:
+                    _timings["t_backtest_run"] = time.time() - _t_bt_load
                     err_l = str(exc)
             finally:
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
             if err_l:
-                return metrics_l, equity_l, trades_l, err_l, yaml_content_local, None
+                return metrics_l, equity_l, trades_l, err_l, yaml_content_local, None, _timings
 
+            _t_fitness = time.time()
             fitness_l = self._fitness_eval.evaluate(
                 strategy_name=result.strategy_name,
                 metrics=metrics_l,
@@ -530,11 +727,13 @@ class StrategyIterator:
                 backtest_mode=self._run.backtest_mode,
                 period_days=period_days,
             )
-            return metrics_l, equity_l, trades_l, None, yaml_content_local, fitness_l
+            _timings["t_fitness_eval"] = time.time() - _t_fitness
+            return metrics_l, equity_l, trades_l, None, yaml_content_local, fitness_l, _timings
 
-        metrics, equity_curve, trades, bt_error, yaml_content_dump, fitness_result = (
+        metrics, equity_curve, trades, bt_error, yaml_content_dump, fitness_result, heavy_timings = (
             await asyncio.to_thread(_compute_heavy_sync)
         )
+        t_backtest_total = time.time() - t_heavy_start
         result.yaml_content = yaml_content_dump
 
         if bt_error:
@@ -543,10 +742,17 @@ class StrategyIterator:
             logger.warning(
                 "[StrategyIterator] FAIL_BACKTEST iter=%d: %s", iteration, bt_error
             )
+            logger.info(
+                "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
+                "t_validate=%.2fs t_backtest_total=%.2fs outcome=FAIL_BACKTEST total=%.2fs",
+                iteration, t_llm_call, t_parse, t_validate, t_backtest_total, time.time() - t0,
+            )
             await self._persist_iteration(result, iteration)
             return result
 
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics)
+        await self._emit_activity(run_id, iteration, "evaluating_fitness",
+                                  result.strategy_name or "")
         result.fitness_score = fitness_result.fitness_score
         result.passed = fitness_result.passes_filters
         result.filter_failures = fitness_result.filter_failures
@@ -555,6 +761,9 @@ class StrategyIterator:
         )
 
         # ── 9. Persistir ──────────────────────────────────────────────────────
+        await self._emit_activity(run_id, iteration, "saving",
+                                  result.strategy_name or "")
+        t_save_start = time.time()
         await self._persist_iteration(
             result=result,
             iteration_number=iteration,
@@ -562,6 +771,24 @@ class StrategyIterator:
             equity_curve=equity_curve,
             trades=trades,
             fitness_result=fitness_result,
+        )
+        t_storage_save = time.time() - t_save_start
+
+        # ── TIMING REPORT ─────────────────────────────────────────────────────
+        t_backtest_run = heavy_timings.get("t_backtest_run", 0.0)
+        t_fitness_eval = heavy_timings.get("t_fitness_eval", 0.0)
+        logger.info(
+            "[StrategyIterator][TIMING] iter=%d "
+            "t_llm_call=%.2fs t_parse=%.2fs t_validate=%.2fs "
+            "t_backtest_run=%.2fs t_fitness_eval=%.2fs t_storage_save=%.2fs "
+            "total=%.2fs | trades=%d fitness=%.4f passed=%s",
+            iteration,
+            t_llm_call, t_parse, t_validate,
+            t_backtest_run, t_fitness_eval, t_storage_save,
+            time.time() - t0,
+            metrics.get("total_trades", 0),
+            result.fitness_score,
+            result.passed,
         )
 
         return result
