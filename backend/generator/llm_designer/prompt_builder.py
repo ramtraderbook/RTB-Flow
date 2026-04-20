@@ -11,13 +11,19 @@ import os
 from pathlib import Path
 from typing import Any
 
+from typing import TYPE_CHECKING
+
 from backend.generator.llm_designer.models import DesignerConfig, IterationResult, IterationOutcome
 from backend.generator.llm_designer.indicator_catalog import (
     build_allowed_catalog,
+    build_allowed_catalog_from_registry,
     serialize_catalog_for_prompt,
 )
 from backend.generator.models import LLMRunConfig
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
+
+if TYPE_CHECKING:
+    from backend.indicators.base import IndicatorRegistry
 
 
 # ─── Directorio de templates ──────────────────────────────────────────────────
@@ -44,9 +50,15 @@ class PromptBuilder:
         request = builder.build_request(iteration=2, history=[...], last_result=result)
     """
 
-    def __init__(self, run_config: LLMRunConfig, designer_config: DesignerConfig) -> None:
+    def __init__(
+        self,
+        run_config: LLMRunConfig,
+        designer_config: DesignerConfig,
+        indicator_registry: "IndicatorRegistry | None" = None,
+    ) -> None:
         self._run = run_config
         self._cfg = designer_config
+        self._indicator_registry = indicator_registry
 
         # Cache de templates
         self._system_tpl = _load_template("system_prompt.txt")
@@ -113,7 +125,14 @@ class PromptBuilder:
         modules = list(self._run.indicator_filters.get("modules", ["orderflow", "general"]))
         backtest_mode = self._run.backtest_mode
 
-        allowed = build_allowed_catalog(modules=modules, backtest_mode=backtest_mode)
+        if self._indicator_registry is not None:
+            allowed = build_allowed_catalog_from_registry(
+                registry=self._indicator_registry,
+                modules=modules,
+                backtest_mode=backtest_mode,
+            )
+        else:
+            allowed = build_allowed_catalog(modules=modules, backtest_mode=backtest_mode)
 
         # Guardar en catalog_snapshot para persistencia/audit
         self._run.catalog_snapshot["allowed_catalog"] = {
@@ -121,8 +140,6 @@ class PromptBuilder:
                 {
                     "name": ind["name"],
                     "module": ind["module"],
-                    "tf_suffix": ind["tf_suffix"],
-                    "timeframes": ind["timeframes"],
                     "type": ind["type"],
                     "description": ind["description"],
                 }

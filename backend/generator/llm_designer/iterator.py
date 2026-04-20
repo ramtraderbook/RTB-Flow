@@ -151,7 +151,7 @@ class StrategyIterator:
 
         # Componentes del loop
         self._parser = ResponseParser()
-        self._prompt_builder = PromptBuilder(run_config, designer_config)
+        self._prompt_builder = PromptBuilder(run_config, designer_config, indicator_registry=indicator_registry)
         self._ctx_manager = ContextManager(self._provider, designer_config)
         self._fitness_eval = FitnessEvaluator(filters=_make_fitness_filters(run_config))
 
@@ -557,6 +557,11 @@ class StrategyIterator:
                 iteration, t_llm_call, t_parse, time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
+            # Inyectar feedback de error para que la próxima iteración lo vea
+            self._ctx_manager.inject_error_feedback(
+                outcome="fail_parse",
+                errors=[parse_result.error] if parse_result.error else ["YAML parse failed"],
+            )
             return result
 
         yaml_dict = parse_result.yaml_dict
@@ -606,6 +611,11 @@ class StrategyIterator:
                     iteration, t_llm_call, t_parse, t_validate, time.time() - t0,
                 )
                 await self._persist_iteration(result, iteration)
+                # Inyectar errores detallados en el historial para la próxima iteración
+                self._ctx_manager.inject_error_feedback(
+                    outcome="fail_validate",
+                    errors=validate_errors,
+                )
                 return result
         except Exception as exc:
             result.error_msg = f"Error en validate_strategy_dict: {exc}"
@@ -748,6 +758,11 @@ class StrategyIterator:
                 iteration, t_llm_call, t_parse, t_validate, t_backtest_total, time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
+            # Inyectar error de backtest para que la próxima iteración lo vea
+            self._ctx_manager.inject_error_feedback(
+                outcome="fail_backtest",
+                errors=[bt_error],
+            )
             return result
 
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics)
