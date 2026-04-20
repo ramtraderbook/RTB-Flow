@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 import time
 from collections import deque
@@ -80,23 +79,6 @@ class IndicatorScheduler:
         # Accumulator for averaging over the timing window
         self._phase_sum_ms: dict[str, float] = {k: 0.0 for k in self._phase_max_ms}
         self._timing_window_cycles: int = 0
-
-        # ── [MODULE30-BREAKDOWN] / [MODULE32-BREAKDOWN] per-call accumulators ─
-        _BREAKDOWN_KEYS_30 = [
-            "general.process_trade_sync",
-            "general.process_mark_price_sync",
-            "general.on_period_close_sync",
-            "orderflow.process_trade_sync",
-            "orderflow.on_period_close_sync",
-        ]
-        _BREAKDOWN_KEYS_32 = [
-            "depth.process_trade_sync",
-            "depth.process_depth_sync",
-        ]
-        self._bd30_sum_ms: dict[str, float] = {k: 0.0 for k in _BREAKDOWN_KEYS_30}
-        self._bd32_sum_ms: dict[str, float] = {k: 0.0 for k in _BREAKDOWN_KEYS_32}
-        self._breakdown_window_cycles: int = 0
-        self._BREAKDOWN_LOG_INTERVAL_CYCLES = 60  # ~2 min con interval 2s
 
     def push_depth(self, depth_data: dict) -> None:
         """Almacena solo el snapshot más reciente de depth."""
@@ -281,18 +263,8 @@ class IndicatorScheduler:
     def _compute_cycle_sync(self) -> dict[str, Any]:
         """Ejecuta el ciclo completo de cómputo desacoplado del event loop."""
         with self._compute_lock:
-            @contextlib.contextmanager
-            def _timed(bucket: dict[str, float], key: str):
-                _t = time.perf_counter()
-                try:
-                    yield
-                finally:
-                    bucket[key] = bucket.get(key, 0.0) + (time.perf_counter() - _t) * 1000.0
-
             started = time.perf_counter()
             computed_at_ms = int(time.time() * 1000)
-            _bd30: dict[str, float] = {}
-            _bd32: dict[str, float] = {}
 
             depth_data, trades, mark_price, bars = self._swap_buffers()
 
@@ -300,23 +272,19 @@ class IndicatorScheduler:
             _p0 = time.perf_counter()
 
             if trades and self._depth_module and hasattr(self._depth_module, "process_trade_sync"):
-                with _timed(_bd32, "depth.process_trade_sync"):
-                    for trade in trades:
-                        self._depth_module.process_trade_sync(trade)
+                for trade in trades:
+                    self._depth_module.process_trade_sync(trade)
 
             if trades and self._orderflow_module and hasattr(self._orderflow_module, "process_trade_sync"):
-                with _timed(_bd30, "orderflow.process_trade_sync"):
-                    for trade in trades:
-                        self._orderflow_module.process_trade_sync(trade)
+                for trade in trades:
+                    self._orderflow_module.process_trade_sync(trade)
 
             if trades and self._general_module and hasattr(self._general_module, "process_trade_sync"):
-                with _timed(_bd30, "general.process_trade_sync"):
-                    for trade in trades:
-                        self._general_module.process_trade_sync(trade)
+                for trade in trades:
+                    self._general_module.process_trade_sync(trade)
 
             if mark_price and self._general_module and hasattr(self._general_module, "process_mark_price_sync"):
-                with _timed(_bd30, "general.process_mark_price_sync"):
-                    self._general_module.process_mark_price_sync(mark_price)
+                self._general_module.process_mark_price_sync(mark_price)
 
             _t_mod30 = (time.perf_counter() - _p0) * 1000.0
 
@@ -324,8 +292,7 @@ class IndicatorScheduler:
             _p1 = time.perf_counter()
 
             if depth_data and self._depth_module and hasattr(self._depth_module, "process_depth_sync"):
-                with _timed(_bd32, "depth.process_depth_sync"):
-                    self._depth_module.process_depth_sync(depth_data)
+                self._depth_module.process_depth_sync(depth_data)
 
             _t_mod32 = (time.perf_counter() - _p1) * 1000.0
 
@@ -335,11 +302,9 @@ class IndicatorScheduler:
             for timeframe, bar_data in bars:
                 period_start = float(bar_data.get("period_start", 0) or 0)
                 if self._general_module and hasattr(self._general_module, "on_period_close_sync"):
-                    with _timed(_bd30, "general.on_period_close_sync"):
-                        self._general_module.on_period_close_sync(timeframe, bar_data, period_start)
+                    self._general_module.on_period_close_sync(timeframe, bar_data, period_start)
                 if self._orderflow_module and hasattr(self._orderflow_module, "on_period_close_sync"):
-                    with _timed(_bd30, "orderflow.on_period_close_sync"):
-                        self._orderflow_module.on_period_close_sync(timeframe, bar_data, period_start)
+                    self._orderflow_module.on_period_close_sync(timeframe, bar_data, period_start)
                 if self._signal_engine and timeframe == "4h":
                     period_end_ms = period_start + 14_400_000
                     try:
@@ -412,11 +377,6 @@ class IndicatorScheduler:
                     if ms > self._phase_max_ms[ph]:
                         self._phase_max_ms[ph] = ms
                 self._timing_window_cycles += 1
-                for k, v in _bd30.items():
-                    self._bd30_sum_ms[k] = self._bd30_sum_ms.get(k, 0.0) + v
-                for k, v in _bd32.items():
-                    self._bd32_sum_ms[k] = self._bd32_sum_ms.get(k, 0.0) + v
-                self._breakdown_window_cycles += 1
 
                 if self._timing_window_cycles >= _SCHED_TIMING_LOG_INTERVAL_CYCLES:
                     n = self._timing_window_cycles
@@ -440,30 +400,6 @@ class IndicatorScheduler:
                     for ph in self._phase_sum_ms:
                         self._phase_sum_ms[ph] = 0.0
                     self._timing_window_cycles = 0
-
-                if self._breakdown_window_cycles >= self._BREAKDOWN_LOG_INTERVAL_CYCLES:
-                    n = self._breakdown_window_cycles
-                    bd30_avg = sorted(
-                        [(k, v / n) for k, v in self._bd30_sum_ms.items()],
-                        key=lambda x: x[1], reverse=True,
-                    )
-                    bd32_avg = sorted(
-                        [(k, v / n) for k, v in self._bd32_sum_ms.items()],
-                        key=lambda x: x[1], reverse=True,
-                    )
-                    logger.info(
-                        "[MODULE30-BREAKDOWN] avg/cycle: %s",
-                        " ".join(f"{k}={v:.2f}ms" for k, v in bd30_avg),
-                    )
-                    logger.info(
-                        "[MODULE32-BREAKDOWN] avg/cycle: %s",
-                        " ".join(f"{k}={v:.2f}ms" for k, v in bd32_avg),
-                    )
-                    for k in self._bd30_sum_ms:
-                        self._bd30_sum_ms[k] = 0.0
-                    for k in self._bd32_sum_ms:
-                        self._bd32_sum_ms[k] = 0.0
-                    self._breakdown_window_cycles = 0
 
                 elapsed_summary_s = completed_at_ts - self._summary_started_ts
                 if elapsed_summary_s >= SUMMARY_LOG_INTERVAL_S and self._summary_cycles:

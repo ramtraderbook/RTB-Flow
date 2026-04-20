@@ -76,11 +76,6 @@ class DepthModule(BaseIndicatorModule):
         self._m32_cycles: int = 0
         self._M32_LOG_INTERVAL = 60  # log every ~60 throttled publishes
 
-        # ── [MODULE32-SUBCALC] per-sub-calculator timing ──────────────────
-        self._d32_sum_ms: dict[str, float] = {}
-        self._d32_calls: int = 0
-        self._D32_LOG_INTERVAL_CALLS = 5000
-
     def get_metadata(self) -> dict[str, dict]:
         return {
             "dom_levels": {"type": "list", "description": "Niveles DOM agrupados por $100"},
@@ -152,53 +147,22 @@ class DepthModule(BaseIndicatorModule):
 
     def _on_book_changes(self, changes, bids: dict, asks: dict) -> None:
         """Listener del BookTracker — dispara cadena de detección."""
-        _t0 = time.perf_counter()
         mid_price = self.dom.update(bids, asks)
-        _t1 = time.perf_counter()
-        self._d32_sum_ms["dom.update"] = self._d32_sum_ms.get("dom.update", 0.0) + (_t1 - _t0) * 1000.0
         self.ob_depth.update(bids, asks, mid_price)
-        _t2 = time.perf_counter()
-        self._d32_sum_ms["ob_depth.update"] = self._d32_sum_ms.get("ob_depth.update", 0.0) + (_t2 - _t1) * 1000.0
         self.heatmap.update(bids, asks)
-        _t3 = time.perf_counter()
-        self._d32_sum_ms["heatmap.update"] = self._d32_sum_ms.get("heatmap.update", 0.0) + (_t3 - _t2) * 1000.0
         self.pulling.on_book_changes(changes, bids, asks)
-        _t4 = time.perf_counter()
-        self._d32_sum_ms["pulling.on_book_changes"] = self._d32_sum_ms.get("pulling.on_book_changes", 0.0) + (_t4 - _t3) * 1000.0
         self.stacking.on_book_changes(changes, bids, asks)
-        _t5 = time.perf_counter()
-        self._d32_sum_ms["stacking.on_book_changes"] = self._d32_sum_ms.get("stacking.on_book_changes", 0.0) + (_t5 - _t4) * 1000.0
         self.walls.on_book_changes(changes, bids, asks)
-        _t6 = time.perf_counter()
-        self._d32_sum_ms["walls.on_book_changes"] = self._d32_sum_ms.get("walls.on_book_changes", 0.0) + (_t6 - _t5) * 1000.0
         self.layering.on_book_changes(changes, bids, asks)
-        _t7 = time.perf_counter()
-        self._d32_sum_ms["layering.on_book_changes"] = self._d32_sum_ms.get("layering.on_book_changes", 0.0) + (_t7 - _t6) * 1000.0
         self.pay_movement.on_book_changes(changes, bids, asks)
-        _t8 = time.perf_counter()
-        self._d32_sum_ms["pay_movement.on_book_changes"] = self._d32_sum_ms.get("pay_movement.on_book_changes", 0.0) + (_t8 - _t7) * 1000.0
         self.absorption_passive.on_book_changes(changes, bids, asks)
-        _t9 = time.perf_counter()
-        self._d32_sum_ms["absorption_passive.on_book_changes"] = self._d32_sum_ms.get("absorption_passive.on_book_changes", 0.0) + (_t9 - _t8) * 1000.0
         self.exhaustion.update(bids, asks, mid_price)
-        _t10 = time.perf_counter()
-        self._d32_sum_ms["exhaustion.update"] = self._d32_sum_ms.get("exhaustion.update", 0.0) + (_t10 - _t9) * 1000.0
 
         # Dependientes de walls
         wall_bids, wall_asks = self.walls.get_current_walls()
         self.ltht.update(wall_bids, wall_asks, changes)
-        _t11 = time.perf_counter()
-        self._d32_sum_ms["ltht.update"] = self._d32_sum_ms.get("ltht.update", 0.0) + (_t11 - _t10) * 1000.0
         self.spoofing.update(wall_bids, wall_asks, mid_price, changes)
-        _t12 = time.perf_counter()
-        self._d32_sum_ms["spoofing.update"] = self._d32_sum_ms.get("spoofing.update", 0.0) + (_t12 - _t11) * 1000.0
         self.flipping.update(wall_bids, wall_asks, mid_price)
-        _t13 = time.perf_counter()
-        self._d32_sum_ms["flipping.update"] = self._d32_sum_ms.get("flipping.update", 0.0) + (_t13 - _t12) * 1000.0
-
-        self._d32_calls += 1
-        if self._d32_calls >= self._D32_LOG_INTERVAL_CALLS:
-            self._log_d32_subcalc_breakdown()
 
         # Emitir indicadores cada 500ms
         now = time.monotonic()
@@ -296,21 +260,6 @@ class DepthModule(BaseIndicatorModule):
         # Reset accumulators for next window
         for k in self._m32_sum_ms:
             self._m32_sum_ms[k] = 0.0
-
-    def _log_d32_subcalc_breakdown(self) -> None:
-        """Logs per-call average time for DepthModule sub-calculators."""
-        n = max(self._d32_calls, 1)
-        items = sorted(
-            [(k, v / n) for k, v in self._d32_sum_ms.items()],
-            key=lambda x: x[1], reverse=True,
-        )
-        self.logger.info(
-            "[MODULE32-SUBCALC] per_call_avg over %d book changes: %s",
-            n,
-            " ".join(f"{k}={v:.3f}ms" for k, v in items),
-        )
-        self._d32_sum_ms = {k: 0.0 for k in self._d32_sum_ms}
-        self._d32_calls = 0
 
     def _check_alerts(self) -> None:
         """Emite alertas P1 de depth."""

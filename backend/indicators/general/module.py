@@ -66,11 +66,6 @@ class GeneralModule(BaseIndicatorModule):
         self._m30_cycles: int = 0
         self._M30_LOG_INTERVAL = 60  # log every ~60 cycles
 
-        # ── [MODULE30-SUBCALC-BREAKDOWN] per-sub-calculator timing ─────────
-        self._g30_sum_ms: dict[str, float] = {}
-        self._g30_calls: int = 0
-        self._G30_LOG_INTERVAL_CALLS = 5000
-
     def set_update_callback(self, callback: Any) -> None:
         """Registra callback para notificar al frontend."""
         self._on_update = callback
@@ -383,43 +378,27 @@ class GeneralModule(BaseIndicatorModule):
         _t0 = time.perf_counter()
         ohlcv_data = self.ohlcv.update(trade)
         _t1 = time.perf_counter()
-        self._g30_sum_ms["ohlcv.update"] = self._g30_sum_ms.get("ohlcv.update", 0.0) + (_t1 - _t0) * 1000.0
 
         price_data = self.price_levels.update(trade["price"], trade["timestamp"])
-        _tp1 = time.perf_counter()
-        self._g30_sum_ms["price_levels.update"] = self._g30_sum_ms.get("price_levels.update", 0.0) + (_tp1 - _t1) * 1000.0
         breakout_data = self.price_levels.get_breakout_indicators(trade["timestamp"])
         _t2 = time.perf_counter()
-        self._g30_sum_ms["price_levels.get_breakout_indicators"] = self._g30_sum_ms.get("price_levels.get_breakout_indicators", 0.0) + (_t2 - _tp1) * 1000.0
 
         self.vwap.update_trade(trade)
         _t3 = time.perf_counter()
-        self._g30_sum_ms["vwap.update_trade"] = self._g30_sum_ms.get("vwap.update_trade", 0.0) + (_t3 - _t2) * 1000.0
 
         self.vwap_multiperiod.update_with_trade(
             trade["price"], trade["quantity"], trade.get("timestamp", 0)
         )
         _t4 = time.perf_counter()
-        self._g30_sum_ms["vwap_multiperiod.update_with_trade"] = self._g30_sum_ms.get("vwap_multiperiod.update_with_trade", 0.0) + (_t4 - _t3) * 1000.0
 
         bs_data = self.bar_stats.update_trade(trade)
         _t5 = time.perf_counter()
-        self._g30_sum_ms["bar_stats.update_trade"] = self._g30_sum_ms.get("bar_stats.update_trade", 0.0) + (_t5 - _t4) * 1000.0
 
         vp_result = self.volume_profile.update_trade(trade)
         _t6 = time.perf_counter()
-        self._g30_sum_ms["volume_profile.update_trade"] = self._g30_sum_ms.get("volume_profile.update_trade", 0.0) + (_t6 - _t5) * 1000.0
 
         self.oi.update_price(trade["price"])
-        _t7 = time.perf_counter()
-        self._g30_sum_ms["oi.update_price"] = self._g30_sum_ms.get("oi.update_price", 0.0) + (_t7 - _t6) * 1000.0
         self.net_positions.update_price(trade["price"])
-        _t8 = time.perf_counter()
-        self._g30_sum_ms["net_positions.update_price"] = self._g30_sum_ms.get("net_positions.update_price", 0.0) + (_t8 - _t7) * 1000.0
-
-        self._g30_calls += 1
-        if self._g30_calls >= self._G30_LOG_INTERVAL_CALLS:
-            self._log_g30_subcalc_breakdown()
 
         if self._db:
             self._schedule_vp_persist(vp_result)
@@ -489,21 +468,6 @@ class GeneralModule(BaseIndicatorModule):
         for k in self._m30_sum_ms:
             self._m30_sum_ms[k] = 0.0
 
-    def _log_g30_subcalc_breakdown(self) -> None:
-        """Logs per-trade average time for GeneralModule sub-calculators."""
-        n = max(self._g30_calls, 1)
-        items = sorted(
-            [(k, v / n) for k, v in self._g30_sum_ms.items()],
-            key=lambda x: x[1], reverse=True,
-        )
-        self.logger.info(
-            "[MODULE30-SUBCALC] per_trade_avg over %d trades: %s",
-            n,
-            " ".join(f"{k}={v:.3f}ms" for k, v in items),
-        )
-        self._g30_sum_ms = {k: 0.0 for k in self._g30_sum_ms}
-        self._g30_calls = 0
-
     def _schedule_vp_persist(self, vp_result: dict) -> None:
         """Lanza tasks async para persistir barras cerradas y naked VPOCs."""
         closed_bars = vp_result.get("closed_bars", [])
@@ -564,10 +528,7 @@ class GeneralModule(BaseIndicatorModule):
         self.bar_stats.update_oi(oi_current.get("oi_current", 0.0))
         # En backtest vectorizado, process_trade() no se llama → history vacío.
         # push_period_bar() construye el bar desde los datos OHLCV del periodo.
-        _tb0 = time.perf_counter()
         self.bar_stats.push_period_bar(timeframe, data)
-        _tb1 = time.perf_counter()
-        self._g30_sum_ms["bar_stats.push_period_bar"] = self._g30_sum_ms.get("bar_stats.push_period_bar", 0.0) + (_tb1 - _tb0) * 1000.0
         self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
 
         # ── Volume Analyzer: registrar barra cerrada ────────────────────
@@ -577,7 +538,6 @@ class GeneralModule(BaseIndicatorModule):
         _tva0 = time.perf_counter()
         vol_indicators = self.volume_analyzer.update_bar(timeframe, total_vol)
         _tva1 = time.perf_counter()
-        self._g30_sum_ms["volume_analyzer.update_bar"] = self._g30_sum_ms.get("volume_analyzer.update_bar", 0.0) + (_tva1 - _tva0) * 1000.0
         for name, value in vol_indicators.items():
             self._set(name, value)
 
@@ -588,7 +548,6 @@ class GeneralModule(BaseIndicatorModule):
             timeframe, trade_count, volume_percentile=vol_percentile
         )
         _tva2 = time.perf_counter()
-        self._g30_sum_ms["trade_activity.update_bar"] = self._g30_sum_ms.get("trade_activity.update_bar", 0.0) + (_tva2 - _tva1) * 1000.0
         for name, value in trade_indicators.items():
             self._set(name, value)
 
@@ -600,8 +559,6 @@ class GeneralModule(BaseIndicatorModule):
         # ── Price Level Breakout: confirmar/rechazar breakouts ──────────
         # Obtener OHLCV de la barra cerrada desde el calculator
         ohlcv_bar = self.ohlcv.on_period_close(timeframe)
-        _tpc1 = time.perf_counter()
-        self._g30_sum_ms["ohlcv.on_period_close"] = self._g30_sum_ms.get("ohlcv.on_period_close", 0.0) + (_tpc1 - _tva2) * 1000.0
         if ohlcv_bar:
             breakout_indicators = self.price_levels.on_bar_close(
                 timeframe,
@@ -610,8 +567,6 @@ class GeneralModule(BaseIndicatorModule):
                 ohlcv_bar["low"],
                 ohlcv_bar.get("timestamp", 0) or period_start,
             )
-            _tpc2 = time.perf_counter()
-            self._g30_sum_ms["price_levels.on_bar_close"] = self._g30_sum_ms.get("price_levels.on_bar_close", 0.0) + (_tpc2 - _tpc1) * 1000.0
             for name, value in breakout_indicators.items():
                 self._set(name, value)
 
