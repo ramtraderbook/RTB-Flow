@@ -569,6 +569,7 @@ function LLMConfigSection() {
           <input
             type="number" step={5} min={1}
             style={S.input}
+            title="Número máximo de estrategias que el LLM va a generar y backtestar en este run. Más alto = más tiempo y costo. Rango típico: 20–100. El run para antes si se alcanza TARGET PASADAS o se agota el budget."
             value={llm.max_iterations}
             onChange={(e) => setLLMConfig({ max_iterations: +e.target.value })}
           />
@@ -578,6 +579,7 @@ function LLMConfigSection() {
           <input
             type="number" step={1} min={1}
             style={S.input}
+            title="Cuántas estrategias deben pasar todos los fitness targets para dar el run por exitoso y detenerlo automáticamente. Más bajo = termina antes. Ejemplo: 3 significa &quot;encontrá 3 estrategias buenas y pará&quot;."
             value={llm.target_passed}
             onChange={(e) => setLLMConfig({ target_passed: +e.target.value })}
           />
@@ -587,6 +589,7 @@ function LLMConfigSection() {
           <input
             type="number" step={0.5} min={0.1}
             style={S.input}
+            title="Límite de gasto en API del LLM para este run (en USD). El run se detiene si se supera este costo estimado. Más alto = más iteraciones posibles. Ejemplo: 2.0 USD alcanza para ~40–80 iteraciones con Claude Haiku."
             value={llm.max_budget_usd}
             onChange={(e) => setLLMConfig({ max_budget_usd: +e.target.value })}
           />
@@ -598,6 +601,7 @@ function LLMConfigSection() {
           <input
             type="number" step={1} min={1}
             style={S.input}
+            title="Número máximo de fallos consecutivos (YAML inválido, backtest sin trades, error de parsing) antes de abortar el run. Evita gastar budget si el LLM está generando basura. Recomendado: 3–5."
             value={llm.max_consecutive_failures}
             onChange={(e) => setLLMConfig({ max_consecutive_failures: +e.target.value })}
           />
@@ -607,6 +611,7 @@ function LLMConfigSection() {
           <input
             type="number" step={1} min={1}
             style={S.input}
+            title="Iteraciones sin mejora del mejor fitness score antes de abortar el run por estancamiento. Más alto = más tolerante al estancamiento. Recomendado: 10–20. Poner 0 o un número alto para desactivar."
             value={llm.no_improvement_patience}
             onChange={(e) => setLLMConfig({ no_improvement_patience: +e.target.value })}
           />
@@ -619,18 +624,21 @@ function LLMConfigSection() {
         <div style={S.col}>
           <div style={S.label}>MIN PF</div>
           <input type="number" step={0.1} style={S.input}
+            title="Profit Factor mínimo aceptable: suma de ganancias / suma de pérdidas. PF &gt; 1 = rentable. PF &gt; 1.5 = bueno. PF &gt; 2 = excelente. Más alto = más estricto. Recomendado para scalping: 1.3–1.6."
             value={llm.fitness_targets.min_pf}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_pf: +e.target.value } })} />
         </div>
         <div style={S.col}>
           <div style={S.label}>MAX DD %</div>
           <input type="number" step={1} style={S.input}
+            title="Drawdown máximo permitido como porcentaje del capital. Mide la caída máxima desde un pico. Más bajo = más estricto. Recomendado: 10–20%. Un valor muy bajo puede descartar estrategias buenas por un mal período puntual."
             value={llm.fitness_targets.max_dd}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_dd: +e.target.value } })} />
         </div>
         <div style={S.col}>
           <div style={S.label}>MIN TRADES</div>
           <input type="number" step={5} style={S.input}
+            title="Número mínimo de operaciones que la estrategia debe ejecutar en el período de backtest. Evita aprobar estrategias con muy pocas muestras (no estadísticamente significativas). Recomendado: 30–100 según el rango de fechas."
             value={llm.fitness_targets.min_trades}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_trades: +e.target.value } })} />
         </div>
@@ -639,15 +647,41 @@ function LLMConfigSection() {
         <div style={S.col}>
           <div style={S.label}>MIN WR %</div>
           <input type="number" step={1} style={S.input}
+            title="Win rate mínimo: porcentaje de trades que cierran en ganancia. Más alto = más estricto. Ojo: un WR alto no implica rentabilidad si el avg loss es mucho mayor que el avg win. Recomendado: 40–55% para scalping con R:R ≥ 1.5."
             value={llm.fitness_targets.min_win_rate}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_win_rate: +e.target.value } })} />
         </div>
         <div style={S.col}>
           <div style={S.label}>MAX CONSEC</div>
           <input type="number" style={S.input}
+            title="Máximo de pérdidas consecutivas permitidas. Controla el riesgo psicológico y de drawdown en rachas malas. Más bajo = más estricto. Recomendado: 5–8. Valores muy bajos pueden descartar estrategias rentables por rachas normales."
             value={llm.fitness_targets.max_consec_loss}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_consec_loss: +e.target.value } })} />
         </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX STAG %</div>
+          <input type="number" step={5} min={0} max={100} style={S.input}
+            title="Porcentaje máximo del período de backtest donde la curva de equity está estancada (sin nuevos máximos). Evita estrategias que ganan en ráfagas pero pasan meses sin avanzar. Más bajo = más estricto. Recomendado: 20–40%."
+            value={llm.fitness_targets.max_stagnation ?? 30}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_stagnation: +e.target.value } })} />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>MIN AVG PNL $</div>
+          <input type="number" step={0.1} style={S.input}
+            title="PnL promedio mínimo por trade en USD (ganancia neta promedio por operación). Filtra estrategias que son &quot;rentables&quot; pero con ganancias tan pequeñas que no cubren slippage real ni el esfuerzo. Ej: 0.5 = cada trade debe ganar en promedio al menos $0,50. Poner 0 para desactivar."
+            value={llm.fitness_targets.min_avg_pnl ?? 0.2}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl: +e.target.value } })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MIN PAYOUT</div>
+          <input type="number" step={0.1} min={0} style={S.input}
+            title="Ratio avg_win / avg_loss mínimo. Mide cuánto gana un trade ganador en relación a cuánto pierde un trade perdedor. Payout &gt; 1 = gano más de lo que pierdo en promedio. Poner 0 para desactivar. Recomendado: 1.2–1.8 para scalping."
+            value={llm.fitness_targets.min_payout ?? 1.2}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_payout: +e.target.value } })} />
+        </div>
+        <div style={S.col} />
       </div>
 
       {/* Capital + Leverage */}

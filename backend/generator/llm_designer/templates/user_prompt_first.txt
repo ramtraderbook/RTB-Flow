@@ -23,26 +23,43 @@ Estos son los ÚNICOS indicadores válidos para este run. Están filtrados por l
 
 {allowed_catalog_text}
 
-## Cómo usar los indicadores
+## Cómo usar los indicadores — REGLA ÚNICA
 
-Existen TRES patrones de naming. Cada indicador en la lista indica cuál aplica:
+**Escribe siempre el nombre COMPLETO y EXACTO en el campo `indicator`. NUNCA uses campo `timeframe`.**
 
-**A — `suffix_tf`** (TF al final): `indicator: nombre_base` + `timeframe: "5m"`
-  - Ejemplo: `indicator: delta` + `timeframe: "5m"` → resuelve a `delta_5m`
-  - Ejemplo: `indicator: cvd_direction` + `timeframe: "15m"` → resuelve a `cvd_direction_15m`
+El nombre ya incluye el timeframe cuando aplica:
 
-**B — `mid_tf`** (TF en el MEDIO): escribir el nombre COMPLETO en `indicator`, SIN campo `timeframe`
-  - Aplica a: `volume_*` y `trades_*`
-  - Ejemplo: `indicator: volume_5m_regime` SIN timeframe
-  - Ejemplo: `indicator: trades_15m_vol_divergence` SIN timeframe
-  - ⚠️ NUNCA escribir `indicator: volume_regime` + `timeframe: 5m` — ese nombre NO EXISTE
+```yaml
+# ✅ CORRECTO — nombre exacto del catálogo
+- module: orderflow
+  indicator: delta_5m
+  operator: ">"
+  value: 0
 
-**C — `exact`**: nombre fijo, SIN campo `timeframe` (el TF puede estar incrustado en el nombre)
-  - Ejemplo: `indicator: oi_trend_1h` SIN timeframe
-  - Ejemplo: `indicator: price_high_daily_breakout` SIN timeframe
-  - ⚠️ NUNCA agregar `timeframe` a estos indicadores
+# ✅ CORRECTO — TF en el medio del nombre
+- module: general
+  indicator: volume_5m_regime
+  operator: "=="
+  value: "HIGH"
 
-Nunca uses un nombre que no aparezca en la lista ALLOWED INDICATORS de arriba.
+# ✅ CORRECTO — nombre exacto fijo (sin TF variable)
+- module: general
+  indicator: oi_trend_1h
+  operator: "=="
+  value: "rising"
+
+# ❌ INCORRECTO — nombre incompleto + timeframe separado (RECHAZADO)
+- module: orderflow
+  indicator: delta
+  timeframe: "5m"     ← NO HAGAS ESTO
+
+# ❌ INCORRECTO — nombre base sin TF (NO EXISTE en el registry)
+- module: general
+  indicator: volume_regime
+  timeframe: "5m"     ← NO HAGAS ESTO
+```
+
+Nunca uses un nombre que no aparezca textualmente en la lista ALLOWED INDICATORS de arriba.
 Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 
 ## Instrucciones
@@ -54,6 +71,7 @@ Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 5. Usa `context_invalidation: true` en el exit_config.
 6. NO incluyas `position_size` — se inyecta automáticamente.
 7. `stop_loss` VA DENTRO de `exit_config`, nunca como campo top-level.
+8. NO uses campo `timeframe` en ninguna condición — el timeframe ya está en el nombre del indicador.
 
 Genera el YAML ahora:
 

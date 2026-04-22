@@ -62,6 +62,7 @@ def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
         max_consecutive_losses=int(t.get("max_consec_loss", 15)),
         min_avg_trade_pnl=float(t.get("min_avg_pnl", 0.0)),
         max_stagnation_pct=float(t.get("max_stagnation", 30.0)),
+        min_payout_ratio=float(t.get("min_payout", 0.0)),
     )
 
 
@@ -506,6 +507,8 @@ class StrategyIterator:
             result.outcome = IterationOutcome.FAIL_PARSE
             result.latency_ms = (time.time() - t0) * 1000
             logger.error("[StrategyIterator] LLM request fallido en iter=%d: %s", iteration, exc)
+            # Persistir la falla para que quede trazabilidad en la UI aunque no haya YAML
+            await self._persist_iteration(result, iteration)
             return result
         t_llm_call = time.time() - t_llm_start
 
@@ -635,12 +638,48 @@ class StrategyIterator:
             f"{self._run.date_from} → {self._run.date_to}",
         )
 
+        # ── Persistencia temprana: crea la fila ANTES del backtest ─────────
+        # Esto permite que /iterations devuelva la iteración en curso mientras
+        # el backtest todavía está corriendo, evitando que la UI muestre vacío.
+        try:
+            await self._storage.upsert_llm_iteration_early(
+                run_id=run_id,
+                iteration_number=iteration,
+                outcome="backtesting",
+                strategy_name=result.strategy_name,
+                yaml_content=result.yaml_content,
+            )
+        except Exception as _early_exc:
+            logger.warning(
+                "[StrategyIterator] No se pudo persistir fila temprana iter=%d: %s",
+                iteration, _early_exc,
+            )
+
         # Obtener caché de datos (carga desde disco solo en la primera iteración)
         # Se pasa al hilo de cómputo como referencia de solo lectura.
         data_cache_ref = self._get_or_build_data_cache(data_dir)
 
         # Timestamp de inicio del bloque de cómputo pesado (fuera del thread)
         t_heavy_start = time.time()
+
+        # ── Heartbeat task: emite actividad periódica durante el backtest ──
+        # Previene que la UI aparezca inactiva durante backtests largos.
+        _heartbeat_stop = asyncio.Event()
+
+        async def _heartbeat_task() -> None:
+            elapsed = 0
+            while True:
+                try:
+                    await asyncio.wait_for(_heartbeat_stop.wait(), timeout=5.0)
+                    break  # evento seteado → salir
+                except asyncio.TimeoutError:
+                    elapsed += 5
+                    await self._emit_activity(
+                        run_id, iteration, "backtesting",
+                        f"en progreso ({elapsed}s) — {self._run.date_from} → {self._run.date_to}",
+                    )
+
+        _heartbeat_handle = asyncio.ensure_future(_heartbeat_task())
 
         def _compute_heavy_sync() -> tuple[dict, list, list, str | None, str, Any, dict]:
             """Retorna (metrics, equity, trades, error, yaml_content, fitness, timings)."""
@@ -743,6 +782,9 @@ class StrategyIterator:
         metrics, equity_curve, trades, bt_error, yaml_content_dump, fitness_result, heavy_timings = (
             await asyncio.to_thread(_compute_heavy_sync)
         )
+        # Detener heartbeat ahora que el backtest terminó
+        _heartbeat_stop.set()
+        _heartbeat_handle.cancel()
         t_backtest_total = time.time() - t_heavy_start
         result.yaml_content = yaml_content_dump
 
@@ -849,6 +891,10 @@ class StrategyIterator:
                 llm_provider=self._cfg.provider,
                 llm_model=self._cfg.model or "",
                 llm_reasoning=result.llm_reasoning,
+                cost_usd=result.cost_usd if result.cost_usd else None,
+                latency_ms=result.latency_ms if result.latency_ms else None,
+                tokens_in=result.prompt_tokens if result.prompt_tokens else None,
+                tokens_out=result.completion_tokens if result.completion_tokens else None,
             )
         except Exception as exc:
             # Resumen de datos intentados (truncado, sin campos sensibles)

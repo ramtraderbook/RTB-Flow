@@ -161,7 +161,7 @@ def test_valid_yaml_passes(registry_with_indicators: IndicatorRegistry) -> None:
         "required_conditions": [
             {
                 "module": "orderflow",
-                "indicator": "delta",
+                "indicator": "delta_5m",
                 "timeframe": "5m",
                 "operator": ">",
                 "value": 0,
@@ -272,6 +272,194 @@ def test_exit_config_missing_sl(registry_with_indicators: IndicatorRegistry) -> 
         indicator_registry=registry_with_indicators,
     )
     assert any("sl_pct" in e for e in errors), f"Expected SL missing error. Got: {errors}"
+
+
+# ─── Nuevos tests: exit_config.stop_loss anidado ──────────────────────────────
+
+
+def test_nested_stop_loss_passes(registry_with_indicators: IndicatorRegistry) -> None:
+    """exit_config.stop_loss: {type, value} debe pasar la validación (contrato LLM actual)."""
+    yaml_nested_sl = {
+        "name": "nested_sl_test",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "orderflow",
+                "indicator": "delta_5m",
+                "timeframe": "5m",
+                "operator": ">",
+                "value": 0,
+                "description": "delta positivo",
+            }
+        ],
+        "exit_config": {
+            "stop_loss": {
+                "type": "pct_from_entry",
+                "value": 0.5,
+            },
+            "max_hold_seconds": 1800,
+        },
+    }
+    errors = validate_strategy_dict_strict(
+        yaml_nested_sl,
+        allowed_modules=ALLOWED_MODULES,
+        indicator_registry=registry_with_indicators,
+    )
+    sl_errors = [e for e in errors if "stop_loss" in e.lower() or "sl_" in e]
+    assert not sl_errors, (
+        f"Nested stop_loss válido no debería producir errores de SL. Got:\n{chr(10).join(sl_errors)}"
+    )
+
+
+def test_nested_stop_loss_missing_type_fails(registry_with_indicators: IndicatorRegistry) -> None:
+    """exit_config.stop_loss sin 'type' debe fallar con mensaje claro."""
+    yaml_bad_nested = {
+        "name": "bad_nested_sl_no_type",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "orderflow",
+                "indicator": "delta_5m",
+                "timeframe": "5m",
+                "operator": ">",
+                "value": 0,
+                "description": "d",
+            }
+        ],
+        "exit_config": {
+            "stop_loss": {
+                "value": 0.5,
+                # falta 'type'
+            }
+        },
+    }
+    errors = validate_strategy_dict_strict(
+        yaml_bad_nested,
+        allowed_modules=ALLOWED_MODULES,
+        indicator_registry=registry_with_indicators,
+    )
+    assert any("exit_config.stop_loss.type" in e for e in errors), (
+        f"Expected error about missing stop_loss.type. Got: {errors}"
+    )
+
+
+def test_nested_stop_loss_missing_value_fails(registry_with_indicators: IndicatorRegistry) -> None:
+    """exit_config.stop_loss con type pct pero sin 'value' debe fallar."""
+    yaml_bad_nested = {
+        "name": "bad_nested_sl_no_value",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "orderflow",
+                "indicator": "delta_5m",
+                "timeframe": "5m",
+                "operator": ">",
+                "value": 0,
+                "description": "d",
+            }
+        ],
+        "exit_config": {
+            "stop_loss": {
+                "type": "pct_from_entry",
+                # falta 'value'
+            }
+        },
+    }
+    errors = validate_strategy_dict_strict(
+        yaml_bad_nested,
+        allowed_modules=ALLOWED_MODULES,
+        indicator_registry=registry_with_indicators,
+    )
+    assert any("exit_config.stop_loss.value" in e for e in errors), (
+        f"Expected error about missing stop_loss.value. Got: {errors}"
+    )
+
+
+def test_nested_stop_loss_not_a_dict_fails(registry_with_indicators: IndicatorRegistry) -> None:
+    """exit_config.stop_loss como string (no dict) no cuenta como SL válido."""
+    yaml_bad_nested = {
+        "name": "bad_nested_sl_string",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "orderflow",
+                "indicator": "delta_5m",
+                "timeframe": "5m",
+                "operator": ">",
+                "value": 0,
+                "description": "d",
+            }
+        ],
+        "exit_config": {
+            "stop_loss": "0.5",  # string, no dict — inválido
+        },
+    }
+    errors = validate_strategy_dict_strict(
+        yaml_bad_nested,
+        allowed_modules=ALLOWED_MODULES,
+        indicator_registry=registry_with_indicators,
+    )
+    # Un string no es un dict, así que has_sl_nested=False y has_sl_flat=False → debe fallar
+    assert any("sl_pct" in e or "stop_loss" in e for e in errors), (
+        f"Expected SL missing/malformed error. Got: {errors}"
+    )
+
+
+def test_llm_run_1776715323_iteration1_passes(registry_with_indicators: IndicatorRegistry) -> None:
+    """Fixture representativo de la iteración 1 del run llm_1776715323.
+
+    El run generó un YAML con exit_config.stop_loss: {type, value} —
+    este test verifica que YA NO falla la validación de SL.
+    """
+    yaml_run = {
+        "name": "momentum_delta_flow",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "orderflow",
+                "indicator": "delta_5m",
+                "timeframe": "5m",
+                "operator": ">",
+                "value": 0,
+                "description": "Delta 5m positivo",
+            },
+            {
+                "module": "general",
+                "indicator": "volume_5m_regime",
+                "timeframe": "5m",
+                "operator": "!=",
+                "value": "DEAD",
+                "description": "Volumen no muerto",
+            },
+        ],
+        "exit_config": {
+            "stop_loss": {
+                "type": "pct_from_entry",
+                "value": 0.5,
+            },
+            "max_hold_seconds": 1800,
+        },
+        "position_size": {
+            "mode": "convergence",
+            "base_pct": 1.0,
+            "max_pct": 2.5,
+        },
+    }
+    # registry no tiene volume_5m_regime, así que habrá un error de indicador no encontrado,
+    # pero el error de SL NO debe estar presente
+    errors = validate_strategy_dict_strict(
+        yaml_run,
+        allowed_modules=ALLOWED_MODULES,
+        indicator_registry=registry_with_indicators,
+    )
+    sl_errors = [
+        e for e in errors
+        if "sl_pct" in e or "sl_range" in e or "sl_atr_multiple" in e or "stop_loss" in e.lower()
+    ]
+    assert not sl_errors, (
+        f"La iteración 1 del run llm_1776715323 NO debería fallar por SL. "
+        f"Errores de SL: {sl_errors}\nTodos los errores: {errors}"
+    )
 
 
 def test_invented_indicator_name_rejected(registry_with_indicators: IndicatorRegistry) -> None:

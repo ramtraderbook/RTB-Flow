@@ -69,6 +69,46 @@ class ContextManager:
             return
         self._history.append(message)
 
+    def inject_error_feedback(
+        self,
+        outcome: str,
+        errors: list[str],
+    ) -> None:
+        """Inyecta un mensaje USER sintético con los errores de la iteración anterior.
+
+        Este mensaje se ancla al FINAL del historial para que el trim nunca lo descarte:
+        el algoritmo de trim elimina pares del medio (índice 1+2), nunca los últimos mensajes.
+
+        Args:
+            outcome:  Identificador del tipo de error ('fail_validate', 'fail_parse', 'fail_backtest').
+            errors:   Lista de strings con los errores detallados.
+        """
+        if not errors:
+            return
+
+        prefix_map = {
+            "fail_validate": "VALIDATION ERRORS from previous attempt — fix these before generating new YAML",
+            "fail_parse":    "PARSE ERROR from previous attempt — the YAML could not be parsed",
+            "fail_backtest": "BACKTEST ERROR from previous attempt — the strategy crashed during backtest",
+        }
+        prefix = prefix_map.get(outcome.lower(), f"ERROR ({outcome}) from previous attempt")
+
+        numbered = "\n".join(f"{i + 1}. {e}" for i, e in enumerate(errors))
+        content = (
+            f"{prefix}:\n"
+            f"{numbered}\n\n"
+            "Remember: use ONLY names from the ALLOWED INDICATORS list shown in the first message.\n"
+            "Do not invent new indicator names. Do not use indicator names not present in that list."
+        )
+
+        # Siempre añadir (no deduplicar con el anterior ya que es feedback de error diferente)
+        msg = LLMMessage(role=LLMRole.USER, content=content)
+        self._history.append(msg)
+        logger.info(
+            "[ContextManager] Feedback de error inyectado (outcome=%s, %d errores).",
+            outcome, len(errors),
+        )
+
     def get_history_for_request(self, system_prompt: str = "") -> list[LLMMessage]:
         """Retorna el historial trimado listo para la próxima request.
 
@@ -123,19 +163,29 @@ class ContextManager:
             self._trim_to_token_budget(budget, system_prompt)
 
     def _trim_to_max_turns(self, max_messages: int) -> None:
-        """Elimina pares del medio manteniendo el primero y los más recientes."""
+        """Elimina pares del medio manteniendo el primero y los más recientes.
+
+        Preserva siempre los últimos 2 mensajes (feedback de error anclado)
+        además del primer mensaje.
+        """
         if len(self._history) <= max_messages:
             return
 
-        # Mantener el primer mensaje (el prompt inicial) + los últimos N-1
         first = self._history[0]
+        # Preservar los últimos max_messages-1 mensajes (incluye feedback anclado al final)
         tail = self._history[-(max_messages - 1):]
         self._history = [first] + tail
 
     def _trim_to_token_budget(self, budget: int, system_prompt: str) -> None:
-        """Elimina pares del medio hasta estar dentro del presupuesto de tokens."""
-        if len(self._history) <= 2:
-            return  # Mínimo: mantener al menos 1 par
+        """Elimina pares del medio hasta estar dentro del presupuesto de tokens.
+
+        Protege siempre los últimos 2 mensajes del historial además del primero,
+        de forma que el mensaje de feedback de error inyectado al final nunca sea
+        descartado por el trim.
+        """
+        # Necesitamos al menos: primer msg + último par protegido → mínimo 3
+        if len(self._history) <= 3:
+            return
 
         max_attempts = 10
         for _ in range(max_attempts):
@@ -147,13 +197,16 @@ class ContextManager:
             if estimated <= budget:
                 break
 
-            if len(self._history) <= 2:
+            # Necesitar al menos primero + 2 últimos para seguir trimando
+            if len(self._history) <= 3:
                 break
 
-            # Eliminar par de mensajes más antiguo (después del primero)
-            # Buscar el primer par user+assistant eliminable
-            if len(self._history) >= 3:
-                # Eliminar índice 1 y 2 (segundo par, preservando el primero)
+            # Eliminar par de mensajes más antiguo (después del primero),
+            # preservando siempre los 2 últimos (feedback de error anclado).
+            if len(self._history) >= 4:
+                # self._history[0] = primer msg (anclado)
+                # self._history[1], [2] = par candidato a eliminar
+                # self._history[-2], [-1] = par más reciente (protegido)
                 self._history = [self._history[0]] + self._history[3:]
 
     def _get_context_window(self) -> int:

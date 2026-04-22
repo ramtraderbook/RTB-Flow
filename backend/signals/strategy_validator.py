@@ -265,12 +265,39 @@ def validate_strategy_dict_strict(
     # ── 2. Verificar exit_config tiene al menos un campo de SL ───────────────
     exit_cfg = yaml_dict.get("exit_config")
     if isinstance(exit_cfg, dict):
-        sl_keys = {"sl_pct", "sl_range", "sl_atr_multiple"}
-        has_sl = bool(sl_keys & set(exit_cfg.keys()))
-        if not has_sl:
+        # Forma plana (legado): sl_pct | sl_range | sl_atr_multiple
+        sl_keys_flat = {"sl_pct", "sl_range", "sl_atr_multiple"}
+        has_sl_flat = bool(sl_keys_flat & set(exit_cfg.keys()))
+
+        # Forma anidada (contrato actual del prompt LLM):
+        #   stop_loss: { type: "pct_from_entry", value: 0.5 }
+        stop_loss_nested = exit_cfg.get("stop_loss")
+        has_sl_nested = isinstance(stop_loss_nested, dict)
+
+        if not has_sl_flat and not has_sl_nested:
             errors.append(
-                "exit_config: debe contener al menos uno de: sl_pct, sl_range, sl_atr_multiple"
+                "exit_config: debe contener al menos uno de: sl_pct, sl_range, "
+                "sl_atr_multiple — o un bloque stop_loss: {type, value}"
             )
+
+        # Validar estructura del bloque nested si está presente
+        if has_sl_nested:
+            if "type" not in stop_loss_nested:
+                errors.append(
+                    "exit_config.stop_loss.type: requerido"
+                )
+            sl_type = stop_loss_nested.get("type", "")
+            # Para tipos basados en porcentaje o rango se requiere 'value'
+            PCT_TYPES = {"pct_from_entry", "pct", "atr_multiple", "range"}
+            if sl_type in PCT_TYPES and "value" not in stop_loss_nested:
+                errors.append(
+                    f"exit_config.stop_loss.value: requerido para type='{sl_type}'"
+                )
+            elif "value" not in stop_loss_nested and stop_loss_nested.get("type"):
+                # Para cualquier type desconocido, value sigue siendo requerido
+                errors.append(
+                    "exit_config.stop_loss.value: requerido"
+                )
 
         # ── 3. Verificar take_profit bien estructurado ────────────────────────
         tp = exit_cfg.get("take_profit")
@@ -356,58 +383,24 @@ def _indicator_exists_in_module(
 ) -> bool:
     """Verifica si un indicador existe en el módulo del registry.
 
-    Maneja tres patrones de naming del catálogo:
+    REGLA ÚNICA: el nombre en `indicator` debe ser EXACTO tal como aparece
+    en el registry. No hay resolución de sufijos, no hay patrones mid_tf.
 
-    a) Nombre exacto en YAML sin timeframe:
-       indicator='oi_trend_1h' → busca 'oi_trend_1h' directamente.
+    Si el campo `timeframe` está presente en el YAML junto a un nombre que ya
+    tiene el TF embebido (ej: `indicator: delta_5m` + `timeframe: 5m`), se
+    busca el nombre tal cual — el timeframe se ignora para la resolución.
 
-    b) Nombre base + timeframe (suffix_tf):
-       indicator='delta' + timeframe='5m' → busca 'delta_5m'
-       indicator='delta_5m' sin timeframe → busca 'delta_5m'
-
-    c) Nombre con TF en el medio (mid_tf) — escrito completo en el YAML sin campo timeframe:
-       indicator='volume_5m_regime' → no hay timeframe, se busca tal cual.
-       El validator valida este caso vía búsqueda directa (caso a).
-       Si la búsqueda directa falla pero hay un timeframe incluido en el nombre,
-       intentamos regex contra las claves del registry para confirmar el patrón.
+    El único caso en que se rechaza: el módulo tiene indicadores Y el nombre
+    exacto no existe. Si el módulo está vacío (aún no inicializado en backtest)
+    se asume válido para evitar falsos positivos en validación offline.
     """
-    # Intento 1: nombre exacto tal como viene (casos a y c)
+    # Intento 1: nombre exacto tal como viene
     if mod_obj.get_indicator(indicator) is not None:
         return True
 
-    # Intento 2: si viene con timeframe explícito, buscar nombre_tf (caso b)
-    if timeframe:
-        full_name = f"{indicator}_{timeframe}"
-        if mod_obj.get_indicator(full_name) is not None:
-            return True
-
-    # Intento 3: el módulo aún no tiene indicadores (no inicializado en backtesting) —
-    # en ese caso confiamos en la base y no rechazamos para evitar falsos positivos.
+    # Intento 2: módulo vacío → asumir válido (se validará en runtime)
     all_indicators = mod_obj.get_all_indicators()
     if not all_indicators:
-        return True  # módulo vacío → asumir válido (se validará en runtime)
-
-    # Intento 4: patrón mid_tf — el indicator puede ser algo como "volume_5m_regime"
-    # (sin campo timeframe). Verificar si el nombre encaja con alguna clave del registry
-    # que tenga un TF conocido en el medio, usando regex.
-    # Patrón: {prefix}_{tf}_{suffix} donde tf es uno de los TFs conocidos.
-    _VALID_TFS = {"5m", "15m", "1h", "4h", "1D"}
-    parts = indicator.split("_")
-    if len(parts) >= 3:
-        for i, part in enumerate(parts):
-            if part in _VALID_TFS:
-                # El TF está en posición i dentro del nombre
-                # Reconstruir el nombre para confirmar que existe en el registry
-                if mod_obj.get_indicator(indicator) is not None:
-                    return True  # ya lo validó arriba, pero por si acaso
-                # Verificar que exista el patrón prefix_{other_tf}_suffix
-                prefix = "_".join(parts[:i])
-                suffix = "_".join(parts[i + 1:])
-                candidate_pattern = re.compile(
-                    r"^" + re.escape(prefix) + r"_(5m|15m|1h|4h|1D)_" + re.escape(suffix) + r"$"
-                )
-                for key in all_indicators:
-                    if candidate_pattern.match(key):
-                        return True  # El patrón existe, el TF específico solicitado es válido
+        return True
 
     return False

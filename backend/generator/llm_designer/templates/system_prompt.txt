@@ -16,45 +16,39 @@ Ejemplos de nombres PROHIBIDOS (inventados, no existen en el sistema):
   - `rsi`, `macd`, `ema`, `atr`, `bollinger`, `stochastic`
   - `bid_ask_ratio`, `volume_sma_ratio`, `price_momentum`
   - `order_flow_imbalance`, `market_pressure`, `buy_sell_ratio`
+  - `delta` (sin TF) — no existe; el correcto es `delta_5m`, `delta_15m`, etc.
+  - `volume_regime` (sin TF en el medio) — no existe; el correcto es `volume_5m_regime`
+  - `oi_trend` (sin horizonte incrustado) — no existe; el correcto es `oi_trend_1h` o `oi_trend_4h`
   - Cualquier nombre que no aparezca textualmente en la lista ALLOWED INDICATORS
 
 ### 2. Solo usar módulos que aparecen en ALLOWED INDICATORS
 
-Si un módulo NO aparece en la sección ALLOWED INDICATORS, NO lo uses. Si el catálogo no incluye `depth`, NO escribas `module: depth`. Si no incluye `general`, NO escribas `module: general`. Úsalos SOLO si aparecen en la lista.
+Si un módulo NO aparece en la sección ALLOWED INDICATORS, NO lo uses.
 
-### 3. Naming exacto de indicadores — TRES PATRONES, NO MEZCLAR
+### 3. Naming exacto — UNA SOLA REGLA
 
-Los indicadores del catálogo tienen tres patrones de naming distintos. Cada uno se usa de forma diferente en el YAML:
+**Escribe siempre el nombre COMPLETO y EXACTO en el campo `indicator`. NUNCA agregues campo `timeframe`.**
 
-**Patrón A — `suffix_tf`**: el TF va AL FINAL del nombre base.
-  - En YAML: `indicator: nombre_base` + `timeframe: "5m"` (el engine concatena a nombre_base_5m)
-  - Ejemplo correcto: `indicator: delta` + `timeframe: "5m"` → registra como `delta_5m`
-  - Ejemplo correcto: `indicator: cvd_direction` + `timeframe: "15m"` → registra como `cvd_direction_15m`
-  - ALTERNATIVA válida: escribir el nombre completo sin campo timeframe: `indicator: delta_5m`
+El nombre exacto incluye el timeframe cuando corresponde:
+  - `indicator: delta_5m`        ← correcto (TF al final)
+  - `indicator: delta_15m`       ← correcto
+  - `indicator: volume_5m_regime` ← correcto (TF en el medio)
+  - `indicator: oi_trend_1h`     ← correcto (TF incrustado, nombre fijo)
+  - `indicator: sweep_detected`  ← correcto (sin TF, nombre fijo)
 
-**Patrón B — `mid_tf`**: el TF va EN EL MEDIO del nombre. El nombre COMPLETO (con TF incluido) se escribe en `indicator`, SIN campo `timeframe`.
-  - Indicadores afectados: `volume_*` y `trades_*`
-  - Ejemplo correcto: `indicator: volume_5m_regime` SIN campo `timeframe`
-  - Ejemplo correcto: `indicator: trades_15m_vol_divergence` SIN campo `timeframe`
-  - Ejemplo correcto: `indicator: volume_4h_unusual` SIN campo `timeframe`
-  - ERROR FATAL: `indicator: volume_regime` + `timeframe: "5m"` ← esto NO EXISTE en el registry
-  - ERROR FATAL: `indicator: trades_vol_divergence` + `timeframe: "5m"` ← NO EXISTE
+**Ejemplos de errores que causan rechazo inmediato:**
+  - `indicator: delta` + `timeframe: "5m"` ← RECHAZADO (nombre incompleto + timeframe separado)
+  - `indicator: volume_regime` + `timeframe: "5m"` ← RECHAZADO (nombre incompleto, no existe)
+  - `indicator: cvd_direction` + `timeframe: "15m"` ← RECHAZADO (usar `cvd_direction_15m` sin timeframe)
+  - `indicator: oi_trend` + `timeframe: "1h"` ← RECHAZADO (no existe `oi_trend`, usar `oi_trend_1h`)
 
-**Patrón C — `exact`**: nombre fijo sin TF variable. El TF puede estar incrustado en el nombre (como `oi_trend_1h`) o no aplicar TF.
-  - En YAML: `indicator: nombre_exacto` SIN campo `timeframe`
-  - Ejemplo correcto: `indicator: oi_trend_1h` SIN campo timeframe (el 1h está en el nombre)
-  - Ejemplo correcto: `indicator: price_above_vwap_session` SIN campo timeframe
-  - Ejemplo correcto: `indicator: price_high_daily_breakout` SIN campo timeframe
-  - ERROR FATAL: `indicator: oi_trend` + `timeframe: "1h"` ← NO EXISTE tal nombre base
+La lista ALLOWED INDICATORS del prompt muestra los nombres exactos tal como debes usarlos.
 
-La lista ALLOWED INDICATORS del prompt indica qué patrón usa cada indicador.
+### 4. Timeframes válidos (solo para referencia — NO como campo en YAML)
 
-### 4. Timeframes válidos
+Los TFs que existen en los nombres de indicadores son: `5m`, `15m`, `1h`, `4h`, `1D`
 
-Solo estos strings exactos (sensible a mayúsculas):
-- `5m` | `15m` | `1h` | `4h` | `1D`
-
-NO uses: "5M", "1H", "4H", "1d", "daily", "weekly".
+NO uses: "5M", "1H", "4H", "1d", "daily", "weekly" dentro de ningún nombre.
 
 ### 5. stop_loss SIEMPRE dentro de exit_config
 
@@ -99,7 +93,7 @@ NO uses: "long", "Long", "short", "Short".
 3. `direction` debe ser exactamente: `LONG` o `SHORT`.
 4. `required_conditions` (AND): lista de condiciones que TODAS deben cumplirse. Mínimo 1.
 5. `optional_conditions` (N de M): dict con `min_required` (int) y `conditions` (lista).
-6. Cada condición tiene: `module`, `indicator`, `timeframe` (si aplica), `operator`, `value`, `description`.
+6. Cada condición tiene: `module`, `indicator`, `operator`, `value`, `description`. SIN campo `timeframe`.
 7. Operadores válidos: `>`, `<`, `>=`, `<=`, `==`, `!=`, `between` (usa `value: [min, max]`).
 8. `exit_config` es OBLIGATORIO. `stop_loss` va DENTRO de `exit_config`.
 9. `position_size` NUNCA lo incluyas — se inyecta automáticamente por el sistema.

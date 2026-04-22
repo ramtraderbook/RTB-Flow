@@ -124,8 +124,14 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
   const lastActivityTs = useRef(null)
   const [staleSecs, setStaleSecs] = useState(null)
 
-  const targetPassed = runStatus?.target_passed ?? runStatus?.config?.target_passed ?? null
-  const maxIter = runStatus?.max_iterations ?? runStatus?.config?.max_iterations ?? null
+  const targetPassed = runStatus?.target_passed ?? null
+  const maxIter = runStatus?.max_iterations ?? null
+
+  // Para runs completados, el backend provee passed_count directamente.
+  // Usarlo como fuente de verdad si las iteraciones aún no cargaron (passedCount=0).
+  const resolvedPassedCount = passedCount > 0
+    ? passedCount
+    : (runStatus?.passed_count ?? 0)
 
   // Track activity timestamp
   useEffect(() => {
@@ -158,13 +164,13 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
 
   // bar fill helpers
   const passedPct = targetPassed != null && targetPassed > 0
-    ? Math.min(100, (passedCount / targetPassed) * 100) : 0
+    ? Math.min(100, (resolvedPassedCount / targetPassed) * 100) : 0
   const iterPct = maxIter != null && maxIter > 0
     ? Math.min(100, (iterCount / maxIter) * 100) : 0
 
   const passedLabel = targetPassed != null
-    ? `${passedCount}/${targetPassed} aprobadas`
-    : `${passedCount} aprobadas`
+    ? `${resolvedPassedCount}/${targetPassed} aprobadas`
+    : `${resolvedPassedCount} aprobadas`
   const iterLabel = maxIter != null
     ? `${iterCount}/${maxIter} iters`
     : `${iterCount} iters`
@@ -302,7 +308,9 @@ export default function LLMResultsPanel() {
   }
 
   // Compute iter/passed counts from store iterations
-  const iterCount = llmIterations.length
+  // Filas provisionales (outcome='backtesting'/'in_progress') no cuentan como iteraciones terminadas
+  const IN_PROGRESS_OUTCOMES = new Set(['backtesting', 'in_progress', 'prompting', 'validating'])
+  const iterCount = llmIterations.filter((i) => !IN_PROGRESS_OUTCOMES.has(i.outcome)).length
   const passedCount = llmIterations.filter((i) => i.outcome === 'pass').length
 
   // ── No run active ──────────────────────────────────────────────────────────

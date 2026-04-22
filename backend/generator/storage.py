@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -109,6 +109,10 @@ CREATE TABLE IF NOT EXISTS llm_iterations (
     fitness_breakdown_json TEXT,
     created_at TEXT NOT NULL,
     outcome TEXT,
+    cost_usd REAL,
+    latency_ms REAL,
+    tokens_in INTEGER,
+    tokens_out INTEGER,
     UNIQUE(run_id, iteration)
 );
 """
@@ -196,6 +200,12 @@ class GeneratorStorage:
             current_version = 2
         if current_version < 3:
             await self._migrate_to_v3(conn)
+            current_version = 3
+        if current_version < 4:
+            await self._migrate_to_v4(conn)
+            current_version = 4
+        if current_version < 5:
+            await self._migrate_to_v5(conn)
 
         await conn.commit()
         logger.info(
@@ -247,6 +257,33 @@ class GeneratorStorage:
         iter_cols = await self._get_table_columns(conn, "llm_iterations")
         if "outcome" not in iter_cols:
             await conn.execute("ALTER TABLE llm_iterations ADD COLUMN outcome TEXT;")
+        await conn.execute(f"PRAGMA user_version = 3;")
+
+    async def _migrate_to_v4(self, conn: Any) -> None:
+        """Migración v3->v4: cost_usd, latency_ms, tokens_in, tokens_out en llm_iterations."""
+        logger.info("GeneratorStorage: aplicando migracion v3->v4")
+        iter_cols = await self._get_table_columns(conn, "llm_iterations")
+        new_cols = [
+            ("cost_usd",    "REAL"),
+            ("latency_ms",  "REAL"),
+            ("tokens_in",   "INTEGER"),
+            ("tokens_out",  "INTEGER"),
+        ]
+        for col_name, col_type in new_cols:
+            if col_name not in iter_cols:
+                await conn.execute(
+                    f"ALTER TABLE llm_iterations ADD COLUMN {col_name} {col_type};"
+                )
+        await conn.execute("PRAGMA user_version = 4;")
+
+    async def _migrate_to_v5(self, conn: Any) -> None:
+        """Migración v4->v5: columna stop_reason en generator_runs."""
+        logger.info("GeneratorStorage: aplicando migracion v4->v5")
+        run_cols = await self._get_table_columns(conn, "generator_runs")
+        if "stop_reason" not in run_cols:
+            await conn.execute(
+                "ALTER TABLE generator_runs ADD COLUMN stop_reason TEXT;"
+            )
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     async def save_run(self, result: "GeneratorResult") -> int:
@@ -420,6 +457,54 @@ class GeneratorStorage:
             cols = [d[0] for d in cursor.description]
         return LLMRunConfig.from_db_row(dict(zip(cols, row)))
 
+    async def upsert_llm_iteration_early(
+        self,
+        run_id: str,
+        iteration_number: int,
+        outcome: str,
+        strategy_name: str | None = None,
+        yaml_content: str | None = None,
+    ) -> None:
+        """Persiste una fila provisional en llm_iterations ANTES del backtest.
+
+        Permite que /iterations muestre la iteración en curso mientras el
+        backtest todavía está corriendo. save_llm_iteration() luego la
+        sobreescribe via INSERT OR REPLACE con los resultados definitivos.
+
+        Args:
+            run_id:           ID del run.
+            iteration_number: Número de iteración (1-based).
+            outcome:          Estado provisional, p.ej. 'backtesting'.
+            strategy_name:    Nombre de la estrategia si ya se conoce.
+            yaml_content:     YAML si ya está disponible.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO llm_iterations (
+                    run_id, iteration, strategy_name, yaml_content,
+                    passes_filters, created_at, outcome
+                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    run_id,
+                    iteration_number,
+                    strategy_name or f"iter_{iteration_number}",
+                    yaml_content or "",
+                    now_iso,
+                    outcome,
+                ),
+            )
+            await conn.commit()
+        except Exception as exc:
+            logger.warning(
+                "upsert_llm_iteration_early: no se pudo persistir fila provisional "
+                "run=%s iter=%d: %s", run_id, iteration_number, exc
+            )
+
     async def save_llm_iteration(
         self,
         run_id: str,
@@ -433,6 +518,10 @@ class GeneratorStorage:
         llm_provider: str | None = None,
         llm_model: str | None = None,
         llm_reasoning: str | None = None,
+        cost_usd: float | None = None,
+        latency_ms: float | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
     ) -> int:
         """Guarda una iteración completa de run LLM de forma atómica."""
         conn = self._db._conn
@@ -516,8 +605,9 @@ class GeneratorStorage:
                     elapsed_seconds, passes_filters, filter_failures,
                     fitness_score, profit_factor, win_rate, max_drawdown_pct,
                     total_trades, net_profit, exit_reasons_json,
-                    fitness_breakdown_json, created_at, outcome
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fitness_breakdown_json, created_at, outcome,
+                    cost_usd, latency_ms, tokens_in, tokens_out
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -538,6 +628,10 @@ class GeneratorStorage:
                     json.dumps(fitness_result, default=str),
                     now_iso,
                     outcome,
+                    cost_usd,
+                    latency_ms,
+                    tokens_in,
+                    tokens_out,
                 ),
             )
 
@@ -720,7 +814,8 @@ class GeneratorStorage:
                    elapsed_seconds, passes_filters, filter_failures,
                    fitness_score, profit_factor, win_rate, max_drawdown_pct,
                    total_trades, net_profit, exit_reasons_json,
-                   fitness_breakdown_json, created_at, outcome
+                   fitness_breakdown_json, created_at, outcome,
+                   cost_usd, latency_ms, tokens_in, tokens_out
             FROM llm_iterations
             {where}
             ORDER BY iteration ASC
@@ -770,11 +865,13 @@ class GeneratorStorage:
         best_fitness: float | None = None,
         passed_count: int | None = None,
         failed_count: int | None = None,
+        stop_reason: str | None = None,
     ) -> None:
         """Marca el run como terminado.
 
         Si best_fitness/passed_count/failed_count se pasan, los persiste
         directamente. Si son None, se recalculan llamando update_run_stats.
+        stop_reason (str enum value) se persiste siempre si se provee.
         """
         conn = self._db._conn
         assert conn is not None
@@ -784,8 +881,13 @@ class GeneratorStorage:
         if best_fitness is None and passed_count is None and failed_count is None:
             await self.update_run_stats(run_id)
             await conn.execute(
-                "UPDATE generator_runs SET status = ?, completed_at = ?, updated_at = ? WHERE run_id = ?",
-                (final_status, now_iso, now_iso, run_id),
+                """
+                UPDATE generator_runs
+                SET status = ?, completed_at = ?, updated_at = ?,
+                    stop_reason = COALESCE(?, stop_reason)
+                WHERE run_id = ?
+                """,
+                (final_status, now_iso, now_iso, stop_reason, run_id),
             )
         else:
             # Persistir directamente los valores provistos
@@ -793,7 +895,7 @@ class GeneratorStorage:
                 """
                 UPDATE generator_runs
                 SET status = ?, best_fitness = ?, passed_count = ?, failed_count = ?,
-                    completed_at = ?, updated_at = ?
+                    completed_at = ?, updated_at = ?, stop_reason = COALESCE(?, stop_reason)
                 WHERE run_id = ?
                 """,
                 (
@@ -803,6 +905,7 @@ class GeneratorStorage:
                     failed_count if failed_count is not None else 0,
                     now_iso,
                     now_iso,
+                    stop_reason,
                     run_id,
                 ),
             )

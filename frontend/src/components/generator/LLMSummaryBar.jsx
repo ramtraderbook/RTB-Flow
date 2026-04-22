@@ -1,15 +1,16 @@
 import { formatNumber } from '../../utils/format'
 
 // ── Stop reason metadata ───────────────────────────────────────────────────────
+// early: true = terminó ANTES de MAX_ITERATIONS por razón interna del loop
 
 const STOP_REASON_META = {
-  target_reached:   { color: '#22c55e', label: 'Target alcanzado' },
-  max_iterations:   { color: '#3b82f6', label: 'Max iters' },
-  budget_exceeded:  { color: '#fbbf24', label: 'Budget agotado' },
-  max_failures:     { color: '#f87171', label: 'Demasiados fallos' },
-  patience_reached: { color: '#fbbf24', label: 'Sin mejora' },
-  stopped:          { color: '#6b7280', label: 'Detenido' },
-  error:            { color: '#ef4444', label: 'Error' },
+  target_reached:   { color: '#22c55e', label: 'Target alcanzado',           icon: '✓', early: false, hint: 'El run alcanzó las estrategias aprobadas requeridas.' },
+  max_iterations:   { color: '#3b82f6', label: 'Completado',                 icon: '✓', early: false, hint: 'El run completó todas las iteraciones configuradas.' },
+  budget_exceeded:  { color: '#fbbf24', label: 'Budget agotado',             icon: '⚠', early: true,  hint: 'El run se detuvo porque superó el presupuesto USD configurado.' },
+  max_failures:     { color: '#f87171', label: 'Fallos consecutivos',        icon: '✕', early: true,  hint: 'El run se detuvo porque acumuló demasiados fallos seguidos (max_failures).' },
+  patience_reached: { color: '#fbbf24', label: 'Sin mejora (patience)',      icon: '⚠', early: true,  hint: 'El run se detuvo porque no hubo mejora en el fitness por N iteraciones.' },
+  stopped:          { color: '#6b7280', label: 'Detenido externamente',      icon: '■', early: true,  hint: 'El run fue detenido manualmente antes de completarse.' },
+  error:            { color: '#ef4444', label: 'Error fatal',                icon: '✕', early: true,  hint: 'El run se detuvo por un error no recuperable.' },
 }
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
@@ -45,7 +46,10 @@ export default function LLMSummaryBar({ runStatus, iterations }) {
   const total = iters.length
   const passed = iters.filter(i => i.outcome === 'pass').length
   const skipped = iters.filter(i => i.outcome === 'skipped').length
-  const failed = total - passed - skipped
+  // Filas provisionales (en curso) no cuentan como failed ni como skipped
+  const IN_PROGRESS_OUTCOMES = new Set(['backtesting', 'in_progress', 'prompting', 'validating'])
+  const inProgress = iters.filter(i => IN_PROGRESS_OUTCOMES.has(i.outcome)).length
+  const failed = total - passed - skipped - inProgress
   const totalCost = iters.reduce((s, i) => s + (i.cost_usd || 0), 0)
   const totalTokens = iters.reduce((s, i) => s + (i.tokens_in || 0) + (i.tokens_out || 0), 0)
   const bestFitness = iters.length > 0
@@ -110,9 +114,24 @@ export default function LLMSummaryBar({ runStatus, iterations }) {
 
       {/* Stop Reason */}
       {stopMeta && (
-        <div style={S.chip}>
-          <span style={S.chipLabel}>Fin:</span>
-          <span style={S.chipValue(stopMeta.color)}>{stopMeta.label}</span>
+        <div style={{ ...S.chip, flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={S.chipLabel}>Fin del run:</span>
+            <span style={{
+              ...S.chipValue(stopMeta.color),
+              background: stopMeta.early ? `${stopMeta.color}22` : 'transparent',
+              border: stopMeta.early ? `1px solid ${stopMeta.color}55` : 'none',
+              borderRadius: 4,
+              padding: stopMeta.early ? '1px 6px' : '0',
+            }}>
+              {stopMeta.icon} {stopMeta.label}
+            </span>
+          </div>
+          {stopMeta.early && (
+            <span style={{ color: '#9ca3af', fontSize: 10, maxWidth: 260, lineHeight: 1.3 }}>
+              {stopMeta.hint}
+            </span>
+          )}
         </div>
       )}
     </div>

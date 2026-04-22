@@ -26,6 +26,17 @@ logger = get_logger(__name__)
 # Aproximacion: 1 token ~ 4 caracteres para Claude
 _CHARS_PER_TOKEN = 4
 
+# Modelos Anthropic que NO soportan assistant prefill.
+# Error: "This model does not support assistant message prefill.
+# The conversation must end with a user message."
+# Cuando un modelo está en esta lista, YAML_STRATEGY omite el mensaje prefill
+# y en su lugar añade una instrucción en el último mensaje de usuario.
+_MODELS_NO_PREFILL: frozenset[str] = frozenset(
+    [
+        "claude-sonnet-4-6",
+    ]
+)
+
 
 class AnthropicProvider(LLMProvider):
     """Proveedor LLM usando AsyncAnthropic (lazy import).
@@ -127,13 +138,29 @@ class AnthropicProvider(LLMProvider):
         if request.response_format == ResponseFormat.JSON:
             kwargs["betas"] = ["json-object-2024-12-01"]
 
-        # YAML prefill: fuerza que la respuesta comience con "---"
-        # NOTA: Anthropic rechaza assistant content con trailing whitespace.
-        # Usamos "---" sin \n — el modelo continua desde ahi igualmente.
+        # YAML prefill: fuerza que la respuesta comience con "---".
+        # NOTA: claude-sonnet-4-6 y otros modelos recientes rechazan el prefill
+        # con HTTP 400 "This model does not support assistant message prefill."
+        # Para esos modelos, inyectamos la instrucción directamente en el último
+        # mensaje de usuario en lugar de usar un mensaje de asistente prefill.
         if request.response_format == ResponseFormat.YAML_STRATEGY:
-            kwargs["messages"] = chat_messages + [
-                {"role": "assistant", "content": "---"}
-            ]
+            if target_model in _MODELS_NO_PREFILL:
+                # Sin prefill: añadir la instrucción al último mensaje de usuario.
+                if chat_messages and chat_messages[-1]["role"] == "user":
+                    last_user = chat_messages[-1]["content"]
+                    if not last_user.rstrip().endswith("---"):
+                        chat_messages = list(chat_messages)
+                        chat_messages[-1] = {
+                            "role": "user",
+                            "content": last_user.rstrip() + "\n\nBegin your response with '---' (YAML document start).",
+                        }
+                kwargs["messages"] = chat_messages
+            else:
+                # Prefill clásico: añadir mensaje de asistente con "---".
+                # Anthropic rechaza trailing whitespace, usamos "---" sin \n.
+                kwargs["messages"] = chat_messages + [
+                    {"role": "assistant", "content": "---"}
+                ]
 
         # Timeout por request (la SDK acepta timeout como parametro directo)
         timeout = request.timeout_seconds

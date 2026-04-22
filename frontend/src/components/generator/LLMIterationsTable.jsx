@@ -165,8 +165,16 @@ export default function LLMIterationsTable({ iterations }) {
                   ? S.rowAlt
                   : S.rowDefault
 
-              const m = iter.metrics || {}
+              // API returns metrics as top-level fields on the llm_iterations row
+              // (profit_factor, win_rate, max_drawdown_pct, total_trades, fitness_score)
+              // NOT nested under iter.metrics — read directly from iter.*
+              const pf  = iter.profit_factor    ?? null
+              const wr  = iter.win_rate         ?? null
+              const dd  = iter.max_drawdown_pct ?? null
+              const trds = iter.total_trades    ?? null
               const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
+              // iteration_number comes from DB column "iteration"
+              const iterNum = iter.iteration_number ?? iter.iteration ?? idx + 1
 
               return [
                 <tr
@@ -176,7 +184,7 @@ export default function LLMIterationsTable({ iterations }) {
                 >
                   {/* # */}
                   <td style={{ ...S.td, color: '#4b5563', textAlign: 'center' }}>
-                    {iter.iteration_number ?? idx + 1}
+                    {iterNum}
                   </td>
 
                   {/* OUTCOME */}
@@ -198,23 +206,23 @@ export default function LLMIterationsTable({ iterations }) {
                   </td>
 
                   {/* PF */}
-                  <td style={{ ...S.td, color: pfColor(m.profit_factor) }}>
-                    {fmt(m.profit_factor)}
+                  <td style={{ ...S.td, color: pfColor(pf) }}>
+                    {fmt(pf)}
                   </td>
 
                   {/* WR% */}
-                  <td style={{ ...S.td, color: m.win_rate >= 55 ? '#4ade80' : m.win_rate >= 45 ? '#fbbf24' : '#f87171' }}>
-                    {fmtPct(m.win_rate)}
+                  <td style={{ ...S.td, color: wr >= 55 ? '#4ade80' : wr >= 45 ? '#fbbf24' : '#f87171' }}>
+                    {fmtPct(wr)}
                   </td>
 
                   {/* DD% */}
-                  <td style={{ ...S.td, color: ddColor(m.max_drawdown_pct) }}>
-                    {fmt(m.max_drawdown_pct, 1)}%
+                  <td style={{ ...S.td, color: ddColor(dd) }}>
+                    {dd != null ? `${fmt(dd, 1)}%` : '—'}
                   </td>
 
                   {/* TRADES */}
-                  <td style={{ ...S.td, color: (m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24' }}>
-                    {m.total_trades ?? '—'}
+                  <td style={{ ...S.td, color: (trds || 0) >= 30 ? '#e5e7eb' : '#fbbf24' }}>
+                    {trds ?? '—'}
                   </td>
 
                   {/* FITNESS */}

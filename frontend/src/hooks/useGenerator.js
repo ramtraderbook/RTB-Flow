@@ -73,7 +73,7 @@ export const DEFAULT_CONFIG = {
     sizing_mode: 'fixed_usd',
     sizing_params: { fixed_usd_amount: 100 },
     exit_constraints: { sl_range_pct: [0.3, 0.8], tp_rr_range: [1.0, 2.5], max_hold_seconds: 1800 },
-    fitness_targets: { min_pf: 1.2, max_dd: 15.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.0, max_stagnation: 30.0 },
+    fitness_targets: { min_pf: 1.2, max_dd: 15.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.2, max_stagnation: 30.0, min_payout: 1.2 },
     indicator_filters: { modules: ['orderflow'], families: null, exclude: [] },
     provider: 'anthropic',
     model: null,

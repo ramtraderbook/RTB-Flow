@@ -8,6 +8,7 @@ Lee templates desde archivos .txt y los rellena con el contexto del run.
 from __future__ import annotations
 
 import os
+import random
 from pathlib import Path
 from typing import Any
 
@@ -165,6 +166,19 @@ class PromptBuilder:
 
     # ── System prompt ─────────────────────────────────────────────────────────
 
+    def _resolve_direction(self) -> str:
+        """Resuelve la dirección efectiva para una iteración.
+
+        Si el run_config tiene direction='BOTH', elige LONG o SHORT aleatoriamente
+        para que cada iteración genere una estrategia con dirección única.
+        El YAML generado NUNCA debe contener 'direction: BOTH'; el validator
+        solo acepta LONG | SHORT.
+        """
+        d = self._run.direction.upper().strip()
+        if d == "BOTH":
+            return random.choice(["LONG", "SHORT"])
+        return d
+
     def _build_system_prompt(self) -> str:
         """Retorna el system prompt (estático, no varía por iteración)."""
         return self._system_tpl.strip()
@@ -175,8 +189,9 @@ class PromptBuilder:
         """Construye el user prompt para la primera iteración."""
         run = self._run
         catalog_text = serialize_catalog_for_prompt(self._get_allowed_catalog())
+        effective_direction = self._resolve_direction()
         return self._first_tpl.format(
-            direction=run.direction,
+            direction=effective_direction,
             trigger_timeframes=", ".join(run.trigger_timeframes),
             context_timeframes=", ".join(run.context_timeframes),
             backtest_mode=run.backtest_mode,
@@ -215,10 +230,12 @@ class PromptBuilder:
                 f"- Error: {last.error_msg}\n\n"
                 f"Corregí el YAML y reemitilo."
             )
+            effective_direction = self._resolve_direction()
             iteration_instructions = (
                 "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
                 "- operator debe ser uno de: >, <, >=, <=, ==, !=, between.\n"
                 "- Campos obligatorios: name, direction, required_conditions, exit_config.\n"
+                f"- direction DEBE ser exactamente `{effective_direction}` — NUNCA uses `BOTH`.\n"
                 "- NO incluyas position_size."
             )
         elif last.outcome == IterationOutcome.FAIL_BACKTEST:

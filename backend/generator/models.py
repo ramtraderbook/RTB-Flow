@@ -229,6 +229,8 @@ class LLMRunConfig:
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
     label: str = ""
+    stop_reason: str | None = None
+    """Razón de detención del loop (StopReason.value), persistida al completar."""
 
     @property
     def timeframes(self) -> list[str]:
@@ -362,4 +364,5 @@ class LLMRunConfig:
             taker_fee=float(payload.get("taker_fee", 0.00055)),
             maker_fee=float(payload.get("maker_fee", 0.00020)),
             label=payload.get("label", ""),
+            stop_reason=row.get("stop_reason") or payload.get("stop_reason"),
         )

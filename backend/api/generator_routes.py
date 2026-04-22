@@ -378,15 +378,22 @@ async def _run_llm_in_background(run_config, designer_config, run_id: str) -> No
     try:
         summary = await engine.run_llm(run_config, designer_config, storage)
 
+        # Calcular stop_reason y status final (usados tanto en DB como en WS)
+        stop_reason_val = summary.stop_reason.value if summary.stop_reason else None
+        final_status_val = "stopped" if summary.stop_reason and summary.stop_reason.value in (
+            "stopped", "error"
+        ) else "completed"
+
         # Persistir resultado final
         if storage:
             try:
                 await storage.mark_run_completed(
                     run_id=run_id,
-                    final_status="completed",
+                    final_status=final_status_val,
                     best_fitness=summary.best_fitness,
                     passed_count=summary.passed_count,
                     failed_count=summary.failed_count,
+                    stop_reason=stop_reason_val,
                 )
             except Exception as exc:
                 logger.error("Error finalizando run LLM %s en DB: %s", run_id, exc)
@@ -394,10 +401,9 @@ async def _run_llm_in_background(run_config, designer_config, run_id: str) -> No
         # Broadcast WS con resumen final
         if _ws_manager:
             try:
-                stop_reason = summary.stop_reason.value if summary.stop_reason else "completed"
                 _ws_manager.send_generator_progress({
                     "run_id": run_id,
-                    "status": "completed",
+                    "status": final_status_val,
                     "run_type": "llm",
                     "iteration": summary.total_iterations,
                     "total_iterations": run_config.max_iterations,
@@ -405,7 +411,7 @@ async def _run_llm_in_background(run_config, designer_config, run_id: str) -> No
                     "failed": summary.total_failed,
                     "best_fitness": summary.best_fitness,
                     "cost_usd": summary.total_cost_usd,
-                    "stop_reason": stop_reason,
+                    "stop_reason": stop_reason_val,
                     "elapsed_seconds": round(summary.elapsed_seconds, 2),
                 })
             except Exception:
@@ -840,6 +846,12 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
 
+    # Inyectar target_passed en fitness_targets para que quede persistido en DB
+    # y sea recuperable en /status aunque el run ya esté completado.
+    if run_config.fitness_targets is None:
+        run_config.fitness_targets = {}
+    run_config.fitness_targets["target_passed"] = designer_config.target_passed
+
     # Validar antes de persistir
     errors = run_config.validate()
     if errors:
@@ -918,10 +930,20 @@ async def llm_run_status(run_id: str) -> dict:
     if _current_run_id == run_id and _engine is not None:
         progress = getattr(_engine, "_current_run", None)
         if progress is not None:
+            # Leer max_iterations y target_passed desde el iterator activo
+            active_iterator = getattr(_engine, "_current_iterator", None)
+            active_run_cfg = getattr(active_iterator, "_run", None) if active_iterator else None
+            max_iters = getattr(active_run_cfg, "max_iterations", None) if active_run_cfg else None
+            target_passed = None
+            if active_run_cfg:
+                ft = getattr(active_run_cfg, "fitness_targets", {}) or {}
+                target_passed = ft.get("target_passed") or getattr(active_run_cfg, "target_passed", None)
             return {
                 "run_id": run_id,
                 "status": "running",
                 "run_type": "llm",
+                "max_iterations": max_iters,
+                "target_passed": target_passed,
                 "progress": progress.to_dict() if hasattr(progress, "to_dict") else progress,
             }
 
@@ -932,13 +954,20 @@ async def llm_run_status(run_id: str) -> dict:
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
 
+    # Extraer target_passed desde fitness_targets o config legacy
+    ft = run_config.fitness_targets or {}
+    target_passed = ft.get("target_passed")
+
     return {
         "run_id": run_id,
         "status": run_config.status,
         "run_type": "llm",
+        "max_iterations": run_config.max_iterations,
+        "target_passed": target_passed,
         "passed_count": run_config.passed_count,
         "failed_count": run_config.failed_count,
         "best_fitness": run_config.best_fitness,
+        "stop_reason": getattr(run_config, "stop_reason", None),
     }
 
 

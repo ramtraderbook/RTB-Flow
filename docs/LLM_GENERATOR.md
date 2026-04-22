@@ -378,7 +378,7 @@ CLI stateless para correr el LLM Designer sin servidor. Útil para pruebas direc
 python scripts/llm_generator.py start-run \
     --date-from 2026-01-01 --date-to 2026-03-10 \
     --backtest-mode precise \
-    --modules orderflow general \
+    --modules orderflow,general \
     --direction LONG \
     --min-pf 1.2 --min-trades 20 --min-win-rate 42 \
     --max-dd 15
