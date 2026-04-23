@@ -240,6 +240,13 @@ class ExitManager:
         self.registry = registry
         # None en backtest — todos los checks de frescura se omiten.
         self._freshness_tracker: Optional[FreshnessTracker] = freshness_tracker
+        self._backtest_mode: bool = False
+
+    def _info(self, msg: str, *args) -> None:
+        (logger.debug if self._backtest_mode else logger.info)(msg, *args)
+
+    def _warning(self, msg: str, *args) -> None:
+        (logger.debug if self._backtest_mode else logger.warning)(msg, *args)
 
     # ── Método principal ───────────────────────────────────────────────────────
 
@@ -265,7 +272,7 @@ class ExitManager:
         # depende del ContextState, ya calculado al cierre de vela 4H).
         _price_fresh = _ft is None or _ft.is_fresh("aggTrade", now_ms)
         if not _price_fresh:
-            logger.warning(
+            self._warning(
                 "[%s] aggTrade stale — precio no confiable. Solo context invalidation.",
                 position.strategy_name,
             )
@@ -280,7 +287,7 @@ class ExitManager:
         # Este es el primer chequeo en cada evaluación de 5s.
         if position.current_sl and self._is_sl_hit(position, current_price):
             pnl = self._calc_pnl_pct(position, position.current_sl)
-            logger.info(
+            self._info(
                 "[%s] SL hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
                 position.strategy_name, position.direction,
                 current_price, position.current_sl, pnl,
@@ -298,7 +305,7 @@ class ExitManager:
             if self._is_tp_hit(position, current_price, position.tp1_price):
                 close_pct = config.tp1_close_pct
                 pnl = self._calc_pnl_pct(position, position.tp1_price)
-                logger.info(
+                self._info(
                     "[%s] TP1 hit — dir=%s price=%.2f tp1=%.2f close=%.0f%% pnl=%.2f%%",
                     position.strategy_name, position.direction,
                     current_price, position.tp1_price, close_pct, pnl,
@@ -315,7 +322,7 @@ class ExitManager:
         if position.tp1_hit and position.tp2_price:
             if self._is_tp_hit(position, current_price, position.tp2_price):
                 pnl = self._calc_pnl_pct(position, position.tp2_price)
-                logger.info(
+                self._info(
                     "[%s] TP2 hit — dir=%s price=%.2f tp2=%.2f pnl=%.2f%%",
                     position.strategy_name, position.direction,
                     current_price, position.tp2_price, pnl,
@@ -345,7 +352,7 @@ class ExitManager:
             # anteriores aunque no se haya movido este ciclo)
             if position.trailing_activated and self._is_sl_hit(position, current_price):
                 pnl = self._calc_pnl_pct(position, position.current_sl)
-                logger.info(
+                self._info(
                     "[%s] Trailing SL hit — dir=%s price=%.2f trailing_sl=%.2f pnl=%.2f%%",
                     position.strategy_name, position.direction,
                     current_price, position.current_sl, pnl,
@@ -371,7 +378,7 @@ class ExitManager:
             hold_s = (now_ms - position.entry_time_ms) / 1000
             if hold_s >= config.max_hold_seconds:
                 pnl = self._calc_pnl_pct(position, current_price)
-                logger.info(
+                self._info(
                     "[%s] Max hold time — held %.0fs (max %ds) pnl=%.2f%%",
                     position.strategy_name, hold_s, config.max_hold_seconds, pnl,
                 )
@@ -393,7 +400,7 @@ class ExitManager:
                 )
             elif self._check_tape_exhaustion(position, current_price):
                 pnl = self._calc_pnl_pct(position, current_price)
-                logger.info(
+                self._info(
                     "[%s] Tape exhaustion — dir=%s price=%.2f pnl=%.2f%%",
                     position.strategy_name, position.direction, current_price, pnl,
                 )
@@ -459,7 +466,7 @@ class ExitManager:
 
         if not mode_allows:
             reason = f"Modo mercado={context.market_mode} no permite {position.direction}"
-            logger.info(
+            self._info(
                 "[%s] Context invalidation — %s pnl=%.2f%%",
                 position.strategy_name, reason, pnl,
             )
@@ -542,7 +549,7 @@ class ExitManager:
 
         if not position.trailing_activated:
             position.trailing_activated = True
-            logger.info(
+            self._info(
                 "[%s] Trailing activado — RR=%.2f tipo=%s",
                 position.strategy_name, current_rr, config.trailing_type,
             )
@@ -712,7 +719,7 @@ class ExitManager:
 
         # ── 5. Actualizar SL ─────────────────────────────────────────────────────
         if best_level != position.current_sl:
-            logger.info(
+            self._info(
                 "[%s] Structure SL (%s): %.2f → %.2f (raw=%.2f offset=%.2f)",
                 position.strategy_name, best_name,
                 old_sl, best_level, best_raw, offset_amount,

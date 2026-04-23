@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from backend.indicators.general.vwap_multiperiod import MultiPeriodVWAPCalculato
 if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
 TRADE_PUBLISH_THROTTLE_S = 0.25
+period_profile_logger = logging.getLogger("indicators.general.period_profile")
 
 
 class GeneralModule(BaseIndicatorModule):
@@ -54,6 +56,10 @@ class GeneralModule(BaseIndicatorModule):
         self.vwap_multiperiod = MultiPeriodVWAPCalculator()
 
         self._tasks: list[asyncio.Task] = []
+        self._fast_required_indicators: set[str] | None = None
+
+        # En modo backtest los logs de ciclo/reset se bajan a DEBUG para evitar spam
+        self._backtest_mode: bool = False
 
         # ── [MODULE30-TIMING] sub-instrumentation ──────────────────────────
         # Accumulate elapsed ms per sub-calculator; log top-3 every ~60 cycles.
@@ -121,6 +127,25 @@ class GeneralModule(BaseIndicatorModule):
         self.logger.info("GeneralModule inicializado para backtest (sin REST)")
         # No cargar klines históricos, no iniciar polling
         # Los indicadores se calculan desde los datos del replay
+
+    def configure_fast_backtest(self, required_indicators: set[str] | None = None) -> None:
+        """Activa fast-path selectivo para backtest fast."""
+        self._fast_required_indicators = set(required_indicators or [])
+
+    def _needs_any(self, *prefixes: str) -> bool:
+        if self._fast_required_indicators is None:
+            return True
+        return any(
+            indicator.startswith(prefix)
+            for indicator in self._fast_required_indicators
+            for prefix in prefixes
+        )
+
+    def _needs_exact(self, *names: str) -> bool:
+        if self._fast_required_indicators is None:
+            return True
+        required = self._fast_required_indicators
+        return any(name in required for name in names)
 
     async def _load_vp_history(self) -> None:
         """Restaura naked VPOCs del Volume Profile desde SQLite."""
@@ -460,7 +485,8 @@ class GeneralModule(BaseIndicatorModule):
         total = sum(avg.values())
         top3 = sorted(avg.items(), key=lambda x: x[1], reverse=True)[:3]
         top3_str = ", ".join(f"{k}:{v:.1f}ms" for k, v in top3)
-        self.logger.info(
+        _timing_log = self.logger.debug if self._backtest_mode else self.logger.info
+        _timing_log(
             "[MODULE30-TIMING] cycle=%d | top3=[%s] | total=%.1fms",
             self._m30_cycles, top3_str, total,
         )
@@ -517,6 +543,18 @@ class GeneralModule(BaseIndicatorModule):
 
     def on_period_close_sync(self, timeframe: str, data: dict, period_start: float) -> None:
         """Versión síncrona del cierre de período para el scheduler."""
+        prof: dict[str, float] = {}
+
+        def _mark(name: str, t0: float) -> None:
+            prof[name] = (time.perf_counter() - t0) * 1000.0
+
+        need_bar_stats = self._needs_exact("bar_stats_4h_history")
+        need_volume = self._needs_any("volume_")
+        need_trade_activity = self._needs_any("trades_")
+        need_price_levels = self._needs_any("price_")
+        need_ohlcv = self._needs_any("ohlcv_")
+        need_vwap = self._needs_any("vwap_") or self._needs_exact("price_above_vwap_session")
+
         if timeframe == "1D":
             if self._runtime_loop and not self._runtime_loop.is_closed():
                 asyncio.run_coroutine_threadsafe(
@@ -524,32 +562,42 @@ class GeneralModule(BaseIndicatorModule):
                     self._runtime_loop,
                 )
 
-        oi_current = self.oi.get_current()
-        self.bar_stats.update_oi(oi_current.get("oi_current", 0.0))
-        # En backtest vectorizado, process_trade() no se llama → history vacío.
-        # push_period_bar() construye el bar desde los datos OHLCV del periodo.
-        self.bar_stats.push_period_bar(timeframe, data)
-        self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
+        if need_bar_stats:
+            _t0 = time.perf_counter()
+            oi_current = self.oi.get_current()
+            self.bar_stats.update_oi(oi_current.get("oi_current", 0.0))
+            # En backtest vectorizado, process_trade() no se llama → history vacío.
+            # push_period_bar() construye el bar desde los datos OHLCV del periodo.
+            self.bar_stats.push_period_bar(timeframe, data)
+            self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
+            _mark("bar_stats.push_period_bar", _t0)
 
         # ── Volume Analyzer: registrar barra cerrada ────────────────────
         total_vol = float(data.get("buy_volume", 0) or 0) + float(data.get("sell_volume", 0) or 0)
         if total_vol <= 0:
             total_vol = float(data.get("volume", 0) or 0)
-        _tva0 = time.perf_counter()
-        vol_indicators = self.volume_analyzer.update_bar(timeframe, total_vol)
-        _tva1 = time.perf_counter()
-        for name, value in vol_indicators.items():
-            self._set(name, value)
+        vol_indicators = {}
+        vol_percentile = None
+        if need_volume or need_trade_activity:
+            _tva0 = time.perf_counter()
+            vol_indicators = self.volume_analyzer.update_bar(timeframe, total_vol)
+            _tva1 = time.perf_counter()
+            _mark("volume_analyzer.update_bar", _tva0)
+            vol_percentile = vol_indicators.get(f"volume_{timeframe}_percentile")
+            if need_volume:
+                for name, value in vol_indicators.items():
+                    self._set(name, value)
 
         # ── Trade Activity: registrar barra cerrada ─────────────────────
-        trade_count = int(data.get("trade_count", 0) or 0)
-        vol_percentile = vol_indicators.get(f"volume_{timeframe}_percentile")
-        trade_indicators = self.trade_activity.update_bar(
-            timeframe, trade_count, volume_percentile=vol_percentile
-        )
-        _tva2 = time.perf_counter()
-        for name, value in trade_indicators.items():
-            self._set(name, value)
+        if need_trade_activity:
+            trade_count = int(data.get("trade_count", 0) or 0)
+            _tta0 = time.perf_counter()
+            trade_indicators = self.trade_activity.update_bar(
+                timeframe, trade_count, volume_percentile=vol_percentile
+            )
+            prof["trade_activity.update_bar"] = (time.perf_counter() - _tta0) * 1000.0
+            for name, value in trade_indicators.items():
+                self._set(name, value)
 
         # Accumulate bar-close timings into same window
         _ms = 1000.0
@@ -558,36 +606,57 @@ class GeneralModule(BaseIndicatorModule):
 
         # ── Price Level Breakout: confirmar/rechazar breakouts ──────────
         # Obtener OHLCV de la barra cerrada desde el calculator
-        ohlcv_bar = self.ohlcv.on_period_close(timeframe)
-        if ohlcv_bar:
-            breakout_indicators = self.price_levels.on_bar_close(
-                timeframe,
-                ohlcv_bar["close"],
-                ohlcv_bar["high"],
-                ohlcv_bar["low"],
-                ohlcv_bar.get("timestamp", 0) or period_start,
-            )
-            for name, value in breakout_indicators.items():
-                self._set(name, value)
+        ohlcv_bar = None
+        if need_ohlcv or need_price_levels:
+            _t0 = time.perf_counter()
+            ohlcv_bar = self.ohlcv.on_period_close(timeframe)
+            prof["ohlcv.on_period_close"] = (time.perf_counter() - _t0) * 1000.0
+            if need_price_levels and ohlcv_bar:
+                _t0 = time.perf_counter()
+                breakout_indicators = self.price_levels.on_bar_close(
+                    timeframe,
+                    ohlcv_bar["close"],
+                    ohlcv_bar["high"],
+                    ohlcv_bar["low"],
+                    ohlcv_bar.get("timestamp", 0) or period_start,
+                )
+                _mark("price_levels.on_bar_close", _t0)
+                for name, value in breakout_indicators.items():
+                    self._set(name, value)
 
         # Actualizar indicadores OHLCV y VWAP desde los datos del periodo.
         # Necesario en modo backtest vectorizado donde process_trade() no se llama.
-        close = data.get("close")
-        if close is not None and close > 0:
-            self._set("ohlcv_close", close)
-            self._set(f"ohlcv_{timeframe}_close", close)
-            if data.get("open"):
-                self._set(f"ohlcv_{timeframe}_open", data["open"])
-            if data.get("high"):
-                self._set(f"ohlcv_{timeframe}_high", data["high"])
-            if data.get("low"):
-                self._set(f"ohlcv_{timeframe}_low", data["low"])
+        if need_ohlcv or need_vwap:
+            _t0 = time.perf_counter()
+            close = data.get("close")
+            if close is not None and close > 0:
+                if need_ohlcv:
+                    self._set("ohlcv_close", close)
+                    self._set(f"ohlcv_{timeframe}_close", close)
+                    if data.get("open"):
+                        self._set(f"ohlcv_{timeframe}_open", data["open"])
+                    if data.get("high"):
+                        self._set(f"ohlcv_{timeframe}_high", data["high"])
+                    if data.get("low"):
+                        self._set(f"ohlcv_{timeframe}_low", data["low"])
 
-            vwap = data.get("vwap", 0.0)
-            if vwap > 0:
-                self._set("vwap_session", vwap)
-                self._set(f"vwap_{timeframe}", vwap)
-                self._set("price_above_vwap_session", close > vwap)
+                vwap = data.get("vwap", 0.0)
+                if need_vwap and vwap > 0:
+                    self._set("vwap_session", vwap)
+                    self._set(f"vwap_{timeframe}", vwap)
+                    self._set("price_above_vwap_session", close > vwap)
+            _mark("publish_ohlcv_vwap", _t0)
+
+        total_ms = sum(prof.values())
+        if total_ms >= 10.0:
+            details = ", ".join(f"{name}={ms:.2f}ms" for name, ms in sorted(prof.items(), key=lambda x: x[1], reverse=True))
+            period_profile_logger.info(
+                "[GENERAL-PERIOD-PROFILE] tf=%s start=%.0f total=%.2fms | %s",
+                timeframe,
+                period_start,
+                total_ms,
+                details,
+            )
 
     async def _run_daily_close_followups(self, data: dict, period_start: float) -> None:
         """Ejecuta follow-ups async del cierre diario fuera del hot path."""
@@ -622,7 +691,8 @@ class GeneralModule(BaseIndicatorModule):
 
     async def reset_daily(self) -> None:
         """Reinicia indicadores de sesión."""
-        self.logger.info("Reset diario GeneralModule")
+        _daily_log = self.logger.debug if self._backtest_mode else self.logger.info
+        _daily_log("Reset diario GeneralModule")
         # VWAP sesión se reinicia automáticamente en update_trade por fecha
 
     async def _on_oi_update(self, oi_data: dict) -> None:

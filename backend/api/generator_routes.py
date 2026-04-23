@@ -13,6 +13,8 @@ import asyncio
 import dataclasses
 import json
 import os
+import subprocess
+import sys
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -20,6 +22,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from backend.utils.logger import get_logger
+from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
 
 logger = get_logger(__name__)
 
@@ -56,6 +59,7 @@ def _get_storage():
 
 _current_run_id: str | None = None   # run_id del task en curso (o None)
 _current_task: asyncio.Task | None = None
+_current_process: subprocess.Popen | None = None  # proceso LLM separado (o None)
 
 
 # ── Modelos Pydantic ──────────────────────────────────────────────────────────
@@ -819,13 +823,27 @@ async def llm_cost_report() -> dict:
 
 @router.post("/llm/runs")
 async def start_llm_run(body: LLMRunBody) -> dict:
-    """Inicia un run LLM autónomo en background.
+    """Inicia un run LLM autónomo en un subprocess separado.
 
-    El loop genera, backtestea y evalúa estrategias hasta cumplir criterios
-    de parada (target_passed, max_iterations, budget, etc.).
-    Progreso via WebSocket type='generator_progress' con run_type='llm'.
+    El proceso pesado (backtest + LLM loop) corre fuera del event loop
+    principal para no generar lag en el scheduler de indicadores.
+    Progreso observable vía polling de /llm/runs/{run_id}/status (DB).
+    WebSocket progress no disponible en modo subprocess.
     """
-    global _current_run_id, _current_task
+    global _current_run_id, _current_task, _current_process
+
+    if _current_run_id is not None:
+        # Verificar si el proceso/task anterior sigue vivo
+        if _current_process is not None:
+            ret = _current_process.poll()
+            if ret is not None:
+                # Proceso terminó — limpiar
+                _current_process = None
+                _current_run_id = None
+                _current_task = None
+        elif _current_task is not None and _current_task.done():
+            _current_run_id = None
+            _current_task = None
 
     if _current_run_id is not None:
         raise HTTPException(
@@ -846,8 +864,7 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
 
-    # Inyectar target_passed en fitness_targets para que quede persistido en DB
-    # y sea recuperable en /status aunque el run ya esté completado.
+    # Inyectar target_passed en fitness_targets para persistencia
     if run_config.fitness_targets is None:
         run_config.fitness_targets = {}
     run_config.fitness_targets["target_passed"] = designer_config.target_passed
@@ -857,43 +874,176 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
-    # Persistir el run en DB (status=in_progress)
+    # Preconstruir catalog_snapshot desde el runtime ANTES de persistir el run.
+    # El worker subprocess no tiene acceso al IndicatorRegistry live del backend,
+    # así que debe arrancar con el snapshot ya embebido en DB.
     try:
+        if not run_config.catalog_snapshot.get("allowed_catalog"):
+            allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
+            runtime_registry = getattr(engine, "_indicator_registry", None)
+            if runtime_registry is None:
+                raise RuntimeError(
+                    "El backend principal no tiene IndicatorRegistry inicializado; "
+                    "no se puede construir el catalog_snapshot para el worker subprocess."
+                )
+            allowed_catalog = build_allowed_catalog_from_registry(
+                registry=runtime_registry,
+                modules=allowed_modules,
+                backtest_mode=run_config.backtest_mode,
+            )
+            run_config.catalog_snapshot["allowed_catalog"] = {
+                mod: [
+                    {
+                        "name": ind["name"],
+                        "module": ind["module"],
+                        "type": ind["type"],
+                        "description": ind["description"],
+                    }
+                    for ind in indicators
+                ]
+                for mod, indicators in allowed_catalog.items()
+            }
+            run_config.catalog_snapshot["allowed_modules"] = allowed_modules
+            run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+    except Exception as exc:
+        logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "No se pudo construir el catálogo de indicadores para el worker LLM. "
+                f"Detalle: {exc}"
+            ),
+        )
+
+    # Persistir el run en DB — incluye config_json con designer embebido
+    try:
+        # Enriquecer config_json con la config del designer para que el worker pueda reconstruirla
+        designer_dict = {
+            "provider": designer_config.provider,
+            "model": designer_config.model,
+            "temperature": designer_config.temperature,
+            "max_tokens": designer_config.max_tokens,
+            "response_format": designer_config.response_format,
+            "target_passed": designer_config.target_passed,
+            "max_budget_usd": designer_config.max_budget_usd,
+            "max_failures": designer_config.max_failures,
+            "patience": designer_config.patience,
+            "dry_run": designer_config.dry_run,
+            "context_window_budget": designer_config.context_window_budget,
+            "max_context_turns": designer_config.max_context_turns,
+        }
         await storage.save_llm_run(run_config)
+        # Actualizar config_json embebiendo designer_dict para el worker
+        _conn = storage._db._conn
+        if _conn is not None:
+            try:
+                async with _conn.execute(
+                    "SELECT config_json FROM generator_runs WHERE run_id = ?", (run_id,)
+                ) as cur:
+                    row = await cur.fetchone()
+                existing = json.loads(row[0]) if row and row[0] else {}
+                existing["designer"] = designer_dict
+                await _conn.execute(
+                    "UPDATE generator_runs SET config_json = ? WHERE run_id = ?",
+                    (json.dumps(existing, default=str), run_id),
+                )
+                await _conn.commit()
+            except Exception as exc:
+                logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         logger.error("Error creando LLM run en DB: %s", exc)
         raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
 
-    # Registrar WS progress callback
-    def _ws_progress_callback(progress_data: dict) -> None:
-        if _ws_manager:
+    # ── Lanzar worker en subprocess separado ──────────────────────────────────
+    from backend.storage.database import DB_PATH as _DB_PATH
+    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    data_dir = getattr(engine, "data_dir", "data")
+
+    cmd = [
+        sys.executable, "-m", "backend.generator.worker",
+        run_id,
+        "--db-path", db_path,
+        "--data-dir", data_dir,
+    ]
+
+    # Redirigir stdout/stderr del worker a un archivo de log dedicado.
+    # Esto evita que los logs del backtest/LLM contaminen la consola del backend.
+    logs_dir = os.path.join(os.getcwd(), "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    worker_log_path = os.path.join(logs_dir, f"llm_worker_{run_id}.log")
+
+    try:
+        worker_log_fh = open(worker_log_path, "w", encoding="utf-8", buffering=1)  # line-buffered
+    except OSError as exc:
+        logger.warning("No se pudo abrir log file para worker %s: %s — usando herencia", run_id, exc)
+        worker_log_fh = None
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=os.getcwd(),
+            stdout=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
+            stderr=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
+        )
+        # Cerrar el file handle en el proceso padre — el hijo ya heredó los FDs
+        if worker_log_fh is not None:
+            worker_log_fh.close()
+    except Exception as exc:
+        if worker_log_fh is not None:
             try:
-                _ws_manager.send_generator_progress(progress_data)
+                worker_log_fh.close()
             except Exception:
                 pass
+        logger.error("Error lanzando worker subprocess: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error al lanzar worker: {exc}")
 
-    # Registrar WS activity callback (llm_activity step-level)
-    def _ws_activity_callback(activity_data: dict) -> None:
-        if _ws_manager:
-            try:
-                _ws_manager.send_llm_activity(activity_data)
-            except Exception:
-                pass
-
-    engine._progress_callbacks.clear()
-    engine._activity_callbacks.clear()
-    engine.register_progress_callback(_ws_progress_callback)
-    engine.register_activity_callback(_ws_activity_callback)
-
-    # Iniciar en background
     _current_run_id = run_id
-    task = asyncio.create_task(
-        _run_llm_in_background(run_config, designer_config, run_id),
-        name=f"llm-run-{run_id}",
-    )
+    _current_process = proc
+
+    # Task ligera que espera la salida del proceso y limpia el estado global
+    async def _watch_subprocess() -> None:
+        global _current_run_id, _current_task, _current_process
+        loop = asyncio.get_event_loop()
+        try:
+            # asyncio.to_thread no bloquea el event loop
+            ret = await asyncio.to_thread(proc.wait)
+            logger.info("Worker subprocess terminó — run_id=%s returncode=%s", run_id, ret)
+            if _ws_manager:
+                try:
+                    # Leer estado final desde DB y notificar por WS
+                    if _storage is not None:
+                        try:
+                            rc = await _storage.get_llm_run_config(run_id)
+                            _ws_manager.send_generator_progress({
+                                "run_id": run_id,
+                                "status": rc.status,
+                                "run_type": "llm",
+                                "passed": rc.passed_count,
+                                "failed": rc.failed_count,
+                                "best_fitness": rc.best_fitness,
+                                "stop_reason": rc.stop_reason,
+                            })
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.error("Error en watcher subprocess: %s", exc)
+        finally:
+            if _current_run_id == run_id:
+                _current_run_id = None
+                _current_task = None
+                _current_process = None
+
+    task = asyncio.create_task(_watch_subprocess(), name=f"watch-llm-{run_id}")
     _current_task = task
+
+    logger.info(
+        "LLM run %s lanzado en subprocess PID=%s — logs en %s",
+        run_id, proc.pid, worker_log_path,
+    )
 
     return {
         "run_id": run_id,
@@ -902,12 +1052,18 @@ async def start_llm_run(body: LLMRunBody) -> dict:
         "max_iterations": run_config.max_iterations,
         "direction": run_config.direction,
         "backtest_mode": run_config.backtest_mode,
+        "subprocess_pid": proc.pid,
     }
 
 
 @router.post("/llm/runs/{run_id}/stop")
 async def stop_llm_run(run_id: str) -> dict:
-    """Solicita parar el run LLM en curso."""
+    """Solicita parar el run LLM en curso.
+
+    Para subprocess: escribe stop_requested=1 en DB (el worker lo detecta
+    en el próximo ciclo de sondeo, ~10s). Si el proceso ya no responde
+    tras 15s adicionales el cliente puede llamar de nuevo para forzar kill.
+    """
     if _current_run_id is None:
         raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
 
@@ -917,17 +1073,55 @@ async def stop_llm_run(run_id: str) -> dict:
             detail=f"run_id '{run_id}' no coincide con el run activo '{_current_run_id}'",
         )
 
-    engine = _get_engine()
-    engine.request_stop()
+    # Señalizar vía DB (para el worker subprocess)
+    storage = _get_storage()
+    try:
+        await storage.request_llm_stop(run_id)
+    except Exception as exc:
+        logger.warning("Error escribiendo stop_requested en DB: %s", exc)
+
+    # También señalizar el engine en memoria (por si el run corre in-process)
+    if _engine is not None:
+        try:
+            _engine.request_stop()
+        except Exception:
+            pass
 
     return {"status": "stop_requested", "run_id": run_id}
 
 
 @router.get("/llm/runs/{run_id}/status")
 async def llm_run_status(run_id: str) -> dict:
-    """Estado del run LLM: si está activo retorna progreso en vivo, si no lee DB."""
-    # Run activo en memoria
-    if _current_run_id == run_id and _engine is not None:
+    """Estado del run LLM: si está activo retorna progreso en vivo, si no lee DB.
+
+    En modo subprocess, el engine en memoria no tiene progreso del run — la fuente
+    de verdad es siempre la DB (actualizada directamente por el worker).
+    """
+    # Modo subprocess activo para este run_id — ir directo a DB
+    if _current_run_id == run_id and _current_process is not None:
+        storage = _get_storage()
+        try:
+            run_config = await storage.get_llm_run_config(run_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
+        ft = run_config.fitness_targets or {}
+        target_passed = ft.get("target_passed")
+        proc_alive = _current_process.poll() is None
+        return {
+            "run_id": run_id,
+            "status": run_config.status if not proc_alive else "in_progress",
+            "run_type": "llm",
+            "max_iterations": run_config.max_iterations,
+            "target_passed": target_passed,
+            "passed_count": run_config.passed_count,
+            "failed_count": run_config.failed_count,
+            "best_fitness": run_config.best_fitness,
+            "stop_reason": getattr(run_config, "stop_reason", None),
+            "subprocess_alive": proc_alive,
+        }
+
+    # Modo in-process (legado / combinator runs): leer del engine en memoria
+    if _current_run_id == run_id and _engine is not None and _current_process is None:
         progress = getattr(_engine, "_current_run", None)
         if progress is not None:
             # Leer max_iterations y target_passed desde el iterator activo
@@ -947,7 +1141,7 @@ async def llm_run_status(run_id: str) -> dict:
                 "progress": progress.to_dict() if hasattr(progress, "to_dict") else progress,
             }
 
-    # Run ya completado → leer desde DB
+    # Run ya completado (o no activo) → leer desde DB
     storage = _get_storage()
     try:
         run_config = await storage.get_llm_run_config(run_id)
@@ -1010,7 +1204,7 @@ async def get_active_llm_run() -> dict:
     Solo retorna active=true cuando:
       - _current_run_id no es None
       - el run_id empieza con 'llm_' (es run_type='llm')
-      - el status en DB es efectivamente in_progress (o hay task viva en memoria)
+      - el proceso subprocess sigue vivo O el status en DB es in_progress
 
     Response: { active: bool, run_id: str | null, status: str | null }
     """
@@ -1018,7 +1212,16 @@ async def get_active_llm_run() -> dict:
     if _current_run_id is None or not _current_run_id.startswith("llm_"):
         return {"active": False, "run_id": None, "status": None}
 
-    # Verificar que la task de background sigue viva
+    # Verificar proceso subprocess
+    if _current_process is not None:
+        ret = _current_process.poll()
+        if ret is not None:
+            # Proceso terminó pero el watcher aún no limpió el estado
+            return {"active": False, "run_id": _current_run_id, "status": "completed"}
+        # Proceso sigue vivo
+        return {"active": True, "run_id": _current_run_id, "status": "in_progress"}
+
+    # Fallback: verificar task asyncio (modo in-process legacy)
     task_alive = _current_task is not None and not _current_task.done()
     if not task_alive:
         return {"active": False, "run_id": None, "status": None}

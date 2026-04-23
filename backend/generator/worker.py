@@ -1,0 +1,271 @@
+"""
+GeneratorWorker — Subprocess entrypoint para LLM runs.
+
+Se ejecuta en un proceso separado para aislar el backtest/evaluation
+del event loop del backend principal.
+
+Uso:
+    python -m backend.generator.worker <run_id> [--db-path PATH] [--data-dir PATH]
+
+El worker:
+  1. Abre la DB SQLite con aiosqlite (acceso directo, sin FastAPI).
+  2. Reconstruye LLMRunConfig y DesignerConfig desde la DB.
+  3. Ejecuta el loop GeneratorEngine.run_llm().
+  4. Persiste resultados directamente en la DB.
+  5. Sondea la columna stop_requested para detención cooperativa.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+# Asegurar que el directorio raíz del proyecto esté en sys.path
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("generator.worker")
+
+
+def _silence_noisy_loggers() -> None:
+    """Suprime loggers de alta frecuencia que spamearían el archivo de log del worker.
+
+    Los módulos de backtest/señales emiten mensajes INFO por cada barra, trade
+    o evaluación de señal. En un run de 70 días × backtest modo precise estos
+    pueden sumar decenas de miles de líneas y ocultar lo que realmente importa.
+    Se bajan a WARNING para mantener solo errores reales.
+    """
+    noisy = [
+        "signals.trigger_evaluator",
+        "signals.signal_logger",
+        "signals.exit_manager",
+        "signals.engine",
+        "signals.market_mode",
+        "signals.context_evaluator",
+        "signals.strategy_loader",
+        "backtest.replay",
+        "backtest.simulator",
+        "backend.indicators.orderflow.footprint",
+        "backend.indicators.orderflow",
+        "backend.indicators.general",
+        "backend.indicators.general.module",
+    ]
+    for name in noisy:
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+
+# ── Helpers de DB directa (sin Database wrapper async) ───────────────────────
+
+async def _open_db(db_path: str):
+    """Abre la conexión aiosqlite y habilita WAL."""
+    import aiosqlite
+    conn = await aiosqlite.connect(db_path)
+    await conn.execute("PRAGMA journal_mode=WAL;")
+    await conn.execute("PRAGMA busy_timeout=10000;")  # 10s espera si hay lock
+    conn.row_factory = aiosqlite.Row
+    return conn
+
+
+async def _fetch_run_row(conn, run_id: str) -> dict | None:
+    """Lee la fila completa de generator_runs para el run_id."""
+    async with conn.execute(
+        "SELECT * FROM generator_runs WHERE run_id = ?", (run_id,)
+    ) as cur:
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row))
+
+
+async def _check_stop_requested(conn, run_id: str) -> bool:
+    """Lee stop_requested desde la DB. Retorna True si se solicitó detención."""
+    try:
+        async with conn.execute(
+            "SELECT stop_requested FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            if row:
+                return bool(row[0])
+    except Exception:
+        pass
+    return False
+
+
+async def _mark_run_failed(conn, run_id: str, error_msg: str) -> None:
+    """Marca el run como fallido en la DB."""
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        await conn.execute(
+            """
+            UPDATE generator_runs
+               SET status = 'error', error_message = ?, completed_at = ?, updated_at = ?
+             WHERE run_id = ?
+            """,
+            (error_msg[:2000], now, now, run_id),
+        )
+        await conn.commit()
+    except Exception as exc:
+        logger.error("Error marcando run fallido: %s", exc)
+
+
+# ── Punto de entrada principal ────────────────────────────────────────────────
+
+async def _run(run_id: str, db_path: str, data_dir: str) -> None:
+    """Lógica principal del worker."""
+    # Suprimir loggers de alta frecuencia antes de cualquier import pesado
+    _silence_noisy_loggers()
+
+    logger.info("Worker iniciado — run_id=%s db=%s data_dir=%s", run_id, db_path, data_dir)
+
+    # 1. Conectar DB
+    conn = await _open_db(db_path)
+
+    try:
+        # 2. Leer fila del run
+        row = await _fetch_run_row(conn, run_id)
+        if row is None:
+            logger.error("Run %s no encontrado en la DB. Abortando.", run_id)
+            return
+
+        # 3. Reconstruir LLMRunConfig desde la fila
+        from backend.generator.models import LLMRunConfig
+        run_config = LLMRunConfig.from_db_row(row)
+
+        # 4. Reconstruir DesignerConfig desde config_json
+        from backend.generator.llm_designer.models import DesignerConfig
+        try:
+            config_payload = json.loads(row.get("config_json") or "{}")
+            designer_payload = config_payload.get("designer", {})
+        except Exception:
+            designer_payload = {}
+
+        designer_config = DesignerConfig(
+            provider=designer_payload.get("provider", "anthropic"),
+            model=designer_payload.get("model"),
+            temperature=float(designer_payload.get("temperature", 0.7)),
+            max_tokens=int(designer_payload.get("max_tokens", 4096)),
+            response_format=designer_payload.get("response_format", "yaml_strategy"),
+            target_passed=int(designer_payload.get("target_passed", 1)),
+            max_budget_usd=float(designer_payload.get("max_budget_usd", 1.0)),
+            max_failures=int(designer_payload.get("max_failures", 5)),
+            patience=int(designer_payload.get("patience", 10)),
+            dry_run=bool(designer_payload.get("dry_run", False)),
+            context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),
+            max_context_turns=int(designer_payload.get("max_context_turns", 20)),
+        )
+
+        # 5. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
+            (now, run_id),
+        )
+        await conn.commit()
+
+        # 6. Construir GeneratorStorage apuntando al mismo DB
+        from backend.storage.database import Database
+        db_wrapper = Database(db_path=db_path)
+        db_wrapper._conn = conn  # reusar la conexión ya abierta
+
+        from backend.generator.storage import GeneratorStorage
+        storage = GeneratorStorage(db_wrapper)
+        # No llamamos initialize() — la DB ya está migrada por el backend principal
+
+        # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
+        from backend.generator.engine import GeneratorEngine
+        engine = GeneratorEngine(data_dir=data_dir)
+
+        # 8. Stop polling cooperativo — sondear DB cada 10s
+        stop_poll_interval = 10.0
+        last_stop_check = time.time()
+
+        async def _on_iteration_progress(progress_data: dict) -> None:
+            nonlocal last_stop_check
+            now_t = time.time()
+            if now_t - last_stop_check >= stop_poll_interval:
+                last_stop_check = now_t
+                if await _check_stop_requested(conn, run_id):
+                    logger.info("stop_requested detectado en DB — solicitando stop al engine")
+                    engine.request_stop()
+
+        engine.register_progress_callback(_on_iteration_progress)
+
+        # 9. Ejecutar el loop
+        logger.info("Iniciando run_llm para %s", run_id)
+        summary = await engine.run_llm(run_config, designer_config, storage)
+
+        # 10. Finalizar
+        stop_reason_val = summary.stop_reason.value if summary.stop_reason else None
+        final_status = "stopped" if stop_reason_val in ("stopped", "error") else "completed"
+
+        completed_at = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            UPDATE generator_runs
+               SET status = ?, best_fitness = ?, passed_count = ?,
+                   failed_count = ?, stop_reason = ?, completed_at = ?, updated_at = ?
+             WHERE run_id = ?
+            """,
+            (
+                final_status,
+                summary.best_fitness,
+                summary.passed_count,
+                summary.failed_count,
+                stop_reason_val,
+                completed_at,
+                completed_at,
+                run_id,
+            ),
+        )
+        await conn.commit()
+        logger.info(
+            "Worker completado — run_id=%s status=%s passed=%d cost=$%.4f",
+            run_id, final_status, summary.passed_count, summary.total_cost_usd,
+        )
+
+    except Exception as exc:
+        logger.exception("Worker error para run %s: %s", run_id, exc)
+        try:
+            await _mark_run_failed(conn, run_id, str(exc))
+        except Exception:
+            pass
+    finally:
+        try:
+            await conn.close()
+        except Exception:
+            pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="RTB-Flow LLM Generator Worker")
+    parser.add_argument("run_id", help="run_id del LLM run a ejecutar")
+    parser.add_argument(
+        "--db-path",
+        default=os.environ.get("RTB_DB_PATH", "rtbflow.db"),
+        help="Ruta a la DB SQLite (default: rtbflow.db)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=os.environ.get("RTB_DATA_DIR", "data"),
+        help="Directorio de datos (default: data)",
+    )
+    args = parser.parse_args()
+
+    asyncio.run(_run(args.run_id, args.db_path, args.data_dir))
+
+
+if __name__ == "__main__":
+    main()

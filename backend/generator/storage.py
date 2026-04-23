@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -206,6 +206,9 @@ class GeneratorStorage:
             current_version = 4
         if current_version < 5:
             await self._migrate_to_v5(conn)
+            current_version = 5
+        if current_version < 6:
+            await self._migrate_to_v6(conn)
 
         await conn.commit()
         logger.info(
@@ -283,6 +286,16 @@ class GeneratorStorage:
         if "stop_reason" not in run_cols:
             await conn.execute(
                 "ALTER TABLE generator_runs ADD COLUMN stop_reason TEXT;"
+            )
+        await conn.execute(f"PRAGMA user_version = 5;")
+
+    async def _migrate_to_v6(self, conn: Any) -> None:
+        """Migración v5->v6: columna stop_requested para parada cooperativa subprocess."""
+        logger.info("GeneratorStorage: aplicando migracion v5->v6")
+        run_cols = await self._get_table_columns(conn, "generator_runs")
+        if "stop_requested" not in run_cols:
+            await conn.execute(
+                "ALTER TABLE generator_runs ADD COLUMN stop_requested INTEGER DEFAULT 0;"
             )
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -437,6 +450,24 @@ class GeneratorStorage:
         await conn.commit()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
+
+    async def request_llm_stop(self, run_id: str) -> bool:
+        """Escribe stop_requested=1 para el run. El worker subprocess lo detecta.
+
+        Retorna True si se actualizó alguna fila (el run existe).
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cursor = await conn.execute(
+            "UPDATE generator_runs SET stop_requested = 1, updated_at = ? WHERE run_id = ?",
+            (now_iso, run_id),
+        )
+        await conn.commit()
+        updated = cursor.rowcount > 0
+        if updated:
+            logger.info("GeneratorStorage: stop_requested=1 para run %s", run_id)
+        return updated
 
     async def get_llm_run_config(self, run_id: str) -> "LLMRunConfig":
         """Reconstruye un LLMRunConfig desde la fila completa de DB.
@@ -807,18 +838,21 @@ class GeneratorStorage:
         """
         conn = self._db._conn
         assert conn is not None
-        where = "WHERE run_id = ?" + (" AND passes_filters = 1" if only_passed else "")
+        where = "WHERE li.run_id = ?" + (" AND li.passes_filters = 1" if only_passed else "")
         async with conn.execute(
             f"""
-            SELECT id, run_id, iteration, strategy_name, yaml_path, yaml_content,
-                   elapsed_seconds, passes_filters, filter_failures,
-                   fitness_score, profit_factor, win_rate, max_drawdown_pct,
-                   total_trades, net_profit, exit_reasons_json,
-                   fitness_breakdown_json, created_at, outcome,
-                   cost_usd, latency_ms, tokens_in, tokens_out
-            FROM llm_iterations
+            SELECT li.id, li.run_id, li.iteration, li.strategy_name, li.yaml_path, li.yaml_content,
+                   li.elapsed_seconds, li.passes_filters, li.filter_failures,
+                   li.fitness_score, li.profit_factor, li.win_rate, li.max_drawdown_pct,
+                   li.total_trades, li.net_profit, li.exit_reasons_json,
+                   li.fitness_breakdown_json, li.created_at, li.outcome,
+                   li.cost_usd, li.latency_ms, li.tokens_in, li.tokens_out,
+                   gs.direction, gs.equity_curve_json, gs.fitness_json
+            FROM llm_iterations li
+            LEFT JOIN generator_strategies gs
+              ON gs.run_id = li.run_id AND gs.iteration_number = li.iteration
             {where}
-            ORDER BY iteration ASC
+            ORDER BY li.iteration ASC
             """,
             (run_id,),
         ) as cur:
@@ -828,7 +862,7 @@ class GeneratorStorage:
             for row in rows:
                 d = dict(zip(cols, row))
                 # Deserializar campos JSON
-                for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json"):
+                for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json"):
                     raw = d.get(field)
                     if raw and isinstance(raw, str):
                         try:

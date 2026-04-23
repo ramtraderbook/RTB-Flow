@@ -20,6 +20,7 @@ class MarketModeClassifier:
         self.registry = registry
         self.current_mode = MarketMode.RANGE
         self.mode_since: float = datetime.utcnow().timestamp() * 1000
+        self._backtest_mode: bool = False
 
     async def classify(self) -> MarketMode:
         """Clasifica el modo de mercado actual."""
@@ -63,7 +64,8 @@ class MarketModeClassifier:
         if new_mode != self.current_mode:
             self.mode_since = datetime.utcnow().timestamp() * 1000
             self.current_mode = new_mode
-            logger.info("Modo de mercado cambiado a: %s", new_mode.value)
+            _mode_log = logger.debug if self._backtest_mode else logger.info
+            _mode_log("Modo de mercado cambiado a: %s", new_mode.value)
 
         return self.current_mode
 

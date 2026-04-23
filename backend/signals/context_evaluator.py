@@ -50,6 +50,8 @@ class ContextEvaluator:
         # Caché del ContextState y timestamp del último cálculo
         self._cached_state: ContextState | None = None
         self._cached_4h_boundary_ms: int | None = None
+        # En modo backtest los logs de ciclo se bajan a DEBUG para evitar spam
+        self._backtest_mode: bool = False
 
     async def evaluate(
         self,
@@ -116,7 +118,8 @@ class ContextEvaluator:
         # Pre-calcular flags de permiso para ambas direcciones.
         state.compute_permissions(_DEFAULT_ALLOWED_MODES, _DEFAULT_ALLOWED_MODES)
 
-        logger.info(
+        _ctx_log = logger.debug if self._backtest_mode else logger.info
+        _ctx_log(
             "Context evaluado: Mode=%s",
             state.market_mode,
         )

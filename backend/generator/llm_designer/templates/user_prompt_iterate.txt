@@ -12,13 +12,9 @@
 
 {result_detail}
 
----
-
 ## Instrucciones para la siguiente iteración
 
 {iteration_instructions}
-
----
 
 **Recuerda**: solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial. No inventes nombres. No uses módulos no listados. `stop_loss` siempre dentro de `exit_config`, nunca a nivel top-level. `exit_config` debe contener al menos uno de: `sl_pct`, `sl_range`, `sl_atr_multiple`.
 

@@ -76,6 +76,18 @@ const fmtUSD = (v) => (v == null ? '—' : `$${formatNumber(v, 3)}`)
 const fmtMs = (v) => (v == null ? '—' : `${formatNumber(v / 1000, 1)}s`)
 const fmtTokens = (v) => (v == null ? '—' : formatNumber(v, 0))
 
+function parseFitnessBreakdown(iter) {
+  if (!iter?.fitness_breakdown_json) return {}
+  const raw = iter.fitness_breakdown_json
+  // El backend puede deserializar el JSON antes de enviarlo (objeto) o dejarlo como string
+  if (typeof raw === 'object' && raw !== null) return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return {}
+  }
+}
+
 const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
 const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
 const ddColor = (v) => {
@@ -109,6 +121,7 @@ const COLUMNS = [
   { key: 'win_rate',         label: 'WR%',        width: 50 },
   { key: 'max_drawdown_pct', label: 'DD%',        width: 50 },
   { key: 'total_trades',     label: 'TRADES',     width: 50 },
+  { key: 'stagnation_pct',   label: 'STAG%',      width: 60 },
   { key: 'fitness_score',    label: 'FITNESS',    width: 60 },
   { key: 'cost_usd',         label: 'COST$',      width: 60 },
   { key: 'latency_ms',       label: 'LATENCY',    width: 60 },
@@ -168,13 +181,21 @@ export default function LLMIterationsTable({ iterations }) {
               // API returns metrics as top-level fields on the llm_iterations row
               // (profit_factor, win_rate, max_drawdown_pct, total_trades, fitness_score)
               // NOT nested under iter.metrics — read directly from iter.*
-              const pf  = iter.profit_factor    ?? null
-              const wr  = iter.win_rate         ?? null
-              const dd  = iter.max_drawdown_pct ?? null
-              const trds = iter.total_trades    ?? null
-              const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
-              // iteration_number comes from DB column "iteration"
-              const iterNum = iter.iteration_number ?? iter.iteration ?? idx + 1
+               const breakdown = parseFitnessBreakdown(iter)
+               const pf  = iter.profit_factor    ?? breakdown.profit_factor ?? null
+               const wr  = iter.win_rate         ?? breakdown.win_rate ?? null
+               const dd  = iter.max_drawdown_pct ?? breakdown.max_drawdown_pct ?? null
+               const trds = iter.total_trades    ?? breakdown.total_trades ?? null
+               const stagnationPct = breakdown.stagnation_pct ?? null
+               const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
+               // iteration_number comes from DB column "iteration"
+               const iterNum = iter.iteration_number ?? iter.iteration ?? idx + 1
+               const enrichedIter = {
+                 ...iter,
+                 metrics: breakdown,
+                 fitness_failures: iter.fitness_failures || breakdown.filter_failures || breakdown.failures || [],
+                 error_msg: iter.error_msg || null,
+               }
 
               return [
                 <tr
@@ -225,6 +246,18 @@ export default function LLMIterationsTable({ iterations }) {
                     {trds ?? '—'}
                   </td>
 
+                  {/* STAG% */}
+                  <td
+                    style={{
+                      ...S.td,
+                      color: stagnationPct == null ? '#6b7280' : stagnationPct <= 30 ? '#4ade80' : stagnationPct <= 50 ? '#fbbf24' : '#f87171',
+                      fontWeight: stagnationPct != null && stagnationPct > 50 ? 'bold' : 'normal',
+                    }}
+                    title={stagnationPct != null ? `Estancamiento: ${fmtPct(stagnationPct)}` : 'Sin dato de estancamiento'}
+                  >
+                    {fmtPct(stagnationPct)}
+                  </td>
+
                   {/* FITNESS */}
                   <td style={{ ...S.td, color: fitnessColor(iter.fitness_score), fontWeight: 'bold' }}>
                     {fmt(iter.fitness_score, 3)}
@@ -259,7 +292,7 @@ export default function LLMIterationsTable({ iterations }) {
                 isExpanded && (
                   <tr key={`exp-${iter.id}`}>
                     <td colSpan={COLUMNS.length} style={{ padding: '4px 0 8px 0', border: 'none' }}>
-                      <LLMReasoningPanel iteration={iter} />
+                      <LLMReasoningPanel iteration={enrichedIter} />
                     </td>
                   </tr>
                 ),

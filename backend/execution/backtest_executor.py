@@ -277,6 +277,7 @@ async def _run_with_pm_injection(
     signal_engine = SignalEngine(registry)
     signal_engine._backtest_mode = True
     signal_engine.trigger_evaluator._backtest_mode = True
+    signal_engine.context_evaluator._backtest_mode = True   # suprimir spam de logs por ciclo
     signal_engine.trigger_evaluator._freshness_tracker = None
     signal_engine.exit_manager._freshness_tracker = None
     signal_engine.load_strategies_from_dir(strategies_dir)

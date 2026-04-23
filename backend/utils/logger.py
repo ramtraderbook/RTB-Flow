@@ -35,7 +35,11 @@ def get_logger(name: str) -> logging.Logger:
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
+        # Respetar un nivel configurado previamente (ej: worker que silencia
+        # loggers antes de importar módulos). Solo aplicar INFO si el logger
+        # aún está en NOTSET.
+        if logger.level in (logging.NOTSET, 0):
+            logger.setLevel(logging.INFO)
         logger.propagate = False
 
     return logger

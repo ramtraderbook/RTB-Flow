@@ -365,7 +365,10 @@ class PromptBuilder:
         if "trades" in failures or "trade" in " ".join(last.filter_failures).lower():
             instructions.append(
                 "- **Pocos trades**: Las condiciones son muy restrictivas. "
-                "Reduce el número de required_conditions o relaja los thresholds."
+                "Reduce el número de required_conditions a 1-2, usa optional_conditions con min_required=1 y relaja los thresholds."
+            )
+            instructions.append(
+                "- Evita umbrales absolutos agresivos de delta/volumen. Prefiere señales categóricas como `*_direction`, `*_regime`, `*_increasing`, `*_active` para producir más setups."
             )
         if "wr" in failures or "win" in " ".join(last.filter_failures).lower():
             instructions.append(

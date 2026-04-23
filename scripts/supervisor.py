@@ -65,6 +65,12 @@ COOLDOWN_WINDOW_S = 600      # ventana deslizante (10 min)
 COOLDOWN_DURATION_S = 1800   # duración del cooldown (30 min)
 STATUS_LOG_INTERVAL_S = 7200 # log de estado cada 2 horas
 PORT_KILL_WAIT_S = 3         # espera tras matar proceso en puerto 8000
+# Debounce del HFRecorder: número de ciclos consecutivos con status no-running
+# (timeout OR running=false) necesarios antes de intentar reiniciar el recorder.
+# Esto evita falsos reinicios cuando el backend está temporalmente ocupado (LLM run,
+# backtest pesado, lag del event loop) y el endpoint /recorder/depth-hf/status no
+# responde a tiempo. Valor 2 = 2 ciclos × 30s = 60s de tolerancia mínima.
+RECORDER_RESTART_CONSECUTIVE_FAILS = 2
 
 # Windows process creation flags
 DETACHED_PROCESS = 0x00000008
@@ -115,6 +121,7 @@ def _load_state() -> dict:
                 if ts > window_start
             ]
             state.setdefault("hot_path_degraded_count", 0)
+            state.setdefault("recorder_not_running_count", 0)
             return state
         except Exception:
             pass
@@ -130,6 +137,7 @@ def _load_state() -> dict:
         "cooldown_count": 0,
         "in_cooldown": False,
         "cooldown_until": None,
+        "recorder_not_running_count": 0,
     }
 
 
@@ -727,9 +735,47 @@ def _run_supervisor_loop() -> None:
                 state["hot_path_degraded_count"] = 0
                 _save_state(state)
                 rec_data = _get("/recorder/depth-hf/status", timeout=3)
-                if not rec_data or not rec_data.get("running"):
-                    logger.warning("HFRecorder detenido — reiniciando...")
-                    _ensure_recorder(state)
+                if rec_data is not None and rec_data.get("running"):
+                    # Recorder confirma que está grabando — resetear contador de fallos
+                    if state.get("recorder_not_running_count", 0) > 0:
+                        state["recorder_not_running_count"] = 0
+                        _save_state(state)
+                elif rec_data is None:
+                    # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
+                    # NO contar como fallo real: es un falso positivo frecuente bajo carga
+                    fails = state.get("recorder_not_running_count", 0) + 1
+                    state["recorder_not_running_count"] = fails
+                    _save_state(state)
+                    logger.debug(
+                        "HFRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
+                        fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
+                    )
+                    if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
+                        logger.warning(
+                            "HFRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
+                            fails,
+                        )
+                        state["recorder_not_running_count"] = 0
+                        _save_state(state)
+                        _ensure_recorder(state)
+                else:
+                    # rec_data disponible pero running=False — recorder realmente detenido
+                    fails = state.get("recorder_not_running_count", 0) + 1
+                    state["recorder_not_running_count"] = fails
+                    _save_state(state)
+                    if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
+                        logger.warning(
+                            "HFRecorder detenido (%d ciclos consecutivos) — reiniciando...",
+                            fails,
+                        )
+                        state["recorder_not_running_count"] = 0
+                        _save_state(state)
+                        _ensure_recorder(state)
+                    else:
+                        logger.info(
+                            "HFRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
+                            fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
+                        )
 
                 if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
                     _log_periodic_status(state)

@@ -100,9 +100,11 @@ class ResponseParser:
                 error="No se encontró YAML válido en la respuesta del LLM",
             )
 
-        # Intentar parsear el YAML extraído
+        # Intentar parsear el YAML extraído.
+        # Tolerar respuestas con múltiples documentos YAML: tomar el primer dict.
         try:
-            yaml_dict = yaml.safe_load(yaml_raw)
+            yaml_docs = list(yaml.safe_load_all(yaml_raw))
+            yaml_dict = next((doc for doc in yaml_docs if isinstance(doc, dict)), None)
         except yaml.YAMLError as exc:
             return ParseResult(
                 success=False,
@@ -117,6 +119,12 @@ class ResponseParser:
                 yaml_raw=yaml_raw,
                 reasoning=reasoning,
                 error=f"El YAML no es un dict — tipo obtenido: {type(yaml_dict).__name__}",
+            )
+
+        if len(yaml_docs) > 1:
+            logger.warning(
+                "[ResponseParser] Se detectaron %d documentos YAML; se usa el primero válido.",
+                len(yaml_docs),
             )
 
         # Normalizar el YAML limpio (re-serializar para formato consistente)

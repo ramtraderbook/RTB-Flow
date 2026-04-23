@@ -1,6 +1,7 @@
 """OrderFlowModule — Módulo 3.1 Order Flow."""
 from __future__ import annotations
 import asyncio
+import logging
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -25,6 +26,7 @@ from backend.indicators.orderflow.level_rejection import LevelRejectionCalculato
 FOOTPRINT_LIVE_TFS = ("1h", "4h", "1D")
 FOOTPRINT_LIVE_PUBLISH_THROTTLE_S = 0.25
 TRADE_PUBLISH_THROTTLE_S = 0.25
+period_profile_logger = logging.getLogger("indicators.orderflow.period_profile")
 
 
 class OrderFlowModule(BaseIndicatorModule):
@@ -57,6 +59,7 @@ class OrderFlowModule(BaseIndicatorModule):
         self._on_alert: Any | None = None
         self._footprint_live_last_publish_trade_ts: dict[str, float] = {tf: 0.0 for tf in FOOTPRINT_LIVE_TFS}
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
+        self._fast_required_indicators: set[str] | None = None
 
     def set_alert_callback(self, callback: Any) -> None:
         """Registra callback para alertas P1 inmediatas."""
@@ -155,6 +158,30 @@ class OrderFlowModule(BaseIndicatorModule):
         self._set("liq_cascade_count", None)
         self._set("liq_recent_list", [])
 
+    def configure_fast_backtest(self, required_indicators: set[str] | None = None) -> None:
+        """Activa fast-path selectivo para backtest fast.
+
+        Si `required_indicators` se provee, solo se publican familias realmente
+        referenciadas por las estrategias cargadas (más dependencias internas del
+        market mode añadidas por SignalEngine).
+        """
+        self._fast_required_indicators = set(required_indicators or [])
+
+    def _needs_any(self, *prefixes: str) -> bool:
+        if self._fast_required_indicators is None:
+            return True
+        return any(
+            indicator.startswith(prefix)
+            for indicator in self._fast_required_indicators
+            for prefix in prefixes
+        )
+
+    def _needs_exact(self, *names: str) -> bool:
+        if self._fast_required_indicators is None:
+            return True
+        required = self._fast_required_indicators
+        return any(name in required for name in names)
+
     async def process_trade(self, trade: dict) -> None:
         """Cada trade del aggTrade stream."""
         self.process_trade_sync(trade)
@@ -225,6 +252,11 @@ class OrderFlowModule(BaseIndicatorModule):
 
     def on_period_close_sync(self, timeframe: str, data: dict, period_start: float) -> None:
         """Versión síncrona del cierre de periodo para el scheduler."""
+        prof: dict[str, float] = {}
+
+        def _mark(name: str, t0: float) -> None:
+            prof[name] = (time.perf_counter() - t0) * 1000.0
+
         # Extraer datos pre-calculados del data dict ANTES de close_period
         # (en backtest vectorizado, process_trade() nunca se llama, por lo que
         # los sub-calculadores tienen datos vacíos. Hay que inyectar los valores
@@ -234,6 +266,7 @@ class OrderFlowModule(BaseIndicatorModule):
         precomputed_sell = data.get("sell_volume", 0.0) or 0.0
 
         if getattr(self, "_backtest_vectorized", False) and precomputed_delta != 0.0:
+            _t0 = time.perf_counter()
             # CVD: acumular delta de la barra antes de close_period
             # para que el historial registre el valor correcto (no 0.0)
             self.cvd._cvd[timeframe] += precomputed_delta
@@ -249,25 +282,44 @@ class OrderFlowModule(BaseIndicatorModule):
             abs_buf["open"] = float(data.get("open") or close_price)
             abs_buf["close"] = close_price
             abs_buf["initialized"] = True
+            _mark("vectorized_prep", _t0)
 
         # Cerrar todos los sub-calculadores
+        _t0 = time.perf_counter()
         delta_bar = self.delta.close_period(timeframe, period_start)
+        _mark("delta.close_period", _t0)
+        _t0 = time.perf_counter()
         self.cvd.close_period(timeframe, period_start)
+        _mark("cvd.close_period", _t0)
+        _t0 = time.perf_counter()
         self.imbalance.close_period(timeframe)
+        _mark("imbalance.close_period", _t0)
+        _t0 = time.perf_counter()
         absorption_bar = self.absorption.close_period(timeframe)
+        _mark("absorption.close_period", _t0)
+        _t0 = time.perf_counter()
         self.liquidations.close_period(timeframe, data)
+        _mark("liquidations.close_period", _t0)
+        _t0 = time.perf_counter()
         self.trapped.close_period(timeframe)
+        _mark("trapped.close_period", _t0)
+        _t0 = time.perf_counter()
         self.footprint.close_period(timeframe, period_start)
+        _mark("footprint.close_period", _t0)
         if timeframe in FOOTPRINT_LIVE_TFS:
+            _t0 = time.perf_counter()
             self._update_footprint_live_indicators(timeframe, force=True)
+            _mark("footprint_live_update", _t0)
 
         # Guardar snapshots para percentiles — aggressive orders y sweep detector
         # Solo para TFs que tienen historial de snapshots (5m, 15m, 1h)
         if timeframe in ("5m", "15m", "1h"):
+            _t0 = time.perf_counter()
             now_ts_s = self._last_trade_ts_s or None
             self.aggressive.snapshot_rolling_window(timeframe, now_ts_s=now_ts_s)
             self.sweep.snapshot_window(timeframe, now_ts_s=now_ts_s)
             self.trapped.snapshot_window(timeframe, now_ts_s=now_ts_s)
+            _mark("snapshot_windows", _t0)
 
         # En modo backtest vectorizado, corregir delta_history con datos pre-calculados
         # (delta.close_period() registró 0.0 porque process_trade() nunca se llamó)
@@ -282,25 +334,32 @@ class OrderFlowModule(BaseIndicatorModule):
             delta_bar = self.delta._history[timeframe][-1]
 
         # OI signals
+        _t0 = time.perf_counter()
         oi_results = self.oi_signals.on_period_close(
             timeframe, data,
             delta_bar["delta"],
             data.get("open", data.get("vwap", 0.0)),
             data.get("close", data.get("vwap", 0.0)),
         )
+        _mark("oi_signals.on_period_close", _t0)
 
         # Actualizar todos los indicadores del periodo
         # (delta_accum_24bars_{tf} ya usa el historial corregido)
         close_price = data.get("close") or data.get("vwap") or 0.0
+        _t0 = time.perf_counter()
         self._update_period_indicators(timeframe, current_price=float(close_price))
+        _mark("_update_period_indicators", _t0)
 
         # Actualizar niveles de referencia para level_rejection con los datos más frescos
         # Solo timeframes relevantes para scalping (1h y 4h)
         if timeframe in ("1h", "4h"):
+            _t0 = time.perf_counter()
             self._update_level_rejection_levels(timeframe)
+            _mark("_update_level_rejection_levels", _t0)
 
         # Verificar alertas P1
         if self._on_alert:
+            _t0 = time.perf_counter()
             cluster = self.absorption.detect_cluster(timeframe)
             if cluster["buy_cluster"] or cluster["sell_cluster"]:
                 direction = "BUY" if cluster["buy_cluster"] else "SELL"
@@ -322,6 +381,18 @@ class OrderFlowModule(BaseIndicatorModule):
                         "bars": oi_results.get(f"oi_squeeze_{timeframe}_bars", 0),
                     },
                 })
+            _mark("alert_checks", _t0)
+
+        total_ms = sum(prof.values())
+        if total_ms >= 10.0:
+            details = ", ".join(f"{name}={ms:.2f}ms" for name, ms in sorted(prof.items(), key=lambda x: x[1], reverse=True)[:8])
+            period_profile_logger.info(
+                "[ORDERFLOW-PERIOD-PROFILE] tf=%s start=%.0f total=%.2fms | %s",
+                timeframe,
+                period_start,
+                total_ms,
+                details,
+            )
 
     async def on_period_open(self, timeframe: str, period_start: float) -> None:
         """Abre explícitamente el footprint vivo del periodo siguiente."""
@@ -429,52 +500,69 @@ class OrderFlowModule(BaseIndicatorModule):
 
     def _update_period_indicators(self, timeframe: str, current_price: float = 0.0) -> None:
         """Actualiza indicadores al cerrar un periodo."""
+        need_delta = self._needs_any("delta_") or self._needs_exact("delta_cumulative_session")
+        need_cvd = self._needs_any("cvd_")
+        need_imbalance = self._needs_any("imbalance_")
+        need_absorption = self._needs_any("absorption_")
+        need_trapped = self._needs_any("trapped_")
+        need_footprint = self._needs_any("footprint_")
+        need_naked_vpoc = self._needs_any("naked_vpoc_")
+        need_oi_signals = self._needs_any("oi_")
+        need_liquidations = self._needs_any("liq_")
+
         # Delta
-        delta_indicators = self.delta.get_all_indicators(timeframe)
-        for k, v in delta_indicators.items():
-            self._set(k, v, timeframe=timeframe)
+        delta_indicators = self.delta.get_all_indicators(timeframe) if (need_delta or need_oi_signals) else {}
+        if need_delta:
+            for k, v in delta_indicators.items():
+                self._set(k, v, timeframe=timeframe)
         # En backtest vectorizado, close_period() resetea el delta current a 0.
         # Sobrescribir con el delta de la barra cerrada como proxy para el trigger
         # delta_current_{tf} > 0 / < 0.
-        if getattr(self, "_backtest_vectorized", False):
+        if need_delta and getattr(self, "_backtest_vectorized", False):
             closed_delta = delta_indicators.get(f"delta_{timeframe}", 0.0)
             self._set(f"delta_current_{timeframe}", closed_delta, timeframe=timeframe)
 
         # Session delta (global)
-        self._set("delta_cumulative_session", self.delta._session_delta)
+        if self._needs_exact("delta_cumulative_session"):
+            self._set("delta_cumulative_session", self.delta._session_delta)
 
         # CVD
-        cvd_indicators = self.cvd.get_all_indicators(timeframe)
-        for k, v in cvd_indicators.items():
-            self._set(k, v, timeframe=timeframe)
+        if need_cvd:
+            cvd_indicators = self.cvd.get_all_indicators(timeframe)
+            for k, v in cvd_indicators.items():
+                self._set(k, v, timeframe=timeframe)
 
         # Imbalance
-        imb_indicators = self.imbalance.get_all_indicators(timeframe)
-        for k, v in imb_indicators.items():
-            self._set(k, v, timeframe=timeframe)
+        if need_imbalance:
+            imb_indicators = self.imbalance.get_all_indicators(timeframe)
+            for k, v in imb_indicators.items():
+                self._set(k, v, timeframe=timeframe)
 
         # Absorption
-        abs_indicators = self.absorption.get_all_indicators(timeframe)
-        for k, v in abs_indicators.items():
-            # En backtest vectorizado, los indicadores "cluster" requieren process_trade()
-            # y siempre serían False (sin datos tick-a-tick). Dejarlos como None para
-            # que el TriggerEvaluator use modo permisivo.
-            if getattr(self, "_backtest_vectorized", False) and "cluster" in k:
-                continue
-            self._set(k, v, timeframe=timeframe)
+        if need_absorption:
+            abs_indicators = self.absorption.get_all_indicators(timeframe)
+            for k, v in abs_indicators.items():
+                # En backtest vectorizado, los indicadores "cluster" requieren process_trade()
+                # y siempre serían False (sin datos tick-a-tick). Dejarlos como None para
+                # que el TriggerEvaluator use modo permisivo.
+                if getattr(self, "_backtest_vectorized", False) and "cluster" in k:
+                    continue
+                self._set(k, v, timeframe=timeframe)
 
         # Trapped traders
-        trapped_indicators = self.trapped.get_all_indicators(timeframe)
-        for k, v in trapped_indicators.items():
-            self._set(k, v)
+        if need_trapped:
+            trapped_indicators = self.trapped.get_all_indicators(timeframe)
+            for k, v in trapped_indicators.items():
+                self._set(k, v)
 
         # Footprint
-        fp_indicators = self.footprint.get_all_indicators(timeframe)
-        for k, v in fp_indicators.items():
-            self._set(k, v, timeframe=timeframe)
+        if need_footprint:
+            fp_indicators = self.footprint.get_all_indicators(timeframe)
+            for k, v in fp_indicators.items():
+                self._set(k, v, timeframe=timeframe)
 
         # Naked VPOCs cross-period
-        if current_price > 0:
+        if need_naked_vpoc and current_price > 0:
             tracker = self.footprint.naked_vpoc_tracker
             summary = tracker.get_summary(current_price)
             for tf in TIMEFRAMES:
@@ -491,19 +579,21 @@ class OrderFlowModule(BaseIndicatorModule):
                 self._set(f"naked_vpoc_nearest_below_bars_{tf}", below["bars_ago"] if below else None)
 
         # OI signals
-        oi_indicators = self.oi_signals.get_all_indicators(timeframe)
-        for k, v in oi_indicators.items():
-            self._set(k, v, timeframe=timeframe)
+        if need_oi_signals:
+            oi_indicators = self.oi_signals.get_all_indicators(timeframe)
+            for k, v in oi_indicators.items():
+                self._set(k, v, timeframe=timeframe)
 
         # Liquidaciones
-        liq_indicators = self.liquidations.get_all_indicators()
-        for k, v in liq_indicators.items():
-            # En backtest vectorizado, el forceOrder stream no está disponible.
-            # Volúmenes y cascade deben quedar como None (permisivo) para no bloquear
-            # estrategias que usan liq_short_volume/liq_long_volume como P3.
-            if getattr(self, "_backtest_vectorized", False) and k.startswith("liq_"):
-                continue
-            self._set(k, v)
+        if need_liquidations:
+            liq_indicators = self.liquidations.get_all_indicators()
+            for k, v in liq_indicators.items():
+                # En backtest vectorizado, el forceOrder stream no está disponible.
+                # Volúmenes y cascade deben quedar como None (permisivo) para no bloquear
+                # estrategias que usan liq_short_volume/liq_long_volume como P3.
+                if getattr(self, "_backtest_vectorized", False) and k.startswith("liq_"):
+                    continue
+                self._set(k, v)
 
     def _update_all_realtime_indicators(self) -> None:
         """Inicialización inicial de todos los indicadores."""

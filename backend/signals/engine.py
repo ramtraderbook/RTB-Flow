@@ -127,6 +127,15 @@ class SignalEngine:
         """
         self._position_manager = pm
 
+    def set_backtest_mode(self, enabled: bool) -> None:
+        """Activa/desactiva modo backtest y propaga la bandera a subcomponentes."""
+        self._backtest_mode = enabled
+        self.context_evaluator._backtest_mode = enabled
+        self.trigger_evaluator._backtest_mode = enabled
+        self.market_mode_classifier._backtest_mode = enabled
+        self.exit_manager._backtest_mode = enabled
+        self.signal_logger._backtest_mode = enabled
+
     def set_database(self, db: "Database") -> None:
         """Inyecta la base de datos para persistencia de posición abierta.
 
@@ -192,6 +201,46 @@ class SignalEngine:
 
     def add_strategy(self, strategy: Strategy) -> None:
         self.strategies[strategy.name] = strategy
+
+    def get_referenced_indicators_by_module(self) -> dict[str, set[str]]:
+        """Retorna indicadores realmente referenciados por las estrategias cargadas.
+
+        Normaliza `indicator + timeframe` a la clave real del registry para poder
+        activar fast-paths selectivos en backtest fast sin romper fidelidad.
+        """
+        refs: dict[str, set[str]] = {}
+
+        def _add(module: str | None, indicator: str | None, timeframe: str | None) -> None:
+            if not module or not indicator:
+                return
+            full = indicator.split('.', 1)[0]
+            if timeframe and not full.endswith(f"_{timeframe}"):
+                full = f"{full}_{timeframe}"
+            refs.setdefault(module, set()).add(full)
+
+        for strategy in self.strategies.values():
+            for cond in strategy.required_conditions:
+                _add(cond.module, cond.indicator, cond.timeframe)
+
+            if strategy.optional_conditions is not None:
+                for cond in strategy.optional_conditions.conditions:
+                    _add(cond.module, cond.indicator, cond.timeframe)
+
+            for cond in strategy.exit_conditions:
+                _add(cond.module, cond.indicator, cond.timeframe)
+
+            for cfg in (strategy.stop_loss, strategy.take_profit, strategy.take_profit_2):
+                if cfg is not None:
+                    _add(getattr(cfg, 'module', None), getattr(cfg, 'indicator', None), None)
+
+        # Dependencias internas del contexto/market-mode que el motor necesita aunque
+        # el YAML no las mencione explícitamente.
+        refs.setdefault("orderflow", set()).update({
+            "cvd_divergence_4h",
+            "oi_squeeze_4h",
+        })
+
+        return refs
 
     def touch_source(self, source: str, now_ms: float) -> None:
         """Registra llegada de datos frescos de una fuente de datos.
@@ -364,7 +413,7 @@ class SignalEngine:
                 if signal.type in (SignalType.LONG, SignalType.SHORT) and self._position_manager is not None:
                     can_open, block_reason = self._position_manager.can_open_position(signal)
                     if not can_open:
-                        logger.info("[%s] Señal bloqueada por risk manager: %s", name, block_reason)
+                        (logger.debug if self._backtest_mode else logger.info)("[%s] Señal bloqueada por risk manager: %s", name, block_reason)
                         continue  # skip append, skip counter, skip everything
                 # Only mutate state AFTER passing risk check
                 signals.append(signal)
@@ -419,7 +468,8 @@ class SignalEngine:
         top3 = sorted_strats[:3]
         top3_str = ", ".join(f"{nm}={round(ms/n, 2)}ms" for nm, ms in top3) if top3 else "none"
 
-        logger.info(
+        _timing_log = logger.debug if self._backtest_mode else logger.info
+        _timing_log(
             "[SIGNAL-TIMING] eval=%d n=%d ctx=hits:%d/misses:%d | "
             "mktmode=%.2fms(max %.2f) ctx_eval=%.2fms(max %.2f) "
             "trigger=%.2fms(max %.2f) exit=%.2fms(max %.2f) sig_log=%.2fms(max %.2f) | "
@@ -453,7 +503,8 @@ class SignalEngine:
         # Sincronizar campo para backward compat con exit conditions / status
         self.current_market_mode = self._context.market_mode
 
-        logger.info(
+        _ctx_log = logger.debug if self._backtest_mode else logger.info
+        _ctx_log(
             "Contexto actualizado: Mode=%s",
             self._context.market_mode,
         )
@@ -482,7 +533,7 @@ class SignalEngine:
         para que el siguiente ciclo de 5s ya tenga el contexto actualizado.
         """
         if timeframe == "4h":
-            logger.info("Cierre de vela 4H — forzando recálculo de contexto.")
+            (logger.debug if self._backtest_mode else logger.info)("Cierre de vela 4H — forzando recálculo de contexto.")
             await self._update_context(now_ms)
 
     # ── Evaluación de condición individual ────────────────────────────
@@ -629,7 +680,7 @@ class SignalEngine:
         signals.append(close_signal)
 
         if is_full:
-            logger.info(
+            (logger.debug if self._backtest_mode else logger.info)(
                 "[%s] Posición cerrada: reason=%s price=%.2f pnl=%.2f%%",
                 position.strategy_name,
                 exit_signal.reason,
@@ -648,7 +699,7 @@ class SignalEngine:
             position.remaining_pct = max(0.0, position.remaining_pct - exit_signal.close_pct)
             if exit_signal.reason == "take_profit_1":
                 position.tp1_hit = True
-            logger.info(
+            (logger.debug if self._backtest_mode else logger.info)(
                 "[%s] Salida parcial: reason=%s closed=%.0f%% remaining=%.0f%%",
                 position.strategy_name,
                 exit_signal.reason,
@@ -918,4 +969,5 @@ class SignalEngine:
         self.daily_trade_count.clear()
         if self._position_manager is not None:
             self._position_manager.reset_daily()
-        logger.info("Contadores diarios reiniciados")
+        _daily_log = logger.debug if self._backtest_mode else logger.info
+        _daily_log("Contadores diarios reiniciados")

@@ -171,7 +171,7 @@ class TriggerEvaluator:
         # Calcular convergence_score para logging
         convergence_score = 1 if (all_required_met and optional_check_passed and mode_allows) else 0
 
-        log_level = logging.DEBUG if (self._backtest_mode and signal_str == "HOLD") else logging.INFO
+        log_level = logging.DEBUG if self._backtest_mode else logging.INFO
         logger.log(
             log_level,
             "[%s] signal=%s convergence=%d required_ok=%s optional_ok=%s(%d/%d) mode=%s",

@@ -65,13 +65,15 @@ Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 ## Instrucciones
 
 1. Diseña una estrategia {direction} que explote señales de Order Flow en timeframes cortos ({trigger_timeframes}).
-2. Usa 2-3 indicadores en `required_conditions` (AND lógico) — deben ser señales core de alta confianza.
-3. Agrega 3-5 opciones en `optional_conditions` con `min_required: 2` para aumentar confianza sin sobrefiltrar.
+2. Usa 1-2 indicadores en `required_conditions` (AND lógico) — deben ser señales core de alta confianza, pero SIN sobrefiltrar.
+3. Agrega 2-4 opciones en `optional_conditions` con `min_required: 1` o `2` según complejidad. Prioriza generar suficientes trades.
 4. El SL debe estar entre {sl_range_text} dentro de `exit_config.stop_loss`.
 5. Usa `context_invalidation: true` en el exit_config.
 6. NO incluyas `position_size` — se inyecta automáticamente.
 7. `stop_loss` VA DENTRO de `exit_config`, nunca como campo top-level.
 8. NO uses campo `timeframe` en ninguna condición — el timeframe ya está en el nombre del indicador.
+9. Evita thresholds absolutos extremos (ej: delta > 100000, volume_zscore > 5, etc.) salvo que el catálogo/contexto lo justifique claramente.
+10. Para maximizar trades útiles en fast mode, prefiere indicadores categóricos/booleanos/regímenes (`*_direction`, `*_regime`, `*_increasing`, `*_active`) antes que umbrales numéricos muy restrictivos.
 
 Genera el YAML ahora:
 

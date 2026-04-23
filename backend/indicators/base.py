@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from backend.utils.logger import get_logger
+
+period_close_profiler = logging.getLogger("indicators.period_close_profile")
 
 
 GENERAL_FRONTEND_EXCLUDE_PREFIXES = (
@@ -212,8 +216,22 @@ class IndicatorRegistry:
     async def on_period_close(
         self, timeframe: str, data: dict, period_start: float
     ) -> None:
+        timings: dict[str, float] = {}
         for module in self._modules.values():
+            _t0 = time.perf_counter()
             await module.on_period_close(timeframe, data, period_start)
+            timings[module.module_name] = (time.perf_counter() - _t0) * 1000.0
+
+        total_ms = sum(timings.values())
+        if total_ms >= 10.0:
+            details = ", ".join(f"{name}={ms:.2f}ms" for name, ms in sorted(timings.items(), key=lambda x: x[1], reverse=True))
+            period_close_profiler.info(
+                "[PERIOD-CLOSE-PROFILE] tf=%s start=%.0f total=%.2fms | %s",
+                timeframe,
+                period_start,
+                total_ms,
+                details,
+            )
 
     async def reset_daily(self) -> None:
         for module in self._modules.values():

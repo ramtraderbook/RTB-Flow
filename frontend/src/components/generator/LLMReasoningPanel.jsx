@@ -1,24 +1,31 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import {
+  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
+  ResponsiveContainer, ReferenceLine,
+} from 'recharts'
 import { formatNumber } from '../../utils/format'
-
-// ── Estilos ────────────────────────────────────────────────────────────────────
 
 const S = {
   panel: {
-    background: '#0a0e17',
-    border: '1px solid #1f2937',
+    background: '#0a0f1a',
+    border: '1px solid #1e3a5f',
     borderRadius: 6,
-    padding: 12,
-    marginTop: 8,
+    padding: '14px 16px',
     fontFamily: 'monospace',
     fontSize: 12,
     color: '#e5e7eb',
   },
-  tabRow: {
+  section: { marginBottom: 14 },
+  header: {
     display: 'flex',
-    gap: 4,
-    marginBottom: 10,
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+    gap: 12,
   },
+  title: { color: '#93c5fd', fontWeight: 'bold', fontSize: 13 },
+  subtitle: { color: '#475569', fontSize: 10, marginLeft: 10 },
+  tabs: { display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' },
   tab: (active) => ({
     background: active ? '#1e293b' : 'transparent',
     color: active ? '#f9fafb' : '#6b7280',
@@ -29,21 +36,35 @@ const S = {
     fontSize: 11,
     fontFamily: 'monospace',
     cursor: 'pointer',
-    transition: 'all 0.15s',
   }),
-  pre: {
-    whiteSpace: 'pre-wrap',
-    wordBreak: 'break-word',
-    maxHeight: 400,
-    overflowY: 'auto',
-    margin: 0,
-    fontSize: 11,
-    lineHeight: 1.5,
+  metricGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+    gap: 6,
   },
+  metricCard: {
+    background: '#0f172a',
+    border: '1px solid #1f2937',
+    borderRadius: 4,
+    padding: '6px 10px',
+  },
+  metricLabel: { color: '#6b7280', fontSize: 10, marginBottom: 2 },
+  metricValue: (color) => ({ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 12 }),
+  sectionHeader: {
+    color: '#6b7280',
+    fontSize: 10,
+    fontWeight: 'bold',
+    letterSpacing: '0.1em',
+    textTransform: 'uppercase',
+    marginBottom: 8,
+    paddingBottom: 4,
+    borderBottom: '1px solid #1f2937',
+  },
+  yamlWrap: { position: 'relative' },
   yamlPre: {
     whiteSpace: 'pre',
     overflowX: 'auto',
-    maxHeight: 400,
+    maxHeight: 420,
     overflowY: 'auto',
     margin: 0,
     fontSize: 11,
@@ -53,20 +74,6 @@ const S = {
     padding: 10,
     borderRadius: 4,
   },
-  metricsGrid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(3, 1fr)',
-    gap: 6,
-  },
-  metricChip: {
-    background: '#111827',
-    border: '1px solid #1f2937',
-    borderRadius: 4,
-    padding: '6px 8px',
-    textAlign: 'center',
-  },
-  metricLabel: { color: '#6b7280', fontSize: 9, marginBottom: 2 },
-  metricValue: (color) => ({ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 13 }),
   copyBtn: {
     position: 'absolute',
     top: 8,
@@ -80,171 +87,326 @@ const S = {
     fontFamily: 'monospace',
     cursor: 'pointer',
   },
+  failureBox: {
+    background: '#2a1f0a',
+    border: '1px solid #fbbf24',
+    borderRadius: 4,
+    padding: '8px 10px',
+  },
+  errorBox: {
+    background: '#2a0a0a',
+    border: '1px solid #f87171',
+    borderRadius: 4,
+    padding: '8px 10px',
+    color: '#fca5a5',
+    fontSize: 11,
+    marginBottom: 8,
+    whiteSpace: 'pre-wrap',
+  },
+  empty: { color: '#4b5563', fontSize: 11, padding: '8px 0' },
+  reasonRow: { display: 'flex', flexDirection: 'column', gap: 5 },
 }
-
-// ── Helpers ────────────────────────────────────────────────────────────────────
 
 const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
 const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
 const fmtUSD = (v) => (v == null ? '—' : `$${formatNumber(v, 2)}`)
 
 const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+const wrColor = (v) => (v == null ? '#6b7280' : v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
 const ddColor = (v) => {
   if (v == null) return '#6b7280'
   const abs = Math.abs(v)
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
 }
+const fitColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const pnlColor = (v) => (v == null ? '#6b7280' : v >= 0 ? '#4ade80' : '#f87171')
 
-// ── Component ──────────────────────────────────────────────────────────────────
+function fmtLabel(ms) {
+  if (!ms) return ''
+  try {
+    const d = new Date(ms)
+    return d.toLocaleDateString('es-ES', { month: '2-digit', day: '2-digit' })
+  } catch {
+    return ''
+  }
+}
 
-export default function LLMReasoningPanel({ iteration }) {
-  const [tab, setTab] = useState('reasoning')
-
-  if (!iteration) return null
-
-  const hasReasoning = !!iteration.llm_reasoning
-  const hasYaml = !!iteration.yaml_content
-  const hasMetrics = !!iteration.metrics && (
-    iteration.metrics.profit_factor != null ||
-    iteration.metrics.win_rate != null ||
-    iteration.metrics.total_trades != null
+function ChartTooltip({ active, payload }) {
+  if (!active || !payload || !payload.length) return null
+  const pt = payload[0]?.payload || {}
+  return (
+    <div style={{
+      background: '#0f172a',
+      border: '1px solid #1f2937',
+      borderRadius: 4,
+      padding: '6px 10px',
+      fontFamily: 'monospace',
+      fontSize: 11,
+      minWidth: 120,
+    }}>
+      {pt.label && <div style={{ color: '#6b7280', marginBottom: 3 }}>{pt.label}</div>}
+      <div style={{ color: '#93c5fd' }}>Equity: <b>${fmt(pt.equity)}</b></div>
+      {pt.drawdown_pct != null && (
+        <div style={{ color: pt.drawdown_pct < -5 ? '#f87171' : '#fbbf24' }}>
+          DD: {fmt(pt.drawdown_pct, 1)}%
+        </div>
+      )}
+      {pt.pnl_net != null && (
+        <div style={{ color: pnlColor(pt.pnl_net) }}>PnL: {fmt(pt.pnl_net)}</div>
+      )}
+    </div>
   )
-  const hasFailures = !!(
-    (iteration.error_msg) ||
-    (iteration.fitness_failures && iteration.fitness_failures.length > 0)
+}
+
+function MetricCard({ label, value, color }) {
+  return (
+    <div style={S.metricCard}>
+      <div style={S.metricLabel}>{label}</div>
+      <div style={S.metricValue(color)}>{value}</div>
+    </div>
   )
+}
 
-  // Build available tabs
-  const availableTabs = []
-  if (hasReasoning) availableTabs.push({ key: 'reasoning', label: 'Reasoning' })
-  if (hasYaml) availableTabs.push({ key: 'yaml', label: 'YAML' })
-  if (hasMetrics) availableTabs.push({ key: 'metrics', label: 'Metricas' })
-  if (hasFailures) availableTabs.push({ key: 'failures', label: 'Fallos' })
+function SectionHeader({ title }) {
+  return <div style={S.sectionHeader}>{title}</div>
+}
 
-  // Default tab if current is not available
-  const activeTab = availableTabs.find(t => t.key === tab) ? tab : (availableTabs[0]?.key || 'reasoning')
-
-  const handleCopyYaml = () => {
-    if (iteration.yaml_content) {
-      navigator.clipboard.writeText(iteration.yaml_content)
-    }
+function ExitReasonsPanel({ exitReasons }) {
+  if (!exitReasons || Object.keys(exitReasons).length === 0) {
+    return <div style={S.empty}>Sin datos de exit reasons</div>
   }
 
-  const m = iteration.metrics || {}
+  const entries = Object.entries(exitReasons).sort((a, b) => (b[1]?.count || 0) - (a[1]?.count || 0))
+  const maxCount = Math.max(...entries.map(([, stats]) => stats?.count || 0), 1)
+
+  return (
+    <div style={S.reasonRow}>
+      {entries.map(([reason, stats]) => {
+        const count = stats?.count || 0
+        const winRate = stats?.win_rate || 0
+        const totalPnl = stats?.total_pnl || 0
+        const barWidth = (count / maxCount) * 100
+        const label = reason.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+        return (
+          <div key={reason}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
+              <span style={{ color: '#9ca3af', fontSize: 10 }}>{label}</span>
+              <div style={{ display: 'flex', gap: 10, fontSize: 10 }}>
+                <span style={{ color: '#6b7280' }}>{count} trades</span>
+                <span style={{ color: wrColor(winRate) }}>WR {fmt(winRate, 1)}%</span>
+                <span style={{ color: pnlColor(totalPnl) }}>PnL {fmt(totalPnl)}</span>
+              </div>
+            </div>
+            <div style={{ background: '#1f2937', borderRadius: 2, height: 6, overflow: 'hidden' }}>
+              <div style={{ height: '100%', width: `${barWidth}%`, background: pnlColor(totalPnl), borderRadius: 2 }} />
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function EquityCurvePanel({ equityCurve, initialCapital = 1000 }) {
+  const data = useMemo(() => {
+    if (!equityCurve || equityCurve.length === 0) return []
+    const step = Math.max(1, Math.floor(equityCurve.length / 300))
+    return equityCurve
+      .filter((_, i) => i % step === 0 || i === equityCurve.length - 1)
+      .map((pt) => ({
+        ...pt,
+        label: fmtLabel(pt.timestamp),
+      }))
+  }, [equityCurve])
+
+  if (data.length === 0) {
+    return <div style={S.empty}>Sin datos de equity curve</div>
+  }
+
+  const minEq = Math.min(...data.map((d) => d.equity))
+  const maxEq = Math.max(...data.map((d) => d.equity))
+  const padding = (maxEq - minEq) * 0.05 || 1
+  const yMin = Math.floor(minEq - padding)
+  const yMax = Math.ceil(maxEq + padding)
+  const lastEquity = data[data.length - 1]?.equity
+  const equityColor = (lastEquity || 0) >= initialCapital ? '#4ade80' : '#f87171'
+
+  return (
+    <ResponsiveContainer width="100%" height={180}>
+      <AreaChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
+        <defs>
+          <linearGradient id="llmEquityGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="5%" stopColor={equityColor} stopOpacity={0.25} />
+            <stop offset="95%" stopColor={equityColor} stopOpacity={0} />
+          </linearGradient>
+        </defs>
+        <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+        <XAxis dataKey="label" stroke="#374151" tick={{ fill: '#4b5563', fontSize: 9 }} interval="preserveStartEnd" />
+        <YAxis
+          stroke="#374151"
+          tick={{ fill: '#4b5563', fontSize: 9 }}
+          domain={[yMin, yMax]}
+          tickFormatter={(v) => `$${formatNumber(v, 0)}`}
+          width={52}
+        />
+        <ReferenceLine y={initialCapital} stroke="#374151" strokeDasharray="3 3" />
+        <Tooltip content={<ChartTooltip />} />
+        <Area
+          type="monotone"
+          dataKey="equity"
+          stroke={equityColor}
+          fill="url(#llmEquityGrad)"
+          strokeWidth={1.5}
+          dot={false}
+          isAnimationActive={false}
+        />
+      </AreaChart>
+    </ResponsiveContainer>
+  )
+}
+
+export default function LLMReasoningPanel({ iteration }) {
+  const [tab, setTab] = useState('overview')
+
+  const breakdown = useMemo(() => iteration?.metrics || {}, [iteration])
+  if (!iteration) return null
+
+  const exitReasons = iteration.exit_reasons_json || breakdown.exit_reasons_summary || {}
+  const equityCurve = iteration.equity_curve_json || []
+  const failures = iteration.fitness_failures || breakdown.filter_failures || breakdown.failures || []
+  const hasYaml = !!iteration.yaml_content
+  const hasReasoning = !!iteration.llm_reasoning
+  const hasFailures = !!(iteration.error_msg || failures.length)
+
+  const availableTabs = [
+    { key: 'overview', label: 'Resumen' },
+    ...(hasYaml ? [{ key: 'yaml', label: 'YAML' }] : []),
+    ...(hasFailures ? [{ key: 'failures', label: 'Fallos' }] : []),
+    ...(hasReasoning ? [{ key: 'reasoning', label: 'Reasoning' }] : []),
+  ]
+  const activeTab = availableTabs.find((t) => t.key === tab)?.key || 'overview'
+
+  const handleCopyYaml = () => {
+    if (iteration.yaml_content) navigator.clipboard.writeText(iteration.yaml_content)
+  }
+
+  const m = {
+    profit_factor: iteration.profit_factor ?? breakdown.profit_factor ?? null,
+    win_rate: iteration.win_rate ?? breakdown.win_rate ?? null,
+    max_drawdown_pct: iteration.max_drawdown_pct ?? breakdown.max_drawdown_pct ?? null,
+    total_trades: iteration.total_trades ?? breakdown.total_trades ?? null,
+    net_profit: iteration.net_profit ?? breakdown.net_profit ?? breakdown.total_pnl_usd ?? null,
+    avg_trade_pnl: breakdown.avg_trade_pnl ?? null,
+    ret_dd_ratio: breakdown.ret_dd_ratio ?? null,
+    stagnation_pct: breakdown.stagnation_pct ?? null,
+    max_consecutive_losses: breakdown.max_consecutive_losses ?? null,
+    payout_ratio: breakdown.payout_ratio ?? null,
+    avg_duration_minutes: breakdown.avg_duration_minutes ?? null,
+    period_days: breakdown.period_days ?? null,
+    fitness_score: iteration.fitness_score ?? breakdown.fitness_score ?? null,
+    backtest_mode: breakdown.backtest_mode ?? null,
+    direction: iteration.direction || breakdown.direction || '—',
+  }
 
   return (
     <div style={S.panel}>
-      {/* Tabs */}
-      {availableTabs.length > 1 && (
-        <div style={S.tabRow}>
-          {availableTabs.map(t => (
-            <button key={t.key} style={S.tab(activeTab === t.key)} onClick={() => setTab(t.key)}>
-              {t.label}
-            </button>
-          ))}
+      <div style={S.header}>
+        <div>
+          <span style={S.title}>{iteration.strategy_name || '—'}</span>
+          <span style={S.subtitle}>
+            ITER #{iteration.iteration ?? iteration.iteration_number ?? '—'} | {m.direction} | {(m.backtest_mode || '—').toString().toUpperCase()}
+          </span>
         </div>
-      )}
+      </div>
 
-      {/* Tab content */}
-      {activeTab === 'reasoning' && hasReasoning && (
-        <pre style={S.pre}>{iteration.llm_reasoning}</pre>
+      <div style={S.tabs}>
+        {availableTabs.map((t) => (
+          <button key={t.key} style={S.tab(activeTab === t.key)} onClick={() => setTab(t.key)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'overview' && (
+        <>
+          <div style={S.section}>
+            <SectionHeader title="Métricas" />
+            <div style={S.metricGrid}>
+              <MetricCard label="Net Profit" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
+              <MetricCard label="Profit Factor" value={fmt(m.profit_factor)} color={pfColor(m.profit_factor)} />
+              <MetricCard label="Win Rate" value={fmtPct(m.win_rate)} color={wrColor(m.win_rate)} />
+              <MetricCard label="Max Drawdown" value={m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`} color={ddColor(m.max_drawdown_pct)} />
+              <MetricCard label="Trades" value={m.total_trades ?? '—'} color={(m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Avg Trade" value={fmtUSD(m.avg_trade_pnl)} color={pnlColor(m.avg_trade_pnl)} />
+              <MetricCard label="Ret / DD" value={fmt(m.ret_dd_ratio)} color={(m.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280'} />
+              <MetricCard label="Stagnation" value={fmtPct(m.stagnation_pct)} color={(m.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Payout Ratio" value={fmt(m.payout_ratio)} color="#e5e7eb" />
+              <MetricCard label="Avg Duration" value={m.avg_duration_minutes != null ? `${fmt(m.avg_duration_minutes, 0)}m` : '—'} color="#e5e7eb" />
+              <MetricCard label="Max Consec Loss" value={m.max_consecutive_losses ?? '—'} color={(m.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Fitness Score" value={fmt(m.fitness_score, 3)} color={fitColor(m.fitness_score)} />
+            </div>
+          </div>
+
+          <div style={S.section}>
+            <SectionHeader title="Equity Curve" />
+            <EquityCurvePanel equityCurve={equityCurve} initialCapital={1000} />
+          </div>
+
+          <div style={S.section}>
+            <SectionHeader title="Exit Reasons" />
+            <ExitReasonsPanel exitReasons={exitReasons} />
+          </div>
+
+          {hasFailures && (
+            <div style={S.section}>
+              <SectionHeader title="Fallos" />
+              {iteration.error_msg && <div style={S.errorBox}>{iteration.error_msg}</div>}
+              {failures.length > 0 && (
+                <div style={S.failureBox}>
+                  {failures.map((f, i) => (
+                    <div key={i} style={{ color: '#fcd34d', fontSize: 11, marginBottom: 2 }}>
+                      {typeof f === 'string' ? f : f.message || f.check || JSON.stringify(f)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </>
       )}
 
       {activeTab === 'yaml' && hasYaml && (
-        <div style={{ position: 'relative' }}>
-          <button style={S.copyBtn} onClick={handleCopyYaml}>
-            Copiar
-          </button>
-          <pre style={S.yamlPre}>{iteration.yaml_content}</pre>
-        </div>
-      )}
-
-      {activeTab === 'metrics' && hasMetrics && (
-        <div style={S.metricsGrid}>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>PF</div>
-            <div style={S.metricValue(pfColor(m.profit_factor))}>{fmt(m.profit_factor)}</div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>WR%</div>
-            <div style={S.metricValue(m.win_rate >= 55 ? '#4ade80' : m.win_rate >= 45 ? '#fbbf24' : '#f87171')}>
-              {fmtPct(m.win_rate)}
-            </div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>MaxDD%</div>
-            <div style={S.metricValue(ddColor(m.max_drawdown_pct))}>{fmt(m.max_drawdown_pct, 1)}%</div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>TRADES</div>
-            <div style={S.metricValue((m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24')}>
-              {m.total_trades ?? '—'}
-            </div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>PnL</div>
-            <div style={S.metricValue((m.total_pnl_usd || 0) >= 0 ? '#4ade80' : '#f87171')}>
-              {fmtUSD(m.total_pnl_usd)}
-            </div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>AvgPnL</div>
-            <div style={S.metricValue('#e5e7eb')}>{fmtUSD(m.avg_trade_pnl)}</div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>RET/DD</div>
-            <div style={S.metricValue((m.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280')}>
-              {fmt(m.ret_dd_ratio)}
-            </div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>STAG%</div>
-            <div style={S.metricValue((m.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24')}>
-              {fmtPct(m.stagnation_pct)}
-            </div>
-          </div>
-          <div style={S.metricChip}>
-            <div style={S.metricLabel}>MAX LOSSES</div>
-            <div style={S.metricValue('#e5e7eb')}>
-              {m.max_consecutive_losses ?? '—'}
-            </div>
+        <div>
+          <SectionHeader title="Estrategia YAML" />
+          <div style={S.yamlWrap}>
+            <button style={S.copyBtn} onClick={handleCopyYaml}>Copiar</button>
+            <pre style={S.yamlPre}>{iteration.yaml_content}</pre>
           </div>
         </div>
       )}
 
       {activeTab === 'failures' && hasFailures && (
         <div>
-          {iteration.error_msg && (
-            <div style={{
-              background: '#2a0a0a',
-              border: '1px solid #f87171',
-              borderRadius: 4,
-              padding: '8px 10px',
-              color: '#fca5a5',
-              fontSize: 11,
-              marginBottom: 8,
-              whiteSpace: 'pre-wrap',
-            }}>
-              {iteration.error_msg}
-            </div>
-          )}
-          {iteration.fitness_failures && iteration.fitness_failures.length > 0 && (
-            <div style={{
-              background: '#2a1f0a',
-              border: '1px solid #fbbf24',
-              borderRadius: 4,
-              padding: '8px 10px',
-            }}>
-              <div style={{ color: '#fbbf24', fontSize: 10, fontWeight: 'bold', marginBottom: 4 }}>
-                FITNESS FAILURES
-              </div>
-              {iteration.fitness_failures.map((f, i) => (
+          <SectionHeader title="Fallos" />
+          {iteration.error_msg && <div style={S.errorBox}>{iteration.error_msg}</div>}
+          {failures.length > 0 && (
+            <div style={S.failureBox}>
+              {failures.map((f, i) => (
                 <div key={i} style={{ color: '#fcd34d', fontSize: 11, marginBottom: 2 }}>
                   {typeof f === 'string' ? f : f.message || f.check || JSON.stringify(f)}
                 </div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {activeTab === 'reasoning' && hasReasoning && (
+        <div>
+          <SectionHeader title="Reasoning" />
+          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 11, lineHeight: 1.5 }}>
+            {iteration.llm_reasoning}
+          </pre>
         </div>
       )}
     </div>

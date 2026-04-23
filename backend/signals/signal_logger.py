@@ -20,10 +20,13 @@ class SignalLogger:
     def __init__(self, log_dir: str = "logs/signals", write_queue: WriteQueue | None = None) -> None:
         self.log_dir = log_dir
         self._write_queue = write_queue
+        self._backtest_mode: bool = False
         os.makedirs(log_dir, exist_ok=True)
 
     def log_signal(self, signal: "Signal") -> None:
         """Loguea una señal con formato detallado."""
+        if self._backtest_mode:
+            return
         try:
             text = self._format_signal(signal)
             logger.info(text)

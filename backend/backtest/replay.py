@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Optional, TYPE_CHECKING
 
 from backend.config import TIMEFRAMES
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from backend.storage.database import Database
 
 logger = logging.getLogger("backtest.replay")
+fast_profile_logger = logging.getLogger("backtest.fast_profile")
 
 
 def _period_start_ms(timestamp_ms: int, duration_seconds: int) -> int:
@@ -104,10 +106,12 @@ class BacktestReplay:
             )
 
         # 1.5. Ajuste dinámico del intervalo de evaluación según modo
-        # - fast: 60s (coincide con resolución de klines 1m)
+        # - fast: 300s (5m). En fast no existen indicadores nativos de 1m; el
+        #         timeframe mínimo del sistema es 5m, así que evaluar cada 60s
+        #         solo repite trabajo 5 veces sin cambiar señales/indicadores.
         # - precise/full: 5s (fidelidad scalping real)
         if config.mode == "fast":
-            config.indicator_update_interval = 60
+            config.indicator_update_interval = 300
         else:
             config.indicator_update_interval = 5
         self.logger.info(
@@ -125,11 +129,18 @@ class BacktestReplay:
 
         # 3. SignalEngine
         signal_engine = SignalEngine(registry)
-        signal_engine._backtest_mode = True  # condiciones de módulos faltantes → True
-        signal_engine.trigger_evaluator._backtest_mode = True   # propagar a trigger layer
+        signal_engine.set_backtest_mode(True)
         signal_engine.trigger_evaluator._freshness_tracker = None  # sin frescura en backtest
         signal_engine.exit_manager._freshness_tracker = None       # sin frescura en backtest (fix: SL/TP gate)
         signal_engine.load_strategies_from_dir(strategies_dir)
+        if config.mode == "fast":
+            general_mod = registry.get_module("general")
+            orderflow_mod = registry.get_module("orderflow")
+            refs = signal_engine.get_referenced_indicators_by_module()
+            if general_mod is not None and hasattr(general_mod, "configure_fast_backtest"):
+                general_mod.configure_fast_backtest(refs.get("general", set()))
+            if orderflow_mod is not None and hasattr(orderflow_mod, "configure_fast_backtest"):
+                orderflow_mod.configure_fast_backtest(refs.get("orderflow", set()))
         strategy_name = config.strategy_name or self._get_strategy_name(signal_engine)
         self.logger.info(
             "Estrategia(s): %s", list(signal_engine.strategies.keys())
@@ -243,6 +254,7 @@ class BacktestReplay:
         stub = _BacktestRESTStub()
         registry = IndicatorRegistry()
         general_mod = GeneralModule(stub)
+        general_mod._backtest_mode = True  # suprimir spam de logs por ciclo
         orderflow_mod = OrderFlowModule(registry=registry)
         registry.register_module(general_mod)
         registry.register_module(orderflow_mod)
@@ -253,6 +265,7 @@ class BacktestReplay:
         stub = _BacktestRESTStub()
         registry = IndicatorRegistry()
         general_mod = GeneralModule(stub)
+        general_mod._backtest_mode = True  # suprimir spam de logs por ciclo
         orderflow_mod = OrderFlowModule(registry=registry)
         depth_mod = DepthModule(registry=registry, rest_client=stub)
         registry.register_module(general_mod)
@@ -320,7 +333,15 @@ class BacktestReplay:
         sim: TradeSimulator,
         data_cache: Optional[dict] = None,
     ) -> None:
-        """Replay usando klines de 1 minuto."""
+        """Replay usando klines de 1 minuto.
+
+        Estrategia vectorizada: NO llama process_trade() por cada kline (era el
+        cuello de botella). En su lugar acumula buy_vol/sell_vol/pv_sum/ohlc por
+        timeframe y solo llama on_period_close() al cerrar cada barra, igual que
+        _replay_precise pero con klines en vez de aggTrades.
+        """
+        import numpy as np
+
         # Inicializar módulos
         general = registry.get_module("general")
         orderflow = registry.get_module("orderflow")
@@ -338,81 +359,128 @@ class BacktestReplay:
             return
 
         total = len(df)
-        self.logger.info("Procesando %d klines...", total)
+        self.logger.info("Procesando %d klines (modo vectorizado)...", total)
 
-        # Tracking de periodos por timeframe
-        period_starts: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
-        period_trades: dict[str, list] = {tf: [] for tf in TIMEFRAMES}
-        period_buy_vol: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
-        period_sell_vol: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        # Convertir a numpy para acceso O(1)
+        open_time_arr  = df["open_time"].values.astype(np.int64)
+        close_time_arr = df["close_time"].values.astype(np.int64)
+        open_arr   = df["open"].values.astype(np.float64)
+        high_arr   = df["high"].values.astype(np.float64)
+        low_arr    = df["low"].values.astype(np.float64)
+        close_arr  = df["close"].values.astype(np.float64)
+        vol_arr    = df["volume"].values.astype(np.float64)
+        if "taker_buy_volume" in df.columns:
+            tbv_arr = df["taker_buy_volume"].values.astype(np.float64)
+        else:
+            tbv_arr = vol_arr * 0.5
+        del df
+
+        # Acumuladores por timeframe
+        def _new_acc() -> dict:
+            return {
+                "buy_vol": 0.0, "sell_vol": 0.0, "pv_sum": 0.0,
+                "count": 0, "open": 0.0, "high": -1e18, "low": 1e18,
+            }
+
+        tf_ps: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
+        tf_acc: dict[str, dict] = {tf: _new_acc() for tf in TIMEFRAMES}
 
         self._last_timestamp = 0
         last_eval_ts = 0
-        ts_ms = 0  # guard: definido antes del loop por si df es degenerado
+        last_price = 0.0
+        prev_day = -1
+        ts_ms = 0  # guard
 
-        for idx, row in enumerate(df.itertuples(index=False), start=1):
-            ts_ms = int(row.close_time)
+        # Profiling fino del modo fast: medir en qué bloque se va el tiempo real.
+        prof = {
+            "period_close": 0.0,
+            "exit_checks": 0.0,
+            "signal_eval": 0.0,
+            "daily_reset": 0.0,
+        }
+        prof_counts = {
+            "period_close_calls": 0,
+            "signal_eval_calls": 0,
+            "daily_reset_calls": 0,
+        }
+
+        for idx in range(total):
+            ts_open  = int(open_time_arr[idx])
+            ts_ms    = int(close_time_arr[idx])
             self._last_timestamp = ts_ms
-            price_close = float(row.close)
-            price_open = float(row.open)
-            volume = float(row.volume)
-            taker_buy = float(row.taker_buy_volume) if hasattr(row, 'taker_buy_volume') else volume * 0.5
-            taker_sell = max(0.0, volume - taker_buy)
 
-            # -- Detectar cierres de periodos ANTES de agregar trades --
-            for tf, dur in TIMEFRAMES.items():
-                new_ps = _period_start_ms(ts_ms, dur)
-                if period_starts[tf] == 0:
-                    period_starts[tf] = _period_start_ms(
-                        int(df['open_time'].iloc[0]), dur
-                    )
-                    await self._open_footprint_period(registry, tf, period_starts[tf])
-                if new_ps > period_starts[tf]:
-                    # Cerrar periodo previo si tiene trades
-                    if period_trades[tf]:
-                        await self._close_period(
-                            registry, tf,
-                            period_starts[tf], period_trades[tf],
-                            period_buy_vol[tf], period_sell_vol[tf],
-                    )
-                    period_starts[tf] = new_ps
-                    period_trades[tf] = []
-                    period_buy_vol[tf] = 0.0
-                    period_sell_vol[tf] = 0.0
-                    await self._open_footprint_period(registry, tf, period_starts[tf])
+            price_open  = float(open_arr[idx])
+            price_high  = float(high_arr[idx])
+            price_low   = float(low_arr[idx])
+            price_close = float(close_arr[idx])
+            volume      = float(vol_arr[idx])
+            buy_vol     = float(tbv_arr[idx])
+            sell_vol    = max(0.0, volume - buy_vol)
+            pv_sum      = price_close * volume  # aproximación con close
 
-            # -- Crear trades sintéticos (buy + sell) --
-            if taker_buy > 0:
-                trade_buy = {
-                    "price": price_close,
-                    "quantity": taker_buy,
-                    "is_buyer_maker": False,
-                    "timestamp": ts_ms,
-                }
-                await registry.process_trade(trade_buy)
-                sim.on_price_update(price_close, ts_ms)
-                for tf in TIMEFRAMES:
-                    period_trades[tf].append(trade_buy)
-                    period_buy_vol[tf] += taker_buy
+            # -- Detectar cierres de periodos --
+            _t_period = time.perf_counter()
+            for tf, dur_s in TIMEFRAMES.items():
+                dur_ms = dur_s * 1000
+                new_ps = (ts_open // dur_ms) * dur_ms
 
-            if taker_sell > 0:
-                trade_sell = {
-                    "price": price_close,
-                    "quantity": taker_sell,
-                    "is_buyer_maker": True,
-                    "timestamp": ts_ms,
-                }
-                await registry.process_trade(trade_sell)
-                sim.on_price_update(price_close, ts_ms)
-                for tf in TIMEFRAMES:
-                    period_trades[tf].append(trade_sell)
-                    period_sell_vol[tf] += taker_sell
+                if tf_ps[tf] == 0:
+                    tf_ps[tf] = new_ps
 
-            # -- ExitManager: chequear SL/TP/trailing/context con high/low/close --
+                if new_ps > tf_ps[tf]:
+                    # Flush acumulador del periodo que cierra
+                    acc = tf_acc[tf]
+                    if acc["count"] > 0:
+                        p_total = acc["buy_vol"] + acc["sell_vol"]
+                        p_vwap  = acc["pv_sum"] / p_total if p_total > 0 else last_price
+                        p_delta = acc["buy_vol"] - acc["sell_vol"]
+                        data = {
+                            "timeframe":        tf,
+                            "period_start":     tf_ps[tf],
+                            "delta":            p_delta,
+                            "delta_cumulative": p_delta,
+                            "vwap":             p_vwap,
+                            "buy_volume":       acc["buy_vol"],
+                            "sell_volume":      acc["sell_vol"],
+                            "trade_count":      acc["count"],
+                            "open":             acc["open"],
+                            "high":             acc["high"],
+                            "low":              acc["low"],
+                            "close":            last_price,
+                            "is_current":       False,
+                            "oi":               0.0,
+                        }
+                        prof_counts["period_close_calls"] += 1
+                        try:
+                            await registry.on_period_close(tf, data, float(tf_ps[tf]))
+                        except Exception as exc:
+                            self.logger.debug("Error on_period_close [%s]: %s", tf, exc)
+
+                    # Nuevo periodo — iniciar acumulador
+                    tf_ps[tf] = new_ps
+                    tf_acc[tf] = {
+                        "buy_vol": buy_vol, "sell_vol": sell_vol, "pv_sum": pv_sum,
+                        "count": 1, "open": price_open, "high": price_high, "low": price_low,
+                    }
+                else:
+                    # Mismo periodo — acumular
+                    acc = tf_acc[tf]
+                    if acc["count"] == 0:
+                        acc["open"]  = price_open
+                        acc["high"]  = price_high
+                        acc["low"]   = price_low
+                    else:
+                        if price_high > acc["high"]: acc["high"] = price_high
+                        if price_low  < acc["low"]:  acc["low"]  = price_low
+                    acc["buy_vol"]  += buy_vol
+                    acc["sell_vol"] += sell_vol
+                    acc["pv_sum"]   += pv_sum
+                    acc["count"]    += 1
+            prof["period_close"] += (time.perf_counter() - _t_period) * 1000.0
+
+            # -- ExitManager: chequear SL/TP/trailing con low/high/close --
+            _t_exit = time.perf_counter()
             if signal_engine._current_position is not None:
-                price_high = float(row.high)
-                price_low = float(row.low)
-                # Orden: low primero (captura SL de longs), high (SL de shorts), close
                 for check_price in (price_low, price_high, price_close):
                     sim.on_price_update(check_price, ts_ms)
                     fully_closed = await self._check_exit_at_price(
@@ -420,46 +488,87 @@ class BacktestReplay:
                     )
                     if fully_closed:
                         break
+            else:
+                sim.on_price_update(price_close, ts_ms)
+            prof["exit_checks"] += (time.perf_counter() - _t_exit) * 1000.0
+
+            # -- Reinicio diario a medianoche UTC --
+            _t_reset = time.perf_counter()
+            day = ts_open // 86_400_000
+            if day != prev_day and prev_day != -1:
+                await registry.reset_daily()
+                signal_engine.reset_daily()
+                prof_counts["daily_reset_calls"] += 1
+            prev_day = day
+            prof["daily_reset"] += (time.perf_counter() - _t_reset) * 1000.0
 
             # -- Evaluar señales según intervalo configurado --
             elapsed_since_eval = (ts_ms - last_eval_ts) / 1000
             if elapsed_since_eval >= config.indicator_update_interval:
+                _t_eval = time.perf_counter()
                 await signal_engine.evaluate(float(ts_ms))
                 last_eval_ts = ts_ms
+                prof["signal_eval"] += (time.perf_counter() - _t_eval) * 1000.0
+                prof_counts["signal_eval_calls"] += 1
 
-            # -- Reinicio diario a medianoche UTC --
-            if hasattr(row, 'open_time'):
-                open_ts = int(row.open_time)
-                open_sec = open_ts // 1000
-                if open_sec % 86400 < 60:  # primera kline del día
-                    await registry.reset_daily()
-                    signal_engine.reset_daily()
+            last_price = price_close
 
-            if idx % 5000 == 0:
+            if idx % 5000 == 0 and idx > 0:
                 self.logger.info(
                     "  Progreso: %d/%d klines (%.1f%%) | Capital: $%.2f | Trades: %d",
                     idx, total, idx / total * 100, sim.capital, len(sim.trade_history)
                 )
 
-            # Ceder al event loop cada 1000 klines para no starve /api/health y WS pings.
-            # Los modos precise/full ya hacen esto al final de cada segmento.
-            # Fast mode itera 100k+ klines con awaits que no yieldean → starvation.
+            # Ceder al event loop cada 1000 klines
             if idx % 1000 == 0:
                 await asyncio.sleep(0)
 
         # Cerrar periodos abiertos al final
-        for tf, dur in TIMEFRAMES.items():
-            if period_trades[tf]:
-                await self._close_period(
-                    registry, tf,
-                    period_starts[tf], period_trades[tf],
-                    period_buy_vol[tf], period_sell_vol[tf],
-                )
+        for tf in TIMEFRAMES:
+            acc = tf_acc[tf]
+            if acc["count"] > 0:
+                p_total = acc["buy_vol"] + acc["sell_vol"]
+                p_vwap  = acc["pv_sum"] / p_total if p_total > 0 else last_price
+                p_delta = acc["buy_vol"] - acc["sell_vol"]
+                data = {
+                    "timeframe":        tf,
+                    "period_start":     tf_ps[tf],
+                    "delta":            p_delta,
+                    "delta_cumulative": p_delta,
+                    "vwap":             p_vwap,
+                    "buy_volume":       acc["buy_vol"],
+                    "sell_volume":      acc["sell_vol"],
+                    "trade_count":      acc["count"],
+                    "open":             acc["open"],
+                    "high":             acc["high"],
+                    "low":              acc["low"],
+                    "close":            last_price,
+                    "is_current":       False,
+                    "oi":               0.0,
+                }
+                prof_counts["period_close_calls"] += 1
+                try:
+                    await registry.on_period_close(tf, data, float(tf_ps[tf]))
+                except Exception as exc:
+                    self.logger.debug("Error on_period_close final [%s]: %s", tf, exc)
 
-        # Evaluación final
         # Evaluación final — ts_ms inicializado a 0 antes del loop como guard
         if ts_ms:
+            _t_eval = time.perf_counter()
             await signal_engine.evaluate(float(ts_ms))
+            prof["signal_eval"] += (time.perf_counter() - _t_eval) * 1000.0
+            prof_counts["signal_eval_calls"] += 1
+
+        total_profile_ms = sum(prof.values())
+        fast_profile_logger.info(
+            "[FAST-PROFILE] total=%.2fms | period_close=%.2fms (%d calls) | "
+            "signal_eval=%.2fms (%d calls) | exit_checks=%.2fms | daily_reset=%.2fms (%d calls)",
+            total_profile_ms,
+            prof["period_close"], prof_counts["period_close_calls"],
+            prof["signal_eval"], prof_counts["signal_eval_calls"],
+            prof["exit_checks"],
+            prof["daily_reset"], prof_counts["daily_reset_calls"],
+        )
 
     # ── Replay precise (aggTrades vectorizado) ───────────────────────────
 

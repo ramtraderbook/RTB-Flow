@@ -35,6 +35,16 @@ const S = {
   },
   chipLabel: { color: '#6b7280', fontSize: 10 },
   chipValue: (color) => ({ color, fontWeight: 'bold', fontSize: 12 }),
+  dynamicAlert: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 2,
+    padding: '4px 8px',
+    borderRadius: 6,
+    border: '1px solid #f59e0b55',
+    background: '#f59e0b14',
+  },
 }
 
 // ── Component ──────────────────────────────────────────────────────────────────
@@ -55,6 +65,22 @@ export default function LLMSummaryBar({ runStatus, iterations }) {
   const bestFitness = iters.length > 0
     ? Math.max(...iters.map(i => i.fitness_score ?? 0))
     : null
+
+  const completedWithLatency = iters
+    .filter(i => !IN_PROGRESS_OUTCOMES.has(i.outcome) && Number.isFinite(i.latency_ms) && i.latency_ms > 0)
+    .slice()
+    .sort((a, b) => {
+      const aId = Number.isFinite(a.id) ? a.id : 0
+      const bId = Number.isFinite(b.id) ? b.id : 0
+      return aId - bId
+    })
+
+  const recentLatencyWindow = completedWithLatency.slice(-3)
+  const recentLatencyAvgMs = recentLatencyWindow.length >= 2
+    ? recentLatencyWindow.reduce((sum, i) => sum + i.latency_ms, 0) / recentLatencyWindow.length
+    : null
+  const showDynamicLatencyWarning = recentLatencyAvgMs != null && recentLatencyAvgMs >= 20000
+  const recentLatencyAvgSecs = recentLatencyAvgMs != null ? recentLatencyAvgMs / 1000 : null
 
   const maxIters = runStatus.max_iterations ?? '—'
   const stopReason = runStatus.status === 'completed' || runStatus.status === 'stopped'
@@ -109,6 +135,21 @@ export default function LLMSummaryBar({ runStatus, iterations }) {
         <div style={S.chip}>
           <span style={S.chipLabel}>Tokens</span>
           <span style={S.chipValue('#93c5fd')}>{formatNumber(totalTokens, 0)}</span>
+        </div>
+      )}
+
+      {/* Dynamic latency warning */}
+      {showDynamicLatencyWarning && (
+        <div style={S.dynamicAlert} title="Warning dinámico basado en la latencia real de las últimas iteraciones completadas.">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={S.chipLabel}>Latencia</span>
+            <span style={S.chipValue('#f59e0b')}>
+              ⚠ Alta detectada: promedio {formatNumber(recentLatencyAvgSecs, 1)}s/iter
+            </span>
+          </div>
+          <span style={{ color: '#fcd34d', fontSize: 10, lineHeight: 1.3 }}>
+            Basado en las últimas {recentLatencyWindow.length} iteraciones completadas.
+          </span>
         </div>
       )}
 
