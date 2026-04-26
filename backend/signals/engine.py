@@ -239,6 +239,12 @@ class SignalEngine:
             "cvd_divergence_4h",
             "oi_squeeze_4h",
         })
+        # _get_current_price() siempre lee ohlcv_close. Sin esto, ninguna evaluación
+        # llega al trigger porque engine.evaluate() retorna early con price=None.
+        refs.setdefault("general", set()).update({
+            "ohlcv_close",
+            "ohlcv_4h_close",
+        })
 
         return refs
 

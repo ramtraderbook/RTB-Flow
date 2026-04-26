@@ -133,6 +133,9 @@ class BacktestReplay:
         signal_engine.trigger_evaluator._freshness_tracker = None  # sin frescura en backtest
         signal_engine.exit_manager._freshness_tracker = None       # sin frescura en backtest (fix: SL/TP gate)
         signal_engine.load_strategies_from_dir(strategies_dir)
+        if config.force_enabled:
+            for s in signal_engine.strategies.values():
+                s.enabled = True
         if config.mode == "fast":
             general_mod = registry.get_module("general")
             orderflow_mod = registry.get_module("orderflow")

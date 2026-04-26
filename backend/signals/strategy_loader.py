@@ -103,8 +103,11 @@ def _load_from_file(filepath: str) -> Strategy | None:
     ]
 
     # ── Parsear stop_loss ─────────────────────────────────────────────────────
+    # Prioridad: top-level `stop_loss:` (formato canónico) → `exit_config.stop_loss` (formato LLM).
+    raw_ec = data.get("exit_config") or {}
     stop_loss = None
-    if sl := data.get("stop_loss"):
+    sl = data.get("stop_loss") or raw_ec.get("stop_loss")
+    if sl:
         stop_loss = StopLossConfig(
             type=sl["type"],
             value=sl.get("value", 0.5),
@@ -114,6 +117,7 @@ def _load_from_file(filepath: str) -> Strategy | None:
         )
 
     # ── Parsear take_profit ───────────────────────────────────────────────────
+    # Prioridad: top-level `take_profit:` → `exit_config.tp1_rr` (LLM schema, R:R multiple).
     take_profit = None
     if tp := data.get("take_profit"):
         take_profit = TakeProfitConfig(
@@ -122,6 +126,8 @@ def _load_from_file(filepath: str) -> Strategy | None:
             indicator=tp.get("indicator"),
             module=tp.get("module"),
         )
+    elif (tp1_rr := raw_ec.get("tp1_rr")) is not None:
+        take_profit = TakeProfitConfig(type="rr_ratio", value=float(tp1_rr))
 
     # ── Parsear take_profit_2 ─────────────────────────────────────────────────
     take_profit_2 = None
@@ -132,6 +138,8 @@ def _load_from_file(filepath: str) -> Strategy | None:
             indicator=tp2.get("indicator"),
             module=tp2.get("module"),
         )
+    elif (tp2_rr := raw_ec.get("tp2_rr")) is not None:
+        take_profit_2 = TakeProfitConfig(type="rr_ratio", value=float(tp2_rr))
 
     # ── Parsear position_size ─────────────────────────────────────────────────
     ps_data = data.get("position_size", {})
@@ -195,6 +203,16 @@ def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:
     """
     ec = data.get("exit_config") or {}
     trailing = ec.get("trailing") or {}
+    # LLM schema flat: exit_config.trailing_type / trailing_pct / trailing_activation_rr
+    flat_tt = ec.get("trailing_type")
+    if flat_tt is not None:
+        trailing.setdefault("type", flat_tt)
+        # If user specifies a trailing_type at exit_config level, treat as enabled.
+        trailing.setdefault("enabled", True)
+    if (flat_tp := ec.get("trailing_pct")) is not None:
+        trailing.setdefault("pct", flat_tp)
+    if (flat_arr := ec.get("trailing_activation_rr")) is not None:
+        trailing.setdefault("activation_rr", flat_arr)
 
     activation_rr = float(trailing.get("activation_rr", 1.0))
     if activation_rr <= 0:

@@ -55,7 +55,7 @@ CAPA DE DATOS (backend/binance/)
     └──→ DepthHFRecorder 1s / Parquet
     │
     ▼
-INDICATOR REGISTRY (~110+ indicadores)
+INDICATOR REGISTRY (~750+ indicadores)
     │
     ▼
 MOTOR DE SEÑALES
@@ -65,6 +65,8 @@ MOTOR DE SEÑALES
 ```
 
 ---
+
+> Nota: la cifra exacta es dinámica porque el registry expone indicadores según módulo, modo y warm-up runtime. Auditoría reciente del catálogo usable para estrategias: **743 indicadores en General + OrderFlow**, más indicadores de **Depth** publicados dinámicamente en live/full; por eso la documentación usa **~750+** como orden de magnitud actual.
 
 ## Estado actual
 

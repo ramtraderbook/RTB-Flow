@@ -185,8 +185,16 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         # No llamamos initialize() — la DB ya está migrada por el backend principal
 
         # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
+        from backend.backtest.replay import BacktestReplay
         from backend.generator.engine import GeneratorEngine
-        engine = GeneratorEngine(data_dir=data_dir)
+
+        replay = BacktestReplay()
+        if run_config.backtest_mode == "full":
+            registry, _, _, _ = await replay._setup_modules_full()
+        else:
+            registry, _, _ = replay._setup_modules()
+
+        engine = GeneratorEngine(data_dir=data_dir, indicator_registry=registry)
 
         # 8. Stop polling cooperativo — sondear DB cada 10s
         stop_poll_interval = 10.0

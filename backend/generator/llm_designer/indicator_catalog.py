@@ -302,6 +302,7 @@ def _build_general_from_metadata(
 def serialize_catalog_for_prompt(
     catalog: dict[str, list[dict]],
     max_per_module: int = 120,
+    semantic_lookup: "dict[str, dict] | None" = None,
 ) -> str:
     """Serializa el catálogo filtrado en texto legible para el LLM.
 
@@ -311,6 +312,9 @@ def serialize_catalog_for_prompt(
     Args:
         catalog: Resultado de build_allowed_catalog_from_registry()
         max_per_module: Límite de indicadores por módulo.
+        semantic_lookup: Catálogo semántico plano {nombre: entry} opcional.
+            Si se provee, se añaden metadatos family/horizon/role a cada línea.
+            Si es None, se mantiene el formato clásico (backward compatible).
 
     Returns:
         Texto multilínea listo para insertar en el prompt.
@@ -318,14 +322,66 @@ def serialize_catalog_for_prompt(
     if not catalog:
         return "(sin indicadores disponibles — verifique los módulos del run)"
 
+    _missing_logged: set[str] = set()
+
     lines: list[str] = []
     for module, indicators in sorted(catalog.items()):
         lines.append(f"\n**{module}**")
         shown = indicators[:max_per_module]
         for ind in shown:
-            lines.append(
-                f'  - `{ind["name"]}` | type: {ind["type"]} | {ind["description"]}'
-            )
+            name = ind["name"]
+
+            # Resolver type y description con fallbacks
+            ind_type = ind.get("type") or ""
+            ind_desc = ind.get("description") or ""
+
+            if semantic_lookup is not None:
+                entry = semantic_lookup.get(name)
+                if entry is not None:
+                    # Fallback: si description vacía, usar semantic_description del catálogo
+                    if not ind_desc:
+                        ind_desc = entry.get("semantic_description", "") or f"(sin descripción)"
+                    # Fallback de type desde semantic si runtime no lo provee
+                    if not ind_type:
+                        ind_type = entry.get("type", "") or "str"
+
+                    family = entry.get("family", "")
+                    horizon = entry.get("horizon", "")
+                    role = entry.get("role_hint", "")
+                    meta_parts = []
+                    if family:
+                        meta_parts.append(f"family={family}")
+                    if horizon:
+                        meta_parts.append(f"horizon={horizon}")
+                    if role:
+                        meta_parts.append(f"role={role}")
+                    if meta_parts:
+                        base = f'  - `{name}` [{", ".join(meta_parts)}] | type: {ind_type} | {ind_desc}'
+                    else:
+                        base = f'  - `{name}` | type: {ind_type} | {ind_desc}'
+                else:
+                    if name not in _missing_logged:
+                        _missing_logged.add(name)
+                        logger.warning(
+                            "serialize_catalog_for_prompt: indicador '%s' no encontrado "
+                            "en semantic_lookup — usando formato clásico para esta entrada.",
+                            name,
+                        )
+                    # Formato clásico con fallbacks
+                    if not ind_desc:
+                        ind_desc = f"(sin descripción)"
+                    if not ind_type:
+                        ind_type = "str"
+                    base = f'  - `{name}` | type: {ind_type} | {ind_desc}'
+            else:
+                # Modo clásico (sin semantic_lookup): aplicar fallbacks también
+                if not ind_desc:
+                    ind_desc = f"(sin descripción)"
+                if not ind_type:
+                    ind_type = "str"
+                base = f'  - `{name}` | type: {ind_type} | {ind_desc}'
+
+            lines.append(base)
         if len(indicators) > max_per_module:
             lines.append(f"  (... y {len(indicators) - max_per_module} indicadores más)")
 

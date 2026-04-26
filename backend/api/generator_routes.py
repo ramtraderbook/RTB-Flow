@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -153,6 +154,8 @@ class LLMRunConfigBody(BaseModel):
     maker_fee: float = 0.00020
     label: str = ""
     source: str = "web"
+    use_memory: bool = False
+    memory_top_n: int = 5
 
 
 class LLMDesignerConfigBody(BaseModel):
@@ -160,6 +163,7 @@ class LLMDesignerConfigBody(BaseModel):
     provider: str = "anthropic"
     model: str | None = None
     temperature: float = 0.7
+    temperature_override: bool = False
     max_tokens: int = 4096
     response_format: str = "yaml_strategy"
     target_passed: int = 1
@@ -260,6 +264,8 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
         label=rc.label,
+        use_memory=rc.use_memory,
+        memory_top_n=rc.memory_top_n,
     )
 
 
@@ -278,6 +284,7 @@ def _build_designer_config(body: LLMRunBody):
         provider=d.provider,
         model=d.model,
         temperature=d.temperature,
+        temperature_override=d.temperature_override,
         max_tokens=d.max_tokens,
         response_format=d.response_format,
         target_passed=d.target_passed,
@@ -500,7 +507,9 @@ async def start_run(body: RunBody) -> dict:
     engine._progress_callbacks.clear()
     engine.register_progress_callback(_ws_progress_callback)
 
-    # Iniciar en background
+    # Iniciar en background (in-process, flujo combinator/auto).
+    # _current_task = tarea asyncio que ejecuta _run_in_background() directamente
+    # en el event loop. No hay subprocess; _current_process permanece None.
     task = asyncio.create_task(
         _run_in_background(config, anticipated_run_id),
         name=f"generator-run-{anticipated_run_id}",
@@ -534,7 +543,9 @@ async def run_manual(body: RunManualBody) -> dict:
     anticipated_run_id = f"gen_manual_{int(time.time())}"
     _current_run_id = anticipated_run_id
 
-    # Iniciar en background
+    # Iniciar en background (in-process, backtest de YAML manual).
+    # _current_task = tarea asyncio que ejecuta _run_in_background() directamente
+    # en el event loop. No hay subprocess; _current_process permanece None.
     task = asyncio.create_task(
         _run_in_background(config, anticipated_run_id),
         name=f"generator-run-{anticipated_run_id}",
@@ -854,8 +865,7 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     engine = _get_engine()
     storage = _get_storage()
 
-    import time
-    run_id = f"llm_{int(time.time())}"
+    run_id = f"llm_{uuid.uuid4().hex[:12]}"
 
     # Construir configs
     try:
@@ -933,23 +943,10 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             "max_context_turns": designer_config.max_context_turns,
         }
         await storage.save_llm_run(run_config)
-        # Actualizar config_json embebiendo designer_dict para el worker
-        _conn = storage._db._conn
-        if _conn is not None:
-            try:
-                async with _conn.execute(
-                    "SELECT config_json FROM generator_runs WHERE run_id = ?", (run_id,)
-                ) as cur:
-                    row = await cur.fetchone()
-                existing = json.loads(row[0]) if row and row[0] else {}
-                existing["designer"] = designer_dict
-                await _conn.execute(
-                    "UPDATE generator_runs SET config_json = ? WHERE run_id = ?",
-                    (json.dumps(existing, default=str), run_id),
-                )
-                await _conn.commit()
-            except Exception as exc:
-                logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
+        try:
+            await storage.merge_run_config_json(run_id, {"designer": designer_dict})
+        except Exception as exc:
+            logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -1037,6 +1034,11 @@ async def start_llm_run(body: LLMRunBody) -> dict:
                 _current_task = None
                 _current_process = None
 
+    # _current_task = tarea asyncio WATCHER liviana (no hace el trabajo pesado).
+    # Solo espera a que el subprocess `_current_process` termine y limpia el estado
+    # global (_current_run_id, _current_task, _current_process → None).
+    # El trabajo real (generación LLM + backtest) corre en el subprocess
+    # `backend.generator.worker` lanzado arriba via subprocess.Popen.
     task = asyncio.create_task(_watch_subprocess(), name=f"watch-llm-{run_id}")
     _current_task = task
 

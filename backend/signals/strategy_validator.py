@@ -1,6 +1,7 @@
 """Valida que los indicadores de una estrategia existan en el Registry."""
 from __future__ import annotations
 
+import difflib
 import re
 from typing import TYPE_CHECKING, List, Tuple
 
@@ -183,8 +184,8 @@ def validate_strategy_dict(yaml_dict: dict) -> list[str]:
     if ps is not None:
         if not isinstance(ps, dict):
             errors.append("position_size: debe ser dict o estar ausente")
-        elif "mode" not in ps:
-            errors.append("position_size.mode: requerido")
+        elif "sizing_mode" not in ps:
+            errors.append("position_size.sizing_mode: requerido")
 
     return errors
 
@@ -376,6 +377,63 @@ def validate_strategy_dict_strict(
     return errors
 
 
+def validate_strategy_dict_with_catalog(
+    yaml_dict: dict,
+    allowed_names: "set[str]",
+) -> list[str]:
+    """Validación estricta de nombres de indicadores contra un conjunto de nombres permitidos.
+
+    Usado como fallback cuando no hay IndicatorRegistry disponible (ej: subprocess/process=True).
+    Extiende validate_strategy_dict() rechazando indicadores que no aparecen en allowed_names.
+
+    Args:
+        yaml_dict:     dict parseado del YAML (post yaml.safe_load).
+        allowed_names: conjunto de nombres de indicadores conocidos (ej: del catálogo semántico).
+
+    Returns:
+        list[str]: errores encontrados. Lista vacía = válido.
+    """
+    errors: list[str] = list(validate_strategy_dict(yaml_dict))
+
+    if not isinstance(yaml_dict, dict) or not allowed_names:
+        return errors
+
+    all_conditions: list[tuple[str, dict]] = []
+    required = yaml_dict.get("required_conditions")
+    if isinstance(required, list):
+        for i, cond in enumerate(required):
+            if isinstance(cond, dict):
+                all_conditions.append((f"required_conditions[{i}]", cond))
+
+    optional = yaml_dict.get("optional_conditions")
+    if isinstance(optional, dict):
+        opt_conds = optional.get("conditions", [])
+        if isinstance(opt_conds, list):
+            for i, cond in enumerate(opt_conds):
+                if isinstance(cond, dict):
+                    all_conditions.append((f"optional_conditions.conditions[{i}]", cond))
+
+    for ctx, cond in all_conditions:
+        indicator = cond.get("indicator")
+        timeframe = cond.get("timeframe")
+        if not isinstance(indicator, str) or not indicator.strip():
+            continue
+        indicator = indicator.strip()
+        # Verificar nombre exacto o con sufijo _tf en allowed_names
+        exists = (
+            indicator in allowed_names
+            or (timeframe and f"{indicator}_{timeframe}" in allowed_names)
+        )
+        if not exists:
+            tf_hint = f" (timeframe={timeframe})" if timeframe else ""
+            errors.append(
+                f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el catálogo de "
+                f"indicadores conocidos (posible indicador inventado)"
+            )
+
+    return errors
+
+
 def _indicator_exists_in_module(
     mod_obj: "BaseIndicatorModule",
     indicator: str,
@@ -398,9 +456,154 @@ def _indicator_exists_in_module(
     if mod_obj.get_indicator(indicator) is not None:
         return True
 
+    # Intento 1b: contrato YAML con timeframe separado → sufijo _{tf}
+    if timeframe:
+        indicator_with_tf = f"{indicator}_{timeframe}"
+        if mod_obj.get_indicator(indicator_with_tf) is not None:
+            return True
+
     # Intento 2: módulo vacío → asumir válido (se validará en runtime)
     all_indicators = mod_obj.get_all_indicators()
     if not all_indicators:
         return True
 
     return False
+
+
+# ── Auto-corrección de módulos basada en el catálogo semántico ────────────────
+
+
+def _build_name_to_module_index() -> dict[str, str]:
+    """Lee semantic_catalog.yaml y devuelve {indicator_name: module_canonico}.
+
+    Source of truth para el mapeo nombre → módulo, independiente del registry.
+    """
+    import os
+    import yaml
+
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "llm", "semantic_catalog.yaml",
+    )
+    with open(os.path.abspath(path), encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+
+    index: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for module_name, entries in raw.items():
+            if not isinstance(entries, list):
+                continue
+            for e in entries:
+                if isinstance(e, dict):
+                    name = e.get("name")
+                    if isinstance(name, str) and name.strip():
+                        index[name.strip()] = module_name
+    return index
+
+
+# Cache module-level — el catálogo no cambia en runtime
+_NAME_TO_MODULE_CACHE: dict[str, str] | None = None
+
+
+def _name_to_module() -> dict[str, str]:
+    global _NAME_TO_MODULE_CACHE
+    if _NAME_TO_MODULE_CACHE is None:
+        try:
+            _NAME_TO_MODULE_CACHE = _build_name_to_module_index()
+        except Exception as exc:
+            logger.warning("No se pudo cargar el catálogo para auto-corrección de módulo: %s", exc)
+            _NAME_TO_MODULE_CACHE = {}
+    return _NAME_TO_MODULE_CACHE
+
+
+def autocorrect_modules_from_catalog(yaml_dict: dict) -> tuple[list[str], list[str]]:
+    """Reescribe in-place el campo `module` de cada condición usando el catálogo.
+
+    Para cada condición con `(module, indicator)`:
+      - Si `indicator` existe en el catálogo y el módulo coincide → no toca nada.
+      - Si `indicator` existe pero en otro módulo → corrige `module` y registra el cambio.
+      - Si `indicator` no existe en el catálogo → se reporta como unknown (no se toca).
+
+    El campo `timeframe` se considera para resolver nombres con sufijo TF embebido
+    (`delta_5m` directo, o `delta` + timeframe='5m').
+
+    Args:
+        yaml_dict: dict de la estrategia parseada (mutado in-place).
+
+    Returns:
+        (corrections, unknown_indicators) — listas de strings legibles para el LLM.
+        corrections: ["required[0].module: 'general' → 'orderflow' (indicator=delta_5m)", ...]
+        unknown_indicators: ["required[2].indicator='foo_bar' no existe en el catálogo", ...]
+    """
+    corrections: list[str] = []
+    unknown: list[str] = []
+
+    if not isinstance(yaml_dict, dict):
+        return corrections, unknown
+
+    name_to_module = _name_to_module()
+    if not name_to_module:
+        return corrections, unknown
+
+    sections: list[tuple[str, list]] = []
+    req = yaml_dict.get("required_conditions")
+    if isinstance(req, list):
+        sections.append(("required_conditions", req))
+    opt = yaml_dict.get("optional_conditions")
+    if isinstance(opt, dict):
+        opt_list = opt.get("conditions")
+        if isinstance(opt_list, list):
+            sections.append(("optional_conditions.conditions", opt_list))
+
+    for ctx_root, conds in sections:
+        for i, cond in enumerate(conds):
+            if not isinstance(cond, dict):
+                continue
+            indicator = cond.get("indicator")
+            module = cond.get("module")
+            tf = cond.get("timeframe")
+            if not isinstance(indicator, str) or not indicator.strip():
+                continue
+            indicator = indicator.strip()
+            ctx = f"{ctx_root}[{i}]"
+
+            # Buscar nombre exacto, luego con sufijo TF
+            candidate = indicator
+            if candidate not in name_to_module and tf:
+                candidate = f"{indicator}_{tf}"
+
+            if candidate not in name_to_module:
+                # Fuzzy match: sugerir hasta 3 nombres más cercanos del catálogo
+                # para que el LLM pueda corregir en la siguiente iteración sin
+                # tener que releer toda la lista ALLOWED INDICATORS.
+                suggestions = difflib.get_close_matches(
+                    candidate, name_to_module.keys(), n=3, cutoff=0.6
+                )
+                # Si hubo TF declarado, también probar contra el nombre base
+                if tf and not suggestions:
+                    suggestions = difflib.get_close_matches(
+                        indicator, name_to_module.keys(), n=3, cutoff=0.6
+                    )
+                hint = f" — ¿quisiste decir? {', '.join(suggestions)}" if suggestions else ""
+                unknown.append(
+                    f"{ctx}.indicator='{indicator}'"
+                    + (f" (timeframe={tf})" if tf else "")
+                    + " no existe en el catálogo semántico"
+                    + hint
+                )
+                continue
+
+            correct_module = name_to_module[candidate]
+            if isinstance(module, str) and module.strip() and module.strip() != correct_module:
+                corrections.append(
+                    f"{ctx}.module: '{module}' → '{correct_module}' (indicator={candidate})"
+                )
+                cond["module"] = correct_module
+            elif not isinstance(module, str) or not module.strip():
+                # Módulo ausente: completarlo silenciosamente con el correcto
+                cond["module"] = correct_module
+                corrections.append(
+                    f"{ctx}.module: (vacío) → '{correct_module}' (indicator={candidate})"
+                )
+
+    return corrections, unknown

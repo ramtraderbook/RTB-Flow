@@ -98,6 +98,10 @@ Ejemplos:
         "--no-db", action="store_true",
         help="No persistir resultados en SQLite (por defecto sí se guarda)",
     )
+    parser.add_argument(
+        "--force-enabled", action="store_true",
+        help="Ignora 'enabled: false' en los YAMLs (útil para validar canónicas como ground truth)",
+    )
 
     return parser.parse_args()
 
@@ -163,6 +167,7 @@ async def run_backtest(args) -> None:
         slippage_pct=args.slippage,
         save_trades=not args.no_save_trades,
         verbose=not args.quiet,
+        force_enabled=args.force_enabled,
     )
 
     # DB (por defecto activo, usar --no-db para deshabilitar)

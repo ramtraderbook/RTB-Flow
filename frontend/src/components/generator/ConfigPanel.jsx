@@ -415,26 +415,38 @@ function LLMConfigSection() {
         </div>
       </div>
 
-      {/* Temperature */}
+      {/* Avanzado: Temperature override (max_tokens es tuning interno, no expuesto) */}
       <div style={S.row}>
-        <div style={{ ...S.col, maxWidth: 120 }}>
-          <div style={S.label}>TEMPERATURA</div>
-          <input
-            type="number" step={0.1} min={0} max={2}
-            style={S.input}
-            value={llm.temperature}
-            onChange={(e) => setLLMConfig({ temperature: +e.target.value })}
-          />
+        <div style={{ ...S.col, flex: 1 }}>
+          <label
+            style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 0' }}
+            title="Por defecto, el sistema ajusta la temperatura del LLM automáticamente según el progreso del run (exploración inicial → refinamiento → re-exploración si se estanca). Solo activá esto si sabés exactamente qué temperatura querés y por qué."
+          >
+            <input
+              type="checkbox"
+              checked={!!llm.temperature_override}
+              onChange={(e) => setLLMConfig({ temperature_override: e.target.checked })}
+              style={{ cursor: 'pointer' }}
+            />
+            <span style={{ ...S.label, marginBottom: 0 }}>OVERRIDE TEMPERATURA MANUAL</span>
+          </label>
+          <div style={{ color: '#6b7280', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
+            Default: temperatura adaptativa (proporcional al run).
+            Exploración inicial 0.7 → refinamiento 0.3 → 0.8 si se estanca → 0.5 después del primer pass.
+          </div>
         </div>
-        <div style={{ ...S.col, maxWidth: 120 }}>
-          <div style={S.label}>MAX TOKENS</div>
-          <input
-            type="number" step={256} min={512}
-            style={S.input}
-            value={llm.max_tokens}
-            onChange={(e) => setLLMConfig({ max_tokens: +e.target.value })}
-          />
-        </div>
+        {llm.temperature_override && (
+          <div style={{ ...S.col, maxWidth: 130 }}>
+            <div style={S.label}>TEMPERATURA</div>
+            <input
+              type="number" step={0.1} min={0} max={1}
+              style={S.input}
+              title="Rango seguro [0.0, 1.0] compatible con todos los modelos. 0.0 = determinista; 0.7 = creativo; 1.0 = máxima diversidad."
+              value={llm.temperature}
+              onChange={(e) => setLLMConfig({ temperature: +e.target.value })}
+            />
+          </div>
+        )}
       </div>
 
       {/* Dirección + Backtest Mode */}
@@ -616,6 +628,38 @@ function LLMConfigSection() {
             onChange={(e) => setLLMConfig({ no_improvement_patience: +e.target.value })}
           />
         </div>
+      </div>
+
+      {/* Memoria de runs anteriores */}
+      <div style={S.row}>
+        <div style={{ ...S.col, flex: 1 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 0' }}
+            title="Si está activo, el LLM recibe en su prompt las estrategias ganadoras de runs anteriores (las que pasaron fitness gates) como referencia. NOTA: independiente de este toggle, el resultado de este run SE GUARDA SIEMPRE en memoria si pasa los fitness targets.">
+            <input
+              type="checkbox"
+              checked={!!llm.use_memory}
+              onChange={(e) => setLLMConfig({ use_memory: e.target.checked })}
+              style={{ cursor: 'pointer' }}
+            />
+            <span style={{ ...S.label, marginBottom: 0 }}>USAR MEMORIA DE RUNS ANTERIORES</span>
+          </label>
+          <div style={{ color: '#6b7280', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
+            Inyecta hasta {llm.memory_top_n ?? 5} estrategias ganadoras (las mejores por PF) como referencia para el LLM.
+            El resultado de este run siempre se guarda en memoria si pasa fitness, sin importar este toggle.
+          </div>
+        </div>
+        {llm.use_memory && (
+          <div style={{ ...S.col, maxWidth: 150 }}>
+            <div style={S.label}>REFERENCIAS MÁX</div>
+            <input
+              type="number" step={1} min={1} max={20}
+              style={S.input}
+              title="Cap superior de cuántas estrategias ganadoras inyectar al prompt (las mejores por PF). Si la memoria tiene menos entradas, se inyectan todas. Más alto NO mejora resultados — los LLMs ignoran ejemplos después del 5°-7° por 'lost in the middle'. Rango útil: 3–7."
+              value={llm.memory_top_n ?? 5}
+              onChange={(e) => setLLMConfig({ memory_top_n: +e.target.value })}
+            />
+          </div>
+        )}
       </div>
 
       {/* Fitness targets */}

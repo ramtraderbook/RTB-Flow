@@ -30,7 +30,7 @@ Documentar la arquitectura actual del sistema y proponer una reorganización par
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │                     INDICATOR REGISTRY (backend/indicators/)                     │
 │  ┌─────────────────────────────────────────────────────────────────────────┐    │
-│  │                    ~110+ indicadores unificados                         │    │
+│  │                    ~750+ indicadores unificados                         │    │
 │  │  Módulo 3.0 General │ Módulo 3.1 Order Flow │ Módulo 3.2 Depth          │    │
 │  └─────────────────────────────────────────────────────────────────────────┘    │
 └─────────────────────────────┬───────────────────────────────────────────────────┘

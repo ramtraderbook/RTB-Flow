@@ -48,7 +48,7 @@ CAPA DE DATOS (backend/binance/)
     │         └──→ DepthHFRecorder 1s/Parquet (acumulación para backtest modo full)
     │
     ▼
-INDICATOR REGISTRY (registro unificado de ~110+ indicadores)
+INDICATOR REGISTRY (registro unificado de ~750+ indicadores)
     │
     ▼
 MOTOR DE SEÑALES (Paso 4) — Modo Mercado, Convergencia de Indicadores
@@ -58,6 +58,8 @@ MOTOR DE SEÑALES (Paso 4) — Modo Mercado, Convergencia de Indicadores
 ```
 
 **Principio fundamental:** Los módulos de indicadores y el Motor de Señales son AGNÓSTICOS al origen de datos. El mismo código funciona para trading en vivo y backtesting. Solo cambia de dónde vienen los datos y a dónde van las órdenes.
+
+**Nota de conteo:** la cifra exacta varía según módulo, modo de backtest y warm-up runtime del `IndicatorRegistry`. Auditoría reciente del catálogo usable para estrategias: **743 indicadores en General + OrderFlow**, más indicadores de **Depth** publicados dinámicamente en live/full; por eso la referencia documental correcta hoy es **~750+ indicadores** y no `~110+`.
 
 ---
 
@@ -101,7 +103,7 @@ MOTOR DE SEÑALES (Paso 4) — Modo Mercado, Convergencia de Indicadores
 | Módulo AI | AI Analysis Engine (claude-sonnet-4-6) | ✅ Completado |
 | DepthRecorders | DepthRecorder 30s/SQLite + DepthHFRecorder 1s/Parquet | ✅ Completado |
 | Supervisor | Script supervisor 24/7 (backend + HFRecorder + frontend) | ✅ Completado |
-| LLM Generator | Generación autónoma de estrategias con LLMs (StrategyIterator + loop autónomo + frontend completo) | ✅ Completado |
+| LLM Generator | Generación autónoma de estrategias con LLMs — **pipeline v2**: arquetipos semánticos, catálogo filtrado (~743 runtime / ~1.238 semántico), validación R01-R08 + RA01, subprocess worker | ✅ Completado |
 | Paso 6 | Análisis Sensibilidad y Robustez | Pendiente |
 | Paso 7 | Crear y probar estrategias | Pendiente |
 | Paso 8 | Motor de Ejecución (trading real) | Pendiente |
@@ -147,7 +149,7 @@ RTB-Flow-v1.0/
 │   ├── backtest/                 # config, data_downloader, data_loader, replay, simulator, metrics, report
 │   ├── ai_analysis/              # collector, dom_processor, prompt_builder, claude_client, response_parser, module, routes
 │   ├── generator/                # GeneratorEngine, GeneratorStorage, Combinator, Fitness, LLMRunConfig
-│   │   └── llm_designer/         # StrategyIterator, DesignerConfig, PromptBuilder, ResponseParser, ContextManager
+│   │   └── llm_designer/         # StrategyIterator, DesignerConfig, PromptBuilder v2, ResponseParser, ContextManager, archetypes
 │   ├── llm/                      # LLMProvider ABC, AnthropicProvider, OpenCodeZenProvider, factory, catalog
 │   ├── api/                      # routes.py + ws_server.py + generator_routes.py
 │   ├── storage/                  # database.py (SQLite)
@@ -669,7 +671,7 @@ Antes de trabajar en un módulo específico, lee el archivo correspondiente en `
 | `docs/DEPTH_AND_SUPERVISOR.md` | DepthRecorders (30s + HF), Supervisor 24/7, CLI, endpoints, decisiones técnicas | Trabajo en recorders, supervisor, grabación de datos |
 | `docs/SIGNAL_ENGINE.md` | Motor de señales, FreshnessTracker, ExitManager, flujo evaluate(), backtesting | Trabajo en estrategias, señales, backtesting, salidas |
 | `docs/AI_MODULE.md` | AI Analysis Engine completo: arquitectura, endpoints, protocolo 5 pasos, decisiones | Trabajo en el módulo de análisis AI |
-| `docs/LLM_GENERATOR.md` | LLM Generator: loop autónomo, modelos, endpoints, CLI, integración con GeneratorEngine | Trabajo en generación LLM de estrategias |
+| `docs/LLM_GENERATOR.md` | LLM Generator v2: pipeline semántico con arquetipos, dos catálogos (~743 runtime / ~1.238 semántico), validación R01-R08 + RA01, subprocess worker, endpoints, CLI | Trabajo en generación LLM de estrategias |
 
 ---
 

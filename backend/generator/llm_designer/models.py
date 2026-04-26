@@ -59,10 +59,20 @@ class DesignerConfig:
     """Modelo específico. Si None, usa el default_model del proveedor."""
 
     temperature: float = 0.7
-    """Creatividad del LLM (0.0 = determinista, 1.0 = muy creativo)."""
+    """Creatividad del LLM (0.0 = determinista, 1.0 = muy creativo).
+
+    NOTA: por defecto el iterator IGNORA este valor y usa temperature adaptativa
+    (proporcional al estado del run). Si querés que respete este valor literalmente,
+    activá `temperature_override=True`.
+    """
+
+    temperature_override: bool = False
+    """Si True, el iterator respeta `temperature` literal en cada iteración.
+    Si False (default), usa `_compute_adaptive_temperature` que escala con el run.
+    """
 
     max_tokens: int = 4096
-    """Tokens máximos de salida por request."""
+    """Tokens máximos de salida por request. Tuning interno; no expuesto al usuario."""
 
     response_format: str = "yaml_strategy"
     """Formato de respuesta: 'yaml_strategy' | 'json' | 'text'."""
@@ -139,6 +149,11 @@ class IterationResult:
     # ── Error ─────────────────────────────────────────────────────────────────
     error_msg: str = ""
     """Mensaje de error si outcome es FAIL_* o hay excepción."""
+
+    module_corrections: list[str] = field(default_factory=list)
+    """Auto-correcciones de `module` aplicadas (cross-check vs catálogo).
+    Se reportan al LLM en el feedback de la siguiente iteración para que
+    aprenda el mapeo correcto indicador→módulo."""
 
     def is_pass(self) -> bool:
         return self.outcome == IterationOutcome.PASS

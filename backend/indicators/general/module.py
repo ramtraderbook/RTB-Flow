@@ -601,8 +601,10 @@ class GeneralModule(BaseIndicatorModule):
 
         # Accumulate bar-close timings into same window
         _ms = 1000.0
-        self._m30_sum_ms["volume_analyzer"] += (_tva1 - _tva0) * _ms
-        self._m30_sum_ms["trade_activity"]  += (_tva2 - _tva1) * _ms
+        if need_volume or need_trade_activity:
+            self._m30_sum_ms["volume_analyzer"] += (_tva1 - _tva0) * _ms
+        if need_trade_activity:
+            self._m30_sum_ms["trade_activity"]  += prof.get("trade_activity.update_bar", 0.0)
 
         # ── Price Level Breakout: confirmar/rechazar breakouts ──────────
         # Obtener OHLCV de la barra cerrada desde el calculator

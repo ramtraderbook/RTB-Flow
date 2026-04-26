@@ -1,7 +1,10 @@
 # LLM Generator — RTB-Flow v1.0
 
-Sistema de generación autónoma de estrategias de trading usando LLMs (Large Language Models).
-El LLM Designer es el tercer modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).
+Sistema de generación autónoma de estrategias de trading usando LLMs. El LLM Designer es el tercer
+modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).
+
+> **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos).
+> Doc de diseño original: [`LLM_GENERATOR_V2_SEMANTIC.md`](LLM_GENERATOR_V2_SEMANTIC.md)
 
 ---
 
@@ -16,18 +19,118 @@ El LLM Designer es el tercer modo del `GeneratorEngine`, junto a `auto` (combina
                           │ REST + WebSocket
 ┌─────────────────────────────────────────────────────────────────────┐
 │  BACKEND — /api/generator/llm/runs/...                              │
-│    generator_routes.py → GeneratorEngine.run_llm()                  │
+│    generator_routes.py → subprocess.Popen(backend.generator.worker) │
 │                                │                                    │
-│    StrategyIterator (loop autónomo)                                  │
-│    ├── LLMProvider (Anthropic / OpenCode Zen)                        │
-│    ├── PromptBuilder (system + user templates)                       │
-│    ├── ResponseParser (extrae YAML + reasoning)                      │
-│    ├── ContextManager (historial multi-turno)                        │
-│    ├── BacktestReplay (modo fast / precise / full)                   │
-│    ├── FitnessEvaluator (filtros configurables)                      │
-│    └── GeneratorStorage (persiste cada iteración en SQLite)         │
+│    backend.generator.worker (subprocess)                            │
+│    └── GeneratorEngine.run_llm()                                    │
+│        └── StrategyIterator (loop autónomo, ~743 indicadores)       │
+│            ├── PromptBuilder v2 (arquetipo + catálogo filtrado)     │
+│            ├── LLMProvider (Anthropic / OpenCode Zen)               │
+│            ├── ResponseParser (extrae YAML + reasoning)             │
+│            ├── ContextManager (historial multi-turno)               │
+│            ├── Validator chain (sintáctico → semántico → RA01)      │
+│            ├── BacktestReplay (modo fast / precise / full)          │
+│            ├── FitnessEvaluator (filtros configurables)             │
+│            └── GeneratorStorage (persiste cada iteración en SQLite) │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+
+### Modo de ejecución: subprocess
+
+`POST /api/generator/llm/runs` lanza el worker en un **proceso separado** via `subprocess.Popen`.
+El proceso padre (FastAPI) solo corre un watcher asyncio liviano que espera a que el subprocess
+termine y limpia el estado global. Esto aísla el loop de generación del event loop del servidor.
+
+La comunicación entre subprocess y frontend ocurre a través de **SQLite** (`GeneratorStorage`):
+el worker escribe iteraciones; el endpoint `/llm/runs/{id}/status` lee desde DB; el frontend hace
+polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizaciones en tiempo real.
+
+---
+
+## Pipeline v2 — Semántico con Arquetipos
+
+La diferencia principal respecto a v1 es que el LLM ya no recibe el catálogo completo (~743 indicadores)
+para elegir libremente. En cambio:
+
+1. **Se selecciona un arquetipo** (round-robin o fijo por config): define la tesis operativa.
+2. **El catálogo se filtra** al subset de indicadores compatibles con ese arquetipo.
+3. **El LLM genera dentro de ese espacio reducido**, con reglas explícitas de compatibilidad.
+4. **El validador semántico rechaza** lo que queda fuera: mezclas de horizonte, redundancias,
+   triggers usados como filtros, etc.
+
+### Arquetipos implementados (`backend/generator/llm_designer/archetypes.py`)
+
+| Arquetipo | Tesis operativa | Familias requeridas |
+|-----------|----------------|---------------------|
+| `momentum_continuation` | Seguir el flujo direccional en scalping/intradía | `orderflow_momentum` + `volume_regime` |
+| `mean_reversion_rejection` | Rechazo en nivel de referencia | `orderflow_reversal` + `vwap_position` |
+| `breakout_confirmation` | Rotura confirmada de máximo/mínimo de período | `price_level` + `orderflow_event` |
+| `positioning_squeeze_continuation` | Squeeze de posiciones (trapped + OI) | `positioning` + `orderflow_reversal` |
+
+---
+
+## Loop Autónomo — `StrategyIterator`
+
+Por cada iteración:
+
+```
+1.  Seleccionar arquetipo (round-robin o fijo)
+2.  Filtrar catálogo semántico al subset del arquetipo
+3.  ContextManager.get_history_for_request()   → historial trimado
+4.  PromptBuilder.build_request(iter, history, archetype, catalog)  → LLMRequest
+5.  LLMProvider.generate(request)               → LLMResponse
+6.  ResponseParser.parse(content)               → YAML + reasoning
+7a. validate_strategy_dict_strict(yaml_dict, registry)    → errores sintácticos
+    validate_strategy_dict_with_catalog(yaml_dict, catalog) → fallback sin registry
+    validate_strategy_dict(yaml_dict)                      → solo estructura (último fallback)
+7b. _run_semantic_validation_with_retry(yaml_dict, archetype) → R01-R08 + RA01 (máx 2 reintentos)
+    └── Si reintento exitoso: re-valida sintácticamente antes de aceptar
+8.  _apply_position_size_override(yaml_dict)    → inyecta sizing desde run_config
+9.  BacktestReplay.run(bt_config)               → metrics, equity_curve, trades
+10. FitnessEvaluator.evaluate(...)              → fitness_score, passed, failures
+11. GeneratorStorage.save_llm_iteration(...)    → persiste en SQLite
+12. _emit_activity(step, ...)                   → eventos WS por paso
+```
+
+### Criterios de parada (verificados ANTES de cada iteración)
+
+```python
+# Orden de evaluación:
+1. passed_count >= target_passed        → StopReason.TARGET_REACHED
+2. total_cost_usd >= max_budget_usd     → StopReason.BUDGET_EXCEEDED
+3. consecutive_failures >= max_failures → StopReason.MAX_FAILURES
+4. no_improvement_count >= patience     → StopReason.PATIENCE_REACHED
+5. stop_flag.is_set()                   → StopReason.STOPPED
+6. loop for exhausted                   → StopReason.MAX_ITERATIONS
+```
+
+### Validación semántica — Reglas R01-R08
+
+`backend/signals/semantic_validator.py` — standalone, sin dependencias de runtime:
+
+| Regla | Descripción |
+|-------|-------------|
+| R01 | Sin mezcla de horizontes entre required + optional del mismo rol |
+| R02 | Sin redundancia semántica (dos indicadores de la misma familia + TF en required) |
+| R03 | Triggers no usados como condiciones permanentes (required) |
+| R04 | Coherencia de timeframes: contexto ≥ trigger |
+| R05 | Mínimo de indicadores por rol (al menos 1 trigger real) |
+| R06 | Sin indicadores marcados como `deprecated` o `internal` |
+| R07 | Compatibilidad de dirección (indicadores LONG-only no en SHORT) |
+| R08 | Coherencia exit_config (SL/TP dentro de rangos razonables) |
+
+**RA01** (en `archetypes.py`): el YAML debe satisfacer las `required_families` del arquetipo seleccionado.
+RA01 vive en `archetypes.py` — no en `semantic_validator.py` — porque requiere conocer la spec del
+arquetipo, y colocarlo ahí evita importaciones circulares.
+
+### Dos catálogos
+
+| Catálogo | Archivo | Tamaño | Uso |
+|----------|---------|--------|-----|
+| **Runtime** | `IndicatorRegistry` (memoria) | ~743 indicadores usables | Validación sintáctica: verifica que el indicador exista y esté disponible en el modo de backtest |
+| **Semántico** | `backend/llm/semantic_catalog.yaml` | ~1.238 entradas | Metadata (family, horizon, role_hint, etc.) para filtrado por arquetipo y validación semántica R01-R08 |
+
+Ambos son necesarios. El runtime dice **qué puede correr**; el semántico dice **qué tiene sentido combinar**.
 
 ---
 
@@ -38,13 +141,15 @@ backend/
 ├── generator/
 │   ├── models.py               # LLMRunConfig dataclass
 │   ├── engine.py               # run_llm(), _emit_llm_progress(), _current_iterator
+│   ├── worker.py               # Entrypoint del subprocess (backend.generator.worker)
 │   └── llm_designer/
 │       ├── __init__.py
 │       ├── models.py           # DesignerConfig, IterationOutcome, StopReason, IterationResult, LoopSummary
 │       ├── iterator.py         # StrategyIterator — loop principal autónomo
-│       ├── prompt_builder.py   # PromptBuilder — construye LLMRequest por iteración
+│       ├── prompt_builder.py   # PromptBuilder v2 — arquetipo + catálogo filtrado
 │       ├── response_parser.py  # ResponseParser — extrae YAML y reasoning
 │       ├── context_manager.py  # ContextManager — gestiona historial multi-turno
+│       ├── archetypes.py       # 4 arquetipos + validate_strategy_for_archetype (RA01)
 │       └── templates/
 │           ├── system_prompt.txt
 │           ├── user_prompt_first.txt
@@ -58,30 +163,32 @@ backend/
 │   ├── cost_tracker.py         # CostTracker — acumulador de costos USD
 │   ├── catalog.py              # Tabla de precios por modelo
 │   ├── catalog.yaml            # Modelos y precios (fuente de verdad)
+│   ├── semantic_catalog.yaml   # Catálogo semántico (~1.238 entradas con metadata)
 │   ├── exceptions.py           # LLMConfigError, LLMRateLimitError, etc.
 │   └── retry.py                # Lógica de retry con backoff
 │
-├── api/
-│   └── generator_routes.py    # 7 endpoints LLM + modelos Pydantic
+├── signals/
+│   ├── strategy_validator.py   # validate_strategy_dict / validate_strategy_dict_strict
+│   └── semantic_validator.py   # validate_strategy_semantics — R01-R08 standalone
 │
-└── signals/
-    └── strategy_validator.py  # validate_strategy_dict() — validación sin registry
+└── api/
+    └── generator_routes.py     # Endpoints LLM + modelos Pydantic
 
 frontend/src/
 ├── hooks/
-│   └── useGenerator.js        # store Zustand — estado LLM + acciones
+│   └── useGenerator.js         # store Zustand — estado LLM + acciones
 │
 └── components/generator/
-    ├── ConfigPanel.jsx         # tab 'llm' + LLMConfigSection
-    ├── LLMResultsPanel.jsx     # orquestador con polling cada 4s
-    ├── LLMSummaryBar.jsx       # chips de stats del run (passed, failed, best_fitness, cost)
-    ├── LLMIterationsTable.jsx  # tabla de iteraciones con expansión inline
-    ├── LLMTopPanel.jsx         # top-N cards de estrategias aprobadas
-    ├── LLMOutcomeBadge.jsx     # badge de outcome con color semántico
-    └── LLMReasoningPanel.jsx   # tabs: Reasoning / YAML / Metricas / Fallos
+    ├── ConfigPanel.jsx          # tab 'llm' + LLMConfigSection
+    ├── LLMResultsPanel.jsx      # orquestador con polling cada 4s
+    ├── LLMSummaryBar.jsx        # chips de stats del run (passed, failed, best_fitness, cost)
+    ├── LLMIterationsTable.jsx   # tabla de iteraciones con expansión inline
+    ├── LLMTopPanel.jsx          # top-N cards de estrategias aprobadas
+    ├── LLMOutcomeBadge.jsx      # badge de outcome con color semántico
+    └── LLMReasoningPanel.jsx    # tabs: Reasoning / YAML / Metricas / Fallos
 
 scripts/
-└── llm_generator.py           # CLI stateless para runs LLM
+└── llm_generator.py            # CLI stateless para runs LLM
 ```
 
 ---
@@ -113,6 +220,7 @@ class LLMRunConfig:
     fitness_targets: dict               # filtros de fitness (min_pf, max_dd, etc.)
     indicator_filters: dict             # módulos, families, excludes
     catalog_snapshot: dict              # snapshot de indicadores disponibles al crear el run
+    archetype: str | None = None        # None → round-robin; nombre fijo → siempre ese arquetipo
     status: str = "in_progress"         # "in_progress" | "completed" | "failed" | "stopped"
     best_fitness: float = 0.0
     passed_count: int = 0
@@ -121,7 +229,7 @@ class LLMRunConfig:
 
 ### `DesignerConfig` (`backend/generator/llm_designer/models.py`)
 
-Parámetros del loop autónomo. **Independiente** de `LLMRunConfig` (que tiene los parámetros de backtest/fitness).
+Parámetros del loop autónomo. **Independiente** de `LLMRunConfig`.
 
 ```python
 @dataclass
@@ -154,6 +262,7 @@ class DesignerConfig:
 | `fail_backtest` | Backtest falló (datos, replay error) |
 | `fail_parse` | YAML inválido o LLM error |
 | `fail_validate` | YAML parseable pero estructura inválida |
+| `fail_semantic` | YAML estructuralmente válido pero rechazado por validador semántico (R01-R08 / RA01) |
 | `skipped` | dry_run=True, no se ejecutó backtest |
 
 ### `StopReason` (enum)
@@ -170,51 +279,15 @@ class DesignerConfig:
 
 ---
 
-## Loop Autónomo — `StrategyIterator`
-
-El `StrategyIterator` orquesta el loop completo. Por cada iteración:
-
-```
-1. ContextManager.get_history_for_request()   → historial trimado
-2. PromptBuilder.build_request(iter, history)  → LLMRequest
-3. LLMProvider.generate(request)               → LLMResponse
-4. ResponseParser.parse(content)               → YAML + reasoning
-5. validate_strategy_dict(yaml_dict)           → errores de validación
-6. _apply_position_size_override(yaml_dict)    → inyecta sizing desde run_config
-7. BacktestReplay.run(bt_config)               → metrics, equity_curve, trades
-8. FitnessEvaluator.evaluate(...)              → fitness_score, passed, failures
-9. GeneratorStorage.save_llm_iteration(...)    → persiste en SQLite
-```
-
-### Criterios de parada (verificados ANTES de cada iteración)
-
-```python
-# Orden de evaluación:
-1. passed_count >= target_passed     → StopReason.TARGET_REACHED
-2. total_cost_usd >= max_budget_usd  → StopReason.BUDGET_EXCEEDED
-3. consecutive_failures >= max_failures → StopReason.MAX_FAILURES
-4. no_improvement_count >= patience  → StopReason.PATIENCE_REACHED
-5. stop_flag.is_set()                → StopReason.STOPPED
-6. loop for exhausted                → StopReason.MAX_ITERATIONS
-```
-
-### Context Management
-
-El `ContextManager` mantiene el historial de conversación multi-turno:
-- Cada llamada añade el mensaje USER y la respuesta ASSISTANT al historial
-- Antes de cada request, trima el historial respetando `context_window_budget` y `max_context_turns`
-- El trimado elimina turnos más antiguos primero (FIFO), preservando siempre el system prompt
-
----
-
 ## Endpoints REST
 
-Prefijo: `/api/generator/llm/runs`
+Prefijo: `/api/generator`
 
 | Método | Ruta | Descripción |
 |--------|------|-------------|
-| `POST` | `/llm/runs` | Inicia un nuevo run LLM |
-| `POST` | `/llm/runs/{id}/stop` | Detiene el run en curso |
+| `POST` | `/llm/runs` | Inicia un nuevo run LLM (lanza subprocess) |
+| `POST` | `/llm/runs/{id}/stop` | Detiene el run en curso (señal vía DB) |
+| `GET` | `/llm/runs/active` | Run LLM actualmente en ejecución (rehydration frontend) |
 | `GET` | `/llm/runs/{id}/status` | Estado + estadísticas del run |
 | `GET` | `/llm/runs/{id}/iterations` | Lista todas las iteraciones |
 | `GET` | `/llm/runs/{id}/top` | Top-N estrategias aprobadas |
@@ -250,7 +323,8 @@ Prefijo: `/api/generator/llm/runs`
     },
     "indicator_filters": {
       "modules": ["orderflow", "general"]
-    }
+    },
+    "archetype": null
   },
   "designer": {
     "provider": "anthropic",
@@ -265,6 +339,16 @@ Prefijo: `/api/generator/llm/runs`
   }
 }
 ```
+
+### `GET /api/generator/llm/runs/active` — Response
+
+Fuente de verdad para rehydration del frontend tras F5 o cambio de tab:
+
+```json
+{ "active": true, "run_id": "llm_abc123", "status": "in_progress" }
+```
+
+Retorna `active: false` si no hay subprocess vivo o si el run no es `run_type="llm"`.
 
 ### `GET /api/generator/llm/runs/{id}/status` — Response
 
@@ -285,16 +369,16 @@ Prefijo: `/api/generator/llm/runs`
 
 ### Progreso vía WebSocket
 
-Mientras el run está en curso, el backend emite mensajes WS con `type: "llm_progress"`:
+Mientras el run está en curso, el backend emite mensajes WS con `type: "llm_activity"`:
 
 ```json
 {
-  "type": "llm_progress",
+  "type": "llm_activity",
   "run_id": "llm_abc123",
   "iteration": 5,
-  "total": 25,
-  "outcome": "fail_fitness",
-  "fitness_score": 0.61,
+  "step": "validating",
+  "outcome": "fail_semantic",
+  "fitness_score": null,
   "passed_count": 1,
   "failed_count": 4,
   "best_fitness": 0.73,
@@ -303,6 +387,9 @@ Mientras el run está en curso, el backend emite mensajes WS con `type: "llm_pro
   "status": "in_progress"
 }
 ```
+
+Pasos emitidos: `prompting` | `parsing` | `validating` | `semantic_retry` | `backtesting` |
+`evaluating_fitness` | `saving`.
 
 ---
 
@@ -324,22 +411,6 @@ class LLMProvider(ABC):
     def validate_model(self, model: str) -> bool: ...
     async def health_check(self) -> dict: ...
     def list_models(self) -> list[str]: ...
-```
-
-### `LLMRequest`
-
-```python
-@dataclass
-class LLMRequest:
-    messages: list[LLMMessage]          # historial de mensajes
-    system_prompt: str = ""             # atajo para el system message
-    model: str | None = None            # None → usa default_model
-    temperature: float = 0.7
-    max_tokens: int = 4096
-    response_format: ResponseFormat = ResponseFormat.TEXT  # TEXT | JSON | YAML_STRATEGY
-    stop_sequences: list[str] = []
-    timeout_seconds: float | None = None
-    metadata: dict = {}
 ```
 
 ### Proveedores disponibles
@@ -414,7 +485,7 @@ python scripts/llm_generator.py results --run-id $RUN_ID
 
 ### `useGenerator.js` (store Zustand)
 
-Nuevas acciones para el modo LLM:
+Acciones para el modo LLM:
 
 | Acción | Descripción |
 |--------|-------------|
@@ -441,7 +512,7 @@ Orquestador con polling activo. Cada 4 segundos (solo cuando `status === 'genera
 LLMResultsPanel
 ├── LLMSummaryBar    → chips: Iteraciones, Aprobadas, Rechazadas, Mejor Fitness, Costo USD
 ├── LLMIterationsTable → filas expandibles con LLMReasoningPanel inline
-│   └── LLMOutcomeBadge  → badge de outcome (pass/fail/skipped) con color semántico
+│   └── LLMOutcomeBadge  → badge de outcome (pass/fail_*/skipped) con color semántico
 └── LLMTopPanel      → cards de top-N estrategias aprobadas con métricas clave
 ```
 
@@ -454,13 +525,7 @@ LLMResultsPanel
 | **Reasoning** | Razonamiento del LLM (texto libre, del bloque `<thinking>` si existe) |
 | **YAML** | YAML generado formateado con syntax highlighting |
 | **Metricas** | Tabla de métricas del backtest (PF, DD, WR, trades, Sharpe, etc.) |
-| **Fallos** | Lista de filtros de fitness que fallaron |
-
-### `RunHistory` — diferenciación LLM
-
-- Tabs: "Todos" | "LLM"
-- Badges de tipo por fila: `AUTO`, `MANUAL`, `LLM`
-- Clicks en runs `llm_*` llaman `selectLLMRun()` en lugar de `loadRun()`
+| **Fallos** | Lista de filtros de fitness o reglas semánticas que fallaron |
 
 ---
 
@@ -480,23 +545,11 @@ Los `fitness_targets` en `LLMRunConfig.fitness_targets` se mapean a `FitnessFilt
 
 ---
 
-## Validación de Estrategias
-
-`validate_strategy_dict(yaml_dict: dict) -> list[str]` — en `backend/signals/strategy_validator.py`.
-
-Validación estática (sin registry) que verifica:
-- Campos obligatorios presentes (`name`, `direction`, `required_conditions`, `exit_config`)
-- Tipos correctos
-- Estructura de `required_conditions` y `optional_conditions`
-- Estructura de `exit_config`
-
-**Diferencia con `validate_strategy`:** la función original requiere un registry activo (para verificar que los indicadores existan). `validate_strategy_dict` solo verifica estructura del YAML, sin registry. Esto permite validar durante el backtest sin depender del estado del sistema de trading en vivo.
-
----
-
 ## Position Sizing — Inyección desde `LLMRunConfig`
 
-El `StrategyIterator` SIEMPRE sobreescribe el `position_size` del YAML generado por el LLM con los valores de `run_config.sizing_params`. El LLM no puede controlar el sizing — solo diseña las condiciones de entrada/salida.
+El `StrategyIterator` SIEMPRE sobreescribe el `position_size` del YAML generado por el LLM con los
+valores de `run_config.sizing_params`. El LLM no puede controlar el sizing — solo diseña las
+condiciones de entrada/salida.
 
 | `sizing_mode` | Resultado en YAML |
 |---------------|-------------------|
@@ -506,46 +559,64 @@ El `StrategyIterator` SIEMPRE sobreescribe el `position_size` del YAML generado 
 
 ---
 
-## Integración con el Sistema Existente
-
-### Lo que NO cambia
-
-- `GeneratorEngine` para runs `auto` y `manual` funciona exactamente igual
-- Todos los endpoints existentes (`/run`, `/run-manual`, `/stop`, `/pause`, `/resume`, `/status`, `/runs`, etc.) no se modificaron
-- `_current_run_id` y `_current_task` en `generator_routes.py` se reutilizan
-
-### Lo que se extiende
-
-- `GeneratorEngine` tiene `run_llm()`, `_emit_llm_progress()`, y `_current_iterator`
-- `GeneratorStorage` tiene métodos LLM: `save_llm_run`, `save_llm_iteration`, `get_run_iterations`, `get_llm_runs`, etc.
-- El mismo router FastAPI con el mismo prefix `/api/generator` — los nuevos endpoints tienen sub-prefix `/llm/runs/...`
-
----
-
 ## Consideraciones de Diseño
 
-### El LLM no es un oráculo — es un explorador
+### El LLM no es un oráculo — es un explorador guiado
 
-El loop no espera que el LLM genere estrategias perfectas desde la primera iteración. El diseño asume:
-1. Las primeras iteraciones frecuentemente fallan por YAML inválido o fitness bajo
-2. El feedback de backtest + filtros fallados guía las iteraciones siguientes
-3. La `patience` y `max_failures` controlan cuándo el loop reconoce que no puede mejorar
+El loop no espera que el LLM genere estrategias perfectas desde la primera iteración. El pipeline v2
+reduce el espacio de búsqueda con arquetipos y catálogo filtrado, pero la convergencia sigue siendo
+probabilística. El feedback de backtest + validación semántica guía las iteraciones siguientes.
 
-### Temperatura y Diversidad
+### Temperatura Adaptativa
 
-- `temperature=0.7` es el default — suficiente creatividad para explorar el espacio sin volverse incoherente
-- Para exploración amplia: subir a `0.9–1.0`
-- Para explotar una dirección conocida (muchos FAIL_FITNESS del mismo tipo): bajar a `0.3–0.5`
+Por defecto el iterator IGNORA `DesignerConfig.temperature` y usa `_compute_adaptive_temperature`
+que escala con el estado del run (proporcional a `max_iterations`):
+
+- **Fase de exploración** (primeras `20%` de iteraciones, mínimo 2): `0.7` — diversidad alta
+- **Fase de estancamiento** (`iterations_without_improvement >= 15%` del run, mínimo 3): `0.8` — perturba
+- **Post-pass** (ya hay un winner): `0.5` — explota cerca del óptimo
+- **Default** (avanzado, no estancado, sin pass): `0.3` — explota arquetipo
+
+Para respetar literalmente el valor de `temperature`, activar `temperature_override=True` (checkbox
+"OVERRIDE TEMPERATURA MANUAL" en el frontend, OFF por defecto).
+
+### Memoria Nivel 1 — Resultados validados entre runs
+
+El generador puede inyectar referencias a estrategias ya validadas en el system prompt para que el LLM
+las use como ejemplos concretos del fenotipo de un winner.
+
+- **Toggle frontend:** "USAR MEMORIA DE RUNS ANTERIORES" (OFF por defecto). Cuando está OFF, el run
+  arranca cold (no lee memoria). Cuando está ON, lee `backend/generator/memory/winners.yaml`.
+- **Escritura:** SIEMPRE que una iteración resulte `passed=True`, se persiste en memoria
+  (independiente del toggle). Append-only, escritura atómica (tmp + rename).
+- **Lectura:** Filtra por `direction` del run, ordena por PF descendente, cap en `memory_top_n`
+  (default 5; campo "REFERENCIAS MÁX" en el frontend). El cap mitiga *lost-in-the-middle*: los LLMs
+  ignoran ejemplos después del #5–7.
+- **Esquema:** ver `backend/generator/memory/writer.py::MemoryEntry`. Campos clave: `pattern`,
+  `primary_trigger`, `geometry`, `validation` (PF, WR, total_trades, periodo, modo).
 
 ### Presupuesto
 
-Con `claude-haiku-3-5` (el modelo más barato), el costo por iteración con prompts completos (catálogo + historial) ronda los `$0.005–$0.015`. Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
+Con `claude-haiku-3-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
+Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
-Con `claude-sonnet-4-5`, el costo sube 10x: `$0.05–$0.15` por iteración. Reservar para estrategias difíciles donde haiku no converge.
+Con `claude-sonnet-4-5`, el costo sube ~10x: `$0.05–$0.15` por iteración. Reservar para
+estrategias difíciles donde haiku no converge.
 
 ### dry_run
 
-`dry_run=True` ejecuta el loop completo (llama al LLM, parsea, valida) pero NO corre backtest ni evalúa fitness. Útil para:
-- Testear que el LLM genera YAMLs válidos antes de gastar en backtests
+`dry_run=True` ejecuta el loop completo (llama al LLM, parsea, valida sintáctica y semánticamente)
+pero NO corre backtest ni evalúa fitness. Útil para:
+- Testear que el LLM genera YAMLs semánticamente válidos antes de gastar en backtests
 - Depurar el system prompt sin incurrir en costo de compute
 - Generar un lote de YAMLs candidatos para revisión manual
+
+### Fallback sin `IndicatorRegistry`
+
+En el worker subprocess, el `IndicatorRegistry` no siempre está disponible en el momento de la
+validación sintáctica (depende del orden de inicialización). El fallback es:
+1. `validate_strategy_dict_strict` con registry (preferido)
+2. `validate_strategy_dict_with_catalog` contra el catálogo semántico (fallback, sin registry)
+3. `validate_strategy_dict` solo estructura (último recurso)
+
+La validación semántica (R01-R08 + RA01) usa únicamente el catálogo semántico — no necesita el registry.

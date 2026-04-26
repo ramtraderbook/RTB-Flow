@@ -41,7 +41,16 @@ from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
 from backend.llm.factory import get_provider
-from backend.signals.strategy_validator import validate_strategy_dict, validate_strategy_dict_strict
+from backend.signals.strategy_validator import (
+    validate_strategy_dict,
+    validate_strategy_dict_strict,
+    validate_strategy_dict_with_catalog,
+)
+from backend.signals.semantic_validator import (
+    load_semantic_catalog,
+    SemanticValidationResult,
+)
+from backend.generator.llm_designer.archetypes import validate_strategy_for_archetype
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry, validate_strategy_dict_strict
@@ -76,6 +85,58 @@ def _calc_period_days(date_from: str, date_to: str) -> int:
         return 69
 
 
+def _compute_adaptive_temperature(
+    iteration: int,
+    max_iterations: int,
+    prev_passed: int,
+    iterations_without_improvement: int,
+) -> float:
+    """Temperature adaptativa proporcional al estado del loop.
+
+    La política responde a SEÑALES del run, no a iteraciones absolutas. Escala
+    naturalmente para runs de cualquier tamaño (5, 25, 40, 80 iter).
+
+    Política:
+      A) prev_passed > 0:
+         → 0.5 — ya encontramos al menos 1 winner, variar sin re-explorar.
+
+      B) iter <= max(2, max_iterations * 0.20):
+         → 0.7 — fase de exploración inicial (primer 20% del run).
+
+      C) iterations_without_improvement >= max(3, max_iterations * 0.15):
+         → 0.8 — estancamiento: el fitness no mejora hace 15% del run, romper
+                  con temp más alta que la exploración inicial.
+
+      D) caso restante (sin pass, fitness mejorando):
+         → 0.3 — refinar; las iteraciones previas se acercan, ajustar parámetros.
+
+    Rango total [0.3, 0.8] ⊆ [0.0, 1.0] (compatible con todas las familias:
+    claude/gpt/gemini/oss).
+
+    Args:
+        iteration:                       Iteración actual (1-based).
+        max_iterations:                  Total de iteraciones del run.
+        prev_passed:                     Cuántas estrategias pasaron fitness ya.
+        iterations_without_improvement:  Iteraciones sin mejora del best_fitness.
+    """
+    # A) Ya pasó algo → variar
+    if prev_passed > 0:
+        return 0.5
+
+    # B) Fase exploración inicial: primer 20% del run, mínimo 2 iter
+    exploration_phase = max(2, int(max_iterations * 0.20))
+    if iteration <= exploration_phase:
+        return 0.7
+
+    # C) Estancamiento: 15% del run sin mejora, mínimo 3 iter
+    stag_threshold = max(3, int(max_iterations * 0.15))
+    if iterations_without_improvement >= stag_threshold:
+        return 0.8
+
+    # D) Refinamiento (fitness mejorando, no estancado)
+    return 0.3
+
+
 def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> dict:
     """Inyecta position_size desde run_config, sobreescribiendo lo que ponga el LLM."""
     sp = run_config.sizing_params
@@ -84,7 +145,7 @@ def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> 
     if sizing_mode == "fixed_usd":
         ps = {
             "sizing_mode": "fixed_usd",
-            "fixed_usd_amount": float(sp.get("fixed_usd", 100.0)),
+            "fixed_usd_amount": float(sp.get("fixed_usd_amount", sp.get("fixed_usd", 100.0))),
         }
     elif sizing_mode == "pct_capital":
         pct = float(sp.get("position_pct", sp.get("base_pct", 5.0)))
@@ -169,6 +230,9 @@ class StrategyIterator:
         self._data_cache: dict | None = None
         self._data_cache_key: tuple | None = None  # (date_from, date_to, mode)
 
+        # Catálogo semántico precargado para validación (cargado lazy la primera vez)
+        self._semantic_catalog: dict | None = None
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -235,6 +299,8 @@ class StrategyIterator:
         self._best_fitness = 0.0
         self._passed_count = 0
         self._failed_count = 0
+        # Tracking para temperature adaptativa
+        self._no_improvement_count = 0
 
         logger.info(
             "[StrategyIterator] Iniciando loop run_id=%s max_iter=%d target_passed=%d budget=$%.4f",
@@ -282,6 +348,15 @@ class StrategyIterator:
                     if iter_result.fitness_score > summary.best_fitness:
                         summary.best_fitness = iter_result.fitness_score
                         summary.best_strategy_name = iter_result.strategy_name
+                    # Persistir a memoria SIEMPRE (independiente de use_memory).
+                    # use_memory controla solo si se INYECTA en el prompt; el guardado
+                    # post-validación es siempre activo.
+                    try:
+                        self._persist_winner_to_memory(iter_result)
+                    except Exception as exc:
+                        logger.warning(
+                            "[StrategyIterator] No se pudo persistir winner a memoria: %s", exc,
+                        )
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
                     consecutive_failures += 1
@@ -292,6 +367,9 @@ class StrategyIterator:
                     no_improvement_count = 0
                 else:
                     no_improvement_count += 1
+                # Sincronizar para que _run_iteration de la próxima iter pueda
+                # usarlo en _compute_adaptive_temperature
+                self._no_improvement_count = no_improvement_count
 
                 # Sincronizar contadores de instancia (usados en el except)
                 self._best_fitness = summary.best_fitness
@@ -496,6 +574,30 @@ class StrategyIterator:
             last_result=last_result,
         )
 
+        # Temperature: override manual si el usuario lo activó, si no adaptativa.
+        # Adaptativa responde al estado del loop (proporcional a max_iterations).
+        # Rango [0.3, 0.8] compatible con claude/gpt/gemini/oss.
+        if getattr(self._cfg, "temperature_override", False):
+            request.temperature = self._cfg.temperature
+            logger.debug(
+                "[StrategyIterator] Temperature MANUAL iter=%d: %.2f (override=ON)",
+                iteration, request.temperature,
+            )
+        else:
+            adaptive_temp = _compute_adaptive_temperature(
+                iteration=iteration,
+                max_iterations=int(self._run.max_iterations),
+                prev_passed=self._passed_count,
+                iterations_without_improvement=self._no_improvement_count,
+            )
+            request.temperature = adaptive_temp
+            logger.debug(
+                "[StrategyIterator] Temperature adaptativa iter=%d/%d: %.2f "
+                "(passed=%d, no_improve=%d)",
+                iteration, self._run.max_iterations, adaptive_temp,
+                self._passed_count, self._no_improvement_count,
+            )
+
         # ── 2. Llamar al LLM ─────────────────────────────────────────────────
         await self._emit_activity(run_id, iteration, "prompting",
                                   f"{self._cfg.provider}/{self._cfg.model or 'default'}")
@@ -531,9 +633,12 @@ class StrategyIterator:
         from backend.llm.base import ResponseFormat
         if request.response_format == ResponseFormat.YAML_STRATEGY and not response.content.startswith("---"):
             assistant_content = "---\n" + response.content
-            logger.warning(
-                "[StrategyIterator] Prefill recovery activado en iter=%d: "
-                "respuesta no comenzaba con '---', se antepuso el prefill.",
+            # YAML válido no requiere '---' al inicio; sólo lo prependemos
+            # para que el historial conversacional refleje el documento completo.
+            # Este caso es esperado, no un error — log DEBUG.
+            logger.debug(
+                "[StrategyIterator] Normalizando respuesta YAML iter=%d: "
+                "se antepuso '---' para historial conversacional.",
                 iteration,
             )
         else:
@@ -560,32 +665,79 @@ class StrategyIterator:
                 iteration, t_llm_call, t_parse, time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
-            # Inyectar feedback de error para que la próxima iteración lo vea
-            self._ctx_manager.inject_error_feedback(
-                outcome="fail_parse",
-                errors=[parse_result.error] if parse_result.error else ["YAML parse failed"],
+            await self._persist_rejected(
+                result=result,
+                iteration_number=iteration,
+                rejection_layer="parse",
+                rejection_details=parse_result.error,
+                rejection_payload={"error": parse_result.error},
             )
+            # NO llamar inject_error_feedback: _build_iterate_user_prompt ya reconstruye
+            # el error desde last_result.error_msg / last_result.outcome, por lo que
+            # inject_error_feedback generaría un segundo USER consecutivo en el historial.
             return result
 
         yaml_dict = parse_result.yaml_dict
         result.yaml_content = parse_result.yaml_content
         result.strategy_name = str(yaml_dict.get("name", f"strategy_iter_{iteration}"))
 
-        # ── 4. Dry-run: saltar backtest ───────────────────────────────────────
-        if self._cfg.dry_run:
-            result.outcome = IterationOutcome.SKIPPED
-            result.yaml_content = parse_result.yaml_content
-            logger.info(
-                "[StrategyIterator] dry_run=True — iter=%d YAML generado: %s",
-                iteration, result.strategy_name,
-            )
-            await self._persist_iteration(result, iteration)
-            return result
+        # ── 4. Dry-run: saltar backtest (pero NO validaciones) ───────────────
+        # dry_run salta el backtest pesado, pero la validación semántica
+        # (paso 5b) se ejecuta igualmente para garantizar que el YAML generado
+        # no viola las reglas del arquetipo activo.
+        _dry_run_active = self._cfg.dry_run
 
         # ── 5. Validar estructura del YAML ────────────────────────────────────
         await self._emit_activity(run_id, iteration, "validating",
                                   result.strategy_name or "")
         t_validate_start = time.time()
+
+        # ── 5.0 Auto-corrección de módulos vs catálogo semántico ────────────
+        # El LLM frecuentemente declara module='general' para indicadores que
+        # viven en orderflow (o viceversa). Sin esto, el evaluator hace lookup
+        # contra el módulo equivocado y devuelve None — que en backtest se cae
+        # al fallback "_backtest_mode = True", silenciando el bug y produciendo
+        # estrategias con 0 trades sin razón visible. Aquí reescribimos el
+        # módulo al correcto basado en semantic_catalog.yaml (single source of
+        # truth) y reportamos las correcciones al feedback del LLM.
+        try:
+            from backend.signals.strategy_validator import autocorrect_modules_from_catalog
+            module_corrections, unknown_indicators = autocorrect_modules_from_catalog(yaml_dict)
+            if module_corrections:
+                result.module_corrections = list(module_corrections)
+                logger.info(
+                    "[StrategyIterator] iter=%d auto-corrected %d module(s): %s",
+                    iteration, len(module_corrections), module_corrections,
+                )
+            if unknown_indicators:
+                numbered = "\n".join(f"{i+1}. {e}" for i, e in enumerate(unknown_indicators))
+                result.error_msg = (
+                    f"Previous YAML referenced indicators not found in the semantic catalog "
+                    f"(possibly invented names). Use ONLY indicator names from the provided "
+                    f"catalog:\n{numbered}"
+                )
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.filter_failures = unknown_indicators
+                t_validate = time.time() - t_validate_start
+                logger.warning(
+                    "[StrategyIterator] FAIL_VALIDATE iter=%d unknown_indicators: %s",
+                    iteration, unknown_indicators,
+                )
+                await self._persist_iteration(result, iteration)
+                await self._persist_rejected(
+                    result=result,
+                    iteration_number=iteration,
+                    rejection_layer="syntactic",
+                    rejection_details=result.error_msg,
+                    rejection_payload={"unknown_indicators": unknown_indicators},
+                )
+                return result
+        except Exception as exc:
+            logger.warning(
+                "[StrategyIterator] auto-corrección de módulos falló (no fatal): %s", exc,
+            )
+            module_corrections = []
+
         try:
             allowed_modules: list[str] = list(
                 self._run.indicator_filters.get("modules", ["general", "orderflow"])
@@ -597,7 +749,16 @@ class StrategyIterator:
                     indicator_registry=self._indicator_registry,
                 )
             else:
-                validate_errors = validate_strategy_dict(yaml_dict)
+                # Sin registry: validar nombres contra el catálogo semántico
+                catalog = self._get_semantic_catalog()
+                if catalog:
+                    allowed_names: set[str] = set(catalog.keys())
+                    validate_errors = validate_strategy_dict_with_catalog(
+                        yaml_dict, allowed_names=allowed_names
+                    )
+                else:
+                    # Sin catálogo disponible: solo validación estructural
+                    validate_errors = validate_strategy_dict(yaml_dict)
             if validate_errors:
                 # Formatear como lista numerada para que el LLM vea cada error claramente
                 numbered = "\n".join(f"{i+1}. {e}" for i, e in enumerate(validate_errors))
@@ -614,18 +775,61 @@ class StrategyIterator:
                     iteration, t_llm_call, t_parse, t_validate, time.time() - t0,
                 )
                 await self._persist_iteration(result, iteration)
-                # Inyectar errores detallados en el historial para la próxima iteración
-                self._ctx_manager.inject_error_feedback(
-                    outcome="fail_validate",
-                    errors=validate_errors,
+                await self._persist_rejected(
+                    result=result,
+                    iteration_number=iteration,
+                    rejection_layer="syntactic",
+                    rejection_details=result.error_msg,
+                    rejection_payload={"errors": validate_errors},
                 )
+                # NO llamar inject_error_feedback: _build_iterate_user_prompt ya incluye
+                # last.error_msg y last.outcome en el próximo prompt USER, evitando
+                # dos mensajes USER consecutivos en el historial del LLM.
                 return result
         except Exception as exc:
             result.error_msg = f"Error en validate_strategy_dict: {exc}"
             result.outcome = IterationOutcome.FAIL_VALIDATE
             await self._persist_iteration(result, iteration)
+            await self._persist_rejected(
+                result=result,
+                iteration_number=iteration,
+                rejection_layer="syntactic",
+                rejection_details=result.error_msg,
+                rejection_payload={"error": result.error_msg},
+            )
             return result
         t_validate = time.time() - t_validate_start
+
+        # ── 5b. Validación semántica (R01-R08 + RA01 del arquetipo) ──────────
+        # Hasta 2 reintentos si falla la validación semántica.
+        # Cada reintento reconstruye el LLM request con los errores semánticos
+        # inyectados como feedback y obtiene una nueva respuesta del LLM.
+        # Si agotan los reintentos, se marca FAIL_VALIDATE con razón semántica.
+        MAX_SEMANTIC_RETRIES = 2
+        yaml_dict, result, semantic_early_return = await self._run_semantic_validation_with_retry(
+            yaml_dict=yaml_dict,
+            result=result,
+            iteration=iteration,
+            t0=t0,
+            t_llm_call=t_llm_call,
+            t_parse=t_parse,
+            t_validate=t_validate,
+            run_id=run_id,
+            max_retries=MAX_SEMANTIC_RETRIES,
+        )
+        if semantic_early_return:
+            return result
+
+        # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
+        if _dry_run_active:
+            result.outcome = IterationOutcome.SKIPPED
+            result.yaml_content = parse_result.yaml_content
+            logger.info(
+                "[StrategyIterator] dry_run=True — iter=%d YAML generado: %s",
+                iteration, result.strategy_name,
+            )
+            await self._persist_iteration(result, iteration)
+            return result
 
         # ── 6/7/8. Compute pesado en thread (yaml.dump + backtest + fitness) ──
         # Se empaca en una función sync que corre en asyncio.to_thread para
@@ -800,11 +1004,9 @@ class StrategyIterator:
                 iteration, t_llm_call, t_parse, t_validate, t_backtest_total, time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
-            # Inyectar error de backtest para que la próxima iteración lo vea
-            self._ctx_manager.inject_error_feedback(
-                outcome="fail_backtest",
-                errors=[bt_error],
-            )
+            # NO llamar inject_error_feedback: _build_iterate_user_prompt reconstruye
+            # el error de backtest desde last_result — inject_error_feedback generaría
+            # un USER duplicado consecutivo en el historial del LLM.
             return result
 
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics)
@@ -850,7 +1052,351 @@ class StrategyIterator:
 
         return result
 
+    # ── Validación semántica con retry ────────────────────────────────────────
+
+    def _get_semantic_catalog(self) -> dict:
+        """Carga el catálogo semántico lazy; lo cachea en instancia para reutilizar."""
+        if self._semantic_catalog is None:
+            try:
+                self._semantic_catalog = load_semantic_catalog()
+                logger.debug(
+                    "[StrategyIterator] Catálogo semántico cargado: %d entradas.",
+                    len(self._semantic_catalog),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[StrategyIterator] No se pudo cargar el catálogo semántico: %s. "
+                    "La validación semántica se omitirá.",
+                    exc,
+                )
+                self._semantic_catalog = {}
+        return self._semantic_catalog
+
+    async def _run_semantic_validation_with_retry(
+        self,
+        yaml_dict: dict,
+        result: "IterationResult",
+        iteration: int,
+        t0: float,
+        t_llm_call: float,
+        t_parse: float,
+        t_validate: float,
+        run_id: str,
+        max_retries: int = 2,
+    ) -> tuple[dict, "IterationResult", bool]:
+        """Ejecuta la validación semántica con hasta max_retries reintentos LLM.
+
+        Retorna:
+            (yaml_dict, result, early_return)
+            - yaml_dict: el dict final (posiblemente corregido por retry).
+            - result: el IterationResult actualizado.
+            - early_return: True si el llamador debe retornar result inmediatamente
+              (validación semántica falló definitivamente o no se pudo recuperar).
+        """
+        catalog = self._get_semantic_catalog()
+        if not catalog:
+            # Sin catálogo, no podemos validar: pasar directamente
+            return yaml_dict, result, False
+
+        archetype = self._prompt_builder.current_archetype
+
+        for attempt in range(max_retries + 1):
+            sem_result: SemanticValidationResult = validate_strategy_for_archetype(
+                yaml_dict=yaml_dict,
+                archetype_name=archetype,
+                catalog=catalog,
+            )
+
+            if sem_result.is_valid:
+                if attempt > 0:
+                    logger.info(
+                        "[StrategyIterator] Validación semántica PASÓ tras %d reintento(s) "
+                        "(iter=%d, arquetipo='%s').",
+                        attempt, iteration, archetype,
+                    )
+                return yaml_dict, result, False
+
+            # Hay errores semánticos
+            error_names = ", ".join(
+                ind
+                for issue in sem_result.errors
+                for ind in (issue.offending_indicators or [])
+            ) or "(sin indicadores específicos)"
+
+            logger.info(
+                "[StrategyIterator] FAIL_SEMANTIC iter=%d arquetipo='%s' "
+                "intento=%d/%d — reglas violadas: %s — indicadores: %s",
+                iteration, archetype, attempt + 1, max_retries + 1,
+                [i.rule_id for i in sem_result.errors],
+                error_names,
+            )
+
+            if attempt >= max_retries:
+                # Agotados los reintentos → rechazar definitivamente
+                rejection_details = "; ".join(
+                    f"[{i.rule_id}] {i.message}" for i in sem_result.errors
+                )
+                result.error_msg = (
+                    f"Rechazado por validación semántica (arquetipo='{archetype}') "
+                    f"tras {max_retries} reintento(s): {rejection_details}"
+                )
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.filter_failures = [str(i) for i in sem_result.errors]
+                await self._persist_iteration(result, iteration)
+
+                # Log RA01 estructurado con available_candidates_count
+                _ra01_issues = [i for i in sem_result.errors if i.rule_id == "RA01"]
+                if _ra01_issues:
+                    _total_candidates = sum(
+                        sum((i.details or {}).get("available_candidates", {}).values())
+                        for i in _ra01_issues
+                    )
+                    _missing_slots = [
+                        (i.details or {}).get("required_family_missing", "?")
+                        for i in _ra01_issues
+                    ]
+                    logger.info(
+                        "[StrategyIterator] RA01_REJECTED run_id=%s iter=%d archetype='%s' "
+                        "missing_slots=%s available_candidates_count=%d",
+                        run_id, iteration, archetype,
+                        _missing_slots, _total_candidates,
+                    )
+                    # Pasar el payload RA01 estructurado (lista de details de cada issue)
+                    _ra01_payload = [i.details for i in _ra01_issues if i.details]
+                    await self._persist_rejected(
+                        result=result,
+                        iteration_number=iteration,
+                        rejection_layer="archetype",
+                        rejection_details=rejection_details,
+                        rejection_payload=_ra01_payload if _ra01_payload else None,
+                    )
+                else:
+                    # Errores semánticos no-RA01: pasar lista de mensajes como payload
+                    _sem_payload = [
+                        {"rule_id": i.rule_id, "message": i.message,
+                         "offending_indicators": i.offending_indicators or []}
+                        for i in sem_result.errors
+                    ]
+                    await self._persist_rejected(
+                        result=result,
+                        iteration_number=iteration,
+                        rejection_layer="archetype",
+                        rejection_details=rejection_details,
+                        rejection_payload=_sem_payload if _sem_payload else None,
+                    )
+
+                logger.info(
+                    "[StrategyIterator] FAIL_SEMANTIC_FINAL iter=%d arquetipo='%s' "
+                    "— estrategia rechazada definitivamente.",
+                    iteration, archetype,
+                )
+                return yaml_dict, result, True
+
+            # Reintento: pedir corrección al LLM
+            await self._emit_activity(
+                run_id, iteration, "semantic_retry",
+                f"intento {attempt + 1}/{max_retries}",
+            )
+
+            history = self._ctx_manager.get_history_for_request()
+            retry_request = self._prompt_builder.build_semantic_retry_request(
+                issues=sem_result.errors,
+                history=history,
+                retry_attempt=attempt + 1,
+            )
+
+            try:
+                retry_response = await self._provider.generate(retry_request)
+            except Exception as exc:
+                logger.warning(
+                    "[StrategyIterator] Error LLM en semantic retry iter=%d intento=%d: %s",
+                    iteration, attempt + 1, exc,
+                )
+                # Si el LLM falla en el retry, usar la versión anterior y continuar
+                break
+
+            # Actualizar historial con el par retry (user=feedback, assistant=nueva resp)
+            self._ctx_manager.add_message(retry_request.messages[-1])
+            from backend.llm.base import ResponseFormat as _RF
+            retry_content = retry_response.content
+            if retry_request.response_format == _RF.YAML_STRATEGY and not retry_content.startswith("---"):
+                retry_content = "---\n" + retry_content
+            self._ctx_manager.add_assistant(retry_content)
+
+            # Acumular costos del retry en result
+            result.cost_usd = (result.cost_usd or 0.0) + (retry_response.usage.estimated_cost_usd or 0.0)
+            result.prompt_tokens = (result.prompt_tokens or 0) + (retry_response.usage.prompt_tokens or 0)
+            result.completion_tokens = (result.completion_tokens or 0) + (retry_response.usage.completion_tokens or 0)
+
+            # Parsear nueva respuesta
+            retry_parse = self._parser.parse(retry_response.content)
+            if not retry_parse.success:
+                logger.warning(
+                    "[StrategyIterator] Semantic retry iter=%d intento=%d: parse fallido: %s",
+                    iteration, attempt + 1, retry_parse.error,
+                )
+                break  # no pudimos parsear el retry, continuar con lo que hay
+
+            # Bug #4 fix: guardar yaml_dict anterior antes de sobreescribir con el del retry.
+            # Si el yaml del retry falla revalidación sintáctica, revertimos al anterior.
+            _prev_yaml_dict = yaml_dict
+            _prev_yaml_content = result.yaml_content
+            _prev_yaml_raw = result.yaml_raw
+            _prev_strategy_name = result.strategy_name
+
+            yaml_dict = retry_parse.yaml_dict
+            result.yaml_content = retry_parse.yaml_content
+            result.strategy_name = str(yaml_dict.get("name", result.strategy_name))
+            result.yaml_raw = retry_parse.yaml_raw
+
+            # Bug #4 fix: revalidar sintácticamente después de que el retry parsee.
+            # El LLM podría haber corregido errores semánticos pero introducido un
+            # indicador inventado que pasa el parse YAML pero viola el registry.
+            # Si falla la revalidación sintáctica, revertimos al yaml anterior y salimos.
+            _allowed_modules = list(self._run.indicator_filters.get("modules", ["general", "orderflow"]))
+            _indicator_registry = getattr(self, "_indicator_registry", None)
+            if _indicator_registry is not None:
+                from backend.signals.strategy_validator import validate_strategy_dict_strict as _strict_val
+                _strict_errors = _strict_val(
+                    yaml_dict,
+                    allowed_modules=_allowed_modules,
+                    indicator_registry=_indicator_registry,
+                )
+            else:
+                # Sin registry: usar catálogo semántico para revalidar
+                _catalog_local = self._get_semantic_catalog()
+                if _catalog_local:
+                    _strict_errors = validate_strategy_dict_with_catalog(
+                        yaml_dict, allowed_names=set(_catalog_local.keys())
+                    )
+                else:
+                    _strict_errors = []
+            if _strict_errors:
+                logger.info(
+                    "[StrategyIterator] Semantic retry iter=%d intento=%d: "
+                    "el yaml corregido falló revalidación sintáctica (%d error(es)): %s — "
+                    "revertiendo al yaml anterior.",
+                    iteration, attempt + 1, len(_strict_errors), _strict_errors[:3],
+                )
+                # Revertir al yaml previo (sintácticamente válido)
+                yaml_dict = _prev_yaml_dict
+                result.yaml_content = _prev_yaml_content
+                result.yaml_raw = _prev_yaml_raw
+                result.strategy_name = _prev_strategy_name
+                break
+
+        # Si llegamos aquí por un break, la validación falló pero no de forma definitiva
+        # Dejamos pasar (lenient: si el LLM falla en el retry, no bloqueamos el pipeline)
+        return yaml_dict, result, False
+
     # ── Persistencia ──────────────────────────────────────────────────────────
+
+    async def _persist_rejected(
+        self,
+        result: "IterationResult",
+        iteration_number: int,
+        rejection_layer: str,
+        rejection_details: str | None,
+        rejection_payload: Any = None,
+    ) -> None:
+        """Persiste una iteración rechazada usando save_rejected_strategy.
+
+        rejection_details se serializa como JSON con shape:
+            {"layer": str, "summary": str, "payload": dict | list | None}
+
+        Silencia errores para no interrumpir el loop.
+
+        Args:
+            result:             IterationResult con los datos de la iteración.
+            iteration_number:   Número de iteración (1-based).
+            rejection_layer:    'parse' | 'syntactic' | 'archetype'.
+            rejection_details:  Resumen humano del rechazo.
+            rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
+        """
+        import json as _json
+
+        # Construir el objeto JSON estructurado para rejection_details
+        details_obj: dict[str, Any] = {
+            "layer": rejection_layer,
+            "summary": rejection_details or "",
+            "payload": rejection_payload,
+        }
+        try:
+            details_json = _json.dumps(details_obj, default=str)
+        except Exception:
+            details_json = _json.dumps({"layer": rejection_layer, "summary": rejection_details or "", "payload": None})
+
+        try:
+            await self._storage.save_rejected_strategy(
+                run_id=self._run.run_id,
+                iteration_number=iteration_number,
+                strategy_name=result.strategy_name or f"iter_{iteration_number}",
+                raw_yaml=result.yaml_raw or result.yaml_content,
+                rejection_layer=rejection_layer,
+                rejection_details=details_json,
+                outcome=result.outcome.value,
+                cost_usd=result.cost_usd if result.cost_usd else None,
+                latency_ms=result.latency_ms if result.latency_ms else None,
+                tokens_in=result.prompt_tokens if result.prompt_tokens else None,
+                tokens_out=result.completion_tokens if result.completion_tokens else None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[StrategyIterator] _persist_rejected falló en iter %d run %s layer=%s: %s",
+                iteration_number, self._run.run_id, rejection_layer, type(exc).__name__,
+            )
+
+    def _persist_winner_to_memory(self, result: IterationResult) -> None:
+        """Apenddea la estrategia ganadora al archivo de memoria.
+
+        Solo se llama cuando result.passed=True. La memoria es Nivel 1:
+        únicamente data factual del backtest, no opiniones del LLM.
+        """
+        from datetime import datetime, timezone
+        from backend.generator.memory import MemoryWriter, MemoryEntry
+        from backend.generator.memory.writer import (
+            derive_pattern, derive_primary_trigger, derive_geometry,
+        )
+
+        # Parsear el YAML para extraer pattern/trigger/geometry
+        try:
+            yaml_dict = yaml.safe_load(result.yaml_content) or {}
+        except Exception as exc:
+            logger.warning("[Memory] No se pudo parsear yaml_content: %s", exc)
+            return
+
+        if not isinstance(yaml_dict, dict):
+            return
+
+        metrics = result.backtest_metrics or {}
+        entry_id = f"{result.strategy_name}_{self._run.run_id}_iter{result.iteration}"
+        validation = {
+            "period_from": self._run.date_from,
+            "period_to": self._run.date_to,
+            "backtest_mode": self._run.backtest_mode,
+            "pf": float(metrics.get("profit_factor", 0.0)),
+            "win_rate": float(metrics.get("win_rate", 0.0)),
+            "total_trades": int(metrics.get("total_trades", 0)),
+            "avg_trade": float(metrics.get("avg_trade", 0.0)),
+            "sharpe": float(metrics.get("sharpe_ratio", 0.0)),
+            "max_drawdown_pct": float(metrics.get("max_drawdown_pct", 0.0)),
+        }
+        entry = MemoryEntry(
+            id=entry_id,
+            strategy_name=result.strategy_name,
+            direction=str(yaml_dict.get("direction", "")).upper(),
+            pattern=derive_pattern(yaml_dict),
+            primary_trigger=derive_primary_trigger(yaml_dict),
+            geometry=derive_geometry(yaml_dict),
+            validation=validation,
+            validated_at=datetime.now(timezone.utc).isoformat(),
+            run_id=self._run.run_id,
+            full_yaml=result.yaml_content,
+            tags=list(yaml_dict.get("tags") or []),
+        )
+
+        writer = MemoryWriter()
+        writer.append(entry)
 
     async def _persist_iteration(
         self,

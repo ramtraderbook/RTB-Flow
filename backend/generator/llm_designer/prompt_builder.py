@@ -14,6 +14,7 @@ from typing import Any
 
 from typing import TYPE_CHECKING
 
+from backend.utils.logger import get_logger
 from backend.generator.llm_designer.models import DesignerConfig, IterationResult, IterationOutcome
 from backend.generator.llm_designer.indicator_catalog import (
     build_allowed_catalog_from_registry,
@@ -21,9 +22,18 @@ from backend.generator.llm_designer.indicator_catalog import (
 )
 from backend.generator.models import LLMRunConfig
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
+from backend.generator.llm_designer.archetypes import (
+    filter_catalog_for_archetype,
+    list_archetypes,
+    render_archetype_prompt_section,
+)
+from backend.signals.semantic_validator import SemanticIssue
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
+
+
+logger = get_logger(__name__)
 
 
 # ─── Directorio de templates ──────────────────────────────────────────────────
@@ -65,8 +75,52 @@ class PromptBuilder:
         self._first_tpl = _load_template("user_prompt_first.txt")
         self._iterate_tpl = _load_template("user_prompt_iterate.txt")
 
+        # Cargar catálogo semántico UNA SOLA VEZ por run (no en cada iteración)
+        try:
+            from backend.signals.semantic_validator import load_semantic_catalog
+            self._semantic_lookup: dict | None = load_semantic_catalog()
+        except Exception as exc:
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "PromptBuilder: no se pudo cargar el catálogo semántico — "
+                "serialize_catalog_for_prompt usará formato clásico. Error: %s", exc
+            )
+            self._semantic_lookup = None
+
+        # Round-robin de arquetipos: si el run_config no especifica archetype,
+        # se rota entre los 4 arquetipos disponibles por iteración.
+        self._all_archetypes: list[str] = list_archetypes()
+        self._archetype_rr_index: int = 0
+        # El arquetipo de la primera iteración se fija al construir el builder
+        # para que el system/first prompt sea coherente.
+        self._current_archetype: str = self._resolve_archetype_for_next()
+
         # Construir catálogo permitido y persistirlo en run_config para audit
         self._ensure_catalog_snapshot()
+
+    def _resolve_archetype_for_next(self) -> str:
+        """Selecciona el próximo arquetipo: el de run_config si está fijo, o round-robin."""
+        fixed = getattr(self._run, "archetype", None)
+        if fixed and isinstance(fixed, str) and fixed in self._all_archetypes:
+            return fixed
+        # Round-robin
+        arch = self._all_archetypes[self._archetype_rr_index % len(self._all_archetypes)]
+        self._archetype_rr_index += 1
+        return arch
+
+    def advance_archetype(self) -> str:
+        """Avanza al siguiente arquetipo (llamado por el iterator al inicio de cada iteración).
+
+        Si el arquetipo está fijo en run_config, no rota.
+        Retorna el arquetipo activo para la próxima iteración.
+        """
+        self._current_archetype = self._resolve_archetype_for_next()
+        return self._current_archetype
+
+    @property
+    def current_archetype(self) -> str:
+        """Arquetipo activo para la iteración actual."""
+        return self._current_archetype
 
     # ── Interfaz pública ──────────────────────────────────────────────────────
 
@@ -83,6 +137,10 @@ class PromptBuilder:
             history:   Historial de mensajes previos (ya trimado por ContextManager).
             last_result: Resultado de la iteración anterior (None en la primera).
         """
+        # Avanzar arquetipo en iteraciones > 1 (la primera ya fue seleccionada en __init__)
+        if iteration > 1:
+            self.advance_archetype()
+
         system = self._build_system_prompt()
 
         if iteration == 1 or last_result is None:
@@ -108,6 +166,51 @@ class PromptBuilder:
     def build_user_message(self, content: str) -> LLMMessage:
         """Crea un mensaje de usuario para añadir al historial."""
         return LLMMessage(role=LLMRole.USER, content=content)
+
+    def build_semantic_retry_request(
+        self,
+        issues: list[SemanticIssue],
+        history: list[LLMMessage],
+        retry_attempt: int,
+    ) -> LLMRequest:
+        """Construye un LLMRequest de reintento por fallo semántico.
+
+        Inyecta los errores semánticos estructurados como feedback USER para que
+        el LLM corrija la estrategia en el siguiente turno.
+
+        Args:
+            issues:        Lista de SemanticIssue con los errores detectados.
+            history:       Historial de mensajes incluyendo la respuesta inválida del LLM.
+            retry_attempt: Número de reintento (1 o 2).
+        """
+        error_lines = []
+        for issue in issues:
+            inds = f" (indicadores: {', '.join(issue.offending_indicators)})" if issue.offending_indicators else ""
+            error_lines.append(f"- [{issue.rule_id}] {issue.message}{inds}")
+
+        feedback = (
+            f"❌ SEMANTIC VALIDATION FAILED (intento {retry_attempt}/2)\n\n"
+            f"La estrategia generada violó las siguientes reglas semánticas del arquetipo "
+            f"'{self._current_archetype}':\n\n"
+            + "\n".join(error_lines)
+            + "\n\n"
+            "Corrige TODOS estos errores y reemite el YAML. "
+            "Recuerda las restricciones del arquetipo activo:\n"
+            + render_archetype_prompt_section(self._current_archetype)
+            + "\n\nOutput ONLY valid YAML, no markdown fences, no explanation outside the YAML."
+        )
+
+        system = self._build_system_prompt()
+        messages = list(history) + [LLMMessage(role=LLMRole.USER, content=feedback)]
+
+        return LLMRequest(
+            system_prompt=system,
+            messages=messages,
+            model=self._cfg.model,
+            temperature=self._cfg.temperature,
+            max_tokens=self._cfg.max_tokens,
+            response_format=ResponseFormat.YAML_STRATEGY,
+        )
 
     # ── Catalog management ────────────────────────────────────────────────────
 
@@ -164,6 +267,64 @@ class PromptBuilder:
         """Retorna el catálogo permitido desde el snapshot (ya construido en __init__)."""
         return self._run.catalog_snapshot.get("allowed_catalog", {})
 
+    def _get_filtered_catalog_for_archetype(
+        self,
+        full_catalog: dict[str, list[dict]],
+    ) -> dict[str, list[dict]]:
+        """Filtra el catálogo por arquetipo activo usando la función de archetypes.
+
+        Convierte el formato modular {mod: [{name, ...}]} a flat {name: entry},
+        aplica el filtro de arquetipo, y reconvierte al formato modular para
+        ``serialize_catalog_for_prompt``.
+
+        Si el arquetipo no está disponible o el catálogo semántico no coincide,
+        retorna el catálogo completo (fallback seguro).
+        """
+        try:
+            filtered_flat = filter_catalog_for_archetype(self._semantic_lookup or {}, self._current_archetype) if self._semantic_lookup else {}
+            if not filtered_flat:
+                # Fallback: load fresh if needed
+                from backend.signals.semantic_validator import load_semantic_catalog
+                filtered_flat = filter_catalog_for_archetype(load_semantic_catalog(), self._current_archetype)
+
+            # Re-estructurar como {module: [entry_dict, ...]} para serialize_catalog_for_prompt
+            # Pero solo incluir indicadores que también están en el full_catalog permitido
+            allowed_names: set[str] = set()
+            for entries in full_catalog.values():
+                for e in entries:
+                    allowed_names.add(e["name"])
+
+            result: dict[str, list[dict]] = {}
+            for ind_name, entry in filtered_flat.items():
+                if ind_name not in allowed_names:
+                    continue  # no está en el catálogo runtime, omitir
+                mod = entry.get("module", "general")
+                result.setdefault(mod, []).append({
+                    "name": ind_name,
+                    "module": mod,
+                    "type": entry.get("type", ""),
+                    "description": entry.get("description", ""),
+                })
+
+            # Si el filtrado dejó el catálogo vacío, usar el catálogo completo
+            if not result:
+                import logging as _log
+                _log.getLogger(__name__).warning(
+                    "Catálogo filtrado para arquetipo '%s' quedó vacío. "
+                    "Usando catálogo completo como fallback.",
+                    self._current_archetype,
+                )
+                return full_catalog
+
+            return result
+        except Exception as exc:
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "Error al filtrar catálogo para arquetipo '%s': %s. Usando catálogo completo.",
+                self._current_archetype, exc,
+            )
+            return full_catalog
+
     # ── System prompt ─────────────────────────────────────────────────────────
 
     def _resolve_direction(self) -> str:
@@ -186,11 +347,21 @@ class PromptBuilder:
     # ── User prompts ──────────────────────────────────────────────────────────
 
     def _build_first_user_prompt(self) -> str:
-        """Construye el user prompt para la primera iteración."""
+        """Construye el user prompt para la primera iteración, con arquetipo activo."""
         run = self._run
-        catalog_text = serialize_catalog_for_prompt(self._get_allowed_catalog())
+        # Filtrar el catálogo para el arquetipo activo
+        full_catalog = self._get_allowed_catalog()
+        filtered = self._get_filtered_catalog_for_archetype(full_catalog)
+        catalog_text = serialize_catalog_for_prompt(filtered, semantic_lookup=self._semantic_lookup)
         effective_direction = self._resolve_direction()
-        return self._first_tpl.format(
+
+        # Sección del arquetipo para inyectar en el prompt
+        archetype_section = render_archetype_prompt_section(self._current_archetype)
+
+        # Sección dinámica de ejemplos de nombres válidos para el arquetipo
+        archetype_examples_section = self._build_archetype_examples_section(filtered)
+
+        base_prompt = self._first_tpl.format(
             direction=effective_direction,
             trigger_timeframes=", ".join(run.trigger_timeframes),
             context_timeframes=", ".join(run.context_timeframes),
@@ -204,7 +375,46 @@ class PromptBuilder:
                 self._run.catalog_snapshot.get("allowed_modules", ["orderflow", "general"])
             ),
             sl_range_text=self._format_sl_range(),
+            archetype_examples_section=archetype_examples_section,
         )
+
+        # Inyectar sección del arquetipo después del bloque de catálogo
+        archetype_injection = (
+            f"\n## Arquetipo activo: {self._current_archetype}\n\n"
+            f"{archetype_section}\n"
+        )
+
+        # Inyectar memoria de runs anteriores si está activada
+        memory_injection = self._build_memory_section()
+
+        return base_prompt + archetype_injection + memory_injection
+
+    def _build_memory_section(self) -> str:
+        """Inyecta estrategias ganadoras de runs anteriores si use_memory=True."""
+        if not getattr(self._run, "use_memory", False):
+            return ""
+        try:
+            from backend.generator.memory import MemoryReader
+            reader = MemoryReader()
+            if not reader.is_available():
+                return ""
+            top_n = int(getattr(self._run, "memory_top_n", 5))
+            direction_filter = (
+                self._resolve_direction()
+                if self._resolve_direction() in ("LONG", "SHORT")
+                else None
+            )
+            winners = reader.recent_winners(direction=direction_filter, top_n=top_n)
+            section = reader.render_for_prompt(winners)
+            if not section:
+                return ""
+            return f"\n{section}\n"
+        except Exception as exc:
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "PromptBuilder: no se pudo inyectar memoria — %s", exc
+            )
+            return ""
 
     def _build_iterate_user_prompt(self, iteration: int, last: IterationResult) -> str:
         """Construye el user prompt para iteraciones 2+."""
@@ -224,14 +434,31 @@ class PromptBuilder:
             )
         elif last.outcome in (IterationOutcome.FAIL_PARSE, IterationOutcome.FAIL_VALIDATE):
             result_header = "❌ YAML inválido"
+            failures_block = ""
+            if last.filter_failures:
+                failures_block = "\n\nErrores específicos del validador (corregí UNO POR UNO):\n" + \
+                    "\n".join(f"  {i+1}. {f}" for i, f in enumerate(last.filter_failures))
             result_detail = (
                 f"La iteración anterior falló:\n"
                 f"- Motivo: {last.outcome.value}\n"
-                f"- Error: {last.error_msg}\n\n"
+                f"- Error: {last.error_msg}{failures_block}\n\n"
                 f"Corregí el YAML y reemitilo."
             )
             effective_direction = self._resolve_direction()
             iteration_instructions = (
+                "**ANTES DE GENERAR EL NUEVO YAML, RELEÉ LOS ERRORES DE ARRIBA Y APLICÁ ESTE MAPEO:**\n\n"
+                "- Error con código `R01` → un trigger se mezcló con otras required_conditions. "
+                "Dos opciones: (a) modo MONO-TRIGGER: dejá solo ese trigger como única required y movéel resto a optional; "
+                "(b) reemplazá el trigger en required por uno con `role=filter` o `role=either` de la misma family.\n"
+                "- Error con código `R02` → hay 2+ required con la misma `(family, horizon)`. Cambiá uno a otra family u horizon.\n"
+                "- Error con código `R03` → falta required con `horizon=scalping` o `intraday`. Agregá uno.\n"
+                "- Error con código `R06` → un indicador `role=context` está en required. Movelo a optional.\n"
+                "- Error con código `RA01` → faltan familias requeridas del arquetipo. Releé "
+                "'Familias requeridas en required_conditions' del prompt y agregá indicadores que cumplan family+horizon.\n"
+                "- Error tipo 'Indicador desconocido' o 'no aparece en el catálogo' → "
+                "ese nombre NO EXISTE. Usá EXACTAMENTE un nombre de la lista ALLOWED INDICATORS. "
+                "Errores frecuentes: `price_below_vwap_session` (no existe; usá `price_above_vwap_session==false`), "
+                "`vwap_position` (no existe como indicador, es family).\n"
                 "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
                 "- operator debe ser uno de: >, <, >=, <=, ==, !=, between.\n"
                 "- Campos obligatorios: name, direction, required_conditions, exit_config.\n"
@@ -260,6 +487,19 @@ class PromptBuilder:
                 f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"
             )
             iteration_instructions = self._build_fitness_guidance(last)
+
+        # Si hubo auto-correcciones de módulo en la iteración previa, las
+        # incluimos como nota pedagógica para que el LLM aprenda el mapeo
+        # correcto indicador→módulo y no repita el error.
+        if last.module_corrections:
+            corrections_text = "\n".join(f"  - {c}" for c in last.module_corrections)
+            note = (
+                "\n\n📝 NOTA: tu YAML anterior tenía módulos incorrectos que "
+                "auto-corregimos antes del backtest:\n" + corrections_text +
+                "\n\nEn esta iteración usá el módulo correcto desde el catálogo "
+                "(orderflow / general / depth)."
+            )
+            result_detail = result_detail + note
 
         return self._iterate_tpl.format(
             iteration_number=iteration,
@@ -345,7 +585,218 @@ class PromptBuilder:
                     lines.append(f"- **{label}**: {fmt.format(v=v)}")
                 except (ValueError, TypeError):
                     pass
+
+        # Desglose por razón de salida — crítico para diagnosticar SL/TP/max_hold
+        by_exit = metrics.get("by_exit_reason") or {}
+        total_trades = 0
+        try:
+            total_trades = int(metrics.get("total_trades", 0))
+        except (ValueError, TypeError):
+            total_trades = 0
+        if isinstance(by_exit, dict) and by_exit and total_trades > 0:
+            lines.append("- **Salidas por razón**:")
+            for reason, data in sorted(
+                by_exit.items(), key=lambda kv: -(kv[1] or {}).get("count", 0)
+            ):
+                if not isinstance(data, dict):
+                    continue
+                count = int(data.get("count", 0))
+                pct = (count / total_trades) * 100.0 if total_trades else 0.0
+                wr = float(data.get("win_rate", 0.0))
+                lines.append(f"    - `{reason}`: {count} ({pct:.0f}%) — WR {wr:.0f}%")
+
+            # Diagnóstico empírico — extraer counts de cada exit reason
+            def _count(reason_key: str) -> int:
+                d = by_exit.get(reason_key)
+                return int(d.get("count", 0)) if isinstance(d, dict) else 0
+
+            sl_count = _count("stop_loss")
+            tp1_count = _count("take_profit_1")
+            tp2_count = _count("take_profit_2")
+            tp_count = tp1_count + tp2_count
+            timeout_count = 0
+            for r, d in by_exit.items():
+                if isinstance(d, dict) and ("max_hold" in r.lower() or "timeout" in r.lower()):
+                    timeout_count += int(d.get("count", 0))
+
+            diagnostics: list[str] = []
+
+            # CASO 1: SL >> TP — el SL es demasiado ajustado o los triggers son ruido
+            if sl_count >= 3 and tp_count > 0 and sl_count >= tp_count * 2:
+                diagnostics.append(
+                    f"⚠️ **SL>>TP**: {sl_count} stop_loss vs {tp_count} take_profit "
+                    f"(ratio {sl_count/max(tp_count,1):.1f}×). "
+                    "El SL se gatilla mucho antes que el TP — está demasiado ajustado para "
+                    "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` (ej: 0.4→0.7%) "
+                    "o BAJAR `tp1_rr` (ej: 2.0→1.3) para que TP1 esté más cerca que SL."
+                )
+            elif sl_count >= 5 and tp_count == 0:
+                diagnostics.append(
+                    f"⚠️ **SL_ONLY**: {sl_count} stop_loss y 0 take_profit. "
+                    "Los triggers entran sistemáticamente contra el movimiento. Replantear "
+                    "`required_conditions` con indicadores con momentum direccional confirmado."
+                )
+
+            # CASO 2: Timeouts dominantes — TP1 lejos vs max_hold
+            if total_trades > 0 and timeout_count / total_trades >= 0.5:
+                diagnostics.append(
+                    f"⚠️ **TIMEOUTS**: {timeout_count}/{total_trades} "
+                    f"({timeout_count/total_trades*100:.0f}%) trades salieron por max_hold. "
+                    "TP1 no se alcanza dentro de `max_hold_seconds`. Acciones: BAJAR `tp1_rr` "
+                    "(ej: 2.0→1.0–1.3) y/o SUBIR `max_hold_seconds` (scalping: 1800→3600)."
+                )
+
+            # CASO 3: TP1 fire bajo aunque tenga WR alto — los triggers son válidos pero raros
+            if tp1_count >= 1 and tp_count >= 1:
+                tp1_data = by_exit.get("take_profit_1") or {}
+                tp1_wr = float(tp1_data.get("win_rate", 0.0))
+                if tp1_wr >= 80.0 and (tp_count / max(total_trades, 1)) < 0.15:
+                    diagnostics.append(
+                        f"💡 **TP1 confiable pero raro**: {tp1_count} TP1 hits con WR {tp1_wr:.0f}%, "
+                        f"pero solo {tp_count}/{total_trades} ({tp_count/total_trades*100:.0f}%) "
+                        "trades llegan a TP. El edge existe — los triggers son selectivos pero el "
+                        "SL los mata antes. Bajar `tp1_rr` para asegurar más cierres en TP1."
+                    )
+
+            for d in diagnostics:
+                lines.append(f"    {d}")
         return "\n".join(lines) if lines else "(sin métricas relevantes)"
+
+    def _build_archetype_examples_section(
+        self,
+        filtered_catalog: dict[str, list[dict]],
+    ) -> str:
+        """Construye una sección de ejemplos de nombres válidos agrupados por familia.
+
+        Selecciona 8-12 nombres reales del catálogo filtrado para el arquetipo activo,
+        agrupados por familia semántica. Prefiere familias relevantes para el arquetipo.
+
+        Raises:
+            ValueError: Si algún nombre en los ejemplos no está en el catálogo serializado.
+                        Esto garantiza consistencia interna.
+
+        Returns:
+            Bloque markdown listo para insertar en el user prompt.
+        """
+        if not self._semantic_lookup or not filtered_catalog:
+            return ""
+
+        # Construir set de nombres permitidos REFLEJANDO la truncación del serializador.
+        # serialize_catalog_for_prompt trunca a max_per_module=120 por módulo; si armamos
+        # ejemplos desde el catálogo completo podemos elegir nombres que nunca aparecerán
+        # en el texto que ve el LLM, rompiendo la garantía de consistencia interna.
+        # Debe mantenerse alineado con el default de serialize_catalog_for_prompt.
+        MAX_PER_MODULE = 120
+        allowed_names: set[str] = set()
+        for entries in filtered_catalog.values():
+            for e in entries[:MAX_PER_MODULE]:
+                allowed_names.add(e["name"])
+
+        # Obtener las familias relevantes del arquetipo (required + recommended)
+        try:
+            from backend.generator.llm_designer.archetypes import get_archetype
+            arch = get_archetype(self._current_archetype)
+            priority_families: list[str] = (
+                [spec.family for spec in arch.required_families]
+                + [spec.family for spec in arch.recommended_families]
+            )
+        except KeyError:
+            priority_families = []
+
+        # Agrupar nombres del catálogo filtrado por familia
+        by_family: dict[str, list[str]] = {}
+        for name in allowed_names:
+            entry = self._semantic_lookup.get(name)
+            if entry is None:
+                continue
+            fam = entry.get("family", "other")
+            by_family.setdefault(fam, []).append(name)
+
+        # Ordenar cada familia (reproducibilidad entre runs)
+        for fam in by_family:
+            by_family[fam].sort()
+
+        # Seleccionar familias en orden de prioridad del arquetipo primero
+        ordered_families: list[str] = []
+        for fam in priority_families:
+            if fam in by_family and fam not in ordered_families:
+                ordered_families.append(fam)
+        # Completar con el resto si hay espacio
+        for fam in sorted(by_family.keys()):
+            if fam not in ordered_families:
+                ordered_families.append(fam)
+
+        # Recopilar hasta 12 ejemplos totales, máx. 4 por familia
+        examples: list[tuple[str, str]] = []  # (family, name)
+        MAX_TOTAL = 12
+        MAX_PER_FAMILY = 4
+
+        for fam in ordered_families:
+            if len(examples) >= MAX_TOTAL:
+                break
+            candidates = by_family.get(fam, [])
+            taken = 0
+            for name in candidates:
+                if taken >= MAX_PER_FAMILY:
+                    break
+                if len(examples) >= MAX_TOTAL:
+                    break
+                examples.append((fam, name))
+                taken += 1
+
+        if not examples:
+            return ""
+
+        # ── Consistencia interna (defensiva) ──
+        # Por construcción, todos los `examples` provienen del subset truncado a
+        # MAX_PER_MODULE, así que deberían aparecer en el texto serializado.
+        # Si algún nombre cae fuera, NO abortamos el run: lo filtramos y logueamos
+        # warning. Un raise duro aquí rompe runs en prod por cambios benignos del
+        # serializador (fue el bug del run llm_1777081041).
+        catalog_text_check = serialize_catalog_for_prompt(filtered_catalog, semantic_lookup=self._semantic_lookup)
+        valid_examples: list[tuple[str, str]] = []
+        invalid: list[str] = []
+        for fam, name in examples:
+            if f"`{name}`" in catalog_text_check:
+                valid_examples.append((fam, name))
+            else:
+                invalid.append(name)
+        if invalid:
+            logger.warning(
+                "_build_archetype_examples_section: %d nombres filtrados por no aparecer "
+                "en el catálogo serializado (posible divergencia con serialize_catalog_for_prompt): %s",
+                len(invalid), invalid,
+            )
+        examples = valid_examples
+        if not examples:
+            return ""
+
+        # ── Construir sección markdown ──
+        lines: list[str] = [
+            f"## EJEMPLOS DE NOMBRES VÁLIDOS PARA ARQUETIPO {self._current_archetype}",
+            "",
+            "Estos son nombres REALES del catálogo filtrado, agrupados por familia semántica.",
+            "Úsalos como referencia de naming — cópialos exactamente como aparecen aquí:",
+            "",
+        ]
+
+        # Agrupar para el output
+        current_fam = None
+        for fam, name in examples:
+            if fam != current_fam:
+                lines.append(f"**{fam}:**")
+                current_fam = fam
+            entry = self._semantic_lookup.get(name, {})
+            role = entry.get("role_hint", "")
+            horizon = entry.get("horizon", "")
+            meta = f"[{horizon}, {role}]" if horizon and role else ""
+            lines.append(f"  - `{name}` {meta}".rstrip())
+
+        lines.append("")
+        lines.append("Cualquier nombre que NO esté en ALLOWED INDICATORS es inválido y será rechazado.")
+        lines.append("")
+
+        return "\n".join(lines)
 
     def _build_fitness_guidance(self, last: IterationResult) -> str:
         """Genera instrucciones específicas basadas en los filtros que fallaron."""

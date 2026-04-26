@@ -50,26 +50,20 @@ Los TFs que existen en los nombres de indicadores son: `5m`, `15m`, `1h`, `4h`, 
 
 NO uses: "5M", "1H", "4H", "1d", "daily", "weekly" dentro de ningún nombre.
 
-### 5. stop_loss SIEMPRE dentro de exit_config
+### 5. stop_loss y take_profit dentro de exit_config
 
-**NUNCA** pongas `stop_loss` como campo top-level del YAML.
-CORRECTO:
+Para mantener UN solo formato consistente con el resto del prompt, ponelos SIEMPRE anidados dentro de `exit_config`:
+
 ```yaml
 exit_config:
   stop_loss:
     type: pct_from_entry
-    value: 0.5
-  tp1_rr: 1.5
+    value: 0.4
+  tp1_rr: 2.5
   ...
 ```
-INCORRECTO (causa FAIL_VALIDATE):
-```yaml
-stop_loss:
-  type: pct_from_entry
-  value: 0.5
-exit_config:
-  ...
-```
+
+(El loader también acepta `stop_loss` y `take_profit` top-level con prioridad sobre los anidados, pero NO los uses — generan inconsistencia con el resto del esquema y los ejemplos del prompt.)
 
 ### 6. Módulos válidos
 
@@ -98,20 +92,44 @@ NO uses: "long", "Long", "short", "Short".
 8. `exit_config` es OBLIGATORIO. `stop_loss` va DENTRO de `exit_config`.
 9. `position_size` NUNCA lo incluyas — se inyecta automáticamente por el sistema.
 
-## Esquema exit_config (correcto)
+## Esquema exit_config (VALIDADO — replicar EXACTAMENTE)
+
+Esta es la única estructura de exits que demostró edge real (PF 1.20 en backtest 30 días):
 
 ```yaml
 exit_config:
   stop_loss:
     type: pct_from_entry
-    value: 0.5          # en % (0.5 = 0.5%)
-  tp1_rr: 1.5           # TP1 como múltiplo del SL (Risk:Reward)
-  tp1_close_pct: 50     # % de posición a cerrar en TP1 (1-100)
-  tp2_rr: 2.5           # TP2 como múltiplo del SL (opcional)
-  trailing_type: structure  # structure | percentage | breakeven
-  max_hold_seconds: 1800    # máximo de duración del trade en segundos
-  context_invalidation: true  # cierra si el contexto macro se invalida
+    value: 0.4          # en % (0.4 = 0.4%) — rango válido: 0.3–0.6
+  tp1_rr: 2.5           # MÍNIMO 2.0 — RR menor muere por costos (0.13% round-trip)
+  tp1_close_pct: 100    # CERRAR 100% en TP1 — NUNCA usar 50 (parciales destruyen edge)
+  trailing:
+    enabled: false      # SIEMPRE false — trailing cobra fees y come edge
+  max_hold_seconds: 14400  # 4h scalping / 6h intraday extendido
+  context_invalidation: false  # SIEMPRE false — el trigger ya define la tesis
+  exit_on_exhaustion: false
 ```
+
+**Cualquier desviación de estos valores requiere justificación en feedback de iteración previa.** Variantes con `tp1_close_pct: 50` o `trailing.enabled: true` o `context_invalidation: true` DEGRADAN el PF de 1.20 → 0.44.
+
+## REGLAS SEMÁNTICAS — Validador R01-R08 + RA01
+
+Cada indicador del catálogo tiene metadata `[family=X, horizon=Y, role=Z]`. El validador semántico rechaza la estrategia si se violan estas reglas:
+
+- **R01** — Indicadores con `role=trigger` no pueden mezclarse con OTROS indicadores en `required_conditions`. **Excepción permitida**: un único trigger como SOLA `required_condition` (modo mono-trigger). Si tu tesis ES el trigger, dejalo solo en required y sumá filtros de soporte en `optional_conditions`. Si necesitás 2+ requireds, ninguno puede ser trigger — usá `role=filter` o `role=either`.
+- **R02** — En `required_conditions` no puede haber 2+ condiciones con la misma combinación `(family, horizon)`. Diversificá: distintas familias o distintos horizontes.
+- **R03** — Al menos UNA `required_condition` debe tener `horizon=scalping` o `horizon=intraday`. Sin horizonte rápido, la estrategia no opera.
+- **R04** — Indicadores marcados como incompatibles entre sí no pueden coexistir.
+- **R05** — Si un indicador declara `requires_context`, al menos uno de sus contextos requeridos debe estar en la estrategia (en cualquier sección).
+- **R06** — Indicadores con `role=context` NUNCA en `required_conditions`. Pueden ir en `optional_conditions` como confirmación.
+- **R07** — Warning si todas las `required_conditions` son `horizon=macro` o `macro_context` (estrategia demasiado lenta).
+- **R08** — Warning si la misma `family` aparece >2 veces en `required_conditions` (redundancia).
+- **RA01** — La estrategia DEBE cumplir las `Familias requeridas` del arquetipo activo (sección que aparece más abajo en el prompt). Si el arquetipo pide `vwap_position` con horizon `intraday`, debe haber al menos un indicador de esa familia y horizonte en `required_conditions`.
+
+**Cómo usar la metadata del catálogo:**
+- Cada línea de ALLOWED INDICATORS muestra `[family=..., horizon=..., role=...]`. Antes de poner un indicador en `required_conditions`, verificá que su `role` NO sea `trigger` ni `context`.
+- Para satisfacer RA01, leé las "Familias requeridas" del arquetipo y elegí indicadores cuyo `family` y `horizon` matcheen.
+- Si ves un error R01 en feedback, MOVÉ ese indicador a `optional_conditions` y reemplazalo en required por uno con `role=filter` o `role=either` de la misma familia.
 
 ## Principios de diseño de estrategias
 
@@ -122,6 +140,69 @@ exit_config:
 - **Evita overfitting**: Prefiere condiciones robustas y generales sobre combinaciones muy específicas.
 - **Gestión de salidas**: Un buen SL protege el capital. TP1 rápido captura ganancia; trailing protege el resto.
 
+## Dimensionado de SL / TP / max_hold (CRÍTICO — la mayoría de las estrategias mueren por mal sizing)
+
+El `max_hold_seconds` define cuánto tiempo el trade tiene para que el precio recorra la distancia de TP1. Si `tp1_rr` es muy alto vs el movimiento esperado en `max_hold_seconds`, **TODOS los trades salen por timeout** y la estrategia es inviable.
+
+**Realidad de costos (medida en RTB-Flow)**: taker fee 0.055% × 2 + slippage 0.01% × 2 = **0.13% round-trip**. Con SL 0.4% el breakeven WR es:
+  - tp1_rr 1.0 → BE WR 56% (muy difícil)
+  - tp1_rr 1.5 → BE WR 53% (difícil)
+  - tp1_rr 2.0 → BE WR 44% (alcanzable)
+  - tp1_rr 2.5 → BE WR 38% (sweet spot empírico)
+
+**Defaults empíricos validados por audit (audit_indicator_edge, 30d, 154 triggers)** — usá estos rangos por defecto:
+
+| Trigger TF | SL típico | tp1_rr | tp1_close_pct | max_hold_seconds | Notas |
+|------------|-----------|--------|---------------|------------------|-------|
+| 5m (scalping puro) | 0.3–0.5% | **2.0–2.5** | **100** | **7200–14400 (2h–4h)** | RR alto compensa costos; max_hold amplio para que TP1 alcance |
+| 15m (scalping ext.) | 0.4–0.6% | **2.0–3.0** | **100** | **10800–21600 (3h–6h)** | Triggers más lentos necesitan más recorrido |
+| 1h (intraday) | 0.5–0.8% | 2.0–3.0 | 40–50 | 14400–28800 (4h–8h) | |
+| 4h (intraday largo) | 0.8–1.5% | 2.5–3.5 | 30–50 | 28800–57600 (8h–16h) | Solo si hay convergencia macro |
+
+**Regla CRÍTICA**: con `tp1_rr < 2.0` y SL típico, la estrategia muere por costos aunque el trigger tenga edge predictivo. NO usar `tp1_rr` 1.0–1.5 salvo que tengas WR demostrado > 55%.
+
+**Triggers con edge medido (PF > 1.0 mono-trigger, RR 2.5, SL 0.4, max_hold 4h)**:
+  - SHORT counter-trend con `absorption_*` (active/buy/sell) en 5m/15m — fade de momentum agotado
+  - SHORT con `oi_longs_exiting_5m`, `cvd_direction_*_bullish`, `delta_accum_24bars_*_bullish` — fade de exuberancia
+  - LONG mono-trigger es mucho más raro — preferí convergencia 2-3 indicadores para LONGs
+
+**MODO MONO-TRIGGER (preferido para fade plays SHORT)**:
+Cuando la tesis es "fade de exhaustion/absorción", PONÉ EL TRIGGER COMO ÚNICA `required_condition` y dejá el resto como optional. Cada filtro extra en required reduce trades y diluye el edge — un mono-trigger SHORT con absorption_active_5m vale más que ese mismo trigger sumado a `volume_percentile > 40`. Ejemplo validado:
+
+```yaml
+direction: SHORT
+required_conditions:
+  - module: orderflow
+    indicator: absorption_active_5m   # rol=trigger, único required = mono-trigger OK
+    operator: ==
+    value: true
+optional_conditions:
+  min_required: 0  # opcionales solo bonifican sizing, no son obligatorias
+  conditions:
+    - module: orderflow
+      indicator: cvd_direction_15m
+      operator: ==
+      value: RISING  # fade de bullish exhaustion
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.4
+  tp1_rr: 2.5
+  tp1_close_pct: 100      # CRÍTICO: cerrar 100% en TP1
+  trailing:
+    enabled: false        # CRÍTICO: sin trailing
+  context_invalidation: false  # CRÍTICO: el trigger define la tesis
+  max_hold_seconds: 14400
+  exit_on_exhaustion: false
+```
+
+Resultados medidos en backtest 30 días: **PF 1.20, WR 50%, 60 trades, +$0.68 sobre $500**. Variantes con `tp1_close_pct: 50` + `trailing: structure` + `context_invalidation: true` DEGRADAN a PF 0.44 — el trailing cobra fees adicionales y context_invalidation cierra trades antes de que el trigger madure. **Replicá EXACTAMENTE esta estructura de exits.**
+
+**Si el feedback de iteración previa muestra >50% de trades salidos por `max_hold_time` o `timeout`**:
+1. SUBIR `max_hold_seconds` (probar 2x) ANTES de bajar tp1_rr.
+2. Si persiste, los triggers no anticipan movimiento — cambiar `required_conditions` por indicadores con más momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*` en lugar de filtros pasivos).
+3. NO bajar `tp1_rr` por debajo de 2.0 — preferir cambiar trigger.
+
 ## Formato de respuesta
 
 Respondé EXCLUSIVAMENTE con YAML válido.
@@ -130,3 +211,19 @@ Respondé EXCLUSIVAMENTE con YAML válido.
 - NO agregues texto después del YAML
 - Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.
 - Si no podés producir YAML válido, respondé SOLO con `---` y nada más
+
+## RECORDATORIO FINAL DE NAMING — ANTES DE GENERAR EL YAML
+
+Antes de escribir cada `indicator:`, verificá mentalmente:
+
+1. ¿El nombre aparece TEXTUALMENTE en la lista ALLOWED INDICATORS del prompt? Si no, no lo uses.
+2. ¿El nombre incluye el timeframe cuando corresponde (ej: `delta_5m`, `volume_5m_regime`)? Si no, corregilo.
+3. ¿Estás usando `indicator: delta` + `timeframe: "5m"`? Eso es INCORRECTO — usá `indicator: delta_5m` sin campo `timeframe`.
+4. ¿Estás usando un nombre con TF en el medio como `volume_regime` sin TF? No existe — usá `volume_5m_regime`.
+
+Los errores más comunes que causan rechazo automático:
+- `indicator: delta` → debe ser `delta_5m`, `delta_15m`, etc.
+- `indicator: volume_regime` → debe ser `volume_5m_regime`, `volume_15m_regime`, etc.
+- `indicator: cvd_direction` → debe ser `cvd_direction_5m`, `cvd_direction_15m`, etc.
+- `indicator: oi_trend` → debe ser `oi_trend_1h` o `oi_trend_4h` (nombres fijos)
+- Cualquier nombre no listado en ALLOWED INDICATORS → RECHAZADO sin excepción

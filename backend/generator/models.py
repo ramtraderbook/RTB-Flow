@@ -232,6 +232,27 @@ class LLMRunConfig:
     stop_reason: str | None = None
     """Razón de detención del loop (StopReason.value), persistida al completar."""
 
+    archetype: str | None = None
+    """Arquetipo semántico a usar en el loop (opcional).
+
+    Si se proporciona, el prompt builder usará ese arquetipo para filtrar el catálogo
+    y estructurar el prompt. Si es None, se aplica round-robin automático entre los
+    4 arquetipos canónicos del sistema.
+
+    Valores válidos: 'momentum_continuation', 'mean_reversion_rejection',
+    'breakout_confirmation', 'positioning_squeeze_continuation'.
+    """
+
+    use_memory: bool = False
+    """Si True, inyecta estrategias ganadoras de runs anteriores en el prompt del LLM.
+
+    Independientemente de este flag, las estrategias que pasen fitness en este run
+    SIEMPRE se persisten al archivo de memoria (memory/winning_strategies.yaml).
+    """
+
+    memory_top_n: int = 5
+    """Cuántas estrategias ganadoras inyectar en el prompt cuando use_memory=True."""
+
     @property
     def timeframes(self) -> list[str]:
         """Alias backward-compatible para código previo."""
@@ -307,6 +328,7 @@ class LLMRunConfig:
             "taker_fee": self.taker_fee,
             "maker_fee": self.maker_fee,
             "label": self.label,
+            "archetype": self.archetype,
         }
 
     @classmethod
@@ -365,4 +387,5 @@ class LLMRunConfig:
             maker_fee=float(payload.get("maker_fee", 0.00020)),
             label=payload.get("label", ""),
             stop_reason=row.get("stop_reason") or payload.get("stop_reason"),
+            archetype=_field("archetype", payload.get("archetype", None)) or None,
         )

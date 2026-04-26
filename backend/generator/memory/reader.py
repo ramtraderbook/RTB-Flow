@@ -1,0 +1,124 @@
+"""MemoryReader — lee entradas validadas para inyectar en prompts del LLM.
+
+Usado por PromptBuilder cuando run_config.use_memory=True.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_MEMORY_PATH = (
+    Path(__file__).resolve().parent / "winning_strategies.yaml"
+)
+
+
+class MemoryReader:
+    """Lector read-only del archivo de memoria.
+
+    Uso:
+        reader = MemoryReader()
+        winners = reader.recent_winners(direction="SHORT", top_n=5)
+    """
+
+    def __init__(self, memory_path: Path | str | None = None) -> None:
+        self.memory_path = Path(memory_path) if memory_path else _DEFAULT_MEMORY_PATH
+
+    def is_available(self) -> bool:
+        return self.memory_path.exists() and self.memory_path.stat().st_size > 0
+
+    def all_entries(self) -> list[dict]:
+        if not self.is_available():
+            return []
+        try:
+            with open(self.memory_path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            entries = data.get("entries") or []
+            if not isinstance(entries, list):
+                return []
+            return entries
+        except Exception as exc:
+            logger.warning("[MemoryReader] Error leyendo %s: %s", self.memory_path, exc)
+            return []
+
+    def recent_winners(
+        self,
+        direction: str | None = None,
+        top_n: int = 5,
+        min_pf: float = 1.0,
+        min_trades: int = 20,
+    ) -> list[dict]:
+        """Retorna las top-N entradas ordenadas por PF descendente.
+
+        Args:
+            direction: Filtra por LONG | SHORT | None (sin filtro).
+            top_n:     Máximo de entradas a retornar.
+            min_pf:    Filtra entradas con pf < min_pf.
+            min_trades: Filtra entradas con total_trades < min_trades.
+        """
+        entries = self.all_entries()
+
+        # Filtrar
+        filtered = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            if direction and e.get("direction") != direction:
+                continue
+            val = e.get("validation") or {}
+            if val.get("pf", 0.0) < min_pf:
+                continue
+            if val.get("total_trades", 0) < min_trades:
+                continue
+            filtered.append(e)
+
+        # Ordenar por pf descendente
+        filtered.sort(key=lambda e: (e.get("validation") or {}).get("pf", 0.0), reverse=True)
+
+        return filtered[:top_n]
+
+    def render_for_prompt(self, entries: list[dict]) -> str:
+        """Renderiza las entradas como sección markdown lista para inyectar en prompt."""
+        if not entries:
+            return ""
+
+        lines = [
+            "## Estrategias con edge validado en runs anteriores",
+            "",
+            "Estas estrategias YA pasaron fitness gates en backtests previos. ",
+            "Considéralas como referencia. Podés replicar EXACTAMENTE una de ellas, ",
+            "o explorar variantes (mismo trigger con distinta geometría, mismo patrón con otro indicador de la misma familia).",
+            "",
+            "**NO copies pasivamente**: el período de evaluación de este run puede ser distinto. ",
+            "Pero estos triggers/patrones tienen edge medido — preferilos sobre triggers sin historia validada.",
+            "",
+        ]
+        for i, e in enumerate(entries, 1):
+            val = e.get("validation") or {}
+            geo = e.get("geometry") or {}
+            lines.append(f"### Winner #{i}: `{e.get('strategy_name', '?')}`")
+            lines.append(f"- **Pattern:** {e.get('pattern', '?')}")
+            lines.append(f"- **Direction:** {e.get('direction', '?')}")
+            lines.append(f"- **Primary trigger:** `{e.get('primary_trigger', '?')}`")
+            lines.append(
+                f"- **Geometry:** SL={geo.get('sl_pct')}% | "
+                f"TP_RR={geo.get('tp_rr')} | "
+                f"max_hold={geo.get('max_hold_seconds')}s | "
+                f"tp1_close={geo.get('tp1_close_pct')}% | "
+                f"trailing={geo.get('trailing_enabled')} | "
+                f"ctx_inval={geo.get('context_invalidation')}"
+            )
+            lines.append(
+                f"- **Validation:** PF={val.get('pf'):.2f} | "
+                f"WR={val.get('win_rate'):.1f}% | "
+                f"trades={val.get('total_trades')} | "
+                f"period={val.get('period_from')} → {val.get('period_to')} | "
+                f"mode={val.get('backtest_mode')}"
+            )
+            lines.append("")
+
+        return "\n".join(lines)

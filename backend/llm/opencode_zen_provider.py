@@ -67,6 +67,8 @@ class OpenCodeZenProvider(LLMProvider):
         self._max_retries = max_retries
         self._available_models = [m for m, mi in info.models.items() if not mi.deprecated]
 
+        # OpenCode Zen autentica con header Authorization: Bearer.
+        # x-api-key devuelve 401 "Missing API key" — verificado empíricamente 2026-04-25.
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(float(timeout)),
             headers={

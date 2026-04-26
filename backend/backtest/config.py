@@ -11,6 +11,7 @@ class BacktestConfig:
     # Estrategia
     strategy_file: str               # path al archivo YAML
     strategy_name: Optional[str] = None  # override del nombre
+    force_enabled: bool = False      # ignora `enabled: false` en los YAMLs
 
     # Periodo
     date_from: str = "2025-01-01"    # YYYY-MM-DD

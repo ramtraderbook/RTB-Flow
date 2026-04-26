@@ -79,14 +79,20 @@ export const DEFAULT_CONFIG = {
     // El usuario puede cambiarlo en la UI; este default protege contra runs de 73-85s/iter.
     provider: 'anthropic',
     model: 'claude-haiku-4-5',
+    // Temperatura: por default usa adaptativa (controlada por backend).
+    // Si temperature_override=true, se respeta el valor literal de `temperature`.
     temperature: 0.7,
-    max_tokens: 4096,
+    temperature_override: false,
+    max_tokens: 4096,  // tuning interno, no expuesto en UI
     response_format: 'json',
     target_passed: 3,
     max_budget_usd: 5.0,
     max_consecutive_failures: 12,
     no_improvement_patience: 15,
     enforce_diversity: true,
+    // Memoria de runs anteriores (Nivel 1: solo resultados validados)
+    use_memory: false,
+    memory_top_n: 5,
     dry_run: false,
   },
 }
@@ -504,11 +510,14 @@ export const useGeneratorStore = create((set, get) => ({
           exit_constraints: llm.exit_constraints,
           fitness_targets: llm.fitness_targets,
           indicator_filters: llm.indicator_filters,
+          use_memory: !!llm.use_memory,
+          memory_top_n: llm.memory_top_n ?? 5,
         },
         designer: {
           provider: llm.provider,
           model: llm.model || null,
           temperature: llm.temperature,
+          temperature_override: !!llm.temperature_override,
           max_tokens: llm.max_tokens,
           response_format: llm.response_format,
           target_passed: llm.target_passed,

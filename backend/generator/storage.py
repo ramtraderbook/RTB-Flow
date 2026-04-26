@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -209,6 +209,9 @@ class GeneratorStorage:
             current_version = 5
         if current_version < 6:
             await self._migrate_to_v6(conn)
+            current_version = 6
+        if current_version < 7:
+            await self._migrate_to_v7(conn)
 
         await conn.commit()
         logger.info(
@@ -297,7 +300,117 @@ class GeneratorStorage:
             await conn.execute(
                 "ALTER TABLE generator_runs ADD COLUMN stop_requested INTEGER DEFAULT 0;"
             )
+        await conn.execute(f"PRAGMA user_version = 6;")
+
+    async def _migrate_to_v7(self, conn: Any) -> None:
+        """Migración v6->v7: columnas de observabilidad de rechazos en llm_iterations."""
+        logger.info("GeneratorStorage: aplicando migracion v6->v7")
+        iter_cols = await self._get_table_columns(conn, "llm_iterations")
+        new_cols = [
+            ("raw_yaml",          "TEXT"),
+            ("rejection_layer",   "TEXT"),
+            ("rejection_details", "TEXT"),
+            ("accepted",          "INTEGER DEFAULT 1"),
+        ]
+        for col_name, col_ddl in new_cols:
+            if col_name not in iter_cols:
+                await conn.execute(
+                    f"ALTER TABLE llm_iterations ADD COLUMN {col_name} {col_ddl};"
+                )
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+    async def save_rejected_strategy(
+        self,
+        run_id: str,
+        iteration_number: int,
+        strategy_name: str,
+        raw_yaml: str | None,
+        rejection_layer: str,
+        rejection_details: str | None,
+        outcome: str,
+        cost_usd: float | None = None,
+        latency_ms: float | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+    ) -> None:
+        """Persiste una iteración rechazada (parse/sintáctica/semántica) con trazabilidad.
+
+        ``rejection_details`` se almacena como JSON en la columna TEXT:
+            {"layer": str, "summary": str, "payload": dict | list | None}
+
+        Si recibe un string plano (no-JSON), lo envuelve en la estructura esperada
+        para mantener compatibilidad con callers legacy.
+
+        Args:
+            run_id:           ID del run.
+            iteration_number: Número de iteración (1-based).
+            strategy_name:    Nombre extraído del YAML, o label provisional.
+            raw_yaml:         YAML crudo tal como lo devolvió el LLM (puede ser None si parse falló).
+            rejection_layer:  Capa que rechazó: 'parse', 'syntactic', 'archetype'.
+            rejection_details: JSON string con shape {layer, summary, payload} o texto plano legacy.
+            outcome:          Valor del IterationOutcome (ej: 'FAIL_PARSE', 'FAIL_VALIDATE').
+            cost_usd:         Costo estimado de la llamada LLM.
+            latency_ms:       Latencia de la llamada LLM.
+            tokens_in:        Tokens de prompt.
+            tokens_out:       Tokens de completion.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Normalizar rejection_details: garantizar que sea JSON {layer, summary, payload}
+        if rejection_details is not None:
+            try:
+                parsed = json.loads(rejection_details)
+                # Ya es JSON válido — verificar/normalizar la estructura esperada
+                if not isinstance(parsed, dict) or "layer" not in parsed:
+                    # JSON pero estructura inesperada: envolver
+                    rejection_details = json.dumps({
+                        "layer": rejection_layer,
+                        "summary": str(rejection_details),
+                        "payload": parsed,
+                    }, default=str)
+                # Si ya tiene la estructura correcta, dejar como está
+            except (json.JSONDecodeError, TypeError):
+                # String plano (legacy): envolver en estructura
+                rejection_details = json.dumps({
+                    "layer": rejection_layer,
+                    "summary": rejection_details,
+                    "payload": None,
+                }, default=str)
+
+        try:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO llm_iterations (
+                    run_id, iteration, strategy_name, yaml_content, raw_yaml,
+                    passes_filters, created_at, outcome,
+                    rejection_layer, rejection_details, accepted,
+                    cost_usd, latency_ms, tokens_in, tokens_out
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    iteration_number,
+                    strategy_name,
+                    raw_yaml or "",
+                    raw_yaml or "",
+                    now_iso,
+                    outcome,
+                    rejection_layer,
+                    rejection_details,
+                    cost_usd,
+                    latency_ms,
+                    tokens_in,
+                    tokens_out,
+                ),
+            )
+            await conn.commit()
+        except Exception as exc:
+            logger.warning(
+                "save_rejected_strategy: no se pudo persistir rechazo run=%s iter=%d layer=%s: %s",
+                run_id, iteration_number, rejection_layer, exc,
+            )
 
     async def save_run(self, result: "GeneratorResult") -> int:
         """Guarda un run completo (run + todas las estrategias evaluadas).
@@ -407,7 +520,7 @@ class GeneratorStorage:
 
         await conn.execute(
             """
-            INSERT OR IGNORE INTO generator_runs (
+            INSERT INTO generator_runs (
                 run_id, status, mode, config_json, run_type, source,
                 direction, trigger_timeframes, context_timeframes, backtest_mode,
                 date_from, date_to, max_iterations, initial_capital, leverage,
@@ -450,6 +563,28 @@ class GeneratorStorage:
         await conn.commit()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
+
+    async def merge_run_config_json(self, run_id: str, patch: dict[str, Any]) -> None:
+        """Fusiona campos en config_json de un run existente."""
+        conn = self._db._conn
+        assert conn is not None
+
+        async with conn.execute(
+            "SELECT config_json FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+
+        try:
+            existing = json.loads(row[0]) if row and row[0] else {}
+        except Exception:
+            existing = {}
+
+        existing.update(patch)
+        await conn.execute(
+            "UPDATE generator_runs SET config_json = ? WHERE run_id = ?",
+            (json.dumps(existing, default=str), run_id),
+        )
+        await conn.commit()
 
     async def request_llm_stop(self, run_id: str) -> bool:
         """Escribe stop_requested=1 para el run. El worker subprocess lo detecta.
@@ -861,14 +996,80 @@ class GeneratorStorage:
             results = []
             for row in rows:
                 d = dict(zip(cols, row))
-                # Deserializar campos JSON
-                for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json"):
+                # Deserializar campos JSON (incluyendo rejection_details)
+                for field in ("filter_failures", "exit_reasons_json", "fitness_breakdown_json", "equity_curve_json", "fitness_json", "rejection_details"):
                     raw = d.get(field)
                     if raw and isinstance(raw, str):
                         try:
                             d[field] = json.loads(raw)
                         except Exception:
                             pass
+                results.append(d)
+            return results
+
+    async def get_rejected_strategies(self, run_id: str) -> list[dict]:
+        """Retorna las iteraciones rechazadas (accepted=0) de un run, ordenadas por timestamp.
+
+        Cada item incluye: raw_yaml, rejection_layer, rejection_details (deserialized dict),
+        archetype_assigned (None si no disponible), attempt_number, llm_provider/model,
+        tokens_in/tokens_out, cost_usd, y timestamp.
+
+        Los campos no persistidos se retornan como None sin lanzar excepción.
+
+        Args:
+            run_id: ID del run.
+
+        Returns:
+            Lista de dicts ordenados por created_at ASC.
+        """
+        conn = self._db._conn
+        assert conn is not None
+
+        async with conn.execute(
+            """
+            SELECT
+                li.id,
+                li.run_id,
+                li.iteration           AS attempt_number,
+                li.strategy_name,
+                li.raw_yaml,
+                li.rejection_layer,
+                li.rejection_details,
+                li.accepted,
+                li.outcome,
+                li.cost_usd,
+                li.latency_ms,
+                li.tokens_in,
+                li.tokens_out,
+                li.created_at          AS timestamp
+            FROM llm_iterations li
+            WHERE li.run_id = ?
+              AND li.accepted = 0
+            ORDER BY li.created_at ASC
+            """,
+            (run_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            results = []
+            for row in rows:
+                d = dict(zip(cols, row))
+                # Deserializar rejection_details (JSON estructurado)
+                raw_details = d.get("rejection_details")
+                if raw_details and isinstance(raw_details, str):
+                    try:
+                        d["rejection_details"] = json.loads(raw_details)
+                    except Exception:
+                        # Compatibilidad con strings legacy planos
+                        d["rejection_details"] = {
+                            "layer": d.get("rejection_layer"),
+                            "summary": raw_details,
+                            "payload": None,
+                        }
+                # Campos no persistidos en esta tabla: retornar como None
+                d.setdefault("archetype_assigned", None)
+                d.setdefault("llm_provider", None)
+                d.setdefault("llm_model", None)
                 results.append(d)
             return results
 

@@ -51,3 +51,16 @@ token-usage-output.txt
 
 # Pytest cache
 .pytest_cache/
+
+# Throwaway debug/audit scripts (root-level scratch)
+/analyze_ra01.py
+/check_roles.py
+/check_roles_2.py
+/dump_db.py
+/dump_iter1.py
+/scan_dbs.py
+/verify_v2.py
+/dump.txt
+/iterations.json
+/verify-report.md
+/_tmp_repro/

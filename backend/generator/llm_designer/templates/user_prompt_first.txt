@@ -75,6 +75,17 @@ Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 9. Evita thresholds absolutos extremos (ej: delta > 100000, volume_zscore > 5, etc.) salvo que el catálogo/contexto lo justifique claramente.
 10. Para maximizar trades útiles en fast mode, prefiere indicadores categóricos/booleanos/regímenes (`*_direction`, `*_regime`, `*_increasing`, `*_active`) antes que umbrales numéricos muy restrictivos.
 
+## ⚠️ RECORDATORIO DE NAMING — LEE ANTES DE GENERAR
+
+Usá SOLO los nombres que aparecen TEXTUALMENTE en ALLOWED INDICATORS de arriba.
+Cada nombre ya incluye el timeframe cuando aplica. Errores que causan rechazo inmediato:
+- `indicator: delta` → INCORRECTO; usá `delta_5m` o `delta_15m`
+- `indicator: volume_regime` → INCORRECTO; usá `volume_5m_regime` o `volume_15m_regime`
+- `indicator: cvd_direction` → INCORRECTO; usá `cvd_direction_5m` o `cvd_direction_15m`
+- Cualquier nombre con campo `timeframe:` separado → RECHAZADO
+
+{archetype_examples_section}
+
 Genera el YAML ahora:
 
 Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.

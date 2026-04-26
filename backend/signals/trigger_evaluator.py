@@ -327,7 +327,7 @@ class TriggerEvaluator:
                 return price * (1 - pct / 100)
             return price * (1 + pct / 100)
 
-        if config.type == "fixed_pct":
+        if config.type in ("fixed_pct", "pct_from_entry", "pct"):
             pct = config.value / 100
             if direction == "LONG":
                 return price * (1 - pct)

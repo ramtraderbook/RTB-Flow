@@ -1829,7 +1829,6 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
 async def cmd_auto_run(args: argparse.Namespace) -> int:
     """Loop autónomo de generación de estrategias via LLM."""
     from backend.generator.llm_designer import DesignerConfig, StrategyIterator
-    from backend.generator.llm_designer.models import ResponseFormat as DesignerResponseFormat
 
     db = Database(args.db)
     await db.connect()
@@ -1843,19 +1842,12 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
             print(f"[ERROR] Run ID '{args.run_id}' no encontrado en la base de datos.", file=sys.stderr)
             return 1
 
-        # Construir DesignerConfig
-        try:
-            response_format = DesignerResponseFormat(args.response_format)
-        except ValueError:
-            print(f"[ERROR] response-format inválido: '{args.response_format}'.", file=sys.stderr)
-            return 1
-
         designer_config = DesignerConfig(
             provider=args.provider,
             model=args.model,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
-            response_format=response_format,
+            response_format=args.response_format,
             target_passed=args.target_passed,
             max_budget_usd=args.max_budget,
             max_failures=args.max_failures,
@@ -1872,8 +1864,18 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
                 print("  ⚠  DRY-RUN — backtest deshabilitado")
             print(f"{'─' * 60}\n")
 
+        # Bootstrap IndicatorRegistry desde el runtime (igual que replay.py)
+        from backend.backtest.replay import BacktestReplay
+        _replay = BacktestReplay()
+        _registry, _, _ = _replay._setup_modules()
+
         # Crear y ejecutar el iterator
-        iterator = StrategyIterator(run_config=run_config, designer_config=designer_config, storage=storage)
+        iterator = StrategyIterator(
+            run_config=run_config,
+            designer_config=designer_config,
+            storage=storage,
+            indicator_registry=_registry,
+        )
         summary = await iterator.run(data_dir=args.data_dir, output_dir=args.output_dir)
 
         # Imprimir resumen
