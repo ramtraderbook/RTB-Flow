@@ -91,6 +91,20 @@ def _compute_adaptive_temperature(
     prev_passed: int,
     iterations_without_improvement: int,
 ) -> float:
+    """Wrapper compat — devuelve solo la temperatura. Para fase usar
+    `_compute_adaptive_temperature_with_phase`."""
+    temp, _ = _compute_adaptive_temperature_with_phase(
+        iteration, max_iterations, prev_passed, iterations_without_improvement,
+    )
+    return temp
+
+
+def _compute_adaptive_temperature_with_phase(
+    iteration: int,
+    max_iterations: int,
+    prev_passed: int,
+    iterations_without_improvement: int,
+) -> tuple[float, str]:
     """Temperature adaptativa proporcional al estado del loop.
 
     La política responde a SEÑALES del run, no a iteraciones absolutas. Escala
@@ -121,20 +135,20 @@ def _compute_adaptive_temperature(
     """
     # A) Ya pasó algo → variar
     if prev_passed > 0:
-        return 0.5
+        return 0.5, "post_pass"
 
     # B) Fase exploración inicial: primer 20% del run, mínimo 2 iter
     exploration_phase = max(2, int(max_iterations * 0.20))
     if iteration <= exploration_phase:
-        return 0.7
+        return 0.7, "exploration"
 
     # C) Estancamiento: 15% del run sin mejora, mínimo 3 iter
     stag_threshold = max(3, int(max_iterations * 0.15))
     if iterations_without_improvement >= stag_threshold:
-        return 0.8
+        return 0.8, "stagnation"
 
     # D) Refinamiento (fitness mejorando, no estancado)
-    return 0.3
+    return 0.3, "refinement"
 
 
 def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> dict:
@@ -590,23 +604,16 @@ class StrategyIterator:
                 iteration, request.temperature,
             )
         else:
-            adaptive_temp = _compute_adaptive_temperature(
+            # Bug fix: la fase del log antes se calculaba con `int(max_iter)*0.15`
+            # (orden incorrecto) que daba 3.75 en vez de 3, dejando el log inconsistente
+            # con la temp real. Ahora la función adaptativa devuelve (temp, phase) y el
+            # log usa exactamente la fase que decidió la temperatura — single source of truth.
+            adaptive_temp, _phase = _compute_adaptive_temperature_with_phase(
                 iteration=iteration,
                 max_iterations=int(self._run.max_iterations),
                 prev_passed=self._passed_count,
                 iterations_without_improvement=self._no_improvement_count,
             )
-            # Identificar la fase para el log: ayuda a debug y a verificar que la
-            # política proporcional escala como esperás (ej: 25 iter → exploración 1-5,
-            # estancamiento >= 3 sin mejora).
-            if self._passed_count > 0:
-                _phase = "post_pass"
-            elif iteration <= max(2, int(self._run.max_iterations) * 0.20):
-                _phase = "exploration"
-            elif self._no_improvement_count >= max(3, int(self._run.max_iterations) * 0.15):
-                _phase = "stagnation"
-            else:
-                _phase = "refinement"
             request.temperature = adaptive_temp
             logger.info(
                 "[StrategyIterator] iter=%d/%d temp=%.2f mode=adaptive phase=%s "

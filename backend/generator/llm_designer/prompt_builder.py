@@ -488,6 +488,31 @@ class PromptBuilder:
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
+        # Bug fix direction=BOTH: en iter 2+ el prompt iterate no recordaba la
+        # direction permitida, así el LLM se quedaba inerciado a la primera
+        # (12/12 iter SHORT en run llm_4209dd935825). Si run.direction=BOTH y la
+        # última iter fue una direction concreta, alternamos explícitamente.
+        if self._run.direction.upper().strip() == "BOTH":
+            last_direction = ""
+            try:
+                import yaml as _yaml
+                _last_yaml = _yaml.safe_load(last.yaml_content) if last.yaml_content else None
+                if isinstance(_last_yaml, dict):
+                    last_direction = str(_last_yaml.get("direction", "")).upper().strip()
+            except Exception:
+                last_direction = ""
+
+            if last_direction in ("LONG", "SHORT"):
+                suggested = "SHORT" if last_direction == "LONG" else "LONG"
+                alt_note = (
+                    f"\n\n🔄 ALTERNANCIA DE DIRECCIÓN — el run permite LONG y SHORT. "
+                    f"Tu iteración anterior fue `direction: {last_direction}`. "
+                    f"Para diversificar el espacio de búsqueda, esta vez generá "
+                    f"`direction: {suggested}` (o probá una hipótesis fundamentalmente "
+                    f"distinta si insistís con {last_direction})."
+                )
+                result_detail = result_detail + alt_note
+
         # Si hubo auto-correcciones de módulo en la iteración previa, las
         # incluimos como instrucción agresiva al inicio del prompt user.
         # El tono suave anterior ("📝 NOTA...") era ignorado por modelos OSS

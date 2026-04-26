@@ -159,12 +159,19 @@ class FitnessEvaluator:
         stability = self._calc_stability(equity_curve)
 
         # ── Fitness score ─────────────────────────────────────────────────────
-        fitness_score = self._calc_fitness_score(
-            ret_dd_ratio=ret_dd_ratio,
-            profit_factor=profit_factor,
-            stagnation_pct=stagnation_pct,
-            max_dd_pct=max_dd_pct,
-        )
+        # Bug fix: con total_trades=0, dd_score artificialmente vale 1.0 (porque
+        # |DD|=0 → 1 - 0/50 = 1.0), generando fitness=0.20 sin trades reales.
+        # Eso contaminaba best_fitness y no_improvement_count del loop adaptativo.
+        # Sin trades NO hay edge — fitness=0 directamente.
+        if total_trades == 0:
+            fitness_score = 0.0
+        else:
+            fitness_score = self._calc_fitness_score(
+                ret_dd_ratio=ret_dd_ratio,
+                profit_factor=profit_factor,
+                stagnation_pct=stagnation_pct,
+                max_dd_pct=max_dd_pct,
+            )
 
         # ── Construir resultado y aplicar filtros ─────────────────────────────
         result = FitnessResult(
