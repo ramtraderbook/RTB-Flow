@@ -623,12 +623,21 @@ class StrategyIterator:
         try:
             response = await self._provider.generate(request)
         except Exception as exc:
+            from backend.llm.exceptions import LLMConfigError
             result.error_msg = f"LLM error: {exc}"
             result.outcome = IterationOutcome.FAIL_PARSE
             result.latency_ms = (time.time() - t0) * 1000
             logger.error("[StrategyIterator] LLM request fallido en iter=%d: %s", iteration, exc)
-            # Persistir la falla para que quede trazabilidad en la UI aunque no haya YAML
             await self._persist_iteration(result, iteration)
+            # Errores de configuración/credenciales NO se resuelven reintentando.
+            # Propagar para que el loop aborte con stop_reason=ERROR en vez de
+            # quemar las 25 iteraciones acumulando "fail_parse" idénticos.
+            if isinstance(exc, LLMConfigError):
+                logger.error(
+                    "[StrategyIterator] Error de configuración del provider — "
+                    "abortando run para no agotar el presupuesto en reintentos inútiles."
+                )
+                raise
             return result
         t_llm_call = time.time() - t_llm_start
 

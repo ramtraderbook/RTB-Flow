@@ -67,16 +67,37 @@ class OpenCodeZenProvider(LLMProvider):
         self._max_retries = max_retries
         self._available_models = [m for m, mi in info.models.items() if not mi.deprecated]
 
-        # OpenCode Zen autentica con header Authorization: Bearer.
-        # x-api-key devuelve 401 "Missing API key" — verificado empíricamente 2026-04-25.
+        # OpenCode Zen tiene endpoints HETEROGÉNEOS por familia:
+        #   /chat/completions (oss, gpt)  → autentica con Authorization: Bearer
+        #   /messages         (claude)    → autentica con x-api-key (Anthropic-style)
+        #   /generateContent  (gemini)    → autentica con Authorization: Bearer
+        # Verificado empíricamente 2026-04-26: /messages con Bearer devuelve 401
+        # "Missing API key", mientras que con x-api-key devuelve 200.
+        # Guardamos la api_key cruda y ponemos los headers correctos por request
+        # (ver _build_request_headers más abajo).
+        self._api_key = api_key
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(float(timeout)),
             headers={
-                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "User-Agent": "RTB-Flow-LLM-Generator/1.0",
             },
         )
+
+    def _build_request_headers(self, family: str) -> dict[str, str]:
+        """Headers de auth correctos según la familia del modelo.
+
+        El cliente httpx ya trae Content-Type y User-Agent en el constructor;
+        acá solo agregamos los headers específicos de auth por familia.
+        """
+        if family == "claude":
+            # Anthropic-native: x-api-key + anthropic-version (compat AWS Bedrock-style).
+            return {
+                "x-api-key": self._api_key,
+                "anthropic-version": "2023-06-01",
+            }
+        # oss, gpt, gemini → OpenAI-compatible style
+        return {"Authorization": f"Bearer {self._api_key}"}
 
     @property
     def default_model(self) -> str:
@@ -126,7 +147,9 @@ class OpenCodeZenProvider(LLMProvider):
 
         t0 = time.perf_counter()
         try:
-            resp = await self._client.post(endpoint, json=body)
+            resp = await self._client.post(
+                endpoint, json=body, headers=self._build_request_headers(family),
+            )
         except httpx.TimeoutException as exc:
             raise LLMTimeoutError(
                 f"opencode_zen: timeout en {endpoint}", provider="opencode_zen"
