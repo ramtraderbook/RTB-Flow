@@ -345,9 +345,6 @@ class StrategyIterator:
                 if iter_result.passed:
                     summary.passed_count += 1
                     consecutive_failures = 0
-                    if iter_result.fitness_score > summary.best_fitness:
-                        summary.best_fitness = iter_result.fitness_score
-                        summary.best_strategy_name = iter_result.strategy_name
                     # Persistir a memoria SIEMPRE (independiente de use_memory).
                     # use_memory controla solo si se INYECTA en el prompt; el guardado
                     # post-validación es siempre activo.
@@ -361,7 +358,16 @@ class StrategyIterator:
                     summary.failed_count += 1
                     consecutive_failures += 1
 
-                # Paciencia: mejora del fitness
+                # Bug fix: best_fitness ahora trackea el max de TODAS las iter (no solo passed).
+                # Antes solo se actualizaba si passed=True, lo que dejaba best_fitness=0 cuando
+                # ningún iter pasaba — rompiendo `patience` y dejando al usuario sin señal del
+                # mejor intento parcial. Si querés "mejor entre los aprobados", usá
+                # passed_count + filtrar por outcome=PASS al revisar iterations[].
+                if iter_result.fitness_score > summary.best_fitness:
+                    summary.best_fitness = iter_result.fitness_score
+                    summary.best_strategy_name = iter_result.strategy_name
+
+                # Paciencia: mejora del fitness (espejo de summary.best_fitness arriba)
                 if iter_result.fitness_score > best_fitness_seen:
                     best_fitness_seen = iter_result.fitness_score
                     no_improvement_count = 0
@@ -579,8 +585,8 @@ class StrategyIterator:
         # Rango [0.3, 0.8] compatible con claude/gpt/gemini/oss.
         if getattr(self._cfg, "temperature_override", False):
             request.temperature = self._cfg.temperature
-            logger.debug(
-                "[StrategyIterator] Temperature MANUAL iter=%d: %.2f (override=ON)",
+            logger.info(
+                "[StrategyIterator] iter=%d temp=%.2f mode=manual_override",
                 iteration, request.temperature,
             )
         else:
@@ -590,12 +596,24 @@ class StrategyIterator:
                 prev_passed=self._passed_count,
                 iterations_without_improvement=self._no_improvement_count,
             )
+            # Identificar la fase para el log: ayuda a debug y a verificar que la
+            # política proporcional escala como esperás (ej: 25 iter → exploración 1-5,
+            # estancamiento >= 3 sin mejora).
+            if self._passed_count > 0:
+                _phase = "post_pass"
+            elif iteration <= max(2, int(self._run.max_iterations) * 0.20):
+                _phase = "exploration"
+            elif self._no_improvement_count >= max(3, int(self._run.max_iterations) * 0.15):
+                _phase = "stagnation"
+            else:
+                _phase = "refinement"
             request.temperature = adaptive_temp
-            logger.debug(
-                "[StrategyIterator] Temperature adaptativa iter=%d/%d: %.2f "
-                "(passed=%d, no_improve=%d)",
-                iteration, self._run.max_iterations, adaptive_temp,
+            logger.info(
+                "[StrategyIterator] iter=%d/%d temp=%.2f mode=adaptive phase=%s "
+                "passed=%d no_improve=%d best_fit=%.4f",
+                iteration, self._run.max_iterations, adaptive_temp, _phase,
                 self._passed_count, self._no_improvement_count,
+                getattr(self, "_best_fitness", 0.0),
             )
 
         # ── 2. Llamar al LLM ─────────────────────────────────────────────────

@@ -489,15 +489,20 @@ class PromptBuilder:
             iteration_instructions = self._build_fitness_guidance(last)
 
         # Si hubo auto-correcciones de módulo en la iteración previa, las
-        # incluimos como nota pedagógica para que el LLM aprenda el mapeo
-        # correcto indicador→módulo y no repita el error.
+        # incluimos como instrucción agresiva al inicio del prompt user.
+        # El tono suave anterior ("📝 NOTA...") era ignorado por modelos OSS
+        # que repetían el mismo error indicador→módulo iter tras iter.
         if last.module_corrections:
             corrections_text = "\n".join(f"  - {c}" for c in last.module_corrections)
             note = (
-                "\n\n📝 NOTA: tu YAML anterior tenía módulos incorrectos que "
-                "auto-corregimos antes del backtest:\n" + corrections_text +
-                "\n\nEn esta iteración usá el módulo correcto desde el catálogo "
-                "(orderflow / general / depth)."
+                "\n\n🚨 ERROR REPETIDO — `module` INCORRECTO. Tu YAML anterior puso el módulo "
+                "EQUIVOCADO en estos indicadores y tuvimos que auto-corregirlo:\n"
+                + corrections_text +
+                "\n\nESTOS INDICADORES VIVEN EN EL MÓDULO CORREGIDO (NO el que usaste). "
+                "ANTES de escribir cada `module:` en este YAML, BUSCÁ el indicador en la "
+                "sección ALLOWED INDICATORS del system prompt y copiá EXACTAMENTE el módulo "
+                "que figura ahí. Si volvés a usar el módulo equivocado, esta iteración "
+                "fallará otra vez."
             )
             result_detail = result_detail + note
 
