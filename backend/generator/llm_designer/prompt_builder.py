@@ -476,16 +476,21 @@ class PromptBuilder:
             effective_direction = self._resolve_direction()
             iteration_instructions = (
                 "**ANTES DE GENERAR EL NUEVO YAML, RELEÉ LOS ERRORES DE ARRIBA Y APLICÁ ESTE MAPEO:**\n\n"
-                "- Error `R01` → ESTE ES UN ERROR FRECUENTE Y GRAVE. Un indicador con "
-                "`role_hint=trigger` (los `imbalance_stacked_*`, `sweep_*`, eventos puntuales) "
-                "NO PUEDE estar en `required_conditions` JUNTO con otras condiciones — bloquea "
-                "demasiados setups. **Dos opciones obligatorias**:\n"
-                "    (a) **MONO-TRIGGER**: dejá ese trigger como ÚNICA `required_condition`, "
-                "movés TODO lo demás a `optional_conditions`. Ejemplo válido:\n"
-                "        `required_conditions: [{indicator: imbalance_stacked_sell_5m, op: ==, value: true}]`\n"
-                "        `optional_conditions: {min_required: 2, conditions: [...]}`\n"
-                "    (b) **Reemplazá el trigger** por un indicador `role=filter` o `role=either` "
-                "de la misma family (ej: `delta_dominance_5m` en lugar de `imbalance_stacked_sell_5m`).\n"
+                "- Error `R01` → un indicador con `role_hint=trigger` (eventos puntuales tipo "
+                "`imbalance_stacked_*`, `sweep_*`, `absorption_*`) NO puede estar en "
+                "`required_conditions` JUNTO con otras condiciones. **Tenés DOS opciones, "
+                "elegí según la frecuencia del trigger:**\n"
+                "    (a) **OPCIÓN PREFERIDA — Reemplazá el trigger por `role=filter` o `role=either`** "
+                "de la misma family. Ejemplos: usá `delta_dominance_5m`, `cvd_direction_5m`, "
+                "`delta_strength_5m`, `oi_change_*` en lugar de `imbalance_stacked_*`. "
+                "Los filters disparan ~5-20% de las barras (vs <0.5% de los triggers raros).\n"
+                "    (b) **MONO-TRIGGER (úsalo SOLO si el trigger tiene fire_rate alto)**: el "
+                "trigger queda como única required y el resto va a optional_conditions. "
+                "⚠️ ATENCIÓN: si usás triggers raros como `imbalance_stacked_*` o `sweep_*` en "
+                "mono-trigger Y agregás optional con thresholds restrictivos (ej: "
+                "`delta_accum < -40000`), el resultado va a ser **0 trades**. Si vas mono-trigger "
+                "con un evento raro, las optional_conditions deben ser FILTERS LAXOS (operador "
+                "categórico tipo `*_direction == 'FALLING'`, no thresholds numéricos extremos).\n"
                 "  NUNCA pongas dos triggers juntos en required, NUNCA un trigger + un filter en required.\n"
                 "- Error con código `R02` → hay 2+ required con la misma `(family, horizon)`. Cambiá uno a otra family u horizon.\n"
                 "- Error con código `R03` → falta required con `horizon=scalping` o `intraday`. Agregá uno.\n"
@@ -556,9 +561,14 @@ class PromptBuilder:
         # el slot. Distinto a validation_blacklist porque RA01 missing no
         # tiene "indicador ofensivo" — falta uno.
         if archetype_slot_blacklist:
+            # Threshold >= 1 (no >= 2): la blacklist se popula DESPUÉS de fallar.
+            # Si iter N falla → blacklist tiene 1 entry. Iter N+1 lee blacklist
+            # → debe ver "este combo ya falló en iter N" para no repetir.
+            # Threshold >= 2 hacía que la PRIMERA repetición pasara silenciosa
+            # (bug confirmado en run llm_a72496d52916: iter 7 repitió iter 3).
             arch_offenders = [
                 (key, iters) for key, iters in archetype_slot_blacklist.items()
-                if len(iters) >= 2
+                if len(iters) >= 1
             ]
             if arch_offenders:
                 arch_text = "\n".join(
@@ -582,9 +592,11 @@ class PromptBuilder:
         # explícitamente al LLM con las iteraciones donde falló. Vive solo en
         # RAM del iterator — al terminar el run se borra.
         if validation_blacklist:
+            # Threshold >= 1: avisar desde la PRIMERA repetición (la blacklist
+            # se popula post-fallo, así que >= 1 = "ya falló al menos una vez").
             repeat_offenders = [
                 (ind, iters) for ind, iters in validation_blacklist.items()
-                if len(iters) >= 2
+                if len(iters) >= 1
             ]
             if repeat_offenders:
                 offenders_text = "\n".join(
@@ -1006,7 +1018,12 @@ class PromptBuilder:
         trades_per_day = trades_n / period_days
 
         if trades_per_day < 0.5:
-            # CLUSTER B — pocos trades/día. Probable trigger raro en required.
+            # CLUSTER B — pocos trades/día. Probable trigger raro en required
+            # o mono-trigger raro + optional con thresholds restrictivos.
+            # Ejemplos concretos de role=filter para que el LLM no tenga que
+            # escanear los 502 disponibles. Verificado en run llm_a72496d52916:
+            # 6/7 fail_fitness fueron 0 trades porque el LLM no sabía qué
+            # filters usar cuando le decíamos "usá role=filter".
             instructions.append(
                 f"- **🎯 POCOS TRADES ({trades_n} en {period_days}d ≈ "
                 f"{trades_per_day:.2f}/día)** — tu setup probablemente tiene un "
@@ -1014,12 +1031,20 @@ class PromptBuilder:
                 "`imbalance_stacked_*`, `sweep_*`, `absorption_*`, `*_breakout`) "
                 "como required. Estos disparan ~0.5% de las barras: por eso casi "
                 "no abrís trades. **Cómo arreglar SIN ir al extremo opuesto:**\n"
-                "    (a) Mové el trigger raro a `optional_conditions` y poné en "
-                "`required` un indicador `role=filter` (los 502 indicadores 'filter' "
-                "del catálogo son el punto medio: disparan ~5-20% de barras).\n"
-                "    (b) O usá MONO-TRIGGER pero en optional_conditions agregá "
-                "filters frecuentes con min_required=1 (no triggers, NO context "
-                "puro porque te lleva al extremo opuesto). Target sano: 2-8 trades/día."
+                "    (a) **Reemplazá el trigger raro por un `role=filter`**. Ejemplos "
+                "concretos del catálogo (todos disparan ~5-20% de las barras):\n"
+                "        - direccionales: `delta_dominance_5m`, `cvd_direction_5m`, "
+                "`delta_strength_5m`\n"
+                "        - posicionamiento: `oi_change_4h_pct`, `oi_change_1h_pct`, "
+                "`net_ls_ratio`\n"
+                "        - estructura: `price_above_vwap_session`, `volume_5m_regime`, "
+                "`volume_15m_regime`\n"
+                "        - momentum gradual (role=either): `delta_accum_24bars_5m`, "
+                "`delta_accum_24bars_15m`\n"
+                "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
+                "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
+                "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
+                "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día."
             )
         elif trades_per_day > 8:
             # CLUSTER A — demasiados trades/día. Probable context continuo en required.
