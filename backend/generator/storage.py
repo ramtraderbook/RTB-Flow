@@ -688,6 +688,7 @@ class GeneratorStorage:
         latency_ms: float | None = None,
         tokens_in: int | None = None,
         tokens_out: int | None = None,
+        audit_blob: str | None = None,
     ) -> int:
         """Guarda una iteración completa de run LLM de forma atómica."""
         conn = self._db._conn
@@ -772,8 +773,8 @@ class GeneratorStorage:
                     fitness_score, profit_factor, win_rate, max_drawdown_pct,
                     total_trades, net_profit, exit_reasons_json,
                     fitness_breakdown_json, created_at, outcome,
-                    cost_usd, latency_ms, tokens_in, tokens_out
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, latency_ms, tokens_in, tokens_out, raw_yaml
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -798,6 +799,7 @@ class GeneratorStorage:
                     latency_ms,
                     tokens_in,
                     tokens_out,
+                    audit_blob or "",
                 ),
             )
 

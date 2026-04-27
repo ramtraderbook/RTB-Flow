@@ -942,43 +942,64 @@ class PromptBuilder:
         failures_text = " ".join(last.filter_failures).lower()
         instructions: list[str] = []
 
-        # ── Fix B: guidance dimensional según trade count ─────────────────
+        # ── Fix B: guidance dimensional NORMALIZADA por trades/día ─────────
+        # IMPORTANTE: thresholds en trades/día, no absolutos. Un run de 30 días
+        # con 800 trades es muy distinto a uno de 500 días con 800 trades.
+        # Bandas (orientadas a scalping/intradía 5-15m, que es el target del
+        # generator):
+        #   < 0.5/día  → setup demasiado restrictivo (trigger raro suelto)
+        #   0.5-2/día  → conservador (intradía/swing)
+        #   2-8/día    → razonable para scalping/intradía
+        #   > 8/día    → demasiado frecuente (context continuo + filters laxos)
         metrics = last.backtest_metrics or {}
         trades_n = int(metrics.get("total_trades", 0))
+        # Calcular período en días para normalizar (inline para evitar
+        # import circular con iterator.py).
+        try:
+            from datetime import datetime as _dt
+            d0 = _dt.strptime(self._run.date_from, "%Y-%m-%d")
+            d1 = _dt.strptime(self._run.date_to, "%Y-%m-%d")
+            period_days = max(1, (d1 - d0).days)
+        except Exception:
+            period_days = 99  # fallback razonable si fechas vienen raras
+        trades_per_day = trades_n / period_days
 
-        if trades_n < 50:
-            # CLUSTER B — pocos trades. Probable trigger raro en required.
+        if trades_per_day < 0.5:
+            # CLUSTER B — pocos trades/día. Probable trigger raro en required.
             instructions.append(
-                f"- **🎯 POCOS TRADES ({trades_n})** — tu setup probablemente tiene un "
+                f"- **🎯 POCOS TRADES ({trades_n} en {period_days}d ≈ "
+                f"{trades_per_day:.2f}/día)** — tu setup probablemente tiene un "
                 "indicador con `role=trigger` (eventos puntuales tipo "
                 "`imbalance_stacked_*`, `sweep_*`, `absorption_*`, `*_breakout`) "
                 "como required. Estos disparan ~0.5% de las barras: por eso casi "
                 "no abrís trades. **Cómo arreglar SIN ir al extremo opuesto:**\n"
                 "    (a) Mové el trigger raro a `optional_conditions` y poné en "
                 "`required` un indicador `role=filter` (los 502 indicadores 'filter' "
-                "del catálogo son el punto medio: disparan ~5-20%).\n"
+                "del catálogo son el punto medio: disparan ~5-20% de barras).\n"
                 "    (b) O usá MONO-TRIGGER pero en optional_conditions agregá "
                 "filters frecuentes con min_required=1 (no triggers, NO context "
-                "puro porque te lleva a 1000 trades)."
+                "puro porque te lleva al extremo opuesto). Target sano: 2-8 trades/día."
             )
-        elif trades_n > 800:
-            # CLUSTER A — muchos trades. Probable context continuo en required.
+        elif trades_per_day > 8:
+            # CLUSTER A — demasiados trades/día. Probable context continuo en required.
             instructions.append(
-                f"- **🎯 DEMASIADOS TRADES ({trades_n} ≈ 10/día)** — tu setup tiene "
-                "un indicador con `role=context` (continuo tipo `delta_*`, "
-                "`*_direction`, `*_percentile`, `cvd_*_direction`) en required. "
-                "Estos disparan ~30-50% de las barras: por eso operás en cada barra. "
-                "**Cómo arreglar SIN ir a 0 trades:**\n"
+                f"- **🎯 DEMASIADOS TRADES ({trades_n} en {period_days}d ≈ "
+                f"{trades_per_day:.1f}/día)** — tu setup tiene un indicador "
+                "con `role=context` (continuo tipo `delta_*`, `*_direction`, "
+                "`*_percentile`, `cvd_*_direction`) en required. Estos disparan "
+                "~30-50% de las barras: por eso operás en casi cada barra. "
+                "**Cómo arreglar SIN caer a 0 trades:**\n"
                 "    (a) Subí los thresholds (en lugar de `delta_5m > 0` usá "
-                "`delta_5m > 50` o un `*_zscore > 1.5` que sea más selectivo).\n"
+                "`delta_5m > 50` o un `*_zscore > 1.5` más selectivo).\n"
                 "    (b) O agregá AL MENOS UN indicador `role=filter` (no trigger) "
-                "como segunda required. NO agregues triggers raros — caés a 0 trades."
+                "como segunda required. NO agregues triggers raros — caés a 0 trades. "
+                "Target sano: 2-8 trades/día."
             )
-        elif 50 <= trades_n <= 800:
+        elif 0.5 <= trades_per_day <= 8:
             instructions.append(
-                f"- ✅ Trade count razonable ({trades_n}). El problema es la "
-                "calidad del setup, no la frecuencia. Refiná los filtros sin "
-                "cambiar drásticamente el régimen."
+                f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
+                f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "
+                "no la frecuencia. Refiná los filtros sin cambiar drásticamente el régimen."
             )
 
         # ── Guidance clásica por filter failure ─────────────────────────

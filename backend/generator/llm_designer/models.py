@@ -155,6 +155,11 @@ class IterationResult:
     Se reportan al LLM en el feedback de la siguiente iteración para que
     aprenda el mapeo correcto indicador→módulo."""
 
+    feedback_sent: str = ""
+    """Feedback (USER prompt iterate completo) enviado al LLM en esta iter.
+    Útil para auditoría posterior — ver exactamente qué le dijimos al modelo.
+    Se persiste en `raw_yaml` de la DB junto con llm_reasoning. Vacío en iter 1."""
+
     def is_pass(self) -> bool:
         return self.outcome == IterationOutcome.PASS
 

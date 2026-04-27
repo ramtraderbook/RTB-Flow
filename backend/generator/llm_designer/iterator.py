@@ -603,6 +603,23 @@ class StrategyIterator:
             validation_blacklist=self._validation_blacklist,
         )
 
+        # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
+        # del request, que es el prompt iterate construido para esta iter).
+        # Lo persistimos junto con el reasoning del LLM en `raw_yaml` de la DB
+        # (campo que estaba vacío) para auditoría posterior. NO se loguea a
+        # archivo — solo un snippet INFO con primeros chars.
+        _feedback_to_llm = ""
+        if request.messages:
+            _last_user = request.messages[-1]
+            _feedback_to_llm = getattr(_last_user, "content", "") or ""
+        result.feedback_sent = _feedback_to_llm
+        if iteration > 1 and _feedback_to_llm:
+            _preview = _feedback_to_llm.replace("\n", " | ")[:200]
+            logger.info(
+                "[StrategyIterator] feedback_to_llm iter=%d len=%d preview=%r",
+                iteration, len(_feedback_to_llm), _preview,
+            )
+
         # Temperature: override manual si el usuario lo activó, si no adaptativa.
         # Adaptativa responde al estado del loop (proporcional a max_iterations).
         # Rango [0.3, 0.8] compatible con claude/gpt/gemini/oss.
@@ -700,6 +717,16 @@ class StrategyIterator:
         provider_reasoning = (response.reasoning or "").strip()
         result.llm_reasoning = provider_reasoning or parse_result.reasoning
         result.yaml_raw = parse_result.yaml_raw
+
+        # Fix C (light) — snippet del reasoning al log INFO. Source ('provider'
+        # = thinking nativo, 'parser' = prose pre-YAML) ayuda a debug.
+        if result.llm_reasoning:
+            _src = "provider" if provider_reasoning else "parser"
+            _preview = result.llm_reasoning.replace("\n", " | ")[:300]
+            logger.info(
+                "[StrategyIterator] llm_reasoning iter=%d src=%s len=%d preview=%r",
+                iteration, _src, len(result.llm_reasoning), _preview,
+            )
 
         if not parse_result.success:
             result.error_msg = parse_result.error
@@ -1485,6 +1512,20 @@ class StrategyIterator:
             if fitness_result is not None:
                 fitness_payload.update(fitness_result.to_dict())
 
+            # Fix C (light) — audit_blob: feedback enviado al LLM + reasoning
+            # recibido. Persistido en raw_yaml de la DB. Útil para auditar
+            # POSTERIOR al run (qué le dijimos al modelo, qué pensó). NO se
+            # loguea al archivo — solo en la DB. Truncamos a 16KB total para
+            # no inflar storage si el contexto crece mucho.
+            import json as _json
+            _audit = {
+                "feedback": (result.feedback_sent or "")[:8000],
+                "reasoning": (result.llm_reasoning or "")[:8000],
+            }
+            audit_blob = _json.dumps(_audit, ensure_ascii=False) if (
+                result.feedback_sent or result.llm_reasoning
+            ) else ""
+
             await self._storage.save_llm_iteration(
                 run_id=self._run.run_id,
                 iteration_number=iteration_number,
@@ -1500,6 +1541,7 @@ class StrategyIterator:
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,
+                audit_blob=audit_blob,
             )
         except Exception as exc:
             # Resumen de datos intentados (truncado, sin campos sensibles)
