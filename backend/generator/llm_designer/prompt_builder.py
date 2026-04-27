@@ -131,6 +131,7 @@ class PromptBuilder:
         last_result: IterationResult | None = None,
         validation_blacklist: dict[str, list[int]] | None = None,
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
+        required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada.
 
@@ -157,6 +158,7 @@ class PromptBuilder:
                 iteration, last_result,
                 validation_blacklist=validation_blacklist,
                 archetype_slot_blacklist=archetype_slot_blacklist,
+                required_fingerprints=required_fingerprints,
             )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -433,6 +435,7 @@ class PromptBuilder:
         last: IterationResult,
         validation_blacklist: dict[str, list[int]] | None = None,
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
+        required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
     ) -> str:
         """Construye el user prompt para iteraciones 2+.
 
@@ -446,6 +449,9 @@ class PromptBuilder:
                                        Formato: {(arquetipo, family): [iter, ...]}.
                                        Distinto al anterior porque missing slot NO tiene
                                        "indicador ofensivo" — falta uno.
+            required_fingerprints: Memoria de fingerprints de required_conditions ya
+                                    probadas. Detecta estrategias funcionalmente
+                                    equivalentes con nombres distintos.
         """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
@@ -501,8 +507,14 @@ class PromptBuilder:
                 "ese nombre NO EXISTE. Usá EXACTAMENTE un nombre de la lista ALLOWED INDICATORS. "
                 "Errores frecuentes: `price_below_vwap_session` (no existe; usá `price_above_vwap_session==false`), "
                 "`vwap_position` (no existe como indicador, es family).\n"
-                "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
-                "- operator debe ser uno de: >, <, >=, <=, ==, !=, between.\n"
+                f"- module debe ser exactamente uno de los permitidos en este run: "
+                f"`{'`, `'.join(self._run.indicator_filters.get('modules', ['general', 'orderflow']))}`. "
+                "Otros modules serán RECHAZADOS — verificado en run llm_49eaf422eac6 "
+                "donde el LLM usó `depth` cuando solo se permitían `general` y `orderflow`.\n"
+                "- operator debe ser EXACTAMENTE uno de: `>`, `<`, `>=`, `<=`, `==`, `!=`. "
+                "**NO se soporta `in` ni listas de valores** (ej: `value: [\"HIGH\", \"EXPLOSIVE\"]` "
+                "es INVÁLIDO). Si querés varios valores, agregá UNA condition por valor con `==` "
+                "y movelas a optional_conditions con min_required=1.\n"
                 "- Campos obligatorios: name, direction, required_conditions, exit_config.\n"
                 f"- direction DEBE ser exactamente `{effective_direction}` — NUNCA uses `BOTH`.\n"
                 "- NO incluyas position_size."
@@ -518,7 +530,8 @@ class PromptBuilder:
             iteration_instructions = (
                 "- Verificá que los nombres de indicadores coincidan EXACTAMENTE con el catálogo.\n"
                 "- timeframe debe ser uno de: `5m`, `15m`, `1h`, `4h`, `1D`.\n"
-                "- module debe ser exactamente: `general`, `orderflow` o `depth`.\n"
+                f"- module debe ser uno de los permitidos en este run: "
+                f"`{'`, `'.join(self._run.indicator_filters.get('modules', ['general', 'orderflow']))}`.\n"
                 "- Simplificá las condiciones si el error persiste."
             )
         else:
@@ -560,6 +573,34 @@ class PromptBuilder:
         # avisar explícitamente para que el LLM cambie de arquetipo o complete
         # el slot. Distinto a validation_blacklist porque RA01 missing no
         # tiene "indicador ofensivo" — falta uno.
+        # P5 — Memoria de fingerprints duplicados.
+        # Si el LLM ya probó EXACTAMENTE las mismas required_conditions con
+        # nombres distintos (caso run llm_49eaf422eac6 iter 2 vs iter 4 con
+        # absorption_active_5m == true), avisarle. Si la fingerprint repetida
+        # tuvo PF<1 antes, decirle el resultado para que entienda por qué
+        # cambiar.
+        if required_fingerprints:
+            duplicates = [
+                (fp, runs) for fp, runs in required_fingerprints.items()
+                if len(runs) >= 2  # ya hay 2+ iter con misma fingerprint
+            ]
+            if duplicates:
+                dup_lines = []
+                for fp, runs in duplicates:
+                    iters_str = ", ".join(f"iter{it}({nm}, fit={ft:.3f})" for it, nm, ft in runs)
+                    fp_str = " AND ".join(f"`{ind} {op} {val}`" for _, ind, op, val in fp)
+                    dup_lines.append(f"  - required = {fp_str} ya probada en {iters_str}")
+                dup_note = (
+                    "\n\n🔁 ESTRATEGIAS FUNCIONALMENTE DUPLICADAS — ya probaste exactamente "
+                    "las mismas `required_conditions` con nombres distintos:\n"
+                    + "\n".join(dup_lines) +
+                    "\n\nLa entrada efectiva es la MISMA (cambian solo nombre y optional, "
+                    "pero la lógica core es idéntica). NO repitas. **Variá el required_conditions**: "
+                    "cambiá el indicador principal o agregá una segunda condición required que "
+                    "filtre más selectivamente."
+                )
+                result_detail = result_detail + dup_note
+
         if archetype_slot_blacklist:
             # Threshold >= 1 (no >= 2): la blacklist se popula DESPUÉS de fallar.
             # Si iter N falla → blacklist tiene 1 entry. Iter N+1 lee blacklist

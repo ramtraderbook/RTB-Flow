@@ -259,6 +259,17 @@ class StrategyIterator:
         # esto el LLM repetía exactamente el mismo arquetipo+slot 2-3 veces.
         self._archetype_slot_blacklist: dict[tuple[str, str], list[int]] = {}
 
+        # P5 — Memoria de fingerprints de required_conditions.
+        # Bug observado en run llm_49eaf422eac6: iter 2 y 4 tenían required
+        # idéntica (absorption_active_5m == true) con nombres distintos →
+        # mismas métricas (266 trades, PF 0.15) → 2 iter quemadas en lo mismo.
+        # Trackeamos {fingerprint: [(iter, name, fitness)]}. La fingerprint
+        # captura solo (module, indicator, op, str(value)) ordenado de las
+        # required_conditions — refleja la entrada REAL de la estrategia.
+        # Cuando una iter genera una fingerprint que ya vimos, la próxima iter
+        # recibe un aviso explícito.
+        self._required_fingerprints: dict[tuple, list[tuple[int, str, float]]] = {}
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -608,6 +619,7 @@ class StrategyIterator:
             last_result=last_result,
             validation_blacklist=self._validation_blacklist,
             archetype_slot_blacklist=self._archetype_slot_blacklist,
+            required_fingerprints=self._required_fingerprints,
         )
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
@@ -1100,6 +1112,23 @@ class StrategyIterator:
         result.outcome = (
             IterationOutcome.PASS if result.passed else IterationOutcome.FAIL_FITNESS
         )
+
+        # P5 — Popular fingerprint de required_conditions para detectar duplicados
+        # funcionales en próximas iter. Solo trackeamos fingerprints que
+        # ejecutaron backtest completo (resultado real, no validate fail).
+        try:
+            _required = yaml_dict.get("required_conditions") or []
+            _fp = tuple(sorted(
+                (str(c.get("module","")), str(c.get("indicator","")),
+                 str(c.get("operator","")), str(c.get("value","")))
+                for c in _required if isinstance(c, dict)
+            ))
+            if _fp:
+                self._required_fingerprints.setdefault(_fp, []).append(
+                    (iteration, result.strategy_name, float(result.fitness_score)),
+                )
+        except Exception:
+            pass  # fingerprint es nice-to-have, no fatal si falla
 
         # ── 9. Persistir ──────────────────────────────────────────────────────
         await self._emit_activity(run_id, iteration, "saving",
