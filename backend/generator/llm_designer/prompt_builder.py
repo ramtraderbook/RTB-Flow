@@ -928,43 +928,85 @@ class PromptBuilder:
         return "\n".join(lines)
 
     def _build_fitness_guidance(self, last: IterationResult) -> str:
-        """Genera instrucciones específicas basadas en los filtros que fallaron."""
-        failures = set(f.split()[0].lower() for f in last.filter_failures)
-        instructions = []
+        """Genera instrucciones específicas basadas en los filtros que fallaron.
 
+        Fix B (anti-bimodalidad): cuando el trade count cae en los polos
+        (0-50 ó >800 en período de ~100 días), inyectamos guidance dimensional
+        que le explica al LLM la propiedad estructural del catálogo:
+          - role=trigger      → eventos puntuales (~0.5% de barras)
+          - role=context      → indicadores continuos (~30-50%)
+          - role=filter/either → punto medio (~5-20%)  ← los 502 sin usar
+        Sin esta info el LLM oscila entre 0 trades y 1000 trades.
+        """
+        failures = set(f.split()[0].lower() for f in last.filter_failures)
+        failures_text = " ".join(last.filter_failures).lower()
+        instructions: list[str] = []
+
+        # ── Fix B: guidance dimensional según trade count ─────────────────
+        metrics = last.backtest_metrics or {}
+        trades_n = int(metrics.get("total_trades", 0))
+
+        if trades_n < 50:
+            # CLUSTER B — pocos trades. Probable trigger raro en required.
+            instructions.append(
+                f"- **🎯 POCOS TRADES ({trades_n})** — tu setup probablemente tiene un "
+                "indicador con `role=trigger` (eventos puntuales tipo "
+                "`imbalance_stacked_*`, `sweep_*`, `absorption_*`, `*_breakout`) "
+                "como required. Estos disparan ~0.5% de las barras: por eso casi "
+                "no abrís trades. **Cómo arreglar SIN ir al extremo opuesto:**\n"
+                "    (a) Mové el trigger raro a `optional_conditions` y poné en "
+                "`required` un indicador `role=filter` (los 502 indicadores 'filter' "
+                "del catálogo son el punto medio: disparan ~5-20%).\n"
+                "    (b) O usá MONO-TRIGGER pero en optional_conditions agregá "
+                "filters frecuentes con min_required=1 (no triggers, NO context "
+                "puro porque te lleva a 1000 trades)."
+            )
+        elif trades_n > 800:
+            # CLUSTER A — muchos trades. Probable context continuo en required.
+            instructions.append(
+                f"- **🎯 DEMASIADOS TRADES ({trades_n} ≈ 10/día)** — tu setup tiene "
+                "un indicador con `role=context` (continuo tipo `delta_*`, "
+                "`*_direction`, `*_percentile`, `cvd_*_direction`) en required. "
+                "Estos disparan ~30-50% de las barras: por eso operás en cada barra. "
+                "**Cómo arreglar SIN ir a 0 trades:**\n"
+                "    (a) Subí los thresholds (en lugar de `delta_5m > 0` usá "
+                "`delta_5m > 50` o un `*_zscore > 1.5` que sea más selectivo).\n"
+                "    (b) O agregá AL MENOS UN indicador `role=filter` (no trigger) "
+                "como segunda required. NO agregues triggers raros — caés a 0 trades."
+            )
+        elif 50 <= trades_n <= 800:
+            instructions.append(
+                f"- ✅ Trade count razonable ({trades_n}). El problema es la "
+                "calidad del setup, no la frecuencia. Refiná los filtros sin "
+                "cambiar drásticamente el régimen."
+            )
+
+        # ── Guidance clásica por filter failure ─────────────────────────
         if "pf" in failures or "profit" in failures.union({"pf"}):
             instructions.append(
-                "- **Profit Factor bajo**: Mejora la relación ganancia/pérdida. "
-                "Aumenta el RR ratio del TP o usa trailing para dejar correr las ganancias."
+                "- **Profit Factor bajo**: Mejorá la relación ganancia/pérdida. "
+                "Aumentá el RR ratio del TP o usá trailing para dejar correr las ganancias."
             )
-        if "dd" in failures or "drawdown" in " ".join(last.filter_failures).lower():
+        if "dd" in failures or "drawdown" in failures_text:
             instructions.append(
-                "- **Drawdown excesivo**: Reduce el SL o agrega filtros de contexto macro (4h) "
+                "- **Drawdown excesivo**: Reducí el SL o agregá filtros de contexto macro (4h) "
                 "para evitar entrar contra la tendencia."
             )
-        if "trades" in failures or "trade" in " ".join(last.filter_failures).lower():
-            instructions.append(
-                "- **Pocos trades**: Las condiciones son muy restrictivas. "
-                "Reduce el número de required_conditions a 1-2, usa optional_conditions con min_required=1 y relaja los thresholds."
-            )
-            instructions.append(
-                "- Evita umbrales absolutos agresivos de delta/volumen. Prefiere señales categóricas como `*_direction`, `*_regime`, `*_increasing`, `*_active` para producir más setups."
-            )
-        if "wr" in failures or "win" in " ".join(last.filter_failures).lower():
+        if "wr" in failures or "win" in failures_text:
             instructions.append(
                 "- **Win Rate bajo**: Las entradas no son lo suficientemente selectivas. "
-                "Agrega confirmación de dirección con CVD o delta acumulado."
+                "Agregá confirmación de dirección con CVD o delta acumulado."
             )
-        if "stagnation" in " ".join(last.filter_failures).lower():
+        if "stagnation" in failures_text:
             instructions.append(
                 "- **Estancamiento**: La equity curve se estanca. "
-                "Mejora la selectividad de las entradas con filtros de momentum."
+                "Mejorá la selectividad de las entradas con filtros de momentum."
             )
 
         if not instructions:
             instructions.append(
-                "- Revisa la combinación de indicadores: prueba diferentes timeframes.\n"
-                "- Considera cambiar el tipo de trailing o el RR ratio."
+                "- Revisá la combinación de indicadores: probá diferentes timeframes.\n"
+                "- Considerá cambiar el tipo de trailing o el RR ratio."
             )
 
         return "\n".join(instructions)

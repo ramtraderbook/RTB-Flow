@@ -159,11 +159,13 @@ class FitnessEvaluator:
         stability = self._calc_stability(equity_curve)
 
         # ── Fitness score ─────────────────────────────────────────────────────
-        # Bug fix: con total_trades=0, dd_score artificialmente vale 1.0 (porque
-        # |DD|=0 → 1 - 0/50 = 1.0), generando fitness=0.20 sin trades reales.
-        # Eso contaminaba best_fitness y no_improvement_count del loop adaptativo.
-        # Sin trades NO hay edge — fitness=0 directamente.
-        if total_trades == 0:
+        # Bug fix: con pocos trades, dd_score artificialmente vale ~1.0 (porque
+        # |DD|=0 con 0-2 trades → 1 - 0/50 = 1.0), generando fitness=0.20 sin
+        # edge real. Eso contaminaba best_fitness y no_improvement_count del
+        # loop adaptativo. Si la estrategia no llega al mínimo estadístico
+        # (`min_trades` filter) → fitness=0.0 directo. Sin volumen estadístico
+        # NO hay edge medible, no importa que el solo trade haya sido ganador.
+        if total_trades < self.filters.min_trades:
             fitness_score = 0.0
         else:
             fitness_score = self._calc_fitness_score(
