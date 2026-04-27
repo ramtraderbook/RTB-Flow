@@ -138,6 +138,12 @@ class LLMResponse:
     finish_reason: str | None = None
     latency_ms: float = 0.0
     raw_response: dict[str, Any] = field(default_factory=dict)
+    reasoning: str = ""
+    """Chain-of-thought / reasoning trace expuesto por el modelo (Claude extended
+    thinking, OSS reasoning_content, OpenAI o1 reasoning). Vacío si el modelo
+    no lo devolvió. NO confundir con `content`: el reasoning es el "borrador"
+    interno donde el modelo explora alternativas; el content es la respuesta
+    final. Lo facturamos en output_tokens igual — capturarlo cuesta cero extra."""
 
 
 # ── ABC del proveedor ─────────────────────────────────────────────────────────

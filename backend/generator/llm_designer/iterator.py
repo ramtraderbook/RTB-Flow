@@ -247,6 +247,12 @@ class StrategyIterator:
         # Catálogo semántico precargado para validación (cargado lazy la primera vez)
         self._semantic_catalog: dict | None = None
 
+        # P4 — Memoria intra-run de combos perdedores (R01/RA01).
+        # Trackea {indicador: [iteraciones_donde_falló]}. Vive solo en RAM —
+        # se borra al instanciar un StrategyIterator nuevo (i.e. al iniciar otro run).
+        # Esto es DELIBERADO: no contaminar runs futuros con bias del período.
+        self._validation_blacklist: dict[str, list[int]] = {}
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -587,11 +593,14 @@ class StrategyIterator:
         run_id = self._run.run_id
 
         # ── 1. Construir request para el LLM ─────────────────────────────────
+        # Pasamos la memoria intra-run para que el prompt iterate avise al LLM
+        # de combos R01/RA01 que ya fallaron en este run (P4).
         history = self._ctx_manager.get_history_for_request()
         request = self._prompt_builder.build_request(
             iteration=iteration,
             history=history,
             last_result=last_result,
+            validation_blacklist=self._validation_blacklist,
         )
 
         # Temperature: override manual si el usuario lo activó, si no adaptativa.
@@ -684,7 +693,12 @@ class StrategyIterator:
         t_parse_start = time.time()
         parse_result = self._parser.parse(response.content)
         t_parse = time.time() - t_parse_start
-        result.llm_reasoning = parse_result.reasoning
+        # Reasoning: priorizar el reasoning_content nativo del provider (Claude
+        # thinking blocks, OSS reasoning_content). Si el modelo no lo devuelve,
+        # usar el reasoning extraído por el ResponseParser (texto antes del YAML).
+        # Estamos pagando esos tokens igual — capturarlos cuesta cero extra.
+        provider_reasoning = (response.reasoning or "").strip()
+        result.llm_reasoning = provider_reasoning or parse_result.reasoning
         result.yaml_raw = parse_result.yaml_raw
 
         if not parse_result.success:
@@ -1166,6 +1180,17 @@ class StrategyIterator:
             )
 
             if attempt >= max_retries:
+                # P4 — Populate validation_blacklist con los indicadores ofensivos
+                # antes de rechazar definitivamente. La próxima iter va a recibir
+                # un aviso explícito de que estos indicadores ya fallaron.
+                for issue in sem_result.errors:
+                    if issue.rule_id not in ("R01", "RA01"):
+                        continue
+                    for ind in (issue.offending_indicators or []):
+                        if not ind:
+                            continue
+                        self._validation_blacklist.setdefault(ind, []).append(iteration)
+
                 # Agotados los reintentos → rechazar definitivamente
                 rejection_details = "; ".join(
                     f"[{i.rule_id}] {i.message}" for i in sem_result.errors

@@ -129,6 +129,7 @@ class PromptBuilder:
         iteration: int,
         history: list[LLMMessage],
         last_result: IterationResult | None = None,
+        validation_blacklist: dict[str, list[int]] | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada.
 
@@ -136,6 +137,8 @@ class PromptBuilder:
             iteration: Número de iteración (1-based).
             history:   Historial de mensajes previos (ya trimado por ContextManager).
             last_result: Resultado de la iteración anterior (None en la primera).
+            validation_blacklist: Memoria intra-run de combos R01/RA01 que ya fallaron.
+                                   Se inyecta en el iterate prompt para que el LLM no repita.
         """
         # Avanzar arquetipo en iteraciones > 1 (la primera ya fue seleccionada en __init__)
         if iteration > 1:
@@ -146,7 +149,9 @@ class PromptBuilder:
         if iteration == 1 or last_result is None:
             user_text = self._build_first_user_prompt()
         else:
-            user_text = self._build_iterate_user_prompt(iteration, last_result)
+            user_text = self._build_iterate_user_prompt(
+                iteration, last_result, validation_blacklist=validation_blacklist,
+            )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
 
@@ -416,8 +421,21 @@ class PromptBuilder:
             )
             return ""
 
-    def _build_iterate_user_prompt(self, iteration: int, last: IterationResult) -> str:
-        """Construye el user prompt para iteraciones 2+."""
+    def _build_iterate_user_prompt(
+        self,
+        iteration: int,
+        last: IterationResult,
+        validation_blacklist: dict[str, list[int]] | None = None,
+    ) -> str:
+        """Construye el user prompt para iteraciones 2+.
+
+        Args:
+            iteration:            Número de iteración actual (>=2).
+            last:                 IterationResult de la iteración previa.
+            validation_blacklist: Memoria intra-run de combos que ya fallaron R01/RA01.
+                                   Formato: {indicador: [iteraciones_que_fallaron, ...]}.
+                                   Vive solo en RAM del iterator — se borra al terminar el run.
+        """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
         if last.passed:
@@ -447,9 +465,17 @@ class PromptBuilder:
             effective_direction = self._resolve_direction()
             iteration_instructions = (
                 "**ANTES DE GENERAR EL NUEVO YAML, RELEÉ LOS ERRORES DE ARRIBA Y APLICÁ ESTE MAPEO:**\n\n"
-                "- Error con código `R01` → un trigger se mezcló con otras required_conditions. "
-                "Dos opciones: (a) modo MONO-TRIGGER: dejá solo ese trigger como única required y movéel resto a optional; "
-                "(b) reemplazá el trigger en required por uno con `role=filter` o `role=either` de la misma family.\n"
+                "- Error `R01` → ESTE ES UN ERROR FRECUENTE Y GRAVE. Un indicador con "
+                "`role_hint=trigger` (los `imbalance_stacked_*`, `sweep_*`, eventos puntuales) "
+                "NO PUEDE estar en `required_conditions` JUNTO con otras condiciones — bloquea "
+                "demasiados setups. **Dos opciones obligatorias**:\n"
+                "    (a) **MONO-TRIGGER**: dejá ese trigger como ÚNICA `required_condition`, "
+                "movés TODO lo demás a `optional_conditions`. Ejemplo válido:\n"
+                "        `required_conditions: [{indicator: imbalance_stacked_sell_5m, op: ==, value: true}]`\n"
+                "        `optional_conditions: {min_required: 2, conditions: [...]}`\n"
+                "    (b) **Reemplazá el trigger** por un indicador `role=filter` o `role=either` "
+                "de la misma family (ej: `delta_dominance_5m` en lugar de `imbalance_stacked_sell_5m`).\n"
+                "  NUNCA pongas dos triggers juntos en required, NUNCA un trigger + un filter en required.\n"
                 "- Error con código `R02` → hay 2+ required con la misma `(family, horizon)`. Cambiá uno a otra family u horizon.\n"
                 "- Error con código `R03` → falta required con `horizon=scalping` o `intraday`. Agregá uno.\n"
                 "- Error con código `R06` → un indicador `role=context` está en required. Movelo a optional.\n"
@@ -512,6 +538,45 @@ class PromptBuilder:
                     f"distinta si insistís con {last_direction})."
                 )
                 result_detail = result_detail + alt_note
+
+        # P4 — Memoria intra-run de combos perdedores (R01/RA01).
+        # Si un indicador YA falló validación N>=2 veces en este run, advertirle
+        # explícitamente al LLM con las iteraciones donde falló. Vive solo en
+        # RAM del iterator — al terminar el run se borra.
+        if validation_blacklist:
+            repeat_offenders = [
+                (ind, iters) for ind, iters in validation_blacklist.items()
+                if len(iters) >= 2
+            ]
+            if repeat_offenders:
+                offenders_text = "\n".join(
+                    f"  - `{ind}` falló en iter {iters} ({len(iters)} veces)"
+                    for ind, iters in repeat_offenders
+                )
+                memory_note = (
+                    "\n\n🧠 MEMORIA INTRA-RUN — combos que YA fallaron en este run:\n"
+                    + offenders_text +
+                    "\n\nNO repitas estos combos. Si querés usar uno de esos indicadores, "
+                    "hacelo en MONO-TRIGGER (única `required_condition`) o moveelo a "
+                    "`optional_conditions`. Probá una tesis con OTROS indicadores."
+                )
+                result_detail = result_detail + memory_note
+
+        # P2 — Reasoning previo. Si la iter anterior produjo reasoning_content,
+        # se lo recordamos al modelo para que mantenga continuidad de pensamiento
+        # entre iteraciones (en vez de razonar desde cero cada vez).
+        # Truncamos a 800 chars para no inflar el contexto.
+        if last.llm_reasoning and last.llm_reasoning.strip():
+            _reasoning = last.llm_reasoning.strip()
+            if len(_reasoning) > 800:
+                _reasoning = _reasoning[:800] + "..."
+            reasoning_note = (
+                "\n\n💭 TU RAZONAMIENTO PREVIO (resumido):\n"
+                f"{_reasoning}\n\n"
+                "Tomalo como contexto. Si tu hipótesis previa no funcionó, "
+                "no insistas con la misma — pivoteá la tesis."
+            )
+            result_detail = result_detail + reasoning_note
 
         # Si hubo auto-correcciones de módulo en la iteración previa, las
         # incluimos como instrucción agresiva al inicio del prompt user.
@@ -616,7 +681,36 @@ class PromptBuilder:
                 except (ValueError, TypeError):
                     pass
 
-        # Desglose por razón de salida — crítico para diagnosticar SL/TP/max_hold
+        # P3 — Asimetría temporal winners vs losers.
+        # Si losers duran 5× más que winners → SL muy lejos o max_hold tarde
+        # en cortar trades muertos. Si winners duran más que losers → entries
+        # tomando ruido inicial antes de resolver bien.
+        win_dur_s = float(metrics.get("avg_winner_duration_seconds", 0.0))
+        los_dur_s = float(metrics.get("avg_loser_duration_seconds", 0.0))
+        if win_dur_s > 0 or los_dur_s > 0:
+            lines.append(
+                f"- **Duración media** — winners: {win_dur_s:.0f}s "
+                f"({win_dur_s/60:.1f}min) | losers: {los_dur_s:.0f}s "
+                f"({los_dur_s/60:.1f}min)"
+            )
+
+        # P3 — Asimetría de magnitud: avg_win vs avg_loss
+        avg_win = float(metrics.get("avg_win", 0.0))
+        avg_loss = float(metrics.get("avg_loss", 0.0))
+        if avg_win or avg_loss:
+            lines.append(
+                f"- **Magnitud media** — win: ${avg_win:.4f} | loss: ${avg_loss:.4f} "
+                f"(payout {abs(avg_win/avg_loss) if avg_loss else 0:.2f})"
+            )
+
+        # P3 — Racha de losses (sensibilidad a régimen)
+        max_consec_loss = int(metrics.get("max_consecutive_losses", 0))
+        if max_consec_loss > 0:
+            lines.append(f"- **Racha máx losses consecutivos**: {max_consec_loss}")
+
+        # Desglose por razón de salida — crítico para diagnosticar SL/TP/max_hold.
+        # Ahora incluye avg_pnl y avg_duration por reason: la "firma del setup"
+        # es lo más diagnóstico que le podemos pasar al LLM.
         by_exit = metrics.get("by_exit_reason") or {}
         total_trades = 0
         try:
@@ -624,7 +718,7 @@ class PromptBuilder:
         except (ValueError, TypeError):
             total_trades = 0
         if isinstance(by_exit, dict) and by_exit and total_trades > 0:
-            lines.append("- **Salidas por razón**:")
+            lines.append("- **Salidas por razón** (count, %, WR, avg PnL, dur media):")
             for reason, data in sorted(
                 by_exit.items(), key=lambda kv: -(kv[1] or {}).get("count", 0)
             ):
@@ -633,7 +727,12 @@ class PromptBuilder:
                 count = int(data.get("count", 0))
                 pct = (count / total_trades) * 100.0 if total_trades else 0.0
                 wr = float(data.get("win_rate", 0.0))
-                lines.append(f"    - `{reason}`: {count} ({pct:.0f}%) — WR {wr:.0f}%")
+                avg_pnl_r = float(data.get("avg_pnl", 0.0))
+                avg_dur_r = float(data.get("avg_duration_seconds", 0.0))
+                lines.append(
+                    f"    - `{reason}`: {count} ({pct:.0f}%) — WR {wr:.0f}% — "
+                    f"avg ${avg_pnl_r:+.4f} — dur {avg_dur_r/60:.1f}min"
+                )
 
             # Diagnóstico empírico — extraer counts de cada exit reason
             def _count(reason_key: str) -> int:

@@ -130,15 +130,24 @@ class BacktestMetrics:
                     "total_pnl": sum(t.pnl_net for t in cs_trades),
                 }
 
-        # Desglose por razón de salida
+        # Desglose por razón de salida — incluye avg_pnl y avg_duration
+        # para que el feedback al LLM pueda diagnosticar la firma del setup
+        # (P3: "TP1 deja +0.55%, SL -0.40%, max_hold -0.05%" en lugar de
+        # solo "PF 0.51 < 1.0").
         by_exit: dict = {}
         for reason in set(t.exit_reason for t in trades if t.exit_reason):
             reason_trades = [t for t in trades if t.exit_reason == reason]
             reason_winners = [t for t in reason_trades if t.is_winner]
+            n = len(reason_trades)
+            sum_pnl = sum(t.pnl_net for t in reason_trades)
+            durations_r = [t.duration_seconds for t in reason_trades if t.duration_seconds is not None]
+            avg_dur_r = sum(durations_r) / len(durations_r) if durations_r else 0.0
             by_exit[reason] = {
-                "count": len(reason_trades),
-                "win_rate": len(reason_winners) / len(reason_trades) * 100,
-                "total_pnl": sum(t.pnl_net for t in reason_trades),
+                "count": n,
+                "win_rate": len(reason_winners) / n * 100 if n else 0.0,
+                "total_pnl": sum_pnl,
+                "avg_pnl": sum_pnl / n if n else 0.0,
+                "avg_duration_seconds": avg_dur_r,
             }
 
         # Desglose por Market Mode

@@ -169,7 +169,14 @@ class OpenCodeZenProvider(LLMProvider):
                 f"opencode_zen: respuesta no-JSON desde {endpoint}: {exc}"
             ) from exc
 
-        content, usage_data, finish_reason = parser(data)
+        # Los parsers ahora devuelven 4-tupla con reasoning_content opcional.
+        # Compat: si el parser devuelve 3-tupla, reasoning queda "".
+        _parsed = parser(data)
+        if len(_parsed) == 4:
+            content, usage_data, finish_reason, reasoning = _parsed
+        else:
+            content, usage_data, finish_reason = _parsed
+            reasoning = ""
 
         usage = LLMUsage(
             prompt_tokens=usage_data.get("prompt_tokens", 0),
@@ -205,6 +212,7 @@ class OpenCodeZenProvider(LLMProvider):
             raw_response=data,
             finish_reason=finish_reason,
             latency_ms=float(latency_ms),
+            reasoning=reasoning,
         )
 
     # ── Builders por familia ──────────────────────────────────────────────────
@@ -347,10 +355,18 @@ class OpenCodeZenProvider(LLMProvider):
         finish_reason = output[0].get("status", "stop") if output else "stop"
         return content, usage_data, finish_reason
 
-    def _parse_openai_chat(self, data: dict) -> tuple[str, dict, str]:
-        """Parse OpenAI Chat Completions format."""
+    def _parse_openai_chat(self, data: dict) -> tuple[str, dict, str, str]:
+        """Parse OpenAI Chat Completions format.
+
+        Modelos OSS de OpenCode Zen (minimax, qwen, glm, deepseek-r1) devuelven
+        reasoning_content junto al content — el "borrador" interno donde el
+        modelo razona antes de emitir la respuesta. Lo capturamos para
+        observabilidad y para inyectarlo como contexto en la próxima iteración.
+        """
         choice = data.get("choices", [{}])[0]
-        content = choice.get("message", {}).get("content", "") or ""
+        message = choice.get("message", {}) or {}
+        content = message.get("content", "") or ""
+        reasoning = message.get("reasoning_content", "") or ""
         finish_reason = choice.get("finish_reason", "stop") or "stop"
         usage = data.get("usage", {})
         usage_data = {
@@ -358,14 +374,24 @@ class OpenCodeZenProvider(LLMProvider):
             "completion_tokens": usage.get("completion_tokens", 0),
             "total_tokens": usage.get("total_tokens", 0),
         }
-        return content, usage_data, finish_reason
+        return content, usage_data, finish_reason, reasoning
 
-    def _parse_anthropic(self, data: dict) -> tuple[str, dict, str]:
-        """Parse Anthropic Messages format."""
+    def _parse_anthropic(self, data: dict) -> tuple[str, dict, str, str]:
+        """Parse Anthropic Messages format.
+
+        Claude con extended thinking devuelve bloques de tipo 'thinking' antes
+        del bloque 'text'. Capturamos thinking → reasoning, text → content.
+        """
         content = ""
+        reasoning_parts: list[str] = []
         for block in data.get("content", []):
-            if block.get("type") == "text":
+            btype = block.get("type")
+            if btype == "text":
                 content += block.get("text", "")
+            elif btype == "thinking":
+                # Claude extended thinking: el campo es 'thinking' (texto plano)
+                reasoning_parts.append(block.get("thinking", ""))
+        reasoning = "\n".join(p for p in reasoning_parts if p)
         usage = data.get("usage", {})
         usage_data = {
             "prompt_tokens": usage.get("input_tokens", 0),
@@ -373,7 +399,7 @@ class OpenCodeZenProvider(LLMProvider):
             "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
         }
         finish_reason = data.get("stop_reason", "stop") or "stop"
-        return content, usage_data, finish_reason
+        return content, usage_data, finish_reason, reasoning
 
     def _parse_gemini(self, data: dict) -> tuple[str, dict, str]:
         """Parse Google Gemini format."""
