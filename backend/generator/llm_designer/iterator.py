@@ -253,6 +253,12 @@ class StrategyIterator:
         # Esto es DELIBERADO: no contaminar runs futuros con bias del período.
         self._validation_blacklist: dict[str, list[int]] = {}
 
+        # P4 ext — Memoria intra-run de "missing slot" por arquetipo.
+        # Trackea {(arquetipo, family_missing): [iteraciones]} para RA01 que
+        # NO tienen offending_indicators (falta UN indicador, no sobra). Sin
+        # esto el LLM repetía exactamente el mismo arquetipo+slot 2-3 veces.
+        self._archetype_slot_blacklist: dict[tuple[str, str], list[int]] = {}
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -601,6 +607,7 @@ class StrategyIterator:
             history=history,
             last_result=last_result,
             validation_blacklist=self._validation_blacklist,
+            archetype_slot_blacklist=self._archetype_slot_blacklist,
         )
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
@@ -1213,10 +1220,24 @@ class StrategyIterator:
                 for issue in sem_result.errors:
                     if issue.rule_id not in ("R01", "RA01"):
                         continue
+                    # Caso 1: indicadores ofensivos concretos (R01: trigger en
+                    # required, R02: duplicado, etc).
                     for ind in (issue.offending_indicators or []):
                         if not ind:
                             continue
                         self._validation_blacklist.setdefault(ind, []).append(iteration)
+                    # Caso 2 (RA01 missing slot): NO hay offending_indicators
+                    # porque falta UN indicador, no sobra. Trackeamos
+                    # (arquetipo, family_faltante) para que el LLM no repita
+                    # exactamente la misma combinación arquetipo+slot otra vez.
+                    # Bug detectado en run llm_0849384fe268: iter 11 repitio
+                    # exactamente el RA01 de iter 3 (breakout + price_level).
+                    if issue.rule_id == "RA01" and not (issue.offending_indicators or []):
+                        details = issue.details or {}
+                        family_missing = details.get("required_family_missing", "")
+                        if family_missing:
+                            key = (archetype, family_missing)
+                            self._archetype_slot_blacklist.setdefault(key, []).append(iteration)
 
                 # Agotados los reintentos → rechazar definitivamente
                 rejection_details = "; ".join(
@@ -1411,6 +1432,20 @@ class StrategyIterator:
             details_json = _json.dumps(details_obj, default=str)
         except Exception:
             details_json = _json.dumps({"layer": rejection_layer, "summary": rejection_details or "", "payload": None})
+
+        # Fix C ext — para iter rechazadas, embebemos el audit_blob (feedback +
+        # reasoning) dentro del JSON de rejection_details así no se pierde la
+        # auditoría de iteraciones que fallaron validate. raw_yaml se queda
+        # con el YAML crudo del LLM (info útil para debug) — el audit va aparte.
+        if result.feedback_sent or result.llm_reasoning:
+            details_obj["audit"] = {
+                "feedback": (result.feedback_sent or "")[:8000],
+                "reasoning": (result.llm_reasoning or "")[:8000],
+            }
+            try:
+                details_json = _json.dumps(details_obj, default=str)
+            except Exception:
+                pass  # mantener el details_json original
 
         try:
             await self._storage.save_rejected_strategy(

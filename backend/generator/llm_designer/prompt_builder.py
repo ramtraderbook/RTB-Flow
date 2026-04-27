@@ -130,6 +130,7 @@ class PromptBuilder:
         history: list[LLMMessage],
         last_result: IterationResult | None = None,
         validation_blacklist: dict[str, list[int]] | None = None,
+        archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada.
 
@@ -139,6 +140,9 @@ class PromptBuilder:
             last_result: Resultado de la iteración anterior (None en la primera).
             validation_blacklist: Memoria intra-run de combos R01/RA01 que ya fallaron.
                                    Se inyecta en el iterate prompt para que el LLM no repita.
+            archetype_slot_blacklist: Memoria de RA01 missing slot (arquetipo+family
+                                       que repitió). Distinto del anterior porque RA01
+                                       missing no tiene "indicador ofensivo".
         """
         # Avanzar arquetipo en iteraciones > 1 (la primera ya fue seleccionada en __init__)
         if iteration > 1:
@@ -150,7 +154,9 @@ class PromptBuilder:
             user_text = self._build_first_user_prompt()
         else:
             user_text = self._build_iterate_user_prompt(
-                iteration, last_result, validation_blacklist=validation_blacklist,
+                iteration, last_result,
+                validation_blacklist=validation_blacklist,
+                archetype_slot_blacklist=archetype_slot_blacklist,
             )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -426,6 +432,7 @@ class PromptBuilder:
         iteration: int,
         last: IterationResult,
         validation_blacklist: dict[str, list[int]] | None = None,
+        archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
     ) -> str:
         """Construye el user prompt para iteraciones 2+.
 
@@ -435,6 +442,10 @@ class PromptBuilder:
             validation_blacklist: Memoria intra-run de combos que ya fallaron R01/RA01.
                                    Formato: {indicador: [iteraciones_que_fallaron, ...]}.
                                    Vive solo en RAM del iterator — se borra al terminar el run.
+            archetype_slot_blacklist: Memoria de RA01 missing slot por arquetipo.
+                                       Formato: {(arquetipo, family): [iter, ...]}.
+                                       Distinto al anterior porque missing slot NO tiene
+                                       "indicador ofensivo" — falta uno.
         """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
@@ -539,6 +550,33 @@ class PromptBuilder:
                 )
                 result_detail = result_detail + alt_note
 
+        # P4 ext — Memoria de RA01 missing slot por arquetipo.
+        # Cuando un arquetipo falla N>=2 veces por la misma family faltante,
+        # avisar explícitamente para que el LLM cambie de arquetipo o complete
+        # el slot. Distinto a validation_blacklist porque RA01 missing no
+        # tiene "indicador ofensivo" — falta uno.
+        if archetype_slot_blacklist:
+            arch_offenders = [
+                (key, iters) for key, iters in archetype_slot_blacklist.items()
+                if len(iters) >= 2
+            ]
+            if arch_offenders:
+                arch_text = "\n".join(
+                    f"  - arquetipo `{arch}` falló RA01 por falta de slot family=`{fam}` "
+                    f"en iter {iters} ({len(iters)} veces)"
+                    for (arch, fam), iters in arch_offenders
+                )
+                arch_note = (
+                    "\n\n🧠 MEMORIA INTRA-RUN — arquetipos+slots que YA fallaron:\n"
+                    + arch_text +
+                    "\n\nEsto significa que el arquetipo elegido REQUIERE indicadores "
+                    "de esa family en `required_conditions` y NO los pusiste. **2 opciones**:\n"
+                    "    (a) Si insistís con ese arquetipo, AGREGÁ explícitamente un "
+                    "indicador con esa family en required.\n"
+                    "    (b) Probá un arquetipo diferente que no tenga ese slot."
+                )
+                result_detail = result_detail + arch_note
+
         # P4 — Memoria intra-run de combos perdedores (R01/RA01).
         # Si un indicador YA falló validación N>=2 veces en este run, advertirle
         # explícitamente al LLM con las iteraciones donde falló. Vive solo en
@@ -562,12 +600,15 @@ class PromptBuilder:
                 )
                 result_detail = result_detail + memory_note
 
-        # P2 — Reasoning previo. Si la iter anterior produjo reasoning_content,
-        # se lo recordamos al modelo para que mantenga continuidad de pensamiento
-        # entre iteraciones (en vez de razonar desde cero cada vez).
-        # Truncamos a 800 chars para no inflar el contexto.
-        if last.llm_reasoning and last.llm_reasoning.strip():
-            _reasoning = last.llm_reasoning.strip()
+        # P2 — Reasoning previo. Si la iter anterior produjo reasoning_content
+        # SUSTANTIVO, se lo recordamos para mantener continuidad de pensamiento.
+        # MIN_REASONING_CHARS=50 filtra basura: el parser fallback captura "---"
+        # (separador YAML, 3 chars) cuando el provider no devuelve thinking blocks
+        # nativos — inyectarlo era ruido inútil al LLM. Verificado en run
+        # llm_0849384fe268 con claude-haiku-4-5 que no expone reasoning.
+        MIN_REASONING_CHARS = 50
+        _reasoning = (last.llm_reasoning or "").strip()
+        if len(_reasoning) >= MIN_REASONING_CHARS:
             if len(_reasoning) > 800:
                 _reasoning = _reasoning[:800] + "..."
             reasoning_note = (
