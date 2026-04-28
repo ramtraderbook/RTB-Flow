@@ -391,6 +391,18 @@ class StrategyIterator:
                         logger.warning(
                             "[StrategyIterator] No se pudo persistir winner a memoria: %s", exc,
                         )
+                elif getattr(iter_result, "transient_provider_error", False):
+                    # Provider error transitorio (HTTP 5xx, timeout, etc) — NO es
+                    # falla del LLM ni del YAML. NO debe consumir max_failures.
+                    summary.failed_count += 1  # sí contar en stats globales
+                    # NO incrementar consecutive_failures: el próximo intento
+                    # probablemente funcione y no queremos abortar el run por
+                    # un hipo del proveedor.
+                    logger.warning(
+                        "[StrategyIterator] iter=%d marcada como transient_provider_error "
+                        "— NO consume max_failures. consecutive=%d (sin cambio).",
+                        iteration, consecutive_failures,
+                    )
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
                     consecutive_failures += 1
@@ -675,11 +687,38 @@ class StrategyIterator:
         try:
             response = await self._provider.generate(request)
         except Exception as exc:
-            from backend.llm.exceptions import LLMConfigError
+            from backend.llm.exceptions import (
+                LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,
+                LLMRateLimitError,
+            )
+            # Clasificación correcta de errores del PROVIDER (no del LLM):
+            #   - LLMConfigError (401, 403): config rota → abortar run
+            #   - 5xx, timeout, rate limit, connection: error transitorio del
+            #     servidor → marcar como fail_parse pero NO contar contra
+            #     max_failures (esos son fallas del LLM, no del transporte).
+            # Bug detectado run llm_c3fc46b6c9f3 iter 8: HTTP 503 de Cloudflare
+            # se clasificó como fail_parse y consumió 1 iter del budget.
+            is_provider_error = isinstance(exc, (
+                LLMAPIError, LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
+            ))
             result.error_msg = f"LLM error: {exc}"
-            result.outcome = IterationOutcome.FAIL_PARSE
+            result.outcome = (
+                IterationOutcome.FAIL_BACKTEST if is_provider_error
+                else IterationOutcome.FAIL_PARSE
+            )
+            result.transient_provider_error = is_provider_error
             result.latency_ms = (time.time() - t0) * 1000
-            logger.error("[StrategyIterator] LLM request fallido en iter=%d: %s", iteration, exc)
+            if is_provider_error:
+                logger.warning(
+                    "[StrategyIterator] Provider error (no del LLM) en iter=%d "
+                    "(tipo=%s) — clasificado como FAIL_BACKTEST, NO consume max_failures: %s",
+                    iteration, type(exc).__name__, str(exc)[:200],
+                )
+            else:
+                logger.error(
+                    "[StrategyIterator] LLM request fallido en iter=%d: %s",
+                    iteration, exc,
+                )
             await self._persist_iteration(result, iteration)
             # Errores de configuración/credenciales NO se resuelven reintentando.
             # Propagar para que el loop aborte con stop_reason=ERROR en vez de

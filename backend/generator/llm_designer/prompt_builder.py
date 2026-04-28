@@ -580,9 +580,16 @@ class PromptBuilder:
         # tuvo PF<1 antes, decirle el resultado para que entienda por qué
         # cambiar.
         if required_fingerprints:
+            # Threshold >= 1 (consistente con blacklists). Las fingerprints se
+            # populan DESPUÉS del backtest, así que cuando iter N+1 lee, las
+            # fingerprints solo contienen iter previas (1 o más). Si len>=1
+            # significa "esta fp ya se probó al menos 1 vez antes". Bug
+            # detectado run llm_c3fc46b6c9f3: con >=2, iter 7 (segunda con
+            # imbalance_stacked_sell_5m tras iter 4) NO recibió aviso —
+            # solo iter 8 lo recibió cuando ya iban 2 iter perdidas.
             duplicates = [
                 (fp, runs) for fp, runs in required_fingerprints.items()
-                if len(runs) >= 2  # ya hay 2+ iter con misma fingerprint
+                if len(runs) >= 1
             ]
             if duplicates:
                 dup_lines = []

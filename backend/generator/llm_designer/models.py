@@ -160,6 +160,13 @@ class IterationResult:
     Útil para auditoría posterior — ver exactamente qué le dijimos al modelo.
     Se persiste en `raw_yaml` de la DB junto con llm_reasoning. Vacío en iter 1."""
 
+    transient_provider_error: bool = False
+    """True si la iter falló por un error transitorio del provider HTTP (5xx,
+    timeout, connection reset). NO debe contar contra max_failures porque NO
+    es una falla del LLM ni del YAML — es un problema de red/servidor que
+    típicamente se resuelve solo. Bug detectado run llm_c3fc46b6c9f3 iter 8:
+    Cloudflare devolvió 503 y consumimos 1 iter del budget."""
+
     def is_pass(self) -> bool:
         return self.outcome == IterationOutcome.PASS
 
