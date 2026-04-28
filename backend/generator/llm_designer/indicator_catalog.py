@@ -301,7 +301,7 @@ def _build_general_from_metadata(
 
 def serialize_catalog_for_prompt(
     catalog: dict[str, list[dict]],
-    max_per_module: int = 120,
+    max_per_module: int = 250,
     semantic_lookup: "dict[str, dict] | None" = None,
 ) -> str:
     """Serializa el catálogo filtrado en texto legible para el LLM.

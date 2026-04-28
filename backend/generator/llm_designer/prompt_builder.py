@@ -912,11 +912,14 @@ class PromptBuilder:
             return ""
 
         # Construir set de nombres permitidos REFLEJANDO la truncación del serializador.
-        # serialize_catalog_for_prompt trunca a max_per_module=120 por módulo; si armamos
+        # serialize_catalog_for_prompt trunca a max_per_module=250 por módulo; si armamos
         # ejemplos desde el catálogo completo podemos elegir nombres que nunca aparecerán
         # en el texto que ve el LLM, rompiendo la garantía de consistencia interna.
         # Debe mantenerse alineado con el default de serialize_catalog_for_prompt.
-        MAX_PER_MODULE = 120
+        # Subido de 120→250 tras detectar en run llm_2722b6745519 que arquetipos como
+        # breakout_confirmation con 215 orderflow se truncaban a 120 (perdían 95
+        # indicadores válidos del subset YA filtrado por arquetipo).
+        MAX_PER_MODULE = 250
         allowed_names: set[str] = set()
         for entries in filtered_catalog.values():
             for e in entries[:MAX_PER_MODULE]:
@@ -1079,16 +1082,19 @@ class PromptBuilder:
                 "`imbalance_stacked_*`, `sweep_*`, `absorption_*`, `*_breakout`) "
                 "como required. Estos disparan ~0.5% de las barras: por eso casi "
                 "no abrís trades. **Cómo arreglar SIN ir al extremo opuesto:**\n"
-                "    (a) **Reemplazá el trigger raro por un `role=filter`**. Ejemplos "
-                "concretos del catálogo (todos disparan ~5-20% de las barras):\n"
-                "        - direccionales: `delta_dominance_5m`, `cvd_direction_5m`, "
-                "`delta_strength_5m`\n"
-                "        - posicionamiento: `oi_change_4h_pct`, `oi_change_1h_pct`, "
-                "`net_ls_ratio`\n"
-                "        - estructura: `price_above_vwap_session`, `volume_5m_regime`, "
-                "`volume_15m_regime`\n"
-                "        - momentum gradual (role=either): `delta_accum_24bars_5m`, "
-                "`delta_accum_24bars_15m`\n"
+                "    (a) **Reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
+                "cada categoría, NO mezcles dos de la misma family — eso dispara R02). "
+                "Ejemplos concretos del catálogo (~5-20% fire rate):\n"
+                "        - direccionales (orderflow_momentum, ELEGÍ UNO): "
+                "`delta_dominance_5m` O `cvd_direction_5m` O `delta_strength_5m`\n"
+                "        - posicionamiento (positioning, ELEGÍ UNO): "
+                "`oi_change_4h_pct` O `oi_change_1h_pct` O `net_ls_ratio`\n"
+                "        - estructura/régimen (UNO de cada uno): `price_above_vwap_session`, "
+                "`volume_5m_regime`\n"
+                "        - momentum gradual (role=either, UNO): "
+                "`delta_accum_24bars_5m` O `delta_accum_24bars_15m`\n"
+                "    Combinación válida en required: 1 direccional + 1 estructura/régimen "
+                "(distinta family). Más se vuelve redundante.\n"
                 "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
                 "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
