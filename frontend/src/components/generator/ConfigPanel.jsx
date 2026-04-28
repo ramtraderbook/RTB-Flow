@@ -253,9 +253,30 @@ function validateYaml(content) {
   if (!content.trim()) return ['El YAML no puede estar vacio']
   if (!content.includes('name:')) errors.push('Falta campo: name')
   if (!content.includes('direction:')) errors.push('Falta campo: direction')
-  if (!content.includes('entry_conditions:')) errors.push('Falta campo: entry_conditions')
+
+  // Schema-aware: acepta el formato nuevo (v2.0, usado por LLM Generator)
+  // y el formato legacy (entry_conditions + take_profit top-level).
+  // Backend strategy_loader.py:70-75 ya acepta ambos via backward compat.
+  // Bug fix: antes el validator solo chequeaba el legacy, lo que rechazaba
+  // los YAMLs producidos por el LLM Generator (v2.0).
+  const hasV2Conditions = content.includes('required_conditions:')
+  const hasLegacyConditions = content.includes('entry_conditions:')
+  if (!hasV2Conditions && !hasLegacyConditions) {
+    errors.push('Falta campo: required_conditions (o entry_conditions en formato legacy)')
+  }
+
+  // stop_loss: en v2.0 va dentro de exit_config; en legacy va top-level.
+  // En ambos casos la palabra "stop_loss:" aparece en el YAML.
   if (!content.includes('stop_loss:')) errors.push('Falta campo: stop_loss')
-  if (!content.includes('take_profit:')) errors.push('Falta campo: take_profit')
+
+  // take_profit: en v2.0 se usa tp1_rr dentro de exit_config (no take_profit
+  // top-level). En legacy se usa take_profit:. Aceptamos cualquiera.
+  const hasV2TP = content.includes('tp1_rr:') || content.includes('tp1_close_pct:')
+  const hasLegacyTP = content.includes('take_profit:')
+  if (!hasV2TP && !hasLegacyTP) {
+    errors.push('Falta campo: tp1_rr (en exit_config) o take_profit (legacy)')
+  }
+
   const lines = content.split('\n').filter((l) => l.trim() && !l.startsWith('#'))
   if (lines.length < 5) errors.push('YAML muy corto — parece incompleto')
   return errors
