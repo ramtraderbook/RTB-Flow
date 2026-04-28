@@ -408,7 +408,14 @@ class FootprintCalculator:
         period_start_ms = int(period_start)
 
         if bar is None:
-            logger.warning("close_period sin barra activa [%s] start=%d", timeframe, period_start_ms)
+            # En backtest fast (klines 1m sin aggTrades reales), el footprint
+            # nunca tiene barra activa porque no se procesan trades tick-a-tick.
+            # Esto es esperado en fast — bajamos a DEBUG para no spamear ~80K
+            # líneas por backtest de 190d (5m + 15m + 1h + 4h cierres).
+            # En live/precise/full sí indica un bug real, pero el flujo de datos
+            # garantiza que siempre haya barra activa, así que el ruido en log
+            # ya no aporta señal útil — se mantiene en DEBUG por si hace falta.
+            logger.debug("close_period sin barra activa [%s] start=%d", timeframe, period_start_ms)
             return {}
 
         if bar.period_start_ms != period_start_ms:
