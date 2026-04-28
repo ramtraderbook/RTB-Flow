@@ -516,6 +516,11 @@ class PromptBuilder:
                 "es INVÁLIDO). Si querés varios valores, agregá UNA condition por valor con `==` "
                 "y movelas a optional_conditions con min_required=1.\n"
                 "- Campos obligatorios: name, direction, required_conditions, exit_config.\n"
+                "- `name:` de la estrategia debe respetar `^[A-Za-z0-9_\\-]+$`: SOLO letras, "
+                "números, guion bajo y guion. NUNCA espacios, puntos, dos puntos ni "
+                "caracteres especiales. ❌ MAL: `short_delta_dom volume regime`. "
+                "✅ BIEN: `short_delta_dom_volume_regime`. NO confundas el `name:` (id de la "
+                "estrategia, libre) con el `indicator:` (nombre del catálogo, exacto).\n"
                 f"- direction DEBE ser exactamente `{effective_direction}` — NUNCA uses `BOTH`.\n"
                 "- NO incluyas position_size."
             )
