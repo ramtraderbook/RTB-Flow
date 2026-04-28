@@ -334,6 +334,22 @@ async def _run_in_background(config, run_id: str) -> None:
     try:
         result = await engine.run(config)
 
+        # Bug fix: engine.run() genera internamente su propio run_id como
+        # f"gen_{int(time.time())}", ignorando el run_id que el caller le pasa
+        # (ej: 'gen_manual_*' del endpoint /run-manual). Eso causaba que el
+        # frontend hiciera polling con el id que recibió del POST y nunca
+        # encontrara el run en estado terminal — UI mostraba "Sin trades —
+        # revisa el YAML y el rango de fechas" aunque el backtest hubiera
+        # producido 1780 trades correctos. Fix: sobrescribir result.run_id
+        # con el anticipated antes de persistir/broadcast para que el id
+        # que devolvimos al frontend sea el mismo que el que persiste.
+        if result.run_id != run_id:
+            logger.info(
+                "Reasignando result.run_id de '%s' a '%s' (anticipated del endpoint)",
+                result.run_id, run_id,
+            )
+            result.run_id = run_id
+
         # Persistir en DB
         if storage:
             try:

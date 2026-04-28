@@ -215,6 +215,13 @@ export const useGeneratorStore = create((set, get) => ({
   },
 
   runManual: async (config) => {
+    // Bug fix: el backend /run-manual ejecuta el backtest en BACKGROUND
+    // (correcto, modo precise con 190d puede tardar 10+ min) y devuelve
+    // inmediatamente {run_id, status: 'started'} SIN data.result.
+    // El handler anterior esperaba data.result sincrono y mostraba
+    // "Sin trades — revisa el YAML y el rango de fechas" cuando el
+    // backtest aun ni habia comenzado. El polling externo de status
+    // (handleProgress) ya carga el resultado cuando termina via loadRun().
     set({ loading: true, error: null, results: [], allResults: [], status: 'backtesting', expandedId: null })
     try {
       const res = await fetch(`${API}/run-manual`, {
@@ -224,20 +231,15 @@ export const useGeneratorStore = create((set, get) => ({
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      const result = data.result ? [{ ...data.result, id: 1 }] : []
+      // Mismo patron que startRun: solo setear runId y dejar que el
+      // polling de status (via WebSocket / handleProgress) cargue los
+      // resultados cuando el run llegue a 'completed'.
       set({
-        results: result,
-        allResults: result,
-        status: data.status || 'completed',
         runId: data.run_id,
+        runType: 'manual',
+        status: data.status || 'started',
       })
-      if (result.length > 0) {
-        const pf = result[0].profit_factor?.toFixed(2) ?? '—'
-        const wr = result[0].win_rate?.toFixed(1) ?? '—'
-        get().showToast(`Backtest manual OK — PF ${pf} | WR ${wr}%`, 'success')
-      } else {
-        get().showToast('Sin trades — revisa el YAML y el rango de fechas', 'error')
-      }
+      get().showToast('Backtest manual iniciado — espera resultados...', 'info')
     } catch (err) {
       set({ error: err.message, status: 'error' })
       get().showToast(err.message, 'error')
