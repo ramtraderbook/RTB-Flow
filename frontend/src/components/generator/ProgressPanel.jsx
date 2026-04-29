@@ -63,6 +63,7 @@ const S = {
 }
 
 const STATUS_COLOR = {
+  started: '#93c5fd',
   generating: '#93c5fd',
   backtesting: '#a78bfa',
   paused: '#fbbf24',
@@ -73,6 +74,7 @@ const STATUS_COLOR = {
 }
 
 const STATUS_BG = {
+  started: '#1e3a5f',
   generating: '#1e3a5f',
   backtesting: '#1e1b4b',
   paused: '#431407',
@@ -83,6 +85,7 @@ const STATUS_BG = {
 }
 
 const STATUS_LABEL = {
+  started: 'INICIANDO',
   generating: 'GENERANDO',
   backtesting: 'BACKTESTING',
   paused: 'PAUSADO',
@@ -91,6 +94,11 @@ const STATUS_LABEL = {
   error: 'ERROR',
   idle: 'IDLE',
 }
+
+// Estados activos donde el backend está trabajando: muestran animación
+// indeterminada cuando aún no hay total/tested definido (caso manual:
+// el backend tarda minutos cargando aggTrades antes de empezar a iterar).
+const ACTIVE_STATES = new Set(['started', 'generating', 'backtesting'])
 
 function fmtSeconds(s) {
   if (!s || s <= 0) return '—'
@@ -134,12 +142,35 @@ export default function ProgressPanel() {
         <div style={S.statusBadge(status)}>{STATUS_LABEL[status] || status.toUpperCase()}</div>
       </div>
 
-      {/* Progress bar */}
-      <div style={S.progressBar}>
-        <div style={S.progressFill(pct, status)} />
-      </div>
+      {/* Progress bar — indeterminada (animada) cuando estado activo y total=0,
+          determinada cuando ya conocemos total. Caso típico del manual: el
+          backend tarda minutos cargando aggTrades antes de empezar a iterar
+          y total se queda en 0 ese tiempo — la animación informa que NO está
+          colgado, está procesando. */}
+      {ACTIVE_STATES.has(status) && total === 0 ? (
+        <div style={{ ...S.progressBar, position: 'relative', overflow: 'hidden' }}>
+          <div style={{
+            position: 'absolute',
+            top: 0, left: 0, height: '100%', width: '40%',
+            background: 'linear-gradient(90deg, transparent 0%, #3b82f6 50%, transparent 100%)',
+            animation: 'rtb-prog-slide 1.6s linear infinite',
+            borderRadius: 4,
+          }} />
+          <style>{`@keyframes rtb-prog-slide{0%{transform:translateX(-100%);}100%{transform:translateX(350%);}}`}</style>
+        </div>
+      ) : (
+        <div style={S.progressBar}>
+          <div style={S.progressFill(pct, status)} />
+        </div>
+      )}
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 10, color: '#6b7280' }}>
-        <span>{pct}%</span>
+        <span>
+          {ACTIVE_STATES.has(status) && total === 0
+            ? (status === 'started' ? 'Cargando datos del backtest...'
+               : status === 'backtesting' ? 'Backtesteando...'
+               : 'Generando...')
+            : `${pct}%`}
+        </span>
         <span>{tested}/{total} {runType === 'llm' ? 'iteraciones' : 'estrategias'}</span>
         {(status === 'generating' || status === 'backtesting') && remaining > 0 && (
           <span>~{fmtSeconds(remaining)} restantes</span>
