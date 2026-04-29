@@ -1,7 +1,14 @@
 # LLM Generator v2 — Rediseño Semántico
 
-> **Estado:** Documento de diseño. Describe cómo FUNCIONARÁ el generator después del rediseño.
-> **Doc relacionado:** [`LLM_GENERATOR.md`](LLM_GENERATOR.md) describe la versión actual (v1).
+> **Estado:** ARCHIVO HISTÓRICO / DISEÑO ORIGINAL.
+> Este documento describe la propuesta que dio origen al pipeline semántico v2. Gran parte ya fue
+> implementada y evolucionó. **No usar como guía operativa actual.**
+>
+> **Fuente de verdad actual:** [`../LLM_GENERATOR.md`](../LLM_GENERATOR.md)
+>
+> **Uso recomendado:** consultar este archivo solo para entender el razonamiento de diseño detrás de
+> arquetipos, catálogo semántico y validación RA01/R01-R08.
+>
 > **Fecha de diseño:** 2026-04
 
 ---

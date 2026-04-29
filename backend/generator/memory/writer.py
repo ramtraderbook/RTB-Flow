@@ -1,9 +1,11 @@
-"""MemoryWriter — escribe entradas validadas al archivo de memoria.
+"""MemoryWriter — escribe entradas validadas y near-misses al archivo de memoria.
 
-Reglas (memoria Nivel 1):
+Reglas (memoria Nivel 1 + Nivel 2):
   1. Append-only. Nunca update, nunca delete.
-  2. Solo se llama cuando una iteración pasó fitness gates.
-  3. Cada entrada debe tener TODOS los campos requeridos.
+  2. Winners: solo cuando una iteración pasó fitness gates.
+  3. Near-misses: cuando falló fitness pero hay señal útil (fitness_score > 0,
+     falla de un solo criterio, o métricas razonables). NO se guardan fallos
+     de parseo/validación semántica. NO son ejemplos copiables para el LLM.
   4. El LLM nunca llama a este módulo. Solo el orquestador (iterator).
 """
 from __future__ import annotations
@@ -50,6 +52,64 @@ class MemoryEntry:
     full_yaml: str                   # YAML completo para reproducir
 
     # Optional
+    tags: list[str] = field(default_factory=list)
+    archetype: str | None = None
+    """Arquetipo activo cuando la estrategia ganó (para filtrado en memoria).
+
+    None = entrada legacy de antes de que se trackeara este campo.
+    """
+
+    # Campos específicos de near-misses (solo presentes en NearMissEntry)
+    outcome: str | None = None
+    """Outcome de la iteración: 'FAIL_FITNESS', 'FAIL_FIRERATE', etc."""
+
+    failures: list[str] | None = None
+    """Lista de razones de fallo (fitness gates que no pasó, etc.)."""
+
+    rejection_layer: str | None = None
+    """Capa donde fue rechazado: 'fitness', 'validation', 'firerate', etc."""
+
+    fitness_score: float | None = None
+    """Score de fitness parcial (puede ser > 0 aunque no pase todos los gates)."""
+
+    backtest_mode: str | None = None
+    """Modo de backtest: 'fast' | 'precise' | 'full'."""
+
+
+@dataclass
+class NearMissEntry:
+    """Una entrada de near-miss = iteración que falló fitness pero tiene señal útil.
+
+    No debe usarse como ejemplo copiable. Solo para análisis de patrones de fallo.
+    El LLM solo verá lecciones AGREGADAS derivadas de near-misses, nunca el YAML completo.
+    """
+
+    # Identidad
+    id: str
+    strategy_name: str
+    direction: str
+
+    # Patrón
+    pattern: str
+    primary_trigger: str
+
+    # Resultado
+    outcome: str              # valor de IterationOutcome
+    failures: list[str]       # fitness gates que fallaron, validaciones, etc.
+    rejection_layer: str      # 'fitness' | 'validation' | 'firerate' | 'semantic'
+    fitness_score: float      # score parcial (puede ser 0 si no llegó a backtest)
+
+    # Métricas parciales (pueden estar vacías si el backtest no corrió)
+    metrics: dict[str, Any]
+
+    # Geometría (para análisis de exits)
+    geometry: dict[str, Any]
+
+    # Metadatos
+    saved_at: str             # ISO 8601 UTC
+    run_id: str
+    backtest_mode: str
+    archetype: str | None = None
     tags: list[str] = field(default_factory=list)
 
 
@@ -154,6 +214,64 @@ class MemoryWriter:
             )
         # En Windows os.replace es atómico
         os.replace(tmp_path, self.memory_path)
+
+
+_DEFAULT_NEARMISS_PATH = (
+    Path(__file__).resolve().parent / "near_misses.yaml"
+)
+
+
+class NearMissWriter:
+    """Escritor append-only del archivo de near-misses.
+
+    Solo escribe iteraciones que fallaron fitness pero tienen señal útil.
+    Las entradas NO incluyen full_yaml para evitar que el LLM las copie.
+    Solo se usan para análisis estadístico por MemoryAnalyzer.
+    """
+
+    def __init__(self, nearmiss_path: Path | str | None = None) -> None:
+        self.nearmiss_path = Path(nearmiss_path) if nearmiss_path else _DEFAULT_NEARMISS_PATH
+        self.nearmiss_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def append(self, entry: "NearMissEntry") -> None:
+        """Apenddea la entrada near-miss al archivo.
+
+        Silencia errores para no interrumpir el loop principal.
+        """
+        if not entry.id or not entry.strategy_name:
+            return  # entrada inválida — silenciar
+
+        data = self._load_or_init()
+        entry_dict = asdict(entry)
+        data["entries"].append(entry_dict)
+        data["last_updated"] = datetime.now(timezone.utc).isoformat()
+        self._write_atomic(data)
+
+        logger.debug(
+            "[NearMissWriter] Appended near-miss id=%s outcome=%s fitness=%.4f",
+            entry.id, entry.outcome, entry.fitness_score or 0.0,
+        )
+
+    def _load_or_init(self) -> dict:
+        if not self.nearmiss_path.exists():
+            return {"version": 1, "entries": [], "last_updated": None}
+        try:
+            with open(self.nearmiss_path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            if not isinstance(data, dict) or "entries" not in data:
+                return {"version": 1, "entries": [], "last_updated": None}
+            if not isinstance(data["entries"], list):
+                data["entries"] = []
+            return data
+        except Exception as exc:
+            logger.error("[NearMissWriter] Error leyendo %s: %s", self.nearmiss_path, exc)
+            return {"version": 1, "entries": [], "last_updated": None}
+
+    def _write_atomic(self, data: dict) -> None:
+        tmp_path = self.nearmiss_path.with_suffix(self.nearmiss_path.suffix + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+        os.replace(tmp_path, self.nearmiss_path)
 
 
 def derive_pattern(yaml_dict: dict) -> str:

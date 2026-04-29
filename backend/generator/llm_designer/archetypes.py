@@ -417,9 +417,11 @@ _ARCHETYPE_BREAKOUT_CONFIRMATION = StrategyArchetype(
          "description": "Sweep alcista confirma rotura (LONG)"},
     ],
     example_optional_indicators=[
+        # Nota: operator "in" NO está soportado. Para varios valores, agregar UNA
+        # condition por valor con operator "==" en optional_conditions (min_required=1).
         {"module": "general", "indicator": "volume_5m_regime",
-         "operator": "in", "value": ["HIGH", "EXPLOSIVE"],
-         "description": "Volumen alto o explosivo en la rotura"},
+         "operator": "==", "value": "HIGH",
+         "description": "Volumen alto en la rotura (alternativa: agregar segunda condition con EXPLOSIVE)"},
         {"module": "orderflow", "indicator": "delta_accum_24bars_5m",
          "operator": ">", "value": 0,
          "description": "Delta acum confirma compras agresivas"},

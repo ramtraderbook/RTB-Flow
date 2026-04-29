@@ -51,14 +51,23 @@ class MemoryReader:
         top_n: int = 5,
         min_pf: float = 1.0,
         min_trades: int = 20,
+        archetype: str | None = None,
+        dedupe: bool = True,
     ) -> list[dict]:
         """Retorna las top-N entradas ordenadas por PF descendente.
 
         Args:
-            direction: Filtra por LONG | SHORT | None (sin filtro).
-            top_n:     Máximo de entradas a retornar.
-            min_pf:    Filtra entradas con pf < min_pf.
+            direction:  Filtra por LONG | SHORT | None (sin filtro).
+            top_n:      Máximo de entradas a retornar.
+            min_pf:     Filtra entradas con pf < min_pf.
             min_trades: Filtra entradas con total_trades < min_trades.
+            archetype:  Filtra por arquetipo activo cuando la estrategia ganó.
+                        None = sin filtro de arquetipo. Las entradas legacy sin
+                        campo `archetype` se incluyen como fallback (no rompen
+                        memorias antiguas).
+            dedupe:     Si True, dedupe por (primary_trigger, pattern) preservando
+                        la entrada con mayor PF. Garantiza diversidad en los ejemplos
+                        inyectados al prompt — evita 5 winners casi idénticos.
         """
         entries = self.all_entries()
 
@@ -69,6 +78,11 @@ class MemoryReader:
                 continue
             if direction and e.get("direction") != direction:
                 continue
+            if archetype:
+                _e_arch = e.get("archetype")
+                # Entradas legacy sin archetype se incluyen como fallback.
+                if _e_arch is not None and _e_arch != archetype:
+                    continue
             val = e.get("validation") or {}
             if val.get("pf", 0.0) < min_pf:
                 continue
@@ -78,6 +92,19 @@ class MemoryReader:
 
         # Ordenar por pf descendente
         filtered.sort(key=lambda e: (e.get("validation") or {}).get("pf", 0.0), reverse=True)
+
+        # Dedupe por (primary_trigger, pattern) preservando mayor PF.
+        # Como ya está ordenado por PF desc, el primero que vemos por clave es el mejor.
+        if dedupe:
+            seen: set[tuple[str, str]] = set()
+            deduped: list[dict] = []
+            for e in filtered:
+                key = (str(e.get("primary_trigger", "")), str(e.get("pattern", "")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                deduped.append(e)
+            filtered = deduped
 
         return filtered[:top_n]
 

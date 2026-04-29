@@ -3,8 +3,10 @@
 Sistema de generación autónoma de estrategias de trading usando LLMs. El LLM Designer es el tercer
 modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML directo).
 
-> **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos).
-> Doc de diseño original: [`LLM_GENERATOR_V2_SEMANTIC.md`](LLM_GENERATOR_V2_SEMANTIC.md)
+> **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos, subprocess,
+> validación anti fire-rate/anti-overfitting y controles avanzados de exits).
+> Docs históricos / ADR: [`ADR/LLM_GENERATOR_V2_SEMANTIC.md`](ADR/LLM_GENERATOR_V2_SEMANTIC.md),
+> [`ADR/LLM_GENERATOR_REPAIR_PLAN.md`](ADR/LLM_GENERATOR_REPAIR_PLAN.md)
 
 ---
 
@@ -29,6 +31,7 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 │            ├── ResponseParser (extrae YAML + reasoning)             │
 │            ├── ContextManager (historial multi-turno)               │
 │            ├── Validator chain (sintáctico → semántico → RA01)      │
+│            ├── Fire-rate / anti-overfitting guard                   │
 │            ├── BacktestReplay (modo fast / precise / full)          │
 │            ├── FitnessEvaluator (filtros configurables)             │
 │            └── GeneratorStorage (persiste cada iteración en SQLite) │
@@ -67,6 +70,20 @@ para elegir libremente. En cambio:
 | `breakout_confirmation` | Rotura confirmada de máximo/mínimo de período | `price_level` + `orderflow_event` |
 | `positioning_squeeze_continuation` | Squeeze de posiciones (trapped + OI) | `positioning` + `orderflow_reversal` |
 
+### Selección de arquetipos desde la UI (`enabled_archetypes`)
+
+Por default el round-robin rota entre los 4 arquetipos canónicos. El campo
+`LLMRunConfig.enabled_archetypes` permite restringir el pool desde la UI mediante el bloque
+"ARQUETIPOS HABILITADOS" en `ConfigPanel.jsx` (chips naranja `#fb923c`):
+
+- `None` o `[]` → todos los arquetipos canónicos (default).
+- Lista no vacía → round-robin restringido a ese subset.
+- Si `archetype` (single-fix legacy) está seteado, este campo se ignora.
+
+Si todos los arquetipos del subset son inválidos, fallback con WARNING a la lista completa para no
+bloquear el run. La filtración por viabilidad de catálogo (`_compute_viable_archetypes`) se aplica
+encima del subset.
+
 ---
 
 ## Loop Autónomo — `StrategyIterator`
@@ -85,12 +102,39 @@ Por cada iteración:
     validate_strategy_dict(yaml_dict)                      → solo estructura (último fallback)
 7b. _run_semantic_validation_with_retry(yaml_dict, archetype) → R01-R08 + RA01 (máx 2 reintentos)
     └── Si reintento exitoso: re-valida sintácticamente antes de aceptar
+7c. _detect_fire_rate_antipatterns(yaml_dict)   → rechaza setups de alta frecuencia/sin ancla causal
 8.  _apply_position_size_override(yaml_dict)    → inyecta sizing desde run_config
 9.  BacktestReplay.run(bt_config)               → metrics, equity_curve, trades
 10. FitnessEvaluator.evaluate(...)              → fitness_score, passed, failures
 11. GeneratorStorage.save_llm_iteration(...)    → persiste en SQLite
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
+
+### Guard anti fire-rate / anti-overfitting
+
+`StrategyIterator._detect_fire_rate_antipatterns()` corre **después** de la validación semántica y
+**antes** del backtest. Su objetivo no es optimizar para una ventana histórica concreta, sino bloquear
+tesis estructuralmente débiles que suelen sobre-operar ruido y no generalizan.
+
+Principio clave: el backtest es una muestra para descartar basura, **no un objetivo para memorizar**.
+Por eso el guard evita micro-ajustes tipo `70 → 72` y fuerza tesis causales.
+
+Bloquea, entre otros casos:
+
+- Indicadores direccionales continuos (`delta_*`, `cvd_change_*`, `cvd_direction_*`,
+  `delta_accum_24bars_*`) combinados solo con volumen/actividad laxa.
+- `volume_*_regime != DEAD`, porque casi no filtra.
+- Pares tipo flujo continuo + `volume_*_regime == HIGH` sin una ancla causal.
+- Mono-triggers de eventos (`absorption_*`, `oi_longs_exiting_5m`, etc.) si no tienen al menos una
+  optional obligatoria con ancla selectiva.
+
+Anclas causales aceptables:
+
+- OI: `oi_change_1h_pct`, `oi_change_4h_pct`, `oi_trend_1h`, `oi_trend_4h`.
+- Estructura/VWAP/niveles: VWAP position/taps, previous high/low taps/breakouts.
+- Participación realmente selectiva: `volume_*_percentile >= 85` o `volume_*_regime == EXPLOSIVE`.
+
+Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"` y no consume backtest.
 
 ### Criterios de parada (verificados ANTES de cada iteración)
 
@@ -212,8 +256,8 @@ class LLMRunConfig:
     date_from: str                      # "YYYY-MM-DD"
     date_to: str                        # "YYYY-MM-DD"
     max_iterations: int = 25
-    initial_capital: float = 10000.0
-    leverage: int = 10
+    initial_capital: float = 1000.0
+    leverage: int = 1
     sizing_mode: str = "fixed_usd"      # "fixed_usd" | "pct_capital" | "convergence"
     sizing_params: dict                 # parámetros del sizing según mode
     exit_constraints: dict              # restricciones de salida (sl_range, tp1_range, etc.)
@@ -306,20 +350,28 @@ Prefijo: `/api/generator`
     "date_from": "2026-01-01",
     "date_to": "2026-03-10",
     "max_iterations": 25,
-    "initial_capital": 10000.0,
-    "leverage": 10,
+    "initial_capital": 1000.0,
+    "leverage": 1,
     "sizing_mode": "fixed_usd",
     "sizing_params": {"fixed_usd": 100},
     "exit_constraints": {
-      "sl_range": [0.3, 0.8],
-      "tp1_range": [1.0, 2.0],
-      "trailing_types": ["structure", "breakeven"]
+      "sl_range": [0.3, 1.5],
+      "tp1_range": [2.0, 3.5],
+      "tp2_range": [3.0, 5.0],
+      "tp1_close_range": [100, 100],
+      "max_hold_range": [7200, 28800],
+      "trailing_types": ["breakeven"],
+      "context_invalidation": "deny",
+      "exit_on_exhaustion": "deny"
     },
     "fitness_targets": {
-      "min_pf": 1.2,
-      "max_dd": 15.0,
-      "min_trades": 20,
-      "min_win_rate": 42.0
+      "min_pf": 1.0,
+      "max_dd": 25.0,
+      "min_trades": 10,
+      "min_win_rate": 40.0,
+      "max_consec_loss": 15,
+      "min_avg_pnl": 0.2,
+      "max_stagnation": 50
     },
     "indicator_filters": {
       "modules": ["orderflow", "general"]
@@ -483,6 +535,39 @@ python scripts/llm_generator.py results --run-id $RUN_ID
 
 ## Frontend — Componentes
 
+### Documento de operación diaria
+
+Para entender y operar el Generator LLM completo, leer este archivo primero:
+
+```txt
+docs/LLM_GENERATOR.md
+```
+
+Documentos complementarios históricos — útiles para auditoría, NO para operación diaria:
+
+```txt
+docs/ADR/LLM_GENERATOR_V2_SEMANTIC.md
+docs/ADR/LLM_GENERATOR_REPAIR_PLAN.md
+```
+
+El frontend expone el modo LLM en `GeneratorPage`, tab **LLM**. Antes de lanzar un run desde UI,
+usar el botón **APLICAR DEFAULTS** si se sospecha que el navegador conserva estado viejo.
+
+Defaults actuales recomendados para runs cortos de validación:
+
+| Campo | Default |
+|-------|---------|
+| `max_iterations` | `5` |
+| `initial_capital` | `1000` |
+| `leverage` | `1` |
+| `sizing_mode` | `fixed_usd` |
+| `fixed_usd_amount` | `100` |
+| `tp1_range` | `[2.0, 3.5]` |
+| `max_hold_range` | `[7200, 28800]` |
+| `tp1_close_range` | `[100, 100]` |
+| `context_invalidation` | `deny` |
+| `exit_on_exhaustion` | `deny` |
+
 ### `useGenerator.js` (store Zustand)
 
 Acciones para el modo LLM:
@@ -589,11 +674,66 @@ las use como ejemplos concretos del fenotipo de un winner.
   arranca cold (no lee memoria). Cuando está ON, lee `backend/generator/memory/winners.yaml`.
 - **Escritura:** SIEMPRE que una iteración resulte `passed=True`, se persiste en memoria
   (independiente del toggle). Append-only, escritura atómica (tmp + rename).
-- **Lectura:** Filtra por `direction` del run, ordena por PF descendente, cap en `memory_top_n`
+- **Lectura:** Filtra por `direction` del run, **filtra por `archetype` activo** (entries legacy
+  sin campo `archetype` se incluyen como fallback para no romper memorias antiguas), ordena por PF
+  descendente, **dedupe por `(primary_trigger, pattern)`** preservando mayor PF (garantiza
+  diversidad en los ejemplos inyectados — evita 5 winners casi idénticos), cap en `memory_top_n`
   (default 5; campo "REFERENCIAS MÁX" en el frontend). El cap mitiga *lost-in-the-middle*: los LLMs
   ignoran ejemplos después del #5–7.
 - **Esquema:** ver `backend/generator/memory/writer.py::MemoryEntry`. Campos clave: `pattern`,
-  `primary_trigger`, `geometry`, `validation` (PF, WR, total_trades, periodo, modo).
+  `primary_trigger`, `geometry`, `validation` (PF, WR, total_trades, periodo, modo), `archetype`
+  (capturado del PromptBuilder activo en la iteración ganadora).
+
+### Memoria Nivel 2 — Near-misses + Lecciones agregadas
+
+Extiende la memoria con dos componentes nuevos diseñados para promover **generalización**, no
+curve fitting:
+
+#### Near-misses (`backend/generator/memory/near_misses.yaml`)
+
+Iteraciones que fallaron fitness pero tienen señal útil (fitness_score > 0 o FAIL_FITNESS con
+backtest corrido). Se guardan automáticamente durante el loop. **No incluyen `full_yaml`** para
+evitar que el LLM copie una estrategia fallida. Solo contienen metadata de análisis:
+`outcome`, `failures`, `rejection_layer`, `fitness_score`, `metrics` parciales, `geometry`,
+`archetype`, `backtest_mode`.
+
+No se guardan: PARSE_ERROR, VALIDATE_ERROR, SKIPPED, PROVIDER_ERROR (sin señal de mercado).
+
+#### MemoryAnalyzer (`backend/generator/memory/analyzer.py`)
+
+Calcula lecciones agregadas a partir de winners + near-misses acumulados:
+
+| Sección | Qué reporta |
+|---------|-------------|
+| `archetypes` | Arquetipos con más winners robustos y PF promedio |
+| `families` | Familias de indicadores más frecuentes en winners |
+| `triggers` | Triggers con más edge medido / triggers con más fallos |
+| `exits` | Trailing enabled/disabled en winners, rango RR promedio |
+| `near_miss_patterns` | Capas de rechazo y razones de fallo más repetidas |
+| `fast_vs_precise` | Discrepancia de PF entre modos si hay suficiente evidencia |
+
+**Guardrails anti-overfit:**
+- `min_samples = 2` para reportar patrón positivo, `min_samples = 3` para patrón negativo.
+- Evidencia etiquetada: BAJA (2–4) / MEDIA (2–4) / ALTA (5+).
+- No se reportan thresholds exactos de indicadores.
+- No se cruzan near-misses con winners para producir síntesis numéricas.
+- Si hay datos insuficientes para comparar modos: dice "insuficiente_evidencia".
+
+#### Selector de modo en UI (`ConfigPanel.jsx`)
+
+El campo "MODO DE MEMORIA" reemplaza el checkbox anterior con un selector de 4 opciones:
+
+| Opción | `memory_mode` | Qué inyecta al LLM |
+|--------|--------------|---------------------|
+| Sin memoria | `off` | Nada |
+| Ganadoras | `winners` | Ejemplos de strategies validadas (Nivel 1) |
+| Aprendizajes | `lessons` | Lecciones agregadas del MemoryAnalyzer |
+| Ganadoras + aprendizajes | `both` | Lecciones + winners (máximo contexto) |
+
+"REFERENCIAS MÁX" solo aparece cuando el modo incluye winners.
+
+**Compatibilidad backward:** runs con `use_memory=True` y sin `memory_mode` se tratan como
+`winners`. Runs con `use_memory=False` y `memory_mode='off'` (default) no inyectan nada.
 
 ### Presupuesto
 

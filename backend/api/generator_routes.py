@@ -20,7 +20,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.utils.logger import get_logger
 from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
@@ -133,6 +133,19 @@ class SaveBody(BaseModel):
 
 # ── Modelos Pydantic — LLM runs ───────────────────────────────────────────────
 
+def _default_llm_exit_constraints() -> dict[str, Any]:
+    """Defaults permisivos para exploración LLM scalping/intradía."""
+    return {
+        "sl_range": [0.3, 1.5],
+        "tp1_range": [2.0, 3.5],
+        "tp2_range": [3.0, 5.0],
+        "trailing_types": ["breakeven"],
+        "max_hold_range": [7200, 28800],
+        "tp1_close_range": [100.0, 100.0],
+        "exit_on_exhaustion": "deny",
+        "context_invalidation": "deny",
+    }
+
 class LLMRunConfigBody(BaseModel):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
@@ -142,11 +155,11 @@ class LLMRunConfigBody(BaseModel):
     date_from: str = "2026-01-01"
     date_to: str = "2026-03-10"
     max_iterations: int = 25
-    initial_capital: float = 10000.0
-    leverage: int = 10
+    initial_capital: float = 1000.0
+    leverage: int = 1
     sizing_mode: str = "fixed_usd"
     sizing_params: dict = {}
-    exit_constraints: dict = {}
+    exit_constraints: dict = Field(default_factory=_default_llm_exit_constraints)
     fitness_targets: dict = {}
     indicator_filters: dict = {}
     slippage_pct: float = 0.01
@@ -156,6 +169,7 @@ class LLMRunConfigBody(BaseModel):
     source: str = "web"
     use_memory: bool = False
     memory_top_n: int = 5
+    enabled_archetypes: list[str] | None = None
 
 
 class LLMDesignerConfigBody(BaseModel):
@@ -266,6 +280,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         label=rc.label,
         use_memory=rc.use_memory,
         memory_top_n=rc.memory_top_n,
+        enabled_archetypes=list(rc.enabled_archetypes) if rc.enabled_archetypes else None,
     )
 
 

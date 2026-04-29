@@ -88,23 +88,160 @@ class PromptBuilder:
             self._semantic_lookup = None
 
         # Round-robin de arquetipos: si el run_config no especifica archetype,
-        # se rota entre los 4 arquetipos disponibles por iteración.
-        self._all_archetypes: list[str] = list_archetypes()
+        # se rota entre los arquetipos habilitados por iteración.
+        # Si run_config.enabled_archetypes está definido, se restringe la lista
+        # a ese subset; en caso contrario, todos los canónicos.
+        _all = list_archetypes()
+        _enabled = getattr(run_config, "enabled_archetypes", None)
+        if _enabled and isinstance(_enabled, list):
+            _filtered = [a for a in _all if a in _enabled]
+            if _filtered:
+                self._all_archetypes: list[str] = _filtered
+                logger.info(
+                    "[PromptBuilder] enabled_archetypes activo: %s (de %d disponibles)",
+                    _filtered, len(_all),
+                )
+            else:
+                logger.warning(
+                    "[PromptBuilder] enabled_archetypes=%s no contiene arquetipos válidos. "
+                    "Fallback a lista completa: %s", _enabled, _all,
+                )
+                self._all_archetypes = _all
+        else:
+            self._all_archetypes = _all
         self._archetype_rr_index: int = 0
         # El arquetipo de la primera iteración se fija al construir el builder
         # para que el system/first prompt sea coherente.
-        self._current_archetype: str = self._resolve_archetype_for_next()
+        # NOTA: _viable_archetypes se calcula DESPUÉS de _ensure_catalog_snapshot
+        # para que el filtro use el catálogo runtime real.
+        self._viable_archetypes: list[str] = self._all_archetypes  # fallback temporal
+        self._current_archetype: str = ""  # se fija tras calcular viables
+
+        # Anti-stall: contador de FAIL_SEMANTIC consecutivos por arquetipo.
+        # Si el mismo arquetipo acumula 3 FAIL_SEMANTIC seguidos, se fuerza
+        # rotación aunque normalmente no se rotaría. Se resetea al cambiar
+        # de arquetipo (por cualquier razón) o al recibir un outcome != FAIL_VALIDATE.
+        self._semantic_fail_streak: int = 0
+        _SEMANTIC_FAIL_ROTATE_THRESHOLD = 3
+        self._SEMANTIC_FAIL_ROTATE_THRESHOLD = _SEMANTIC_FAIL_ROTATE_THRESHOLD
 
         # Construir catálogo permitido y persistirlo en run_config para audit
         self._ensure_catalog_snapshot()
 
+        # Calcular arquetipos viables una vez que el catálogo está disponible.
+        # Excluye arquetipos cuyas required_families no tienen candidatos en el
+        # catálogo semántico filtrado (ej: positioning_squeeze_continuation cuando
+        # el run solo permite módulos general+orderflow sin familias positioning).
+        self._viable_archetypes = self._compute_viable_archetypes()
+        self._current_archetype = self._resolve_archetype_for_next()
+
+    def _compute_viable_archetypes(self) -> list[str]:
+        """Filtra la lista de arquetipos según el catálogo semántico del run.
+
+        Un arquetipo es "viable" si TODOS sus required_families (min_count >= 1)
+        tienen al menos un candidato disponible en el catálogo semántico filtrado
+        por los módulos/indicadores permitidos en este run.
+
+        Si el catálogo semántico no está disponible, retorna la lista completa
+        (comportamiento anterior, sin filtro).
+
+        Si ningún arquetipo es viable después del filtro, retorna la lista completa
+        con un WARNING (nunca crashear por falta de arquetipos).
+
+        Returns:
+            Lista de nombres de arquetipos viables para este run.
+        """
+        if not self._semantic_lookup:
+            logger.debug(
+                "[PromptBuilder] _compute_viable_archetypes: catálogo semántico no disponible "
+                "— se usan todos los arquetipos sin filtro."
+            )
+            return list(self._all_archetypes)
+
+        # Conjunto de nombres de indicadores permitidos en este run (runtime catalog)
+        allowed_names: set[str] = set()
+        for entries in self._get_allowed_catalog().values():
+            for e in entries:
+                allowed_names.add(e["name"])
+
+        # Fijo: el arquetipo forzado por run_config siempre es viable
+        fixed = getattr(self._run, "archetype", None)
+
+        viable: list[str] = []
+        excluded: list[tuple[str, str, str]] = []  # (arch, family, reason)
+
+        for arch_name in self._all_archetypes:
+            # Si el run fija un arquetipo, nunca excluirlo del viable list
+            if fixed and isinstance(fixed, str) and arch_name == fixed:
+                viable.append(arch_name)
+                continue
+
+            try:
+                from backend.generator.llm_designer.archetypes import get_archetype
+                arch = get_archetype(arch_name)
+            except KeyError:
+                viable.append(arch_name)
+                continue
+
+            is_viable = True
+            for spec in arch.required_families:
+                if spec.min_count < 1:
+                    continue  # solo recomendado, no es bloqueante
+
+                # ¿Hay al menos 1 indicador del catálogo semántico que:
+                # (a) pertenece a la family + horizon requeridos, y
+                # (b) está en el catálogo runtime de este run?
+                candidates = [
+                    ind_name
+                    for ind_name, entry in self._semantic_lookup.items()
+                    if ind_name in allowed_names
+                    and entry.get("family") == spec.family
+                    and entry.get("horizon") in spec.horizons
+                    and entry.get("role_hint") in {"filter", "either", "trigger", "context"}
+                ]
+                if not candidates:
+                    is_viable = False
+                    excluded.append((
+                        arch_name,
+                        spec.family,
+                        f"horizons={spec.horizons} — 0 candidatos en catálogo filtrado",
+                    ))
+                    break  # no hace falta seguir chequeando specs del mismo arquetipo
+
+            if is_viable:
+                viable.append(arch_name)
+
+        if excluded:
+            for arch_name, family, reason in excluded:
+                logger.info(
+                    "[PromptBuilder] Arquetipo '%s' excluido de rotación: "
+                    "required_family='%s' sin candidatos disponibles (%s). "
+                    "Módulos permitidos: %s",
+                    arch_name, family, reason,
+                    self._run.catalog_snapshot.get("allowed_modules", []),
+                )
+
+        if not viable:
+            logger.warning(
+                "[PromptBuilder] Todos los arquetipos fueron excluidos por falta de candidatos "
+                "en el catálogo filtrado. Se hace fallback a la lista completa para no bloquear el run."
+            )
+            return list(self._all_archetypes)
+
+        logger.debug(
+            "[PromptBuilder] Arquetipos viables para este run (%d/%d): %s",
+            len(viable), len(self._all_archetypes), viable,
+        )
+        return viable
+
     def _resolve_archetype_for_next(self) -> str:
-        """Selecciona el próximo arquetipo: el de run_config si está fijo, o round-robin."""
+        """Selecciona el próximo arquetipo: el de run_config si está fijo, o round-robin sobre viables."""
         fixed = getattr(self._run, "archetype", None)
         if fixed and isinstance(fixed, str) and fixed in self._all_archetypes:
             return fixed
-        # Round-robin
-        arch = self._all_archetypes[self._archetype_rr_index % len(self._all_archetypes)]
+        # Round-robin sobre la lista de arquetipos viables (filtrada por catálogo)
+        pool = self._viable_archetypes if self._viable_archetypes else self._all_archetypes
+        arch = pool[self._archetype_rr_index % len(pool)]
         self._archetype_rr_index += 1
         return arch
 
@@ -145,9 +282,40 @@ class PromptBuilder:
                                        que repitió). Distinto del anterior porque RA01
                                        missing no tiene "indicador ofensivo".
         """
-        # Avanzar arquetipo en iteraciones > 1 (la primera ya fue seleccionada en __init__)
+        # Avanzar arquetipo en iteraciones > 1 con política anti-stall:
+        # - Si el outcome anterior fue FAIL_VALIDATE (semántico), NO rotar
+        #   para que el feedback sea accionable en el mismo arquetipo.
+        # - Si el mismo arquetipo acumula N>=3 FAIL_VALIDATE consecutivos,
+        #   forzar rotación para evitar stall infinito.
+        # - En cualquier otro outcome (PASS, FAIL_FITNESS, FAIL_BACKTEST, FAIL_PARSE)
+        #   rotar normalmente: el arquetipo cumplió su ciclo.
         if iteration > 1:
-            self.advance_archetype()
+            _is_semantic_fail = (
+                last_result is not None
+                and last_result.outcome == IterationOutcome.FAIL_VALIDATE
+            )
+            if _is_semantic_fail:
+                self._semantic_fail_streak += 1
+                if self._semantic_fail_streak >= self._SEMANTIC_FAIL_ROTATE_THRESHOLD:
+                    # Anti-stall: forzar rotación tras N fallos semánticos seguidos
+                    logger.info(
+                        "[PromptBuilder] Anti-stall: %d FAIL_VALIDATE consecutivos en arquetipo "
+                        "'%s' — forzando rotación de arquetipo.",
+                        self._semantic_fail_streak, self._current_archetype,
+                    )
+                    self.advance_archetype()
+                    self._semantic_fail_streak = 0
+                else:
+                    logger.debug(
+                        "[PromptBuilder] FAIL_VALIDATE iter=%d — conservando arquetipo '%s' "
+                        "para que el feedback sea accionable (streak=%d/%d).",
+                        iteration, self._current_archetype,
+                        self._semantic_fail_streak, self._SEMANTIC_FAIL_ROTATE_THRESHOLD,
+                    )
+            else:
+                # Outcome no-semántico: rotar normalmente y resetear streak
+                self._semantic_fail_streak = 0
+                self.advance_archetype()
 
         system = self._build_system_prompt()
 
@@ -403,31 +571,88 @@ class PromptBuilder:
         return base_prompt + archetype_injection + memory_injection
 
     def _build_memory_section(self) -> str:
-        """Inyecta estrategias ganadoras de runs anteriores si use_memory=True."""
-        if not getattr(self._run, "use_memory", False):
+        """Inyecta memoria de runs anteriores según memory_mode.
+
+        memory_mode:
+            'off'     → sin inyección (o use_memory=False).
+            'winners' → sección de winners (Nivel 1).
+            'lessons' → sección de lecciones agregadas (Nivel 2).
+            'both'    → lecciones primero, luego winners.
+
+        Compatibilidad backward: use_memory=True + memory_mode='off' → 'winners'.
+        """
+        # ── Resolver modo efectivo ─────────────────────────────────────────────
+        raw_mode = str(getattr(self._run, "memory_mode", "off") or "off").lower()
+        use_mem = bool(getattr(self._run, "use_memory", False))
+
+        # Compatibilidad backward: use_memory=True sin mode → winners
+        if use_mem and raw_mode == "off":
+            raw_mode = "winners"
+        elif not use_mem and raw_mode == "off":
             return ""
-        try:
-            from backend.generator.memory import MemoryReader
-            reader = MemoryReader()
-            if not reader.is_available():
-                return ""
-            top_n = int(getattr(self._run, "memory_top_n", 5))
-            direction_filter = (
-                self._resolve_direction()
-                if self._resolve_direction() in ("LONG", "SHORT")
-                else None
-            )
-            winners = reader.recent_winners(direction=direction_filter, top_n=top_n)
-            section = reader.render_for_prompt(winners)
-            if not section:
-                return ""
-            return f"\n{section}\n"
-        except Exception as exc:
-            import logging as _log
-            _log.getLogger(__name__).warning(
-                "PromptBuilder: no se pudo inyectar memoria — %s", exc
-            )
+        # Si use_memory=False pero memory_mode está seteado explícitamente (no off),
+        # respetar memory_mode (el frontend puede enviar memory_mode sin use_memory).
+        elif not use_mem and raw_mode != "off":
+            pass  # modo explícito → proceder
+
+        if raw_mode == "off":
             return ""
+
+        want_winners = raw_mode in ("winners", "both")
+        want_lessons = raw_mode in ("lessons", "both")
+
+        direction_filter = (
+            self._resolve_direction()
+            if self._resolve_direction() in ("LONG", "SHORT")
+            else None
+        )
+        archetype_filter = self._current_archetype or None
+
+        sections: list[str] = []
+
+        # ── Lecciones (Nivel 2) ────────────────────────────────────────────────
+        if want_lessons:
+            try:
+                from backend.generator.memory import MemoryAnalyzer
+                analyzer = MemoryAnalyzer()
+                if analyzer.has_data():
+                    lessons = analyzer.compute_lessons(
+                        direction=direction_filter,
+                        archetype=archetype_filter,
+                    )
+                    rendered = analyzer.render_for_prompt(lessons)
+                    if rendered:
+                        sections.append(rendered)
+            except Exception as exc:
+                import logging as _log
+                _log.getLogger(__name__).warning(
+                    "PromptBuilder: no se pudo inyectar lecciones — %s", exc
+                )
+
+        # ── Winners (Nivel 1) ──────────────────────────────────────────────────
+        if want_winners:
+            try:
+                from backend.generator.memory import MemoryReader
+                reader = MemoryReader()
+                if reader.is_available():
+                    top_n = int(getattr(self._run, "memory_top_n", 5))
+                    winners = reader.recent_winners(
+                        direction=direction_filter,
+                        top_n=top_n,
+                        archetype=archetype_filter,
+                    )
+                    section = reader.render_for_prompt(winners)
+                    if section:
+                        sections.append(section)
+            except Exception as exc:
+                import logging as _log
+                _log.getLogger(__name__).warning(
+                    "PromptBuilder: no se pudo inyectar winners — %s", exc
+                )
+
+        if not sections:
+            return ""
+        return "\n" + "\n".join(sections) + "\n"
 
     def _build_iterate_user_prompt(
         self,
@@ -501,8 +726,12 @@ class PromptBuilder:
                 "- Error con código `R02` → hay 2+ required con la misma `(family, horizon)`. Cambiá uno a otra family u horizon.\n"
                 "- Error con código `R03` → falta required con `horizon=scalping` o `intraday`. Agregá uno.\n"
                 "- Error con código `R06` → un indicador `role=context` está en required. Movelo a optional.\n"
-                "- Error con código `RA01` → faltan familias requeridas del arquetipo. Releé "
-                "'Familias requeridas en required_conditions' del prompt y agregá indicadores que cumplan family+horizon.\n"
+                "- Error con código `RA01` → faltan familias requeridas del arquetipo. "
+                "Las familias y candidatos concretos están en la sección "
+                "'CANDIDATOS POR SLOT REQUERIDO' del prompt inicial. "
+                f"Para el arquetipo activo `{self._current_archetype}`, agregá indicadores de las familias que faltan en "
+                "`required_conditions`. Los candidatos reales están listados por slot arriba — "
+                "copia EXACTAMENTE uno de esos nombres.\n"
                 "- Error tipo 'Indicador desconocido' o 'no aparece en el catálogo' → "
                 "ese nombre NO EXISTE. Usá EXACTAMENTE un nombre de la lista ALLOWED INDICATORS. "
                 "Errores frecuentes: `price_below_vwap_session` (no existe; usá `price_above_vwap_session==false`), "
@@ -863,7 +1092,8 @@ class PromptBuilder:
                     f"(ratio {sl_count/max(tp_count,1):.1f}×). "
                     "El SL se gatilla mucho antes que el TP — está demasiado ajustado para "
                     "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` (ej: 0.4→0.7%) "
-                    "o BAJAR `tp1_rr` (ej: 2.0→1.3) para que TP1 esté más cerca que SL."
+                    "o cambiar a triggers con momentum más limpio. NO bajes `tp1_rr` por debajo "
+                    "de 2.0: acercar TP1 suele destruir el edge neto después de fees."
                 )
             elif sl_count >= 5 and tp_count == 0:
                 diagnostics.append(
@@ -877,8 +1107,11 @@ class PromptBuilder:
                 diagnostics.append(
                     f"⚠️ **TIMEOUTS**: {timeout_count}/{total_trades} "
                     f"({timeout_count/total_trades*100:.0f}%) trades salieron por max_hold. "
-                    "TP1 no se alcanza dentro de `max_hold_seconds`. Acciones: BAJAR `tp1_rr` "
-                    "(ej: 2.0→1.0–1.3) y/o SUBIR `max_hold_seconds` (scalping: 1800→3600)."
+                    "TP1 no se alcanza dentro de `max_hold_seconds`. Acciones: "
+                    "(1) SUBIR `max_hold_seconds` (probar 2×: 7200→14400 o 14400→28800); "
+                    "(2) si persiste, cambiar `required_conditions` por indicadores con más "
+                    "momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*`). "
+                    "NO bajar `tp1_rr` por debajo de 2.0 — con costos 0.13% RT el edge desaparece."
                 )
 
             # CASO 3: TP1 fire bajo aunque tenga WR alto — los triggers son válidos pero raros
@@ -890,7 +1123,9 @@ class PromptBuilder:
                         f"💡 **TP1 confiable pero raro**: {tp1_count} TP1 hits con WR {tp1_wr:.0f}%, "
                         f"pero solo {tp_count}/{total_trades} ({tp_count/total_trades*100:.0f}%) "
                         "trades llegan a TP. El edge existe — los triggers son selectivos pero el "
-                        "SL los mata antes. Bajar `tp1_rr` para asegurar más cierres en TP1."
+                        "SL los mata antes. NO bajes `tp1_rr` por debajo de 2.0; primero ajusta "
+                        "la tesis de entrada, usa triggers con más momentum direccional o amplía "
+                        "`max_hold_seconds` si el setup necesita más desarrollo."
                     )
 
             for d in diagnostics:
@@ -1010,27 +1245,104 @@ class PromptBuilder:
             return ""
 
         # ── Construir sección markdown ──
+        allowed_modules_in_run: list[str] = list(
+            self._run.indicator_filters.get("modules", ["general", "orderflow"])
+        )
+        # Detectar si hay módulos excluidos que podrían tener ejemplos del arquetipo
+        _all_possible_modules = {"general", "orderflow", "depth"}
+        _excluded_modules = _all_possible_modules - set(allowed_modules_in_run)
+
         lines: list[str] = [
-            f"## EJEMPLOS DE NOMBRES VÁLIDOS PARA ARQUETIPO {self._current_archetype}",
-            "",
-            "Estos son nombres REALES del catálogo filtrado, agrupados por familia semántica.",
-            "Úsalos como referencia de naming — cópialos exactamente como aparecen aquí:",
+            f"## CANDIDATOS POR SLOT REQUERIDO — ARQUETIPO {self._current_archetype}",
             "",
         ]
+        if _excluded_modules:
+            lines.append(
+                f"⚠️ Nota: módulos {sorted(_excluded_modules)} están EXCLUIDOS de este run "
+                f"— usa SOLO indicadores de: {sorted(allowed_modules_in_run)}.",
+            )
+            lines.append("")
 
-        # Agrupar para el output
-        current_fam = None
-        for fam, name in examples:
-            if fam != current_fam:
-                lines.append(f"**{fam}:**")
-                current_fam = fam
-            entry = self._semantic_lookup.get(name, {})
-            role = entry.get("role_hint", "")
-            horizon = entry.get("horizon", "")
-            meta = f"[{horizon}, {role}]" if horizon and role else ""
-            lines.append(f"  - `{name}` {meta}".rstrip())
+        # ── Sección de slots requeridos con candidatos concretos ──────────────
+        # Si el arquetipo tiene required_families con min_count >= 1, mostrar
+        # candidatos reales del catálogo filtrado para cada slot.
+        # Esto resuelve RA01: el LLM sabe EXACTAMENTE qué indicadores poner.
+        try:
+            from backend.generator.llm_designer.archetypes import get_archetype
+            arch = get_archetype(self._current_archetype)
+            req_specs = [s for s in arch.required_families if s.min_count >= 1]
+        except (KeyError, Exception):
+            req_specs = []
 
-        lines.append("")
+        if req_specs:
+            lines.append("### Familias OBLIGATORIAS en required_conditions (RA01)")
+            lines.append("")
+            lines.append(
+                "El arquetipo REQUIERE al menos un indicador de cada slot listado abajo "
+                "en `required_conditions`. Si falta alguno, la estrategia será rechazada con RA01."
+            )
+            lines.append("")
+
+            for spec in req_specs:
+                # Buscar candidatos reales del catálogo filtrado para este slot
+                slot_candidates: list[str] = []
+                for name in allowed_names:
+                    entry = self._semantic_lookup.get(name)
+                    if entry is None:
+                        continue
+                    if (
+                        entry.get("family") == spec.family
+                        and entry.get("horizon") in spec.horizons
+                        and entry.get("role_hint") in {"filter", "either", "trigger", "context"}
+                    ):
+                        slot_candidates.append(name)
+
+                slot_candidates.sort()
+                # Limitar a 8 candidatos para no saturar el prompt
+                shown_candidates = slot_candidates[:8]
+                horizons_str = ", ".join(spec.horizons)
+                desc_str = f" — {spec.description}" if spec.description else ""
+                lines.append(
+                    f"**Slot: family=`{spec.family}`, horizons=[{horizons_str}]**{desc_str}"
+                )
+                if shown_candidates:
+                    lines.append(
+                        f"  `required_conditions` DEBE incluir AL MENOS UNO de estos:"
+                    )
+                    for cand in shown_candidates:
+                        cand_entry = self._semantic_lookup.get(cand, {})
+                        cand_role = cand_entry.get("role_hint", "")
+                        cand_horizon = cand_entry.get("horizon", "")
+                        meta = f"[{cand_horizon}, {cand_role}]" if cand_horizon else ""
+                        lines.append(f"    - `{cand}` {meta}".rstrip())
+                    if len(slot_candidates) > 8:
+                        lines.append(f"    ... y {len(slot_candidates) - 8} más disponibles.")
+                else:
+                    lines.append(
+                        f"  ⚠️ Sin candidatos disponibles para este slot en el catálogo filtrado."
+                    )
+                lines.append("")
+
+        # ── Sección de ejemplos adicionales por familia ───────────────────────
+        if examples:
+            lines.append("### Ejemplos adicionales del catálogo (por familia)")
+            lines.append("")
+            lines.append(
+                "Nombres REALES del catálogo filtrado — cópialos exactamente:"
+            )
+            lines.append("")
+            current_fam = None
+            for fam, name in examples:
+                if fam != current_fam:
+                    lines.append(f"**{fam}:**")
+                    current_fam = fam
+                entry = self._semantic_lookup.get(name, {})
+                role = entry.get("role_hint", "")
+                horizon = entry.get("horizon", "")
+                meta = f"[{horizon}, {role}]" if horizon and role else ""
+                lines.append(f"  - `{name}` {meta}".rstrip())
+            lines.append("")
+
         lines.append("Cualquier nombre que NO esté en ALLOWED INDICATORS es inválido y será rechazado.")
         lines.append("")
 
@@ -1086,7 +1398,9 @@ class PromptBuilder:
                 "indicador con `role=trigger` (eventos puntuales tipo "
                 "`imbalance_stacked_*`, `sweep_*`, `absorption_*`, `*_breakout`) "
                 "como required. Estos disparan ~0.5% de las barras: por eso casi "
-                "no abrís trades. **Cómo arreglar SIN ir al extremo opuesto:**\n"
+                "no abrís trades. **Patrón problemático observado:**\n"
+                "    - `vwap_weekly_2sd_upper_tap == true` solo → 10 trades en 69d (0.14/día, PF 0.0)\n"
+                "**Cómo arreglar SIN ir al extremo opuesto:**\n"
                 "    (a) **Reemplazá el trigger raro por UN solo `role=filter`** (elegí UNO de "
                 "cada categoría, NO mezcles dos de la misma family — eso dispara R02). "
                 "Ejemplos concretos del catálogo (~5-20% fire rate):\n"
@@ -1095,7 +1409,7 @@ class PromptBuilder:
                 "        - posicionamiento (positioning, ELEGÍ UNO): "
                 "`oi_change_4h_pct` O `oi_change_1h_pct` O `net_ls_ratio`\n"
                 "        - estructura/régimen (UNO de cada uno): `price_above_vwap_session`, "
-                "`volume_5m_regime`\n"
+                "`volume_5m_regime == HIGH`\n"
                 "        - momentum gradual (role=either, UNO): "
                 "`delta_accum_24bars_5m` O `delta_accum_24bars_15m`\n"
                 "    Combinación válida en required: 1 direccional + 1 estructura/régimen "
@@ -1103,9 +1417,12 @@ class PromptBuilder:
                 "    (b) Si **insistís con MONO-TRIGGER raro**, las optional_conditions "
                 "DEBEN ser FILTERS LAXOS (categóricos tipo `cvd_direction == 'FALLING'`), "
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
-                "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día."
+                "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día.\n"
+                "**⚠️ Anti-patrón de 0 trades observado — NO hagas esto:**\n"
+                "    ❌ `volume_5m_regime == 'EXPLOSIVE'` + `delta_strength_5m == 'STRONG'` como required → 0 trades (ambos son eventos raros; simultáneos = casi nunca)\n"
+                "    Regla: máximo UNO raro/selectivo en required; el otro en optional."
             )
-        elif trades_per_day > 8:
+        if trades_per_day > 8:
             # CLUSTER A — demasiados trades/día. Probable context continuo en required.
             instructions.append(
                 f"- **🎯 DEMASIADOS TRADES ({trades_n} en {period_days}d ≈ "
@@ -1113,25 +1430,45 @@ class PromptBuilder:
                 "con `role=context` (continuo tipo `delta_*`, `*_direction`, "
                 "`*_percentile`, `cvd_*_direction`) en required. Estos disparan "
                 "~30-50% de las barras: por eso operás en casi cada barra. "
+                "**Patrones problemáticos PROHIBIDOS — no los repitas:**\n"
+                "    ❌ `delta_accum_24bars_5m > 0` + `volume_5m_regime != 'DEAD'` → 483 trades, PF 0.61\n"
+                "    ❌ `cvd_change_5m > 0` como única required → 649 trades, PF 0.54\n"
+                "    ❌ `cvd_change_5m < 0` como única required → 659 trades, PF 0.75\n"
+                "    ❌ `trades_5m_vol_divergence == 'WHALE'` como única required → 626 trades, PF 0.71\n"
+                "    ❌ `delta_5m > 0` ó `< 0` como única required → ~650+ trades, PF 0.30\n"
+                "    ❌ `cvd_direction_15m` + `volume_15m_regime == 'HIGH'` → sigue siendo flujo continuo + participación genérica; falta estructura/OI/VWAP\n"
+                "    ❌ `delta_accum_24bars_5m` + `volume_5m_regime == 'HIGH'` → más selectivo que != DEAD, pero todavía sin ancla causal\n"
+                "    ❌ Cualquier par de continuos solos: `cvd_change_*`, `delta_*`, `volume_* != DEAD`\n"
                 "**Cómo arreglar SIN caer a 0 trades:**\n"
-                "    (a) Subí los thresholds (en lugar de `delta_5m > 0` usá "
-                "`delta_5m > 50` o un `*_zscore > 1.5` más selectivo).\n"
-                "    (b) O agregá AL MENOS UN indicador `role=filter` (no trigger) "
-                "como segunda required. NO agregues triggers raros — caés a 0 trades. "
+                "    (a) Reemplazá `volume_*_regime != 'DEAD'` por `volume_*_regime == 'HIGH'` "
+                "o `== 'EXPLOSIVE'` — mucho más selectivo.\n"
+                "    (b) Reemplazá `cvd_change_5m > 0` / `< 0` por `cvd_direction_5m == 'RISING'` / "
+                "`'FALLING'` combinado con una segunda required de distinta family.\n"
+                "    (c) Si la tesis central es `delta_accum_24bars_5m`, paired con "
+                "`oi_trend_1h == 'rising'` o `vwap_session_position` — NO con `volume != DEAD`.\n"
+                "    (d) Si la tesis es `trades_5m_vol_divergence == 'WHALE'`, añadí como segunda "
+                "required `price_above_vwap_session == true` (LONG) o `== false` (SHORT).\n"
+                "    (e) Agregá AL MENOS UN indicador `role=filter` de distinta family "
+                "que actúe como ANCLA CAUSAL: OI change/trend, VWAP/price level/tap/breakout, "
+                "o volumen percentil >=85. NO arregles esto con micro-ajustes de threshold; "
+                "eso es curve fitting. NO triggers raros — caés a 0 trades. "
                 "Target sano: 2-8 trades/día."
             )
         elif 0.5 <= trades_per_day <= 8:
             instructions.append(
                 f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
                 f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "
-                "no la frecuencia. Refiná los filtros sin cambiar drásticamente el régimen."
+                "no la frecuencia. Refiná la tesis causal sin optimizar thresholds al período: "
+                "añadí estructura/OI/VWAP si falta contexto, o eliminá redundancia si varias "
+                "condiciones miden el mismo flujo."
             )
 
         # ── Guidance clásica por filter failure ─────────────────────────
         if "pf" in failures or "profit" in failures.union({"pf"}):
             instructions.append(
                 "- **Profit Factor bajo**: Mejorá la relación ganancia/pérdida. "
-                "Aumentá el RR ratio del TP o usá trailing para dejar correr las ganancias."
+                "NO ajustes thresholds al azar para acomodarte al período; primero revisá si "
+                "la entrada tiene una ancla causal robusta (estructura/OI/VWAP/niveles)."
             )
         if "dd" in failures or "drawdown" in failures_text:
             instructions.append(

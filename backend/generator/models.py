@@ -9,6 +9,20 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def default_llm_exit_constraints() -> dict[str, Any]:
+    """Defaults permisivos para runs LLM de scalping/intradía."""
+    return {
+        "sl_range": [0.3, 1.5],
+        "tp1_range": [2.0, 3.5],
+        "tp2_range": [3.0, 5.0],
+        "trailing_types": ["breakeven"],
+        "max_hold_range": [7200, 28800],
+        "tp1_close_range": [100.0, 100.0],
+        "exit_on_exhaustion": "deny",
+        "context_invalidation": "deny",
+    }
+
+
 @dataclass
 class CombinatorConfig:
     """Restricciones para la generación automática de estrategias."""
@@ -205,13 +219,13 @@ class LLMRunConfig:
     max_iterations: int = 25
 
     # Capital
-    initial_capital: float = 10000.0
-    leverage: int = 10
+    initial_capital: float = 1000.0
+    leverage: int = 1
     sizing_mode: str = "fixed_usd"
     sizing_params: dict[str, Any] = field(default_factory=dict)
 
     # Constraints / targets / filters
-    exit_constraints: dict[str, Any] = field(default_factory=dict)
+    exit_constraints: dict[str, Any] = field(default_factory=default_llm_exit_constraints)
     fitness_targets: dict[str, Any] = field(default_factory=dict)
     indicator_filters: dict[str, Any] = field(default_factory=dict)
 
@@ -233,14 +247,23 @@ class LLMRunConfig:
     """Razón de detención del loop (StopReason.value), persistida al completar."""
 
     archetype: str | None = None
-    """Arquetipo semántico a usar en el loop (opcional).
+    """Arquetipo semántico a usar en el loop (opcional, legacy single-fix).
 
     Si se proporciona, el prompt builder usará ese arquetipo para filtrar el catálogo
     y estructurar el prompt. Si es None, se aplica round-robin automático entre los
-    4 arquetipos canónicos del sistema.
+    arquetipos habilitados (ver ``enabled_archetypes``).
 
     Valores válidos: 'momentum_continuation', 'mean_reversion_rejection',
     'breakout_confirmation', 'positioning_squeeze_continuation'.
+    """
+
+    enabled_archetypes: list[str] | None = None
+    """Subset de arquetipos habilitados para round-robin (opcional).
+
+    - None o lista vacía → todos los arquetipos canónicos (comportamiento default).
+    - Lista no vacía → round-robin restringido a ese subset.
+
+    Si ``archetype`` está fijo, este campo se ignora.
     """
 
     use_memory: bool = False
@@ -248,10 +271,25 @@ class LLMRunConfig:
 
     Independientemente de este flag, las estrategias que pasen fitness en este run
     SIEMPRE se persisten al archivo de memoria (memory/winning_strategies.yaml).
+
+    Compatibilidad: si use_memory=True y memory_mode no está seteado, se usa 'winners'.
     """
 
     memory_top_n: int = 5
-    """Cuántas estrategias ganadoras inyectar en el prompt cuando use_memory=True."""
+    """Cuántas estrategias ganadoras inyectar en el prompt cuando memory_mode incluye winners."""
+
+    memory_mode: str = "off"
+    """Modo de memoria para inyección en prompt.
+
+    Valores:
+        'off'     — sin memoria (default cuando use_memory=False).
+        'winners' — solo estrategias ganadoras (comportamiento Nivel 1).
+        'lessons' — solo lecciones agregadas del MemoryAnalyzer (Nivel 2).
+        'both'    — lecciones primero, luego winners (máximo contexto).
+
+    Compatibilidad backward: si use_memory=True y memory_mode='off',
+    se trata como 'winners' para mantener comportamiento anterior.
+    """
 
     @property
     def timeframes(self) -> list[str]:
@@ -329,6 +367,10 @@ class LLMRunConfig:
             "maker_fee": self.maker_fee,
             "label": self.label,
             "archetype": self.archetype,
+            "enabled_archetypes": self.enabled_archetypes,
+            "use_memory": self.use_memory,
+            "memory_top_n": self.memory_top_n,
+            "memory_mode": self.memory_mode,
         }
 
     @classmethod
@@ -388,4 +430,8 @@ class LLMRunConfig:
             label=payload.get("label", ""),
             stop_reason=row.get("stop_reason") or payload.get("stop_reason"),
             archetype=_field("archetype", payload.get("archetype", None)) or None,
+            enabled_archetypes=_json_field("enabled_archetypes", payload.get("enabled_archetypes")) or None,
+            use_memory=bool(payload.get("use_memory", False)),
+            memory_top_n=int(payload.get("memory_top_n", 5) or 5),
+            memory_mode=str(payload.get("memory_mode", "off")),
         )

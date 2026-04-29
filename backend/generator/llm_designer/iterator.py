@@ -406,6 +406,15 @@ class StrategyIterator:
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
                     consecutive_failures += 1
+                    # Guardar near-miss si tiene señal útil (fitness_score > 0
+                    # o falló por un solo criterio de fitness).
+                    # NO guardar parse/validate fails (sin yaml → sin señal útil).
+                    try:
+                        self._persist_nearmiss_to_memory(iter_result)
+                    except Exception as exc:
+                        logger.debug(
+                            "[StrategyIterator] No se pudo persistir near-miss: %s", exc,
+                        )
 
                 # Bug fix: best_fitness ahora trackea el max de TODAS las iter (no solo passed).
                 # Antes solo se actualizaba si passed=True, lo que dejaba best_fitness=0 cuando
@@ -953,6 +962,30 @@ class StrategyIterator:
         if semantic_early_return:
             return result
 
+        # ── 5c. Fire-rate guard (guidance → enforcement) ─────────────────────
+        # Los runs recientes demostraron que ciertos patrones son YAML válido pero
+        # queman backtests: generan 400-700 trades con PF < 0.8 o directamente 0
+        # trades en modo fast. Rechazarlos ANTES del backtest acelera el loop y
+        # fuerza al LLM a explorar tesis menos ruidosas.
+        fire_rate_errors = self._detect_fire_rate_antipatterns(yaml_dict)
+        if fire_rate_errors:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.error_msg = "Rechazado por fire-rate guard: " + "; ".join(fire_rate_errors)
+            result.filter_failures = fire_rate_errors
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(
+                result=result,
+                iteration_number=iteration,
+                rejection_layer="fire_rate",
+                rejection_details=result.error_msg,
+                rejection_payload={"errors": fire_rate_errors},
+            )
+            logger.info(
+                "[StrategyIterator] FIRE_RATE_REJECT iter=%d strategy=%s errors=%s",
+                iteration, result.strategy_name, fire_rate_errors,
+            )
+            return result
+
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
         if _dry_run_active:
             result.outcome = IterationOutcome.SKIPPED
@@ -1222,6 +1255,183 @@ class StrategyIterator:
                 self._semantic_catalog = {}
         return self._semantic_catalog
 
+    def _detect_fire_rate_antipatterns(self, yaml_dict: dict) -> list[str]:
+        """Detecta patrones required que ya demostraron mal fire-rate/edge.
+
+        Es una guardia deliberadamente conservadora y enfocada en modo fast:
+        no intenta estimar frecuencia general, solo bloquea patrones observados
+        repetidamente como inútiles en runs recientes.
+        """
+        if str(self._run.backtest_mode).lower() != "fast":
+            return []
+
+        required = yaml_dict.get("required_conditions") or []
+        if not isinstance(required, list):
+            return []
+
+        def _norm(v: object) -> str:
+            return str(v).strip().upper()
+
+        conds: list[tuple[str, str, object]] = []
+        for cond in required:
+            if not isinstance(cond, dict):
+                continue
+            conds.append((
+                str(cond.get("indicator", "")).strip(),
+                str(cond.get("operator", "")).strip(),
+                cond.get("value"),
+            ))
+
+        if not conds:
+            return []
+
+        errors: list[str] = []
+        required_names = {name for name, _, _ in conds}
+
+        def _is_directional_continuous(name: str) -> bool:
+            """Indicadores direccionales continuos: útiles, pero no edge por sí solos."""
+            return (
+                name in {
+                    "delta_5m", "delta_15m",
+                    "cvd_change_5m", "cvd_change_15m",
+                    "cvd_direction_5m", "cvd_direction_15m",
+                    "delta_accum_24bars_5m", "delta_accum_24bars_15m",
+                }
+                or name.startswith("delta_accum_24bars_")
+            )
+
+        def _is_lax_volume_or_activity(name: str, op: str, value: object) -> bool:
+            """Filtros de actividad que confirman participación, pero no timing."""
+            v = _norm(value)
+            if name.startswith("volume_") and name.endswith("_regime"):
+                return (op == "!=" and v == "DEAD") or (op == "==" and v in {"NORMAL", "HIGH"})
+            if name.startswith("volume_") and name.endswith("_percentile"):
+                try:
+                    return op in {">", ">="} and float(value) < 85
+                except (TypeError, ValueError):
+                    return False
+            if name.startswith("trades_") and name.endswith("_percentile"):
+                try:
+                    return op in {">", ">="} and float(value) < 85
+                except (TypeError, ValueError):
+                    return False
+            return False
+
+        def _is_selective_structure_or_positioning(name: str, op: str, value: object) -> bool:
+            """Anclas que aportan contexto causal y suelen generalizar mejor que ruido 5m."""
+            v = _norm(value)
+            if name in {"oi_trend_1h", "oi_trend_4h"} and op == "==" and v in {"RISING", "FALLING"}:
+                return True
+            if name in {"oi_change_1h_pct", "oi_change_4h_pct"} and op in {">", "<", ">=", "<="}:
+                try:
+                    return abs(float(value)) >= (0.5 if name == "oi_change_1h_pct" else 1.0)
+                except (TypeError, ValueError):
+                    return False
+            if name.startswith("price_") and ("breakout" in name or name.endswith("_tap")):
+                return op == "==" and v == "TRUE"
+            if name in {"price_above_vwap_session", "price_above_vwap_weekly", "price_above_vwap_daily"}:
+                return op == "=="
+            if name.startswith("vwap_") and (name.endswith("_tap") or "2sd" in name):
+                return op == "==" and v == "TRUE"
+            if name.startswith("volume_") and name.endswith("_regime"):
+                return op == "==" and v == "EXPLOSIVE"
+            if name.startswith("volume_") and name.endswith("_percentile"):
+                try:
+                    return op in {">", ">="} and float(value) >= 85
+                except (TypeError, ValueError):
+                    return False
+            return False
+
+        high_fire_mono = {"delta_5m", "delta_15m", "cvd_change_5m", "cvd_change_15m"}
+        if len(conds) == 1:
+            name, op, value = conds[0]
+            if name in high_fire_mono and op in {">", "<", ">=", "<="}:
+                errors.append(
+                    f"{name} {op} {value} como única required genera alto fire-rate sin edge; "
+                    "usalo solo con una segunda required selectiva o movelo a optional."
+                )
+            if name == "trades_5m_vol_divergence" and _norm(value) == "WHALE":
+                errors.append(
+                    "trades_5m_vol_divergence == WHALE como única required produjo 600+ trades; "
+                    "combinalo con estructura/VWAP o movelo a optional."
+                )
+            if name in {"imbalance_stacked_buy_5m", "imbalance_stacked_sell_5m"}:
+                errors.append(
+                    f"{name} como mono-trigger produjo 0 trades en fast; usá un filter medio "
+                    "o dejalo como optional con filtros laxos."
+                )
+
+        for name, op, value in conds:
+            if name.startswith("volume_") and name.endswith("_regime") and op == "!=" and _norm(value) == "DEAD":
+                errors.append(
+                    f"{name} != DEAD casi no filtra; usar == HIGH/EXPLOSIVE o mover a optional."
+                )
+
+        directional_count = sum(1 for name, _, _ in conds if _is_directional_continuous(name))
+        lax_activity_count = sum(1 for name, op, value in conds if _is_lax_volume_or_activity(name, op, value))
+        selective_anchor_count = sum(1 for name, op, value in conds if _is_selective_structure_or_positioning(name, op, value))
+
+        if directional_count and lax_activity_count and selective_anchor_count == 0:
+            errors.append(
+                "Combinación direccional continua + volumen/actividad laxa sin ancla estructural/OI: "
+                "suele sobre-operar y no generaliza. Agregá una ancla causal selectiva "
+                "(OI change/trend, VWAP/price level/tap/breakout, volume percentile >=85) "
+                "o mové el filtro laxo a optional."
+            )
+
+        mono_required_name = conds[0][0] if len(conds) == 1 else ""
+        high_fire_triggers = {
+            "absorption_active_5m",
+            "absorption_sell_cluster_5m",
+            "absorption_buy_cluster_5m",
+            "oi_longs_exiting_5m",
+            "oi_shorts_exiting_5m",
+        }
+        if mono_required_name in high_fire_triggers:
+            optional = yaml_dict.get("optional_conditions") or {}
+            optional_conditions = optional.get("conditions") if isinstance(optional, dict) else []
+            optional_min = optional.get("min_required", 0) if isinstance(optional, dict) else 0
+            has_selective_optional = False
+            if isinstance(optional_conditions, list):
+                for cond in optional_conditions:
+                    if not isinstance(cond, dict):
+                        continue
+                    if _is_selective_structure_or_positioning(
+                        str(cond.get("indicator", "")).strip(),
+                        str(cond.get("operator", "")).strip(),
+                        cond.get("value"),
+                    ):
+                        has_selective_optional = True
+                        break
+            if optional_min < 1 or not has_selective_optional:
+                errors.append(
+                    f"{mono_required_name} como mono-trigger necesita al menos una optional obligatoria "
+                    "con ancla selectiva de estructura/OI/VWAP. Si no, opera demasiados eventos "
+                    "sin contexto y no debería generalizar fuera del backtest."
+                )
+
+        has_delta_accum_5m = any(name == "delta_accum_24bars_5m" and op in {">", "<", ">=", "<="} for name, op, _ in conds)
+        has_lax_volume = any(
+            name == "volume_5m_regime" and op == "!=" and _norm(value) == "DEAD"
+            for name, op, value in conds
+        )
+        if has_delta_accum_5m and has_lax_volume:
+            errors.append(
+                "delta_accum_24bars_5m + volume_5m_regime != DEAD produjo 483 trades/PF<1; "
+                "reemplazá volume != DEAD por == HIGH o usa un filtro de otra family."
+            )
+
+        if {"volume_5m_regime", "delta_strength_5m"}.issubset(required_names):
+            volume_explosive = any(name == "volume_5m_regime" and op == "==" and _norm(value) == "EXPLOSIVE" for name, op, value in conds)
+            delta_strong = any(name == "delta_strength_5m" and op == "==" and _norm(value) == "STRONG" for name, op, value in conds)
+            if volume_explosive and delta_strong:
+                errors.append(
+                    "volume_5m_regime == EXPLOSIVE + delta_strength_5m == STRONG produjo 0 trades; "
+                    "deja solo uno en required y mueve el otro a optional."
+                )
+
+        return errors
+
     async def _run_semantic_validation_with_retry(
         self,
         yaml_dict: dict,
@@ -1460,9 +1670,53 @@ class StrategyIterator:
                 result.strategy_name = _prev_strategy_name
                 break
 
-        # Si llegamos aquí por un break, la validación falló pero no de forma definitiva
-        # Dejamos pasar (lenient: si el LLM falla en el retry, no bloqueamos el pipeline)
-        return yaml_dict, result, False
+        # Si llegamos aquí por un break, el retry del LLM falló (parse error o provider
+        # error) y tenemos un yaml_dict que NO pasó la validación semántica. Permitir que
+        # ese YAML siga al backtest produce resultados no comparables y quema presupuesto.
+        # → Marcar FAIL_SEMANTIC y retornar early_return=True para que el caller NO
+        # proceda al backtest. El feedback de los errores semánticos ya está en el
+        # historial del LLM (se inyectó en build_semantic_retry_request), así que la
+        # próxima iteración recibirá el contexto correcto sin datos de backtest falsos.
+        rejection_details_break = "; ".join(
+            f"[{i.rule_id}] {i.message}" for i in sem_result.errors
+        )
+        result.error_msg = (
+            f"Rechazado por validación semántica (arquetipo='{archetype}'): "
+            f"retry del LLM falló (parse o provider error). "
+            f"Errores semánticos originales: {rejection_details_break}"
+        )
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.filter_failures = [str(i) for i in sem_result.errors]
+
+        # Populate blacklists igual que en el path de agotamiento de reintentos
+        for issue in sem_result.errors:
+            if issue.rule_id not in ("R01", "RA01"):
+                continue
+            for ind in (issue.offending_indicators or []):
+                if not ind:
+                    continue
+                self._validation_blacklist.setdefault(ind, []).append(iteration)
+            if issue.rule_id == "RA01" and not (issue.offending_indicators or []):
+                details = issue.details or {}
+                family_missing = details.get("required_family_missing", "")
+                if family_missing:
+                    key = (archetype, family_missing)
+                    self._archetype_slot_blacklist.setdefault(key, []).append(iteration)
+
+        await self._persist_iteration(result, iteration)
+        await self._persist_rejected(
+            result=result,
+            iteration_number=iteration,
+            rejection_layer="archetype",
+            rejection_details=rejection_details_break,
+            rejection_payload=None,
+        )
+        logger.info(
+            "[StrategyIterator] FAIL_SEMANTIC_BREAK iter=%d arquetipo='%s' "
+            "— retry LLM falló, YAML semánticamente inválido NO pasa a backtest.",
+            iteration, archetype,
+        )
+        return yaml_dict, result, True
 
     # ── Persistencia ──────────────────────────────────────────────────────────
 
@@ -1570,6 +1824,13 @@ class StrategyIterator:
             "sharpe": float(metrics.get("sharpe_ratio", 0.0)),
             "max_drawdown_pct": float(metrics.get("max_drawdown_pct", 0.0)),
         }
+        # Capturar el arquetipo activo en la iteración ganadora para
+        # permitir filtrado por arquetipo en runs futuros.
+        try:
+            _archetype = self._prompt_builder.current_archetype or None
+        except Exception:
+            _archetype = None
+
         entry = MemoryEntry(
             id=entry_id,
             strategy_name=result.strategy_name,
@@ -1582,9 +1843,99 @@ class StrategyIterator:
             run_id=self._run.run_id,
             full_yaml=result.yaml_content,
             tags=list(yaml_dict.get("tags") or []),
+            archetype=_archetype,
         )
 
         writer = MemoryWriter()
+        writer.append(entry)
+
+    def _persist_nearmiss_to_memory(self, result: "IterationResult") -> None:
+        """Guarda near-miss si tiene señal útil para análisis estadístico posterior.
+
+        Criterios para guardar:
+        - fitness_score > 0 (el backtest corrió y hubo señal).
+        - O outcome es FAIL_FITNESS (pasó parse/validate, falló gates).
+        No guardar: parse fails, validate fails, SKIPPED, transient errors.
+        No incluye full_yaml para evitar que el LLM copie near-misses.
+        """
+        from backend.generator.memory.writer import NearMissWriter, derive_pattern, derive_primary_trigger, derive_geometry
+        from backend.generator.memory.writer import NearMissEntry
+        from datetime import datetime, timezone
+
+        # Solo near-misses con señal útil
+        outcome_val = result.outcome.value if hasattr(result.outcome, "value") else str(result.outcome)
+
+        # Excluir outcomes sin señal de mercado
+        _no_signal_outcomes = {"PARSE_ERROR", "VALIDATE_ERROR", "SKIPPED", "PROVIDER_ERROR"}
+        if outcome_val in _no_signal_outcomes:
+            return
+
+        # Necesitamos al menos fitness_score > 0 o que sea un FAIL_FITNESS
+        if result.fitness_score <= 0 and outcome_val != "FAIL_FITNESS":
+            return
+
+        # Intentar parsear el YAML para extraer metadata
+        yaml_dict: dict = {}
+        if result.yaml_content:
+            try:
+                import yaml as _yaml
+                parsed = _yaml.safe_load(result.yaml_content)
+                if isinstance(parsed, dict):
+                    yaml_dict = parsed
+            except Exception:
+                pass
+
+        # Determinar rejection_layer
+        if outcome_val == "FAIL_FITNESS":
+            rejection_layer = "fitness"
+        elif outcome_val in ("FAIL_FIRERATE", "FAIL_SEMANTIC"):
+            rejection_layer = outcome_val.lower().replace("fail_", "")
+        else:
+            rejection_layer = "other"
+
+        # Extraer failures del fitness_result si disponible
+        failures: list[str] = []
+        if result.error_msg:
+            failures.append(str(result.error_msg)[:120])
+
+        metrics = result.backtest_metrics or {}
+
+        try:
+            _archetype = self._prompt_builder.current_archetype or None
+        except Exception:
+            _archetype = None
+
+        direction = str(yaml_dict.get("direction", "")).upper() or "UNKNOWN"
+        if direction not in ("LONG", "SHORT"):
+            direction = "UNKNOWN"
+
+        entry_id = f"nm_{result.strategy_name}_{self._run.run_id}_iter{result.iteration}"
+
+        entry = NearMissEntry(
+            id=entry_id,
+            strategy_name=result.strategy_name or "unknown",
+            direction=direction,
+            pattern=derive_pattern(yaml_dict) if yaml_dict else "unknown",
+            primary_trigger=derive_primary_trigger(yaml_dict) if yaml_dict else "unknown",
+            outcome=outcome_val,
+            failures=failures,
+            rejection_layer=rejection_layer,
+            fitness_score=float(result.fitness_score or 0.0),
+            metrics={
+                "pf": float(metrics.get("profit_factor", 0.0)),
+                "win_rate": float(metrics.get("win_rate", 0.0)),
+                "total_trades": int(metrics.get("total_trades", 0)),
+                "max_drawdown_pct": float(metrics.get("max_drawdown_pct", 0.0)),
+            },
+            geometry=derive_geometry(yaml_dict) if yaml_dict else {},
+            saved_at=datetime.now(timezone.utc).isoformat(),
+            run_id=self._run.run_id,
+            backtest_mode=self._run.backtest_mode,
+            archetype=_archetype,
+            tags=list(yaml_dict.get("tags") or []) if yaml_dict else [],
+        )
+
+        writer = NearMissWriter()
         writer.append(entry)
 
     async def _persist_iteration(

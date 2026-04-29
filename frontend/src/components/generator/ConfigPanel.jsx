@@ -241,10 +241,10 @@ position_size:
   # fixed_usd_amount: 100.0
 exit_config:
   trailing:
-    type: structure
-  tp1_close_pct: 50
-  max_hold_seconds: 1800
-  context_invalidation: true`
+    type: breakeven
+  tp1_close_pct: 100
+  max_hold_seconds: 14400
+  context_invalidation: false`
 
 // ── Validacion local de YAML ──────────────────────────────────────────────────
 
@@ -332,6 +332,37 @@ function LLMConfigSection() {
   const config = useGeneratorStore((s) => s.config)
   const setConfig = useGeneratorStore((s) => s.setConfig)
 
+  const exitConstraints = llm.exit_constraints || {}
+  const exitRange = (key, fallback, legacyKey = null) => {
+    const value = exitConstraints[key] ?? (legacyKey ? exitConstraints[legacyKey] : undefined)
+    return Array.isArray(value) ? value : fallback
+  }
+  const setExitConstraints = (partial) => {
+    setLLMConfig({ exit_constraints: { ...exitConstraints, ...partial } })
+  }
+  const setExitRangeValue = (key, index, rawValue, fallback, legacyKey = null) => {
+    const next = [...exitRange(key, fallback, legacyKey)]
+    next[index] = Number(rawValue)
+    setExitConstraints({ [key]: next })
+  }
+  const applyRecommendedLLMDefaults = () => {
+    setLLMConfig({
+      max_iterations: 5,
+      initial_capital: 1000,
+      leverage: 1,
+      exit_constraints: {
+        sl_range: [0.3, 1.5],
+        tp1_range: [2.0, 3.5],
+        tp2_range: [3.0, 5.0],
+        trailing_types: ['breakeven'],
+        max_hold_range: [7200, 28800],
+        tp1_close_range: [100.0, 100.0],
+        exit_on_exhaustion: 'deny',
+        context_invalidation: 'deny',
+      },
+    })
+  }
+
   // Rango de datos disponibles
   const [dataRange, setDataRange] = useState(null)
 
@@ -393,6 +424,39 @@ function LLMConfigSection() {
     } else {
       setLLMConfig({ indicator_filters: { ...llm.indicator_filters, modules: [...cur, mod] } })
     }
+  }
+
+  // Arquetipos canónicos del backend (mantener sincronizado con
+  // backend/generator/llm_designer/archetypes.py).
+  const ARCHETYPE_OPTIONS = [
+    { value: 'momentum_continuation', label: 'Momentum Continuation' },
+    { value: 'mean_reversion_rejection', label: 'Mean Reversion / Rejection' },
+    { value: 'breakout_confirmation', label: 'Breakout Confirmation' },
+    { value: 'positioning_squeeze_continuation', label: 'Positioning Squeeze' },
+  ]
+
+  const handleArchetype = (name) => {
+    const cur = Array.isArray(llm.enabled_archetypes) ? llm.enabled_archetypes : []
+    // null = todos habilitados (default).
+    if (cur.length === 0) {
+      // Si arrancamos desde "todos", al cliquear uno pasamos a "solo ese" (modo selectivo).
+      setLLMConfig({ enabled_archetypes: [name] })
+      return
+    }
+    if (cur.includes(name)) {
+      const next = cur.filter((v) => v !== name)
+      // Si se vacía la lista, volvemos a null = todos.
+      setLLMConfig({ enabled_archetypes: next.length > 0 ? next : null })
+    } else {
+      setLLMConfig({ enabled_archetypes: [...cur, name] })
+    }
+  }
+
+  const archetypeIsActive = (name) => {
+    const cur = Array.isArray(llm.enabled_archetypes) ? llm.enabled_archetypes : []
+    // null/[] = todos habilitados → todos los chips activos.
+    if (cur.length === 0) return true
+    return cur.includes(name)
   }
 
   return (
@@ -651,25 +715,57 @@ function LLMConfigSection() {
         </div>
       </div>
 
+      {/* Arquetipos habilitados */}
+      <div style={{ marginBottom: 8 }}>
+        <div style={S.label}>ARQUETIPOS HABILITADOS</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}
+          title="Restringe el round-robin a un subset de arquetipos. Si seleccionás 1, el loop genera solo ese arquetipo. Si dejás todos activos (default), rota entre los 4. Los arquetipos sin candidatos en el catálogo filtrado se excluyen automáticamente.">
+          {ARCHETYPE_OPTIONS.map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              style={S.chip(archetypeIsActive(value), '#fb923c')}
+              onClick={() => handleArchetype(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+          {Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
+            ? `Round-robin restringido a ${llm.enabled_archetypes.length} arquetipo(s).`
+            : 'Round-robin sobre todos los arquetipos canónicos (default).'}
+        </div>
+      </div>
+
       {/* Memoria de runs anteriores */}
       <div style={S.row}>
         <div style={{ ...S.col, flex: 1 }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '6px 0' }}
-            title="Si está activo, el LLM recibe en su prompt las estrategias ganadoras de runs anteriores (las que pasaron fitness gates) como referencia. NOTA: independiente de este toggle, el resultado de este run SE GUARDA SIEMPRE en memoria si pasa los fitness targets.">
-            <input
-              type="checkbox"
-              checked={!!llm.use_memory}
-              onChange={(e) => setLLMConfig({ use_memory: e.target.checked })}
-              style={{ cursor: 'pointer' }}
-            />
-            <span style={{ ...S.label, marginBottom: 0 }}>USAR MEMORIA DE RUNS ANTERIORES</span>
-          </label>
-          <div style={{ color: '#6b7280', fontSize: 10, marginLeft: 22, marginTop: -2 }}>
-            Inyecta hasta {llm.memory_top_n ?? 5} estrategias ganadoras (las mejores por PF) como referencia para el LLM.
-            El resultado de este run siempre se guarda en memoria si pasa fitness, sin importar este toggle.
+          <div style={S.label}>MODO DE MEMORIA</div>
+          <select
+            style={S.select}
+            value={llm.memory_mode ?? 'off'}
+            onChange={(e) => {
+              const mode = e.target.value
+              // Sincronizar use_memory para compatibilidad backward
+              setLLMConfig({ memory_mode: mode, use_memory: mode !== 'off' })
+            }}
+            title="Controla qué contexto histórico recibe el LLM. 'Sin memoria': no inyecta nada. 'Ganadoras': ejemplos de estrategias que pasaron fitness. 'Aprendizajes': lecciones agregadas (arquetipos, triggers, exits frecuentes). 'Ganadoras + aprendizajes': máximo contexto. El resultado de este run siempre se guarda en memoria si pasa fitness."
+          >
+            <option value="off">Sin memoria</option>
+            <option value="winners">Ganadoras</option>
+            <option value="lessons">Aprendizajes</option>
+            <option value="both">Ganadoras + aprendizajes</option>
+          </select>
+          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 3 }}>
+            {(llm.memory_mode ?? 'off') === 'off' && 'El LLM no recibe contexto de runs anteriores.'}
+            {(llm.memory_mode ?? 'off') === 'winners' && `Inyecta hasta ${llm.memory_top_n ?? 5} ganadoras (mejores por PF) como referencia.`}
+            {(llm.memory_mode ?? 'off') === 'lessons' && 'Inyecta aprendizajes agregados: arquetipos, triggers y exits con edge histórico.'}
+            {(llm.memory_mode ?? 'off') === 'both' && `Lecciones agregadas + hasta ${llm.memory_top_n ?? 5} ganadoras. Máximo contexto.`}
+            {' '}El resultado de este run siempre se guarda en memoria si pasa fitness.
           </div>
         </div>
-        {llm.use_memory && (
+        {(llm.memory_mode ?? 'off') !== 'off' && (llm.memory_mode ?? 'off') !== 'lessons' && (
           <div style={{ ...S.col, maxWidth: 150 }}>
             <div style={S.label}>REFERENCIAS MÁX</div>
             <input
@@ -747,6 +843,135 @@ function LLMConfigSection() {
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_payout: +e.target.value } })} />
         </div>
         <div style={S.col} />
+      </div>
+
+      {/* Exit constraints avanzados */}
+      <div style={S.section}>SALIDAS AVANZADAS — LLM</div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
+        <div style={{ color: '#6b7280', fontSize: 11, lineHeight: 1.5 }}>
+          Defaults permisivos para exploración: dan espacio al trade sin volver a TP basura ni cierres prematuros.
+          <br />
+          <span style={{ color: '#9ca3af' }}>max_hold</span> es el tiempo máximo en posición: si no toca SL/TP antes, se cierra por tiempo.
+        </div>
+        <button
+          type="button"
+          onClick={applyRecommendedLLMDefaults}
+          title="Restaura defaults recomendados para runs LLM: 5 iteraciones, capital 1000, leverage 1, TP1>=2, max_hold 2h-8h."
+          style={{
+            background: '#0f172a',
+            border: '1px solid #3b82f6',
+            borderRadius: 4,
+            color: '#93c5fd',
+            padding: '4px 10px',
+            fontFamily: 'monospace',
+            fontSize: 11,
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          APLICAR DEFAULTS
+        </button>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>SL MIN %</div>
+          <input type="number" step={0.1} min={0.1} style={S.input}
+            title="Stop loss mínimo permitido para el LLM. Más bajo = trades más ajustados; demasiado bajo aumenta stop-outs por ruido."
+            value={exitRange('sl_range', [0.3, 1.5], 'sl_range_pct')[0]}
+            onChange={(e) => setExitRangeValue('sl_range', 0, e.target.value, [0.3, 1.5], 'sl_range_pct')} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>SL MAX %</div>
+          <input type="number" step={0.1} min={0.1} style={S.input}
+            title="Stop loss máximo permitido para el LLM. Default 1.5% para no matar setups por ruido en fast mode."
+            value={exitRange('sl_range', [0.3, 1.5], 'sl_range_pct')[1]}
+            onChange={(e) => setExitRangeValue('sl_range', 1, e.target.value, [0.3, 1.5], 'sl_range_pct')} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>TP1 RR MIN</div>
+          <input type="number" step={0.1} min={1} style={S.input}
+            title="RR mínimo para TP1. Default 2.0: evita estrategias con edge aparente que no sobreviven fees/slippage."
+            value={exitRange('tp1_range', [2.0, 3.5], 'tp_rr_range')[0]}
+            onChange={(e) => setExitRangeValue('tp1_range', 0, e.target.value, [2.0, 3.5], 'tp_rr_range')} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>TP1 RR MAX</div>
+          <input type="number" step={0.1} min={1} style={S.input}
+            title="RR máximo para TP1. Default 3.5: permite buscar trades con recorrido sin exigir objetivos imposibles."
+            value={exitRange('tp1_range', [2.0, 3.5], 'tp_rr_range')[1]}
+            onChange={(e) => setExitRangeValue('tp1_range', 1, e.target.value, [2.0, 3.5], 'tp_rr_range')} />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>TP2 RR MIN</div>
+          <input type="number" step={0.1} min={1} style={S.input}
+            title="RR mínimo para TP2 si el LLM propone segundo objetivo."
+            value={exitRange('tp2_range', [3.0, 5.0])[0]}
+            onChange={(e) => setExitRangeValue('tp2_range', 0, e.target.value, [3.0, 5.0])} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>TP2 RR MAX</div>
+          <input type="number" step={0.1} min={1} style={S.input}
+            title="RR máximo para TP2."
+            value={exitRange('tp2_range', [3.0, 5.0])[1]}
+            onChange={(e) => setExitRangeValue('tp2_range', 1, e.target.value, [3.0, 5.0])} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX HOLD MIN S</div>
+          <input type="number" step={300} min={300} style={S.input}
+            title="Tiempo mínimo permitido para max_hold_seconds. 7200s = 2h."
+            value={exitRange('max_hold_range', [7200, 28800], 'max_hold_seconds')[0]}
+            onChange={(e) => setExitRangeValue('max_hold_range', 0, e.target.value, [7200, 28800], 'max_hold_seconds')} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>MAX HOLD MAX S</div>
+          <input type="number" step={300} min={300} style={S.input}
+            title="Tiempo máximo permitido para max_hold_seconds. 28800s = 8h. Default midpoint ≈ 14400s (4h)."
+            value={exitRange('max_hold_range', [7200, 28800], 'max_hold_seconds')[1]}
+            onChange={(e) => setExitRangeValue('max_hold_range', 1, e.target.value, [7200, 28800], 'max_hold_seconds')} />
+        </div>
+      </div>
+      <div style={S.row}>
+        <div style={S.col}>
+          <div style={S.label}>TP1 CLOSE %</div>
+          <input type="number" step={5} min={1} max={100} style={S.input}
+            title="Porcentaje cerrado en TP1. Default 100% para evitar trailing/fees extra durante exploración."
+            value={exitRange('tp1_close_range', [100, 100])[0]}
+            onChange={(e) => setExitConstraints({ tp1_close_range: [Number(e.target.value), Number(e.target.value)] })} />
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>TRAILING</div>
+          <select style={S.select}
+            title="Tipos de trailing permitidos. Breakeven es el default más conservador; none desactiva trailing."
+            value={(exitConstraints.trailing_types || ['breakeven'])[0] || 'none'}
+            onChange={(e) => setExitConstraints({ trailing_types: e.target.value === 'none' ? [] : [e.target.value] })}>
+            <option value="none">none</option>
+            <option value="breakeven">breakeven</option>
+          </select>
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>CTX INVALIDATION</div>
+          <select style={S.select}
+            title="Para scalping/intraday default deny: el contexto no debe cerrar prematuramente trades del trigger."
+            value={exitConstraints.context_invalidation || 'deny'}
+            onChange={(e) => setExitConstraints({ context_invalidation: e.target.value })}>
+            <option value="deny">deny</option>
+            <option value="optional">optional</option>
+            <option value="allow">allow</option>
+          </select>
+        </div>
+        <div style={S.col}>
+          <div style={S.label}>EXHAUSTION EXIT</div>
+          <select style={S.select}
+            title="Default deny durante exploración: evita que salidas por agotamiento cierren setups antes de medir edge base."
+            value={exitConstraints.exit_on_exhaustion || 'deny'}
+            onChange={(e) => setExitConstraints({ exit_on_exhaustion: e.target.value })}>
+            <option value="deny">deny</option>
+            <option value="optional">optional</option>
+            <option value="allow">allow</option>
+          </select>
+        </div>
       </div>
 
       {/* Capital + Leverage */}

@@ -88,6 +88,7 @@ function parseFitnessBreakdown(iter) {
   }
 }
 
+const pnlColor = (v) => (v == null ? '#6b7280' : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : '#6b7280')
 const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
 const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
 const ddColor = (v) => {
@@ -117,6 +118,7 @@ const COLUMNS = [
   { key: 'iteration_number', label: '#',          width: 30 },
   { key: 'outcome',          label: 'OUTCOME',    width: 95 },
   { key: 'strategy_name',    label: 'NOMBRE',     width: 160 },
+  { key: 'net_profit',       label: 'NET P&L',    width: 80 },
   { key: 'profit_factor',    label: 'PF',         width: 50 },
   { key: 'win_rate',         label: 'WR%',        width: 50 },
   { key: 'max_drawdown_pct', label: 'DD%',        width: 50 },
@@ -186,6 +188,7 @@ export default function LLMIterationsTable({ iterations }) {
                const wr  = iter.win_rate         ?? breakdown.win_rate ?? null
                const dd  = iter.max_drawdown_pct ?? breakdown.max_drawdown_pct ?? null
                const trds = iter.total_trades    ?? breakdown.total_trades ?? null
+               const netPnl = iter.net_profit    ?? breakdown.net_profit ?? null
                const stagnationPct = breakdown.stagnation_pct ?? null
                const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
                // iteration_number comes from DB column "iteration"
@@ -224,6 +227,11 @@ export default function LLMIterationsTable({ iterations }) {
                     }}>
                       {iter.strategy_name || '—'}
                     </span>
+                  </td>
+
+                  {/* NET P&L */}
+                  <td style={{ ...S.td, color: pnlColor(netPnl), fontVariantNumeric: 'tabular-nums' }}>
+                    {netPnl != null ? `${netPnl >= 0 ? '+' : ''}$${formatNumber(netPnl, 2)}` : '—'}
                   </td>
 
                   {/* PF */}

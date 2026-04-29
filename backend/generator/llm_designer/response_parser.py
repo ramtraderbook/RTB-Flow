@@ -21,6 +21,66 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+# ─── Operator normalization ────────────────────────────────────────────────────
+
+# Operadores que el LLM emite como bare YAML scalars y que PyYAML interpreta mal.
+# Ej: `operator: >` → PyYAML lo trata como block scalar y el valor queda vacío.
+# La solución es reemplazar el bare token por la forma quoted ANTES de parsear.
+_BARE_OPERATOR_RE = re.compile(
+    r"^(\s*operator\s*:\s*)([><=!]+)\s*$",
+    re.MULTILINE,
+)
+_VALID_OPERATORS = frozenset({">", "<", ">=", "<=", "==", "!="})
+
+
+def _normalize_bare_operators(yaml_text: str) -> str:
+    """Normaliza operadores bare en líneas `operator: <token>`.
+
+    El LLM a veces emite `operator: >` sin comillas.  PyYAML interpreta `>`
+    como inicio de un block scalar (folded) y el valor resulta en cadena vacía
+    o multi-línea, causando rechazo del validador con operator=''.
+
+    Esta función solo actúa sobre líneas cuyo patrón es:
+        <whitespace> operator : <bare_op_token> <fin_de_línea>
+
+    Reemplaza el token bare por la versión quoted:
+        `operator: >` → `operator: ">"`
+        `operator: <` → `operator: "<"`
+        etc.
+
+    Operadores que no están en _VALID_OPERATORS se dejan intactos para que
+    el validador pueda rechazarlos con un error legible.
+
+    Args:
+        yaml_text: YAML crudo extraído del LLM.
+
+    Returns:
+        YAML con operadores bare normalizados.
+    """
+    def _replace(m: re.Match) -> str:
+        prefix = m.group(1)   # "  operator: "
+        token = m.group(2)    # ">", "<", etc.
+        if token in _VALID_OPERATORS:
+            return f'{prefix}"{token}"'
+        # Operador no reconocido — lo dejamos para que el validador lo rechace
+        logger.debug(
+            "[ResponseParser] operator token '%s' no reconocido — se deja sin normalizar",
+            token,
+        )
+        return m.group(0)
+
+    normalized = _BARE_OPERATOR_RE.sub(_replace, yaml_text)
+    if normalized != yaml_text:
+        # Contar cuántas líneas se normalizaron para trazabilidad
+        original_lines = [m.group(2) for m in _BARE_OPERATOR_RE.finditer(yaml_text)
+                          if m.group(2) in _VALID_OPERATORS]
+        logger.warning(
+            "[ResponseParser] Se normalizaron %d operador(es) bare: %s",
+            len(original_lines),
+            original_lines,
+        )
+    return normalized
+
 
 # ─── ParseResult ──────────────────────────────────────────────────────────────
 
@@ -99,6 +159,10 @@ class ResponseParser:
                 reasoning=reasoning,
                 error="No se encontró YAML válido en la respuesta del LLM",
             )
+
+        # Normalizar operadores bare ANTES de parsear.
+        # Previene que `operator: >` sea interpretado por PyYAML como block scalar.
+        yaml_raw = _normalize_bare_operators(yaml_raw)
 
         # Intentar parsear el YAML extraído.
         # Tolerar respuestas con múltiples documentos YAML: tomar el primer dict.

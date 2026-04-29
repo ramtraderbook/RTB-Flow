@@ -32,7 +32,7 @@ export const DEFAULT_CONFIG = {
     sl_range: [0.3, 0.8],
     sl_step: 0.1,
     tp_type: 'rr_ratio',
-    tp1_range: [1.0, 2.0],
+    tp1_range: [2.0, 3.5],
     tp2_range: [2.0, 3.5],
     max_hold_range: [1200, 3600],
     trailing_enabled: true,
@@ -72,7 +72,16 @@ export const DEFAULT_CONFIG = {
     leverage: 1,
     sizing_mode: 'fixed_usd',
     sizing_params: { fixed_usd_amount: 100 },
-    exit_constraints: { sl_range_pct: [0.3, 0.8], tp_rr_range: [1.0, 2.5], max_hold_seconds: 1800 },
+    exit_constraints: {
+      sl_range: [0.3, 1.5],
+      tp1_range: [2.0, 3.5],
+      tp2_range: [3.0, 5.0],
+      trailing_types: ['breakeven'],
+      max_hold_range: [7200, 28800],
+      tp1_close_range: [100.0, 100.0],
+      exit_on_exhaustion: 'deny',
+      context_invalidation: 'deny',
+    },
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.2, max_stagnation: 50.0, min_payout: 1.0 },
     indicator_filters: { modules: ['orderflow'], families: null, exclude: [] },
     // claude-haiku-4-5 es 4-5× más rápido y 4× más barato que sonnet para runs iterativos.
@@ -90,9 +99,12 @@ export const DEFAULT_CONFIG = {
     max_consecutive_failures: 12,
     no_improvement_patience: 15,
     enforce_diversity: true,
-    // Memoria de runs anteriores (Nivel 1: solo resultados validados)
+    // Memoria de runs anteriores (Nivel 1: winners, Nivel 2: lecciones agregadas)
     use_memory: false,
     memory_top_n: 5,
+    memory_mode: 'off',  // 'off' | 'winners' | 'lessons' | 'both'
+    // Arquetipos habilitados para round-robin. null = todos los canónicos.
+    enabled_archetypes: null,
     dry_run: false,
   },
 }
@@ -514,6 +526,9 @@ export const useGeneratorStore = create((set, get) => ({
           indicator_filters: llm.indicator_filters,
           use_memory: !!llm.use_memory,
           memory_top_n: llm.memory_top_n ?? 5,
+          enabled_archetypes: Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
+            ? llm.enabled_archetypes
+            : null,
         },
         designer: {
           provider: llm.provider,

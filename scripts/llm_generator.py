@@ -635,20 +635,20 @@ estrategias correctamente.
                    help="Rango de SL en %% . Default: 0.3 1.5")
     p.add_argument("--tp-types", default="rr_ratio",
                    help="Tipos de TP permitidos comma-separated. Default: rr_ratio")
-    p.add_argument("--tp1-range", nargs=2, type=float, default=[1.0, 3.0], metavar=("MIN", "MAX"),
-                   help="Rango de TP1. Default: 1.0 3.0")
-    p.add_argument("--tp2-range", nargs=2, type=float, default=[2.0, 5.0], metavar=("MIN", "MAX"),
-                   help="Rango de TP2. Default: 2.0 5.0")
-    p.add_argument("--trailing-types", default="structure,breakeven",
-                   help="Tipos de trailing permitidos comma-separated. Default: structure,breakeven")
-    p.add_argument("--max-hold-range", nargs=2, type=int, default=[900, 7200], metavar=("MIN_S", "MAX_S"),
-                   help="Rango de max_hold_seconds. Default: 900 7200")
-    p.add_argument("--tp1-close-range", nargs=2, type=float, default=[30.0, 75.0], metavar=("MIN", "MAX"),
-                   help="Rango de tp1_close_pct. Default: 30 75")
-    p.add_argument("--exit-on-exhaustion", type=_parse_policy_mode, default="optional",
-                   help="allow | deny | optional. Default: optional")
-    p.add_argument("--context-invalidation", type=_parse_policy_mode, default="optional",
-                   help="allow | deny | optional. Default: optional")
+    p.add_argument("--tp1-range", nargs=2, type=float, default=[2.0, 3.5], metavar=("MIN", "MAX"),
+                   help="Rango de TP1 (RR ratio). Default: 2.0 3.5 — mínimo 2.0 por costos 0.13%% RT")
+    p.add_argument("--tp2-range", nargs=2, type=float, default=[3.0, 5.0], metavar=("MIN", "MAX"),
+                   help="Rango de TP2 (RR ratio). Default: 3.0 5.0")
+    p.add_argument("--trailing-types", default="breakeven",
+                   help="Tipos de trailing permitidos comma-separated. Default: breakeven (structure cobra fees y destruye edge en scalping)")
+    p.add_argument("--max-hold-range", nargs=2, type=int, default=[7200, 28800], metavar=("MIN_S", "MAX_S"),
+                   help="Rango de max_hold_seconds. Default: 7200 28800 (2h–8h) — 1800 causa timeouts masivos en scalping")
+    p.add_argument("--tp1-close-range", nargs=2, type=float, default=[100.0, 100.0], metavar=("MIN", "MAX"),
+                   help="Rango de tp1_close_pct. Default: 100 100 — parciales destruyen edge en scalping (PF 1.20→0.44)")
+    p.add_argument("--exit-on-exhaustion", type=_parse_policy_mode, default="deny",
+                   help="allow | deny | optional. Default: deny (simplifica runs de scalping)")
+    p.add_argument("--context-invalidation", type=_parse_policy_mode, default="deny",
+                   help="allow | deny | optional. Default: deny para scalping/intraday (5m/15m/1h) — el trigger define la tesis")
 
     # Metadata
     p.add_argument("--label", default="", help="Etiqueta libre para identificar el run")
@@ -1563,7 +1563,7 @@ async def cmd_status(args: argparse.Namespace) -> int:
             fail_str = (", ".join(failures or []))[:50] if not s.get("passes_filters") else "PASS"
             print(
                 f"    Iter {s.get('iteration', '?')}: {s['strategy_name'][:26]:<26}  "
-                f"fitness={s.get('fitness_score', 0.0):.4f}  {fail_str}"
+                f"fitness={(s.get('fitness_score') or 0.0):.4f}  {fail_str}"
             )
 
     # ── Contadores de razones de rechazo ─────────────────────────────────────
