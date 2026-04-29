@@ -1,4 +1,9 @@
-"""WebSocket Manager para los 4 streams combinados de Binance Futures."""
+"""WebSocket Manager para streams de Binance Futures.
+
+Binance separa USDⓈ-M Futures en endpoints /public y /market. El manager acepta
+una URL o varias URLs y conserva una única capa de colas/callbacks para el resto
+del backend.
+"""
 
 from __future__ import annotations
 
@@ -94,14 +99,16 @@ class BinanceWSManager:
 
     def __init__(
         self,
-        stream_url: str,
+        stream_url: str | list[str] | tuple[str, ...],
         on_trade: TradeCallback | None = None,
         on_depth: DepthCallback | None = None,
         on_mark_price: MarkPriceCallback | None = None,
         on_liquidation: LiquidationCallback | None = None,
         queue_maxsize: int = WS_STREAM_QUEUE_MAXSIZE,
     ) -> None:
-        self._url = stream_url
+        self._urls = [stream_url] if isinstance(stream_url, str) else list(stream_url)
+        if not self._urls:
+            raise ValueError("BinanceWSManager requiere al menos una URL de stream")
         self._on_trade = on_trade
         self._on_depth = on_depth
         self._on_mark_price = on_mark_price
@@ -241,7 +248,7 @@ class BinanceWSManager:
         """Bucle principal: conecta, recibe mensajes y reconecta si falla."""
         while self._running:
             try:
-                await self._connect_and_listen()
+                await self._connect_all_and_listen()
                 if self._running:
                     logger.warning("WebSocket cerrado limpiamente. Reconectando...")
             except asyncio.CancelledError:
@@ -260,12 +267,34 @@ class BinanceWSManager:
 
         self._connected = False
 
-    async def _connect_and_listen(self) -> None:
+    async def _connect_all_and_listen(self) -> None:
+        """Conecta una o varias URLs y reinicia el grupo si una falla/cierra."""
+        if len(self._urls) == 1:
+            await self._connect_and_listen(self._urls[0])
+            return
+
+        tasks = [
+            asyncio.create_task(self._connect_and_listen(url), name=f"binance-ws-conn-{idx}")
+            for idx, url in enumerate(self._urls, start=1)
+        ]
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._connected = False
+
+    async def _connect_and_listen(self, url: str | None = None) -> None:
         """Establece la conexión WebSocket y encola mensajes hasta desconexión."""
-        logger.info("Conectando a: %s", self._url)
+        stream_url = url or self._urls[0]
+        logger.info("Conectando a: %s", stream_url)
 
         async with websockets.connect(
-            self._url,
+            stream_url,
             ping_interval=WS_PING_INTERVAL,
             ping_timeout=WS_PING_TIMEOUT,
             close_timeout=WS_CLOSE_TIMEOUT,
@@ -274,7 +303,7 @@ class BinanceWSManager:
         ) as ws:
             self._connected = True
             self._reconnect_delay = float(WS_RECONNECT_DELAY)  # reset al conectar
-            logger.info("WebSocket conectado a Binance Futures")
+            logger.info("WebSocket conectado a Binance Futures: %s", stream_url)
 
             async for raw_message in ws:
                 if not self._running:

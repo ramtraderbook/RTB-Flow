@@ -127,6 +127,19 @@ def test_depth_queue_coalesces_to_latest_message() -> None:
     assert item.data["seq"] == 3
 
 
+def test_manager_accepts_split_futures_urls() -> None:
+    """El manager debe soportar /market y /public en conexiones separadas."""
+
+    urls = [
+        "wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s/btcusdt@forceOrder",
+        "wss://fstream.binance.com/public/stream?streams=btcusdt@depth@100ms",
+    ]
+
+    manager = BinanceWSManager(urls, queue_maxsize=8)
+
+    assert manager._urls == urls
+
+
 async def _wait_for_count(items: list[Any], expected: int) -> None:
     while len(items) < expected:
         await asyncio.sleep(0.01)

@@ -1171,7 +1171,7 @@ async def lifespan(app: FastAPI):
 
     # 5. WebSocket manager hacia Binance
     state.ws_manager = BinanceWSManager(
-        stream_url=settings.stream_url,
+        stream_url=settings.stream_urls,
         on_trade=_on_trade,
         on_depth=_on_depth,
         on_mark_price=_on_mark_price,
@@ -1265,7 +1265,7 @@ async def lifespan(app: FastAPI):
     ]
 
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")
-    logger.info("Streams: %s", settings.stream_url)
+    logger.info("Streams: %s", " | ".join(settings.stream_urls))
     logger.info(
         "Frontend broadcast pressure: %s",
         "enabled" if state.frontend_broadcast_pressure_enabled else "suppressed",

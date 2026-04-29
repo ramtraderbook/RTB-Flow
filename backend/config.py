@@ -42,10 +42,28 @@ class Settings(BaseSettings):
 
     @property
     def ws_url(self) -> str:
-        """URL base del WebSocket de Binance Futures."""
+        """URL legacy del WebSocket de Binance Futures.
+
+        Se mantiene por compatibilidad con tooling viejo. Para market data live
+        usar `stream_urls`, porque Binance separó Futures en /public y /market.
+        """
         if self.use_testnet:
             return "wss://stream.binancefuture.com/ws"
         return "wss://fstream.binance.com/ws"
+
+    @property
+    def futures_public_ws_base(self) -> str:
+        """Base WS para streams públicos high-frequency de Futures."""
+        if self.use_testnet:
+            return "wss://stream.binancefuture.com/ws"
+        return "wss://fstream.binance.com/public"
+
+    @property
+    def futures_market_ws_base(self) -> str:
+        """Base WS para market streams regulares de Futures."""
+        if self.use_testnet:
+            return "wss://stream.binancefuture.com/ws"
+        return "wss://fstream.binance.com/market"
 
     @property
     def rest_url(self) -> str:
@@ -56,7 +74,12 @@ class Settings(BaseSettings):
 
     @property
     def stream_url(self) -> str:
-        """URL del combined stream con los 4 streams necesarios."""
+        """URL legacy del combined stream con los 4 streams necesarios.
+
+        Desde 2026-04-24 Binance Futures dejó de emitir datos de /market en
+        URLs legacy. Mantener esta propiedad evita romper imports externos, pero
+        el backend live debe usar `stream_urls`.
+        """
         symbol = self.symbol.lower()
         base = self.ws_url.replace("/ws", "")
         streams = (
@@ -66,6 +89,36 @@ class Settings(BaseSettings):
             f"/{symbol}@forceOrder"
         )
         return f"{base}/stream?streams={streams}"
+
+    @property
+    def stream_urls(self) -> list[str]:
+        """URLs live de Futures separadas por categoría oficial Binance.
+
+        Binance USDⓈ-M Futures separa WebSockets en:
+        - /public: depth/bookTicker y otros feeds high-frequency.
+        - /market: aggTrade, markPrice, forceOrder, kline, ticker, etc.
+
+        No se deben mezclar depth y market feeds en una URL legacy única porque
+        markPrice/aggTrade/forceOrder dejan de empujar datos.
+        """
+        symbol = self.symbol.lower()
+
+        if self.use_testnet:
+            return [self.stream_url]
+
+        market_streams = "/".join(
+            (
+                f"{symbol}@aggTrade",
+                f"{symbol}@markPrice@1s",
+                f"{symbol}@forceOrder",
+            )
+        )
+        public_streams = f"{symbol}@depth@100ms"
+
+        return [
+            f"{self.futures_market_ws_base}/stream?streams={market_streams}",
+            f"{self.futures_public_ws_base}/stream?streams={public_streams}",
+        ]
 
     class Config:
         env_file = ".env"
