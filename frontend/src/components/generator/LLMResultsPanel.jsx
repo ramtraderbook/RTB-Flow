@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import useStore from '../../hooks/useStore'
 import LLMSummaryBar from './LLMSummaryBar'
@@ -97,6 +97,16 @@ const STEP_LABELS = {
 
 const API = '/api/generator'
 const STALE_THRESHOLD_MS = 90_000
+const ACTIVE_STATES = new Set(['generating', 'backtesting', 'started'])
+const TERMINAL_STATES = new Set(['completed', 'stopped', 'failed', 'error'])
+
+function fmtSeconds(s) {
+  if (!s || s <= 0) return '0s'
+  const m = Math.floor(s / 60)
+  const sec = Math.round(s % 60)
+  if (m === 0) return `${sec}s`
+  return `${m}m ${sec}s`
+}
 
 // ── Spinner SVG ───────────────────────────────────────────────────────────────
 
@@ -120,7 +130,7 @@ function Spinner() {
 
 // ── Progress bars + activity ───────────────────────────────────────────────────
 
-function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivity }) {
+function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivity, elapsedSeconds }) {
   const lastActivityTs = useRef(null)
   const [staleSecs, setStaleSecs] = useState(null)
 
@@ -185,6 +195,19 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
 
   return (
     <div style={S.progressSection}>
+      {/* Header row: titulo + elapsed */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
+        <span style={{ color: '#9ca3af', fontSize: 10, letterSpacing: '0.05em' }}>PROGRESO LLM</span>
+        <span style={{ color: '#6b7280', fontSize: 10, fontFamily: 'monospace' }}>
+          {isGenerating && <Spinner />}
+          {' '}
+          <span style={{ color: elapsedSeconds > 0 ? '#d1d5db' : '#4b5563' }}>
+            {fmtSeconds(elapsedSeconds)}
+          </span>
+          {isGenerating && <span style={{ color: '#4b5563', marginLeft: 4 }}>elapsed</span>}
+        </span>
+      </div>
+
       {/* Bar 1: Objetivo */}
       <div style={S.barRow}>
         <span style={S.barLabel}>Objetivo: {passedLabel}</span>
@@ -236,7 +259,7 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export default function LLMResultsPanel() {
-  const { runId, llmIterations, llmTopResults, loadLLMIterations, loadLLMTop } = useGeneratorStore()
+  const { runId, llmIterations, llmTopResults, loadLLMIterations, loadLLMTop, activeRunStartTs } = useGeneratorStore()
   const status = useGeneratorStore((s) => s.status)
   const llmActivity = useStore((s) => s.llmActivity)
   const [runStatus, setRunStatus] = useState(null)
@@ -244,13 +267,84 @@ export default function LLMResultsPanel() {
   const [displayIterations, setDisplayIterations] = useState([])
   const [selectedIteration, setSelectedIteration] = useState(null)
 
+  // ── Cronómetro client-side para LLM ────────────────────────────────────────
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const timerRef = useRef(null)
+
+  const fetchRunStatus = useCallback(async () => {
+    if (!runId) return
+    try {
+      const res = await fetch(`${API}/llm/runs/${runId}/status`)
+      if (res.ok) {
+        const data = await res.json()
+        setRunStatus(data)
+      }
+    } catch (err) {
+      console.error('[LLMResultsPanel] Error fetching status:', err)
+    }
+  }, [runId])
+
+  const fetchIterations = useCallback(async () => {
+    if (!runId) return
+    try {
+      const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
+      if (res.ok) {
+        const data = await res.json()
+        setDisplayIterations(data)
+      }
+    } catch (err) {
+      console.error('[LLMResultsPanel] Error fetching iterations:', err)
+    }
+  }, [onlyPassed, runId])
+
+  useEffect(() => {
+    const isActive = ACTIVE_STATES.has(status)
+
+    // Limpiar timer anterior siempre
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+
+    if (isActive) {
+      // Si tenemos timestamp de inicio, calcular elapsed inicial
+      const startTs = activeRunStartTs || Date.now()
+      const initialElapsed = Math.floor((Date.now() - startTs) / 1000)
+      setElapsedSeconds(initialElapsed)
+
+      timerRef.current = setInterval(() => {
+        const ts = activeRunStartTs || startTs
+        setElapsedSeconds(Math.floor((Date.now() - ts) / 1000))
+      }, 1000)
+    } else if (TERMINAL_STATES.has(status)) {
+      // Congelar el valor pero no resetear a 0 (para que se vea el total)
+    }
+
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current)
+    }
+  }, [status, activeRunStartTs]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Reset local state cuando cambia el runId a un run nuevo activo ────────
+  const prevRunIdRef = useRef(null)
+  useEffect(() => {
+    const isNewRun = runId && runId !== prevRunIdRef.current && ACTIVE_STATES.has(status)
+    if (isNewRun) {
+      setRunStatus(null)
+      setDisplayIterations([])
+      setSelectedIteration(null)
+      setOnlyPassed(false)
+    }
+    prevRunIdRef.current = runId
+  }, [runId, status]) // eslint-disable-line react-hooks/exhaustive-deps
+
   // Fetch run status + iterations + top on mount or runId change
   useEffect(() => {
     if (!runId) return
     loadLLMIterations(runId)
     loadLLMTop(runId, 5)
     fetchRunStatus()
-  }, [runId])
+  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId])
 
   // Polling when generating/backtesting
   useEffect(() => {
@@ -262,13 +356,13 @@ export default function LLMResultsPanel() {
       loadLLMTop(runId, 5)
     }, 4000)
     return () => clearInterval(interval)
-  }, [runId, status])
+  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, status])
 
   // When onlyPassed changes, refetch filtered iterations
   useEffect(() => {
     if (!runId) return
     fetchIterations()
-  }, [onlyPassed, runId])
+  }, [fetchIterations, onlyPassed, runId])
 
   // Sync displayIterations from store when not filtering
   useEffect(() => {
@@ -276,32 +370,6 @@ export default function LLMResultsPanel() {
       setDisplayIterations(llmIterations)
     }
   }, [llmIterations, onlyPassed])
-
-  async function fetchRunStatus() {
-    if (!runId) return
-    try {
-      const res = await fetch(`${API}/llm/runs/${runId}/status`)
-      if (res.ok) {
-        const data = await res.json()
-        setRunStatus(data)
-      }
-    } catch (err) {
-      console.error('[LLMResultsPanel] Error fetching status:', err)
-    }
-  }
-
-  async function fetchIterations() {
-    if (!runId) return
-    try {
-      const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
-      if (res.ok) {
-        const data = await res.json()
-        setDisplayIterations(data)
-      }
-    } catch (err) {
-      console.error('[LLMResultsPanel] Error fetching iterations:', err)
-    }
-  }
 
   function handleSelectIteration(iter) {
     setSelectedIteration((prev) => (prev?.id === iter.id ? null : iter))
@@ -335,6 +403,7 @@ export default function LLMResultsPanel() {
         passedCount={passedCount}
         status={status}
         llmActivity={llmActivity}
+        elapsedSeconds={elapsedSeconds}
       />
 
       <LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} />

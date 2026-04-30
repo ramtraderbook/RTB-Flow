@@ -432,4 +432,31 @@ entries:
   backtest_mode: fast
   archetype: momentum_continuation
   tags: []
-last_updated: '2026-04-30T01:22:48.973199+00:00'
+- id: nm_momentum_continuation_long_orderflow_5m15m_llm_3d4e8905ed8c_iter1
+  strategy_name: momentum_continuation_long_orderflow_5m15m
+  direction: LONG
+  pattern: convergence_2
+  primary_trigger: delta_accum_24bars_5m
+  outcome: fail_fitness
+  failures: []
+  rejection_layer: other
+  fitness_score: 0.1668
+  metrics:
+    pf: 0.6343640244657799
+    win_rate: 31.91673894189072
+    total_trades: 1153
+    max_drawdown_pct: 16.673686412258075
+  geometry:
+    sl_pct: 0.5
+    sl_type: pct_from_entry
+    tp_rr: 2.5
+    tp1_close_pct: 100
+    max_hold_seconds: 14400
+    trailing_enabled: false
+    context_invalidation: false
+  saved_at: '2026-04-30T03:09:53.135111+00:00'
+  run_id: llm_3d4e8905ed8c
+  backtest_mode: precise
+  archetype: momentum_continuation
+  tags: []
+last_updated: '2026-04-30T03:09:53.214389+00:00'

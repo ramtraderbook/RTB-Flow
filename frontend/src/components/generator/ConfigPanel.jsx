@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react'
-import useStore from '../../hooks/useStore'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
@@ -2009,6 +2008,21 @@ export default function ConfigPanel() {
                 ⏸ PAUSAR
               </button>
             )
+          )}
+          {runType === 'llm' && (
+            <button
+              disabled
+              title="Pause no disponible para runs LLM — el worker corre en un proceso separado. Usá DETENER para finalizar el run."
+              style={{
+                ...S.btnRun(true),
+                flex: 1,
+                marginTop: 0,
+                cursor: 'not-allowed',
+                opacity: 0.4,
+              }}
+            >
+              ⏸ PAUSAR
+            </button>
           )}
           <button
             style={{ ...S.btnStop, flex: 1, marginTop: 0 }}

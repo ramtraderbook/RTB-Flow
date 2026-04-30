@@ -124,15 +124,12 @@ export default function ProgressPanel() {
   // Arranca en 0 cuando cambia el runId a un estado activo.
   // Se sincroniza con elapsed_seconds del backend si este es mayor.
   // Se congela cuando el estado es terminal.
-  const TERMINAL_STATES = new Set(['completed', 'stopped', 'failed', 'error'])
   const [localElapsed, setLocalElapsed] = useState(0)
   const timerRef = useRef(null)
   const lastRunIdRef = useRef(null)
 
   useEffect(() => {
     const isActive = ACTIVE_STATES.has(status)
-    const isTerminal = TERMINAL_STATES.has(status)
-
     // Nuevo run o transición a activo: resetear cronómetro
     if (runId && runId !== lastRunIdRef.current && isActive) {
       lastRunIdRef.current = runId
@@ -160,8 +157,37 @@ export default function ProgressPanel() {
   const backendElapsed = progress?.elapsed_seconds || 0
   const displayElapsed = backendElapsed > localElapsed ? backendElapsed : localElapsed
 
-  // Solo mostrar si hay actividad
+  // Solo mostrar si hay actividad — para LLM activos sin progress WS, mostrar de todos modos
+  const runIsActive = ACTIVE_STATES.has(status)
   if (status === 'idle' && !progress) return null
+  // Para LLM runs activos: progress es null hasta el final → mostrar banner mínimo
+  if (runType === 'llm' && runIsActive && !progress) {
+    return (
+      <div style={S.wrap}>
+        <div style={S.header}>
+          <div style={S.title}>
+            Progreso
+            {runId ? <span style={{ color: '#4b5563', fontWeight: 'normal', fontSize: 10, marginLeft: 6 }}>{runId}</span> : null}
+          </div>
+          <div style={S.statusBadge('generating')}>GENERANDO LLM</div>
+        </div>
+        {/* Barra indeterminada */}
+        <div style={{ ...S.progressBar, position: 'relative', overflow: 'hidden' }}>
+          <div style={{
+            position: 'absolute',
+            top: 0, left: 0, height: '100%', width: '40%',
+            background: 'linear-gradient(90deg, transparent 0%, #34d399 50%, transparent 100%)',
+            animation: 'rtb-prog-slide 1.6s linear infinite',
+            borderRadius: 4,
+          }} />
+          <style>{`@keyframes rtb-prog-slide{0%{transform:translateX(-100%);}100%{transform:translateX(350%);}}`}</style>
+        </div>
+        <div style={{ fontSize: 10, color: '#6b7280' }}>
+          Run LLM en curso — ver progreso detallado en el panel de abajo
+        </div>
+      </div>
+    )
+  }
 
   const p = progress || {}
   const total = p.total_strategies || 0

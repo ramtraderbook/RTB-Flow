@@ -147,6 +147,9 @@ export const useGeneratorStore = create((set, get) => ({
   llmLoadingProviders: false,
   llmLoadingModels: false,
 
+  // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
+  activeRunStartTs: null,
+
   // ── Acciones UI ──────────────────────────────────────────────────────────
 
   setConfig: (partial) =>
@@ -189,9 +192,17 @@ export const useGeneratorStore = create((set, get) => ({
       else if (data.run_id.startsWith('gen_manual_')) runType = 'manual'
       else if (data.run_id.startsWith('gen_')) runType = 'auto'
     }
-    set({ status: data.status, progress: data, runId: data.run_id, runType })
     const TERMINAL = ['completed', 'stopped', 'failed', 'error']
-    if (TERMINAL.includes(data.status)) {
+    const isTerminal = TERMINAL.includes(data.status)
+    set({
+      status: data.status,
+      progress: data,
+      runId: data.run_id,
+      runType,
+      // Limpiar timestamp de inicio cuando el run termina
+      ...(isTerminal ? { activeRunStartTs: null } : {}),
+    })
+    if (isTerminal) {
       try { localStorage.removeItem(LS_KEY) } catch (_) {}
       if (runType === 'llm') {
         get().loadLLMIterations(data.run_id)
@@ -376,12 +387,14 @@ export const useGeneratorStore = create((set, get) => ({
 
     if (backendActive && backendRunId) {
       // Backend confirma run en progreso → restaurar estado
+      // Nota: no tenemos el timestamp exacto de inicio, pero al menos marcamos que hay uno activo
       try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) {}
       set({
         status: 'generating',
         runId: backendRunId,
         runType: 'llm',
         progress: null,
+        activeRunStartTs: Date.now(), // aprox — no tenemos el ts real tras reload
       })
       return
     }
@@ -529,7 +542,7 @@ export const useGeneratorStore = create((set, get) => ({
   startLLMRun: async () => {
     const { config } = get()
     const llm = config.llm
-    set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null })
+    set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
     try {
       // Mapear campos UI → campos reales del backend (DesignerConfig)
       const body = {
@@ -581,7 +594,7 @@ export const useGeneratorStore = create((set, get) => ({
       const dryLabel = llm.dry_run ? ' (dry-run)' : ''
       get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
     } catch (err) {
-      set({ error: err.message, status: 'error' })
+      set({ error: err.message, status: 'error', activeRunStartTs: null })
       get().showToast(err.message, 'error')
     } finally {
       set({ loading: false })
@@ -678,6 +691,7 @@ export default function useGenerator() {
       llmTopResults:       s.llmTopResults,
       llmLoadingProviders: s.llmLoadingProviders,
       llmLoadingModels:    s.llmLoadingModels,
+      activeRunStartTs:    s.activeRunStartTs,
       // Acciones (referencias estables — incluirlas no causa re-renders extra)
       setConfig:        s.setConfig,
       setCombinator:    s.setCombinator,
