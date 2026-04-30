@@ -303,6 +303,15 @@ class GeneratorEngine:
                 raise
             except Exception as exc:
                 logger.warning("Backtest fallido para %s: %s", name, exc)
+                # En modo manual hay exactamente 1 estrategia — silenciar el
+                # error aquí significa que el run termina con 0 resultados y
+                # el frontend no recibe ningún detalle. Re-raise para que
+                # _run_in_background capture la excepción y emita status=error
+                # con el mensaje visible en la UI.
+                if config.mode == "manual":
+                    raise RuntimeError(
+                        f"Backtest fallido para '{name}': {exc}"
+                    ) from exc
                 tested += 1
                 await asyncio.sleep(0)
                 continue
@@ -375,12 +384,21 @@ class GeneratorEngine:
                 config.date_from,
                 config.date_to,
             )
+        # En modo manual con 0 trades, incluir error_message en el progreso
+        # final para que la UI lo muestre sin necesidad de re-raise.
+        zero_trades_msg = ""
+        if config.mode == "manual" and tested > 0 and len(all_results) == 0:
+            zero_trades_msg = (
+                f"El backtest produjo 0 trades — revisá las condiciones del YAML "
+                f"y el rango de fechas ({config.date_from} → {config.date_to})."
+            )
         await self._notify_progress(GeneratorProgress(
             run_id=run_id, status=status,
             total_strategies=total, tested=tested,
             passed=len(passed_results), failed=tested - len(passed_results),
             current_strategy="", elapsed_seconds=elapsed,
             estimated_remaining_seconds=0,
+            error_message=zero_trades_msg,
         ))
 
         return GeneratorResult(

@@ -216,7 +216,20 @@ export const useGeneratorStore = create((set, get) => ({
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      set({ runId: data.run_id, status: 'generating' })
+      // Progreso optimista: limpia estado anterior y muestra actividad inmediata
+      // mientras el WebSocket trae el primer update real del backend.
+      const optimisticProgress = {
+        run_id: data.run_id,
+        status: 'generating',
+        total_strategies: data.total_strategies || 0,
+        tested: 0,
+        passed: 0,
+        failed: 0,
+        current_strategy: 'Preparando generación...',
+        elapsed_seconds: 0,
+        estimated_remaining_seconds: 0,
+      }
+      set({ runId: data.run_id, status: 'generating', runType: 'auto', progress: optimisticProgress })
       get().showToast(`Run iniciado: ${data.total_strategies} estrategias a testear`, 'info')
     } catch (err) {
       set({ error: err.message, status: 'error' })
@@ -234,7 +247,7 @@ export const useGeneratorStore = create((set, get) => ({
     // "Sin trades — revisa el YAML y el rango de fechas" cuando el
     // backtest aun ni habia comenzado. El polling externo de status
     // (handleProgress) ya carga el resultado cuando termina via loadRun().
-    set({ loading: true, error: null, results: [], allResults: [], status: 'backtesting', expandedId: null })
+    set({ loading: true, error: null, results: [], allResults: [], expandedId: null })
     try {
       const res = await fetch(`${API}/run-manual`, {
         method: 'POST',
@@ -243,13 +256,25 @@ export const useGeneratorStore = create((set, get) => ({
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      // Mismo patron que startRun: solo setear runId y dejar que el
-      // polling de status (via WebSocket / handleProgress) cargue los
-      // resultados cuando el run llegue a 'completed'.
+      // Progreso optimista: limpia estado anterior y muestra actividad inmediata.
+      // Status 'started' es lo que devuelve /run-manual. La UI trata 'started'
+      // como estado activo (igual que 'backtesting') gracias al fix en ConfigPanel.
+      const optimisticProgress = {
+        run_id: data.run_id,
+        status: 'started',
+        total_strategies: 1,
+        tested: 0,
+        passed: 0,
+        failed: 0,
+        current_strategy: 'Preparando backtest manual...',
+        elapsed_seconds: 0,
+        estimated_remaining_seconds: 0,
+      }
       set({
         runId: data.run_id,
         runType: 'manual',
-        status: data.status || 'started',
+        status: 'started',
+        progress: optimisticProgress,
       })
       get().showToast('Backtest manual iniciado — espera resultados...', 'info')
     } catch (err) {

@@ -246,6 +246,365 @@ exit_config:
   max_hold_seconds: 14400
   context_invalidation: false`
 
+// ── YAML patch/parse utilities (sin dependencia externa) ─────────────────────
+// Parseador mínimo: extrae valores de claves simples en cualquier nivel de indentación.
+// Solo resuelve los campos que usamos en los overrides.
+
+function yamlGetValue(content, key) {
+  // Busca "key: valor" — devuelve el valor como string o null
+  const re = new RegExp(`^\\s*${key}:\\s*(.+)$`, 'm')
+  const m = content.match(re)
+  if (!m) return null
+  const raw = m[1].trim().replace(/^['"]|['"]$/g, '')
+  return raw
+}
+
+function yamlGetBool(content, key, defaultVal = null) {
+  const v = yamlGetValue(content, key)
+  if (v === null) return defaultVal
+  if (v === 'true') return true
+  if (v === 'false') return false
+  return defaultVal
+}
+
+function yamlGetNumber(content, key, defaultVal = null) {
+  const v = yamlGetValue(content, key)
+  if (v === null) return defaultVal
+  const n = parseFloat(v)
+  return isNaN(n) ? defaultVal : n
+}
+
+function yamlGetString(content, key, defaultVal = null) {
+  const v = yamlGetValue(content, key)
+  return v ?? defaultVal
+}
+
+function yamlGetTopLevelSection(content, section) {
+  const re = new RegExp(`^${section}:[\\s\\S]*?(?=\\n\\w|$)`, 'm')
+  const m = content.match(re)
+  return m ? m[0] : ''
+}
+
+function yamlGetIndentedSection(content, section, indent = 2) {
+  const spaces = ' '.repeat(indent)
+  const re = new RegExp(`^${spaces}${section}:.*(?:\\n${spaces}  .*)*`, 'm')
+  const m = content.match(re)
+  return m ? m[0] : ''
+}
+
+// Reemplaza o agrega una sección completa al final del YAML
+// section: nombre de la sección (ej. "exit_config")
+// lines: string de las líneas de esa sección (con indentación correcta)
+function yamlReplaceSection(content, section, lines) {
+  // Intenta eliminar el bloque existente de esa sección
+  // Un bloque comienza en ^section: y termina cuando aparece otra clave de primer nivel o EOF
+  const blockRe = new RegExp(
+    `^${section}:[\\s\\S]*?(?=\\n[\\w#]|$)`,
+    'm'
+  )
+  if (blockRe.test(content)) {
+    return content.replace(blockRe, lines)
+  }
+  // Si no existe la sección, agregarla al final
+  return content.trimEnd() + '\n' + lines + '\n'
+}
+
+// Construye el bloque YAML de exit_config a partir de los overrides
+function buildExitConfigBlock(ov) {
+  const lines = ['exit_config:']
+  // stop_loss dentro de exit_config (v2.0)
+  lines.push(`  stop_loss:`)
+  lines.push(`    type: pct_from_entry`)
+  lines.push(`    value: ${ov.sl_pct}`)
+  lines.push(`  tp1_rr: ${ov.tp1_rr}`)
+  lines.push(`  tp1_close_pct: ${ov.tp1_close_pct}`)
+  lines.push(`  trailing:`)
+  lines.push(`    enabled: ${ov.trailing_enabled}`)
+  if (ov.trailing_enabled) lines.push(`    type: ${ov.trailing_type}`)
+  lines.push(`  context_invalidation: ${ov.context_invalidation}`)
+  lines.push(`  exit_on_exhaustion: ${ov.exit_on_exhaustion}`)
+  lines.push(`  max_hold_seconds: ${ov.max_hold_seconds}`)
+  return lines.join('\n')
+}
+
+// Construye el bloque YAML de position_size a partir de los overrides
+function buildPositionSizeBlock(ov) {
+  const lines = ['position_size:']
+  lines.push(`  sizing_mode: ${ov.sizing_mode}`)
+  if (ov.sizing_mode === 'fixed_usd') {
+    lines.push(`  fixed_usd_amount: ${ov.fixed_usd_amount}`)
+  } else {
+    lines.push(`  base_pct: ${ov.base_pct}`)
+    lines.push(`  per_extra_optional: ${ov.per_extra_optional}`)
+    lines.push(`  max_pct: ${ov.max_pct}`)
+  }
+  return lines.join('\n')
+}
+
+// Aplica los overrides al YAML y devuelve el YAML parchado
+function patchYamlWithOverrides(yamlContent, ov) {
+  let patched = yamlContent
+  patched = yamlReplaceSection(patched, 'exit_config', buildExitConfigBlock(ov))
+  patched = yamlReplaceSection(patched, 'position_size', buildPositionSizeBlock(ov))
+  return patched
+}
+
+// Lee los campos de exit_config / position_size del YAML actual para pre-poblar los controles
+function parseOverridesFromYaml(yamlContent) {
+  if (!yamlContent.trim()) return null
+  const exitConfig = yamlGetTopLevelSection(yamlContent, 'exit_config') || yamlContent
+  const stopLoss = yamlGetIndentedSection(exitConfig, 'stop_loss', 2) || exitConfig
+  const trailing = yamlGetIndentedSection(exitConfig, 'trailing', 2)
+  const positionSize = yamlGetTopLevelSection(yamlContent, 'position_size') || yamlContent
+  return {
+    sl_pct: yamlGetNumber(stopLoss, 'value', 0.5),
+    tp1_rr: yamlGetNumber(exitConfig, 'tp1_rr', 2.0),
+    tp1_close_pct: yamlGetNumber(exitConfig, 'tp1_close_pct', 100),
+    trailing_enabled: yamlGetBool(trailing, 'enabled', yamlGetString(exitConfig, 'trailing') === 'null' ? false : false),
+    trailing_type: yamlGetString(trailing, 'type', 'breakeven'),
+    context_invalidation: yamlGetBool(exitConfig, 'context_invalidation', false),
+    exit_on_exhaustion: yamlGetBool(exitConfig, 'exit_on_exhaustion', false),
+    max_hold_seconds: yamlGetNumber(exitConfig, 'max_hold_seconds', 14400),
+    sizing_mode: yamlGetString(positionSize, 'sizing_mode', 'convergence'),
+    base_pct: yamlGetNumber(positionSize, 'base_pct', 1.0),
+    per_extra_optional: yamlGetNumber(positionSize, 'per_extra_optional', 0.25),
+    max_pct: yamlGetNumber(positionSize, 'max_pct', 2.5),
+    fixed_usd_amount: yamlGetNumber(positionSize, 'fixed_usd_amount', 100.0),
+  }
+}
+
+// Defaults de los overrides manuales
+const DEFAULT_MANUAL_OVERRIDES = {
+  sl_pct: 0.5,
+  tp1_rr: 2.0,
+  tp1_close_pct: 100,
+  trailing_enabled: true,
+  trailing_type: 'breakeven',
+  context_invalidation: false,
+  exit_on_exhaustion: false,
+  max_hold_seconds: 14400,
+  sizing_mode: 'convergence',
+  base_pct: 1.0,
+  per_extra_optional: 0.25,
+  max_pct: 2.5,
+  fixed_usd_amount: 100.0,
+}
+
+// ── ManualOverridesSection ────────────────────────────────────────────────────
+
+function ManualOverridesSection({ overridesEnabled, setOverridesEnabled, overrides, setOverrides, yamlContent }) {
+  const set = (partial) => setOverrides((prev) => ({ ...prev, ...partial }))
+
+  const handleLoadFromYaml = () => {
+    const parsed = parseOverridesFromYaml(yamlContent)
+    if (parsed) setOverrides({ ...DEFAULT_MANUAL_OVERRIDES, ...parsed })
+  }
+
+  const priorityActive = overridesEnabled
+
+  return (
+    <div style={{
+      marginTop: 12,
+      marginBottom: 4,
+      border: `1px solid ${priorityActive ? '#f59e0b55' : '#1f2937'}`,
+      borderRadius: 6,
+      background: priorityActive ? '#1a1500' : 'transparent',
+      padding: '10px 12px',
+      transition: 'all 0.2s',
+    }}>
+      {/* Header + toggle */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+        <span style={{
+          fontFamily: 'monospace',
+          fontSize: 11,
+          fontWeight: 'bold',
+          color: priorityActive ? '#f59e0b' : '#9ca3af',
+          letterSpacing: '0.08em',
+        }}>
+          OVERRIDES MANUALES
+        </span>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            style={{ accentColor: '#f59e0b', cursor: 'pointer', width: 13, height: 13 }}
+            checked={overridesEnabled}
+            onChange={(e) => setOverridesEnabled(e.target.checked)}
+          />
+          <span style={{ color: priorityActive ? '#f59e0b' : '#6b7280', fontFamily: 'monospace', fontSize: 11 }}>
+            Aplicar overrides al YAML antes de correr
+          </span>
+        </label>
+      </div>
+
+      {/* Priority notice */}
+      <div style={{
+        background: priorityActive ? '#2a1800' : '#0f172a',
+        border: `1px solid ${priorityActive ? '#f59e0b' : '#374151'}`,
+        borderRadius: 4,
+        padding: '5px 10px',
+        marginBottom: 8,
+        fontSize: 10,
+        fontFamily: 'monospace',
+        color: priorityActive ? '#fbbf24' : '#6b7280',
+      }}>
+        {priorityActive
+          ? '⚡ Prioridad: UI Overrides. Antes de correr, estos valores reemplazan exit_config/position_size en el YAML enviado.'
+          : '📄 Prioridad: YAML. Los campos de abajo no modifican el backtest.'}
+      </div>
+
+      {/* Controles — siempre visibles, disabled si override off */}
+      <div style={{ opacity: overridesEnabled ? 1 : 0.45, pointerEvents: overridesEnabled ? 'auto' : 'none' }}>
+        {/* SL + TP1 */}
+        <div style={S.section}>SALIDA — EXITS</div>
+        <div style={S.row}>
+          <div style={S.col}>
+            <div style={S.label}>SL %</div>
+            <input type="number" step={0.1} min={0.1} style={S.input}
+              value={overrides.sl_pct}
+              onChange={(e) => set({ sl_pct: +e.target.value })} />
+          </div>
+          <div style={S.col}>
+            <div style={S.label}>TP1 RR</div>
+            <input type="number" step={0.1} min={0.5} style={S.input}
+              value={overrides.tp1_rr}
+              onChange={(e) => set({ tp1_rr: +e.target.value })} />
+          </div>
+          <div style={S.col}>
+            <div style={S.label}>TP1 CLOSE %</div>
+            <input type="number" step={5} min={1} max={100} style={S.input}
+              value={overrides.tp1_close_pct}
+              onChange={(e) => set({ tp1_close_pct: +e.target.value })} />
+          </div>
+          <div style={S.col}>
+            <div style={S.label}>MAX HOLD (s)</div>
+            <input type="number" step={300} min={60} style={S.input}
+              value={overrides.max_hold_seconds}
+              onChange={(e) => set({ max_hold_seconds: +e.target.value })} />
+          </div>
+        </div>
+
+        {/* Trailing */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+          <Toggle value={overrides.trailing_enabled} onChange={(v) => set({ trailing_enabled: v })} />
+          <span style={{ color: overrides.trailing_enabled ? '#e5e7eb' : '#6b7280', fontSize: 11, fontFamily: 'monospace' }}>
+            Trailing
+          </span>
+          {overrides.trailing_enabled && (
+            <select style={{ ...S.select, width: 'auto', marginLeft: 4 }}
+              value={overrides.trailing_type}
+              onChange={(e) => set({ trailing_type: e.target.value })}>
+              <option value="structure">Structure (VPOC/swing)</option>
+              <option value="percentage">Percentage</option>
+              <option value="breakeven">Breakeven</option>
+            </select>
+          )}
+        </div>
+
+        {/* Context invalidation + Exhaustion */}
+        <div style={S.row}>
+          <div style={S.col}>
+            <div style={S.label}>CTX INVALIDATION</div>
+            <select style={S.select}
+              value={overrides.context_invalidation ? 'allow' : 'deny'}
+              onChange={(e) => set({ context_invalidation: e.target.value === 'allow' })}>
+              <option value="deny">deny (false)</option>
+              <option value="allow">allow (true)</option>
+            </select>
+          </div>
+          <div style={S.col}>
+            <div style={S.label}>EXHAUSTION EXIT</div>
+            <select style={S.select}
+              value={overrides.exit_on_exhaustion ? 'allow' : 'deny'}
+              onChange={(e) => set({ exit_on_exhaustion: e.target.value === 'allow' })}>
+              <option value="deny">deny (false)</option>
+              <option value="allow">allow (true)</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Position Sizing */}
+        <div style={S.section}>POSITION SIZING</div>
+        <div style={{ marginBottom: 8 }}>
+          <div style={S.label}>MODO</div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {[
+              { value: 'convergence', label: 'Convergencia (% capital)' },
+              { value: 'fixed_usd', label: 'Monto fijo (USD)' },
+            ].map((opt) => (
+              <label key={opt.value} style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="ov_sizing_mode"
+                  style={{ accentColor: '#3b82f6', cursor: 'pointer' }}
+                  checked={overrides.sizing_mode === opt.value}
+                  onChange={() => set({ sizing_mode: opt.value })}
+                />
+                <span style={{ color: overrides.sizing_mode === opt.value ? '#93c5fd' : '#6b7280', fontSize: 11, fontFamily: 'monospace' }}>
+                  {opt.label}
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        {overrides.sizing_mode === 'convergence' && (
+          <div style={S.row}>
+            <div style={S.col}>
+              <div style={S.label}>BASE %</div>
+              <input type="number" step={0.1} min={0.1} style={S.input}
+                value={overrides.base_pct}
+                onChange={(e) => set({ base_pct: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>+% EXTRA OPC</div>
+              <input type="number" step={0.05} min={0} style={S.input}
+                value={overrides.per_extra_optional}
+                onChange={(e) => set({ per_extra_optional: +e.target.value })} />
+            </div>
+            <div style={S.col}>
+              <div style={S.label}>MAX %</div>
+              <input type="number" step={0.5} min={0.1} style={S.input}
+                value={overrides.max_pct}
+                onChange={(e) => set({ max_pct: +e.target.value })} />
+            </div>
+          </div>
+        )}
+
+        {overrides.sizing_mode === 'fixed_usd' && (
+          <div style={S.row}>
+            <div style={{ ...S.col, maxWidth: 160 }}>
+              <div style={S.label}>MONTO FIJO (USDT)</div>
+              <input type="number" step={10} min={1} style={S.input}
+                value={overrides.fixed_usd_amount}
+                onChange={(e) => set({ fixed_usd_amount: +e.target.value })} />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Botón: Cargar desde YAML */}
+      <button
+        type="button"
+        onClick={handleLoadFromYaml}
+        title="Parsea el YAML actual y pre-popula estos controles con los valores de exit_config y position_size."
+        style={{
+          marginTop: 8,
+          background: 'transparent',
+          border: '1px solid #374151',
+          borderRadius: 4,
+          color: '#9ca3af',
+          padding: '3px 10px',
+          fontFamily: 'monospace',
+          fontSize: 11,
+          cursor: 'pointer',
+        }}
+      >
+        ↓ Cargar desde YAML
+      </button>
+    </div>
+  )
+}
+
 // ── Validacion local de YAML ──────────────────────────────────────────────────
 
 function validateYaml(content) {
@@ -1031,8 +1390,12 @@ export default function ConfigPanel() {
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [yamlErrors, setYamlErrors] = useState([])
 
+  // ── Manual overrides state ────────────────────────────────────────────────
+  const [overridesEnabled, setOverridesEnabled] = useState(false)
+  const [overrides, setOverrides] = useState({ ...DEFAULT_MANUAL_OVERRIDES })
+
   const c = config.combinator
-  const isRunning = status === 'generating' || status === 'backtesting' || status === 'paused'
+  const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
   const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general') || (c.modules.includes('depth') && c.backtest_mode === 'full')
 
   // ── Handlers ────────────────────────────────────────────────────────────
@@ -1057,9 +1420,14 @@ export default function ConfigPanel() {
     } else if (activeTab === 'manual') {
       const errors = validateYaml(config.manual_yaml)
       if (errors.length > 0) { setYamlErrors(errors); return }
+      // Si los overrides están habilitados, parchamos el YAML antes de enviarlo.
+      // No mutamos el textarea — el YAML enviado al backend es el parchado, no el visual.
+      const effectiveYaml = overridesEnabled
+        ? patchYamlWithOverrides(config.manual_yaml, overrides)
+        : config.manual_yaml
       // Config manual: manda yaml_content + fechas + fees
       const manualConfig = {
-        yaml_content: config.manual_yaml,
+        yaml_content: effectiveYaml,
         combinator: { backtest_mode: c.backtest_mode },
         date_from: config.date_from,
         date_to: config.date_to,
@@ -1474,6 +1842,15 @@ export default function ConfigPanel() {
               <option value="full">Full</option>
             </select>
           </div>
+
+          {/* ── Overrides manuales ─────────────────────────────────────── */}
+          <ManualOverridesSection
+            overridesEnabled={overridesEnabled}
+            setOverridesEnabled={setOverridesEnabled}
+            overrides={overrides}
+            setOverrides={setOverrides}
+            yamlContent={config.manual_yaml}
+          />
         </div>
       )}
 
@@ -1641,19 +2018,37 @@ export default function ConfigPanel() {
           </button>
         </div>
       ) : (
-        <button
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules))}
-          onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules)}
-        >
-          {loading
-            ? '...'
-            : activeTab === 'manual'
-            ? '▶ RUN BACKTEST MANUAL'
-            : activeTab === 'llm'
-            ? (config.llm.dry_run ? '▶ INICIAR LLM (dry)' : '▶ INICIAR LLM')
-            : '▶ GENERATE & BACKTEST'}
-        </button>
+        <>
+          {/* Nota de override activo para manual */}
+          {activeTab === 'manual' && overridesEnabled && (
+            <div style={{
+              background: '#2a1800',
+              border: '1px solid #f59e0b',
+              borderRadius: 4,
+              padding: '4px 10px',
+              marginTop: 6,
+              marginBottom: 4,
+              fontSize: 10,
+              fontFamily: 'monospace',
+              color: '#fbbf24',
+            }}>
+              ⚡ YAML efectivo incluye overrides de exit_config y position_size — el textarea no es modificado.
+            </div>
+          )}
+          <button
+            style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules))}
+            onClick={handleRun}
+            disabled={loading || (activeTab === 'auto' && !hasRequiredModules)}
+          >
+            {loading
+              ? '...'
+              : activeTab === 'manual'
+              ? (overridesEnabled ? '▶ RUN MANUAL + OVERRIDES' : '▶ RUN BACKTEST MANUAL')
+              : activeTab === 'llm'
+              ? (config.llm.dry_run ? '▶ INICIAR LLM (dry)' : '▶ INICIAR LLM')
+              : '▶ GENERATE & BACKTEST'}
+          </button>
+        </>
       )}
     </div>
   )

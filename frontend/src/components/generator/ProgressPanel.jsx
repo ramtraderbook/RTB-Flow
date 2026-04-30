@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import useStore from '../../hooks/useStore'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
@@ -120,6 +120,46 @@ export default function ProgressPanel() {
     }
   }, [wsProgress])
 
+  // ── Cronómetro client-side ───────────────────────────────────────────────
+  // Arranca en 0 cuando cambia el runId a un estado activo.
+  // Se sincroniza con elapsed_seconds del backend si este es mayor.
+  // Se congela cuando el estado es terminal.
+  const TERMINAL_STATES = new Set(['completed', 'stopped', 'failed', 'error'])
+  const [localElapsed, setLocalElapsed] = useState(0)
+  const timerRef = useRef(null)
+  const lastRunIdRef = useRef(null)
+
+  useEffect(() => {
+    const isActive = ACTIVE_STATES.has(status)
+    const isTerminal = TERMINAL_STATES.has(status)
+
+    // Nuevo run o transición a activo: resetear cronómetro
+    if (runId && runId !== lastRunIdRef.current && isActive) {
+      lastRunIdRef.current = runId
+      setLocalElapsed(0)
+    }
+
+    if (isActive) {
+      if (timerRef.current) clearInterval(timerRef.current)
+      timerRef.current = setInterval(() => {
+        setLocalElapsed((prev) => prev + 1)
+      }, 1000)
+    } else {
+      if (timerRef.current) {
+        clearInterval(timerRef.current)
+        timerRef.current = null
+      }
+    }
+
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current)
+    }
+  }, [status, runId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sincronizar con backend si este reporta más tiempo
+  const backendElapsed = progress?.elapsed_seconds || 0
+  const displayElapsed = backendElapsed > localElapsed ? backendElapsed : localElapsed
+
   // Solo mostrar si hay actividad
   if (status === 'idle' && !progress) return null
 
@@ -128,7 +168,6 @@ export default function ProgressPanel() {
   const tested = p.tested || 0
   const passed = p.passed || 0
   const failed = p.failed || 0
-  const elapsed = p.elapsed_seconds || 0
   const remaining = p.estimated_remaining_seconds || 0
   const current = p.current_strategy || ''
   const pct = total > 0 ? Math.round((tested / total) * 100) : (status === 'completed' ? 100 : 0)
@@ -175,7 +214,7 @@ export default function ProgressPanel() {
         {(status === 'generating' || status === 'backtesting') && remaining > 0 && (
           <span>~{fmtSeconds(remaining)} restantes</span>
         )}
-        {elapsed > 0 && <span>Elapsed: {fmtSeconds(elapsed)}</span>}
+        {(ACTIVE_STATES.has(status) || displayElapsed > 0) && <span>Elapsed: {fmtSeconds(displayElapsed)}</span>}
       </div>
 
       {/* Stats */}
@@ -199,9 +238,9 @@ export default function ProgressPanel() {
       </div>
 
       {/* Estrategia actual */}
-      {current && (status === 'generating' || status === 'backtesting' || status === 'paused') && (
+      {current && (status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused') && (
         <div style={S.currentStrategy}>
-          {status === 'paused' ? 'Pausado en:' : runType === 'llm' ? 'Iteracion:' : 'Testeando:'} <span style={{ color: '#e5e7eb' }}>{current}</span>
+          {status === 'paused' ? 'Pausado en:' : runType === 'llm' ? 'Iteracion:' : status === 'started' ? 'Estado:' : 'Testeando:'} <span style={{ color: '#e5e7eb' }}>{current}</span>
         </div>
       )}
 
