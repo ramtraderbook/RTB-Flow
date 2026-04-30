@@ -627,6 +627,10 @@ Los `fitness_targets` en `LLMRunConfig.fitness_targets` se mapean a `FitnessFilt
 | `max_consec_loss` | `max_consecutive_losses` | 15 |
 | `min_avg_pnl` | `min_avg_trade_pnl` | 0.0 |
 | `max_stagnation` | `max_stagnation_pct` | 30.0 |
+| `min_payout` | `min_payout_ratio` | 0.0 |
+
+`min_payout` es el ratio mínimo de payout (payout = PnL ganadores / PnL perdedores). Default 0.0 significa que no se filtra.
+Ejemplo: `min_payout: 1.5` exige que las estrategias ganen al menos 1.5× lo que pierden en valor absoluto.
 
 ---
 
@@ -760,3 +764,43 @@ validación sintáctica (depende del orden de inicialización). El fallback es:
 3. `validate_strategy_dict` solo estructura (último recurso)
 
 La validación semántica (R01-R08 + RA01) usa únicamente el catálogo semántico — no necesita el registry.
+
+---
+
+## Hallazgos de Auditoría / TODOs
+
+### TODO: Enforcement de `context_invalidation`/`exit_on_exhaustion` en el prompt (P2-normalization)
+
+**Hallazgo:** `LLMRunConfig.exit_constraints` puede traer las claves `context_invalidation` y
+`exit_on_exhaustion` (con valores `"allow"` / `"deny"`) desde la UI/CLI. Estas restricciones se
+almacenan correctamente en el run config (ver `backend/generator/models.py` defaults) y son
+validadas en `scripts/llm_generator.py` al hacer `submit` manual.
+
+Sin embargo, `PromptBuilder._format_exit_constraints()` (`prompt_builder.py:969`) **no incluye**
+esas claves en el texto de restricciones que recibe el LLM. El system prompt ya instruye valores
+fijos (`context_invalidation: false`, `exit_on_exhaustion: false`) que coinciden con el default
+`"deny"`, por lo que en la práctica no hay divergencia cuando se usan los defaults.
+
+**Riesgo real:** Si el usuario configura `context_invalidation: allow` o `exit_on_exhaustion: allow`
+desde la UI, el LLM no se entera y seguirá generando con los valores del system prompt.
+
+**Recomendación (no implementada para evitar regressions en los templates):** Agregar en
+`_format_exit_constraints()` la lógica que mapea `"allow"/"deny"` al valor booleano correspondiente
+y lo emite como restricción explícita al LLM. Ejemplo:
+```python
+ctx_inv = ec.get("context_invalidation")
+if ctx_inv == "allow":
+    lines.append("- **context_invalidation**: true (permitido)")
+elif ctx_inv == "deny":
+    lines.append("- **context_invalidation**: false (prohibido)")
+
+eoe = ec.get("exit_on_exhaustion")
+if eoe == "allow":
+    lines.append("- **exit_on_exhaustion**: true (permitido)")
+elif eoe == "deny":
+    lines.append("- **exit_on_exhaustion**: false (prohibido)")
+```
+
+**Nota de nomenclatura:** En YAML de estrategias, el campo es `context_invalidation` (sin prefijo
+`exit_on_`). En `ExitConfig` (Python) es `exit_on_context_invalidation`. La conversión ocurre en
+`backend/signals/strategy_loader.py:242` — eso es correcto y no debe cambiarse.

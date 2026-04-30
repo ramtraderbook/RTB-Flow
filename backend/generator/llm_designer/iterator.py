@@ -1258,12 +1258,12 @@ class StrategyIterator:
     def _detect_fire_rate_antipatterns(self, yaml_dict: dict) -> list[str]:
         """Detecta patrones required que ya demostraron mal fire-rate/edge.
 
-        Es una guardia deliberadamente conservadora y enfocada en modo fast:
-        no intenta estimar frecuencia general, solo bloquea patrones observados
-        repetidamente como inútiles en runs recientes.
+        La guardia corre para TODOS los modos de backtest (fast, precise, full).
+        Los antipatrones de fire-rate son estructuralmente malos independientemente
+        del modo: un trigger de alta frecuencia sin ancla causal va a sobre-operar
+        en cualquier modo. No tiene sentido gastar compute de precise/full en YAMLs
+        que ya sabemos que no generalizan.
         """
-        if str(self._run.backtest_mode).lower() != "fast":
-            return []
 
         required = yaml_dict.get("required_conditions") or []
         if not isinstance(required, list):
