@@ -294,7 +294,12 @@ class DesignerConfig:
     # Comportamiento
     dry_run: bool = False               # Si True, genera YAMLs pero NO corre backtest
     context_window_budget: float = 0.85 # Fracción del context window usable
-    max_context_turns: int = 20         # Máximo de turnos en historial trimado
+    max_context_turns: int = 6          # Máximo de turnos en historial trimado
+
+    # Compactación de historial (reduce tokens de contexto sin perder señal)
+    compact_history: bool = True        # Si True, compacta mensajes ASSISTANT antiguos
+    compact_keep_last_turns: int = 2    # Turnos ASSISTANT recientes que NO se compactan
+    compact_assistant_max_chars: int = 200  # Máximo de chars por mensaje compactado
 ```
 
 ### `IterationOutcome` (enum)
@@ -669,15 +674,50 @@ que escala con el estado del run (proporcional a `max_iterations`):
 Para respetar literalmente el valor de `temperature`, activar `temperature_override=True` (checkbox
 "OVERRIDE TEMPERATURA MANUAL" en el frontend, OFF por defecto).
 
+### Anti-stall META por familia funcional
+
+El Generator incluye una protección anti-estancamiento **meta**, no una regla de mercado. Su objetivo
+es evitar que el LLM queme iteraciones generando la misma hipótesis con nombres distintos.
+
+Implementación principal:
+
+- `StrategyIterator._update_family_stall_tracker()` registra la familia semántica del primer
+  indicador de `required_conditions` cuando la iteración llegó a backtest.
+- Si la misma familia aparece varias veces seguidas sin mejorar `best_fitness`, el iterator crea un
+  `stall_signal`.
+- `PromptBuilder._build_iterate_user_prompt()` inyecta un aviso fuerte:
+  **"ESTANCAMIENTO DETECTADO — CAMBIÁ DE HIPÓTESIS"**.
+
+Esto **NO** significa que la familia sea mala, ni la bloquea por haber fallado en un rango histórico.
+La regla solo dice: "esta hipótesis funcional ya fue probada varias veces en este run sin mejora;
+explorá otra familia, otro pivot de `required_conditions` o mové esa familia a `optional_conditions`".
+
+#### Qué evita
+
+- Repetir `required_conditions` funcionalmente equivalentes cambiando solo el nombre de estrategia.
+- Insistir en una familia/pivot sin mejora real.
+- Confundir refinamiento con exploración cuando el fitness no mejora.
+
+#### Qué NO hace
+
+- No prohíbe indicadores específicos.
+- No memoriza que una familia "perdió" en un período.
+- No ajusta thresholds para maximizar un rango temporal concreto.
+- No convierte near-misses en ejemplos copiables.
+
+Esta distinción es crítica para evitar sobreoptimización: el guardrail mejora la diversidad de
+hipótesis, no el ajuste a un régimen de mercado específico.
+
 ### Memoria Nivel 1 — Resultados validados entre runs
 
 El generador puede inyectar referencias a estrategias ya validadas en el system prompt para que el LLM
 las use como ejemplos concretos del fenotipo de un winner.
 
-- **Toggle frontend:** "USAR MEMORIA DE RUNS ANTERIORES" (OFF por defecto). Cuando está OFF, el run
-  arranca cold (no lee memoria). Cuando está ON, lee `backend/generator/memory/winners.yaml`.
+- **Ruta en disco:** `data/generator_memory/winning_strategies.yaml`
+- **Toggle frontend:** Selector "MODO DE MEMORIA" en `ConfigPanel.jsx` — 4 opciones (ver tabla abajo).
+  Cuando el modo es `off`, el run arranca cold (no lee memoria).
 - **Escritura:** SIEMPRE que una iteración resulte `passed=True`, se persiste en memoria
-  (independiente del toggle). Append-only, escritura atómica (tmp + rename).
+  (independiente del modo). Append-only, escritura atómica (tmp + rename).
 - **Lectura:** Filtra por `direction` del run, **filtra por `archetype` activo** (entries legacy
   sin campo `archetype` se incluyen como fallback para no romper memorias antiguas), ordena por PF
   descendente, **dedupe por `(primary_trigger, pattern)`** preservando mayor PF (garantiza
@@ -693,7 +733,7 @@ las use como ejemplos concretos del fenotipo de un winner.
 Extiende la memoria con dos componentes nuevos diseñados para promover **generalización**, no
 curve fitting:
 
-#### Near-misses (`backend/generator/memory/near_misses.yaml`)
+#### Near-misses (`data/generator_memory/near_misses.yaml`)
 
 Iteraciones que fallaron fitness pero tienen señal útil (fitness_score > 0 o FAIL_FITNESS con
 backtest corrido). Se guardan automáticamente durante el loop. **No incluyen `full_yaml`** para
@@ -702,6 +742,10 @@ evitar que el LLM copie una estrategia fallida. Solo contienen metadata de anál
 `archetype`, `backtest_mode`.
 
 No se guardan: PARSE_ERROR, VALIDATE_ERROR, SKIPPED, PROVIDER_ERROR (sin señal de mercado).
+
+> **Nota:** Los archivos de near-misses son funcionales para lecciones agregadas (Nivel 2), pero
+> **no son código fuente y no se versionan** (están en `.gitignore`). Son artefactos de runtime
+> que crecen con cada run y pueden borrarse sin perder código.
 
 #### MemoryAnalyzer (`backend/generator/memory/analyzer.py`)
 
@@ -736,6 +780,12 @@ El campo "MODO DE MEMORIA" reemplaza el checkbox anterior con un selector de 4 o
 
 "REFERENCIAS MÁX" solo aparece cuando el modo incluye winners.
 
+El valor de `memory_mode` se transmite end-to-end:
+- `useGenerator.js` → `startLLMRun()` lo incluye en `run_config.memory_mode` del body.
+- `LLMRunConfigBody` (Pydantic) lo recibe y valida (tipo `str`, default `"off"`).
+- `_build_llm_run_config()` lo mapea a `LLMRunConfig.memory_mode`.
+- El worker subprocess lo lee desde DB (`config_json`) y lo pasa al `StrategyIterator`.
+
 **Compatibilidad backward:** runs con `use_memory=True` y sin `memory_mode` se tratan como
 `winners`. Runs con `use_memory=False` y `memory_mode='off'` (default) no inyectan nada.
 
@@ -754,6 +804,27 @@ pero NO corre backtest ni evalúa fitness. Útil para:
 - Testear que el LLM genera YAMLs semánticamente válidos antes de gastar en backtests
 - Depurar el system prompt sin incurrir en costo de compute
 - Generar un lote de YAMLs candidatos para revisión manual
+
+### Manejo de errores del proveedor LLM
+
+El módulo `backend/llm/retry.py` implementa retry automático con backoff exponencial para errores
+transitorios del proveedor. Estos errores **NO consumen el contador `max_failures`** del loop
+(`DesignerConfig.max_failures`), ya que no son indicadores de calidad de la estrategia generada.
+
+Errores con retry automático (transient):
+- `LLMRateLimitError` — HTTP 429 (rate limit de la API)
+- `LLMTimeoutError` — timeout de red o del proveedor
+- `LLMConnectionError` — error de conexión (network)
+- HTTP 5xx del proveedor (server error)
+
+Errores **sin** retry (fatales o de configuración):
+- `LLMConfigError` — API key no configurada o provider no soportado
+- `LLMAPIError` 4xx / credenciales inválidas — errores contractuales o de autenticación
+- Error de parsing de respuesta (no es error del proveedor)
+
+Cuando un error transitorio agota los reintentos, la iteración se marca con
+`transient_provider_error=True` y outcome técnico de provider, **sin incrementar**
+`consecutive_failures`. El run continúa en la siguiente iteración.
 
 ### Fallback sin `IndicatorRegistry`
 

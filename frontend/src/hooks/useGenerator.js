@@ -564,6 +564,7 @@ export const useGeneratorStore = create((set, get) => ({
           indicator_filters: llm.indicator_filters,
           use_memory: !!llm.use_memory,
           memory_top_n: llm.memory_top_n ?? 5,
+          memory_mode: llm.memory_mode ?? 'off',
           enabled_archetypes: Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
             ? llm.enabled_archetypes
             : null,

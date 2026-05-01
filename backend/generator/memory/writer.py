@@ -21,10 +21,10 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-# Path por defecto del archivo de memoria
-_DEFAULT_MEMORY_PATH = (
-    Path(__file__).resolve().parent / "winning_strategies.yaml"
-)
+# Paths por defecto de memoria runtime.
+# Nota: viven en data/ para no ensuciar el repo con artefactos generados por runs.
+_DEFAULT_RUNTIME_MEMORY_DIR = Path(__file__).resolve().parents[3] / "data" / "generator_memory"
+_DEFAULT_MEMORY_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "winning_strategies.yaml"
 
 
 @dataclass
@@ -216,9 +216,7 @@ class MemoryWriter:
         os.replace(tmp_path, self.memory_path)
 
 
-_DEFAULT_NEARMISS_PATH = (
-    Path(__file__).resolve().parent / "near_misses.yaml"
-)
+_DEFAULT_NEARMISS_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "near_misses.yaml"
 
 
 class NearMissWriter:

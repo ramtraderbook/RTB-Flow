@@ -7,12 +7,18 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMError
+from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 T = TypeVar("T")
+
+
+def _is_retryable_api_error(exc: LLMAPIError) -> bool:
+    """Indica si un error HTTP genérico del proveedor es transitorio."""
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and status_code >= 500
 
 
 async def with_retry(
@@ -51,8 +57,6 @@ async def with_retry(
         El ultimo error reintentable si se agotaron los intentos.
         El error inmediato si no es reintentable.
     """
-    from backend.llm.exceptions import LLMRateLimitError
-
     last_exc: LLMError | None = None
 
     for attempt in range(1, max_retries + 1):
@@ -88,6 +92,33 @@ async def with_retry(
             logger.warning(
                 "[retry][%s] Intento %d/%d fallido (%s). Reintentando en %.2fs...",
                 caller, attempt, max_retries, type(exc).__name__, delay,
+            )
+            await asyncio.sleep(delay)
+
+        except LLMAPIError as exc:
+            # LLMRateLimitError ya fue capturado arriba. Aquí solo reintentamos
+            # HTTP 5xx genéricos del proveedor; 4xx no config/content suelen ser
+            # errores contractuales de request y no se arreglan con backoff.
+            if not _is_retryable_api_error(exc):
+                raise
+
+            last_exc = exc
+
+            if attempt >= max_retries:
+                logger.warning(
+                    "[retry][%s] Intento %d/%d agotado (%s): %s",
+                    caller, attempt, max_retries, type(exc).__name__, exc,
+                )
+                raise
+
+            raw_delay = min(base_delay * (backoff_multiplier ** (attempt - 1)), max_delay)
+            if jitter:
+                raw_delay *= 1.0 + random.uniform(-0.2, 0.2)
+            delay = max(0.1, min(raw_delay, max_delay))
+
+            logger.warning(
+                "[retry][%s] Intento %d/%d fallido (%s HTTP %s). Reintentando en %.2fs...",
+                caller, attempt, max_retries, type(exc).__name__, getattr(exc, "status_code", None), delay,
             )
             await asyncio.sleep(delay)
 

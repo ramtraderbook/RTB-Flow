@@ -269,6 +269,7 @@ class PromptBuilder:
         validation_blacklist: dict[str, list[int]] | None = None,
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
         required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
+        stall_signal: dict | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada.
 
@@ -281,6 +282,9 @@ class PromptBuilder:
             archetype_slot_blacklist: Memoria de RA01 missing slot (arquetipo+family
                                        que repitió). Distinto del anterior porque RA01
                                        missing no tiene "indicador ofensivo".
+            stall_signal: Señal de estancamiento por familia detectada por P6 en
+                          iterator.py. Formato: {family, count, best_fitness, iters}.
+                          Si None, no se inyecta aviso de stall.
         """
         # Avanzar arquetipo en iteraciones > 1 con política anti-stall:
         # - Si el outcome anterior fue FAIL_VALIDATE (semántico), NO rotar
@@ -327,6 +331,7 @@ class PromptBuilder:
                 validation_blacklist=validation_blacklist,
                 archetype_slot_blacklist=archetype_slot_blacklist,
                 required_fingerprints=required_fingerprints,
+                stall_signal=stall_signal,
             )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -661,6 +666,7 @@ class PromptBuilder:
         validation_blacklist: dict[str, list[int]] | None = None,
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
         required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
+        stall_signal: dict | None = None,
     ) -> str:
         """Construye el user prompt para iteraciones 2+.
 
@@ -677,6 +683,9 @@ class PromptBuilder:
             required_fingerprints: Memoria de fingerprints de required_conditions ya
                                     probadas. Detecta estrategias funcionalmente
                                     equivalentes con nombres distintos.
+            stall_signal: Señal P6 de estancamiento por familia repetida sin mejora.
+                          Si presente, se inyecta aviso fuerte para forzar exploración.
+                          Formato: {family: str, count: int, best_fitness: float, iters: list}.
         """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
@@ -930,6 +939,36 @@ class PromptBuilder:
                 "fallará otra vez."
             )
             result_detail = result_detail + note
+
+        # P6 — Anti-stall por familia de indicadores repetida.
+        # Si el iterator detectó que el LLM lleva >= N iters con la misma familia
+        # de indicadores como pivot sin mejorar best_fitness, inyectamos un aviso
+        # fuerte aquí para forzar exploración de una hipótesis diferente.
+        # REGLA META: no prohibimos la familia por su comportamiento en el mercado;
+        # solo señalamos que repetir la misma hipótesis funcional no mejora el resultado.
+        if stall_signal:
+            _fam = stall_signal.get("family", "?")
+            _count = stall_signal.get("count", 0)
+            _best = stall_signal.get("best_fitness", 0.0)
+            _iters = stall_signal.get("iters", [])
+            stall_note = (
+                f"\n\n🔄 ESTANCAMIENTO DETECTADO — CAMBIÁ DE HIPÓTESIS\n"
+                f"Las últimas {_count} iteraciones ({_iters}) usaron la familia "
+                f"**'{_fam}'** como pivot de `required_conditions` y el mejor "
+                f"fitness obtenido fue **{_best:.4f}** — sin mejora.\n\n"
+                "Esto NO significa que esa familia sea mala en general. Significa que "
+                "la hipótesis que estás explorando dentro de esa familia ya fue suficientemente "
+                "testeada en este run sin resultado. **Explorá una tesis diferente:**\n"
+                "  (a) Cambiá el indicador principal de `required_conditions` a una **family distinta** "
+                f"(cualquier family que no sea '{_fam}' como pivot).\n"
+                "  (b) Si querés mantener algún indicador de esa family, movelo a "
+                "`optional_conditions` y construí el required con otra family como eje.\n"
+                "  (c) Probá un arquetipo diferente que use familias que no hayas explorado.\n"
+                f"⚠️ Si volvés a poner un indicador de la familia '{_fam}' como primera "
+                "`required_condition`, estarás repitiendo la misma hipótesis que ya demostró "
+                "no mejorar."
+            )
+            result_detail = result_detail + stall_note
 
         return self._iterate_tpl.format(
             iteration_number=iteration,

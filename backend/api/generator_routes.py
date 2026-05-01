@@ -169,6 +169,7 @@ class LLMRunConfigBody(BaseModel):
     source: str = "web"
     use_memory: bool = False
     memory_top_n: int = 5
+    memory_mode: str = "off"  # "off" | "winners" | "lessons" | "both"
     enabled_archetypes: list[str] | None = None
 
 
@@ -187,7 +188,7 @@ class LLMDesignerConfigBody(BaseModel):
     no_improvement_patience: int = 10
     dry_run: bool = False
     context_window_budget: float = 0.85
-    max_context_turns: int = 20
+    max_context_turns: int = 6
 
 
 class LLMRunBody(BaseModel):
@@ -280,6 +281,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         label=rc.label,
         use_memory=rc.use_memory,
         memory_top_n=rc.memory_top_n,
+        memory_mode=rc.memory_mode,
         enabled_archetypes=list(rc.enabled_archetypes) if rc.enabled_archetypes else None,
     )
 

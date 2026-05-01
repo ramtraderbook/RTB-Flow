@@ -97,8 +97,35 @@ class DesignerConfig:
     context_window_budget: float = 0.85
     """Fracción del context window del modelo que puede usarse antes de trimear historial."""
 
-    max_context_turns: int = 20
-    """Número máximo de turnos (user+assistant) a mantener en el historial trimado."""
+    max_context_turns: int = 6
+    """Número máximo de turnos (user+assistant) a mantener en el historial trimado.
+
+    Con la política compacta activa, solo se guardan los últimos N pares completos
+    más el primer mensaje base. El default fue reducido de 20 a 6 para evitar
+    crecimiento lineal de tokens en runs largos.
+    """
+
+    compact_history: bool = True
+    """Si True (default), aplica política compacta al historial:
+    - Mensajes ASSISTANT más antiguos que los últimos `compact_keep_last_turns`
+      se reemplazan por un resumen de una línea (nombre + outcome + fitness).
+    - Esto estabiliza los input tokens mucho antes del límite del context window,
+      evitando el crecimiento de ~8k → 46k+ por request observado en runs largos.
+    - Desactivar solo para debug o análisis de historial completo.
+    """
+
+    compact_keep_last_turns: int = 2
+    """Número de turnos recientes cuyas respuestas ASSISTANT se conservan completas.
+    Los turnos más antiguos se compactan a un resumen de una línea. Default 2 = los
+    últimos 2 pares user+assistant se mandan íntegros; el resto → línea de resumen.
+    """
+
+    compact_assistant_max_chars: int = 200
+    """Máximo de caracteres por mensaje ASSISTANT compactado (resumen).
+    Los mensajes que superen este límite se truncan con indicación del corte.
+    Solo aplica cuando compact_history=True y el turno está fuera de la ventana
+    compact_keep_last_turns.
+    """
 
 
 # ─── IterationResult ──────────────────────────────────────────────────────────

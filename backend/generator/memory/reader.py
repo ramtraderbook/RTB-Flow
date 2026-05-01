@@ -12,9 +12,8 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MEMORY_PATH = (
-    Path(__file__).resolve().parent / "winning_strategies.yaml"
-)
+_DEFAULT_RUNTIME_MEMORY_DIR = Path(__file__).resolve().parents[3] / "data" / "generator_memory"
+_DEFAULT_MEMORY_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "winning_strategies.yaml"
 
 
 class MemoryReader:

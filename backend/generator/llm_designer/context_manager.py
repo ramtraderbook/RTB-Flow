@@ -8,16 +8,27 @@ Estrategia de trim:
   - Mantiene siempre el primer user message (prompt de la primera iteración)
   - Elimina pares (user, assistant) del medio cuando el historial es muy largo
   - Respeta max_context_turns y context_window_budget
+
+Política compacta (compact_history=True, default):
+  - Los mensajes ASSISTANT más antiguos que compact_keep_last_turns se
+    reemplazan por un resumen de una línea antes de enviar al LLM.
+  - Esto estabiliza los input tokens en runs largos (evita ~8k→46k+).
 """
 
 from __future__ import annotations
 
 import logging
+import re
 
 from backend.generator.llm_designer.models import DesignerConfig
 from backend.llm.base import LLMMessage, LLMRole, LLMProvider
 
 logger = logging.getLogger(__name__)
+
+# Regex para extraer el nombre de la estrategia del YAML en el mensaje assistant
+_RE_STRATEGY_NAME = re.compile(r"^\s*name\s*:\s*(.+)$", re.MULTILINE)
+# Marcador usado en resúmenes compactados para que el LLM entienda el origen
+_COMPACT_MARKER = "[COMPACT SUMMARY — full YAML omitted to save context]"
 
 
 class ContextManager:
@@ -114,8 +125,15 @@ class ContextManager:
 
         Aplica trim si es necesario antes de retornar.
         El system_prompt se pasa para estimar tokens totales.
+
+        Con compact_history=True (default), los mensajes ASSISTANT más antiguos
+        que los últimos compact_keep_last_turns se compactan a un resumen de una
+        línea para estabilizar el crecimiento de tokens en runs largos.
         """
         self._trim_if_needed(system_prompt)
+
+        if getattr(self._cfg, "compact_history", True):
+            return self._apply_compact_policy(self._history)
         return list(self._history)
 
     def clear(self) -> None:
@@ -218,3 +236,84 @@ class ContextManager:
             return getattr(model_info, "context_window", 0) or 0
         except Exception:
             return 0
+
+    # ── Política compacta ─────────────────────────────────────────────────────
+
+    def _apply_compact_policy(self, history: list[LLMMessage]) -> list[LLMMessage]:
+        """Retorna una copia del historial con mensajes ASSISTANT antiguos compactados.
+
+        Los últimos `compact_keep_last_turns` pares ASSISTANT se conservan íntegros.
+        Los ASSISTANT anteriores se sustituyen por un resumen de una línea para
+        reducir el volumen de tokens enviados al LLM en runs largos.
+
+        El primer mensaje USER siempre se conserva íntegro (contiene el catálogo
+        completo de indicadores que el LLM necesita ver).
+
+        Args:
+            history: Historial actual (ya trimado por max_turns/budget).
+
+        Returns:
+            Nueva lista de mensajes con ASSISTANT antiguos compactados.
+        """
+        keep_last = max(1, getattr(self._cfg, "compact_keep_last_turns", 2))
+        max_chars = max(50, getattr(self._cfg, "compact_assistant_max_chars", 200))
+
+        # Identificar índices de mensajes ASSISTANT en orden
+        assistant_indices = [
+            i for i, m in enumerate(history) if m.role == LLMRole.ASSISTANT
+        ]
+
+        if not assistant_indices:
+            return list(history)
+
+        # Los últimos `keep_last` ASSISTANT se conservan completos
+        compact_indices = set(assistant_indices[:-keep_last]) if len(assistant_indices) > keep_last else set()
+
+        if not compact_indices:
+            # Todo dentro de la ventana — nada que compactar
+            return list(history)
+
+        result: list[LLMMessage] = []
+        compacted_count = 0
+        for i, msg in enumerate(history):
+            if i in compact_indices:
+                compact_content = self._compact_assistant_message(msg.content, max_chars)
+                result.append(LLMMessage(role=LLMRole.ASSISTANT, content=compact_content))
+                compacted_count += 1
+            else:
+                result.append(msg)
+
+        if compacted_count > 0:
+            logger.debug(
+                "[ContextManager] compact_history: %d mensaje(s) ASSISTANT compactados "
+                "(keep_last=%d, max_chars=%d).",
+                compacted_count, keep_last, max_chars,
+            )
+        return result
+
+    @staticmethod
+    def _compact_assistant_message(content: str, max_chars: int) -> str:
+        """Compacta el contenido de un mensaje ASSISTANT a una línea de resumen.
+
+        Intenta extraer el nombre de la estrategia del YAML. Si no puede,
+        usa los primeros caracteres del contenido. Siempre incluye el marcador
+        _COMPACT_MARKER para que el LLM entienda que es un resumen.
+
+        Args:
+            content:   Contenido completo del mensaje ASSISTANT.
+            max_chars: Límite de caracteres para el snippet del contenido.
+
+        Returns:
+            String compacto de una a dos líneas.
+        """
+        # Intentar extraer el nombre de la estrategia
+        name_match = _RE_STRATEGY_NAME.search(content)
+        name_part = name_match.group(1).strip() if name_match else ""
+
+        snippet = content.strip()[:max_chars]
+        if len(content.strip()) > max_chars:
+            snippet += " [...]"
+
+        if name_part:
+            return f"{_COMPACT_MARKER}\nStrategy name: {name_part}\nSnippet: {snippet}"
+        return f"{_COMPACT_MARKER}\nSnippet: {snippet}"

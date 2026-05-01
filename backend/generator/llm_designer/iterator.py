@@ -270,6 +270,19 @@ class StrategyIterator:
         # recibe un aviso explícito.
         self._required_fingerprints: dict[tuple, list[tuple[int, str, float]]] = {}
 
+        # P6 — Anti-stall por familia/trigger repetido sin mejora de fitness.
+        # Trackeamos {primary_family: [(iter, fp_tuple, fitness)]} para detectar
+        # cuando el LLM queda anclado a la misma familia de indicadores sin avanzar.
+        # "primary_family" es la familia semántica del primer indicador de required_conditions.
+        # Esto es meta-aprendizaje: NO prohibe familias por haber fallado en un rango
+        # de mercado específico — solo detecta estancamiento funcional dentro del run.
+        self._family_stall_tracker: dict[str, list[tuple[int, tuple, float]]] = {}
+
+        # Estado de stall detectado: se setea en _run_iteration y lo lee build_request.
+        # Formato: {"family": str, "count": int, "best_fitness": float, "iters": [int,...]}
+        # None si no hay stall activo.
+        self._active_stall_signal: dict | None = None
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -596,13 +609,7 @@ class StrategyIterator:
                 logger.info(
                     "[StrategyIterator] Modo 'full': sin caché en memoria (datos demasiado grandes)."
                 )
-                return None
 
-            elapsed = time.time() - t_load_start
-            logger.info(
-                "[StrategyIterator] Caché de datos listo en %.2fs (modo=%s)",
-                elapsed, mode,
-            )
             self._data_cache = cache
             self._data_cache_key = cache_key
             return cache
@@ -614,6 +621,107 @@ class StrategyIterator:
                 exc,
             )
             return None
+
+    # ── Anti-stall por familia de indicadores ────────────────────────────────
+
+    # Umbral de iteraciones consecutivas en la misma familia sin mejorar
+    # best_fitness antes de activar el aviso de stall. El valor 3 balancea:
+    # - Demasiado bajo (2): falsos positivos — el LLM puede repetir familia
+    #   una vez más mientras refina sin que sea stall real.
+    # - Demasiado alto (5): se queman demasiadas iters antes del aviso.
+    _FAMILY_STALL_THRESHOLD: int = 3
+
+    def _update_family_stall_tracker(
+        self,
+        iteration: int,
+        yaml_dict: dict,
+        fitness: float,
+        best_fitness_seen: float,
+    ) -> None:
+        """Actualiza el tracker de stall por familia de indicadores.
+
+        Extrae la familia primaria del primer indicador de required_conditions
+        del YAML generado en esta iter y la registra junto con el fitness obtenido.
+        Si la misma familia aparece >= _FAMILY_STALL_THRESHOLD veces consecutivas
+        SIN que best_fitness_seen mejore, setea _active_stall_signal para que
+        el prompt builder lo inyecte como aviso en la proxima iter.
+
+        El mecanismo es SOLO META: no prohibe familias por su comportamiento en
+        un rango de mercado. Solo detecta estancamiento funcional dentro del run
+        (el LLM que repite la misma hipotesis sin explorar).
+        """
+        # Extraer familia del primer required (indicador clave/trigger)
+        required = yaml_dict.get("required_conditions") or []
+        primary_family: str | None = None
+        for cond in required:
+            if not isinstance(cond, dict):
+                continue
+            ind_name = str(cond.get("indicator", ""))
+            # Buscar family en el catalogo semantico (lazy, no fatal si falla)
+            try:
+                catalog = self._get_semantic_catalog()
+                ind_info = catalog.get(ind_name, {})
+                primary_family = str(ind_info.get("family", "")) or None
+            except Exception:
+                pass
+            # Fallback: inferir familia desde prefijo del indicador
+            if not primary_family and ind_name:
+                primary_family = ind_name.split("_")[0] if "_" in ind_name else ind_name
+            if primary_family:
+                break
+
+        if not primary_family:
+            self._active_stall_signal = None
+            return
+
+        # Registrar la iter en el tracker de esa familia
+        _fp: tuple = ()
+        try:
+            _required = yaml_dict.get("required_conditions") or []
+            _fp = tuple(sorted(
+                (str(c.get("indicator", "")),)
+                for c in _required if isinstance(c, dict)
+            ))
+        except Exception:
+            pass
+
+        self._family_stall_tracker.setdefault(primary_family, []).append(
+            (iteration, _fp, fitness)
+        )
+
+        # Detectar stall: N consecutivas de la misma familia sin mejorar fitness
+        entries = self._family_stall_tracker[primary_family]
+        if len(entries) < self._FAMILY_STALL_THRESHOLD:
+            self._active_stall_signal = None
+            return
+
+        recent = entries[-self._FAMILY_STALL_THRESHOLD:]
+        # Todas son de iteraciones consecutivas (o casi)?
+        recent_iters = [e[0] for e in recent]
+        is_consecutive = (max(recent_iters) - min(recent_iters)) <= (self._FAMILY_STALL_THRESHOLD + 1)
+        if not is_consecutive:
+            self._active_stall_signal = None
+            return
+
+        # Ninguna mejoro best_fitness_seen?
+        best_in_recent = max(e[2] for e in recent)
+        if best_in_recent > best_fitness_seen:
+            # Hubo mejora en alguna de las recientes — no es stall real
+            self._active_stall_signal = None
+            return
+
+        # Stall confirmado: misma familia, N iters consecutivas, sin mejora
+        self._active_stall_signal = {
+            "family": primary_family,
+            "count": len(recent),
+            "best_fitness": best_in_recent,
+            "iters": recent_iters,
+        }
+        logger.info(
+            "[StrategyIterator] Anti-stall P6: familia '%s' repetida %d veces "
+            "(iters %s) sin mejorar fitness=%.4f — inyectando aviso al LLM.",
+            primary_family, len(recent), recent_iters, best_in_recent,
+        )
 
     # ── Ejecución de una iteración ────────────────────────────────────────────
 
@@ -641,6 +749,7 @@ class StrategyIterator:
             validation_blacklist=self._validation_blacklist,
             archetype_slot_blacklist=self._archetype_slot_blacklist,
             required_fingerprints=self._required_fingerprints,
+            stall_signal=self._active_stall_signal,
         )
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
@@ -707,9 +816,14 @@ class StrategyIterator:
             #     max_failures (esos son fallas del LLM, no del transporte).
             # Bug detectado run llm_c3fc46b6c9f3 iter 8: HTTP 503 de Cloudflare
             # se clasificó como fail_parse y consumió 1 iter del budget.
+            is_transient_api_error = (
+                isinstance(exc, LLMAPIError)
+                and isinstance(getattr(exc, "status_code", None), int)
+                and getattr(exc, "status_code", 0) >= 500
+            )
             is_provider_error = isinstance(exc, (
-                LLMAPIError, LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
-            ))
+                LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
+            )) or is_transient_api_error
             result.error_msg = f"LLM error: {exc}"
             result.outcome = (
                 IterationOutcome.FAIL_BACKTEST if is_provider_error
@@ -1201,6 +1315,20 @@ class StrategyIterator:
                 )
         except Exception:
             pass  # fingerprint es nice-to-have, no fatal si falla
+
+        # P6 — Actualizar el family stall tracker tras el backtest.
+        # Detecta si el LLM está atascado en la misma familia de indicadores
+        # sin mejorar best_fitness. Es un mecanismo META: no prohibe familias
+        # por su comportamiento de mercado, solo detecta estancamiento funcional.
+        try:
+            self._update_family_stall_tracker(
+                iteration=iteration,
+                yaml_dict=yaml_dict,
+                fitness=float(result.fitness_score),
+                best_fitness_seen=best_fitness_seen,
+            )
+        except Exception:
+            pass  # stall tracker es nice-to-have, no fatal si falla
 
         # ── 9. Persistir ──────────────────────────────────────────────────────
         await self._emit_activity(run_id, iteration, "saving",

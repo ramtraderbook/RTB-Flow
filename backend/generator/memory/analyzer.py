@@ -31,8 +31,9 @@ _MIN_SAMPLES_HIGH = 5     # evidencia ALTA: 5+ muestras consistentes
 
 # ── Rutas por defecto ─────────────────────────────────────────────────────────
 
-_DEFAULT_MEMORY_PATH = Path(__file__).resolve().parent / "winning_strategies.yaml"
-_DEFAULT_NEARMISS_PATH = Path(__file__).resolve().parent / "near_misses.yaml"
+_DEFAULT_RUNTIME_MEMORY_DIR = Path(__file__).resolve().parents[3] / "data" / "generator_memory"
+_DEFAULT_MEMORY_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "winning_strategies.yaml"
+_DEFAULT_NEARMISS_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "near_misses.yaml"
 
 
 def _evidence_label(n: int) -> str:

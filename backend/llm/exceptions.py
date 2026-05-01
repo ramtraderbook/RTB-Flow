@@ -46,11 +46,27 @@ class LLMRateLimitError(LLMAPIError):
 
 
 class LLMTimeoutError(LLMError):
-    """Timeout de conexion o de espera de respuesta. REINTENTABLE."""
+    """Timeout de conexion o de espera de respuesta. REINTENTABLE.
+
+    Attributes:
+        provider: Nombre del proveedor que originó el timeout (opcional).
+    """
+
+    def __init__(self, message: str, *, provider: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider
 
 
 class LLMConnectionError(LLMError):
-    """Error de red o conexion al proveedor. REINTENTABLE."""
+    """Error de red o conexion al proveedor. REINTENTABLE.
+
+    Attributes:
+        provider: Nombre del proveedor que originó el error (opcional).
+    """
+
+    def __init__(self, message: str, *, provider: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider
 
 
 class LLMContentFilterError(LLMError):
