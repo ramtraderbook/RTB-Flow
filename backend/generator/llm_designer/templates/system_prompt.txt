@@ -327,14 +327,31 @@ Resultados medidos en backtest 30 días: **PF 1.20, WR 50%, 60 trades, +$0.68 so
 2. Si persiste, los triggers no anticipan movimiento — cambiar `required_conditions` por indicadores con más momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*` en lugar de filtros pasivos).
 3. NO bajar `tp1_rr` por debajo de 2.0 — preferir cambiar trigger.
 
-## Formato de respuesta
+## Formato de respuesta — CONTRATO ESTRUCTURADO
 
-Respondé EXCLUSIVAMENTE con YAML válido.
-- Empezá con `---` en la primera línea (o directamente con `name:`)
-- NO escribas prosa, explicaciones ni comentarios antes del YAML
-- NO agregues texto después del YAML
-- Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.
-- Si no podés producir YAML válido, respondé SOLO con `---` y nada más
+Respondé EXCLUSIVAMENTE con un objeto JSON en una sola línea (minificado), con EXACTAMENTE dos campos:
+
+```
+{"audit":{"hypothesis":"...","why_changed":"...","expected_frequency":"...","main_risk":"..."},"strategy_yaml":"name: ...\ndirection: ..."}
+```
+
+### Reglas absolutas del contrato:
+
+1. El objeto JSON DEBE ser lo primero en la respuesta. NO escribas nada antes.
+2. NO uses markdown fences ni bloques de código.
+3. NO escribas texto después del JSON.
+4. NO escribas chain-of-thought ni razonamiento fuera del campo `audit`.
+5. El campo `audit` es un objeto con EXACTAMENTE estos 4 campos (máx. 120 chars cada uno):
+   - `hypothesis`: qué señal de mercado intenta capturar la estrategia (≤120 chars)
+   - `why_changed`: qué cambió respecto a la iteración anterior, o "first iteration" si es la primera (≤120 chars)
+   - `expected_frequency`: frecuencia esperada de triggers, ej: "2-5 trades/day" (≤60 chars)
+   - `main_risk`: principal riesgo o punto débil de la tesis (≤120 chars)
+6. El campo `strategy_yaml` es el YAML completo como string, con saltos de línea `\n` escapados correctamente en el JSON.
+7. Si no podés producir YAML válido, respondé: `{"audit":{"hypothesis":"parse error","why_changed":"","expected_frequency":"","main_risk":""},"strategy_yaml":"---"}`
+
+### Ejemplo de respuesta válida:
+
+`{"audit":{"hypothesis":"SHORT fade when absorption confirms seller exhaustion at bid","why_changed":"first iteration","expected_frequency":"3-6 trades/day","main_risk":"absorption rare, may generate <1 trade/day"},"strategy_yaml":"name: short_absorption_fade\ndirection: SHORT\nrequired_conditions:\n  - module: orderflow\n    indicator: absorption_active_5m\n    operator: \"==\"\n    value: true\n    description: Seller absorption active\nexit_config:\n  stop_loss:\n    type: pct_from_entry\n    value: 0.4\n  tp1_rr: 2.5\n  tp1_close_pct: 100\n  trailing:\n    enabled: false\n  max_hold_seconds: 14400\n  context_invalidation: false\n  exit_on_exhaustion: false\n"}`
 
 ## RECORDATORIO FINAL DE NAMING — ANTES DE GENERAR EL YAML
 

@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import sys
-import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -95,6 +94,20 @@ async def _check_stop_requested(conn, run_id: str) -> bool:
     try:
         async with conn.execute(
             "SELECT stop_requested FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            if row:
+                return bool(row[0])
+    except Exception:
+        pass
+    return False
+
+
+async def _check_pause_requested(conn, run_id: str) -> bool:
+    """Lee pause_requested desde la DB. Retorna True si se solicitó pausa."""
+    try:
+        async with conn.execute(
+            "SELECT pause_requested FROM generator_runs WHERE run_id = ?", (run_id,)
         ) as cur:
             row = await cur.fetchone()
             if row:
@@ -196,24 +209,44 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
 
         engine = GeneratorEngine(data_dir=data_dir, indicator_registry=registry)
 
-        # 8. Stop polling cooperativo — sondear DB cada 10s
-        stop_poll_interval = 10.0
-        last_stop_check = time.time()
+        # 8. Watcher independiente: sondea DB cada 5s sin depender de callbacks.
+        # Esto garantiza que stop/pause se detecten incluso durante una llamada LLM
+        # larga o un backtest prolongado donde no hay progreso emitido.
+        POLL_INTERVAL = 5.0
+        _watcher_running = True
 
-        async def _on_iteration_progress(progress_data: dict) -> None:
-            nonlocal last_stop_check
-            now_t = time.time()
-            if now_t - last_stop_check >= stop_poll_interval:
-                last_stop_check = now_t
-                if await _check_stop_requested(conn, run_id):
-                    logger.info("stop_requested detectado en DB — solicitando stop al engine")
-                    engine.request_stop()
+        async def _db_watcher() -> None:
+            """Tarea independiente que sondea stop_requested y pause_requested."""
+            while _watcher_running:
+                try:
+                    if await _check_stop_requested(conn, run_id):
+                        logger.info("Watcher: stop_requested detectado — solicitando stop al engine")
+                        engine.request_stop()
+                        return  # El engine se detendrá; ya no necesitamos el watcher
+                    paused = await _check_pause_requested(conn, run_id)
+                    if paused and not engine.is_paused:
+                        logger.info("Watcher: pause_requested detectado — pausando engine")
+                        engine.request_pause()
+                    elif not paused and engine.is_paused:
+                        logger.info("Watcher: pause_requested=0 detectado — reanudando engine")
+                        engine.request_resume()
+                except Exception as exc:
+                    logger.warning("Watcher: error sondeando DB: %s", exc)
+                await asyncio.sleep(POLL_INTERVAL)
 
-        engine.register_progress_callback(_on_iteration_progress)
+        watcher_task = asyncio.create_task(_db_watcher())
 
         # 9. Ejecutar el loop
         logger.info("Iniciando run_llm para %s", run_id)
-        summary = await engine.run_llm(run_config, designer_config, storage)
+        try:
+            summary = await engine.run_llm(run_config, designer_config, storage)
+        finally:
+            _watcher_running = False
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
 
         # 10. Finalizar
         stop_reason_val = summary.stop_reason.value if summary.stop_reason else None

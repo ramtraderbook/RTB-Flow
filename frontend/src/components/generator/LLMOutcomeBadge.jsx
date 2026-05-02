@@ -1,18 +1,50 @@
 // ── Outcome metadata ──────────────────────────────────────────────────────────
 
 const OUTCOME_META = {
-  pass:          { bg: '#0a2a20', border: '#22c55e', fg: '#22c55e', label: 'PASS' },
-  fail_fitness:  { bg: '#2a1f0a', border: '#fbbf24', fg: '#fbbf24', label: 'FAIL FIT' },
-  near_miss:     { bg: '#1a2a1a', border: '#86efac', fg: '#86efac', label: 'NEAR MISS' },
-  fail_backtest: { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL BT' },
-  fail_parse:    { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL PARSE' },
-  fail_validate: { bg: '#2a1500', border: '#fb923c', fg: '#fb923c', label: 'FAIL VALID' },
-  skipped:       { bg: '#1f1f1f', border: '#6b7280', fg: '#9ca3af', label: 'SKIPPED' },
+  pass:          { bg: '#0a2a20', border: '#22c55e', fg: '#22c55e', label: 'PASS', title: 'Estrategia aprobada: pasó backtest y filtros de fitness.' },
+  fail_fitness:  { bg: '#2a1f0a', border: '#fbbf24', fg: '#fbbf24', label: 'FAIL FIT', title: 'Backtest ejecutó, pero no pasó filtros de fitness: PF, WR, trades, DD, etc.' },
+  near_miss:     { bg: '#1a2a1a', border: '#86efac', fg: '#86efac', label: 'NEAR MISS', title: 'Casi pasa: falló pocos filtros de fitness. Vale la pena revisar.' },
+  fail_backtest: { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL BT', title: 'Falló la ejecución del backtest: datos, loader, replay o error runtime.' },
+  fail_provider: { bg: '#2a0a0a', border: '#fb7185', fg: '#fb7185', label: 'FAIL LLM', title: 'Falló el provider/modelo LLM: HTTP 5xx, timeout, conexión o rate limit. No hubo YAML ni backtest.' },
+  fail_parse:    { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL PARSE', title: 'Respuesta LLM inválida: no se pudo extraer/parsear el YAML.' },
+  fail_validate: { bg: '#2a1500', border: '#fb923c', fg: '#fb923c', label: 'FAIL VALID', title: 'YAML parseó, pero violó reglas semánticas/sintácticas: R01, RA01, fire-rate, indicador inválido, etc.' },
+  skipped:       { bg: '#1f1f1f', border: '#6b7280', fg: '#9ca3af', label: 'SKIPPED', title: 'Iteración omitida; normalmente dry-run o control interno.' },
   // Estados provisionales / en curso — persisted por upsert_llm_iteration_early
-  backtesting:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'BT RUN' },
-  in_progress:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'RUNNING' },
-  prompting:     { bg: '#0a1a2a', border: '#6366f1', fg: '#a5b4fc', label: 'PROMPTING' },
-  validating:    { bg: '#1a1a0a', border: '#a78bfa', fg: '#c4b5fd', label: 'VALIDATING' },
+  backtesting:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'BT RUN', title: 'Backtest en ejecución para esta iteración.' },
+  in_progress:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'RUNNING', title: 'Iteración en progreso.' },
+  prompting:     { bg: '#0a1a2a', border: '#6366f1', fg: '#a5b4fc', label: 'PROMPTING', title: 'Generando estrategia con el LLM.' },
+  validating:    { bg: '#1a1a0a', border: '#a78bfa', fg: '#c4b5fd', label: 'VALIDATING', title: 'Validando YAML, reglas semánticas y arquetipo.' },
+}
+
+function parseMaybeArray(value) {
+  if (Array.isArray(value)) return value
+  if (typeof value !== 'string' || !value.trim()) return []
+  try {
+    const parsed = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return [value]
+  }
+}
+
+function firstRejectionSummary(iter) {
+  const raw = iter?.rejection_details
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  try {
+    const parsed = JSON.parse(raw)
+    return String(parsed.summary || parsed.message || '').trim()
+  } catch {
+    return raw.trim()
+  }
+}
+
+function buildTooltip(meta, iter, failures) {
+  const parts = [meta.title]
+  const rejection = firstRejectionSummary(iter)
+  const firstFailure = failures[0]
+  if (rejection) parts.push(`Detalle: ${rejection}`)
+  else if (firstFailure) parts.push(`Primer filtro: ${firstFailure}`)
+  return parts.filter(Boolean).join('\n')
 }
 
 /**
@@ -34,7 +66,7 @@ function inferOutcome(iter) {
  */
 function isNearMiss(iter, outcome) {
   if (outcome !== 'fail_fitness') return false
-  const failures = Array.isArray(iter?.filter_failures) ? iter.filter_failures : []
+  const failures = parseMaybeArray(iter?.filter_failures)
   return failures.length === 1
 }
 
@@ -48,7 +80,8 @@ export default function LLMOutcomeBadge({ outcome, iter }) {
   const displayOutcome = nearMiss ? 'near_miss' : resolved
 
   const meta = OUTCOME_META[displayOutcome] || OUTCOME_META.skipped
-  const failures = Array.isArray(iter?.filter_failures) ? iter.filter_failures : []
+  const failures = parseMaybeArray(iter?.filter_failures)
+  const tooltip = buildTooltip(meta, iter, failures)
 
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -63,7 +96,8 @@ export default function LLMOutcomeBadge({ outcome, iter }) {
         border: `1px solid ${meta.border}`,
         color: meta.fg,
         fontFamily: 'monospace',
-      }}>
+        cursor: 'help',
+      }} title={tooltip}>
         {meta.label}
       </span>
       {nearMiss && failures.length > 0 && (

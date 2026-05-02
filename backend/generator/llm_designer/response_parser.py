@@ -2,12 +2,20 @@
 ResponseParser — RTB-Flow v1.0 LLM Designer
 
 Extrae el YAML de estrategia desde la respuesta del LLM.
-Soporta dos formatos:
-  1. YAML directo en el contenido (formato preferido para YAML_STRATEGY)
-  2. JSON con campo 'yaml' o 'strategy_yaml'
+
+Contrato principal (v2 — formato estructurado JSON):
+  {"audit": {"hypothesis": "...", "why_changed": "...",
+             "expected_frequency": "...", "main_risk": "..."},
+   "strategy_yaml": "<YAML string>"}
+
+Formatos legacy soportados (compatibilidad backward):
+  1. YAML directo empezando con 'name:' o '---'
+  2. JSON con campo 'yaml' / 'strategy_yaml' / 'yaml_content'
   3. YAML dentro de bloques ```yaml ... ```
 
-También extrae el reasoning del LLM si está presente (texto previo al YAML).
+El campo `audit` del JSON estructurado se expone via `ParseResult.audit_blob`
+para persistencia separada. NO se mezcla con el YAML ni se inyecta al contexto
+del LLM como reasoning largo — solo se guarda en DB para trazabilidad.
 """
 
 from __future__ import annotations
@@ -102,7 +110,13 @@ class ParseResult:
     """YAML parseado como dict Python."""
 
     reasoning: str = ""
-    """Texto de razonamiento previo al YAML (si existe)."""
+    """Texto de razonamiento previo al YAML (formato legacy). Vacío si se usó contrato JSON."""
+
+    audit_blob: str = ""
+    """JSON serializado del campo 'audit' del contrato estructurado.
+    Formato: {"hypothesis": "...", "why_changed": "...",
+              "expected_frequency": "...", "main_risk": "..."}.
+    Vacío si la respuesta vino en formato legacy."""
 
     error: str = ""
     """Mensaje de error si success=False."""
@@ -114,12 +128,18 @@ class ParseResult:
 class ResponseParser:
     """Parsea la respuesta del LLM y extrae el YAML de estrategia.
 
-    El parser intenta múltiples estrategias en orden de preferencia:
-    1. Bloque ```yaml ... ``` explícito
-    2. Bloque ``` ... ``` sin tipo
-    3. Detección de YAML directo (comienza con 'name:')
-    4. JSON con campo 'yaml' o 'strategy_yaml'
-    5. Último intento: parsear todo el texto como YAML
+    Orden de extracción:
+    1. JSON estructurado con campos 'audit' + 'strategy_yaml' (contrato v2)
+    2. Bloque ```yaml ... ``` explícito (legacy)
+    3. Bloque ``` ... ``` sin tipo (legacy)
+    4. YAML directo (comienza con 'name:' o '---') (legacy)
+    5. JSON legacy con campo 'yaml' o 'strategy_yaml'
+    6. Último intento: parsear todo el texto como YAML
+
+    El contrato v2 (JSON estructurado) es la forma preferida porque:
+    - Separa trazabilidad (audit) del YAML ejecutable
+    - Evita truncamientos por chain-of-thought mezclado con el YAML
+    - Permite audit_blob independiente para persistencia en DB
     """
 
     # Expresiones regulares para extraer bloques de código
@@ -127,29 +147,52 @@ class ResponseParser:
     _CODE_BLOCK_RE = re.compile(r"```\s*\n(.*?)```", re.DOTALL)
     _NAME_START_RE = re.compile(r"^name\s*:", re.MULTILINE)
 
+    # Campos requeridos del audit en el contrato v2
+    _AUDIT_FIELDS = frozenset({"hypothesis", "why_changed", "expected_frequency", "main_risk"})
+
     def parse(self, response_content: str) -> ParseResult:
         """Parsea el contenido de la respuesta del LLM.
+
+        Intenta primero el contrato JSON estructurado (v2), luego formatos legacy.
 
         Args:
             response_content: Texto de la respuesta completa del LLM.
 
         Returns:
-            ParseResult con el YAML extraído o error descriptivo.
+            ParseResult con el YAML extraído, audit_blob (si v2), o error.
         """
         if not response_content or not response_content.strip():
             return ParseResult(success=False, error="Respuesta vacía del LLM")
 
         content = response_content.strip()
 
-        # Extraer reasoning (texto antes del YAML)
+        # ── Estrategia 1: Contrato JSON estructurado v2 ───────────────────────
+        json_result = self._try_structured_json(content)
+        if json_result is not None:
+            yaml_candidate, audit_blob = json_result
+            return self._finalize_yaml(yaml_candidate, reasoning="", audit_blob=audit_blob)
+
+        # Si la respuesta empieza como JSON, no intentamos parsearla como YAML libre:
+        # o cumple el contrato v2, o como máximo cae al JSON legacy. Esto evita que
+        # objetos JSON con texto extra/shape incorrecto pasen como YAML dicts.
+        if content.lstrip().startswith("{"):
+            yaml_legacy = self._try_json_legacy(content)
+            if yaml_legacy:
+                return self._finalize_yaml(yaml_legacy, reasoning="", audit_blob="")
+            return ParseResult(
+                success=False,
+                error="Contrato JSON inválido: se esperaba {audit, strategy_yaml} sin texto extra",
+            )
+
+        # ── Estrategias legacy (backward compat) ─────────────────────────────
+        # Extraer reasoning (texto antes del YAML) solo en modo legacy
         reasoning = self._extract_reasoning(content)
 
-        # Intentar cada estrategia de extracción
         yaml_raw = (
             self._try_yaml_block(content)
             or self._try_code_block(content)
             or self._try_direct_yaml(content)
-            or self._try_json(content)
+            or self._try_json_legacy(content)
             or self._try_full_text(content)
         )
 
@@ -160,11 +203,137 @@ class ResponseParser:
                 error="No se encontró YAML válido en la respuesta del LLM",
             )
 
+        return self._finalize_yaml(yaml_raw, reasoning=reasoning, audit_blob="")
+
+    # ── Extracción v2 (contrato JSON estructurado) ────────────────────────────
+
+    def _try_structured_json(self, content: str) -> tuple[str, str] | None:
+        """Intenta extraer YAML y audit del contrato JSON estructurado v2.
+
+        Formato esperado:
+            {"audit": {<4 campos>}, "strategy_yaml": "<yaml string>"}
+
+        Devuelve (yaml_string, audit_blob_json) si tiene éxito, None si no.
+
+        Es tolerante con:
+        - Espacios/newlines al inicio antes del '{' (prefill accidental)
+        - JSON seguido de texto extra (lo ignora)
+
+        Rechaza silenciosamente (retorna None, se cae a legacy) si:
+        - No parece JSON (no empieza con '{')
+        - Falta el campo 'strategy_yaml'
+        - El 'strategy_yaml' está vacío o es solo '---'
+        """
+        # Buscar el primer '{' en los primeros 200 chars para tolerar prefill mínimo
+        trimmed = content.lstrip()
+        if not trimmed.startswith("{"):
+            return None
+
+        # Intentar parsear el JSON (puede haber texto después — usar decoder raw)
+        try:
+            decoder = json.JSONDecoder()
+            data, idx = decoder.raw_decode(trimmed)
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+        if not isinstance(data, dict):
+            return None
+
+        # Extraer strategy_yaml
+        strategy_yaml = data.get("strategy_yaml")
+        if not isinstance(strategy_yaml, str) or not strategy_yaml.strip():
+            return None
+
+        # Rechazar si solo es el placeholder de error
+        if strategy_yaml.strip() == "---":
+            logger.warning(
+                "[ResponseParser] Contrato v2: strategy_yaml='---' (placeholder de error del LLM). "
+                "Se trata como FAIL_PARSE."
+            )
+            return None
+
+        # Validar y serializar audit
+        audit_raw = data.get("audit")
+        audit_blob = self._normalize_audit(audit_raw)
+
+        # Rechazar texto después del JSON: el contrato exige un único objeto limpio.
+        if idx < len(trimmed) and trimmed[idx:].strip():
+            extra = trimmed[idx:].strip()[:80]
+            logger.warning(
+                "[ResponseParser] Contrato v2 inválido: texto adicional después del JSON: %r",
+                extra,
+            )
+            return None
+
+        logger.debug(
+            "[ResponseParser] Contrato v2 detectado. audit_fields=%s yaml_len=%d",
+            list(audit_raw.keys()) if isinstance(audit_raw, dict) else "missing",
+            len(strategy_yaml),
+        )
+        return strategy_yaml.strip(), audit_blob
+
+    def _normalize_audit(self, audit_raw: object) -> str:
+        """Normaliza y serializa el campo audit a JSON string.
+
+        Si audit_raw es un dict con los campos esperados, lo serializa.
+        Si faltan campos o el tipo es incorrecto, rellena con strings vacíos.
+        Trunca cada campo a 200 chars para evitar que el modelo inyecte
+        reasoning largo disfrazado de audit.
+
+        Args:
+            audit_raw: Valor del campo 'audit' en el JSON del LLM.
+
+        Returns:
+            JSON string con los 4 campos del audit normalizados.
+        """
+        MAX_FIELD_CHARS = 120
+
+        if not isinstance(audit_raw, dict):
+            logger.debug(
+                "[ResponseParser] Campo 'audit' ausente o inválido (tipo=%s) — "
+                "se genera audit vacío.",
+                type(audit_raw).__name__ if audit_raw is not None else "None",
+            )
+            return json.dumps(
+                {"hypothesis": "", "why_changed": "", "expected_frequency": "", "main_risk": ""},
+                ensure_ascii=False,
+            )
+
+        normalized: dict[str, str] = {}
+        for field in ("hypothesis", "why_changed", "expected_frequency", "main_risk"):
+            val = audit_raw.get(field, "")
+            if not isinstance(val, str):
+                val = str(val) if val is not None else ""
+            normalized[field] = val[:MAX_FIELD_CHARS]
+
+        # Loguear si hubo campos inesperados extra (puede indicar reasoning disfrazado)
+        unexpected = set(audit_raw.keys()) - self._AUDIT_FIELDS
+        if unexpected:
+            logger.debug(
+                "[ResponseParser] Contrato v2: campos inesperados en audit ignorados: %s",
+                unexpected,
+            )
+
+        return json.dumps(normalized, ensure_ascii=False)
+
+    # ── Finalización común ────────────────────────────────────────────────────
+
+    def _finalize_yaml(self, yaml_raw: str, reasoning: str, audit_blob: str) -> ParseResult:
+        """Parsea y normaliza el YAML extraído, retorna ParseResult final.
+
+        Común tanto para el contrato v2 como para los formatos legacy.
+
+        Args:
+            yaml_raw:   YAML crudo (string, puede tener operadores bare).
+            reasoning:  Texto de razonamiento previo (solo en legacy, vacío en v2).
+            audit_blob: JSON del campo 'audit' (solo en v2, vacío en legacy).
+
+        Returns:
+            ParseResult con success=True si el YAML se parseó correctamente.
+        """
         # Normalizar operadores bare ANTES de parsear.
-        # Previene que `operator: >` sea interpretado por PyYAML como block scalar.
         yaml_raw = _normalize_bare_operators(yaml_raw)
 
-        # Intentar parsear el YAML extraído.
         # Tolerar respuestas con múltiples documentos YAML: tomar el primer dict.
         try:
             yaml_docs = list(yaml.safe_load_all(yaml_raw))
@@ -174,6 +343,7 @@ class ResponseParser:
                 success=False,
                 yaml_raw=yaml_raw,
                 reasoning=reasoning,
+                audit_blob=audit_blob,
                 error=f"YAML inválido: {exc}",
             )
 
@@ -182,6 +352,7 @@ class ResponseParser:
                 success=False,
                 yaml_raw=yaml_raw,
                 reasoning=reasoning,
+                audit_blob=audit_blob,
                 error=f"El YAML no es un dict — tipo obtenido: {type(yaml_dict).__name__}",
             )
 
@@ -191,7 +362,6 @@ class ResponseParser:
                 len(yaml_docs),
             )
 
-        # Normalizar el YAML limpio (re-serializar para formato consistente)
         yaml_content = yaml.dump(
             yaml_dict,
             allow_unicode=True,
@@ -206,9 +376,10 @@ class ResponseParser:
             yaml_content=yaml_content,
             yaml_dict=yaml_dict,
             reasoning=reasoning,
+            audit_blob=audit_blob,
         )
 
-    # ── Estrategias de extracción ─────────────────────────────────────────────
+    # ── Estrategias de extracción legacy ─────────────────────────────────────
 
     def _try_yaml_block(self, content: str) -> str | None:
         """Busca bloques ```yaml ... ```."""
@@ -258,8 +429,8 @@ class ResponseParser:
             return stripped
         return None
 
-    def _try_json(self, content: str) -> str | None:
-        """Intenta parsear como JSON y busca campo yaml/strategy_yaml."""
+    def _try_json_legacy(self, content: str) -> str | None:
+        """Intenta parsear como JSON y busca campo yaml/strategy_yaml (legacy)."""
         try:
             data = json.loads(content)
             if isinstance(data, dict):

@@ -133,12 +133,15 @@ export default function ResultsTable() {
     sortDir,
     expandedId,
     showAllResults,
+    runType,
     setSort,
     setExpanded,
     setShowAllResults,
     saveStrategy,
     downloadYaml,
   } = useGeneratorStore()
+
+  const isManual = runType === 'manual'
 
   const [hoverRow, setHoverRow] = useState(null)
   const [savingId, setSavingId] = useState(null)
@@ -214,20 +217,31 @@ export default function ResultsTable() {
       <div style={S.header}>
         <div style={S.title}>
           Estrategias
-          {results.length > 0 && (
-            <span style={{ color: '#4ade80', fontWeight: 'normal', marginLeft: 8, fontSize: 11 }}>
-              {results.length} pasaron
-            </span>
-          )}
-          {allResults.length > results.length && (
-            <span style={{ color: '#6b7280', fontWeight: 'normal', marginLeft: 6, fontSize: 11 }}>
-              / {allResults.length} total
-            </span>
+          {isManual ? (
+            // Manual: mostrar total evaluadas, sin distinción passed/failed
+            allResults.length > 0 && (
+              <span style={{ color: '#93c5fd', fontWeight: 'normal', marginLeft: 8, fontSize: 11 }}>
+                {allResults.length} evaluada{allResults.length !== 1 ? 's' : ''}
+              </span>
+            )
+          ) : (
+            <>
+              {results.length > 0 && (
+                <span style={{ color: '#4ade80', fontWeight: 'normal', marginLeft: 8, fontSize: 11 }}>
+                  {results.length} pasaron
+                </span>
+              )}
+              {allResults.length > results.length && (
+                <span style={{ color: '#6b7280', fontWeight: 'normal', marginLeft: 6, fontSize: 11 }}>
+                  / {allResults.length} total
+                </span>
+              )}
+            </>
           )}
         </div>
 
-        {/* Toggle passed/all */}
-        {allResults.length > 0 && (
+        {/* Toggle passed/all — solo en modo auto/llm */}
+        {!isManual && allResults.length > 0 && (
           <div style={S.toggleRow}>
             <label style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
               <input
@@ -249,8 +263,10 @@ export default function ResultsTable() {
             ? 'Esperando resultados...'
             : status === 'idle'
             ? 'Configura y ejecuta el generador para ver estrategias'
+            : isManual
+            ? 'El backtest no produjo resultados — revisá el YAML y el rango de fechas'
             : 'Ninguna estrategia paso los filtros — prueba relajar los criterios'}
-          {status === 'completed' && results.length === 0 && allResults.length > 0 && (
+          {!isManual && status === 'completed' && results.length === 0 && allResults.length > 0 && (
             <div style={{ marginTop: 6, fontSize: 11 }}>
               Hay {allResults.length} estrategia(s) con 0 trades o que no cumplieron los filtros.
               <br />

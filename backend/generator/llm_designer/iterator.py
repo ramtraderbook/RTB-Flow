@@ -233,6 +233,8 @@ class StrategyIterator:
 
         # Estado del loop
         self._stop_flag = asyncio.Event()
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()  # no pausado por defecto
         self._total_cost: float = 0.0
 
         # Callback de actividad granular (inyectado desde GeneratorEngine)
@@ -288,7 +290,19 @@ class StrategyIterator:
     def stop(self) -> None:
         """Solicita detención cooperative del loop al final de la iteración en curso."""
         self._stop_flag.set()
+        # Si estaba pausado, despertar para que procese el stop
+        self._pause_event.set()
         logger.info("[StrategyIterator] Detención solicitada externamente.")
+
+    def pause(self) -> None:
+        """Solicita pausa cooperative del loop: se detendrá entre iteraciones."""
+        self._pause_event.clear()
+        logger.info("[StrategyIterator] Pausa solicitada externamente.")
+
+    def resume(self) -> None:
+        """Reanuda un loop pausado."""
+        self._pause_event.set()
+        logger.info("[StrategyIterator] Reanudación solicitada externamente.")
 
     def register_activity_callback(self, callback: Callable) -> None:
         """Registra callback para emitir actividad granular por step (DI desde GeneratorEngine)."""
@@ -351,11 +365,49 @@ class StrategyIterator:
         self._failed_count = 0
         # Tracking para temperature adaptativa
         self._no_improvement_count = 0
+        # Conteo de errores consecutivos del provider (para corte temprano)
+        # Si el provider está caído/inaccesible N veces seguidas, no tiene sentido
+        # seguir quemando iteraciones. N = MAX_CONSECUTIVE_PROVIDER_ERRORS.
+        consecutive_provider_errors = 0
 
         logger.info(
             "[StrategyIterator] Iniciando loop run_id=%s max_iter=%d target_passed=%d budget=$%.4f",
             run_id, max_iter, self._cfg.target_passed, self._cfg.max_budget_usd,
         )
+
+        # ── Guardrail de fechas: abortar antes del primer LLM call ───────────
+        # Un rango inválido/inverso causa FAIL_BACKTEST en TODAS las iteraciones,
+        # quemando tokens LLM sin posibilidad de producir un PASS.
+        _date_from = self._run.date_from or ""
+        _date_to = self._run.date_to or ""
+        if _date_from and _date_to:
+            try:
+                from datetime import datetime as _dt_chk
+                _d0_chk = _dt_chk.strptime(_date_from, "%Y-%m-%d")
+                _d1_chk = _dt_chk.strptime(_date_to, "%Y-%m-%d")
+                if _d0_chk >= _d1_chk:
+                    _err_range = (
+                        f"Rango de fechas inválido: date_from={_date_from} >= date_to={_date_to}. "
+                        "Abortando loop sin consumir tokens."
+                    )
+                    logger.error("[StrategyIterator] %s", _err_range)
+                    summary.stop_reason = StopReason.ERROR
+                    try:
+                        await self._storage.mark_run_completed(
+                            run_id=run_id,
+                            final_status="failed",
+                            best_fitness=0.0,
+                            passed_count=0,
+                            failed_count=0,
+                            stop_reason="error",
+                        )
+                    except Exception:
+                        pass
+                    raise ValueError(_err_range)
+            except ValueError:
+                raise
+            except Exception as exc_dates:
+                logger.warning("[StrategyIterator] No se pudo validar rango de fechas: %s", exc_dates)
 
         try:
             for iteration in range(1, max_iter + 1):
@@ -373,6 +425,17 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.STOPPED
                     logger.info("[StrategyIterator] Loop detenido externamente en iteración %d", iteration)
                     break
+
+                # ── Check de pausa externa (espera cooperativa entre iteraciones) ──
+                if not self._pause_event.is_set():
+                    logger.info("[StrategyIterator] Loop pausado — esperando reanudación...")
+                    await self._pause_event.wait()
+                    # Después de reanudar, verificar si llegó un stop durante la pausa
+                    if self._stop_flag.is_set():
+                        summary.stop_reason = StopReason.STOPPED
+                        logger.info("[StrategyIterator] Stop detectado al reanudar — saliendo")
+                        break
+                    logger.info("[StrategyIterator] Loop reanudado en iteración %d", iteration)
 
                 # ── Ejecutar iteración ────────────────────────────────────────────
                 logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
@@ -395,6 +458,7 @@ class StrategyIterator:
                 if iter_result.passed:
                     summary.passed_count += 1
                     consecutive_failures = 0
+                    consecutive_provider_errors = 0  # reset: el provider respondió OK
                     # Persistir a memoria SIEMPRE (independiente de use_memory).
                     # use_memory controla solo si se INYECTA en el prompt; el guardado
                     # post-validación es siempre activo.
@@ -408,17 +472,30 @@ class StrategyIterator:
                     # Provider error transitorio (HTTP 5xx, timeout, etc) — NO es
                     # falla del LLM ni del YAML. NO debe consumir max_failures.
                     summary.failed_count += 1  # sí contar en stats globales
+                    consecutive_provider_errors += 1
                     # NO incrementar consecutive_failures: el próximo intento
                     # probablemente funcione y no queremos abortar el run por
                     # un hipo del proveedor.
                     logger.warning(
-                        "[StrategyIterator] iter=%d marcada como transient_provider_error "
-                        "— NO consume max_failures. consecutive=%d (sin cambio).",
-                        iteration, consecutive_failures,
+                        "[StrategyIterator] iter=%d FAIL_PROVIDER "
+                        "— NO consume max_failures. consecutive_provider_errors=%d/%d.",
+                        iteration, consecutive_provider_errors,
+                        self._MAX_CONSECUTIVE_PROVIDER_ERRORS,
                     )
+                    # ── Corte temprano por provider no disponible ─────────────
+                    if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
+                        logger.error(
+                            "[StrategyIterator] Provider inaccesible %d veces consecutivas "
+                            "— abortando run con stop_reason=provider_unavailable. "
+                            "Verificar modelo/proveedor configurado.",
+                            consecutive_provider_errors,
+                        )
+                        summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
+                        break
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
                     consecutive_failures += 1
+                    consecutive_provider_errors = 0  # el provider respondió (aunque el LLM falló)
                     # Guardar near-miss si tiene señal útil (fitness_score > 0
                     # o falló por un solo criterio de fitness).
                     # NO guardar parse/validate fails (sin yaml → sin señal útil).
@@ -453,17 +530,19 @@ class StrategyIterator:
                 self._passed_count = summary.passed_count
                 self._failed_count = summary.failed_count
 
-                # Actualizar best en storage
-                if iter_result.fitness_score > 0:
-                    try:
-                        await self._storage.update_run_stats(
-                            run_id=run_id,
-                            best_fitness=summary.best_fitness,
-                            passed_count=summary.passed_count,
-                            failed_count=summary.failed_count,
-                        )
-                    except Exception as exc:
-                        logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
+                # Actualizar stats del run en storage: siempre, no solo si fitness > 0.
+                # Bug detectado run llm_c15359bf00cd: total_tested/failed/passed quedaban en 0
+                # porque el guard anterior (fitness_score > 0) excluía iteraciones con
+                # FAIL_PARSE / FAIL_VALIDATE / FAIL_BACKTEST donde fitness es 0.
+                try:
+                    await self._storage.update_run_stats(
+                        run_id=run_id,
+                        best_fitness=summary.best_fitness,
+                        passed_count=summary.passed_count,
+                        failed_count=summary.failed_count,
+                    )
+                except Exception as exc:
+                    logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
 
                 last_result = iter_result
 
@@ -510,6 +589,7 @@ class StrategyIterator:
             StopReason.TARGET_REACHED, StopReason.MAX_ITERATIONS,
             StopReason.BUDGET_EXCEEDED, StopReason.PATIENCE_REACHED,
             StopReason.MAX_FAILURES, StopReason.STOPPED,
+            StopReason.PROVIDER_UNAVAILABLE,
         )
         if stop_reason_met:
             try:
@@ -630,6 +710,13 @@ class StrategyIterator:
     #   una vez más mientras refina sin que sea stall real.
     # - Demasiado alto (5): se queman demasiadas iters antes del aviso.
     _FAMILY_STALL_THRESHOLD: int = 3
+
+    # Umbral de errores CONSECUTIVOS del provider antes de abortar el run.
+    # Si el provider está caído N veces seguidas, no tiene sentido gastar
+    # el budget restante del run. NO aplica a errores intercalados (un error
+    # de provider seguido de una respuesta exitosa resetea el contador).
+    # Valor 3: suficiente para detectar caída real sin abortar por un hipo puntual.
+    _MAX_CONSECUTIVE_PROVIDER_ERRORS: int = 3
 
     def _update_family_stall_tracker(
         self,
@@ -809,13 +896,18 @@ class StrategyIterator:
                 LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,
                 LLMRateLimitError,
             )
-            # Clasificación correcta de errores del PROVIDER (no del LLM):
-            #   - LLMConfigError (401, 403): config rota → abortar run
-            #   - 5xx, timeout, rate limit, connection: error transitorio del
-            #     servidor → marcar como fail_parse pero NO contar contra
-            #     max_failures (esos son fallas del LLM, no del transporte).
-            # Bug detectado run llm_c3fc46b6c9f3 iter 8: HTTP 503 de Cloudflare
-            # se clasificó como fail_parse y consumió 1 iter del budget.
+            # ── Clasificación de errores del PROVIDER (no del LLM) ──────────
+            # Tres categorías:
+            #   A) LLMConfigError (401, 403): config rota → abortar run
+            #      (credenciales inválidas no se resuelven reintentando)
+            #   B) 5xx, timeout, rate limit, connection error: error TRANSITORIO
+            #      del servidor/red → FAIL_PROVIDER con rejection_layer='provider'
+            #      NO cuenta contra max_failures (no es falla del LLM/YAML).
+            #      Se rastrean consecutive_provider_errors para corte temprano.
+            #   C) Otros: FAIL_PARSE (error en el lado del LLM/respuesta)
+            # Bug original: runs llm_6170811c7c59 / llm_25d43a904f39 usaron
+            # opencode_zen/minimax-m2.5 → HTTP 500 en todos los reintentos →
+            # se guardaban como fail_backtest/FAIL_BT confundiendo la causa.
             is_transient_api_error = (
                 isinstance(exc, LLMAPIError)
                 and isinstance(getattr(exc, "status_code", None), int)
@@ -824,28 +916,53 @@ class StrategyIterator:
             is_provider_error = isinstance(exc, (
                 LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
             )) or is_transient_api_error
-            result.error_msg = f"LLM error: {exc}"
+
+            # Extraer status_code y error_type para persistencia
+            _status_code: int | None = getattr(exc, "status_code", None)
+            _error_type = type(exc).__name__
+            _provider_name: str | None = getattr(exc, "provider", None)
+
+            result.error_msg = (
+                f"Provider error [{_error_type}]: {exc}"
+                if is_provider_error
+                else f"LLM error: {exc}"
+            )
             result.outcome = (
-                IterationOutcome.FAIL_BACKTEST if is_provider_error
+                IterationOutcome.FAIL_PROVIDER if is_provider_error
                 else IterationOutcome.FAIL_PARSE
             )
             result.transient_provider_error = is_provider_error
             result.latency_ms = (time.time() - t0) * 1000
+
             if is_provider_error:
                 logger.warning(
-                    "[StrategyIterator] Provider error (no del LLM) en iter=%d "
-                    "(tipo=%s) — clasificado como FAIL_BACKTEST, NO consume max_failures: %s",
-                    iteration, type(exc).__name__, str(exc)[:200],
+                    "[StrategyIterator] FAIL_PROVIDER iter=%d "
+                    "(tipo=%s status=%s provider=%s) — NO consume max_failures: %s",
+                    iteration, _error_type, _status_code, _provider_name, str(exc)[:200],
                 )
             else:
                 logger.error(
                     "[StrategyIterator] LLM request fallido en iter=%d: %s",
                     iteration, exc,
                 )
-            await self._persist_iteration(result, iteration)
+
+            # Persistir con rejection_layer='provider' si es error de provider
+            if is_provider_error:
+                await self._persist_rejected(
+                    result=result,
+                    iteration_number=iteration,
+                    rejection_layer="provider",
+                    rejection_details=result.error_msg,
+                    rejection_payload={
+                        "error_type": _error_type,
+                        "status_code": _status_code,
+                        "provider": _provider_name,
+                    },
+                )
+            else:
+                await self._persist_iteration(result, iteration)
+
             # Errores de configuración/credenciales NO se resuelven reintentando.
-            # Propagar para que el loop aborte con stop_reason=ERROR en vez de
-            # quemar las 25 iteraciones acumulando "fail_parse" idénticos.
             if isinstance(exc, LLMConfigError):
                 logger.error(
                     "[StrategyIterator] Error de configuración del provider — "
@@ -859,6 +976,44 @@ class StrategyIterator:
         result.completion_tokens = response.usage.completion_tokens
         result.cost_usd = response.usage.estimated_cost_usd
         result.latency_ms = response.latency_ms
+
+        # ── Guardrail de truncamiento: detectar respuesta cortada por max_tokens ──
+        # Si completion_tokens >= max_tokens configurado, la respuesta probablemente
+        # fue truncada → el YAML estará incompleto → FAIL_PARSE innecesario.
+        # Marcar como FAIL_PARSE con mensaje específico para que el LLM reciba
+        # feedback de "generar YAML más corto, sin razonamiento largo".
+        # No rompe proveedores que no exponen finish_reason (comprobamos ambos).
+        _max_tokens_cfg = getattr(self._cfg, "max_tokens", 0) or 0
+        _completion_toks = result.completion_tokens or 0
+        _finish_reason = getattr(response, "finish_reason", None) or ""
+        _finish_reason_lower = _finish_reason.lower() if isinstance(_finish_reason, str) else ""
+        _is_truncated = (
+            (_max_tokens_cfg > 0 and _completion_toks >= _max_tokens_cfg)
+            or _finish_reason_lower in ("length", "max_tokens")
+        )
+        if _is_truncated:
+            _trunc_msg = (
+                f"Respuesta LLM probablemente truncada: completion_tokens={_completion_toks} "
+                f">= max_tokens={_max_tokens_cfg} (finish_reason={_finish_reason!r}). "
+                "Generar YAML más corto — sin razonamiento largo, sin comentarios, solo YAML."
+            )
+            logger.warning(
+                "[StrategyIterator] TRUNCATION_GUARD iter=%d %s",
+                iteration, _trunc_msg,
+            )
+            result.error_msg = _trunc_msg
+            result.outcome = IterationOutcome.FAIL_PARSE
+            result.yaml_raw = response.content[:500] if response.content else ""
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(
+                result=result,
+                iteration_number=iteration,
+                rejection_layer="parse",
+                rejection_details=_trunc_msg,
+                rejection_payload={"truncated": True, "completion_tokens": _completion_toks,
+                                   "max_tokens": _max_tokens_cfg, "finish_reason": _finish_reason},
+            )
+            return result
 
         # Añadir el prompt del usuario al historial
         # (el último mensaje USER del request, que es el nuevo turno)
@@ -897,6 +1052,7 @@ class StrategyIterator:
         # Estamos pagando esos tokens igual — capturarlos cuesta cero extra.
         provider_reasoning = (response.reasoning or "").strip()
         result.llm_reasoning = provider_reasoning or parse_result.reasoning
+        result.audit_blob = parse_result.audit_blob or ""
         result.yaml_raw = parse_result.yaml_raw
 
         # Fix C (light) — snippet del reasoning al log INFO. Source ('provider'
@@ -1057,11 +1213,11 @@ class StrategyIterator:
         t_validate = time.time() - t_validate_start
 
         # ── 5b. Validación semántica (R01-R08 + RA01 del arquetipo) ──────────
-        # Hasta 2 reintentos si falla la validación semántica.
-        # Cada reintento reconstruye el LLM request con los errores semánticos
-        # inyectados como feedback y obtiene una nueva respuesta del LLM.
-        # Si agotan los reintentos, se marca FAIL_VALIDATE con razón semántica.
-        MAX_SEMANTIC_RETRIES = 2
+        # Hasta `semantic_repair_attempts` reintentos si falla la validación semántica.
+        # Configurable en DesignerConfig.semantic_repair_attempts (default 1).
+        # Tradeoff: más reintentos = mayor chance de autocorrección, más costo LLM.
+        # Para reducir costo en modelos caros, usar semantic_repair_attempts=0 o 1.
+        _sem_retries = max(0, getattr(self._cfg, "semantic_repair_attempts", 1))
         yaml_dict, result, semantic_early_return = await self._run_semantic_validation_with_retry(
             yaml_dict=yaml_dict,
             result=result,
@@ -1071,7 +1227,7 @@ class StrategyIterator:
             t_parse=t_parse,
             t_validate=t_validate,
             run_id=run_id,
-            max_retries=MAX_SEMANTIC_RETRIES,
+            max_retries=_sem_retries,
         )
         if semantic_early_return:
             return result
@@ -1501,10 +1657,13 @@ class StrategyIterator:
 
         if directional_count and lax_activity_count and selective_anchor_count == 0:
             errors.append(
-                "Combinación direccional continua + volumen/actividad laxa sin ancla estructural/OI: "
-                "suele sobre-operar y no generaliza. Agregá una ancla causal selectiva "
-                "(OI change/trend, VWAP/price level/tap/breakout, volume percentile >=85) "
-                "o mové el filtro laxo a optional."
+                "Combinación de indicador direccional continuo + filtro de volumen/actividad laxa "
+                "sin ancla causal selectiva: suele sobre-operar y no generaliza. "
+                "SOLUCIÓN — agrega en required_conditions (NO en optional_conditions) al menos "
+                "una ancla selectiva: OI change/trend, tap/breakout de nivel de precio, "
+                "VWAP position, o volume_*_percentile >= 85. "
+                "Una ancla en optional_conditions NO satisface este guard porque min_required "
+                "puede no exigirla en cada trade."
             )
 
         mono_required_name = conds[0][0] if len(conds) == 1 else ""
@@ -1533,9 +1692,12 @@ class StrategyIterator:
                         break
             if optional_min < 1 or not has_selective_optional:
                 errors.append(
-                    f"{mono_required_name} como mono-trigger necesita al menos una optional obligatoria "
-                    "con ancla selectiva de estructura/OI/VWAP. Si no, opera demasiados eventos "
-                    "sin contexto y no debería generalizar fuera del backtest."
+                    f"{mono_required_name} como mono-trigger de alta frecuencia necesita "
+                    "al menos una ancla selectiva en required_conditions "
+                    "(estructura/OI/VWAP/nivel de precio). "
+                    "IMPORTANTE: una ancla en optional_conditions NO satisface este guard — "
+                    "el guard evalúa required_conditions únicamente, porque optional "
+                    "puede no cumplirse en cada trade y dejaría el trigger sin filtro."
                 )
 
         has_delta_accum_5m = any(name == "delta_accum_24bars_5m" and op in {">", "<", ">=", "<="} for name, op, _ in conds)
@@ -1866,7 +2028,7 @@ class StrategyIterator:
         Args:
             result:             IterationResult con los datos de la iteración.
             iteration_number:   Número de iteración (1-based).
-            rejection_layer:    'parse' | 'syntactic' | 'archetype'.
+            rejection_layer:    'parse' | 'syntactic' | 'archetype' | 'fire_rate' | 'provider'.
             rejection_details:  Resumen humano del rechazo.
             rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
         """
@@ -1910,6 +2072,7 @@ class StrategyIterator:
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,
+                audit_blob=result.audit_blob or "",
             )
         except Exception as exc:
             logger.warning(
@@ -2094,19 +2257,12 @@ class StrategyIterator:
             if fitness_result is not None:
                 fitness_payload.update(fitness_result.to_dict())
 
-            # Fix C (light) — audit_blob: feedback enviado al LLM + reasoning
-            # recibido. Persistido en raw_yaml de la DB. Útil para auditar
-            # POSTERIOR al run (qué le dijimos al modelo, qué pensó). NO se
-            # loguea al archivo — solo en la DB. Truncamos a 16KB total para
-            # no inflar storage si el contexto crece mucho.
-            import json as _json
-            _audit = {
-                "feedback": (result.feedback_sent or "")[:8000],
-                "reasoning": (result.llm_reasoning or "")[:8000],
-            }
-            audit_blob = _json.dumps(_audit, ensure_ascii=False) if (
-                result.feedback_sent or result.llm_reasoning
-            ) else ""
+            # audit_blob: SOLO el audit del contrato v2 {hypothesis, why_changed,
+            # expected_frequency, main_risk}. Si el modelo respondió en formato
+            # legacy (sin campo `audit`), se persiste "" — NO se guarda el
+            # fallback {feedback, reasoning} en llm_audit_json porque mezcla
+            # datos de control interno con datos de auditoría del modelo.
+            audit_blob = result.audit_blob or ""
 
             await self._storage.save_llm_iteration(
                 run_id=self._run.run_id,

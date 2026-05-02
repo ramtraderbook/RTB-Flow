@@ -155,13 +155,19 @@ class GeneratorEngine:
         logger.info("Stop solicitado — se detendrá al terminar la iteración actual.")
 
     def request_pause(self) -> None:
-        """Solicita pausar el run actual (se pausa entre backtests)."""
+        """Solicita pausar el run actual (se pausa entre backtests/iteraciones)."""
         self._pause_event.clear()
-        logger.info("Pause solicitado — se pausará al terminar la estrategia actual.")
+        # Propagar al StrategyIterator activo si existe
+        if self._current_iterator is not None and hasattr(self._current_iterator, "pause"):
+            self._current_iterator.pause()
+        logger.info("Pause solicitado — se pausará al terminar la iteración actual.")
 
     def request_resume(self) -> None:
         """Reanuda un run pausado."""
         self._pause_event.set()
+        # Propagar al StrategyIterator activo si existe
+        if self._current_iterator is not None and hasattr(self._current_iterator, "resume"):
+            self._current_iterator.resume()
         logger.info("Resume solicitado — reanudando generación.")
 
     @property
@@ -324,9 +330,39 @@ class GeneratorEngine:
                     except (asyncio.CancelledError, Exception):
                         pass
 
-            # Saltar si sin trades
+            # Sin trades: en auto se salta, pero en manual DEBE persistirse
+            # como resultado inspeccionable. Manual no es un filtro de calidad;
+            # es una herramienta de construcción/debug de estrategias.
             if not metrics or metrics.get("total_trades", 0) == 0:
                 logger.info("SKIP 0 trades: %s", name)
+                if config.mode == "manual":
+                    result = FitnessResult(
+                        strategy_name=name,
+                        net_profit=float((metrics or {}).get("net_profit", 0.0) or 0.0),
+                        profit_factor=0.0,
+                        max_drawdown_pct=float((metrics or {}).get("max_drawdown_pct", 0.0) or 0.0),
+                        total_trades=0,
+                        win_rate=0.0,
+                        avg_trade_pnl=0.0,
+                        max_consecutive_losses=0,
+                        payout_ratio=0.0,
+                        sharpe=0.0,
+                        sortino=0.0,
+                        avg_duration_minutes=0.0,
+                        ret_dd_ratio=0.0,
+                        stagnation_pct=100.0,
+                        stability=0.0,
+                        fitness_score=0.0,
+                        passes_filters=False,
+                        filter_failures=["0 trades — la estrategia no generó entradas en el rango evaluado"],
+                        backtest_mode=config.combinator.backtest_mode,
+                        period_days=period_days,
+                    )
+                    result.direction = strategy_dict.get("direction", "LONG")
+                    result.yaml_content = yaml.dump(strategy_dict, allow_unicode=True, default_flow_style=False)
+                    result.equity_curve = equity_curve or []
+                    result.exit_reasons_summary = {}
+                    all_results.append(result)
                 tested += 1
                 await asyncio.sleep(0)
                 continue

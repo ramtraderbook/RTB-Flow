@@ -333,6 +333,25 @@ class LLMRunConfig:
             errors.append("trigger_timeframes no puede estar vacío")
         if not self.indicator_filters.get("modules"):
             errors.append("indicator_filters.modules no puede estar vacío")
+        # Validación de rango de fechas: date_from debe ser anterior a date_to.
+        # Un rango inverso genera múltiples FAIL_BACKTEST y desperdicia tokens LLM.
+        if self.date_from and self.date_to:
+            try:
+                from datetime import datetime as _dt
+                _d0 = _dt.strptime(self.date_from, "%Y-%m-%d")
+                _d1 = _dt.strptime(self.date_to, "%Y-%m-%d")
+                if _d0 >= _d1:
+                    errors.append(
+                        f"Rango de fechas inválido: date_from ({self.date_from}) "
+                        f"debe ser anterior a date_to ({self.date_to}). "
+                        "Un rango inverso o nulo causa FAIL_BACKTEST en todas las iteraciones."
+                    )
+            except ValueError as exc:
+                errors.append(f"Formato de fecha inválido: {exc}")
+        elif not self.date_from:
+            errors.append("date_from no puede estar vacío")
+        elif not self.date_to:
+            errors.append("date_to no puede estar vacío")
         return errors
 
     def to_db_dict(self) -> dict[str, Any]:

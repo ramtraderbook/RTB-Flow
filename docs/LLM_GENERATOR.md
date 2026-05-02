@@ -100,7 +100,7 @@ Por cada iteración:
 7a. validate_strategy_dict_strict(yaml_dict, registry)    → errores sintácticos
     validate_strategy_dict_with_catalog(yaml_dict, catalog) → fallback sin registry
     validate_strategy_dict(yaml_dict)                      → solo estructura (último fallback)
-7b. _run_semantic_validation_with_retry(yaml_dict, archetype) → R01-R08 + RA01 (máx 2 reintentos)
+7b. _run_semantic_validation_with_retry(yaml_dict, archetype) → R01-R08 + RA01 (máx `semantic_repair_attempts` reintentos, configurable en DesignerConfig, default 1)
     └── Si reintento exitoso: re-valida sintácticamente antes de aceptar
 7c. _detect_fire_rate_antipatterns(yaml_dict)   → rechaza setups de alta frecuencia/sin ancla causal
 8.  _apply_position_size_override(yaml_dict)    → inyecta sizing desde run_config
@@ -109,6 +109,33 @@ Por cada iteración:
 11. GeneratorStorage.save_llm_iteration(...)    → persiste en SQLite
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
+
+### Contrato de respuesta v2 y `audit_blob`
+
+El LLM responde con un JSON estructurado que tiene dos claves obligatorias:
+
+```json
+{
+  "audit": {
+    "hypothesis": "...",
+    "why_changed": "...",
+    "expected_frequency": "...",
+    "main_risk": "..."
+  },
+  "strategy_yaml": "name: ...\n..."
+}
+```
+
+`ResponseParser._try_structured_json()` extrae ambos. El campo `audit` se normaliza vía
+`_normalize_audit()` a los 4 campos compactos y se serializa como `audit_blob` en `ParseResult`.
+
+**Regla de persistencia de `audit_blob`:**
+- Si el modelo responde en contrato v2 → `llm_audit_json` en SQLite recibe el JSON compacto
+  `{hypothesis, why_changed, expected_frequency, main_risk}`.
+- Si el modelo responde en formato legacy (solo YAML, sin campo `audit`) → `llm_audit_json = ""`
+  (cadena vacía). **NO** se persiste un fallback `{feedback, reasoning}` en ese campo, porque
+  mezclaría datos de control interno con datos de auditoría del modelo.
+- `feedback_sent` y `llm_reasoning` se persisten en columnas propias; no en `llm_audit_json`.
 
 ### Guard anti fire-rate / anti-overfitting
 
@@ -134,6 +161,9 @@ Anclas causales aceptables:
 - Estructura/VWAP/niveles: VWAP position/taps, previous high/low taps/breakouts.
 - Participación realmente selectiva: `volume_*_percentile >= 85` o `volume_*_regime == EXPLOSIVE`.
 
+> **IMPORTANTE:** la ancla debe ir en `required_conditions`. Una ancla en `optional_conditions`
+> **no** satisface este guard porque `min_required` puede no exigirla en cada trade.
+
 Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"` y no consume backtest.
 
 ### Criterios de parada (verificados ANTES de cada iteración)
@@ -146,7 +176,11 @@ Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"`
 4. no_improvement_count >= patience     → StopReason.PATIENCE_REACHED
 5. stop_flag.is_set()                   → StopReason.STOPPED
 6. loop for exhausted                   → StopReason.MAX_ITERATIONS
+# Evaluado inline durante el loop (no en _check_stop_criteria):
+7. consecutive_provider_errors >= 3     → StopReason.PROVIDER_UNAVAILABLE
 ```
+
+> **Nota:** `consecutive_provider_errors` se resetea a 0 cada vez que el provider responde correctamente (iter `pass` o cualquier falla del LLM/YAML). Solo cuenta errores **consecutivos** del provider, no acumulados. Un error de provider intercalado entre dos iters exitosas no acerca al corte.
 
 ### Validación semántica — Reglas R01-R08
 
@@ -166,6 +200,23 @@ Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"`
 **RA01** (en `archetypes.py`): el YAML debe satisfacer las `required_families` del arquetipo seleccionado.
 RA01 vive en `archetypes.py` — no en `semantic_validator.py` — porque requiere conocer la spec del
 arquetipo, y colocarlo ahí evita importaciones circulares.
+
+#### Feedback mecánico R01 y RA01 en el iterate prompt
+
+Cuando la iteración falla con R01 o RA01, el prompt de la siguiente iteración incluye candidatos
+concretos del catálogo filtrado del run (no ejemplos inventados):
+
+- **R01**: `PromptBuilder._build_r01_filter_candidates_snippet()` — dado el trigger ofensor,
+  lista hasta 6 indicadores `filter`/`either` de la **misma family** disponibles en el catálogo
+  del run, con TF y rol. Permite que el LLM reemplace el trigger por un filter sin adivinar nombres.
+
+- **RA01**: `PromptBuilder._build_ra01_candidates_snippet()` — por cada slot `required_families`
+  del arquetipo activo, lista hasta 8 candidatos reales del catálogo filtrado, con family, horizons
+  y role_hint. Además aclara explícitamente que `optional_conditions` no satisfacen RA01.
+  El mismo mecanismo existe en `build_semantic_retry_request` para los reintentos semánticos.
+
+> **Nota**: los candidatos se extraen del `catalog_snapshot` del run activo — son exactamente los
+> indicadores disponibles en ese run, no una lista global.
 
 ### Dos catálogos
 
@@ -300,6 +351,11 @@ class DesignerConfig:
     compact_history: bool = True        # Si True, compacta mensajes ASSISTANT antiguos
     compact_keep_last_turns: int = 2    # Turnos ASSISTANT recientes que NO se compactan
     compact_assistant_max_chars: int = 200  # Máximo de chars por mensaje compactado
+
+    # Reparación semántica
+    semantic_repair_attempts: int = 1   # Reintentos LLM para corregir R01-R08/RA01 (0=sin reintentos)
+                                        # Default 1: bajo costo, un intento antes de rechazar.
+                                        # 2: comportamiento original (mayor autocorrección, ~2x costo).
 ```
 
 ### `IterationOutcome` (enum)
@@ -312,7 +368,10 @@ class DesignerConfig:
 | `fail_parse` | YAML inválido o LLM error |
 | `fail_validate` | YAML parseable pero estructura inválida |
 | `fail_semantic` | YAML estructuralmente válido pero rechazado por validador semántico (R01-R08 / RA01) |
+| `fail_provider` | Error del provider LLM (HTTP 5xx, timeout, conexión, rate limit) — no es falla del YAML ni del backtest |
 | `skipped` | dry_run=True, no se ejecutó backtest |
+
+> **`fail_provider` vs `fail_backtest`:** `fail_provider` significa que el provider LLM no respondió correctamente (red caída, servicio 500, rate limit). No hay YAML generado ni backtest ejecutado. `fail_backtest` significa que el LLM respondió OK y generó un YAML válido, pero el backtester falló al ejecutarlo.
 
 ### `StopReason` (enum)
 
@@ -321,9 +380,10 @@ class DesignerConfig:
 | `target_reached` | Se alcanzaron N estrategias aprobadas |
 | `max_iterations` | Se agotaron todas las iteraciones |
 | `budget_exceeded` | Se superó el presupuesto USD |
-| `max_failures` | Demasiados fallos consecutivos |
+| `max_failures` | Demasiados fallos consecutivos del LLM/YAML |
 | `patience_reached` | N iteraciones sin mejorar best_fitness |
 | `stopped` | `stop()` llamado externamente |
+| `provider_unavailable` | Provider LLM inaccesible N veces consecutivas (`_MAX_CONSECUTIVE_PROVIDER_ERRORS=3`) |
 | `error` | Error fatal no recuperable |
 
 ---
@@ -335,13 +395,54 @@ Prefijo: `/api/generator`
 | Método | Ruta | Descripción |
 |--------|------|-------------|
 | `POST` | `/llm/runs` | Inicia un nuevo run LLM (lanza subprocess) |
-| `POST` | `/llm/runs/{id}/stop` | Detiene el run en curso (señal vía DB) |
+| `POST` | `/llm/runs/{id}/stop` | Detiene el run en curso (señal vía DB, cooperativo) |
+| `POST` | `/llm/runs/{id}/pause` | Pausa el run entre iteraciones (señal vía DB, cooperativo) |
+| `POST` | `/llm/runs/{id}/resume` | Reanuda un run pausado (señal vía DB) |
 | `GET` | `/llm/runs/active` | Run LLM actualmente en ejecución (rehydration frontend) |
 | `GET` | `/llm/runs/{id}/status` | Estado + estadísticas del run |
 | `GET` | `/llm/runs/{id}/iterations` | Lista todas las iteraciones |
 | `GET` | `/llm/runs/{id}/top` | Top-N estrategias aprobadas |
 | `GET` | `/llm/runs` | Lista runs LLM (historial) |
 | `DELETE` | `/llm/runs/{id}` | Elimina un run |
+
+### Control cooperativo de Stop y Pause (subprocess)
+
+El run LLM corre en un subprocess separado (`backend/generator/worker.py`). Los controles DETENER y PAUSAR son **cooperativos**: no matan el proceso inmediatamente, sino que señalizan vía columnas en la DB y el worker las honra entre iteraciones.
+
+#### Arquitectura del watcher
+
+El worker arranca una tarea asyncio independiente (`_db_watcher`) que sondea la DB cada **5 segundos**:
+
+```
+DB (generator_runs)
+  stop_requested = 1  →  watcher detecta  →  engine.request_stop()  →  iterator.stop()
+                          (en ≤5s)             loop termina al final de la iteración
+  pause_requested = 1 →  watcher detecta  →  engine.request_pause() →  iterator.pause()
+                          (en ≤5s)             loop espera antes de la próxima iteración
+  pause_requested = 0 →  watcher detecta  →  engine.request_resume() → iterator.resume()
+                          (en ≤5s)             loop reanuda
+```
+
+**Ventaja respecto al diseño anterior**: el sondeo es independiente de los callbacks de progreso. Funciona aunque la iteración actual tarde varios minutos (llamada LLM lenta, backtest largo). En el diseño anterior el check solo ocurría si se emitía un evento de progreso.
+
+#### Latencia esperada
+
+| Acción | Latencia máxima |
+|--------|-----------------|
+| DETENER | Tiempo del watcher (~5s) + tiempo de fin de iteración actual |
+| PAUSAR | Tiempo del watcher (~5s) + tiempo de fin de iteración actual |
+| REANUDAR | Tiempo del watcher (~5s) |
+
+La iteración actual **nunca se interrumpe a mitad** — el loop termina o pausa solo al inicio de una nueva iteración. Esto previene YAML parciales o backtests corruptos.
+
+#### Columnas DB
+
+| Columna | Tabla | Tipo | Descripción |
+|---------|-------|------|-------------|
+| `stop_requested` | `generator_runs` | `INTEGER DEFAULT 0` | 1 = stop solicitado |
+| `pause_requested` | `generator_runs` | `INTEGER DEFAULT 0` | 1 = pause activo, 0 = correr |
+
+`pause_requested` se agregó en la migración **v8** del schema (`GeneratorStorage._migrate_to_v8`).
 
 ### `POST /api/generator/llm/runs` — Body
 
@@ -875,3 +976,59 @@ elif eoe == "deny":
 **Nota de nomenclatura:** En YAML de estrategias, el campo es `context_invalidation` (sin prefijo
 `exit_on_`). En `ExitConfig` (Python) es `exit_on_context_invalidation`. La conversión ocurre en
 `backend/signals/strategy_loader.py:242` — eso es correcto y no debe cambiarse.
+
+---
+
+## Validaciones de Contrato / Guardrails
+
+Estas validaciones protegen el budget de tokens y evitan que configuraciones inválidas consuman
+iteraciones. **No son optimización de régimen** — son contratos de formato/rango que si se violan
+garantizan fallo total en todas las iteraciones del run.
+
+### Validación de rango de fechas
+
+**Problema:** Un rango inverso (`date_from >= date_to`, e.g. `2026-10-01 → 2025-03-10`) causa
+`FAIL_BACKTEST` en el 100% de las iteraciones. Cada iteración igual consume tokens LLM generando
+el YAML antes de intentar el backtest.
+
+**Capas de defensa (de externo a interno):**
+
+| Capa | Archivo | Cuándo |
+|------|---------|--------|
+| Frontend | `frontend/src/hooks/useGenerator.js` — `startLLMRun`, `startRun`, `runManual` | Antes del `fetch POST` — error visual inmediato |
+| API route | `backend/api/generator_routes.py` — `start_llm_run` → `run_config.validate()` | Antes de crear el run en DB — responde HTTP 400 |
+| Worker iterator | `backend/generator/llm_designer/iterator.py` — inicio de `StrategyIterator.run()` | Antes del primer LLM call — aborta con `StopReason.ERROR` |
+| Modelo dataclass | `backend/generator/models.py` — `LLMRunConfig.validate()` | Usado por la capa API |
+
+El mensaje de error incluye siempre las fechas exactas para facilitar debugging.
+
+### Guardrail de truncamiento LLM (`TRUNCATION_GUARD`)
+
+**Problema:** Cuando `completion_tokens >= max_tokens` configurado, o `finish_reason` es `"length"`
+o `"max_tokens"`, la respuesta fue cortada por el límite de tokens del proveedor. El YAML resultante
+está incompleto → el parser siempre falla → la iteración es `FAIL_PARSE`.
+
+**Implementación:** En `backend/generator/llm_designer/iterator.py`, justo después de capturar
+`response.usage.completion_tokens`, se evalúa:
+
+```python
+_is_truncated = (
+    (_max_tokens_cfg > 0 and _completion_toks >= _max_tokens_cfg)
+    or _finish_reason_lower in ("length", "max_tokens")
+)
+```
+
+Si se detecta truncamiento:
+- Se emite `TRUNCATION_GUARD` en el log a nivel `WARNING`
+- El resultado se marca `FAIL_PARSE` con mensaje explícito de truncamiento
+- El feedback que recibe el LLM en la próxima iteración incluye la instrucción:
+  *"Generar YAML más corto — sin razonamiento largo, sin comentarios, solo YAML."*
+- **No rompe proveedores** que no exponen `finish_reason` (la condición `finish_reason_lower`
+  simplemente no matchea, y la detección por tokens sigue activa)
+
+**Acción recomendada si ocurre frecuentemente:**
+- Reducir `max_tokens` no es la solución — empeora el truncamiento
+- Aumentar `max_tokens` en `DesignerConfig` (default 4096)
+- Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-4-6` vs haiku)
+- El `PromptBuilder` ya instruye al LLM a emitir YAML compacto; el feedback de truncamiento
+  refuerza esa instrucción en el próximo turno

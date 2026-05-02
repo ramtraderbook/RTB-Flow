@@ -362,20 +362,89 @@ class PromptBuilder:
         """Construye un LLMRequest de reintento por fallo semántico.
 
         Inyecta los errores semánticos estructurados como feedback USER para que
-        el LLM corrija la estrategia en el siguiente turno.
+        el LLM corrija la estrategia en el siguiente turno.  Para errores RA01,
+        incluye candidatos concretos del catálogo filtrado para el slot faltante.
 
         Args:
             issues:        Lista de SemanticIssue con los errores detectados.
             history:       Historial de mensajes incluyendo la respuesta inválida del LLM.
-            retry_attempt: Número de reintento (1 o 2).
+            retry_attempt: Número de reintento (1-based).
         """
+        max_attempts = max(1, getattr(self._cfg, "semantic_repair_attempts", 1))
         error_lines = []
         for issue in issues:
-            inds = f" (indicadores: {', '.join(issue.offending_indicators)})" if issue.offending_indicators else ""
+            inds = (
+                f" (indicadores: {', '.join(issue.offending_indicators)})"
+                if issue.offending_indicators else ""
+            )
             error_lines.append(f"- [{issue.rule_id}] {issue.message}{inds}")
 
+            # Para RA01: añadir candidatos concretos del catálogo filtrado
+            if issue.rule_id == "RA01" and issue.details:
+                family_missing = issue.details.get("required_family_missing")
+                horizons_missing = issue.details.get("required_horizon_missing") or []
+                slot_desc = issue.details.get("required_slot_description")
+                slot_role = issue.details.get("required_role_missing")
+
+                if family_missing:
+                    # Buscar candidatos reales en el catálogo filtrado del run
+                    allowed_names: list[str] = []
+                    allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+                    for _mod, inds_list in allowed_catalog.items():
+                        for ind in inds_list:
+                            allowed_names.append(ind["name"])
+
+                    slot_candidates: list[str] = []
+                    for name in allowed_names:
+                        entry = self._semantic_lookup.get(name)
+                        if entry is None:
+                            continue
+                        family_match = entry.get("family") == family_missing
+                        horizon_match = (
+                            not horizons_missing
+                            or entry.get("horizon") in horizons_missing
+                        )
+                        role_match = entry.get("role_hint") in {
+                            "filter", "either", "trigger", "context"
+                        }
+                        if family_match and horizon_match and role_match:
+                            slot_candidates.append(name)
+
+                    slot_candidates.sort()
+                    shown = slot_candidates[:8]
+
+                    extra: list[str] = []
+                    extra.append(
+                        f"  → SLOT FALTANTE: family=`{family_missing}`"
+                        + (f", horizons={horizons_missing}" if horizons_missing else "")
+                        + (f", rol=`{slot_role}`" if slot_role else "")
+                        + (f" — {slot_desc}" if slot_desc else "")
+                    )
+                    extra.append(
+                        "  → ACCIÓN: agrega en `required_conditions` AL MENOS UNO de estos "
+                        "indicadores (cópialos exactamente):"
+                    )
+                    if shown:
+                        for cand in shown:
+                            cand_entry = self._semantic_lookup.get(cand, {})
+                            cand_role = cand_entry.get("role_hint", "")
+                            cand_horizon = cand_entry.get("horizon", "")
+                            meta = f"[{cand_horizon}, {cand_role}]" if cand_horizon else ""
+                            extra.append(f"    - `{cand}` {meta}".rstrip())
+                        if len(slot_candidates) > 8:
+                            extra.append(
+                                f"    ... y {len(slot_candidates) - 8} más disponibles."
+                            )
+                    else:
+                        extra.append(
+                            "    ⚠️ Sin candidatos disponibles en el catálogo filtrado "
+                            "para este slot. Revisa que los módulos del run incluyan "
+                            f"indicadores de family=`{family_missing}`."
+                        )
+                    error_lines.extend(extra)
+
         feedback = (
-            f"❌ SEMANTIC VALIDATION FAILED (intento {retry_attempt}/2)\n\n"
+            f"❌ SEMANTIC VALIDATION FAILED (intento {retry_attempt}/{max_attempts})\n\n"
             f"La estrategia generada violó las siguientes reglas semánticas del arquetipo "
             f"'{self._current_archetype}':\n\n"
             + "\n".join(error_lines)
@@ -397,6 +466,166 @@ class PromptBuilder:
             max_tokens=self._cfg.max_tokens,
             response_format=ResponseFormat.YAML_STRATEGY,
         )
+
+    # ── RA01 helpers ─────────────────────────────────────────────────────────
+
+    def _build_r01_filter_candidates_snippet(
+        self,
+        last_result: "IterationResult | None",
+    ) -> str:
+        """Para cada trigger ofensor en R01, lista candidatos filter/either de la misma family.
+
+        Permite que el LLM reemplace directamente el trigger por un indicador concreto
+        en lugar de tener que adivinar qué poner.  Retorna "" si no hay datos útiles.
+        """
+        if last_result is None or not self._semantic_lookup:
+            return ""
+
+        r01_failures = [f for f in (last_result.filter_failures or []) if "R01" in f]
+        if not r01_failures:
+            return ""
+
+        # Recoger los offending indicators del último result si está disponible.
+        # filter_failures es solo texto, así que buscamos los indicadores mencionados.
+        # Estrategia: extraer nombres entre backticks en las líneas R01.
+        import re
+        trigger_names: list[str] = []
+        for line in r01_failures:
+            found = re.findall(r"`([^`]+)`", line)
+            trigger_names.extend(found)
+        # Dedup
+        trigger_names = list(dict.fromkeys(trigger_names))
+
+        allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        all_allowed_names: list[str] = [
+            ind["name"]
+            for inds_list in allowed_catalog.values()
+            for ind in inds_list
+        ]
+
+        lines: list[str] = []
+        shown_families: set[str] = set()
+
+        for trigger in trigger_names:
+            t_entry = self._semantic_lookup.get(trigger)
+            if t_entry is None:
+                continue
+            family = t_entry.get("family", "")
+            if not family or family in shown_families:
+                continue
+            shown_families.add(family)
+
+            # Buscar indicadores filter/either de la misma family
+            filter_cands: list[str] = []
+            for name in all_allowed_names:
+                e = self._semantic_lookup.get(name)
+                if e is None:
+                    continue
+                if e.get("family") != family:
+                    continue
+                if e.get("role_hint") not in {"filter", "either"}:
+                    continue
+                filter_cands.append(name)
+            filter_cands.sort()
+            shown = filter_cands[:6]
+
+            if shown:
+                lines.append(
+                    f"  → En lugar de `{trigger}` (trigger, family=`{family}`), "
+                    f"usá uno de estos `filter`/`either` de la misma family:"
+                )
+                for cand in shown:
+                    e2 = self._semantic_lookup.get(cand, {})
+                    lines.append(
+                        f"    - `{cand}` [{e2.get('horizon','')}, {e2.get('role_hint','')}]".rstrip()
+                    )
+                if len(filter_cands) > 6:
+                    lines.append(f"    ... y {len(filter_cands) - 6} más.")
+
+        return ("\n" + "\n".join(lines)) if lines else ""
+
+    def _build_ra01_candidates_snippet(
+        self,
+        last_result: "IterationResult | None",
+    ) -> str:
+        """Genera un snippet con candidatos reales por cada slot RA01 faltante.
+
+        Extrae los SemanticIssue RA01 del último resultado (vía filter_failures),
+        usa el catálogo filtrado del run y el semantic_lookup para listar hasta 8
+        candidatos por slot.  Retorna texto vacío si no hay issues RA01.
+        """
+        if last_result is None or not self._semantic_lookup:
+            return ""
+
+        # Extraer families faltantes de filter_failures (formato "RA01: ...")
+        # o bien usar los details guardados en el result si existen.
+        # Dado que filter_failures es list[str], buscamos el patrón RA01.
+        ra01_failures = [f for f in (last_result.filter_failures or []) if "RA01" in f]
+        if not ra01_failures:
+            return ""
+
+        # Obtener slots reales del arquetipo actual
+        try:
+            from backend.generator.llm_designer.archetypes import get_archetype
+            arch = get_archetype(self._current_archetype)
+            required_slots = arch.required_families  # list[FamilyHorizonSpec]
+        except Exception:
+            return ""
+
+        allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        all_allowed_names: list[str] = [
+            ind["name"]
+            for inds_list in allowed_catalog.values()
+            for ind in inds_list
+        ]
+
+        lines: list[str] = [
+            f"  → SLOTS OBLIGATORIOS del arquetipo `{self._current_archetype}` "
+            f"que DEBEN estar en required_conditions:"
+        ]
+        for slot in required_slots:
+            family = slot.family
+            horizons = list(slot.horizons) if slot.horizons else []
+            slot_role = getattr(slot, "role_hint", None)
+            slot_desc = getattr(slot, "description", "")
+
+            # Buscar candidatos reales
+            candidates: list[str] = []
+            for name in all_allowed_names:
+                entry = self._semantic_lookup.get(name)
+                if entry is None:
+                    continue
+                if entry.get("family") != family:
+                    continue
+                if horizons and entry.get("horizon") not in horizons:
+                    continue
+                candidates.append(name)
+            candidates.sort()
+            shown = candidates[:8]
+
+            role_str = f", rol=`{slot_role}`" if slot_role else ""
+            horiz_str = f", horizons={horizons}" if horizons else ""
+            desc_str = f" — {slot_desc}" if slot_desc else ""
+            lines.append(
+                f"    • family=`{family}`{horiz_str}{role_str}{desc_str}"
+            )
+            if shown:
+                lines.append(
+                    "      Candidatos (copiá EXACTAMENTE el nombre):"
+                )
+                for cand in shown:
+                    e = self._semantic_lookup.get(cand, {})
+                    meta = f"[{e.get('horizon','')}, {e.get('role_hint','')}]"
+                    lines.append(f"        - `{cand}` {meta}".rstrip())
+                if len(candidates) > 8:
+                    lines.append(f"        ... y {len(candidates) - 8} más disponibles.")
+            else:
+                lines.append(
+                    f"      ⚠️ Sin candidatos en catálogo para family=`{family}`. "
+                    "Revisá los módulos habilitados en el run."
+                )
+
+        return "\n".join(lines)
 
     # ── Catalog management ────────────────────────────────────────────────────
 
@@ -714,6 +943,7 @@ class PromptBuilder:
                 f"Corregí el YAML y reemitilo."
             )
             effective_direction = self._resolve_direction()
+            _r01_filter_snippet = self._build_r01_filter_candidates_snippet(last)
             iteration_instructions = (
                 "**ANTES DE GENERAR EL NUEVO YAML, RELEÉ LOS ERRORES DE ARRIBA Y APLICÁ ESTE MAPEO:**\n\n"
                 "- Error `R01` → un indicador con `role_hint=trigger` (eventos puntuales tipo "
@@ -721,9 +951,8 @@ class PromptBuilder:
                 "`required_conditions` JUNTO con otras condiciones. **Tenés DOS opciones, "
                 "elegí según la frecuencia del trigger:**\n"
                 "    (a) **OPCIÓN PREFERIDA — Reemplazá el trigger por `role=filter` o `role=either`** "
-                "de la misma family. Ejemplos: usá `delta_dominance_5m`, `cvd_direction_5m`, "
-                "`delta_strength_5m`, `oi_change_*` en lugar de `imbalance_stacked_*`. "
-                "Los filters disparan ~5-20% de las barras (vs <0.5% de los triggers raros).\n"
+                "de la misma family. Los filters disparan ~5-20% de las barras (vs <0.5% de los triggers raros)."
+                + _r01_filter_snippet + "\n"
                 "    (b) **MONO-TRIGGER (úsalo SOLO si el trigger tiene fire_rate alto)**: el "
                 "trigger queda como única required y el resto va a optional_conditions. "
                 "⚠️ ATENCIÓN: si usás triggers raros como `imbalance_stacked_*` o `sweep_*` en "
@@ -736,11 +965,11 @@ class PromptBuilder:
                 "- Error con código `R03` → falta required con `horizon=scalping` o `intraday`. Agregá uno.\n"
                 "- Error con código `R06` → un indicador `role=context` está en required. Movelo a optional.\n"
                 "- Error con código `RA01` → faltan familias requeridas del arquetipo. "
-                "Las familias y candidatos concretos están en la sección "
-                "'CANDIDATOS POR SLOT REQUERIDO' del prompt inicial. "
-                f"Para el arquetipo activo `{self._current_archetype}`, agregá indicadores de las familias que faltan en "
-                "`required_conditions`. Los candidatos reales están listados por slot arriba — "
-                "copia EXACTAMENTE uno de esos nombres.\n"
+                "Agregá en `required_conditions` AL MENOS UN indicador de CADA familia "
+                "listada abajo (los `optional_conditions` NO satisfacen RA01 — deben estar "
+                "en required). Copia el nombre EXACTO del candidato:\n"
+                + self._build_ra01_candidates_snippet(last)
+                + "\n"
                 "- Error tipo 'Indicador desconocido' o 'no aparece en el catálogo' → "
                 "ese nombre NO EXISTE. Usá EXACTAMENTE un nombre de la lista ALLOWED INDICATORS. "
                 "Errores frecuentes: `price_below_vwap_session` (no existe; usá `price_above_vwap_session==false`), "
@@ -903,24 +1132,42 @@ class PromptBuilder:
                 )
                 result_detail = result_detail + memory_note
 
-        # P2 — Reasoning previo. Si la iter anterior produjo reasoning_content
-        # SUSTANTIVO, se lo recordamos para mantener continuidad de pensamiento.
-        # MIN_REASONING_CHARS=50 filtra basura: el parser fallback captura "---"
-        # (separador YAML, 3 chars) cuando el provider no devuelve thinking blocks
-        # nativos — inyectarlo era ruido inútil al LLM. Verificado en run
-        # llm_0849384fe268 con claude-haiku-4-5 que no expone reasoning.
-        MIN_REASONING_CHARS = 50
-        _reasoning = (last.llm_reasoning or "").strip()
-        if len(_reasoning) >= MIN_REASONING_CHARS:
-            if len(_reasoning) > 800:
-                _reasoning = _reasoning[:800] + "..."
-            reasoning_note = (
-                "\n\n💭 TU RAZONAMIENTO PREVIO (resumido):\n"
-                f"{_reasoning}\n\n"
-                "Tomalo como contexto. Si tu hipótesis previa no funcionó, "
-                "no insistas con la misma — pivoteá la tesis."
-            )
-            result_detail = result_detail + reasoning_note
+        # Contexto de la iteración previa: preferir audit breve (contrato v2)
+        # sobre reasoning largo. Si hay audit_blob válido, solo inyectamos
+        # hypothesis + main_risk (los más útiles para continuar). El reasoning
+        # largo queda solo en DB — no se inyecta al contexto para evitar que el
+        # modelo aprenda a escribir chain-of-thought extenso.
+        _audit_blob = (last.audit_blob or "").strip()
+        if _audit_blob:
+            try:
+                import json as _json_pb
+                _audit = _json_pb.loads(_audit_blob)
+                _hypothesis = (_audit.get("hypothesis") or "").strip()
+                _main_risk = (_audit.get("main_risk") or "").strip()
+                if _hypothesis:
+                    audit_note = (
+                        "\n\n💭 TU HIPÓTESIS PREVIA:\n"
+                        f"• Hypothesis: {_hypothesis}\n"
+                        + (f"• Main risk: {_main_risk}\n" if _main_risk else "")
+                        + "\nSi la tesis no funcionó, pivoteá la hipótesis."
+                    )
+                    result_detail = result_detail + audit_note
+            except Exception:
+                pass
+        else:
+            # Fallback legacy: usar llm_reasoning si no hay audit (respuesta v1)
+            MIN_REASONING_CHARS = 50
+            _reasoning = (last.llm_reasoning or "").strip()
+            if len(_reasoning) >= MIN_REASONING_CHARS:
+                if len(_reasoning) > 400:
+                    _reasoning = _reasoning[:400] + "..."
+                reasoning_note = (
+                    "\n\n💭 TU RAZONAMIENTO PREVIO (resumido):\n"
+                    f"{_reasoning}\n\n"
+                    "Tomalo como contexto. Si tu hipótesis previa no funcionó, "
+                    "no insistas con la misma — pivoteá la tesis."
+                )
+                result_detail = result_detail + reasoning_note
 
         # Si hubo auto-correcciones de módulo en la iteración previa, las
         # incluimos como instrucción agresiva al inicio del prompt user.

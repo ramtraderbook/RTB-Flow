@@ -20,23 +20,27 @@ from typing import Any
 
 class StopReason(str, Enum):
     """Razones por las que el loop puede detenerse."""
-    TARGET_REACHED   = "target_reached"    # Se alcanzaron N estrategias aprobadas
-    MAX_ITERATIONS   = "max_iterations"    # Se agotaron todas las iteraciones del run
-    BUDGET_EXCEEDED  = "budget_exceeded"   # Se superó el presupuesto USD
-    MAX_FAILURES     = "max_failures"      # Demasiados fallos consecutivos
-    PATIENCE_REACHED = "patience_reached"  # N iteraciones sin mejorar el mejor fitness
-    STOPPED          = "stopped"           # stop() llamado externamente
-    ERROR            = "error"             # Error fatal no recuperable
+    TARGET_REACHED      = "target_reached"      # Se alcanzaron N estrategias aprobadas
+    MAX_ITERATIONS      = "max_iterations"      # Se agotaron todas las iteraciones del run
+    BUDGET_EXCEEDED     = "budget_exceeded"     # Se superó el presupuesto USD
+    MAX_FAILURES        = "max_failures"        # Demasiados fallos consecutivos
+    PATIENCE_REACHED    = "patience_reached"    # N iteraciones sin mejorar el mejor fitness
+    STOPPED             = "stopped"             # stop() llamado externamente
+    ERROR               = "error"              # Error fatal no recuperable
+    PROVIDER_UNAVAILABLE = "provider_unavailable"  # Provider LLM inaccesible N veces consecutivas
 
 
 class IterationOutcome(str, Enum):
     """Resultado de una iteración individual."""
-    PASS         = "pass"          # Fitness aprobado
-    FAIL_FITNESS = "fail_fitness"  # Backtest OK pero no pasó fitness
-    FAIL_BACKTEST = "fail_backtest" # Backtest falló (datos, replay error)
-    FAIL_PARSE   = "fail_parse"    # YAML inválido o no parseable
-    FAIL_VALIDATE = "fail_validate" # YAML parseable pero estrategia inválida
-    SKIPPED      = "skipped"       # dry_run=True, no se ejecutó backtest
+    PASS          = "pass"           # Fitness aprobado
+    FAIL_FITNESS  = "fail_fitness"   # Backtest OK pero no pasó fitness
+    FAIL_BACKTEST = "fail_backtest"  # Backtest falló (datos, replay error)
+    FAIL_PARSE    = "fail_parse"     # YAML inválido o no parseable
+    FAIL_VALIDATE = "fail_validate"  # YAML parseable pero estrategia inválida
+    SKIPPED       = "skipped"        # dry_run=True, no se ejecutó backtest
+    FAIL_PROVIDER = "fail_provider"  # Error del provider LLM (5xx, timeout, red)
+                                     # NO es falla del YAML ni del backtest.
+                                     # rejection_layer='provider' en DB.
 
 
 # ─── DesignerConfig ───────────────────────────────────────────────────────────
@@ -127,6 +131,17 @@ class DesignerConfig:
     compact_keep_last_turns.
     """
 
+    semantic_repair_attempts: int = 1
+    """Número máximo de reintentos LLM para corregir errores semánticos (RA01/R01-R08).
+
+    Cada reintento genera un nuevo LLM call con feedback estructurado de los errores.
+    Tradeoff: más reintentos = mayor chance de autocorrección, pero más costo.
+    - Default 1: bajo costo, un intento de reparación antes de rechazar.
+    - 0: sin reintentos — rechazar al primer fallo semántico (mínimo costo).
+    - 2: comportamiento original (máximo autocorrección, ~2x costo semántico).
+    Compatible con cualquier proveedor (anthropic, opencode_zen, etc.).
+    """
+
 
 # ─── IterationResult ──────────────────────────────────────────────────────────
 
@@ -166,7 +181,11 @@ class IterationResult:
 
     # ── LLM metadata ──────────────────────────────────────────────────────────
     llm_reasoning: str = ""
-    """Razonamiento del LLM (si usa <thinking> o similar)."""
+    """Razonamiento del LLM (si usa <thinking> o similar). Deprecado en v2 — usar audit_blob."""
+
+    audit_blob: str = ""
+    """JSON del campo 'audit' del contrato v2 (hypothesis, why_changed, expected_frequency, main_risk).
+    Vacío si la respuesta vino en formato legacy. Se persiste en llm_audit_json de la DB."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0

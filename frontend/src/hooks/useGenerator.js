@@ -218,6 +218,19 @@ export const useGeneratorStore = create((set, get) => ({
   // ── API calls ─────────────────────────────────────────────────────────────
 
   startRun: async (config) => {
+    // Validación de rango de fechas antes del POST.
+    const _df = (config || {}).date_from || ''
+    const _dt = (config || {}).date_to || ''
+    if (_df && _dt) {
+      const _d0 = new Date(_df)
+      const _d1 = new Date(_dt)
+      if (!isNaN(_d0.getTime()) && !isNaN(_d1.getTime()) && _d0 >= _d1) {
+        const _msg = `Rango de fechas inválido: desde (${_df}) debe ser anterior a hasta (${_dt}).`
+        set({ error: _msg, status: 'error' })
+        get().showToast(_msg, 'error')
+        return
+      }
+    }
     set({ loading: true, error: null, results: [], allResults: [], expandedId: null })
     try {
       const res = await fetch(`${API}/run`, {
@@ -258,6 +271,20 @@ export const useGeneratorStore = create((set, get) => ({
     // "Sin trades — revisa el YAML y el rango de fechas" cuando el
     // backtest aun ni habia comenzado. El polling externo de status
     // (handleProgress) ya carga el resultado cuando termina via loadRun().
+    //
+    // Validación de rango de fechas antes del POST.
+    const _df = (config || {}).date_from || ''
+    const _dt = (config || {}).date_to || ''
+    if (_df && _dt) {
+      const _d0 = new Date(_df)
+      const _d1 = new Date(_dt)
+      if (!isNaN(_d0.getTime()) && !isNaN(_d1.getTime()) && _d0 >= _d1) {
+        const _msg = `Rango de fechas inválido: desde (${_df}) debe ser anterior a hasta (${_dt}).`
+        set({ error: _msg, status: 'error' })
+        get().showToast(_msg, 'error')
+        return
+      }
+    }
     set({ loading: true, error: null, results: [], allResults: [], expandedId: null })
     try {
       const res = await fetch(`${API}/run-manual`, {
@@ -319,7 +346,14 @@ export const useGeneratorStore = create((set, get) => ({
     const { runId, runType } = get()
     if (!runId) return
     if (runType === 'llm') {
-      get().showToast('Pause no disponible para runs LLM — usá Stop', 'info')
+      try {
+        await fetch(`${API}/llm/runs/${runId}/pause`, { method: 'POST' })
+        set({ status: 'paused' })
+        get().showToast('Pause solicitado — se pausará al terminar la iteración actual', 'info')
+      } catch (err) {
+        console.error('[Generator] Error al pausar run LLM:', err)
+        get().showToast('Error al solicitar pause', 'error')
+      }
       return
     }
     try {
@@ -338,7 +372,14 @@ export const useGeneratorStore = create((set, get) => ({
     const { runId, runType } = get()
     if (!runId) return
     if (runType === 'llm') {
-      get().showToast('Resume no disponible para runs LLM', 'info')
+      try {
+        await fetch(`${API}/llm/runs/${runId}/resume`, { method: 'POST' })
+        set({ status: 'generating' })
+        get().showToast('Reanudando generación LLM...', 'success')
+      } catch (err) {
+        console.error('[Generator] Error al reanudar run LLM:', err)
+        get().showToast('Error al reanudar', 'error')
+      }
       return
     }
     try {
@@ -360,7 +401,14 @@ export const useGeneratorStore = create((set, get) => ({
       if (!res.ok) throw new Error('Run no encontrado')
       const strategies = await res.json()
       const passed = strategies.filter((s) => s.passes_filters === 1)
-      set({ results: passed, allResults: strategies, selectedRunId: runId })
+      // En modo manual siempre mostramos todas las estrategias evaluadas
+      // (el objetivo es analizar, no filtrar). En auto/llm solo las que pasaron.
+      const isManual = get().runType === 'manual'
+      set({
+        results: isManual ? strategies : passed,
+        allResults: strategies,
+        selectedRunId: runId,
+      })
     } catch (err) {
       set({ error: err.message })
     } finally {
@@ -376,12 +424,14 @@ export const useGeneratorStore = create((set, get) => ({
     // 2. Consultar fuente de verdad: /api/generator/llm/runs/active
     let backendActive = false
     let backendRunId = null
+    let backendStatus = null
     try {
       const res = await fetch(`${API}/llm/runs/active`)
       if (res.ok) {
         const data = await res.json()
         backendActive = data.active === true
         backendRunId = data.run_id || null
+        backendStatus = data.status || null
       }
     } catch (_) {}
 
@@ -390,7 +440,7 @@ export const useGeneratorStore = create((set, get) => ({
       // Nota: no tenemos el timestamp exacto de inicio, pero al menos marcamos que hay uno activo
       try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) {}
       set({
-        status: 'generating',
+        status: backendStatus === 'paused' ? 'paused' : 'generating',
         runId: backendRunId,
         runType: 'llm',
         progress: null,
@@ -542,6 +592,27 @@ export const useGeneratorStore = create((set, get) => ({
   startLLMRun: async () => {
     const { config } = get()
     const llm = config.llm
+
+    // Validación de rango de fechas antes del POST — evita gastar tokens en runs inválidos.
+    const _df = config.date_from || ''
+    const _dt = config.date_to || ''
+    if (_df && _dt) {
+      const _d0 = new Date(_df)
+      const _d1 = new Date(_dt)
+      if (isNaN(_d0.getTime()) || isNaN(_d1.getTime())) {
+        const _msg = `Fecha inválida: date_from="${_df}" o date_to="${_dt}" no es una fecha YYYY-MM-DD válida.`
+        set({ error: _msg, status: 'error' })
+        get().showToast(_msg, 'error')
+        return
+      }
+      if (_d0 >= _d1) {
+        const _msg = `Rango de fechas inválido: desde (${_df}) debe ser anterior a hasta (${_dt}).`
+        set({ error: _msg, status: 'error' })
+        get().showToast(_msg, 'error')
+        return
+      }
+    }
+
     set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
     try {
       // Mapear campos UI → campos reales del backend (DesignerConfig)
