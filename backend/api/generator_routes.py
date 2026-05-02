@@ -559,8 +559,27 @@ async def start_run(body: RunBody) -> dict:
 
 @router.post("/run-manual")
 async def run_manual(body: RunManualBody) -> dict:
-    """Backtestea un YAML manual en background (asíncrono)."""
-    global _current_run_id, _current_task
+    """Backtestea un YAML manual en un subprocess separado (asíncrono).
+
+    El backtest corre fuera del event loop principal para no generar lag en el
+    scheduler de indicadores. Progreso observable vía polling de /runs/{run_id}
+    (la DB es la fuente de verdad; el worker escribe directamente en ella).
+
+    Respuesta: { run_id, status, mode, subprocess_pid }
+    """
+    global _current_run_id, _current_task, _current_process
+
+    if _current_run_id is not None:
+        # Verificar si el proceso/task anterior sigue vivo (mismo patrón que /llm/runs)
+        if _current_process is not None:
+            ret = _current_process.poll()
+            if ret is not None:
+                _current_process = None
+                _current_run_id = None
+                _current_task = None
+        elif _current_task is not None and _current_task.done():
+            _current_run_id = None
+            _current_task = None
 
     if _current_run_id is not None:
         raise HTTPException(
@@ -568,48 +587,221 @@ async def run_manual(body: RunManualBody) -> dict:
             detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /stop primero.",
         )
 
+    storage = _get_storage()
     engine = _get_engine()
+
+    # Generar run_id anticipado
+    import time
+    run_id = f"gen_manual_{int(time.time())}"
+
+    # Construir GeneratorConfig (solo para extraer campos del combinator/backtest)
     config = _manual_body_to_generator_config(body)
 
-    # Generar run_id
-    import time
-    anticipated_run_id = f"gen_manual_{int(time.time())}"
-    _current_run_id = anticipated_run_id
+    # Serializar la config completa como JSON para persistir en DB.
+    # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
+    import dataclasses as _dc
+    config_dict = {
+        "mode": "manual",
+        "manual_yaml": body.yaml_content,
+        "date_from": body.date_from,
+        "date_to": body.date_to,
+        "initial_capital": body.initial_capital,
+        "leverage": body.leverage,
+        "slippage_pct": body.slippage_pct,
+        "taker_fee": body.taker_fee,
+        "maker_fee": body.maker_fee,
+        "combinator": _dc.asdict(config.combinator),
+    }
+    config_json = json.dumps(config_dict, default=str)
 
-    # Iniciar en background (in-process, backtest de YAML manual).
-    # _current_task = tarea asyncio que ejecuta _run_in_background() directamente
-    # en el event loop. No hay subprocess; _current_process permanece None.
+    # Persistir run pending en DB ANTES de spawnear el worker
+    try:
+        await storage.save_manual_run_config(
+            run_id=run_id,
+            config_json=config_json,
+            date_from=body.date_from,
+            date_to=body.date_to,
+            initial_capital=body.initial_capital,
+            leverage=body.leverage,
+            backtest_mode=config.combinator.backtest_mode,
+        )
+    except Exception as exc:
+        logger.error("Error persistiendo manual run config en DB: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+
+    # ── Lanzar worker subprocess ──────────────────────────────────────────────
+    from backend.storage.database import DB_PATH as _DB_PATH
+    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    data_dir = getattr(engine, "data_dir", "data")
+
+    cmd = [
+        sys.executable, "-m", "backend.generator.worker_manual",
+        run_id,
+        "--db-path", db_path,
+        "--data-dir", data_dir,
+    ]
+
+    logs_dir = os.path.join(os.getcwd(), "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    worker_log_path = os.path.join(logs_dir, f"manual_worker_{run_id}.log")
+
+    try:
+        worker_log_fh = open(worker_log_path, "w", encoding="utf-8", buffering=1)
+    except OSError as exc:
+        logger.warning("No se pudo abrir log file para manual worker %s: %s — usando DEVNULL", run_id, exc)
+        worker_log_fh = None
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=os.getcwd(),
+            stdout=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
+            stderr=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
+        )
+        if worker_log_fh is not None:
+            worker_log_fh.close()
+    except Exception as exc:
+        if worker_log_fh is not None:
+            try:
+                worker_log_fh.close()
+            except Exception:
+                pass
+        logger.error("Error lanzando manual worker subprocess: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error al lanzar worker: {exc}")
+
+    _current_run_id = run_id
+    _current_process = proc
+
+    # Tarea watcher ligera: espera que el subprocess termine y limpia estado global
+    async def _watch_manual_subprocess() -> None:
+        global _current_run_id, _current_task, _current_process
+        try:
+            ret = await asyncio.to_thread(proc.wait)
+            logger.info(
+                "Manual worker subprocess terminó — run_id=%s returncode=%s",
+                run_id, ret,
+            )
+            if _ws_manager and _storage is not None:
+                try:
+                    # Si el proceso terminó con error (SIGTERM/kill) y la DB todavía
+                    # muestra in_progress, marcar como stopped explícitamente para que
+                    # el frontend no quede en estado de "run activo" indefinidamente.
+                    if ret != 0:
+                        try:
+                            await _storage.mark_run_stopped(run_id)
+                        except Exception as exc:
+                            logger.warning("No se pudo marcar run %s como stopped tras terminación forzada: %s", run_id, exc)
+
+                    run_detail = await _storage.get_run_detail(run_id)
+                    if run_detail:
+                        _ws_manager.send_generator_progress({
+                            "run_id": run_id,
+                            "status": run_detail.get("status", "stopped"),
+                            "run_type": "manual",
+                            "total_strategies": run_detail.get("total_generated", 0),
+                            "tested": run_detail.get("total_tested", 0),
+                            "passed": run_detail.get("total_passed", 0),
+                            "failed": run_detail.get("total_failed", 0),
+                            "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
+                            "estimated_remaining_seconds": 0,
+                            "current_strategy": "",
+                        })
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.error("Error en watcher manual subprocess: %s", exc)
+        finally:
+            if _current_run_id == run_id:
+                _current_run_id = None
+                _current_task = None
+                _current_process = None
+
+    # _current_task = tarea watcher liviana (mismo patrón que LLM).
+    # El trabajo real corre en el subprocess backend.generator.worker_manual.
     task = asyncio.create_task(
-        _run_in_background(config, anticipated_run_id),
-        name=f"generator-run-{anticipated_run_id}",
+        _watch_manual_subprocess(),
+        name=f"watch-manual-{run_id}",
     )
     _current_task = task
 
+    logger.info(
+        "Manual run %s lanzado en subprocess PID=%s — logs en %s",
+        run_id, proc.pid, worker_log_path,
+    )
+
     return {
-        "run_id": anticipated_run_id,
+        "run_id": run_id,
         "status": "started",
         "mode": "manual",
+        "subprocess_pid": proc.pid,
     }
 
 
 @router.post("/stop")
 async def stop_run(body: StopBody) -> dict:
-    """Solicita parar el run en curso."""
-    global _current_run_id
+    """Solicita parar el run en curso (auto o manual).
 
-    if _current_run_id is None:
-        raise HTTPException(status_code=404, detail="No hay ningún run en curso")
+    Si el run corre en subprocess (manual): escribe stop_requested=1 en DB
+    (el worker lo detecta en su próximo ciclo de sondeo, ~5s) y también
+    llama engine.request_stop() como fallback.
 
-    if body.run_id != _current_run_id:
-        raise HTTPException(
-            status_code=400,
-            detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
-        )
+    Si el run corre in-process (auto/combinator legacy): solo llama
+    engine.request_stop() directamente.
 
-    engine = _get_engine()
-    engine.request_stop()
+    No depende de _current_run_id — la DB es la fuente de verdad para runs
+    de tipo manual/subprocess, por si el backend fue reiniciado mientras el
+    worker seguía activo.
+    """
+    run_id = body.run_id
+    storage = _get_storage()
 
-    return {"status": "stop_requested", "run_id": _current_run_id}
+    # Verificar que el run existe en DB
+    try:
+        run_row = await storage.get_run_detail(run_id)
+    except Exception:
+        run_row = None
+
+    # Si no está en DB puede ser un run auto in-process — confiar en _current_run_id
+    if run_row is None:
+        if _current_run_id is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+        if run_id != _current_run_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"run_id '{run_id}' no coincide con el run activo '{_current_run_id}'",
+            )
+    else:
+        db_status = run_row.get("status", "")
+        if db_status in ("completed", "stopped", "error"):
+            return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
+
+    # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
+    try:
+        await storage.request_stop(run_id)
+    except Exception as exc:
+        logger.warning("Error escribiendo stop_requested en DB para run %s: %s", run_id, exc)
+
+    # Terminar el proceso OS directamente si el subprocess manual sigue en memoria.
+    # Esto interrumpe inmediatamente la carga síncrona de datos (I/O bloqueante) que
+    # no tiene await points y no puede ser cancelada por el mecanismo cooperativo de DB.
+    # Si el backend fue reiniciado, _current_process es None — en ese caso el watcher
+    # del subprocess detectará stop_requested en DB en su próximo ciclo (~5s).
+    if _current_run_id == run_id and _current_process is not None:
+        try:
+            if _current_process.poll() is None:  # todavía corre
+                _current_process.terminate()
+                logger.info("Manual worker subprocess terminado via SIGTERM — run_id=%s pid=%s", run_id, _current_process.pid)
+        except Exception as exc:
+            logger.warning("Error al terminar manual worker subprocess (run %s): %s", run_id, exc)
+
+    # Señalizar el engine en memoria si el run activo coincide (fallback in-process auto)
+    if _current_run_id == run_id and _engine is not None:
+        try:
+            _engine.request_stop()
+        except Exception:
+            pass
+
+    return {"status": "stop_requested", "run_id": run_id}
 
 
 @router.post("/pause")
@@ -1096,8 +1288,53 @@ async def stop_llm_run(run_id: str) -> dict:
     """Solicita parar el run LLM en curso.
 
     Para subprocess: escribe stop_requested=1 en DB (el worker lo detecta
-    en el próximo ciclo de sondeo, ~10s). Si el proceso ya no responde
-    tras 15s adicionales el cliente puede llamar de nuevo para forzar kill.
+    en el próximo ciclo de sondeo, ~5s). Funciona aunque el backend haya
+    sido reiniciado desde que el worker arrancó (no depende de _current_run_id).
+
+    Flujo:
+      1. Escribir stop_requested=1 en DB — el worker subprocess lo lee.
+      2. Si el run coincide con _current_process activo, también señalizar
+         el engine en memoria como fallback.
+      3. Si el run_id no existe en DB, devolver 404.
+    """
+    storage = _get_storage()
+
+    # Verificar que el run existe en DB (fuente de verdad)
+    try:
+        run_row = await storage.get_run_detail(run_id)
+    except Exception:
+        run_row = None
+
+    if run_row is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+
+    db_status = run_row.get("status", "")
+    if db_status in ("completed", "stopped", "error"):
+        return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
+
+    # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
+    try:
+        await storage.request_llm_stop(run_id)
+    except Exception as exc:
+        logger.warning("Error escribiendo stop_requested en DB: %s", exc)
+
+    # También señalizar el engine en memoria si el run activo coincide
+    if _current_run_id == run_id and _engine is not None:
+        try:
+            _engine.request_stop()
+        except Exception:
+            pass
+
+    return {"status": "stop_requested", "run_id": run_id}
+
+
+@router.post("/llm/runs/{run_id}/pause")
+async def pause_llm_run(run_id: str) -> dict:
+    """Solicita pausar el run LLM en curso entre iteraciones.
+
+    Para subprocess: escribe pause_requested=1 en DB (el worker lo detecta
+    en el próximo ciclo del watcher, ~5s). La iteración actual termina antes
+    de que el loop se congele.
     """
     if _current_run_id is None:
         raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
@@ -1111,18 +1348,51 @@ async def stop_llm_run(run_id: str) -> dict:
     # Señalizar vía DB (para el worker subprocess)
     storage = _get_storage()
     try:
-        await storage.request_llm_stop(run_id)
+        await storage.request_llm_pause(run_id)
     except Exception as exc:
-        logger.warning("Error escribiendo stop_requested en DB: %s", exc)
+        logger.warning("Error escribiendo pause_requested en DB: %s", exc)
 
     # También señalizar el engine en memoria (por si el run corre in-process)
     if _engine is not None:
         try:
-            _engine.request_stop()
+            _engine.request_pause()
         except Exception:
             pass
 
-    return {"status": "stop_requested", "run_id": run_id}
+    return {"status": "pause_requested", "run_id": run_id}
+
+
+@router.post("/llm/runs/{run_id}/resume")
+async def resume_llm_run(run_id: str) -> dict:
+    """Reanuda un run LLM pausado.
+
+    Para subprocess: escribe pause_requested=0 en DB. El worker detecta
+    el cambio en el próximo ciclo (~5s) y llama engine.request_resume().
+    """
+    if _current_run_id is None:
+        raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
+
+    if run_id != _current_run_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"run_id '{run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    # Señalizar vía DB (para el worker subprocess)
+    storage = _get_storage()
+    try:
+        await storage.request_llm_resume(run_id)
+    except Exception as exc:
+        logger.warning("Error escribiendo pause_requested=0 en DB: %s", exc)
+
+    # También señalizar el engine en memoria (por si el run corre in-process)
+    if _engine is not None:
+        try:
+            _engine.request_resume()
+        except Exception:
+            pass
+
+    return {"status": "resumed", "run_id": run_id}
 
 
 @router.get("/llm/runs/{run_id}/status")
@@ -1142,9 +1412,11 @@ async def llm_run_status(run_id: str) -> dict:
         ft = run_config.fitness_targets or {}
         target_passed = ft.get("target_passed")
         proc_alive = _current_process.poll() is None
+        control_flags = await storage.get_llm_control_flags(run_id)
+        pause_requested = bool(control_flags.get("pause_requested"))
         return {
             "run_id": run_id,
-            "status": run_config.status if not proc_alive else "in_progress",
+            "status": "paused" if proc_alive and pause_requested else (run_config.status if not proc_alive else "in_progress"),
             "run_type": "llm",
             "max_iterations": run_config.max_iterations,
             "target_passed": target_passed,
@@ -1153,6 +1425,8 @@ async def llm_run_status(run_id: str) -> dict:
             "best_fitness": run_config.best_fitness,
             "stop_reason": getattr(run_config, "stop_reason", None),
             "subprocess_alive": proc_alive,
+            "pause_requested": pause_requested,
+            "stop_requested": bool(control_flags.get("stop_requested")),
         }
 
     # Modo in-process (legado / combinator runs): leer del engine en memoria
@@ -1254,7 +1528,12 @@ async def get_active_llm_run() -> dict:
             # Proceso terminó pero el watcher aún no limpió el estado
             return {"active": False, "run_id": _current_run_id, "status": "completed"}
         # Proceso sigue vivo
-        return {"active": True, "run_id": _current_run_id, "status": "in_progress"}
+        try:
+            control_flags = await _get_storage().get_llm_control_flags(_current_run_id)
+            status = "paused" if bool(control_flags.get("pause_requested")) else "in_progress"
+        except Exception:
+            status = "in_progress"
+        return {"active": True, "run_id": _current_run_id, "status": status}
 
     # Fallback: verificar task asyncio (modo in-process legacy)
     task_alive = _current_task is not None and not _current_task.done()

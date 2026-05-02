@@ -1981,7 +1981,7 @@ export default function ConfigPanel() {
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-          {runType !== 'llm' && (
+          {runType === 'auto' && (
             status === 'paused' ? (
               <button
                 style={{
@@ -2010,19 +2010,34 @@ export default function ConfigPanel() {
             )
           )}
           {runType === 'llm' && (
-            <button
-              disabled
-              title="Pause no disponible para runs LLM — el worker corre en un proceso separado. Usá DETENER para finalizar el run."
-              style={{
-                ...S.btnRun(true),
-                flex: 1,
-                marginTop: 0,
-                cursor: 'not-allowed',
-                opacity: 0.4,
-              }}
-            >
-              ⏸ PAUSAR
-            </button>
+            status === 'paused' ? (
+              <button
+                style={{
+                  ...S.btnRun(false),
+                  flex: 1,
+                  marginTop: 0,
+                  background: '#22c55e',
+                }}
+                onClick={resumeRun}
+                title="Reanudar el run LLM — el worker retomará en la próxima iteración (~5s)"
+              >
+                ▶ REANUDAR
+              </button>
+            ) : (
+              <button
+                style={{
+                  ...S.btnRun(false),
+                  flex: 1,
+                  marginTop: 0,
+                  background: '#f59e0b',
+                  color: '#000',
+                }}
+                onClick={pauseRun}
+                title="Pausar el run LLM entre iteraciones — la iteración actual termina antes de pausar (~5s)"
+              >
+                ⏸ PAUSAR
+              </button>
+            )
           )}
           <button
             style={{ ...S.btnStop, flex: 1, marginTop: 0 }}

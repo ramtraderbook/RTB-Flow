@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -212,6 +212,12 @@ class GeneratorStorage:
             current_version = 6
         if current_version < 7:
             await self._migrate_to_v7(conn)
+            current_version = 7
+        if current_version < 8:
+            await self._migrate_to_v8(conn)
+            current_version = 8
+        if current_version < 9:
+            await self._migrate_to_v9(conn)
 
         await conn.commit()
         logger.info(
@@ -319,6 +325,31 @@ class GeneratorStorage:
                 )
         await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
+    async def _migrate_to_v8(self, conn: Any) -> None:
+        """Migración v7->v8: columna pause_requested para pausa cooperativa subprocess."""
+        logger.info("GeneratorStorage: aplicando migracion v7->v8")
+        run_cols = await self._get_table_columns(conn, "generator_runs")
+        if "pause_requested" not in run_cols:
+            await conn.execute(
+                "ALTER TABLE generator_runs ADD COLUMN pause_requested INTEGER DEFAULT 0;"
+            )
+        await conn.execute(f"PRAGMA user_version = 8;")
+
+    async def _migrate_to_v9(self, conn: Any) -> None:
+        """Migración v8->v9: columna llm_audit_json en llm_iterations para contrato v2.
+
+        llm_audit_json almacena el JSON del campo 'audit' del contrato v2
+        ({hypothesis, why_changed, expected_frequency, main_risk}). Es independiente
+        de raw_yaml que puede contener el YAML crudo o el audit legacy.
+        """
+        logger.info("GeneratorStorage: aplicando migracion v8->v9")
+        iter_cols = await self._get_table_columns(conn, "llm_iterations")
+        if "llm_audit_json" not in iter_cols:
+            await conn.execute(
+                "ALTER TABLE llm_iterations ADD COLUMN llm_audit_json TEXT DEFAULT '';"
+            )
+        await conn.execute("PRAGMA user_version = 9;")
+
     async def save_rejected_strategy(
         self,
         run_id: str,
@@ -332,6 +363,7 @@ class GeneratorStorage:
         latency_ms: float | None = None,
         tokens_in: int | None = None,
         tokens_out: int | None = None,
+        audit_blob: str | None = None,
     ) -> None:
         """Persiste una iteración rechazada (parse/sintáctica/semántica) con trazabilidad.
 
@@ -353,6 +385,8 @@ class GeneratorStorage:
             latency_ms:       Latencia de la llamada LLM.
             tokens_in:        Tokens de prompt.
             tokens_out:       Tokens de completion.
+            audit_blob:       JSON del campo 'audit' del contrato v2 (opcional).
+                              Si se provee, se persiste en llm_audit_json.
         """
         conn = self._db._conn
         assert conn is not None
@@ -386,8 +420,8 @@ class GeneratorStorage:
                     run_id, iteration, strategy_name, yaml_content, raw_yaml,
                     passes_filters, created_at, outcome,
                     rejection_layer, rejection_details, accepted,
-                    cost_usd, latency_ms, tokens_in, tokens_out
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    cost_usd, latency_ms, tokens_in, tokens_out, llm_audit_json
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -403,6 +437,7 @@ class GeneratorStorage:
                     latency_ms,
                     tokens_in,
                     tokens_out,
+                    audit_blob or "",
                 ),
             )
             await conn.commit()
@@ -604,6 +639,60 @@ class GeneratorStorage:
             logger.info("GeneratorStorage: stop_requested=1 para run %s", run_id)
         return updated
 
+    async def request_llm_pause(self, run_id: str) -> bool:
+        """Escribe pause_requested=1 para el run. El worker subprocess lo detecta.
+
+        Retorna True si se actualizó alguna fila (el run existe).
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cursor = await conn.execute(
+            "UPDATE generator_runs SET pause_requested = 1, updated_at = ? WHERE run_id = ?",
+            (now_iso, run_id),
+        )
+        await conn.commit()
+        updated = cursor.rowcount > 0
+        if updated:
+            logger.info("GeneratorStorage: pause_requested=1 para run %s", run_id)
+        return updated
+
+    async def request_llm_resume(self, run_id: str) -> bool:
+        """Escribe pause_requested=0 para el run (reanuda). El worker lo detecta.
+
+        Retorna True si se actualizó alguna fila (el run existe).
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cursor = await conn.execute(
+            "UPDATE generator_runs SET pause_requested = 0, updated_at = ? WHERE run_id = ?",
+            (now_iso, run_id),
+        )
+        await conn.commit()
+        updated = cursor.rowcount > 0
+        if updated:
+            logger.info("GeneratorStorage: pause_requested=0 (resume) para run %s", run_id)
+        return updated
+
+    async def get_llm_control_flags(self, run_id: str) -> dict[str, Any]:
+        """Lee flags cooperativos de control para un run LLM."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """
+            SELECT status, stop_requested, pause_requested
+            FROM generator_runs
+            WHERE run_id = ?
+            """,
+            (run_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise KeyError(f"Run '{run_id}' no encontrado en la DB")
+            cols = [d[0] for d in cursor.description]
+        return dict(zip(cols, row))
+
     async def get_llm_run_config(self, run_id: str) -> "LLMRunConfig":
         """Reconstruye un LLMRunConfig desde la fila completa de DB.
 
@@ -773,8 +862,9 @@ class GeneratorStorage:
                     fitness_score, profit_factor, win_rate, max_drawdown_pct,
                     total_trades, net_profit, exit_reasons_json,
                     fitness_breakdown_json, created_at, outcome,
-                    cost_usd, latency_ms, tokens_in, tokens_out, raw_yaml
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, latency_ms, tokens_in, tokens_out, raw_yaml,
+                    llm_audit_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -799,11 +889,10 @@ class GeneratorStorage:
                     latency_ms,
                     tokens_in,
                     tokens_out,
-                    audit_blob or "",
+                    strategy_yaml or "",  # raw_yaml: YAML crudo del LLM
+                    audit_blob or "",     # llm_audit_json: audit del contrato v2
                 ),
             )
-
-            await self.update_run_stats(run_id, commit=False)
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -1410,3 +1499,95 @@ class GeneratorStorage:
 
         logger.info("GeneratorStorage: estrategia %d guardada en %s", strategy_id, path)
         return path
+
+    # ── Métodos manual runs (worker_manual) ───────────────────────────────────
+
+    async def save_manual_run_config(
+        self,
+        run_id: str,
+        config_json: str,
+        date_from: str = "",
+        date_to: str = "",
+        initial_capital: float = 500.0,
+        leverage: int = 5,
+        backtest_mode: str = "precise",
+    ) -> None:
+        """Persiste un pending run manual en generator_runs.
+
+        Crea la fila con status='pending' y mode='manual' para que el worker
+        subprocess pueda leer config_json y reconstruir GeneratorConfig.
+
+        Args:
+            run_id:           ID anticipado (gen_manual_<ts>).
+            config_json:      JSON con manual_yaml, combinator, fecha, fees, etc.
+            date_from:        Inicio del período (para columnas dedicadas en DB).
+            date_to:          Fin del período.
+            initial_capital:  Capital inicial.
+            leverage:         Apalancamiento.
+            backtest_mode:    Modo de backtest para columna dedicada.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        await conn.execute(
+            """
+            INSERT OR REPLACE INTO generator_runs (
+                run_id, status, mode, config_json,
+                run_type, source,
+                date_from, date_to, initial_capital, leverage, backtest_mode,
+                total_generated, total_tested, total_passed, total_failed,
+                elapsed_seconds, created_at, completed_at,
+                best_fitness, passed_count, failed_count, updated_at
+            ) VALUES (?, 'pending', 'manual', ?,
+                      'manual', 'web',
+                      ?, ?, ?, ?, ?,
+                      0, 0, 0, 0,
+                      0, ?, NULL,
+                      0, 0, 0, ?)
+            """,
+            (
+                run_id,
+                config_json,
+                date_from,
+                date_to,
+                initial_capital,
+                leverage,
+                backtest_mode,
+                now_iso,
+                now_iso,
+            ),
+        )
+        await conn.commit()
+        logger.info("GeneratorStorage: manual run %s creado (pending)", run_id)
+
+    async def request_stop(self, run_id: str) -> bool:
+        """Escribe stop_requested=1 para cualquier run (manual o LLM).
+
+        Alias genérico sobre request_llm_stop para uso desde generator_routes
+        sin acoplamiento al tipo de run. El worker subprocess detecta el flag
+        en su ciclo de sondeo.
+
+        Retorna True si se actualizó alguna fila (el run existe).
+        """
+        return await self.request_llm_stop(run_id)
+
+    async def mark_run_stopped(self, run_id: str) -> None:
+        """Marca el run como stopped (usado cuando el subprocess es terminado externamente via SIGTERM).
+
+        Solo actúa si el status actual NO es ya un estado terminal (completed/stopped/error/failed),
+        para no sobreescribir un resultado ya guardado por el worker.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            UPDATE generator_runs
+               SET status = 'stopped', completed_at = ?, updated_at = ?
+             WHERE run_id = ?
+               AND status NOT IN ('completed', 'stopped', 'error', 'failed')
+            """,
+            (now_iso, now_iso, run_id),
+        )
+        await conn.commit()
