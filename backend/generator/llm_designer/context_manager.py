@@ -240,52 +240,69 @@ class ContextManager:
     # ── Política compacta ─────────────────────────────────────────────────────
 
     def _apply_compact_policy(self, history: list[LLMMessage]) -> list[LLMMessage]:
-        """Retorna una copia del historial con mensajes ASSISTANT antiguos compactados.
+        """Retorna una copia del historial con mensajes antiguos compactados.
 
-        Los últimos `compact_keep_last_turns` pares ASSISTANT se conservan íntegros.
-        Los ASSISTANT anteriores se sustituyen por un resumen de una línea para
-        reducir el volumen de tokens enviados al LLM en runs largos.
-
-        El primer mensaje USER siempre se conserva íntegro (contiene el catálogo
-        completo de indicadores que el LLM necesita ver).
+        - ASSISTANT: los últimos `compact_keep_last_turns` se conservan íntegros,
+          los anteriores se resumen a una línea.
+        - USER (feedback): el primer USER siempre se conserva íntegro (contiene el
+          catálogo completo). Los USER de feedback (iter 2+) más antiguos que los
+          últimos `compact_keep_last_turns` se compactan a una línea de resumen.
+          Esto evita que el historial de feedback crezca sin límite (~5k tokens/iter).
 
         Args:
             history: Historial actual (ya trimado por max_turns/budget).
 
         Returns:
-            Nueva lista de mensajes con ASSISTANT antiguos compactados.
+            Nueva lista de mensajes con mensajes antiguos compactados.
         """
         keep_last = max(1, getattr(self._cfg, "compact_keep_last_turns", 2))
         max_chars = max(50, getattr(self._cfg, "compact_assistant_max_chars", 200))
 
-        # Identificar índices de mensajes ASSISTANT en orden
+        # Índices de ASSISTANT
         assistant_indices = [
             i for i, m in enumerate(history) if m.role == LLMRole.ASSISTANT
         ]
+        # Índices de USER de feedback (todos excepto el primero)
+        user_feedback_indices = [
+            i for i, m in enumerate(history)
+            if m.role == LLMRole.USER and i > 0
+        ]
 
-        if not assistant_indices:
+        if not assistant_indices and not user_feedback_indices:
             return list(history)
 
-        # Los últimos `keep_last` ASSISTANT se conservan completos
-        compact_indices = set(assistant_indices[:-keep_last]) if len(assistant_indices) > keep_last else set()
+        # ASSISTANT: compactar los que excedan la ventana keep_last
+        compact_assistant = (
+            set(assistant_indices[:-keep_last])
+            if len(assistant_indices) > keep_last else set()
+        )
+        # USER feedback: compactar los que excedan la ventana keep_last
+        compact_user_feedback = (
+            set(user_feedback_indices[:-keep_last])
+            if len(user_feedback_indices) > keep_last else set()
+        )
+
+        compact_indices = compact_assistant | compact_user_feedback
 
         if not compact_indices:
-            # Todo dentro de la ventana — nada que compactar
             return list(history)
 
         result: list[LLMMessage] = []
         compacted_count = 0
         for i, msg in enumerate(history):
             if i in compact_indices:
-                compact_content = self._compact_assistant_message(msg.content, max_chars)
-                result.append(LLMMessage(role=LLMRole.ASSISTANT, content=compact_content))
+                if msg.role == LLMRole.ASSISTANT:
+                    compact_content = self._compact_assistant_message(msg.content, max_chars)
+                else:
+                    compact_content = self._compact_user_feedback_message(msg.content, max_chars)
+                result.append(LLMMessage(role=msg.role, content=compact_content))
                 compacted_count += 1
             else:
                 result.append(msg)
 
         if compacted_count > 0:
             logger.debug(
-                "[ContextManager] compact_history: %d mensaje(s) ASSISTANT compactados "
+                "[ContextManager] compact_history: %d mensaje(s) compactados "
                 "(keep_last=%d, max_chars=%d).",
                 compacted_count, keep_last, max_chars,
             )
@@ -317,3 +334,40 @@ class ContextManager:
         if name_part:
             return f"{_COMPACT_MARKER}\nStrategy name: {name_part}\nSnippet: {snippet}"
         return f"{_COMPACT_MARKER}\nSnippet: {snippet}"
+
+    @staticmethod
+    def _compact_user_feedback_message(content: str, max_chars: int) -> str:
+        """Compacta un mensaje USER de feedback iterativo a una línea de resumen.
+
+        Extrae el outcome y el fitness si están presentes (formato estándar del
+        iterate prompt). Elimina bloques de instrucciones largas que no aportan
+        valor en iteraciones antiguas ya superadas.
+
+        Args:
+            content:   Contenido completo del mensaje USER de feedback.
+            max_chars: Límite de caracteres para el snippet.
+
+        Returns:
+            String compacto de una a dos líneas con marcador _COMPACT_MARKER.
+        """
+        import re as _re
+        # Intentar extraer outcome y fitness del header estándar
+        outcome_match = _re.search(r"\*\*Outcome\*\*:\s*(\S+)", content)
+        fitness_match = _re.search(r"\*\*Fitness score\*\*:\s*([\d.]+)", content)
+        strategy_match = _re.search(r"\*\*Estrategia\*\*:\s*`([^`]+)`", content)
+
+        parts: list[str] = [_COMPACT_MARKER]
+        if strategy_match:
+            parts.append(f"Feedback iter: strategy={strategy_match.group(1)}")
+        if outcome_match:
+            parts.append(f"outcome={outcome_match.group(1)}")
+        if fitness_match:
+            parts.append(f"fitness={fitness_match.group(1)}")
+
+        if len(parts) == 1:
+            snippet = content.strip()[:max_chars]
+            if len(content.strip()) > max_chars:
+                snippet += " [...]"
+            parts.append(f"Snippet: {snippet}")
+
+        return "\n".join(parts)

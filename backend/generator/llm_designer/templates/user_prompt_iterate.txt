@@ -16,11 +16,7 @@
 
 {iteration_instructions}
 
-**Recuerda — NAMING EXACTO**: solo usa indicadores de la lista ALLOWED INDICATORS del prompt inicial.
-- Escribe el nombre COMPLETO incluyendo el timeframe: `delta_5m`, `volume_5m_regime`, `cvd_direction_15m`
-- NUNCA uses campo `timeframe:` separado — el TF va en el nombre del indicador
-- NUNCA inventes nombres — si no aparece en ALLOWED INDICATORS, no existe en el sistema
-- `stop_loss` siempre dentro de `exit_config`, nunca a nivel top-level
-- `exit_config` debe contener al menos: `stop_loss`, y al menos uno de: `tp1_rr`, `trailing_type`
+**Recordá**: solo usá indicadores de la lista ALLOWED INDICATORS del prompt inicial.
+`stop_loss` siempre dentro de `exit_config`.
 
 Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.

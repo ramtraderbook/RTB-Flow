@@ -270,6 +270,7 @@ class PromptBuilder:
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
         required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
         stall_signal: dict | None = None,
+        last_directions: list[str] | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada.
 
@@ -332,6 +333,7 @@ class PromptBuilder:
                 archetype_slot_blacklist=archetype_slot_blacklist,
                 required_fingerprints=required_fingerprints,
                 stall_signal=stall_signal,
+                last_directions=last_directions,
             )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -394,6 +396,7 @@ class PromptBuilder:
                         for ind in inds_list:
                             allowed_names.append(ind["name"])
 
+                    _ROLE_PRIORITY = {"trigger": 0, "either": 1, "filter": 2, "context": 3}
                     slot_candidates: list[str] = []
                     for name in allowed_names:
                         entry = self._semantic_lookup.get(name)
@@ -410,8 +413,11 @@ class PromptBuilder:
                         if family_match and horizon_match and role_match:
                             slot_candidates.append(name)
 
-                    slot_candidates.sort()
-                    shown = slot_candidates[:8]
+                    slot_candidates.sort(key=lambda n: (
+                        _ROLE_PRIORITY.get(self._semantic_lookup.get(n, {}).get("role_hint", ""), 9),
+                        n,
+                    ))
+                    shown = slot_candidates[:5]
 
                     extra: list[str] = []
                     extra.append(
@@ -421,8 +427,8 @@ class PromptBuilder:
                         + (f" — {slot_desc}" if slot_desc else "")
                     )
                     extra.append(
-                        "  → ACCIÓN: agrega en `required_conditions` AL MENOS UNO de estos "
-                        "indicadores (cópialos exactamente):"
+                        "  → ACCIÓN: agrega en `required_conditions` EXACTAMENTE UNO de estos "
+                        "indicadores (copiá el nombre sin modificar):"
                     )
                     if shown:
                         for cand in shown:
@@ -431,9 +437,9 @@ class PromptBuilder:
                             cand_horizon = cand_entry.get("horizon", "")
                             meta = f"[{cand_horizon}, {cand_role}]" if cand_horizon else ""
                             extra.append(f"    - `{cand}` {meta}".rstrip())
-                        if len(slot_candidates) > 8:
+                        if len(slot_candidates) > 5:
                             extra.append(
-                                f"    ... y {len(slot_candidates) - 8} más disponibles."
+                                f"    ... y {len(slot_candidates) - 5} más disponibles."
                             )
                     else:
                         extra.append(
@@ -589,7 +595,8 @@ class PromptBuilder:
             slot_role = getattr(slot, "role_hint", None)
             slot_desc = getattr(slot, "description", "")
 
-            # Buscar candidatos reales
+            # Buscar candidatos reales, priorizando por role (trigger > either > filter > context)
+            _ROLE_PRIORITY = {"trigger": 0, "either": 1, "filter": 2, "context": 3}
             candidates: list[str] = []
             for name in all_allowed_names:
                 entry = self._semantic_lookup.get(name)
@@ -600,8 +607,11 @@ class PromptBuilder:
                 if horizons and entry.get("horizon") not in horizons:
                     continue
                 candidates.append(name)
-            candidates.sort()
-            shown = candidates[:8]
+            candidates.sort(key=lambda n: (
+                _ROLE_PRIORITY.get(self._semantic_lookup.get(n, {}).get("role_hint", ""), 9),
+                n,
+            ))
+            shown = candidates[:5]
 
             role_str = f", rol=`{slot_role}`" if slot_role else ""
             horiz_str = f", horizons={horizons}" if horizons else ""
@@ -611,14 +621,14 @@ class PromptBuilder:
             )
             if shown:
                 lines.append(
-                    "      Candidatos (copiá EXACTAMENTE el nombre):"
+                    "      ⬇️ ELIGE UNO DE ESTOS (copiá el nombre EXACTAMENTE en required_conditions):"
                 )
                 for cand in shown:
                     e = self._semantic_lookup.get(cand, {})
                     meta = f"[{e.get('horizon','')}, {e.get('role_hint','')}]"
                     lines.append(f"        - `{cand}` {meta}".rstrip())
-                if len(candidates) > 8:
-                    lines.append(f"        ... y {len(candidates) - 8} más disponibles.")
+                if len(candidates) > 5:
+                    lines.append(f"        ... y {len(candidates) - 5} más disponibles.")
             else:
                 lines.append(
                     f"      ⚠️ Sin candidatos en catálogo para family=`{family}`. "
@@ -709,6 +719,23 @@ class PromptBuilder:
                 for e in entries:
                     allowed_names.add(e["name"])
 
+            # Precargar ejemplos del arquetipo para priorizar su aparición en el catálogo
+            _arch_example_names: set[str] = set()
+            try:
+                from backend.generator.llm_designer.archetypes import get_archetype
+                _arch = get_archetype(self._current_archetype)
+                for _ex in (_arch.example_required_indicators or []):
+                    _n = _ex.get("indicator") or _ex.get("name", "")
+                    if _n:
+                        _arch_example_names.add(_n)
+                for _ex in (_arch.example_optional_indicators or []):
+                    _n = _ex.get("indicator") or _ex.get("name", "")
+                    if _n:
+                        _arch_example_names.add(_n)
+            except Exception:
+                pass
+
+            _MAX_PER_MODULE = 25
             result: dict[str, list[dict]] = {}
             for ind_name, entry in filtered_flat.items():
                 if ind_name not in allowed_names:
@@ -719,7 +746,15 @@ class PromptBuilder:
                     "module": mod,
                     "type": entry.get("type", ""),
                     "description": entry.get("description", ""),
+                    "_priority": 0 if ind_name in _arch_example_names else 1,
                 })
+
+            # Ordenar por prioridad (ejemplos del arquetipo primero) y limitar por módulo
+            for mod in result:
+                result[mod].sort(key=lambda e: (e["_priority"], e["name"]))
+                result[mod] = result[mod][:_MAX_PER_MODULE]
+                for e in result[mod]:
+                    e.pop("_priority", None)
 
             # Si el filtrado dejó el catálogo vacío, usar el catálogo completo
             if not result:
@@ -896,6 +931,7 @@ class PromptBuilder:
         archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
         required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
         stall_signal: dict | None = None,
+        last_directions: list[str] | None = None,
     ) -> str:
         """Construye el user prompt para iteraciones 2+.
 
@@ -1015,28 +1051,26 @@ class PromptBuilder:
             )
             iteration_instructions = self._build_fitness_guidance(last)
 
-        # Bug fix direction=BOTH: en iter 2+ el prompt iterate no recordaba la
-        # direction permitida, así el LLM se quedaba inerciado a la primera
-        # (12/12 iter SHORT en run llm_4209dd935825). Si run.direction=BOTH y la
-        # última iter fue una direction concreta, alternamos explícitamente.
+        # Fix 3 — Guard de diversidad direccional para runs BOTH.
+        # Si 3+ iteraciones consecutivas fueron el mismo lado, es MANDATO duro
+        # (no sugerencia). Si solo la última fue un lado, sugiere el opuesto.
         if self._run.direction.upper().strip() == "BOTH":
-            last_direction = ""
-            try:
-                import yaml as _yaml
-                _last_yaml = _yaml.safe_load(last.yaml_content) if last.yaml_content else None
-                if isinstance(_last_yaml, dict):
-                    last_direction = str(_last_yaml.get("direction", "")).upper().strip()
-            except Exception:
-                last_direction = ""
-
-            if last_direction in ("LONG", "SHORT"):
-                suggested = "SHORT" if last_direction == "LONG" else "LONG"
+            dirs = last_directions or []
+            mandate_direction: str = ""
+            if len(dirs) >= 3 and all(d == dirs[-1] for d in dirs[-3:]):
+                mandate_direction = "SHORT" if dirs[-1] == "LONG" else "LONG"
                 alt_note = (
-                    f"\n\n🔄 ALTERNANCIA DE DIRECCIÓN — el run permite LONG y SHORT. "
-                    f"Tu iteración anterior fue `direction: {last_direction}`. "
-                    f"Para diversificar el espacio de búsqueda, esta vez generá "
-                    f"`direction: {suggested}` (o probá una hipótesis fundamentalmente "
-                    f"distinta si insistís con {last_direction})."
+                    f"\n\n🚨 MANDATO DE DIRECCIÓN — las últimas {len([d for d in dirs if d == dirs[-1]])} "
+                    f"iteraciones fueron `{dirs[-1]}`. El run explora LONG y SHORT: "
+                    f"esta iteración DEBE ser `direction: {mandate_direction}`. "
+                    f"NO uses `{dirs[-1]}`. Esto no es opcional."
+                )
+                result_detail = result_detail + alt_note
+            elif dirs and dirs[-1] in ("LONG", "SHORT"):
+                suggested = "SHORT" if dirs[-1] == "LONG" else "LONG"
+                alt_note = (
+                    f"\n\n🔄 DIVERSIDAD DIRECCIONAL — tu iteración anterior fue "
+                    f"`direction: {dirs[-1]}`. Esta vez generá `direction: {suggested}`."
                 )
                 result_detail = result_detail + alt_note
 
@@ -1132,11 +1166,11 @@ class PromptBuilder:
                 )
                 result_detail = result_detail + memory_note
 
-        # Contexto de la iteración previa: preferir audit breve (contrato v2)
-        # sobre reasoning largo. Si hay audit_blob válido, solo inyectamos
-        # hypothesis + main_risk (los más útiles para continuar). El reasoning
-        # largo queda solo en DB — no se inyecta al contexto para evitar que el
-        # modelo aprenda a escribir chain-of-thought extenso.
+        # Contexto de la iteración previa: si existe audit legacy (runs antiguos
+        # con contrato JSON v2), inyectar solo hypothesis/main_risk. En YAML puro
+        # audit_blob queda vacío y NO hacemos fallback a llm_reasoning: los modelos
+        # OSS devuelven reasoning_content enorme y reinyectarlo infla el prompt y
+        # enseña al modelo a responder largo. Las métricas + errores ya bastan.
         _audit_blob = (last.audit_blob or "").strip()
         if _audit_blob:
             try:
@@ -1154,20 +1188,6 @@ class PromptBuilder:
                     result_detail = result_detail + audit_note
             except Exception:
                 pass
-        else:
-            # Fallback legacy: usar llm_reasoning si no hay audit (respuesta v1)
-            MIN_REASONING_CHARS = 50
-            _reasoning = (last.llm_reasoning or "").strip()
-            if len(_reasoning) >= MIN_REASONING_CHARS:
-                if len(_reasoning) > 400:
-                    _reasoning = _reasoning[:400] + "..."
-                reasoning_note = (
-                    "\n\n💭 TU RAZONAMIENTO PREVIO (resumido):\n"
-                    f"{_reasoning}\n\n"
-                    "Tomalo como contexto. Si tu hipótesis previa no funcionó, "
-                    "no insistas con la misma — pivoteá la tesis."
-                )
-                result_detail = result_detail + reasoning_note
 
         # Si hubo auto-correcciones de módulo en la iteración previa, las
         # incluimos como instrucción agresiva al inicio del prompt user.

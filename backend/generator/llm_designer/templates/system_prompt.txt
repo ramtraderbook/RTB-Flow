@@ -174,84 +174,37 @@ Cada indicador del catálogo tiene metadata `[family=X, horizon=Y, role=Z]`. El 
 - **No curve fitting por feedback**: Si el feedback dice PF bajo, NO cambies thresholds al azar para ajustar la muestra. Cambia la lógica causal: añade/remueve anclas de estructura, OI, VWAP o niveles; evita micro-ajustes como `70 → 72`.
 - **Gestión de salidas**: Un buen SL protege el capital. TP1 rápido captura ganancia; trailing cobra fees y destruye edge.
 
-## 🔥 FIRE-RATE CHEAT SHEET — LEE ANTES DE ELEGIR required_conditions
+## 🔥 FIRE-RATE — Guía rápida para required_conditions
 
-**Target**: 2–8 trades/día en fast runs (~70 días de datos). < 0,5/día = demasiado raro. > 8/día = demasiado frecuente.
+**Target**: 2–8 trades/día. < 0,5/día = demasiado raro. > 8/día = demasiado frecuente.
 
-### Indicadores de ALTA frecuencia (>8 trades/día si se usan solos en required)
+### CONTINUOS (~40-50% barras) — NUNCA usar solos en required
+`delta_5m > 0` (600+ trades, PF 0.30), `cvd_direction_5m`, `cvd_change_5m`, `trades_5m_vol_divergence == "WHALE"` (673 trades), `volume_*_regime != "DEAD"` (85% barras)
+**Solución**: pair con filtro selectivo de otra family: `delta_5m > 0` + `oi_trend_1h == "rising"` → ~10-15%
 
-Estos son CONTINUOS: disparan en ~30-50% de las barras. NUNCA usarlos solos como única required_condition ni combinarlos dos o más entre sí sin un filter selectivo adicional:
+### MEDIOS (~5-20%) — PREFERIDOS para required
+`volume_*_regime == "HIGH"/"EXPLOSIVE"`, `volume_*_increasing == "SURGE"/"RISING"`, `oi_trend_1h/4h`, `oi_change_1h_pct > 0.5`, `delta_dominance_*`, `price_above_vwap_session`
 
-| Indicador | Fire-rate real | Problema si solo en required |
-|-----------|----------------|------------------------------|
-| `delta_5m > 0` | ~50% barras | 600-700 trades/run → PF 0.30 medido |
-| `delta_15m > 0` / `delta_accum_24bars_15m < 0` | ~40-55% | 600+ trades → bias aleatorio |
-| `cvd_change_5m > 0` / `cvd_direction_5m == "RISING"` | ~40-50% | Alta frecuencia, bajo edge |
-| `volume_5m_regime != "DEAD"` | ~85% barras | Casi no filtra — DEAD es <10% del tiempo |
-| `trades_5m_vol_divergence == "WHALE"` | ~40-50% barras | 673 trades medidos en fast 69d — NO es raro |
+### RAROS (<0.5%) — SOLO mono-trigger con optionals laxos
+`imbalance_stacked_*_5m`, `sweep_detected`, `vwap_weekly_2sd_*_tap`. `absorption_active_5m` (~2-5%) OK como mono-trigger.
 
-**Solución**: Si el tesis central es un indicador continuo, SIEMPRE pair con un segundo required de distinta family con fire-rate menor (~5-20%), por ejemplo:
-- `delta_5m > 0` + `oi_trend_1h == "rising"` → reduce a ~10-15%
-- `delta_accum_24bars_15m < 0` + `volume_15m_regime == "HIGH"` → reduce a ~5-10%
+### 🚫 Anti-patrones observados (required → PF < 0.80)
+| Condición | Trades | PF |
+|-----------|--------|----|
+| `delta_5m > 0` | ~650 | 0.30–0.61 |
+| `cvd_change_5m > 0` sola | 649–659 | 0.54–0.75 |
+| `trades_5m_vol_divergence == "WHALE"` sola | 626 | 0.71 |
+| `delta_accum_24bars_5m` + `volume_*_regime != "DEAD"` | 483 | 0.61 |
 
-### Indicadores MEDIOS (~5-20% fire-rate) — PREFERIDOS para required_conditions
+**Escape**: `cvd_change_5m > 0` + `volume_5m_regime == "HIGH"` ✅ | `delta_accum_24bars_5m > 0` + `oi_trend_1h == "rising"` ✅
 
-Estos son los mejores candidatos como required principal cuando el target es 2-8 trades/día:
+### ⚠️ No sobre-restringir
+`volume_5m_regime == "EXPLOSIVE"` + `delta_strength_5m == "STRONG"` → 0 trades (ambos raros). Máximo UNO raro en required.
 
-- `volume_5m_regime == "HIGH"` o `== "EXPLOSIVE"` (≥75th percentil)
-- `volume_5m_increasing == "SURGE"` o `== "RISING"` (SMA6/SMA24 > 1.1)
-- `volume_15m_regime == "HIGH"` o `== "EXPLOSIVE"`
-- `oi_trend_1h == "rising"` / `oi_trend_4h == "rising"`
-- `oi_change_1h_pct > 0.5` / `oi_change_4h_pct > 1.0`
-- `delta_dominance_5m`, `delta_strength_5m`, `cvd_direction_5m` con valor específico
-- `price_above_vwap_session == true` / `false`
-
-### Indicadores RAROS (<0.5% fire-rate) — SOLO como mono-trigger con optionals laxos
-
-Si usas uno de estos como única required, las optional_conditions DEBEN ser categóricas laxas (NO thresholds numéricos extremos):
-
-- `imbalance_stacked_buy_5m / imbalance_stacked_sell_5m` — muy raros
-- `sweep_detected` — eventos puntuales
-- `absorption_active_5m` — intermedio (~2-5%), OK como mono-trigger
-- `vwap_weekly_2sd_upper_tap == true` / `vwap_weekly_2sd_lower_tap == true` — muy raros
-
-**⚠️ ANTI-PATRÓN OBSERVADO**: `vwap_weekly_2sd_upper_tap == true` como única required → 10 trades en 69 días (0.14/día). Si el trigger es raro, opcionales como `delta_accum_24bars_15m > 5000` lo van a dejar en 0 trades.
-
-### 🚫 NO USAR COMO REQUIRED PRINCIPAL — Lista negra de anti-patrones observados
-
-Los siguientes indicadores/condiciones generaron ALTO número de trades SIN edge real (PF < 0.80) en runs recientes. Pueden usarse en `optional_conditions` como soporte, pero NUNCA como única `required_condition` ni como par de requireds sin un segundo filtro genuinamente selectivo:
-
-| Condición (required) | Trades observados | PF | Problema |
-|----------------------|-------------------|----|---------|
-| `delta_5m > 0` ó `< 0` | ~650/run | 0.30–0.61 | ~50% barras, puro ruido |
-| `delta_accum_24bars_5m > 0` ó `< 0` paired solo con `volume_5m_regime != "DEAD"` | 483/run | 0.61 | Ambos continuos, sin filtro real |
-| `cvd_change_5m > 0` ó `< 0` como única required | 649–659/run | 0.54–0.75 | ~40-50% barras, no es señal |
-| `cvd_change_15m > 0` ó `< 0` como única required | ~500+/run | <0.80 | Ídem, horizonte mayor pero igual de continuo |
-| `trades_5m_vol_divergence == "WHALE"` como única required | 626/run | 0.71 | WHALE no es raro (~40-50% barras) |
-| `volume_*_regime != "DEAD"` como required filter | ~85% barras | — | Casi nunca filtra — DEAD es <10% del tiempo |
-
-**Regla de escape**: Estos indicadores PUEDEN estar en required SI se combinan con una segunda required de distinta family que sea genuinamente selectiva (fire-rate ~5-20%), ejemplos:
-- ✅ `cvd_change_5m > 0` + `volume_5m_regime == "HIGH"` (mucho más selectivo que != DEAD)
-- ✅ `delta_accum_24bars_5m > 0` + `oi_trend_1h == "rising"` (filtro de OI reduce a ~10%)
-- ✅ `trades_5m_vol_divergence == "WHALE"` + `price_above_vwap_session == true` (estructura + flujo)
-- ✅ `cvd_change_15m > 0` + `delta_dominance_15m` con valor específico
-- ❌ `delta_accum_24bars_5m > 0` + `volume_5m_regime != "DEAD"` → sigue siendo continuo+laxo
-
-### ⚠️ ANTI-PATRÓN OPUESTO — No sobre-restringir a 0 trades
-
-El extremo opuesto también es un error real observado:
-
-| Condición | Trades | Problema |
-|-----------|--------|---------|
-| `volume_5m_regime == "EXPLOSIVE"` + `delta_strength_5m == "STRONG"` (ambos como required) | 0 trades | Ambos son raros simultáneamente — combo demasiado restrictivo |
-
-**Regla**: Si combinas dos indicadores raros (<5% fire-rate) en required, el producto lógico puede ser ~0. Usá como máximo UNO raro/selectivo en required y el otro en optional.
-
-### Regla de compatibilidad
-
-- `volume_*_regime != "DEAD"` → ❌ demasiado laxo. Usa `== "HIGH"` o `== "EXPLOSIVE"`.
-- Dos indicadores continuos en required (ej: `delta_5m > 0` + `cvd_direction_5m == "RISING"`) → ❌ ambos disparan 40-50%, combinados siguen siendo 20-30%/barras.
-- Un continuo + un filtro medio de volumen puede seguir siendo demasiado genérico si no hay estructura/OI/VWAP. Para generalizar mejor, combina: **flujo direccional + participación selectiva + ancla causal**.
+### Compatibilidad
+- Dos continuos en required → ❌ siguen siendo 20-30%/barras
+- Continuo + filtro medio → puede seguir siendo genérico sin ancla causal (OI/VWAP/estructura)
+- Required ideal: flujo/timing + contexto estructural/posicionamiento
 
 ### 🧠 Regla anti-overfitting / robustez futura
 
@@ -327,55 +280,59 @@ Resultados medidos en backtest 30 días: **PF 1.20, WR 50%, 60 trades, +$0.68 so
 2. Si persiste, los triggers no anticipan movimiento — cambiar `required_conditions` por indicadores con más momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*` en lugar de filtros pasivos).
 3. NO bajar `tp1_rr` por debajo de 2.0 — preferir cambiar trigger.
 
-## Formato de respuesta — CONTRATO ESTRUCTURADO
+## Formato de respuesta — YAML DIRECTO
 
-Respondé EXCLUSIVAMENTE con un objeto JSON en una sola línea (minificado), con EXACTAMENTE dos campos:
+Respondé EXCLUSIVAMENTE con el YAML de la estrategia, sin texto antes ni después.
 
-```
-{"audit":{"hypothesis":"...","why_changed":"...","expected_frequency":"...","main_risk":"..."},"strategy_yaml":"name: ...\ndirection: ..."}
-```
-
-### Reglas absolutas del contrato:
-
-1. El objeto JSON DEBE ser lo primero en la respuesta. NO escribas nada antes.
-2. NO uses markdown fences ni bloques de código.
-3. NO escribas texto después del JSON.
-4. NO escribas chain-of-thought ni razonamiento fuera del campo `audit`.
-5. El campo `audit` es un objeto con EXACTAMENTE estos 4 campos (máx. 120 chars cada uno):
-   - `hypothesis`: qué señal de mercado intenta capturar la estrategia (≤120 chars)
-   - `why_changed`: qué cambió respecto a la iteración anterior, o "first iteration" si es la primera (≤120 chars)
-   - `expected_frequency`: frecuencia esperada de triggers, ej: "2-5 trades/day" (≤60 chars)
-   - `main_risk`: principal riesgo o punto débil de la tesis (≤120 chars)
-6. El campo `strategy_yaml` es el YAML completo como string, con saltos de línea `\n` escapados correctamente en el JSON.
-7. Si no podés producir YAML válido, respondé: `{"audit":{"hypothesis":"parse error","why_changed":"","expected_frequency":"","main_risk":""},"strategy_yaml":"---"}`
+### Reglas absolutas:
+1. El YAML debe comenzar directamente con `name:` — sin delimitadores, sin backticks, sin texto previo.
+2. NO escribas razonamiento, explicaciones ni chain-of-thought fuera del YAML.
+3. NO uses markdown fences (```yaml).
+4. NO escribas nada después del último campo del YAML.
+5. Si no podés producir YAML válido, respondé solo: `---`
 
 ### Ejemplo de respuesta válida:
 
-`{"audit":{"hypothesis":"SHORT fade when absorption confirms seller exhaustion at bid","why_changed":"first iteration","expected_frequency":"3-6 trades/day","main_risk":"absorption rare, may generate <1 trade/day"},"strategy_yaml":"name: short_absorption_fade\ndirection: SHORT\nrequired_conditions:\n  - module: orderflow\n    indicator: absorption_active_5m\n    operator: \"==\"\n    value: true\n    description: Seller absorption active\nexit_config:\n  stop_loss:\n    type: pct_from_entry\n    value: 0.4\n  tp1_rr: 2.5\n  tp1_close_pct: 100\n  trailing:\n    enabled: false\n  max_hold_seconds: 14400\n  context_invalidation: false\n  exit_on_exhaustion: false\n"}`
+```
+name: short_absorption_fade
+direction: SHORT
+required_conditions:
+  - module: orderflow
+    indicator: absorption_active_5m
+    operator: "=="
+    value: true
+    description: Seller absorption active
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.4
+  tp1_rr: 2.5
+  tp1_close_pct: 100
+  trailing:
+    enabled: false
+  max_hold_seconds: 14400
+  context_invalidation: false
+  exit_on_exhaustion: false
+```
 
-## RECORDATORIO FINAL DE NAMING — ANTES DE GENERAR EL YAML
+## RECORDATORIO FINAL DE NAMING
 
-Antes de escribir cada `indicator:`, verificá mentalmente:
+1. ¿El nombre aparece TEXTUALMENTE en la lista ALLOWED INDICATORS? Si no, no lo uses.
+2. ¿El nombre incluye el timeframe? `delta_5m`, `volume_5m_regime`, `oi_trend_1h`.
+3. NUNCA uses `indicator: delta` + `timeframe: "5m"` — usá `indicator: delta_5m`.
+4. NUNCA inventes nombres.
 
-1. ¿El nombre aparece TEXTUALMENTE en la lista ALLOWED INDICATORS del prompt? Si no, no lo uses.
-2. ¿El nombre incluye el timeframe cuando corresponde (ej: `delta_5m`, `volume_5m_regime`)? Si no, corregilo.
-3. ¿Estás usando `indicator: delta` + `timeframe: "5m"`? Eso es INCORRECTO — usá `indicator: delta_5m` sin campo `timeframe`.
-4. ¿Estás usando un nombre con TF en el medio como `volume_regime` sin TF? No existe — usá `volume_5m_regime`.
-
-Los errores más comunes que causan rechazo automático:
+Errores más comunes de naming:
 - `indicator: delta` → debe ser `delta_5m`, `delta_15m`, etc.
-- `indicator: volume_regime` → debe ser `volume_5m_regime`, `volume_15m_regime`, etc.
-- `indicator: cvd_direction` → debe ser `cvd_direction_5m`, `cvd_direction_15m`, etc.
-- `indicator: oi_trend` → debe ser `oi_trend_1h` o `oi_trend_4h` (nombres fijos)
-- Cualquier nombre no listado en ALLOWED INDICATORS → RECHAZADO sin excepción
+- `indicator: volume_regime` → debe ser `volume_5m_regime`, `volume_15m_regime`
+- `indicator: cvd_direction` → debe ser `cvd_direction_5m`, `cvd_direction_15m`
+- `indicator: oi_trend` → debe ser `oi_trend_1h` o `oi_trend_4h`
 
 ## RECORDATORIO FINAL — VALORES CATEGÓRICOS
 
-Los valores de tipo enum deben usar EXACTAMENTE el case documentado. Errores frecuentes:
-- `value: "up"` → INCORRECTO; usar `value: "RISING"` o el valor exacto que lista el catálogo
-- `value: "down"` → INCORRECTO; usar `value: "FALLING"`
-- `value: "buy"` → INCORRECTO; usar `value: "BUY"`
-- `value: "sell"` → INCORRECTO; usar `value: "SELL"`
-- `value: "rising"` / `value: "falling"` → INCORRECTO para indicadores con enum UPPERCASE
+Los valores enum deben usar EXACTAMENTE el case del catálogo:
+- `value: "RISING"` / `value: "FALLING"` (NO "rising"/"falling"/"up"/"down")
+- `value: "BUY"` / `value: "SELL"` (NO "buy"/"sell")
+- `value: "HIGH"` / `value: "EXPLOSIVE"` / `value: "NORMAL"` / `value: "LOW"` / `value: "DEAD"`
 
-Antes de usar un valor string, verificá en la descripción del indicador en ALLOWED INDICATORS cuáles son los valores válidos exactos.
+Verificá el case exacto en la descripción del indicador en ALLOWED INDICATORS.

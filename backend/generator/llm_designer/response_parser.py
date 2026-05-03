@@ -3,19 +3,17 @@ ResponseParser — RTB-Flow v1.0 LLM Designer
 
 Extrae el YAML de estrategia desde la respuesta del LLM.
 
-Contrato principal (v2 — formato estructurado JSON):
-  {"audit": {"hypothesis": "...", "why_changed": "...",
-             "expected_frequency": "...", "main_risk": "..."},
-   "strategy_yaml": "<YAML string>"}
+Formato principal: YAML directo (sin JSON wrapper).
+  El LLM responde con YAML puro comenzando con `name:`.
 
 Formatos legacy soportados (compatibilidad backward):
-  1. YAML directo empezando con 'name:' o '---'
+  1. JSON estructurado v2: {"audit": {...}, "strategy_yaml": "<YAML>"}
   2. JSON con campo 'yaml' / 'strategy_yaml' / 'yaml_content'
   3. YAML dentro de bloques ```yaml ... ```
+  4. YAML directo empezando con 'name:' o '---'
 
 El campo `audit` del JSON estructurado se expone via `ParseResult.audit_blob`
-para persistencia separada. NO se mezcla con el YAML ni se inyecta al contexto
-del LLM como reasoning largo — solo se guarda en DB para trazabilidad.
+para persistencia separada.
 """
 
 from __future__ import annotations
@@ -128,18 +126,18 @@ class ParseResult:
 class ResponseParser:
     """Parsea la respuesta del LLM y extrae el YAML de estrategia.
 
-    Orden de extracción:
-    1. JSON estructurado con campos 'audit' + 'strategy_yaml' (contrato v2)
-    2. Bloque ```yaml ... ``` explícito (legacy)
-    3. Bloque ``` ... ``` sin tipo (legacy)
-    4. YAML directo (comienza con 'name:' o '---') (legacy)
+    Orden de extracción (YAML-first):
+    1. YAML directo (comienza con 'name:' o '---')
+    2. Bloque ```yaml ... ``` explícito
+    3. Bloque ``` ... ``` sin tipo
+    4. JSON estructurado v2 {audit, strategy_yaml} (compat backward)
     5. JSON legacy con campo 'yaml' o 'strategy_yaml'
     6. Último intento: parsear todo el texto como YAML
 
-    El contrato v2 (JSON estructurado) es la forma preferida porque:
-    - Separa trazabilidad (audit) del YAML ejecutable
-    - Evita truncamientos por chain-of-thought mezclado con el YAML
-    - Permite audit_blob independiente para persistencia en DB
+    El formato preferido es YAML directo porque:
+    - Elimina el overhead del wrapper JSON (~200-400 tokens)
+    - Evita truncamientos cuando el LLM ignora max_tokens
+    - El parser puede extraer YAML válido incluso de respuestas largas
     """
 
     # Expresiones regulares para extraer bloques de código
@@ -153,7 +151,13 @@ class ResponseParser:
     def parse(self, response_content: str) -> ParseResult:
         """Parsea el contenido de la respuesta del LLM.
 
-        Intenta primero el contrato JSON estructurado (v2), luego formatos legacy.
+        Orden de extracción (YAML-first):
+        1. YAML directo (comienza con 'name:' o '---')
+        2. Bloque ```yaml ... ```
+        3. Bloque ``` ... ``` sin tipo
+        4. JSON estructurado v2 {audit, strategy_yaml} (compat backward)
+        5. JSON legacy con campo 'yaml' / 'strategy_yaml'
+        6. Último intento: parsear todo el texto como YAML
 
         Args:
             response_content: Texto de la respuesta completa del LLM.
@@ -166,44 +170,42 @@ class ResponseParser:
 
         content = response_content.strip()
 
-        # ── Estrategia 1: Contrato JSON estructurado v2 ───────────────────────
+        # ── Estrategia 1: YAML directo (comienza con 'name:' o '---') ────────
+        direct = self._try_direct_yaml(content)
+        if direct:
+            return self._finalize_yaml(direct, reasoning="", audit_blob="")
+
+        # ── Estrategia 2: Bloque ```yaml ... ``` ─────────────────────────────
+        yaml_block = self._try_yaml_block(content)
+        if yaml_block:
+            return self._finalize_yaml(yaml_block, reasoning="", audit_blob="")
+
+        # ── Estrategia 3: Bloque ``` ... ``` sin tipo ────────────────────────
+        code_block = self._try_code_block(content)
+        if code_block:
+            return self._finalize_yaml(code_block, reasoning="", audit_blob="")
+
+        # ── Estrategia 4: JSON estructurado v2 (compat backward) ─────────────
         json_result = self._try_structured_json(content)
         if json_result is not None:
             yaml_candidate, audit_blob = json_result
             return self._finalize_yaml(yaml_candidate, reasoning="", audit_blob=audit_blob)
 
-        # Si la respuesta empieza como JSON, no intentamos parsearla como YAML libre:
-        # o cumple el contrato v2, o como máximo cae al JSON legacy. Esto evita que
-        # objetos JSON con texto extra/shape incorrecto pasen como YAML dicts.
+        # Si la respuesta empieza como JSON pero no es v2 válido, intentar legacy:
         if content.lstrip().startswith("{"):
             yaml_legacy = self._try_json_legacy(content)
             if yaml_legacy:
                 return self._finalize_yaml(yaml_legacy, reasoning="", audit_blob="")
-            return ParseResult(
-                success=False,
-                error="Contrato JSON inválido: se esperaba {audit, strategy_yaml} sin texto extra",
-            )
 
-        # ── Estrategias legacy (backward compat) ─────────────────────────────
-        # Extraer reasoning (texto antes del YAML) solo en modo legacy
-        reasoning = self._extract_reasoning(content)
+        # ── Estrategia 5: Último intento — parsear todo como YAML ────────────
+        full_yaml = self._try_full_text(content)
+        if full_yaml:
+            return self._finalize_yaml(full_yaml, reasoning="", audit_blob="")
 
-        yaml_raw = (
-            self._try_yaml_block(content)
-            or self._try_code_block(content)
-            or self._try_direct_yaml(content)
-            or self._try_json_legacy(content)
-            or self._try_full_text(content)
+        return ParseResult(
+            success=False,
+            error="No se encontró YAML válido en la respuesta del LLM",
         )
-
-        if not yaml_raw:
-            return ParseResult(
-                success=False,
-                reasoning=reasoning,
-                error="No se encontró YAML válido en la respuesta del LLM",
-            )
-
-        return self._finalize_yaml(yaml_raw, reasoning=reasoning, audit_blob="")
 
     # ── Extracción v2 (contrato JSON estructurado) ────────────────────────────
 

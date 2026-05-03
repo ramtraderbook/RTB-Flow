@@ -285,6 +285,11 @@ class StrategyIterator:
         # None si no hay stall activo.
         self._active_stall_signal: dict | None = None
 
+        # Fix 3 — Historial de direcciones (LONG/SHORT) por iteración.
+        # Usado por el prompt builder para detectar 3+ iters consecutivas del mismo
+        # lado y forzar el opuesto como mandato duro (no sugerencia).
+        self._direction_history: list[str] = []
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -837,6 +842,7 @@ class StrategyIterator:
             archetype_slot_blacklist=self._archetype_slot_blacklist,
             required_fingerprints=self._required_fingerprints,
             stall_signal=self._active_stall_signal,
+            last_directions=list(self._direction_history),
         )
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
@@ -1092,6 +1098,14 @@ class StrategyIterator:
         yaml_dict = parse_result.yaml_dict
         result.yaml_content = parse_result.yaml_content
         result.strategy_name = str(yaml_dict.get("name", f"strategy_iter_{iteration}"))
+
+        # Fix 3 — Registrar dirección de esta iter para el guard de diversidad
+        try:
+            _parsed_dir = str(yaml_dict.get("direction", "")).upper().strip()
+            if _parsed_dir in ("LONG", "SHORT"):
+                self._direction_history.append(_parsed_dir)
+        except Exception:
+            pass
 
         # ── 4. Dry-run: saltar backtest (pero NO validaciones) ───────────────
         # dry_run salta el backtest pesado, pero la validación semántica
