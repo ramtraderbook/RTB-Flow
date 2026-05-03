@@ -740,6 +740,8 @@ class PromptBuilder:
             for ind_name, entry in filtered_flat.items():
                 if ind_name not in allowed_names:
                     continue  # no está en el catálogo runtime, omitir
+                if entry.get("role_hint") == "trigger":
+                    continue  # Fix A: triggers out — LLM can't violate R01 with what it can't see
                 mod = entry.get("module", "general")
                 result.setdefault(mod, []).append({
                     "name": ind_name,

@@ -1268,6 +1268,15 @@ class StrategyIterator:
                 "[StrategyIterator] FIRE_RATE_REJECT iter=%d strategy=%s errors=%s",
                 iteration, result.strategy_name, fire_rate_errors,
             )
+            # Fix B: blacklist fire-rate rejected indicators so the iterate prompt
+            # includes them in "ya probaste esto" — fuerza al LLM a explorar otro tesis
+            try:
+                for _cond in (yaml_dict.get("required_conditions") or []):
+                    _ind = str(_cond.get("indicator", "")).strip()
+                    if _ind:
+                        self._validation_blacklist.setdefault(_ind, []).append(iteration)
+            except Exception:
+                pass
             return result
 
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
