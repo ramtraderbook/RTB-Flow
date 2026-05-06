@@ -1,6 +1,7 @@
 import { Routes, Route } from 'react-router-dom'
 import useWebSocket from './hooks/useWebSocket'
 import useStore from './hooks/useStore'
+import useSignalDetector from './hooks/useSignalDetector'
 import Header from './components/Header'
 import Footer from './components/Footer'
 import TradingPage from './pages/TradingPage'
@@ -10,6 +11,7 @@ import GeneratorPage from './pages/GeneratorPage'
 
 export default function App() {
   useWebSocket()
+  useSignalDetector()
   const connected = useStore((s) => s.connected)
 
   return (

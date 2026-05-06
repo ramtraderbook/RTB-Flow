@@ -23,6 +23,7 @@ import SweepTable from '../components/SweepTable'
 import DepthAlertsPanel from '../components/DepthAlertsPanel'
 import OBDepthTable from '../components/OBDepthTable'
 import DepthSignalsPanel from '../components/DepthSignalsPanel'
+import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 
 export default function TradingPage() {
   const location = useLocation()
@@ -81,11 +82,11 @@ export default function TradingPage() {
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) minmax(760px, 1fr)',
+            gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) minmax(480px, 540px) minmax(760px, 1fr)',
             gap: '8px',
             padding: '8px',
             width: '100%',
-            minWidth: '1800px',
+            minWidth: '2320px',
             boxSizing: 'border-box',
           }}
         >
@@ -109,7 +110,27 @@ export default function TradingPage() {
             <FootprintLiveTable />
           </div>
 
-          {/* Columna 4 — Resto de indicadores */}
+          {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
+          <div id="col-signals-stack" className="fixed-dashboard-column" style={{
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            gap: '8px',
+            overflow: 'hidden',
+            minWidth: '480px',
+          }}>
+            <div id="panel-signals" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+              <SignalsHistoryPanel />
+            </div>
+            <div id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
+              <VolumeAnalysisTable />
+            </div>
+            <div id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
+              <TradeActivityTable />
+            </div>
+          </div>
+
+          {/* Columna 5 — Resto de indicadores */}
           <div
             ref={col3Ref}
             className="indicator-column-container"
@@ -125,14 +146,12 @@ export default function TradingPage() {
               containerName: 'indicator-column',
             }}
           >
-            {/* ── Volumen y estructura de precio ── */}
+            {/* ── Fila 1: Price Levels (full width) ── */}
             <div
-              id="panel-volume-row"
-              className="indicator-row indicator-row--triple"
-              style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 27fr) minmax(0, 30fr) minmax(0, 43fr)', gap: '8px', alignItems: 'stretch' }}
+              id="panel-levels-row"
+              className="indicator-row"
+              style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}
             >
-              <div id="panel-volume" className="indicator-panel-shell indicator-panel-shell--compact"><VolumeAnalysisTable /></div>
-              <div id="panel-trades" className="indicator-panel-shell indicator-panel-shell--compact"><TradeActivityTable /></div>
               <div id="panel-levels" className="indicator-panel-shell indicator-panel-shell--compact"><PriceLevelsTable /></div>
             </div>
             <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>

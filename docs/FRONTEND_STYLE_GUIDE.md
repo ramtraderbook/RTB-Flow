@@ -207,14 +207,15 @@ Estos colores son para estructura visual, NO para datos.
 
 ## 10.5. Layout del Dashboard (TradingPage)
 
-**4 columnas:** Órdenes Agresivas (300px) | DOM + OB Depth (380-440px aprox.) | Live Footprint (320-420px aprox.) | Indicadores (flex)
+**5 columnas:** Órdenes Agresivas (300px) | DOM + OB Depth (380-440px aprox.) | Live Footprint (320-420px aprox.) | Histórico de Señales + Volume Analysis + Trade Activity (480-540px aprox.) | Indicadores (flex)
 
 **Orden actual de paneles:**
 1. **Columna 1:** Órdenes Agresivas
 2. **Columna 2:** DOM arriba + OB DEPTH — LIQUIDEZ abajo
 3. **Columna 3:** LIVE FOOTPRINT en columna dedicada
-4. **Columna 4:**
-   - Volume Analysis + Trade Activity + Price Levels
+4. **Columna 4:** Histórico de Señales arriba (`flex: 1`) + Volume Analysis + Trade Activity apilados debajo
+5. **Columna 5:**
+   - Price Levels full width
    - VWAP Multi + Volume Profile
    - Open Interest | (Top Traders L/S arriba + RAW LIQUIDATIONS abajo)
    - Delta Order Flow + Cumulative Volume Delta
@@ -241,6 +242,9 @@ Estos colores son para estructura visual, NO para datos.
 ### Reglas actuales de composición del layout
 
 - **Delta** ocupa más ancho que **CVD** en su fila.
+- **Histórico de Señales** vive en columna propia y debe ocupar el espacio vertical restante con scroll interno.
+- **Volume Analysis** y **Trade Activity** viven debajo del Histórico de Señales en la misma columna para aprovechar altura disponible.
+- **Price Levels** ocupa la primera fila completa de la columna de indicadores.
 - **Imbalance** y **Absorción** se comparan en paralelo (misma fila).
 - **Traders Atrapados** y **Sweeps** se comparan en paralelo (misma fila).
 - **RAW LIQUIDATIONS** vive debajo de **Top Traders L/S**, no en el bloque inferior de Order Flow.
@@ -352,10 +356,11 @@ const SEMANTIC = {
 
 ## 13. Layout Responsive
 
-El `TradingPage` mantiene siempre la arquitectura de 4 columnas y resuelve la responsividad con tres capas complementarias:
+El `TradingPage` mantiene siempre la arquitectura de 5 columnas y resuelve la responsividad con tres capas complementarias:
 
-1. **Scroll horizontal del layout principal:** la grilla usa `width: '100%'` con `minWidth: '1800px'`. Si el viewport es menor a 1800px, el contenedor padre habilita scroll horizontal sin reordenar las columnas 1-3.
-2. **Container Queries en columna 4:** la columna de indicadores declara `container-type: inline-size` con `@container indicator-column` para apilar filas automáticamente cuando el ancho real de esa columna no alcanza.
-3. **Overflow por panel:** los wrappers `.indicator-panel-shell` usan `overflow-x: auto` como fallback para tablas anchas, evitando cortes visuales cuando un panel individual necesita más ancho.
+1. **Scroll horizontal del layout principal:** la grilla usa `width: '100%'` con `minWidth: '2320px'`. Si el viewport es menor a 2320px, el contenedor padre habilita scroll horizontal sin reordenar las columnas 1-4.
+2. **Columna de señales:** usa ancho `minmax(480px, 540px)` y stack vertical; el Histórico de Señales usa `flex: 1`, `min-height: 0` y scroll interno.
+3. **Container Queries en columna 5:** la columna de indicadores declara `container-type: inline-size` con `@container indicator-column` para apilar filas automáticamente cuando el ancho real de esa columna no alcanza.
+4. **Overflow por panel:** los wrappers `.indicator-panel-shell` usan `overflow-x: auto` como fallback para tablas anchas, evitando cortes visuales cuando un panel individual necesita más ancho.
 
-**Regla crítica:** no usar `width: max-content` en la grilla principal del dashboard. Esa configuración genera expansión artificial del grid e inconsistencias con las container queries de la columna 4.
+**Regla crítica:** no usar `width: max-content` en la grilla principal del dashboard. Esa configuración genera expansión artificial del grid e inconsistencias con las container queries de la columna 5.
