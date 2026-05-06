@@ -101,6 +101,7 @@ class OrderFlowModule(BaseIndicatorModule):
             await self._seed_delta_from_klines(rest_client)
             await self._seed_cvd_from_klines(rest_client)
             await self._seed_absorption_from_klines(rest_client)
+            await self._seed_footprint_from_klines(rest_client)
 
     async def initialize_for_backtest(self) -> None:
         """Inicialización para backtest — igual que initialize() pero sin logging de polling.
@@ -637,6 +638,7 @@ class OrderFlowModule(BaseIndicatorModule):
             self._set(f"footprint_live_total_vol_{tf}", 0.0, timeframe=tf)
             self._set(f"footprint_live_last_trade_ts_{tf}", None, timeframe=tf)
             self._set(f"footprint_live_levels_{tf}", 0, timeframe=tf)
+            self._set(f"footprint_live_seeded_{tf}", False, timeframe=tf)
 
     def _update_footprint_live_indicators(self, timeframe: str, force: bool = False) -> None:
         """Publica el footprint vivo para el timeframe indicado."""
@@ -802,3 +804,71 @@ class OrderFlowModule(BaseIndicatorModule):
 
             except Exception as exc:
                 self.logger.warning("Error en absorption seed para %s: %s", tf, exc)
+
+    async def _seed_footprint_from_klines(self, rest_client: "BinanceRESTClient") -> None:
+        """Siembra el bucket vivo del footprint para 1h, 4h y 1D usando klines 1m
+        del periodo actual de cada TF.
+
+        Una sola fetch de klines 1m con limit=1500 (≈25h) cubre los 3 TFs.
+        Por TF: filtra klines cuyo open_time cae dentro del periodo activo,
+        asegura que open_period() esté llamado, y delega en
+        footprint.seed_live_bar_from_klines().
+
+        Best-effort: cualquier excepción se loguea como warning y se sigue.
+        """
+        try:
+            now_ms = int(time.time() * 1000)
+            raw = await rest_client.get_klines(interval="1m", limit=1500)
+            if not raw:
+                self.logger.warning("Footprint seed: sin klines 1m disponibles")
+                return
+
+            # Parsear klines (excluir la última, que está en formación)
+            klines: list[dict] = []
+            for k in raw[:-1]:
+                try:
+                    klines.append({
+                        "open_time_ms": int(k[0]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "volume": float(k[5]),
+                        "taker_buy_base_vol": float(k[9]),
+                    })
+                except (IndexError, ValueError, TypeError):
+                    continue
+
+            if not klines:
+                self.logger.warning("Footprint seed: klines 1m vacías tras parseo")
+                return
+
+            for tf in FOOTPRINT_LIVE_TFS:
+                try:
+                    duration_s = TIMEFRAMES[tf]
+                    period_start_ms = (now_ms // (duration_s * 1000)) * (duration_s * 1000)
+                    period_end_ms = period_start_ms + duration_s * 1000
+
+                    # Asegurar que la barra viva esté abierta para este periodo
+                    self.footprint.open_period(tf, period_start_ms)
+
+                    bucket = [
+                        k for k in klines
+                        if period_start_ms <= k["open_time_ms"] < period_end_ms
+                    ]
+                    if not bucket:
+                        self.logger.info(
+                            "Footprint seed %s: sin klines en el periodo %d-%d",
+                            tf, period_start_ms, period_end_ms,
+                        )
+                        continue
+
+                    applied = self.footprint.seed_live_bar_from_klines(tf, bucket)
+                    self._update_footprint_live_indicators(tf, force=True)
+                    self.logger.info(
+                        "Footprint seed %s: %d klines aplicadas (periodo %d-%d)",
+                        tf, applied, period_start_ms, period_end_ms,
+                    )
+                except Exception as exc:
+                    self.logger.warning("Footprint seed falló para %s: %s", tf, exc)
+
+        except Exception as exc:
+            self.logger.warning("Footprint seed falló: %s", exc)

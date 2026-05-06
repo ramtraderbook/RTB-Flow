@@ -181,6 +181,8 @@ export default function FootprintLiveTable() {
     const endTs = module[`footprint_live_end_ts_${safeActiveTf}`] || null
     const stateLabel = module[`footprint_live_state_${safeActiveTf}`] || 'AWAITING_TRADES'
     const lastTradeTs = module[`footprint_live_last_trade_ts_${safeActiveTf}`] || null
+    const seeded = Boolean(module[`footprint_live_seeded_${safeActiveTf}`])
+    const realTradeCount = Number(module[`footprint_live_trade_count_${safeActiveTf}`] || 0)
     const visualGroup = FOOTPRINT_VISUAL_GROUP_BY_TF[safeActiveTf] || 10
     const visual = regroupFootprintProfile(rawProfile, visualGroup)
 
@@ -199,6 +201,8 @@ export default function FootprintLiveTable() {
       endTs,
       stateLabel,
       lastTradeTs,
+      seeded,
+      realTradeCount,
       maxShare: visual.maxShare,
       visualGroup,
     }
@@ -301,7 +305,18 @@ export default function FootprintLiveTable() {
 
       {/* Métricas */}
       <div className="px-3 py-3 grid grid-cols-2 gap-2" style={{ borderBottom: `1px solid ${BORDER}` }}>
-        <MetricChip label="VPOC" value={state.vpoc ? formatNumber(state.vpoc, 0) : '—'} color={vpoColor} bg={state.vpoc ? '#f59e0b14' : BG_ALT} />
+        <MetricChip
+          label="VPOC"
+          value={
+            state.vpoc
+              ? (state.seeded && state.realTradeCount < 50
+                  ? `${formatNumber(state.vpoc, 0)} ~APROX`
+                  : formatNumber(state.vpoc, 0))
+              : '—'
+          }
+          color={vpoColor}
+          bg={state.vpoc ? '#f59e0b14' : BG_ALT}
+        />
         <MetricChip label="Delta VPOC" value={formatNumber(state.pocDelta, 4)} color={state.pocDelta >= 0 ? GREEN : RED} bg={state.pocDelta >= 0 ? '#22c55e14' : '#ef444414'} />
         <MetricChip label="Buy" value={`${formatNumber(state.totalBuy, 4)} BTC`} color={GREEN} bg="#052e16" />
         <MetricChip label="Sell" value={`${formatNumber(state.totalSell, 4)} BTC`} color={RED} bg="#450a0a" />

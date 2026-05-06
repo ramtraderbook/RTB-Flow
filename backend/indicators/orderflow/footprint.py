@@ -165,6 +165,7 @@ class FootprintCalculator:
         # Naked VPOC tracker
         self.naked_vpoc_tracker = NakedVPOCTracker(max_history=50, touch_tolerance_pct=0.05)
         self._check_counter: int = 0
+        self._seeded_from_klines: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
 
     def _new_bucket(self) -> defaultdict:
         return defaultdict(lambda: {"buy_vol": 0.0, "sell_vol": 0.0, "trade_count": 0})
@@ -403,6 +404,62 @@ class FootprintCalculator:
             for vpoc in newly_visited:
                 logger.info("VPOC visitado: %s $%.0f", vpoc["timeframe"], vpoc["price"])
 
+    def seed_live_bar_from_klines(self, timeframe: str, klines_1m: list[dict]) -> int:
+        """Siembra el bucket vivo del TF con klines 1m del periodo actual.
+
+        Distribuye el volumen de cada kline proporcionalmente sobre bins de
+        $10 entre low y high. La fracción comprador/vendedor sale de
+        taker_buy_base_vol / volume.
+
+        klines_1m: lista de dicts con keys 'low', 'high', 'volume',
+                   'taker_buy_base_vol'. Solo klines cerradas dentro del
+                   periodo activo del TF.
+
+        Idempotente: si ya está seeded, no hace nada y retorna 0.
+        Retorna número de klines efectivamente aplicadas.
+        """
+        if self._seeded_from_klines.get(timeframe, False):
+            return 0
+        bar = self._active.get(timeframe)
+        if bar is None:
+            return 0
+
+        applied = 0
+        for k in klines_1m:
+            try:
+                low = float(k.get("low", 0.0))
+                high = float(k.get("high", 0.0))
+                volume = float(k.get("volume", 0.0))
+                taker_buy = float(k.get("taker_buy_base_vol", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if volume <= 0 or low <= 0 or high < low:
+                continue
+
+            low_bin = math.floor(low / TICK_SIZE) * TICK_SIZE
+            high_bin = math.floor(high / TICK_SIZE) * TICK_SIZE
+            n_bins = int(round((high_bin - low_bin) / TICK_SIZE)) + 1
+            if n_bins <= 0:
+                continue
+
+            vol_per_bin = volume / n_bins
+            buy_frac = taker_buy / volume if volume > 0 else 0.0
+            if buy_frac < 0.0:
+                buy_frac = 0.0
+            elif buy_frac > 1.0:
+                buy_frac = 1.0
+
+            for i in range(n_bins):
+                bin_price = low_bin + i * TICK_SIZE
+                slot = bar.fp[bin_price]
+                slot["buy_vol"] += vol_per_bin * buy_frac
+                slot["sell_vol"] += vol_per_bin * (1.0 - buy_frac)
+                # NO incrementamos trade_count: son datos sintéticos.
+            applied += 1
+
+        self._seeded_from_klines[timeframe] = True
+        return applied
+
     def close_period(self, timeframe: str, period_start: float) -> dict:
         bar = self._active.get(timeframe)
         period_start_ms = int(period_start)
@@ -526,6 +583,7 @@ class FootprintCalculator:
             f"footprint_live_total_vol_{timeframe}": round(total_vol, 6),
             f"footprint_live_last_trade_ts_{timeframe}": int(last_trade_ts_s * 1000) if (period_start_s > 0 and last_trade_ts_s >= period_start_s) else None,
             f"footprint_live_levels_{timeframe}": len(profile),
+            f"footprint_live_seeded_{timeframe}": bool(self._seeded_from_klines.get(timeframe, False)),
         }
 
     def get_all_indicators(self, timeframe: str) -> dict:
