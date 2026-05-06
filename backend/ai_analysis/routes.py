@@ -6,9 +6,9 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from backend.ai_analysis.claude_client import AnalysisError
+from backend.ai_analysis.claude_client import AnalysisError, AI_ANALYSIS_MODELS, get_default_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -28,15 +28,39 @@ def set_ai_module(module: Any) -> None:
 
 class GenerateRequest(BaseModel):
     user_context: str = ""
+    model: str | None = Field(
+        default=None,
+        description="Model ID del catálogo AI. Si None usa AI_ANALYSIS_DEFAULT_MODEL de .env.",
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Temperatura 0.0-1.0. Si None usa temp_recommended del modelo seleccionado.",
+    )
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────
 
+@router.get("/models")
+async def get_models() -> dict:
+    """Retorna el catálogo de modelos disponibles para el módulo AI.
+
+    Incluye id, label, familia, costos, context_window, temperatura recomendada
+    y nota de temperatura para mostrar en la UI.
+    """
+    default_id = get_default_model_id()
+    return {
+        "default": default_id,
+        "models": AI_ANALYSIS_MODELS,
+    }
+
+
 @router.post("/generate")
 async def generate_analysis(body: GenerateRequest | None = None) -> dict:
-    """Genera un análisis completo llamando a Claude.
+    """Genera un análisis completo llamando al LLM (OpenCode Zen).
 
-    Puede tardar 25-45 segundos. Retorna el análisis parseado completo.
+    Puede tardar 25-60s dependiendo del modelo. Acepta modelo y temperatura opcionales.
     """
     if not _ai_module:
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
@@ -48,9 +72,15 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
         )
 
     user_context = (body.user_context if body else "") or ""
+    model = (body.model if body else None) or None
+    temperature = (body.temperature if body else None)
 
     try:
-        result = await _ai_module.generate_analysis(user_context=user_context)
+        result = await _ai_module.generate_analysis(
+            user_context=user_context,
+            model=model,
+            temperature=temperature,
+        )
         return result
     except AnalysisError as exc:
         logger.error("AnalysisError en generate_analysis: %s", exc)
@@ -62,7 +92,7 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
 
 @router.get("/last")
 async def get_last_analysis() -> dict:
-    """Retorna el último análisis generado (sin llamar a Claude)."""
+    """Retorna el último análisis generado (sin llamar al LLM)."""
     if not _ai_module:
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
@@ -94,8 +124,8 @@ async def get_history() -> list:
     """Retorna el historial de los últimos análisis generados (máx 10).
 
     Cada entrada incluye sections, tweets, executive, evidence_blocks,
-    confidence_metadata y generated_at. El snapshot de indicadores se omite
-    para reducir el tamaño de la respuesta.
+    confidence_metadata, llm_usage y generated_at. El snapshot de indicadores
+    se omite para reducir el tamaño de la respuesta.
     """
     if not _ai_module:
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
@@ -122,7 +152,6 @@ async def get_history_item(index: int) -> dict:
             detail=f"Índice {index} fuera de rango. Historial tiene {len(history)} entradas.",
         )
 
-    # Para el item individual, retornamos el análisis completo (con snapshot)
     item = _ai_module.get_full_history_item(index)
     if item is None:
         raise HTTPException(
@@ -132,9 +161,23 @@ async def get_history_item(index: int) -> dict:
     return item
 
 
+@router.post("/reset")
+async def reset_analysis() -> dict:
+    """Resetea el flag in_progress si un análisis quedó trabado.
+
+    Usar cuando la UI muestra 'Análisis en progreso' pero no hay respuesta.
+    """
+    if not _ai_module:
+        raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
+
+    was_in_progress = _ai_module.is_analysis_in_progress()
+    _ai_module.reset_in_progress()
+    return {"reset": True, "was_in_progress": was_in_progress}
+
+
 @router.get("/snapshot")
 async def get_snapshot() -> dict:
-    """Retorna solo el snapshot de datos del mercado (sin llamar a Claude).
+    """Retorna solo el snapshot de datos del mercado (sin llamar al LLM).
 
     Útil para debug y verificar qué indicadores están disponibles.
     """

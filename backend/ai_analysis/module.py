@@ -9,7 +9,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from backend.ai_analysis.claude_client import AnalysisError, ClaudeAnalysisClient
+from backend.ai_analysis.claude_client import AnalysisError, LLMAnalysisClient
 from backend.ai_analysis.collector import MarketDataCollector
 from backend.ai_analysis.dom_processor import DOMProcessor
 from backend.ai_analysis.prompt_builder import AnalysisPromptBuilder
@@ -17,6 +17,7 @@ from backend.ai_analysis.response_parser import AnalysisResponseParser
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
+    from backend.storage.database import Database
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class AIAnalysisModule:
         registry: "IndicatorRegistry",
         dom_store: Any,
         state: Any = None,
+        db: "Database | None" = None,
     ) -> None:
         """
         Args:
@@ -46,15 +48,17 @@ class AIAnalysisModule:
             dom_store: Instancia del DOMProcessor del Módulo 3.2
                        (depth_module.dom). Expone get_indicators() con dom_levels.
             state: AppState opcional — fallback para precio y funding.
+            db: Instancia de Database para persistir historial en SQLite.
         """
         self.registry = registry
         self.dom_store = dom_store
         self.state = state
+        self._db = db
 
         self.collector = MarketDataCollector(registry, state)
         self.dom_processor = DOMProcessor()
         self.prompt_builder = AnalysisPromptBuilder()
-        self.claude_client = ClaudeAnalysisClient()
+        self.claude_client = LLMAnalysisClient()
         self.response_parser = AnalysisResponseParser()
 
         self._last_analysis: dict | None = None
@@ -194,11 +198,13 @@ class AIAnalysisModule:
             "overall": overall,
         }
 
-    async def generate_analysis(self, user_context: str = "") -> dict:
-        """Genera el análisis completo llamando a Claude.
+    async def generate_analysis(self, user_context: str = "", model: str | None = None, temperature: float | None = None) -> dict:
+        """Genera el análisis completo llamando al LLM.
 
         Args:
             user_context: Texto adicional del trader (eventos macro, noticias, etc.).
+            model: Model ID del catálogo AI_ANALYSIS_MODELS. None = default de settings.
+            temperature: Temperatura 0.0-1.0. None = temp_recommended del modelo.
 
         Returns:
             Dict estructurado con sections, tweets, executive, raw y metadata.
@@ -233,10 +239,18 @@ class AIAnalysisModule:
                 snapshot, dom_analysis, user_context
             )
 
-            # 4. Llamar a Claude
-            logger.info("Llamando a Claude API...")
-            raw_response = await self.claude_client.analyze(system_prompt, user_prompt)
-            logger.info("Respuesta de Claude recibida (%d chars)", len(raw_response))
+            # 4. Llamar al LLM (OpenCode Zen)
+            logger.info("Llamando a OpenCode Zen API (model=%s)...", model or "default")
+            analysis_result = await self.claude_client.analyze(
+                system_prompt, user_prompt, model_id=model, temperature=temperature
+            )
+            raw_response = analysis_result.text
+            logger.info(
+                "Respuesta recibida (%d chars) model=%s input=%d output=%d cost=$%.4f latency=%.0fms",
+                len(raw_response), analysis_result.model,
+                analysis_result.input_tokens, analysis_result.output_tokens,
+                analysis_result.estimated_cost_usd, analysis_result.latency_ms,
+            )
 
             # Debug: volcar raw al disco para diagnóstico (no-blocking)
             try:
@@ -278,9 +292,28 @@ class AIAnalysisModule:
             parsed["omitted_indicators"] = snapshot.get("omitted_indicators", [])
             parsed["confidence_metadata"] = confidence_metadata
             parsed["generated_at"] = datetime.now(timezone.utc).isoformat()
+            # Metadata de uso LLM (modelo, tokens, costo, latencia)
+            parsed["llm_usage"] = {
+                "model": analysis_result.model,
+                "provider": analysis_result.provider,
+                "input_tokens": analysis_result.input_tokens,
+                "output_tokens": analysis_result.output_tokens,
+                "total_tokens": analysis_result.total_tokens,
+                "estimated_cost_usd": analysis_result.estimated_cost_usd,
+                "latency_ms": analysis_result.latency_ms,
+                "temperature": temperature if temperature is not None else None,
+            }
 
             self._last_analysis = parsed
             self._analysis_history.appendleft(parsed)
+
+            # Persistir en SQLite si hay DB disponible
+            if self._db is not None:
+                try:
+                    await self._db.save_ai_analysis(parsed)
+                except Exception as _e:
+                    logger.warning("No se pudo persistir análisis en SQLite: %s", _e)
+
             return parsed
 
         finally:
@@ -318,6 +351,12 @@ class AIAnalysisModule:
         """Retorna True si hay un análisis en curso."""
         return self._analysis_in_progress
 
+    def reset_in_progress(self) -> None:
+        """Fuerza el reset del flag in_progress. Usar solo si un análisis quedó trabado."""
+        if self._analysis_in_progress:
+            logger.warning("reset_in_progress: forzando reset del flag analysis_in_progress")
+            self._analysis_in_progress = False
+
     def get_snapshot_only(self) -> dict:
         """Recopila y retorna solo el snapshot de datos (sin llamar a Claude).
 
@@ -344,3 +383,22 @@ class AIAnalysisModule:
         """Retorna el uptime del módulo en horas."""
         delta = datetime.now(timezone.utc) - self._start_time
         return delta.total_seconds() / 3600
+
+    async def initialize(self) -> None:
+        """Carga el historial de análisis desde SQLite al arrancar.
+
+        Debe llamarse después de que la DB esté conectada (en el lifespan).
+        """
+        if self._db is None:
+            return
+        try:
+            rows = await self._db.load_ai_analysis_history()
+            for row in reversed(rows):  # reversed: los más antiguos primero → appendleft deja más reciente al frente
+                full = row.get("analysis") or {}
+                if full:
+                    self._analysis_history.appendleft(full)
+            if rows:
+                self._last_analysis = (rows[0].get("analysis") or None)
+            logger.info("AIAnalysisModule: %d análisis cargados desde SQLite", len(rows))
+        except Exception as _e:
+            logger.warning("No se pudo cargar historial AI desde SQLite: %s", _e)

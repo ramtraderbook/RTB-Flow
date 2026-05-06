@@ -499,6 +499,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
         const signal = exec.trade_signal || ''
         // Quitar emojis de señal para truncar limpio
         const signalClean = signal.replace(/^[🔍⚠️]\s*/, '')
+        const usage = item.llm_usage || {}
 
         return (
           <button
@@ -555,6 +556,30 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
                 )}
               </div>
             )}
+
+            {/* Fila 4: modelo + tokens + costo */}
+            {usage.model && (
+              <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: '#0f172a', color: '#3b82f6', border: '1px solid #1e3a5f' }}>
+                  {usage.model.replace('claude-', 'C-').replace('gemini-', 'G-').replace('gpt-', 'GPT-')}
+                </span>
+                {usage.input_tokens != null && (
+                  <span className="text-xs font-mono" style={{ color: '#334155' }}>
+                    ↑{usage.input_tokens.toLocaleString()} ↓{(usage.output_tokens || 0).toLocaleString()} tok
+                  </span>
+                )}
+                {usage.estimated_cost_usd != null && (
+                  <span className="text-xs font-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: '#0a2a20', color: '#22c55e', border: '1px solid #22c55e30' }}>
+                    ${usage.estimated_cost_usd.toFixed(4)}
+                  </span>
+                )}
+                {usage.latency_ms != null && (
+                  <span className="text-xs font-mono" style={{ color: '#1e3a5f' }}>
+                    {(usage.latency_ms / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
+            )}
           </button>
         )
       })}
@@ -575,9 +600,15 @@ export default function AIAnalysisPanel() {
     userContext,
     history,
     historyLoading,
+    models,
+    selectedModel,
+    selectedTemperature,
     generateAnalysis,
     setUserContext,
+    handleSelectModel,
+    setSelectedTemperature,
     clearAnalysis,
+    cancelAnalysis,
     loadHistoryItem,
   } = useAnalysis()
 
@@ -715,6 +746,75 @@ export default function AIAnalysisPanel() {
             }}
           />
 
+          {/* Selector de modelo y temperatura */}
+          {models.length > 0 && (
+            <div className="flex gap-2 mt-2 items-end flex-wrap">
+              {/* Modelo */}
+              <div className="flex flex-col gap-1 flex-1" style={{ minWidth: '180px' }}>
+                <label className="text-xs" style={{ color: '#334155' }}>Modelo</label>
+                <select
+                  value={selectedModel || ''}
+                  onChange={(e) => handleSelectModel(e.target.value)}
+                  className="rounded px-2 py-1 text-xs font-mono"
+                  style={{
+                    backgroundColor: '#111827',
+                    border: '1px solid #1e293b',
+                    color: '#94a3b8',
+                    outline: 'none',
+                  }}
+                >
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Temperatura */}
+              <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs" style={{ color: '#334155' }}>
+                    Temp
+                  </label>
+                  <span
+                    className="text-xs font-mono"
+                    style={{ color: '#475569' }}
+                    title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
+                  >
+                    {selectedTemperature?.toFixed(1) ?? '–'}
+                    {models.find((m) => m.id === selectedModel)?.temp_recommended === selectedTemperature && (
+                      <span style={{ color: '#22c55e', marginLeft: '3px' }} title="Temperatura recomendada para este modelo">★</span>
+                    )}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.1"
+                  value={selectedTemperature ?? 0.5}
+                  onChange={(e) => setSelectedTemperature(parseFloat(e.target.value))}
+                  style={{ accentColor: '#3b82f6', width: '100%', cursor: 'pointer' }}
+                  title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Info del modelo seleccionado (costo estimado + context window) */}
+          {models.length > 0 && selectedModel && (() => {
+            const m = models.find((x) => x.id === selectedModel)
+            if (!m) return null
+            return (
+              <p className="mt-1 text-xs font-mono" style={{ color: '#334155' }}>
+                ~${((m.input_cost * 3 + m.output_cost * 2) / 1000).toFixed(4)} USD estimado
+                · ctx {(m.context_window / 1000).toFixed(0)}K tokens
+                {m.temp_note ? (
+                  <span style={{ color: '#1e3a5f', marginLeft: '6px' }} title={m.temp_note}>ⓘ {m.temp_note.slice(0, 50)}{m.temp_note.length > 50 ? '…' : ''}</span>
+                ) : null}
+              </p>
+            )
+          })()}
+
           <div className="flex gap-2 mt-2">
             <button
               onClick={handleGenerate}
@@ -738,7 +838,17 @@ export default function AIAnalysisPanel() {
                 : 'Generar Análisis'}
             </button>
 
-            {analysis && (
+            {isLoading && (
+              <button
+                onClick={cancelAnalysis}
+                className="px-3 py-2 rounded text-xs transition-colors"
+                style={{ backgroundColor: '#2d0a0a', color: '#f87171', border: '1px solid #7f1d1d' }}
+                title="Cancela el análisis y libera el estado del backend"
+              >
+                Cancelar
+              </button>
+            )}
+            {analysis && !isLoading && (
               <button
                 onClick={clearAnalysis}
                 className="px-3 py-2 rounded text-xs transition-colors"
@@ -748,11 +858,6 @@ export default function AIAnalysisPanel() {
               </button>
             )}
           </div>
-
-          {/* Nota de costo estimado */}
-          <p className="mt-1 text-xs" style={{ color: '#1e293b' }}>
-            ~$0,04 USD por análisis · claude-sonnet-4-6 · máx 4096 tokens
-          </p>
         </div>
 
         {/* ESTADO VACÍO */}

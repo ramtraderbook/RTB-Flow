@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # ── Claves de proveedores LLM ──────────────────────────────────────────────
     opencode_zen_api_key: str = ""
     opencode_zen_base_url: str = "https://opencode.ai/zen/v1"
+    # ── AI Analysis Engine — API key y modelo dedicados ───────────────────────
+    ai_analysis_zen_api_key: str = ""
+    ai_analysis_default_model: str = "claude-sonnet-4-6"
     # ── Configuracion global LLM ───────────────────────────────────────────────
     llm_default_provider: str = "anthropic"
     llm_default_model: str = "claude-sonnet-4-6"

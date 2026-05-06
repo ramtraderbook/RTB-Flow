@@ -14,11 +14,45 @@ export default function useAnalysis() {
   const [history, setHistory] = useState([])
   const [historyLoading, setHistoryLoading] = useState(false)
 
-  // Al montar: cargar último análisis e historial
+  // Catálogo de modelos (cargado desde backend)
+  const [models, setModels] = useState([])
+  const [defaultModelId, setDefaultModelId] = useState(null)
+  const [selectedModel, setSelectedModel] = useState(null)
+  const [selectedTemperature, setSelectedTemperature] = useState(null)
+
+  // Al montar: cargar último análisis, historial y catálogo de modelos
   useEffect(() => {
     fetchLastAnalysis()
     fetchHistory()
+    fetchModels()
   }, [])
+
+  const fetchModels = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/analysis/models`)
+      if (res.ok) {
+        const data = await res.json()
+        setModels(data.models || [])
+        setDefaultModelId(data.default || null)
+        // Seleccionar el default si aún no se eligió nada
+        setSelectedModel((prev) => prev || data.default || null)
+        // Poner temperatura recomendada del modelo default
+        const defaultMeta = (data.models || []).find((m) => m.id === data.default)
+        if (defaultMeta) {
+          setSelectedTemperature((prev) => prev ?? defaultMeta.temp_recommended)
+        }
+      }
+    } catch {
+      // Silencioso si el backend no responde
+    }
+  }, [])
+
+  // Cuando cambia el modelo seleccionado, ajustar temperatura recomendada
+  const handleSelectModel = useCallback((modelId) => {
+    setSelectedModel(modelId)
+    const meta = models.find((m) => m.id === modelId)
+    if (meta) setSelectedTemperature(meta.temp_recommended)
+  }, [models])
 
   const fetchLastAnalysis = useCallback(async () => {
     try {
@@ -70,10 +104,16 @@ export default function useAnalysis() {
     setError(null)
 
     try {
+      const body = { user_context: userContext }
+      if (selectedModel) body.model = selectedModel
+      if (selectedTemperature !== null && selectedTemperature !== undefined) {
+        body.temperature = selectedTemperature
+      }
+
       const res = await fetch(`${API_BASE}/api/analysis/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_context: userContext }),
+        body: JSON.stringify(body),
       })
 
       if (res.status === 409) {
@@ -101,10 +141,20 @@ export default function useAnalysis() {
       setIsLoading(false)
     }
     return false
-  }, [userContext, fetchHistory])
+  }, [userContext, selectedModel, selectedTemperature, fetchHistory])
 
   const clearAnalysis = useCallback(() => {
     setAnalysis(null)
+    setError(null)
+  }, [])
+
+  const cancelAnalysis = useCallback(async () => {
+    try {
+      await fetch(`${API_BASE}/api/analysis/reset`, { method: 'POST' })
+    } catch {
+      // silencioso — si el backend no responde, igual limpiamos el estado local
+    }
+    setIsLoading(false)
     setError(null)
   }, [])
 
@@ -117,9 +167,16 @@ export default function useAnalysis() {
     userContext,
     history,
     historyLoading,
+    models,
+    defaultModelId,
+    selectedModel,
+    selectedTemperature,
     generateAnalysis,
     setUserContext,
+    handleSelectModel,
+    setSelectedTemperature,
     clearAnalysis,
+    cancelAnalysis,
     loadHistoryItem,
     refreshHistory: fetchHistory,
   }

@@ -1191,8 +1191,10 @@ async def lifespan(app: FastAPI):
             registry=state.indicator_registry,
             dom_store=depth_module.dom,
             state=state,
+            db=state.db,
         )
         set_ai_module(ai_analysis_module)
+        await ai_analysis_module.initialize()
         logger.info("AI Analysis Engine inicializado")
     except ValueError as exc:
         logger.warning("AI Analysis Engine no disponible: %s", exc)

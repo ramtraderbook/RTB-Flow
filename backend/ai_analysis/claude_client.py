@@ -1,113 +1,286 @@
-"""ClaudeAnalysisClient — Llama a la API de Anthropic para generar el análisis."""
+"""LLMAnalysisClient — Cliente del AI Analysis Engine vía OpenCode Zen.
+
+Reemplaza el antiguo ClaudeAnalysisClient (Anthropic SDK directo) por el
+LLMProvider genérico de backend/llm/, usando la API key AI_ANALYSIS_ZEN_API_KEY
+dedicada al módulo AI — separada de la que usa el LLM Generator.
+
+El nombre del módulo se mantiene como claude_client.py para no romper imports
+existentes, pero la clase ahora es LLMAnalysisClient.
+"""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# ── Catálogo de modelos disponibles para el módulo AI ─────────────────────────
+# Listado corto: modelos de frontera disponibles en OpenCode Zen.
+# temp_recommended: temperatura sugerida para análisis técnico de mercado.
+# temp_note: tooltip/hint para mostrar en la UI sin ser invasivo.
+
+AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "claude-opus-4-7",
+        "label": "Claude Opus 4.7",
+        "family": "claude",
+        "provider": "opencode_zen",
+        "input_cost": 5.00,
+        "output_cost": 25.00,
+        "context_window": 200000,
+        "temp_recommended": 0.4,
+        "temp_note": "Temperatura baja recomendada — produce análisis más estructurado y menos especulativo",
+    },
+    {
+        "id": "claude-sonnet-4-6",
+        "label": "Claude Sonnet 4.6",
+        "family": "claude",
+        "provider": "opencode_zen",
+        "input_cost": 3.00,
+        "output_cost": 15.00,
+        "context_window": 200000,
+        "temp_recommended": 0.5,
+        "temp_note": "Balance calidad/costo. Default del módulo AI",
+    },
+    {
+        "id": "claude-haiku-4-5",
+        "label": "Claude Haiku 4.5",
+        "family": "claude",
+        "provider": "opencode_zen",
+        "input_cost": 1.00,
+        "output_cost": 5.00,
+        "context_window": 200000,
+        "temp_recommended": 0.5,
+        "temp_note": "Rápido y económico. Análisis menos detallado pero suficiente para contexto rápido",
+    },
+    {
+        "id": "gemini-3.1-pro",
+        "label": "Gemini 3.1 Pro",
+        "family": "gemini",
+        "provider": "opencode_zen",
+        "input_cost": 2.00,
+        "output_cost": 12.00,
+        "context_window": 1000000,
+        "temp_recommended": 0.5,
+        "temp_note": "Ventana de 1M tokens. Útil si el snapshot es muy grande",
+    },
+    {
+        "id": "gemini-3-flash",
+        "label": "Gemini 3 Flash",
+        "family": "gemini",
+        "provider": "opencode_zen",
+        "input_cost": 0.50,
+        "output_cost": 3.00,
+        "context_window": 1000000,
+        "temp_recommended": 0.6,
+        "temp_note": "Muy económico. Velocidad alta, calidad de análisis media",
+    },
+    {
+        "id": "gpt-5.4-mini",
+        "label": "GPT-5.4 Mini",
+        "family": "gpt",
+        "provider": "opencode_zen",
+        "input_cost": 0.00,
+        "output_cost": 0.00,
+        "context_window": 400000,
+        "temp_recommended": 0.6,
+        "temp_note": "Económico y rápido. Bueno para análisis de contexto rápido",
+    },
+    {
+        "id": "gpt-5.5",
+        "label": "GPT-5.5",
+        "family": "gpt",
+        "provider": "opencode_zen",
+        "input_cost": 2.50,
+        "output_cost": 15.00,
+        "context_window": 400000,
+        "temp_recommended": 0.6,
+        "temp_note": "Modelo GPT de frontera. Alternativa a Claude para comparar estilos de análisis",
+    },
+]
+
+# Índice rápido por model_id
+_MODEL_INDEX: dict[str, dict] = {m["id"]: m for m in AI_ANALYSIS_MODELS}
+
+
+def get_model_config(model_id: str) -> dict[str, Any] | None:
+    """Retorna la configuración del modelo o None si no está en el catálogo."""
+    return _MODEL_INDEX.get(model_id)
+
+
+def get_default_model_id() -> str:
+    """Retorna el model_id default desde settings (o claude-sonnet-4-6 como fallback)."""
+    try:
+        from backend.config import settings
+        m = settings.ai_analysis_default_model
+        if m and m in _MODEL_INDEX:
+            return m
+    except Exception:
+        pass
+    return "claude-sonnet-4-6"
+
+
+# ── Excepción ─────────────────────────────────────────────────────────────────
 
 class AnalysisError(Exception):
     """Excepción personalizada del módulo AI Analysis."""
 
 
-class ClaudeAnalysisClient:
-    """Cliente async para la API de Anthropic (claude-sonnet-4-6).
+# ── Cliente ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class AnalysisResult:
+    """Resultado enriquecido de una llamada al LLM de análisis."""
+    text: str
+    model: str
+    provider: str
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    estimated_cost_usd: float
+    latency_ms: float
+
+
+class LLMAnalysisClient:
+    """Cliente async para el AI Analysis Engine usando OpenCode Zen.
+
+    Usa la API key AI_ANALYSIS_ZEN_API_KEY, independiente del LLM Generator.
+    Soporta selector de modelo y temperatura configurable.
 
     Uso:
-        client = ClaudeAnalysisClient()
-        raw_text = await client.analyze(system_prompt, user_prompt)
+        client = LLMAnalysisClient()
+        result = await client.analyze(system_prompt, user_prompt, model_id, temperature)
     """
 
-    MODEL = "claude-sonnet-4-6"
-    MAX_TOKENS = 8000  # claude-sonnet-4-6 soporta hasta 8192 output tokens.
-    # 4096 era insuficiente — el análisis completo (5 pasos + tweets + resumen)
-    # consume ~5000-7000 tokens con datos ricos. Subir a 8000 asegura que
-    # Claude pueda completar siempre los 4 tweets y el resumen ejecutivo.
+    MAX_TOKENS = 8000
 
     def __init__(self) -> None:
         from backend.config import settings
-        api_key = settings.anthropic_api_key
+        api_key = settings.ai_analysis_zen_api_key
         if not api_key:
             raise ValueError(
-                "ANTHROPIC_API_KEY no encontrada en las variables de entorno. "
-                "Agrégala al archivo .env como ANTHROPIC_API_KEY=sk-ant-..."
+                "AI_ANALYSIS_ZEN_API_KEY no encontrada en las variables de entorno. "
+                "Agrégala al archivo .env como AI_ANALYSIS_ZEN_API_KEY=sk-..."
             )
         self._api_key = api_key
-        self._client = None  # lazy init para evitar import en tiempo de carga
+        self._base_url = getattr(settings, "opencode_zen_base_url", "https://opencode.ai/zen/v1")
+        self._provider: Any = None  # lazy init
 
-    def _get_client(self):
-        """Lazy init del cliente Anthropic."""
-        if self._client is None:
+    def _get_provider(self):
+        """Lazy init del OpenCodeZenProvider con la API key dedicada al módulo AI."""
+        if self._provider is None:
             try:
-                import anthropic
-                self._client = anthropic.AsyncAnthropic(api_key=self._api_key)
-            except ImportError as exc:
+                from backend.llm.opencode_zen_provider import OpenCodeZenProvider
+                self._provider = OpenCodeZenProvider(
+                    api_key=self._api_key,
+                    base_url=self._base_url,
+                    timeout=90,   # 90s: suficiente para cualquier modelo, evita cuelgues >3min con retry
+                    max_retries=1,  # 1 retry: máximo 180s total en caso de fallo transitorio
+                    default_model=get_default_model_id(),
+                )
+            except Exception as exc:
                 raise AnalysisError(
-                    "Librería 'anthropic' no instalada. "
-                    "Ejecuta: pip install anthropic>=0.40.0"
+                    f"No se pudo inicializar el proveedor OpenCode Zen para AI Analysis: {exc}"
                 ) from exc
-        return self._client
+        return self._provider
 
-    async def analyze(self, system_prompt: str, user_prompt: str) -> str:
-        """Llama a Claude y retorna el texto completo del análisis.
+    async def analyze(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model_id: str | None = None,
+        temperature: float | None = None,
+    ) -> AnalysisResult:
+        """Llama al LLM y retorna el texto del análisis con métricas de uso.
 
         Args:
             system_prompt: Prompt del sistema con el protocolo de trading.
             user_prompt: Prompt del usuario con los datos del mercado.
+            model_id: ID del modelo a usar. Si None, usa el default de settings.
+            temperature: Temperatura (0.0-1.0). Si None, usa temp_recommended del catálogo.
 
         Returns:
-            Texto completo de la respuesta de Claude.
+            AnalysisResult con texto, tokens, costo y latencia.
 
         Raises:
-            AnalysisError: Si ocurre un error de API o autenticación.
+            AnalysisError: Si ocurre un error de API, auth o modelo no soportado.
         """
-        import anthropic
+        from backend.llm.base import LLMMessage, LLMRequest, LLMRole
 
-        client = self._get_client()
+        effective_model = model_id or get_default_model_id()
+
+        # Validar que el modelo está en el catálogo del módulo AI
+        model_cfg = get_model_config(effective_model)
+        if not model_cfg:
+            raise AnalysisError(
+                f"Modelo '{effective_model}' no está en el catálogo del módulo AI. "
+                f"Modelos disponibles: {[m['id'] for m in AI_ANALYSIS_MODELS]}"
+            )
+
+        # Temperatura: usar la provista, o la recomendada del catálogo
+        effective_temp = temperature if temperature is not None else model_cfg["temp_recommended"]
+        effective_temp = max(0.0, min(1.0, effective_temp))  # clamp 0-1
+
+        provider = self._get_provider()
+
+        request = LLMRequest(
+            system_prompt=system_prompt,
+            messages=[LLMMessage(role=LLMRole.USER, content=user_prompt)],
+            model=effective_model,
+            temperature=effective_temp,
+            max_tokens=self.MAX_TOKENS,
+            metadata={"caller": "ai_analysis"},
+        )
 
         try:
-            response = await client.messages.create(
-                model=self.MODEL,
-                max_tokens=self.MAX_TOKENS,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
-            )
-            stop_reason = response.stop_reason
-            if stop_reason == "max_tokens":
-                logger.warning(
-                    "Claude alcanzó el límite de tokens (%d). "
-                    "La respuesta está truncada — tweets y resumen pueden estar incompletos.",
-                    self.MAX_TOKENS,
-                )
-            else:
-                logger.info("Claude terminó normalmente (stop_reason=%s)", stop_reason)
-            return response.content[0].text
-
-        except anthropic.AuthenticationError as exc:
-            logger.error("Error de autenticación con Anthropic API: %s", exc)
-            raise AnalysisError(
-                "API key de Anthropic inválida. Verifica ANTHROPIC_API_KEY en .env."
-            ) from exc
-
-        except anthropic.RateLimitError as exc:
-            logger.error("Rate limit de Anthropic alcanzado: %s", exc)
-            raise AnalysisError(
-                "Rate limit de la API alcanzado. Espera unos minutos antes de reintentar."
-            ) from exc
-
-        except anthropic.APIStatusError as exc:
-            logger.error("Error de API Anthropic (status %s): %s", exc.status_code, exc)
-            raise AnalysisError(
-                f"Error de la API de Anthropic (código {exc.status_code}): {exc.message}"
-            ) from exc
-
-        except anthropic.APIConnectionError as exc:
-            logger.error("Error de conexión con Anthropic: %s", exc)
-            raise AnalysisError(
-                "No se pudo conectar con la API de Anthropic. Verifica la conexión a internet."
-            ) from exc
-
+            response = await provider.generate(request)
         except Exception as exc:
-            logger.error("Error inesperado llamando a Claude: %s", exc)
+            # Traducir excepciones del LLM provider a AnalysisError
+            from backend.llm.exceptions import (
+                LLMConfigError, LLMRateLimitError, LLMTimeoutError,
+                LLMConnectionError, LLMAPIError,
+            )
+            if isinstance(exc, LLMConfigError):
+                raise AnalysisError(f"API key inválida o modelo no soportado: {exc}") from exc
+            if isinstance(exc, LLMRateLimitError):
+                raise AnalysisError("Rate limit alcanzado. Espera unos minutos antes de reintentar.") from exc
+            if isinstance(exc, LLMTimeoutError):
+                raise AnalysisError("Timeout — el análisis tardó demasiado. Intenta con un modelo más rápido.") from exc
+            if isinstance(exc, LLMConnectionError):
+                raise AnalysisError("No se pudo conectar con OpenCode Zen. Verifica la conexión a internet.") from exc
+            if isinstance(exc, LLMAPIError):
+                raise AnalysisError(f"Error de la API ({exc}). Intenta de nuevo.") from exc
             raise AnalysisError(f"Error inesperado en el análisis: {exc}") from exc
+
+        # Verificar stop_reason
+        if response.finish_reason == "max_tokens":
+            logger.warning(
+                "LLM análisis alcanzó límite de tokens (%d). "
+                "Respuesta puede estar truncada. model=%s",
+                self.MAX_TOKENS, effective_model,
+            )
+        else:
+            logger.info(
+                "Análisis completado. model=%s finish_reason=%s input=%d output=%d cost=$%.4f latency=%.0fms",
+                effective_model, response.finish_reason,
+                response.usage.prompt_tokens, response.usage.completion_tokens,
+                response.usage.estimated_cost_usd, response.latency_ms,
+            )
+
+        return AnalysisResult(
+            text=response.content,
+            model=effective_model,
+            provider=response.provider,
+            input_tokens=response.usage.prompt_tokens,
+            output_tokens=response.usage.completion_tokens,
+            total_tokens=response.usage.total_tokens,
+            estimated_cost_usd=response.usage.estimated_cost_usd,
+            latency_ms=response.latency_ms,
+        )
+
+
+# ── Alias de compatibilidad hacia atrás ───────────────────────────────────────
+# module.py importa ClaudeAnalysisClient — redirigimos sin romper nada.
+ClaudeAnalysisClient = LLMAnalysisClient

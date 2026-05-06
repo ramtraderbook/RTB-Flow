@@ -96,7 +96,12 @@ class OpenCodeZenProvider(LLMProvider):
                 "x-api-key": self._api_key,
                 "anthropic-version": "2023-06-01",
             }
-        # oss, gpt, gemini → OpenAI-compatible style
+        if family == "gemini":
+            # Google-native: x-goog-api-key. Verificado 2026-05-06:
+            # Authorization: Bearer devuelve 401 "Missing API key".
+            # x-goog-api-key devuelve 200.
+            return {"x-goog-api-key": self._api_key}
+        # oss, gpt → OpenAI-compatible style
         return {"Authorization": f"Bearer {self._api_key}"}
 
     @property

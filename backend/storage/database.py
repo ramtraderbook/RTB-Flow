@@ -177,6 +177,23 @@ CREATE TABLE IF NOT EXISTS open_position (
 );
 """
 
+CREATE_AI_ANALYSIS_HISTORY = """
+CREATE TABLE IF NOT EXISTS ai_analysis_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    generated_at TEXT NOT NULL,
+    model TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    direction TEXT,
+    confidence_overall TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    estimated_cost_usd REAL,
+    latency_ms REAL,
+    temperature REAL,
+    analysis_json TEXT NOT NULL
+);
+"""
+
 CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_metrics_tf_ts ON metrics_history(timeframe, timestamp);",
     "CREATE INDEX IF NOT EXISTS idx_orders_ts ON aggressive_orders(timestamp);",
@@ -209,7 +226,7 @@ class Database:
             CREATE_METRICS, CREATE_AGGRESSIVE_ORDERS, CREATE_LIQUIDATIONS,
             CREATE_SIGNAL_HISTORY, CREATE_BACKTEST_RUNS, CREATE_BACKTEST_TRADES,
             CREATE_VWAP_KLINES, CREATE_VP_BAR_PROFILES, CREATE_VP_NAKED_VPOCS,
-            CREATE_OPEN_POSITION,
+            CREATE_OPEN_POSITION, CREATE_AI_ANALYSIS_HISTORY,
         ]:
             await self._conn.execute(stmt)
         for idx in CREATE_INDEXES:
@@ -740,3 +757,74 @@ class Database:
             "vwap", "buy_volume", "sell_volume", "oi", "oi_change",
         ]
         return [dict(zip(keys, row)) for row in rows]
+
+    # ── AI Analysis History ─────────────────────────────────────────────────
+
+    async def save_ai_analysis(self, analysis: dict) -> None:
+        """Persiste un análisis AI en SQLite, conservando solo los últimos 10.
+
+        Args:
+            analysis: Dict completo del análisis (resultado de AIAnalysisModule).
+        """
+        assert self._conn is not None
+        usage = analysis.get("llm_usage", {})
+        summary = analysis.get("summary", {})
+        await self._conn.execute(
+            """
+            INSERT INTO ai_analysis_history (
+                generated_at, model, provider, direction, confidence_overall,
+                input_tokens, output_tokens, estimated_cost_usd, latency_ms,
+                temperature, analysis_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                analysis.get("generated_at", ""),
+                usage.get("model", ""),
+                usage.get("provider", ""),
+                summary.get("direction"),
+                summary.get("confidence_overall"),
+                usage.get("input_tokens"),
+                usage.get("output_tokens"),
+                usage.get("estimated_cost_usd"),
+                usage.get("latency_ms"),
+                usage.get("temperature"),
+                json.dumps(analysis, default=str),
+            ),
+        )
+        # Mantener solo los últimos 10
+        await self._conn.execute(
+            """
+            DELETE FROM ai_analysis_history
+            WHERE id NOT IN (
+                SELECT id FROM ai_analysis_history
+                ORDER BY id DESC LIMIT 10
+            )
+            """
+        )
+        await self._conn.commit()
+
+    async def load_ai_analysis_history(self) -> list[dict]:
+        """Carga los últimos 10 análisis AI ordenados del más reciente al más antiguo."""
+        assert self._conn is not None
+        async with self._conn.execute(
+            """
+            SELECT id, generated_at, model, provider, direction,
+                   confidence_overall, input_tokens, output_tokens,
+                   estimated_cost_usd, latency_ms, temperature, analysis_json
+            FROM ai_analysis_history
+            ORDER BY id DESC LIMIT 10
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            result = []
+            for row in rows:
+                entry = dict(zip(cols, row))
+                if entry.get("analysis_json"):
+                    try:
+                        entry["analysis"] = json.loads(entry["analysis_json"])
+                    except Exception:
+                        entry["analysis"] = None
+                entry.pop("analysis_json", None)
+                result.append(entry)
+            return result
