@@ -1,0 +1,94 @@
+name: "VPOC_4H_Breakout_Long"
+version: "3.0"
+description: "Long en ruptura del VPOC 4h con volumen real (tap + spike requeridos). Contexto VWAP semanal alcista. Sin exit conditions — SL/TP/Trailing gestionan el riesgo."
+direction: "LONG"
+enabled: false
+primary_timeframe: "15m"
+cooldown_seconds: 3600
+max_daily_trades: 10
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - RANGE
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "vpoc_4h_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Precio sobre el VPOC del periodo 4h actual"
+
+  - module: "general"
+    indicator: "vpoc_4h_tap"
+    operator: "=="
+    value: true
+    description: "Tap activo en VPOC 4h — evento de ruptura fresco (<=60s del cruce)"
+
+  - module: "general"
+    indicator: "vwap_weekly_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Precio sobre VWAP semanal — contexto macro alcista"
+
+  - module: "general"
+    indicator: "volume_15m_unusual"
+    operator: "=="
+    value: true
+    description: "Spike de volumen 15m — breakout respaldado por actividad real"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "delta_accum_24bars"
+      timeframe: "15m"
+      operator: ">"
+      value: 0
+      description: "Delta acumulado 16h en 15m positivo — flujo comprador dominante"
+
+    - module: "orderflow"
+      indicator: "cvd_direction"
+      timeframe: "15m"
+      operator: "=="
+      value: "RISING"
+      description: "CVD 15m ascendente — acumulacion sostenida en horizonte operativo"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+
+take_profit:
+  type: "fixed_pct"
+  value: 1.0
+
+take_profit_2:
+  type: "fixed_pct"
+  value: 2.0
+
+position_size:
+  sizing_mode: convergence
+  base_pct: 10.0
+  per_extra_optional: 0.0
+  max_pct: 10.0
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 1.0
+    use_vpoc: true
+    use_swing: false
+    offset_pct: 0.1
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 7200
+  exit_on_exhaustion: false
+
+tags:
+  - vpoc
+  - breakout
+  - orderflow
+  - intraday
+  - 15m
