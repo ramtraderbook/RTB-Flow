@@ -31,6 +31,36 @@ class DataLoader:
         """Carga klines de 1 minuto concatenados y ordenados por open_time."""
         return self._load_range(date_from, date_to, symbol, "klines_1m", "open_time")
 
+    def iter_agg_trades_by_day(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ):
+        """Genera un DataFrame de aggTrades por día para evitar cargar todo el rango en RAM.
+
+        Usar en lugar de load_agg_trades() cuando el rango supera ~30 días en modo precise.
+        El caller mantiene el estado entre iteraciones (tf_ps, tf_acc, etc.).
+
+        Yields:
+            (date_str, pd.DataFrame) — un día a la vez, ordenado por timestamp.
+        """
+        import pandas as pd
+
+        dates = self._date_range(date_from, date_to)
+        dir_path = self._get_dir(symbol, "aggTrades")
+
+        for date_str in dates:
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if not os.path.exists(path):
+                logger.debug("Archivo aggTrades no encontrado: %s", path)
+                continue
+            try:
+                df = pd.read_parquet(path)
+                if "timestamp" in df.columns:
+                    df.sort_values("timestamp", inplace=True)
+                    df.reset_index(drop=True, inplace=True)
+                yield date_str, df
+            except Exception as exc:
+                logger.error("Error leyendo %s: %s", path, exc)
+
     def load_oi_history(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
     ) -> pd.DataFrame:

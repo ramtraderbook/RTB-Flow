@@ -599,21 +599,7 @@ class BacktestReplay:
         await general.initialize_for_backtest()
         await orderflow.initialize_for_backtest()
 
-        # Usar caché si está disponible
-        if data_cache is not None and "agg_trades" in data_cache:
-            df = data_cache["agg_trades"]
-            self.logger.info("Usando aggTrades desde caché en memoria (%d filas).", len(df))
-        else:
-            df = loader.load_agg_trades(config.date_from, config.date_to, config.symbol)
-        if df.empty:
-            self.logger.warning("DataFrame de aggTrades vacío.")
-            return
-
-        total = len(df)
-        self.logger.info("Procesando %d aggTrades (modo vectorizado)...", total)
-
-        # Cargar OI history para inyectarlo en on_period_close (detección de squeeze)
-        # Usar caché si está disponible
+        # Cargar OI history
         if data_cache is not None and "oi_lookup" in data_cache:
             oi_lookup: dict[int, float] = data_cache["oi_lookup"]
             self.logger.info("Usando oi_lookup desde caché (%d puntos).", len(oi_lookup))
@@ -631,23 +617,10 @@ class BacktestReplay:
                             pass
                 self.logger.info("OI history cargado: %d puntos de datos", len(oi_lookup))
 
-        # Convertir a arrays numpy para acceso O(1)
-        ts_arr    = df["timestamp"].values.astype(np.int64)
-        price_arr = df["price"].values.astype(np.float64)
-        qty_arr   = df["quantity"].values.astype(np.float64)
-        ibm_arr   = df["is_buyer_maker"].values.astype(bool)
-        del df  # liberar memoria del DataFrame original
-
-        # Segmentar en ventanas de 5m (menor timeframe disponible)
         BASE_MS = 300_000  # 5 minutos en ms
-        seg_ids = (ts_arr // BASE_MS) * BASE_MS
-        changes = np.where(np.diff(seg_ids) != 0)[0] + 1
-        seg_s = np.concatenate([[0], changes])
-        seg_e = np.concatenate([changes, [total]])
-        n_segs = len(seg_s)
 
-        # Estado por timeframe
-        tf_ps: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}  # period_start
+        # Estado por timeframe — persiste entre días
+        tf_ps: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
 
         def _new_acc() -> dict:
             return {
@@ -660,130 +633,155 @@ class BacktestReplay:
         last_eval_ts = 0
         prev_day     = -1
         last_price   = 0.0
-        ts_last      = 0  # guard: definido antes del loop por si n_segs es 0
+        ts_last      = 0
+        seg_global   = 0  # contador global de segmentos para logs y asyncio.sleep
 
-        for seg_i in range(n_segs):
-            s = int(seg_s[seg_i])
-            e = int(seg_e[seg_i])
+        # Decidir fuente de datos: caché (rango corto, LLM generator) o streaming día a día
+        if data_cache is not None and "agg_trades" in data_cache:
+            df_cached = data_cache["agg_trades"]
+            self.logger.info("Usando aggTrades desde caché en memoria (%d filas).", len(df_cached))
+            days_iter = [("cached", df_cached)]
+        else:
+            days_iter = loader.iter_agg_trades_by_day(
+                config.date_from, config.date_to, config.symbol
+            )
 
-            price_sl = price_arr[s:e]
-            qty_sl   = qty_arr[s:e]
-            ibm_sl   = ibm_arr[s:e]
-            ts_first = int(ts_arr[s])
-            ts_last  = int(ts_arr[e - 1])
+        for day_label, df in days_iter:
+            if df.empty:
+                continue
 
-            # Agregados del segmento con numpy (muy rápido)
-            buy_mask = ~ibm_sl
-            buy_vol  = float(qty_sl[buy_mask].sum())
-            sell_vol = float(qty_sl[ibm_sl].sum())
-            pv_sum   = float((price_sl * qty_sl).sum())
-            seg_high = float(price_sl.max())
-            seg_low  = float(price_sl.min())
-            seg_open = float(price_sl[0])
-            seg_close= float(price_sl[-1])
+            total_day = len(df)
+            self.logger.info("Procesando %s — %d aggTrades...", day_label, total_day)
 
-            # MAE/MFE + ExitManager: chequear con low/high/close del segmento
-            if sim.position_open:
-                for check_price, check_ts in [
-                    (seg_low, ts_first), (seg_high, ts_last), (seg_close, ts_last),
-                ]:
-                    sim.on_price_update(check_price, check_ts)
-                    if signal_engine._current_position is not None:
-                        fully_closed = await self._check_exit_at_price(
-                            signal_engine, sim, check_price, check_ts,
-                        )
-                        if fully_closed:
-                            break
+            ts_arr    = df["timestamp"].values.astype(np.int64)
+            price_arr = df["price"].values.astype(np.float64)
+            qty_arr   = df["quantity"].values.astype(np.float64)
+            ibm_arr   = df["is_buyer_maker"].values.astype(bool)
+            del df  # liberar RAM del día anterior antes de procesar el siguiente
 
-            # Cierres de periodos por timeframe
-            for tf, dur_s in TIMEFRAMES.items():
-                dur_ms = dur_s * 1000
-                new_ps = (ts_first // dur_ms) * dur_ms
+            seg_ids = (ts_arr // BASE_MS) * BASE_MS
+            changes = np.where(np.diff(seg_ids) != 0)[0] + 1
+            seg_s = np.concatenate([[0], changes])
+            seg_e = np.concatenate([changes, [total_day]])
+            n_segs = len(seg_s)
 
-                if tf_ps[tf] == 0:
-                    tf_ps[tf] = new_ps
-                    await self._open_footprint_period(registry, tf, tf_ps[tf])
+            for seg_i in range(n_segs):
+                s = int(seg_s[seg_i])
+                e = int(seg_e[seg_i])
 
-                if new_ps > tf_ps[tf]:
-                    # Flushar acumulador del periodo cerrado (sin el segmento actual)
-                    acc = tf_acc[tf]
-                    if acc["count"] > 0:
-                        p_total = acc["buy_vol"] + acc["sell_vol"]
-                        p_vwap  = acc["pv_sum"] / p_total if p_total > 0 else last_price
-                        p_delta = acc["buy_vol"] - acc["sell_vol"]
-                        data = {
-                            "timeframe":         tf,
-                            "period_start":      tf_ps[tf],
-                            "delta":             p_delta,
-                            "delta_cumulative":  p_delta,
-                            "vwap":              p_vwap,
-                            "buy_volume":        acc["buy_vol"],
-                            "sell_volume":       acc["sell_vol"],
-                            "trade_count":       acc["count"],
-                            "open":              acc["open"],
-                            "high":              acc["high"],
-                            "low":               acc["low"],
-                            "close":             last_price,
-                            "is_current":        False,
-                            **self._get_oi_for_period(tf_ps[tf], oi_lookup),
+                price_sl = price_arr[s:e]
+                qty_sl   = qty_arr[s:e]
+                ibm_sl   = ibm_arr[s:e]
+                ts_first = int(ts_arr[s])
+                ts_last  = int(ts_arr[e - 1])
+
+                buy_mask = ~ibm_sl
+                buy_vol  = float(qty_sl[buy_mask].sum())
+                sell_vol = float(qty_sl[ibm_sl].sum())
+                pv_sum   = float((price_sl * qty_sl).sum())
+                seg_high = float(price_sl.max())
+                seg_low  = float(price_sl.min())
+                seg_open = float(price_sl[0])
+                seg_close= float(price_sl[-1])
+
+                # MAE/MFE + ExitManager
+                if sim.position_open:
+                    for check_price, check_ts in [
+                        (seg_low, ts_first), (seg_high, ts_last), (seg_close, ts_last),
+                    ]:
+                        sim.on_price_update(check_price, check_ts)
+                        if signal_engine._current_position is not None:
+                            fully_closed = await self._check_exit_at_price(
+                                signal_engine, sim, check_price, check_ts,
+                            )
+                            if fully_closed:
+                                break
+
+                # Cierres de periodos por timeframe
+                for tf, dur_s in TIMEFRAMES.items():
+                    dur_ms = dur_s * 1000
+                    new_ps = (ts_first // dur_ms) * dur_ms
+
+                    if tf_ps[tf] == 0:
+                        tf_ps[tf] = new_ps
+                        await self._open_footprint_period(registry, tf, tf_ps[tf])
+
+                    if new_ps > tf_ps[tf]:
+                        acc = tf_acc[tf]
+                        if acc["count"] > 0:
+                            p_total = acc["buy_vol"] + acc["sell_vol"]
+                            p_vwap  = acc["pv_sum"] / p_total if p_total > 0 else last_price
+                            p_delta = acc["buy_vol"] - acc["sell_vol"]
+                            data = {
+                                "timeframe":         tf,
+                                "period_start":      tf_ps[tf],
+                                "delta":             p_delta,
+                                "delta_cumulative":  p_delta,
+                                "vwap":              p_vwap,
+                                "buy_volume":        acc["buy_vol"],
+                                "sell_volume":       acc["sell_vol"],
+                                "trade_count":       acc["count"],
+                                "open":              acc["open"],
+                                "high":              acc["high"],
+                                "low":               acc["low"],
+                                "close":             last_price,
+                                "is_current":        False,
+                                **self._get_oi_for_period(tf_ps[tf], oi_lookup),
+                            }
+                            try:
+                                await registry.on_period_close(tf, data, float(tf_ps[tf]))
+                            except Exception as exc:
+                                self.logger.debug("Error en on_period_close [%s]: %s", tf, exc)
+
+                        tf_ps[tf]  = new_ps
+                        await self._open_footprint_period(registry, tf, tf_ps[tf])
+                        tf_acc[tf] = {
+                            "buy_vol":  buy_vol,  "sell_vol": sell_vol,
+                            "pv_sum":   pv_sum,   "count":    e - s,
+                            "open":     seg_open, "high":     seg_high, "low": seg_low,
                         }
-                        try:
-                            await registry.on_period_close(tf, data, float(tf_ps[tf]))
-                        except Exception as exc:
-                            self.logger.debug("Error en on_period_close [%s]: %s", tf, exc)
-
-                    # Nuevo periodo — acumulador arranca con el segmento actual
-                    tf_ps[tf]  = new_ps
-                    await self._open_footprint_period(registry, tf, tf_ps[tf])
-                    tf_acc[tf] = {
-                        "buy_vol":  buy_vol,  "sell_vol": sell_vol,
-                        "pv_sum":   pv_sum,   "count":    e - s,
-                        "open":     seg_open, "high":     seg_high, "low": seg_low,
-                    }
-                else:
-                    # Mismo periodo — acumular
-                    acc = tf_acc[tf]
-                    if acc["count"] == 0:
-                        acc["open"] = seg_open
-                        acc["high"] = seg_high
-                        acc["low"]  = seg_low
                     else:
-                        if seg_high > acc["high"]:
+                        acc = tf_acc[tf]
+                        if acc["count"] == 0:
+                            acc["open"] = seg_open
                             acc["high"] = seg_high
-                        if seg_low < acc["low"]:
-                            acc["low"] = seg_low
-                    acc["buy_vol"]  += buy_vol
-                    acc["sell_vol"] += sell_vol
-                    acc["pv_sum"]   += pv_sum
-                    acc["count"]    += e - s
+                            acc["low"]  = seg_low
+                        else:
+                            if seg_high > acc["high"]:
+                                acc["high"] = seg_high
+                            if seg_low < acc["low"]:
+                                acc["low"] = seg_low
+                        acc["buy_vol"]  += buy_vol
+                        acc["sell_vol"] += sell_vol
+                        acc["pv_sum"]   += pv_sum
+                        acc["count"]    += e - s
 
-            # Reinicio diario
-            day = ts_last // 86_400_000
-            if day != prev_day and prev_day != -1:
-                await registry.reset_daily()
-                signal_engine.reset_daily()
-            prev_day = day
+                # Reinicio diario
+                day = ts_last // 86_400_000
+                if day != prev_day and prev_day != -1:
+                    await registry.reset_daily()
+                    signal_engine.reset_daily()
+                prev_day = day
 
-            # Evaluar señales según intervalo configurado
-            elapsed = (ts_last - last_eval_ts) / 1000
-            if elapsed >= config.indicator_update_interval:
-                await signal_engine.evaluate(float(ts_last))
-                last_eval_ts = ts_last
+                # Evaluar señales según intervalo configurado
+                elapsed = (ts_last - last_eval_ts) / 1000
+                if elapsed >= config.indicator_update_interval:
+                    await signal_engine.evaluate(float(ts_last))
+                    last_eval_ts = ts_last
 
-            sim.on_price_update(seg_close, ts_last)
-            last_price = seg_close
-            self._last_timestamp = ts_last
+                sim.on_price_update(seg_close, ts_last)
+                last_price = seg_close
+                self._last_timestamp = ts_last
+                seg_global += 1
 
-            # Ceder event loop cada 500 segmentos para no bloquear WebSocket
-            if seg_i % 500 == 0:
-                await asyncio.sleep(0)
+                if seg_global % 500 == 0:
+                    await asyncio.sleep(0)
 
-            if seg_i % 2000 == 0 and seg_i > 0:
-                self.logger.info(
-                    "  Progreso: %d/%d segs (%.1f%%) | Capital: $%.2f | Ops: %d",
-                    seg_i, n_segs, seg_i / n_segs * 100,
-                    sim.capital, len(sim.trade_history),
-                )
+                if seg_global % 2000 == 0 and seg_global > 0:
+                    self.logger.info(
+                        "  [%s] seg=%d | Capital: $%.2f | Ops: %d",
+                        day_label, seg_global, sim.capital, len(sim.trade_history),
+                    )
 
         # Flushar periodos abiertos al final
         for tf in TIMEFRAMES:
