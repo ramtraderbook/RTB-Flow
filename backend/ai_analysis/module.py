@@ -386,7 +386,7 @@ class AIAnalysisModule:
         delta = datetime.now(timezone.utc) - self._start_time
         return delta.total_seconds() / 3600
 
-    def _extract_prev_summary(self, max_age_hours: float = 24.0) -> dict | None:
+    def _extract_prev_summary(self, max_age_hours: float = 48.0) -> dict | None:
         """Extrae el resumen ejecutivo del análisis anterior para memoria contextual.
 
         Devuelve un dict con los campos clave del último análisis, o None si no hay
