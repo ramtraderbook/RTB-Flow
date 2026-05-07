@@ -351,6 +351,10 @@ class OpenCodeZenProvider(LLMProvider):
                 if c.get("type") == "output_text":
                     content += c.get("text", "")
 
+        if not content:
+            # Log raw para diagnosticar estructura inesperada
+            logger.warning("_parse_openai_responses: content vacío. output=%s keys=%s", output, list(data.keys()))
+
         usage = data.get("usage", {})
         usage_data = {
             "prompt_tokens": usage.get("input_tokens", 0),

@@ -6,6 +6,35 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+# ── Constantes Twitter ───────────────────────────────────────────────────────
+# Twitter cuenta caracteres según el estándar de ponderación:
+# - URLs (http/https) → siempre 23 chars (t.co wrapping)
+# - Emojis (fuera del BMP, code points U+10000–U+10FFFF) → 2 weighted chars
+# - Resto → 1 char
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _twitter_len(text: str) -> int:
+    """Calcula la longitud ponderada de un tweet según las reglas de Twitter.
+
+    - Cada URL (http/https) cuenta como 23 (t.co wrapping, independiente del largo real).
+    - Cada emoji fuera del BMP (U+10000–U+10FFFF, ej: 🔥📊) cuenta como 2.
+    - El resto de caracteres cuentan como 1.
+    """
+    count = 0
+    prev_end = 0
+    for m in _URL_RE.finditer(text):
+        # Procesar texto antes de la URL
+        for cp in text[prev_end:m.start()]:
+            count += 2 if "\U00010000" <= cp <= "\U0010FFFF" else 1
+        # La URL siempre pesa 23
+        count += 23
+        prev_end = m.end()
+    # Texto después de la última URL
+    for cp in text[prev_end:]:
+        count += 2 if "\U00010000" <= cp <= "\U0010FFFF" else 1
+    return count
+
 
 # ── Mapping indicador → (frontend_section, verifiable) ────────────────────────
 #
@@ -342,6 +371,17 @@ class AnalysisResponseParser:
     El raw completo siempre está disponible como fallback.
     """
 
+    # Secciones críticas que deben estar presentes en toda respuesta válida
+    _CRITICAL_SECTIONS = ("step1", "step2", "step3", "step4", "step5", "summary")
+
+    # Límites de longitud de tweets por versión (min, max)
+    _TWEET_LIMITS: dict[str, tuple[int, int]] = {
+        "a": (500, 700),
+        "b": (500, 700),
+        "c": (240, 280),
+        "d": (240, 280),
+    }
+
     def parse(self, raw_text: str, snapshot: dict | None = None) -> dict:
         """Parsea la respuesta completa y retorna dict estructurado.
 
@@ -351,12 +391,14 @@ class AnalysisResponseParser:
                       Si se provee, se generan evidence_blocks con valores reales.
 
         Returns:
-            Dict con sections, tweets, executive, evidence_blocks y raw.
+            Dict con sections, tweets, executive, evidence_blocks, parse_warnings y raw.
+            parse_warnings es una lista de dicts con {type, message} para el frontend.
         """
         sections = self._extract_sections(raw_text)
         tweets = self._extract_tweets(sections.get("step5", ""))
         executive = self._extract_executive(sections.get("step4", ""), sections.get("summary", ""))
         evidence_blocks = self._build_evidence_blocks(snapshot or {})
+        parse_warnings = self._build_parse_warnings(sections, tweets)
 
         return {
             "raw": raw_text,
@@ -364,11 +406,64 @@ class AnalysisResponseParser:
             "tweets": tweets,
             "executive": executive,
             "evidence_blocks": evidence_blocks,
+            "parse_warnings": parse_warnings,
             "used_indicators": [],    # Lo rellena module.py desde el snapshot
             "omitted_indicators": [],  # Lo rellena module.py desde el snapshot
             "confidence_metadata": {},  # Lo rellena module.py
             "parsed_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def _build_parse_warnings(self, sections: dict, tweets: dict) -> list[dict]:
+        """Detecta problemas de parseo y longitud de tweets.
+
+        Retorna lista de warnings con estructura:
+            {type: "parse_error" | "tweet_length", message: str, detail: dict}
+
+        - parse_error: sección crítica que quedó vacía (el modelo varió el formato)
+        - tweet_length: tweet fuera del rango de longitud esperado para su versión
+        """
+        warnings: list[dict] = []
+
+        # T1 — Secciones vacías
+        empty_sections = [
+            s for s in self._CRITICAL_SECTIONS
+            if not sections.get(s, "").strip()
+        ]
+        if empty_sections:
+            labels = {
+                "step1": "PASO 1", "step2": "PASO 2", "step3": "PASO 3",
+                "step4": "PASO 4", "step5": "PASO 5", "summary": "RESUMEN EJECUTIVO",
+            }
+            names = [labels.get(s, s) for s in empty_sections]
+            warnings.append({
+                "type": "parse_error",
+                "message": f"Secciones no encontradas: {', '.join(names)}. "
+                           "El modelo puede haber variado el formato de los encabezados.",
+                "detail": {"empty_sections": empty_sections},
+            })
+
+        # T2 — Longitud de tweets
+        version_labels = {"a": "Versión A", "b": "Versión B", "c": "Versión C", "d": "Versión D"}
+        for version, (min_len, max_len) in self._TWEET_LIMITS.items():
+            text = tweets.get(version, "")
+            if not text:
+                # Tweet vacío — ya cubierto por parse_error si step5 está vacío
+                continue
+            length = _twitter_len(text)
+            if length < min_len:
+                warnings.append({
+                    "type": "tweet_length",
+                    "message": f"{version_labels[version]}: demasiado corto ({length} twitter chars, mínimo {min_len})",
+                    "detail": {"version": version, "length": length, "min": min_len, "max": max_len},
+                })
+            elif length > max_len:
+                warnings.append({
+                    "type": "tweet_length",
+                    "message": f"{version_labels[version]}: demasiado largo ({length} twitter chars, máximo {max_len})",
+                    "detail": {"version": version, "length": length, "min": min_len, "max": max_len},
+                })
+
+        return warnings
 
     # ── Evidence blocks ───────────────────────────────────────────────────
 
@@ -494,7 +589,9 @@ class AnalysisResponseParser:
         if isinstance(value, (list, dict)):
             if isinstance(value, list):
                 return f"{len(value)} elementos"
-            return ", ".join(list(value.keys())[:3]) + "..."
+            if not value:
+                return "vacío"
+            return ", ".join(list(value.keys())[:3]) + ("..." if len(value) > 3 else "")
         if isinstance(value, float):
             return f"{value:,.4f}"
         return str(value)

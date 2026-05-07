@@ -75,6 +75,19 @@ providers:
       oss: "/chat/completions"
     models:
       # --- GPT family (endpoint: /responses, formato OpenAI Responses API) ---
+      - id: "gpt-5.5"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 2.50
+        output_price_per_1m: 15.00
+        capabilities: ["chat", "json_mode"]
+      - id: "gpt-5.5-pro"
+        family: "gpt"
+        context_window: 400000
+        input_price_per_1m: 30.00
+        output_price_per_1m: 180.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Premium reasoning model."
       - id: "gpt-5.4"
         family: "gpt"
         context_window: 400000

@@ -38,6 +38,10 @@ class GenerateRequest(BaseModel):
         le=1.0,
         description="Temperatura 0.0-1.0. Si None usa temp_recommended del modelo seleccionado.",
     )
+    use_memory: bool = Field(
+        default=True,
+        description="Si True, incluye el resumen del análisis anterior en el prompt.",
+    )
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────
@@ -74,12 +78,14 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
     user_context = (body.user_context if body else "") or ""
     model = (body.model if body else None) or None
     temperature = (body.temperature if body else None)
+    use_memory = body.use_memory if body is not None else True
 
     try:
         result = await _ai_module.generate_analysis(
             user_context=user_context,
             model=model,
             temperature=temperature,
+            use_memory=use_memory,
         )
         return result
     except AnalysisError as exc:

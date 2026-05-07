@@ -178,13 +178,19 @@ class AnalysisPromptBuilder:
         snapshot: dict,
         dom_analysis: dict,
         user_context: str = "",
+        prev_summary: dict | None = None,
     ) -> tuple[str, str]:
         """Construye los prompts a partir del snapshot y análisis DOM.
+
+        Args:
+            prev_summary: Resumen del análisis anterior para memoria contextual.
+                          Si se provee, se inyecta al final del user prompt para
+                          que el modelo pueda decir si el escenario se cumplió o invalidó.
 
         Returns:
             Tuple (system_prompt, user_prompt).
         """
-        user_prompt = self._build_user_prompt(snapshot, dom_analysis, user_context)
+        user_prompt = self._build_user_prompt(snapshot, dom_analysis, user_context, prev_summary)
         return _SYSTEM_PROMPT, user_prompt
 
     # ── User prompt ───────────────────────────────────────────────────────
@@ -194,6 +200,7 @@ class AnalysisPromptBuilder:
         snap: dict,
         dom: dict,
         user_context: str,
+        prev_summary: dict | None = None,
     ) -> str:
         g = snap  # alias
 
@@ -382,15 +389,32 @@ class AnalysisPromptBuilder:
         gaps = g.get("data_gaps") or []
         gaps_count = len(gaps)
 
-        # Data confidence
-        if uptime >= 168:
-            confidence = "ALTA (>168h)"
-        elif uptime >= 72:
-            confidence = "MEDIA (>72h)"
-        elif uptime >= 24:
-            confidence = "LIMITADA (<72h)"
-        else:
-            confidence = "MUY LIMITADA (<24h)"
+        # Data confidence — separada por dominio
+        # Los datos macro (OI, VWAP, Volume Profile, OHLCV) se seedean desde REST al arrancar
+        # y están disponibles desde el minuto 1. Los datos de order flow (absorción, imbalance,
+        # sweeps, trapped) necesitan acumular barras tick-by-tick y tienen confianza baja
+        # hasta completar el uptime mínimo por timeframe.
+        def _domain_confidence(uptime_h: float, ready_h: float, partial_h: float, limited_h: float, is_seeded: bool) -> str:
+            """Retorna etiqueta de confianza para un dominio."""
+            if is_seeded and uptime_h < ready_h:
+                # Datos seeded: disponibles desde el arranque, pero el rolling stats tarda
+                return "ALTA (seeded)" if uptime_h >= partial_h else "MEDIA (seeded, rolling en construcción)"
+            if uptime_h >= ready_h:
+                return f"ALTA (>{int(ready_h)}h)"
+            if uptime_h >= partial_h:
+                return f"MEDIA (>{int(partial_h)}h)"
+            if uptime_h >= limited_h:
+                return f"LIMITADA (>{int(limited_h)}h)"
+            return f"MUY LIMITADA (<{int(limited_h)}h)"
+
+        # Macro 1D: OI, VWAP, Volume Profile, OHLCV — seeded desde REST al arrancar
+        conf_macro     = _domain_confidence(uptime, ready_h=168, partial_h=24, limited_h=1,  is_seeded=True)
+        # Táctico 4H: absorción, imbalance, CVD 4H — necesita barras 4H acumuladas
+        conf_tactical  = _domain_confidence(uptime, ready_h=72,  partial_h=12, limited_h=4,  is_seeded=False)
+        # Contextual 1H: delta 1H, CVD 1H, liquidaciones — necesita barras 1H
+        conf_context   = _domain_confidence(uptime, ready_h=24,  partial_h=4,  limited_h=1,  is_seeded=False)
+        # DOM pasivo: disponible casi desde el arranque (datos live del book)
+        conf_dom       = _domain_confidence(uptime, ready_h=1,   partial_h=0.25, limited_h=0.1, is_seeded=True)
 
         # Advertencia de sistema recién iniciado
         uptime_warning = ""
@@ -524,6 +548,29 @@ class AnalysisPromptBuilder:
         else:
             whale_section = "  Sin órdenes whale recientes."
 
+        # ── Memoria: análisis anterior ────────────────────────────────────
+        prev_section = ""
+        if prev_summary:
+            ts = prev_summary.get("generated_at", "desconocido")
+            direction = prev_summary.get("direction", "N/D")
+            trade_signal = prev_summary.get("trade_signal", "")
+            sesgo_corto = prev_summary.get("sesgo_corto", "N/D")
+            sesgo_largo = prev_summary.get("sesgo_largo", "N/D")
+            invalidation = prev_summary.get("invalidation", "N/D")
+            entry = prev_summary.get("entry", "N/D")
+            sl = prev_summary.get("stop_loss", "N/D")
+            prev_section = (
+                f"\n## ANÁLISIS ANTERIOR (referencia para continuidad narrativa)\n"
+                f"Generado: {ts}\n"
+                f"Dirección: {direction}\n"
+                + (f"Señal: {trade_signal}\n" if trade_signal else "")
+                + f"Sesgo corto plazo: {sesgo_corto}\n"
+                f"Sesgo largo plazo: {sesgo_largo}\n"
+                f"Entrada sugerida: {entry} | Stop Loss: {sl}\n"
+                f"Condición de invalidación: {invalidation}\n"
+                f"→ Indica explícitamente si este escenario se cumplió, sigue vigente o fue invalidado.\n"
+            )
+
         # ── User context ──────────────────────────────────────────────────
         user_ctx_section = ""
         if user_context and user_context.strip():
@@ -611,8 +658,12 @@ Liquidaciones 1H: Longs {qty_fmt(g.get('liq_long_vol_1h'))} BTC | Shorts {qty_fm
 
 ## CONTEXTO DE DATOS
 Uptime del sistema: {num_fmt(uptime, 1)} horas
-Confianza estimada: {confidence}
+Confianza por dominio:
+  · Macro/Estructura (OI, VWAP, VP, OHLCV): {conf_macro}
+  · Táctico 4H (absorción, imbalance, CVD): {conf_tactical}
+  · Contextual 1H (delta, liquidaciones):   {conf_context}
+  · DOM pasivo (libro de órdenes live):      {conf_dom}
 Datos no disponibles aún: {gaps_list}
-{user_ctx_section}"""
+{prev_section}{user_ctx_section}"""
 
         return prompt

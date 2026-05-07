@@ -140,7 +140,7 @@ function Accordion({ title, children, defaultOpen = false }) {
   )
 }
 
-function TweetPanel({ tweets }) {
+function TweetPanel({ tweets, parseWarnings }) {
   const tabs = [
     { key: 'a', label: 'Ext. 1' },
     { key: 'b', label: 'Ext. 2' },
@@ -150,25 +150,51 @@ function TweetPanel({ tweets }) {
   const [active, setActive] = useState('a')
   const currentTweet = tweets?.[active] || ''
 
+  // Límites por versión: A/B largo (500-700), C/D corto (240-280)
+  const limits = { a: [500, 700], b: [500, 700], c: [240, 280], d: [240, 280] }
+  const tweetWarnings = parseWarnings?.filter((w) => w.type === 'tweet_length') || []
+  const activeWarning = tweetWarnings.find((w) => w.detail?.version === active)
+
+  const getLengthColor = (key, length) => {
+    if (!length) return '#475569'
+    const [min, max] = limits[key]
+    if (length >= min && length <= max) return '#22c55e'
+    return '#ef4444'
+  }
+
   return (
     <div>
       {/* Tabs */}
       <div className="flex gap-1 mb-2">
-        {tabs.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setActive(t.key)}
-            className="px-3 py-1 rounded text-xs font-mono transition-colors"
-            style={{
-              backgroundColor: active === t.key ? '#1e3a5f' : '#1e293b',
-              color: active === t.key ? '#3b82f6' : '#64748b',
-              border: '1px solid ' + (active === t.key ? '#3b82f6' : '#334155'),
-            }}
-          >
-            {t.label}
-          </button>
-        ))}
+        {tabs.map((t) => {
+          const hasWarning = tweetWarnings.some((w) => w.detail?.version === t.key)
+          return (
+            <button
+              key={t.key}
+              onClick={() => setActive(t.key)}
+              className="px-3 py-1 rounded text-xs font-mono transition-colors relative"
+              style={{
+                backgroundColor: active === t.key ? '#1e3a5f' : '#1e293b',
+                color: active === t.key ? '#3b82f6' : '#64748b',
+                border: '1px solid ' + (active === t.key ? '#3b82f6' : hasWarning ? '#ef444460' : '#334155'),
+              }}
+            >
+              {t.label}
+              {hasWarning && <span style={{ color: '#ef4444', marginLeft: '3px', fontSize: '10px' }}>⚠</span>}
+            </button>
+          )
+        })}
       </div>
+
+      {/* Warning de longitud para la versión activa */}
+      {activeWarning && (
+        <div
+          className="flex items-center gap-2 rounded px-3 py-1.5 mb-2 text-xs font-mono"
+          style={{ backgroundColor: '#2d0a0a', border: '1px solid #7f1d1d', color: '#fca5a5' }}
+        >
+          ⚠ {activeWarning.message}
+        </div>
+      )}
 
       {/* Tweet content */}
       <div
@@ -180,8 +206,8 @@ function TweetPanel({ tweets }) {
 
       {/* Footer */}
       <div className="flex items-center justify-between mt-1 px-1">
-        <span className="text-xs" style={{ color: '#334155' }}>
-          {currentTweet.length} caracteres
+        <span className="text-xs font-mono" style={{ color: getLengthColor(active, currentTweet.length) }}>
+          {currentTweet.length} / {limits[active][0]}–{limits[active][1]} chars
         </span>
         <CopyButton text={currentTweet} />
       </div>
@@ -444,10 +470,11 @@ function fmtDateTime(isoStr) {
   if (!isoStr) return 'N/D'
   try {
     const d = new Date(isoStr)
-    const date = d.toLocaleDateString('es', { day: '2-digit', month: '2-digit' })
+    const dd = String(d.getUTCDate()).padStart(2, '0')
+    const mo = String(d.getUTCMonth() + 1).padStart(2, '0')
     const hh = String(d.getUTCHours()).padStart(2, '0')
     const mm = String(d.getUTCMinutes()).padStart(2, '0')
-    return `${date} ${hh}:${mm} UTC`
+    return `${dd}/${mo} ${hh}:${mm} UTC`
   } catch {
     return isoStr
   }
@@ -491,6 +518,48 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
           {history.length} / 10
         </span>
       </div>
+
+      {/* Bloque de evolución de sesgos */}
+      {history.length >= 2 && (() => {
+        const DIR_LABEL = {
+          'LARGOS':  { label: 'LRG', color: '#22c55e', bg: '#0a2a20' },
+          'CORTOS':  { label: 'CRT', color: '#ef4444', bg: '#2a0a0a' },
+          'ESPERAR': { label: 'ESP', color: '#f59e0b', bg: '#2a1f0a' },
+        }
+        const recent = history.slice(0, Math.min(history.length, 5)).reverse()
+        return (
+          <div className="mb-3 px-1">
+            <p className="text-xs mb-1.5" style={{ color: '#475569' }}>Evolución de sesgo (más antiguo → más reciente)</p>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {recent.map((item, i) => {
+                const dir = item.executive?.direction || 'N/D'
+                const cfg = DIR_LABEL[dir] || { label: dir.slice(0,3).toUpperCase(), color: '#475569', bg: '#1e293b' }
+                const isLast = i === recent.length - 1
+                return (
+                  <div key={i} className="flex items-center gap-1.5">
+                    <span
+                      className="text-xs font-mono font-bold px-2 py-0.5 rounded"
+                      style={{
+                        backgroundColor: cfg.bg,
+                        color: cfg.color,
+                        border: `1px solid ${cfg.color}40`,
+                        boxShadow: isLast ? `0 0 6px ${cfg.color}30` : 'none',
+                        opacity: 0.4 + (i / recent.length) * 0.6,
+                      }}
+                    >
+                      {cfg.label}
+                    </span>
+                    {!isLast && <span style={{ color: '#1e293b', fontSize: '10px' }}>→</span>}
+                  </div>
+                )
+              })}
+              {history.length > 5 && (
+                <span className="text-xs font-mono" style={{ color: '#334155' }}>+{history.length - 5} más</span>
+              )}
+            </div>
+          </div>
+        )
+      })()}
 
       {history.map((item, idx) => {
         const exec = item.executive || {}
@@ -605,6 +674,8 @@ export default function AIAnalysisPanel() {
     selectedTemperature,
     generateAnalysis,
     setUserContext,
+    useMemory,
+    setUseMemory,
     handleSelectModel,
     setSelectedTemperature,
     clearAnalysis,
@@ -612,7 +683,7 @@ export default function AIAnalysisPanel() {
     loadHistoryItem,
   } = useAnalysis()
 
-  const [view, setView] = useState(VIEWS.CURRENT)
+  const [view, setView] = useState(VIEWS.HISTORY)
   // Countdown de 60s tras generar (throttle del botón)
   // Un único interval iniciado al generar — no se recrea en cada tick
   const [countdown, setCountdown] = useState(0)
@@ -718,11 +789,8 @@ export default function AIAnalysisPanel() {
         />
       )}
 
-      {/* ── VISTA PRINCIPAL (CURRENT) ───────────────────────────────────── */}
-      {view === VIEWS.CURRENT && (
-      <div className="flex flex-col gap-4 p-5">
-
-        {/* INPUT */}
+      {/* ── CONTROLES — siempre visibles (independiente de la vista) ────── */}
+      <div className="flex flex-col gap-3 px-5 pt-4 pb-2" style={{ borderTop: view === VIEWS.HISTORY ? '1px solid #1e293b' : 'none', marginTop: view === VIEWS.HISTORY ? 'auto' : '0' }}>
         <div>
           <div className="flex items-end justify-between mb-1">
             <label className="text-xs font-semibold" style={{ color: '#475569' }}>
@@ -736,7 +804,7 @@ export default function AIAnalysisPanel() {
             value={userContext}
             onChange={(e) => setUserContext(e.target.value.slice(0, 500))}
             placeholder="Eventos macro, noticias, sesión de mercado, sesgo previo..."
-            rows={3}
+            rows={2}
             className="w-full rounded px-3 py-2 text-xs font-mono resize-none"
             style={{
               backgroundColor: '#111827',
@@ -772,9 +840,7 @@ export default function AIAnalysisPanel() {
               {/* Temperatura */}
               <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
                 <div className="flex items-center justify-between">
-                  <label className="text-xs" style={{ color: '#334155' }}>
-                    Temp
-                  </label>
+                  <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
                   <span
                     className="text-xs font-mono"
                     style={{ color: '#475569' }}
@@ -800,7 +866,7 @@ export default function AIAnalysisPanel() {
             </div>
           )}
 
-          {/* Info del modelo seleccionado (costo estimado + context window) */}
+          {/* Info del modelo seleccionado */}
           {models.length > 0 && selectedModel && (() => {
             const m = models.find((x) => x.id === selectedModel)
             if (!m) return null
@@ -815,7 +881,7 @@ export default function AIAnalysisPanel() {
             )
           })()}
 
-          <div className="flex gap-2 mt-2">
+          <div className="flex gap-2 mt-2 items-center flex-wrap">
             <button
               onClick={handleGenerate}
               disabled={btnDisabled}
@@ -826,16 +892,28 @@ export default function AIAnalysisPanel() {
                 cursor: btnDisabled ? 'not-allowed' : 'pointer',
               }}
             >
-              {isLoading ? (
-                <span className="animate-spin">⟳</span>
-              ) : (
-                '⚡'
-              )}
+              {isLoading ? <span className="animate-spin">⟳</span> : '⚡'}
               {isLoading
                 ? 'Analizando... (30-40s)'
                 : countdown > 0
                 ? `Esperar ${countdown}s`
                 : 'Generar Análisis'}
+            </button>
+
+            {/* Toggle de memoria */}
+            <button
+              onClick={() => setUseMemory((v) => !v)}
+              className="flex items-center gap-1.5 px-3 py-2 rounded text-xs transition-colors"
+              title={useMemory
+                ? 'Memoria activa: el modelo verá el resumen del análisis anterior'
+                : 'Memoria desactivada: cada análisis empieza desde cero'}
+              style={{
+                backgroundColor: useMemory ? '#0a2a20' : '#1e293b',
+                color: useMemory ? '#34d399' : '#475569',
+                border: '1px solid ' + (useMemory ? '#34d39960' : '#334155'),
+              }}
+            >
+              {useMemory ? '🧠' : '🔲'} Memoria
             </button>
 
             {isLoading && (
@@ -859,6 +937,11 @@ export default function AIAnalysisPanel() {
             )}
           </div>
         </div>
+      </div>
+
+      {/* ── VISTA PRINCIPAL (CURRENT) ───────────────────────────────────── */}
+      {view === VIEWS.CURRENT && (
+      <div className="flex flex-col gap-4 px-5 pb-5">
 
         {/* ESTADO VACÍO */}
         {!analysis && !isLoading && !error && (
@@ -909,6 +992,25 @@ export default function AIAnalysisPanel() {
               </div>
             )}
 
+            {/* Parse warnings — errores de parseo del modelo */}
+            {analysis.parse_warnings?.some((w) => w.type === 'parse_error') && (
+              <div
+                className="rounded px-4 py-3 mb-2"
+                style={{ backgroundColor: '#1c0a0a', border: '1px solid #7f1d1d' }}
+              >
+                <p className="text-xs font-semibold mb-1" style={{ color: '#f87171' }}>
+                  ⚠ Parseo incompleto — algunas secciones no se encontraron
+                </p>
+                {analysis.parse_warnings
+                  .filter((w) => w.type === 'parse_error')
+                  .map((w, i) => (
+                    <p key={i} className="text-xs font-mono" style={{ color: '#fca5a5' }}>
+                      {w.message}
+                    </p>
+                  ))}
+              </div>
+            )}
+
             {/* Resumen ejecutivo */}
             <ExecutiveSummary executive={analysis.executive} />
 
@@ -935,7 +1037,7 @@ export default function AIAnalysisPanel() {
               </button>
               {tweetsExpanded && (
                 <div className="px-4 py-3" style={{ backgroundColor: '#0d1117' }}>
-                  <TweetPanel tweets={analysis.tweets} />
+                  <TweetPanel tweets={analysis.tweets} parseWarnings={analysis.parse_warnings} />
                 </div>
               )}
             </div>

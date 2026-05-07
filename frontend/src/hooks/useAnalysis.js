@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 
 const API_BASE = 'http://localhost:8000'
 
@@ -11,6 +11,7 @@ export default function useAnalysis() {
   // (no al cargar desde historial) — usado para el badge "viendo historial"
   const [latestGeneratedAt, setLatestGeneratedAt] = useState(null)
   const [userContext, setUserContext] = useState('')
+  const [useMemory, setUseMemory] = useState(true)
   const [history, setHistory] = useState([])
   const [historyLoading, setHistoryLoading] = useState(false)
 
@@ -20,12 +21,9 @@ export default function useAnalysis() {
   const [selectedModel, setSelectedModel] = useState(null)
   const [selectedTemperature, setSelectedTemperature] = useState(null)
 
-  // Al montar: cargar último análisis, historial y catálogo de modelos
-  useEffect(() => {
-    fetchLastAnalysis()
-    fetchHistory()
-    fetchModels()
-  }, [])
+  const pollRef = useRef(null)
+
+  // ── Fetch helpers ────────────────────────────────────────────────────────
 
   const fetchModels = useCallback(async () => {
     try {
@@ -34,9 +32,7 @@ export default function useAnalysis() {
         const data = await res.json()
         setModels(data.models || [])
         setDefaultModelId(data.default || null)
-        // Seleccionar el default si aún no se eligió nada
         setSelectedModel((prev) => prev || data.default || null)
-        // Poner temperatura recomendada del modelo default
         const defaultMeta = (data.models || []).find((m) => m.id === data.default)
         if (defaultMeta) {
           setSelectedTemperature((prev) => prev ?? defaultMeta.temp_recommended)
@@ -47,7 +43,6 @@ export default function useAnalysis() {
     }
   }, [])
 
-  // Cuando cambia el modelo seleccionado, ajustar temperatura recomendada
   const handleSelectModel = useCallback((modelId) => {
     setSelectedModel(modelId)
     const meta = models.find((m) => m.id === modelId)
@@ -62,7 +57,6 @@ export default function useAnalysis() {
         setAnalysis(data)
         setLastGeneratedAt(data.generated_at || null)
       }
-      // 404 = no hay análisis previo, es normal al inicio
     } catch {
       // Error de red — ignorar silenciosamente al montar
     }
@@ -99,49 +93,128 @@ export default function useAnalysis() {
     }
   }, [])
 
+  // ── Polling ──────────────────────────────────────────────────────────────
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current)
+      pollRef.current = null
+    }
+  }, [])
+
+  const startPolling = useCallback(() => {
+    if (pollRef.current) return  // ya está corriendo
+    pollRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/analysis/status`)
+        if (!res.ok) return
+        const data = await res.json()
+        if (!data.in_progress) {
+          clearInterval(pollRef.current)
+          pollRef.current = null
+          setIsLoading(false)
+          setError(null)
+          // Cargar el análisis recién terminado y refrescar historial
+          const r = await fetch(`${API_BASE}/api/analysis/last`)
+          if (r.ok) {
+            const d = await r.json()
+            setAnalysis(d)
+            setLastGeneratedAt(d.generated_at || null)
+            setLatestGeneratedAt(d.generated_at || null)
+          }
+          // Refrescar historial
+          fetch(`${API_BASE}/api/analysis/history`)
+            .then((r2) => r2.ok ? r2.json() : null)
+            .then((d2) => { if (d2) setHistory(d2) })
+            .catch(() => {})
+        }
+      } catch {
+        // silencioso — el backend puede tardar
+      }
+    }, 5000)
+  }, [])
+
+  // ── Al montar: cargar datos + sincronizar estado con backend ────────────
+
+  useEffect(() => {
+    fetchLastAnalysis()
+    fetchHistory()
+    fetchModels()
+    // Sincronizar: si el backend tiene un análisis en progreso, arrancar poll
+    fetch(`${API_BASE}/api/analysis/status`)
+      .then((r) => r.ok ? r.json() : null)
+      .then((data) => {
+        if (data?.in_progress) {
+          setIsLoading(true)
+          setError('Análisis en progreso, espere que termine...')
+          startPolling()
+        }
+      })
+      .catch(() => {})
+    return () => stopPolling()  // cleanup al desmontar
+  }, [fetchLastAnalysis, fetchHistory, fetchModels, startPolling, stopPolling])
+
+  // ── Acciones ─────────────────────────────────────────────────────────────
+
   const generateAnalysis = useCallback(async () => {
     setIsLoading(true)
     setError(null)
 
-    try {
-      const body = { user_context: userContext }
-      if (selectedModel) body.model = selectedModel
-      if (selectedTemperature !== null && selectedTemperature !== undefined) {
-        body.temperature = selectedTemperature
-      }
+    const body = { user_context: userContext, use_memory: useMemory }
+    if (selectedModel) body.model = selectedModel
+    if (selectedTemperature !== null && selectedTemperature !== undefined) {
+      body.temperature = selectedTemperature
+    }
 
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => {
+      controller.abort()
+    }, 360_000) // 6 min — suficiente para Sonnet/GPT largos
+
+    try {
       const res = await fetch(`${API_BASE}/api/analysis/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller.signal,
       })
+      clearTimeout(timeoutId)
 
       if (res.status === 409) {
+        // Backend ocupado — iniciar poll para detectar cuando termina
         setError('Análisis en progreso, espere que termine...')
-        return
+        startPolling()
+        return false
       }
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
         setError(errData.detail || `Error del servidor (${res.status})`)
-        return
+        setIsLoading(false)
+        return false
       }
 
       const data = await res.json()
       setAnalysis(data)
       setLastGeneratedAt(data.generated_at || null)
-      // latestGeneratedAt solo se actualiza al generar (no al cargar historial)
       setLatestGeneratedAt(data.generated_at || null)
-      // Refrescar historial tras generar
       fetchHistory()
-      return true   // señal de éxito para el caller
-    } catch (err) {
-      setError('Error de conexión con el backend')
-    } finally {
       setIsLoading(false)
+      return true
+
+    } catch (err) {
+      clearTimeout(timeoutId)
+      if (err?.name === 'AbortError') {
+        // Timeout de 6 min — el backend sigue corriendo, iniciar poll
+        setError('Análisis en progreso, espere que termine...')
+        startPolling()
+      } else {
+        setError('Error de conexión con el backend')
+        setIsLoading(false)
+      }
+      return false
     }
-    return false
-  }, [userContext, selectedModel, selectedTemperature, fetchHistory])
+  }, [userContext, useMemory, selectedModel, selectedTemperature, fetchHistory, startPolling])
 
   const clearAnalysis = useCallback(() => {
     setAnalysis(null)
@@ -149,14 +222,15 @@ export default function useAnalysis() {
   }, [])
 
   const cancelAnalysis = useCallback(async () => {
+    stopPolling()
     try {
       await fetch(`${API_BASE}/api/analysis/reset`, { method: 'POST' })
     } catch {
-      // silencioso — si el backend no responde, igual limpiamos el estado local
+      // silencioso
     }
     setIsLoading(false)
     setError(null)
-  }, [])
+  }, [stopPolling])
 
   return {
     analysis,
@@ -165,6 +239,7 @@ export default function useAnalysis() {
     lastGeneratedAt,
     latestGeneratedAt,
     userContext,
+    useMemory,
     history,
     historyLoading,
     models,
@@ -173,6 +248,7 @@ export default function useAnalysis() {
     selectedTemperature,
     generateAnalysis,
     setUserContext,
+    setUseMemory,
     handleSelectModel,
     setSelectedTemperature,
     clearAnalysis,

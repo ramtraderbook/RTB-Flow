@@ -31,15 +31,23 @@ class DOMProcessor:
         if not dom_levels or price <= 0:
             return self._empty_result()
 
-        # Promedios globales
-        all_bids = [lvl["bid_qty"] for lvl in dom_levels]
-        all_asks = [lvl["ask_qty"] for lvl in dom_levels]
+        # ── FILTRO 5% — aplicar primero a TODOS los cálculos ─────────────────
+        # Los niveles a más del 5% del precio son órdenes residuales sin relevancia
+        # operativa. Se excluyen de totals, promedios, walls y zone_analysis.
+        filtered_levels = [
+            lvl for lvl in dom_levels
+            if abs(lvl.get("price", 0) - price) / price * 100 <= 5.0
+        ]
+
+        if not filtered_levels:
+            return self._empty_result()
+
+        # Promedios sobre niveles filtrados
+        all_bids = [lvl["bid_qty"] for lvl in filtered_levels]
+        all_asks = [lvl["ask_qty"] for lvl in filtered_levels]
 
         total_bid = sum(all_bids)
         total_ask = sum(all_asks)
-
-        if len(all_bids) == 0:
-            return self._empty_result()
 
         avg_bid = total_bid / len(all_bids)
         avg_ask = total_ask / len(all_asks) if all_asks else 0
@@ -48,11 +56,11 @@ class DOMProcessor:
         bid_walls = []
         ask_walls = []
 
-        for lvl in dom_levels:
+        for lvl in filtered_levels:
             lvl_price = lvl.get("price", 0)
             bid_qty = lvl.get("bid_qty", 0)
             ask_qty = lvl.get("ask_qty", 0)
-            dist = abs(lvl_price - price) / price * 100 if price > 0 else 0
+            dist = abs(lvl_price - price) / price * 100
 
             if avg_bid > 0 and bid_qty >= avg_bid * self.wall_threshold:
                 bid_walls.append({
@@ -99,17 +107,17 @@ class DOMProcessor:
             dom_pressure = "NEUTRA"
 
         # ── DESEQUILIBRIO POR ZONA ────────────────────────────────────────
-        prices_sorted = sorted(set(lvl["price"] for lvl in dom_levels))
+        prices_sorted = sorted(set(lvl["price"] for lvl in filtered_levels))
         n = len(prices_sorted)
         if n >= 3:
             low_cutoff = prices_sorted[n // 3]
             high_cutoff = prices_sorted[2 * n // 3]
 
-            zone_low_levels  = [lvl for lvl in dom_levels if lvl["price"] <= low_cutoff]
-            zone_mid_levels  = [lvl for lvl in dom_levels if low_cutoff < lvl["price"] <= high_cutoff]
-            zone_high_levels = [lvl for lvl in dom_levels if lvl["price"] > high_cutoff]
+            zone_low_levels  = [lvl for lvl in filtered_levels if lvl["price"] <= low_cutoff]
+            zone_mid_levels  = [lvl for lvl in filtered_levels if low_cutoff < lvl["price"] <= high_cutoff]
+            zone_high_levels = [lvl for lvl in filtered_levels if lvl["price"] > high_cutoff]
         else:
-            zone_low_levels = zone_mid_levels = zone_high_levels = dom_levels
+            zone_low_levels = zone_mid_levels = zone_high_levels = filtered_levels
 
         def zone_stats(levels: list[dict]) -> dict:
             tb = sum(lvl.get("bid_qty", 0) for lvl in levels)

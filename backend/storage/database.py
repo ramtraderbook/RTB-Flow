@@ -766,9 +766,13 @@ class Database:
         Args:
             analysis: Dict completo del análisis (resultado de AIAnalysisModule).
         """
-        assert self._conn is not None
+        if self._conn is None:
+            raise RuntimeError("Database no conectada — llama connect() antes de save_ai_analysis()")
         usage = analysis.get("llm_usage", {})
         summary = analysis.get("summary", {})
+        # Excluir campos pesados del JSON persistido (snapshot ~750 indicadores, dom_analysis)
+        # Se reconstruyen en memoria al cargar desde el módulo; no son necesarios en historial.
+        slim = {k: v for k, v in analysis.items() if k not in ("snapshot", "dom_analysis", "used_indicators", "omitted_indicators")}
         await self._conn.execute(
             """
             INSERT INTO ai_analysis_history (
@@ -788,7 +792,7 @@ class Database:
                 usage.get("estimated_cost_usd"),
                 usage.get("latency_ms"),
                 usage.get("temperature"),
-                json.dumps(analysis, default=str),
+                json.dumps(slim, default=str),
             ),
         )
         # Mantener solo los últimos 10

@@ -23,17 +23,6 @@ logger = logging.getLogger(__name__)
 
 AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
     {
-        "id": "claude-opus-4-7",
-        "label": "Claude Opus 4.7",
-        "family": "claude",
-        "provider": "opencode_zen",
-        "input_cost": 5.00,
-        "output_cost": 25.00,
-        "context_window": 200000,
-        "temp_recommended": 0.4,
-        "temp_note": "Temperatura baja recomendada — produce análisis más estructurado y menos especulativo",
-    },
-    {
         "id": "claude-sonnet-4-6",
         "label": "Claude Sonnet 4.6",
         "family": "claude",
@@ -88,17 +77,6 @@ AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
         "temp_recommended": 0.6,
         "temp_note": "Económico y rápido. Bueno para análisis de contexto rápido",
     },
-    {
-        "id": "gpt-5.5",
-        "label": "GPT-5.5",
-        "family": "gpt",
-        "provider": "opencode_zen",
-        "input_cost": 2.50,
-        "output_cost": 15.00,
-        "context_window": 400000,
-        "temp_recommended": 0.6,
-        "temp_note": "Modelo GPT de frontera. Alternativa a Claude para comparar estilos de análisis",
-    },
 ]
 
 # Índice rápido por model_id
@@ -141,6 +119,7 @@ class AnalysisResult:
     total_tokens: int
     estimated_cost_usd: float
     latency_ms: float
+    temperature: float = 0.0
 
 
 class LLMAnalysisClient:
@@ -176,8 +155,8 @@ class LLMAnalysisClient:
                 self._provider = OpenCodeZenProvider(
                     api_key=self._api_key,
                     base_url=self._base_url,
-                    timeout=90,   # 90s: suficiente para cualquier modelo, evita cuelgues >3min con retry
-                    max_retries=1,  # 1 retry: máximo 180s total en caso de fallo transitorio
+                    timeout=360,  # 6 min: Sonnet 4.6 puede tardar ~5min via OpenCode Zen en horas pico
+                    max_retries=0,  # sin retry en AI Analysis — si falla, el usuario reintenta manual
                     default_model=get_default_model_id(),
                 )
             except Exception as exc:
@@ -278,6 +257,7 @@ class LLMAnalysisClient:
             total_tokens=response.usage.total_tokens,
             estimated_cost_usd=response.usage.estimated_cost_usd,
             latency_ms=response.latency_ms,
+            temperature=effective_temp,
         )
 
 

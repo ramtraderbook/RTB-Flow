@@ -198,13 +198,14 @@ class AIAnalysisModule:
             "overall": overall,
         }
 
-    async def generate_analysis(self, user_context: str = "", model: str | None = None, temperature: float | None = None) -> dict:
+    async def generate_analysis(self, user_context: str = "", model: str | None = None, temperature: float | None = None, use_memory: bool = True) -> dict:
         """Genera el análisis completo llamando al LLM.
 
         Args:
             user_context: Texto adicional del trader (eventos macro, noticias, etc.).
             model: Model ID del catálogo AI_ANALYSIS_MODELS. None = default de settings.
             temperature: Temperatura 0.0-1.0. None = temp_recommended del modelo.
+            use_memory: Si True, incluye el resumen ejecutivo del análisis anterior en el prompt.
 
         Returns:
             Dict estructurado con sections, tweets, executive, raw y metadata.
@@ -235,8 +236,9 @@ class AIAnalysisModule:
             dom_analysis = self.dom_processor.process(dom_levels, current_price)
 
             # 3. Construir prompts
+            prev_summary = self._extract_prev_summary() if use_memory else None
             system_prompt, user_prompt = self.prompt_builder.build(
-                snapshot, dom_analysis, user_context
+                snapshot, dom_analysis, user_context, prev_summary=prev_summary
             )
 
             # 4. Llamar al LLM (OpenCode Zen)
@@ -301,18 +303,18 @@ class AIAnalysisModule:
                 "total_tokens": analysis_result.total_tokens,
                 "estimated_cost_usd": analysis_result.estimated_cost_usd,
                 "latency_ms": analysis_result.latency_ms,
-                "temperature": temperature if temperature is not None else None,
+                "temperature": analysis_result.temperature,
             }
 
-            self._last_analysis = parsed
-            self._analysis_history.appendleft(parsed)
-
-            # Persistir en SQLite si hay DB disponible
+            # Persistir en SQLite si hay DB disponible (antes de actualizar estado en memoria)
             if self._db is not None:
                 try:
                     await self._db.save_ai_analysis(parsed)
                 except Exception as _e:
-                    logger.warning("No se pudo persistir análisis en SQLite: %s", _e)
+                    logger.warning("No se pudo persistir análisis en SQLite: %s", _e, exc_info=True)
+
+            self._last_analysis = parsed
+            self._analysis_history.appendleft(parsed)
 
             return parsed
 
@@ -383,6 +385,62 @@ class AIAnalysisModule:
         """Retorna el uptime del módulo en horas."""
         delta = datetime.now(timezone.utc) - self._start_time
         return delta.total_seconds() / 3600
+
+    def _extract_prev_summary(self, max_age_hours: float = 24.0) -> dict | None:
+        """Extrae el resumen ejecutivo del análisis anterior para memoria contextual.
+
+        Devuelve un dict con los campos clave del último análisis, o None si no hay
+        análisis previo o si el análisis es más antiguo que max_age_hours (default 24h).
+        Un análisis muy antiguo no aporta continuidad narrativa útil y podría confundir
+        al modelo con contexto de mercado desactualizado.
+
+        Campos incluidos (compactos, ~300-400 tokens adicionales en el prompt):
+        - generated_at: timestamp del análisis anterior
+        - direction: LARGOS / CORTOS / ESPERAR
+        - trade_signal: señal textual (ej: "🔍 Búsqueda de LARGOS en corrección")
+        - sesgo_corto: sesgo corto plazo del resumen ejecutivo
+        - sesgo_largo: sesgo largo plazo del resumen ejecutivo
+        - invalidation: condición de invalidación del escenario anterior
+        - entry: nivel de entrada sugerido
+        - stop_loss: stop loss del análisis anterior
+        """
+        if not self._last_analysis:
+            return None
+        executive = self._last_analysis.get("executive") or {}
+        generated_at = self._last_analysis.get("generated_at", "")
+
+        # Verificar antigüedad — no usar memoria si el análisis es más antiguo que max_age_hours
+        if generated_at:
+            try:
+                ts = datetime.fromisoformat(generated_at)
+                age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600
+                if age_hours > max_age_hours:
+                    logger.info(
+                        "_extract_prev_summary: análisis anterior descartado (%.1fh > %.1fh)",
+                        age_hours, max_age_hours,
+                    )
+                    return None
+            except Exception:
+                pass  # Si no se puede parsear la fecha, continuar sin max-age
+
+        # Solo incluir si tiene al menos dirección (parseo mínimo exitoso)
+        if not executive.get("direction"):
+            return None
+
+        # Caps de longitud para evitar inflar tokens en ciclos largos
+        def _cap(s: str, n: int) -> str:
+            return s[:n] if s else s
+
+        return {
+            "generated_at": generated_at,
+            "direction": executive.get("direction", ""),
+            "trade_signal": _cap(executive.get("trade_signal", ""), 200),
+            "sesgo_corto": _cap(executive.get("sesgo_corto", ""), 150),
+            "sesgo_largo": _cap(executive.get("sesgo_largo", ""), 150),
+            "invalidation": _cap(executive.get("invalidation", ""), 300),
+            "entry": _cap(executive.get("entry", ""), 100),
+            "stop_loss": _cap(executive.get("stop_loss", ""), 100),
+        }
 
     async def initialize(self) -> None:
         """Carga el historial de análisis desde SQLite al arrancar.
