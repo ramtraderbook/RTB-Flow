@@ -1,0 +1,307 @@
+# Niveles Pasivos del DOM (Passive Levels)
+
+> Este archivo cubre la implementación operativa del feature `dom-passive-levels`.
+> Para la referencia técnica completa del Módulo 3.2 ver `manual/INDICATOR_MODULES_3X.md`.
+> Para la decisión de arquitectura ver `docs/ADR/ADR-passive-levels.md`.
+
+---
+
+## ¿Qué es la tabla de niveles pasivos?
+
+La tabla de **Niveles Pasivos** muestra los niveles del orderbook que tienen una cantidad
+estadísticamente anómala **y** han estado presentes de forma continua durante al menos 30 segundos.
+
+A diferencia del `WallDetector` clásico (que detecta walls mediante umbral absoluto + sigma estático),
+el tracker de niveles pasivos usa **z-score MAD dinámico** calculado sobre la ventana activa del
+book, y filtra activamente el spoofing por tiempo de persistencia. El resultado es una lista de
+muros confirmados con información de cuánto tiempo llevan activos.
+
+**Uso operativo:**
+- Identificar zonas de soporte/resistencia técnica donde el "dinero grande" tiene órdenes activas.
+- Confirmar que un muro no es spoofing (persistencia >= 30s continua).
+- Usar los indicadores publicados al registry (`passive_wall_zscore_bid/ask`) como condición de
+  convergencia en estrategias YAML.
+
+---
+
+## Algoritmo
+
+### 1. Bucketing
+
+Antes de calcular z-scores, los niveles raw del book se agrupan en buckets de precio fijo según
+el preset activo:
+
+```
+bucket_price = round(price / bucket_size) * bucket_size
+```
+
+Todos los niveles raw que caen en el mismo bucket suman su cantidad. Solo se procesan niveles
+dentro de la ventana `[mid_price × (1 - window_pct/100), mid_price × (1 + window_pct/100)]`.
+
+**Nota sobre round() vs floor():** el spec FR-5 menciona "floor-bucketed" pero el design (D3)
+especifica `round()` como decisión explícita porque produce agrupación más cercana al nivel real.
+La diferencia es invisible en BTCUSDT donde los precios se mueven en intervalos frecuentes. Ver
+`docs/ADR/ADR-passive-levels.md` para el análisis completo.
+
+### 2. Z-score MAD robusto
+
+Para cada lado (bid/ask por separado):
+
+```
+buckets_side  = lista de qty de todos los buckets en la ventana
+mediana       = mediana(buckets_side)
+MAD           = mediana(|qty - mediana| para cada qty en buckets_side)
+sigma_eq      = 1.4826 × MAD        # equivalente a std bajo normalidad
+zscore(qty)   = (qty - mediana) / max(sigma_eq, 0.01)
+```
+
+Se usa MAD (Median Absolute Deviation) en lugar de media+std porque los walls son exactamente
+los outliers que se busca detectar — mean+std se contamina con esos outliers y subestima su
+importancia. Se calcula **por lado** (bid vs ask independientes) porque la asimetría de liquidez
+entre ambos lados es real en mercados de futuros.
+
+Candidatos a nivel pasivo: buckets con `zscore >= 2.0`.
+
+### 3. Tracking de persistencia
+
+Para cada candidato (z >= 2.0), el tracker mantiene:
+- `first_seen` — timestamp UNIX (float) de cuando apareció por primera vez con z >= 2.0.
+- `last_seen` — último ciclo donde estuvo presente con z >= 2.0.
+- `max_qty` — cantidad máxima observada desde `first_seen`.
+
+**Anti-flicker:** si un bucket desaparece por menos de 3 segundos y reaparece, `first_seen`
+se reutiliza (no se resetea). Si desaparece por más de 3 segundos, `first_seen` se resetea
+al momento de reaparición.
+
+**Limpieza:** buckets cuyo `last_seen` tiene más de 60s de antigüedad se eliminan del tracking.
+
+### 4. Filtro anti-spoofing (30s)
+
+Solo se publican al WS y al IndicatorRegistry los niveles con persistencia continua >= 30s
+(`now - first_seen >= 30`). El conteo de persistencia **empieza desde el primer avistamiento**,
+no desde los 30s — así el nivel ya tiene su tiempo correcto cuando pasa el filtro.
+
+### 5. Cap de memoria (200 por lado)
+
+El tracker mantiene un máximo de 200 buckets por lado. Cuando se supera el cap, se eviccionan
+los buckets con z-score más bajo (no los más antiguos). Esto preserva los muros más importantes
+sin importar cuándo aparecieron.
+
+**Nota sobre deque(maxlen=200):** el spec menciona `deque(maxlen=200)` pero el design y la
+implementación usan `dict + evict-by-z` — semánticamente superior porque un deque FIFO
+eliminaría muros longevos importantes. Ver ADR para la justificación.
+
+---
+
+## Los 3 presets
+
+| Preset  | Bucket | Ventana (cada lado) | Default |
+|---------|--------|----------------------|---------|
+| TIGHT   | $100   | ±2,5% del mid-price  | No      |
+| MEDIUM  | $250   | ±5% del mid-price    | Sí      |
+| WIDE    | $500   | ±10% del mid-price   | No      |
+
+La preferencia se persiste en `localStorage` bajo la clave `rtbflow_passive_levels_preset`.
+Al cambiar preset, se hace fetch REST inmediato al backend y re-render de la tabla.
+
+---
+
+## Bandas de color (Opción A — confirmada)
+
+| Rango z-score    | Color de fondo                | Significado         |
+|------------------|-------------------------------|---------------------|
+| 2,0 ≤ z < 3,0   | Amber `rgba(245,158,11,0.18)` | Muro moderado       |
+| 3,0 ≤ z < 4,0   | Naranja `rgba(249,115,22,0.22)` | Muro importante   |
+| z ≥ 4,0          | Rojo `rgba(239,68,68,0.28)`   | Muro crítico        |
+
+**Erratum vs spec FR-9:** el spec original define 4 bandas (sin highlight 2-3σ, amber 3-4σ,
+naranja 4-5σ, rojo ≥5σ). El design aprobó la **Opción A** (3 bandas comenzando en 2σ) porque
+es más informativa — todos los candidatos pasivos merecen color. Esta es la decisión final.
+
+**Erratum vs spec FR-11 (opacity):** el spec dice `opacity: 0.4` en stale. El design eligió
+`opacity: 0.55` para mantener legibilidad sin sacrificar la señal visual de "datos viejos".
+Esta es la decisión final.
+
+---
+
+## Las 8 keys del IndicatorRegistry
+
+Publicadas cada ciclo del IndicatorScheduler (cada ~2s):
+
+| Key | Tipo | Descripción |
+|-----|------|-------------|
+| `passive_wall_zscore_bid` | float | Z-score del muro bid más fuerte activo (0.0 si ninguno) |
+| `passive_wall_zscore_ask` | float | Z-score del muro ask más fuerte activo (0.0 si ninguno) |
+| `passive_wall_persistence_bid_h` | float | Persistencia del muro bid top, en horas (0.0 si ninguno) |
+| `passive_wall_persistence_ask_h` | float | Persistencia del muro ask top, en horas (0.0 si ninguno) |
+| `passive_wall_price_bid` | float | Precio del muro bid top (0.0 si ninguno) |
+| `passive_wall_price_ask` | float | Precio del muro ask top (0.0 si ninguno) |
+| `passive_wall_count_bid` | int | Cantidad de niveles bid con z >= 2.0 activos |
+| `passive_wall_count_ask` | int | Cantidad de niveles ask con z >= 2.0 activos |
+
+**Sin sufijo `_{tf}`** — siempre son valores live/actuales.
+
+### Uso en estrategias YAML
+
+```yaml
+required_conditions:
+  - indicator: "passive_wall_zscore_bid"
+    condition: ">="
+    value: 3.0
+    # No usar 'timeframe:' — no tiene sufijo
+```
+
+```yaml
+optional_conditions:
+  - indicator: "passive_wall_persistence_bid_h"
+    condition: ">="
+    value: 1.0
+    weight: 1
+```
+
+---
+
+## Endpoint REST
+
+### GET /api/dom/passive-levels
+
+Snapshot instantáneo de los niveles pasivos activos.
+
+**Parámetros:**
+- `preset` (query, opcional) — `TIGHT` | `MEDIUM` | `WIDE`. Default: preset activo en el tracker.
+
+**Nota:** pasar un preset diferente al activo cambia el preset global del tracker como side-effect.
+El frontend usa este comportamiento intencionalmente para sincronizar al cambiar preset.
+
+**Respuesta:**
+```json
+{
+  "preset": "MEDIUM",
+  "bucket_size": 250,
+  "window_pct": 5.0,
+  "min_persistence_seconds": 30,
+  "current_price": 96500.0,
+  "bids": [
+    {
+      "price": 96000.0,
+      "qty": 12.34,
+      "zscore": 3.21,
+      "persistence_seconds": 7320.5,
+      "first_seen_ts": 1746647634000,
+      "max_qty": 13.10
+    }
+  ],
+  "asks": []
+}
+```
+
+---
+
+## Evento WS `passive_levels_update`
+
+Emitido a 1Hz (throttle via coalescing en `ws_server.py`).
+
+```json
+{
+  "type": "passive_levels_update",
+  "data": {
+    "ts": 1746651234567,
+    "current_price": 96500.0,
+    "preset": "MEDIUM",
+    "bucket_size": 250,
+    "window_pct": 5.0,
+    "min_persistence_seconds": 30,
+    "bids": [
+      {
+        "price": 96000.0,
+        "qty": 12.34,
+        "zscore": 3.21,
+        "persistence_seconds": 7320.5,
+        "first_seen_ts": 1746647634000,
+        "max_qty": 13.10
+      }
+    ],
+    "asks": []
+  }
+}
+```
+
+Payload típico: 20 niveles × ~120 bytes ≈ 2,5 KB. Siempre bajo 5 KB.
+
+Si no hay niveles elegibles, se envía igualmente con `bids: []` y `asks: []` para que el
+frontend pueda distinguir "sin muros" de "conexión perdida".
+
+---
+
+## Restauración SQLite al arranque
+
+Al iniciar el backend, `DepthModule.initialize()` lanza un background task que:
+
+1. Espera hasta 30s a que llegue el primer precio del stream.
+2. Consulta `depth_history.db` (tablas `depth_snapshots` + `depth_levels`, WAL mode).
+3. Reconstruye `first_seen` para cada bucket que apareció en los últimos 14 días con al
+   menos 5 apariciones (≈2,5 minutos en grid de 30s).
+4. Pre-popula el tracking interno — muros que ya existían antes del restart aparecen
+   inmediatamente con su persistencia histórica real.
+
+La query es read-only, usa los índices existentes (`idx_snapshots_timestamp`,
+`idx_levels_snapshot`) y completa en < 200ms típicamente.
+
+Si la DB no existe o falla la query, el tracker arranca limpio (sin historial) y loguea
+un warning — no hay crash.
+
+---
+
+## Limitaciones conocidas
+
+- **Solo modo live.** El tracker NO se instancia en el backtester. Los indicadores del
+  IndicatorRegistry para passive walls no están disponibles en backtests `fast`/`precise`/`full`.
+- **Preset global.** Cambiar el preset via REST/frontend cambia el estado global del tracker.
+  Si dos usuarios están conectados, el último en cambiar preset "gana".
+- **Sin historial multi-preset.** El tracking de persistencia se basa en el preset activo.
+  Cambiar preset resetea la ventana y los buckets fuera de la nueva ventana se descartan.
+- **14 días de historia.** La restauración SQLite cubre solo 14 días. Muros que llevan más
+  de 14 días activos se reconstruyen con `first_seen` = hace 14 días (cota inferior).
+- **Primer arranque sin datos.** Si `depth_history.db` está vacío o no existe, el tracker
+  arranca sin `first_seen` histórico y los muros empiezan a acumular persistencia desde cero.
+
+---
+
+## Checklist de validación visual manual (T8.4)
+
+Para validar el feature completo en entorno real con backend live:
+
+1. **Arrancar supervisor:**
+   ```bash
+   python scripts/supervisor.py start
+   ```
+
+2. **Verificar tabla en col 3:**
+   - Abrir `http://localhost:5173` en el navegador.
+   - La columna 3 debe mostrar FootprintLive (60%) + PassiveLevels (40%) en stack vertical.
+   - La tabla de niveles pasivos debe aparecer con encabezado "PASSIVE LEVELS" y botones
+     TIGHT / MEDIUM / WIDE.
+
+3. **Cambiar preset:**
+   - Hacer clic en TIGHT → tabla debe refrescar con ventana ±2,5% y buckets de $100.
+   - Hacer clic en WIDE → ventana ±10% y buckets de $500.
+   - Verificar que `localStorage['rtbflow_passive_levels_preset']` cambia en DevTools.
+
+4. **WS stale (WS desconectado):**
+   - Detener el backend: `python scripts/supervisor.py stop`.
+   - La tabla debe seguir mostrando los últimos datos pero con opacity reducida (~0,55).
+   - Debe aparecer el label "Reconectando…" en el header de la tabla.
+   - Los datos NO deben limpiarse.
+
+5. **Recovery tras reconexión:**
+   - Volver a iniciar el backend.
+   - Cuando el WS reconecta, opacity vuelve a 1.0 y el label "Reconectando…" desaparece.
+
+6. **Color coding:**
+   - Con el mercado activo, buscar un nivel en la tabla con z >= 4.0 → fondo rojo.
+   - Nivel con 3.0 <= z < 4.0 → fondo naranja.
+   - Nivel con 2.0 <= z < 3.0 → fondo amber/amarillo.
+
+7. **Persistencia:**
+   - Observar que los niveles muestran tiempo de persistencia (e.g., "2h 15m", "45m", "30s").
+   - Ningún nivel debería aparecer con persistencia < 30s (filtro anti-spoofing).

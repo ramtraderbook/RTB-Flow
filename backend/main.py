@@ -540,6 +540,11 @@ class AppState:
                     self.ws_manager_server.send_backtest_progress(payload)
                 return
 
+            if message_type == "passive_levels_update":
+                if payload is not None:
+                    self.ws_manager_server.send_passive_levels_update(payload)
+                return
+
 
 # Instancia global del estado
 state = AppState()
@@ -813,6 +818,11 @@ async def _on_orderflow_alert(alert: dict) -> None:
 async def _on_depth_alert(alert: dict) -> None:
     """Callback para alertas del módulo Depth (fire-and-forget al frontend)."""
     state.enqueue_ui_update("depth_alert", alert)
+
+
+async def _on_passive_levels_update(payload: dict) -> None:
+    """Callback para broadcast de niveles pasivos (fire-and-forget al frontend)."""
+    state.enqueue_ui_update("passive_levels_update", payload)
 
 
 async def _on_context_update(summary: dict) -> None:
@@ -1108,6 +1118,7 @@ async def lifespan(app: FastAPI):
     )
     depth_module.set_runtime_loop(runtime_loop)
     depth_module.set_alert_callback(_on_depth_alert)
+    depth_module.set_passive_levels_callback(_on_passive_levels_update)
     state.indicator_registry.register_module(depth_module)
     await depth_module.initialize()
 

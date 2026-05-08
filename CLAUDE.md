@@ -340,6 +340,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 |---------|---------------|
 | [`docs/FRONTEND_STYLE_GUIDE.md`](docs/FRONTEND_STYLE_GUIDE.md) | Cualquier componente UI: paleta de colores, layout TradingPage (5 columnas), reglas responsive |
 | [`docs/DOM_FOOTPRINT.md`](docs/DOM_FOOTPRINT.md) | DOM Footprint: backend (DOMProcessor), frontend (DomTable), payload y agrupación |
+| [`docs/PASSIVE_LEVELS.md`](docs/PASSIVE_LEVELS.md) | Niveles Pasivos del DOM: algoritmo z-score MAD, presets, 8 keys registry, WS event, checklist validación |
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |

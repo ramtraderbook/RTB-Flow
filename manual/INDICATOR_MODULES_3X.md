@@ -3882,7 +3882,131 @@ thick_wall_ask = False
 
 **Interpretación:** Hay un wall de compra en $70,410 (15.7 BTC) y un wall de venta en $70,560 (12.8 BTC). El wall de compra está más cerca del precio (-0.16%) y es ligeramente más grande, indicando que hay más soporte que resistencia cerca del precio actual. El mercado está relativamente equilibrado.
 
-### 4.3 SpoofingDetector — Detección de Spoofing
+### 4.3 PassiveLevelTracker — Muros Pasivos con Z-score MAD
+
+#### Concepto
+
+El **PassiveLevelTracker** detecta niveles del orderbook con cantidad estadísticamente anómala
+que han permanecido activos de forma **continua durante al menos 30 segundos**. Es complementario
+al `WallDetector` (no lo reemplaza):
+
+| Componente | Umbral | Anti-spoofing | Algoritmo |
+|-----------|--------|---------------|-----------|
+| `WallDetector` | Absoluto (≥5 BTC) + sigma estático | No | mean + 2σ |
+| `PassiveLevelTracker` | Z-score MAD dinámico (z ≥ 2.0) | Sí (30s) | MAD robusto por lado |
+
+#### Algoritmo — Z-score MAD
+
+```
+Para cada lado (bid / ask) por separado:
+
+  1. Agrupar niveles raw en buckets de precio fijo:
+       bucket_price = round(price / bucket_size) * bucket_size
+       Solo niveles dentro de [mid × (1 - window_pct/100), mid × (1 + window_pct/100)]
+       Sumar qty de niveles raw que caigan en el mismo bucket
+
+  2. Calcular z-score MAD:
+       mediana = mediana(qtys de todos los buckets del lado)
+       MAD     = mediana(|qty - mediana| para cada bucket)
+       sigma_eq = 1.4826 × MAD
+       z(bucket) = (qty - mediana) / max(sigma_eq, 0.01)
+
+  3. Candidatos: buckets con z ≥ 2.0
+```
+
+El MAD (Median Absolute Deviation) es robusto a outliers — los propios walls no distorsionan
+el umbral, a diferencia de mean+std. Se calcula **por lado** porque la asimetría bid/ask
+es estructuralmente real en mercados de futuros.
+
+#### Los 3 presets
+
+| Preset | Bucket | Ventana   | Default |
+|--------|--------|-----------|---------|
+| TIGHT  | $100   | ±2,5% mid | No      |
+| MEDIUM | $250   | ±5% mid   | Sí      |
+| WIDE   | $500   | ±10% mid  | No      |
+
+El usuario elige el preset desde la UI; se persiste en localStorage y cambia en runtime sin restart.
+
+#### Persistencia y Anti-spoofing
+
+- `first_seen` empieza a contar desde el primer ciclo donde el bucket tiene z ≥ 2.0.
+- Si el bucket desaparece por < 3s y reaparece, `first_seen` se reutiliza (anti-flicker).
+- Si desaparece por ≥ 3s, `first_seen` se resetea al momento de reaparición.
+- Solo se publican al WS y al IndicatorRegistry niveles con `now - first_seen ≥ 30s`.
+- Buckets con `last_seen` > 60s de antigüedad se limpian del tracking.
+
+#### Indicadores que Produce (8 keys, sin sufijo `_{tf}`)
+
+| Key | Tipo | Descripción |
+|-----|------|-------------|
+| `passive_wall_zscore_bid` | float | Z-score del muro bid más fuerte activo (0.0 si ninguno) |
+| `passive_wall_zscore_ask` | float | Z-score del muro ask más fuerte activo (0.0 si ninguno) |
+| `passive_wall_persistence_bid_h` | float | Persistencia del muro bid top en horas (0.0 si ninguno) |
+| `passive_wall_persistence_ask_h` | float | Persistencia del muro ask top en horas (0.0 si ninguno) |
+| `passive_wall_price_bid` | float | Precio del muro bid top (0.0 si ninguno) |
+| `passive_wall_price_ask` | float | Precio del muro ask top (0.0 si ninguno) |
+| `passive_wall_count_bid` | int | Cantidad de niveles bid con z ≥ 2.0 activos |
+| `passive_wall_count_ask` | int | Cantidad de niveles ask con z ≥ 2.0 activos |
+
+Publicadas cada ciclo del IndicatorScheduler (2s). Publican 0.0 cuando no hay muros elegibles
+(nunca ausentes del registry — SCN-9 del spec).
+
+#### Uso en estrategias YAML
+
+```yaml
+# Sin 'timeframe:' — no tiene sufijo _{tf}
+required_conditions:
+  - indicator: "passive_wall_zscore_bid"
+    condition: ">="
+    value: 3.0
+
+optional_conditions:
+  - indicator: "passive_wall_persistence_bid_h"
+    condition: ">="
+    value: 1.0
+    weight: 1
+```
+
+#### Diferencia con WallDetector
+
+| Aspecto | WallDetector | PassiveLevelTracker |
+|---------|-------------|---------------------|
+| Objetivo | Detectar qty anómala instantánea | Detectar muros persistentes y confirmados |
+| Umbral | Absoluto (5 BTC) + sigma estático | Z-score MAD dinámico por ventana |
+| Anti-spoofing | No (reporta inmediato) | Sí (30s de persistencia continua) |
+| Preset | Sin ventana (todo el libro) | 3 ventanas: ±2.5% / ±5% / ±10% |
+| Backtesting | Disponible (Módulo 3.2 full) | No (live only) |
+| Indicadores en YAML | `bid_wall_count`, `nearest_bid_wall` | `passive_wall_zscore_bid`, etc. |
+
+Son complementarios: `WallDetector` responde rápido a cualquier wall; `PassiveLevelTracker`
+confirma muros longevos dentro de una ventana de precio operativa.
+
+#### Restauración SQLite al arranque
+
+Al iniciar el backend, el tracker consulta `depth_history.db` (14 días, grid 30s) para
+reconstruir `first_seen` de muros que ya estaban activos antes del restart. La query usa
+`idx_snapshots_timestamp` e `idx_levels_snapshot`. Mínimo 5 apariciones para reconstruir
+(evita inflar `first_seen` con apariciones efímeras).
+
+#### Arquitectura de integración
+
+```
+BookTracker (CORE)
+    │
+    ├──→ WallDetector.on_book_changes()       (existente)
+    └──→ PassiveLevelTracker.on_book_changes() (nuevo)
+              │
+              └──→ DepthModule._publish_indicators()
+                        │
+                        └──→ IndicatorRegistry.set("passive_wall_*")
+```
+
+No hereda `BaseIndicatorModule` — sigue el patrón de `WallDetector` (sub-componente del módulo Depth).
+
+---
+
+### 4.4 SpoofingDetector — Detección de Spoofing
 
 #### Concepto
 
@@ -3960,7 +4084,7 @@ spoofing_zones = [70580, 70490]
 
 **Interpretación:** Alguien colocó un wall ask de 15 BTC en $70,580 y lo canceló 1 minuto después ejecutando solo 0.2 BTC (2%). El 98% de la orden era fake. Esto es **spoofing bajista** porque creó ilusión de resistencia para mover el precio hacia abajo.
 
-### 4.4 StackingDetector — Acumulación de Órdenes
+### 4.5 StackingDetector — Acumulación de Órdenes
 
 #### Concepto
 
@@ -4057,7 +4181,7 @@ refreshing_active = True
 
 **Interpretación:** Hay **acumulación institucional masiva** en los bids con 21.7 BTC de stacking en 5 minutos. Hay refreshing en $70,490 después de que alguien compró en $70,500, indicando intención de mantener el nivel. **Sat on Bid** activo confirma que hay un comprador institucional grande protegiendo soporte cerca del precio.
 
-### 4.5 PullingDetector — Retiro de Liquidity
+### 4.6 PullingDetector — Retiro de Liquidity
 
 #### Concepto
 
@@ -4125,7 +4249,7 @@ pulling_zones = {
 
 **Interpretación:** Hay **pulling balanceado** en ambos lados del libro, indicando que alguien está retirando órdenes tanto de bids como de asks. Esto típicamente precede un **range compression** antes de un movimiento direccional fuerte. El hecho de que el pulling sea parejo sugiere indecisión.
 
-### 4.6 LTHTClassifier — Clasificación Temporal de Walls
+### 4.7 LTHTClassifier — Clasificación Temporal de Walls
 
 #### Concepto
 
@@ -4209,7 +4333,7 @@ channeling_range = 200
 
 **Interpretación:** Hay un **canal** de $70,400 a $70,600 formado por walls LTHT en ambos lados. Esto indica acumulación institucional en ambos extremos del rango. El canal de $200 de rango con 23-27 minutos de persistencia es un patrón de consolidación que frecuentemente precede un breakout.
 
-### 4.7 LayeringDetector — Detección de Layering
+### 4.8 LayeringDetector — Detección de Layering
 
 #### Concepto
 
@@ -4239,7 +4363,7 @@ Layering Dinámico:
 | `layering_dynamic_direction` | "DRIVING_UP"/"DRIVING_DOWN" |
 | `layering_signal` | "BULLISH"/"BEARISH"/"NONE" |
 
-### 4.8 ExhaustionDetector — Zonas de Baja Liquidity
+### 4.9 ExhaustionDetector — Zonas de Baja Liquidity
 
 #### Concepto
 
@@ -4320,7 +4444,7 @@ Nearest exhaustion below: $70,490 (-$30 del precio)
 
 **Interpretación:** Hay **exhaustion en ambos lados** del libro. Una zona de 4 niveles con menos del 20% de la liquidity promedio existe $20 arriba y $30 abajo del precio. Esto típicamente precede un **volatility squeeze** — cuando el precio está atrapado entre dos zonas de baja liquidez, cualquier ruptura tende a ser rápida y decisive.
 
-### 4.9 PassiveAbsorptionDetector — Absorción Pasiva
+### 4.10 PassiveAbsorptionDetector — Absorción Pasiva
 
 #### Concepto
 
@@ -4401,7 +4525,7 @@ passive_absorption_direction = "BULLISH"
 
 **Interpretación:** Hay **Sat on Bid** en $70,490 con 8.6 BTC de volumen absorbido mientras el precio cayó solo $30 desde el nivel. Esto indica que un comprador institucional grande está absorbiendo toda la venta sin mover el precio significativamente — una señal extremely bullish.
 
-### 4.10 FlippingDetector — Cambio del Lado Dominante
+### 4.11 FlippingDetector — Cambio del Lado Dominante
 
 #### Concepto
 
@@ -4424,7 +4548,7 @@ Ask wall @ $70,600: 20.0 BTC (subió 33%)
 | `flipping_detected` | Booleano: flipping activo (<5 min) |
 | `flipping_direction` | "TO_BID"/"TO_ASK" |
 
-### 4.11 PayMovementDetector — Movimientos Rápidos
+### 4.12 PayMovementDetector — Movimientos Rápidos
 
 #### Concepto
 

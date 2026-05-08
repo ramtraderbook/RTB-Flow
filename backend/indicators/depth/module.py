@@ -21,6 +21,7 @@ from backend.indicators.depth.flipping import FlippingDetector
 from backend.indicators.depth.pay_movement import PayMovementDetector
 from backend.indicators.depth.absorption_passive import PassiveAbsorptionDetector
 from backend.indicators.depth.wall_persistence import WallPersistenceAnalyzer
+from backend.indicators.depth.passive_level_tracker import PassiveLevelTracker
 
 
 class DepthModule(BaseIndicatorModule):
@@ -31,6 +32,7 @@ class DepthModule(BaseIndicatorModule):
         self.registry = registry
         self.rest_client = rest_client
         self._alert_callback: Callable | None = None
+        self._passive_levels_callback: Callable | None = None
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
         self._current_price: float = 0.0
         self._last_indicator_update: float = 0.0
@@ -63,6 +65,9 @@ class DepthModule(BaseIndicatorModule):
         self.wall_persistence: WallPersistenceAnalyzer | None = None
         self._persistence_task: asyncio.Task | None = None
 
+        # Tracker de niveles pasivos (z-score MAD, anti-spoofing, top-10)
+        self.passive_levels = PassiveLevelTracker(preset="MEDIUM")
+
         # Registrar listeners en BookTracker
         self.book_tracker.register_listener(self._on_book_changes)
 
@@ -70,7 +75,7 @@ class DepthModule(BaseIndicatorModule):
         _TIMING_CALCS_32 = [
             "dom", "ob_depth", "heatmap", "pulling", "stacking",
             "walls", "layering", "pay_movement", "absorption_passive",
-            "exhaustion", "ltht", "spoofing", "flipping",
+            "exhaustion", "ltht", "spoofing", "flipping", "passive_levels",
         ]
         self._m32_sum_ms: dict[str, float] = {k: 0.0 for k in _TIMING_CALCS_32}
         self._m32_cycles: int = 0
@@ -98,6 +103,10 @@ class DepthModule(BaseIndicatorModule):
     def set_alert_callback(self, callback: Callable) -> None:
         self._alert_callback = callback
 
+    def set_passive_levels_callback(self, callback: Callable) -> None:
+        """Registra callback para broadcast WS de passive_levels_update."""
+        self._passive_levels_callback = callback
+
     def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Registra el loop principal para emitir alertas desde threads."""
         self._runtime_loop = loop
@@ -111,10 +120,20 @@ class DepthModule(BaseIndicatorModule):
             )
             self.logger.info("WallPersistenceAnalyzer activado en DepthModule")
 
-    async def initialize(self) -> None:
-        """Inicialización del módulo."""
+    async def initialize(self, db_path: str = "data/depth_history.db") -> None:
+        """Inicialización del módulo.
+
+        Args:
+            db_path: Ruta a la DB SQLite del DepthRecorder. Se usa para restaurar
+                     first_seen histórico en PassiveLevelTracker al arranque.
+        """
         self.logger.info("DepthModule inicializado")
         asyncio.create_task(self._periodic_ob_depth_refresh(), name="ob-depth-rest")
+        # Restaurar first_seen histórico en background (no bloquea init — NFR-4)
+        asyncio.create_task(
+            self.passive_levels.restore_from_sqlite(db_path),
+            name="passive-levels-sqlite-restore",
+        )
 
     async def initialize_for_backtest(self) -> None:
         """Inicialización para backtesting (sin REST polling ni tareas periódicas)."""
@@ -133,6 +152,7 @@ class DepthModule(BaseIndicatorModule):
             self._current_price = price
             self.pulling.set_price(price)
             self.stacking.set_price(price)
+            self.passive_levels.set_price(price)
 
     async def process_depth(self, depth: dict) -> None:
         """Procesa snapshot del orderbook."""
@@ -163,6 +183,9 @@ class DepthModule(BaseIndicatorModule):
         self.ltht.update(wall_bids, wall_asks, changes)
         self.spoofing.update(wall_bids, wall_asks, mid_price, changes)
         self.flipping.update(wall_bids, wall_asks, mid_price)
+
+        # Tracker de niveles pasivos — sigue mismo patrón que WallDetector
+        self.passive_levels.on_book_changes(changes, bids, asks)
 
         # Emitir indicadores cada 500ms
         now = time.monotonic()
@@ -228,6 +251,33 @@ class DepthModule(BaseIndicatorModule):
             self._set(k, v)
         _t13 = time.perf_counter()
 
+        # Niveles pasivos (PassiveLevelTracker) — sin sufijo TF, siempre live
+        for k, v in self.passive_levels.get_indicators().items():
+            self._set(k, v)
+        # Broadcast WS de passive_levels_update (throttle 1Hz via coalescing en ws_server)
+        if self._passive_levels_callback is not None:
+            top = self.passive_levels.get_top_levels(n=10)
+            payload = {
+                "ts": time.time(),
+                "current_price": self._current_price,
+                "preset": self.passive_levels._preset,
+                "bucket_size": self.passive_levels._bucket_size,
+                "window_pct": self.passive_levels._window_pct,
+                "min_persistence_seconds": 30,
+                "bids": top["bids"],
+                "asks": top["asks"],
+            }
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._passive_levels_callback(payload),
+                )
+            except RuntimeError:
+                if self._runtime_loop and not self._runtime_loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        self._passive_levels_callback(payload), self._runtime_loop
+                    )
+        _t14 = time.perf_counter()
+
         # ── [MODULE32-TIMING] accumulate ───────────────────────────────────
         self._m32_sum_ms["dom"]                += (_t1  - _t0 ) * _ms
         self._m32_sum_ms["ob_depth"]           += (_t2  - _t1 ) * _ms
@@ -242,6 +292,7 @@ class DepthModule(BaseIndicatorModule):
         self._m32_sum_ms["absorption_passive"] += (_t11 - _t10) * _ms
         self._m32_sum_ms["exhaustion"]         += (_t12 - _t11) * _ms
         self._m32_sum_ms["heatmap"]            += (_t13 - _t12) * _ms
+        self._m32_sum_ms["passive_levels"]     += (_t14 - _t13) * _ms
         self._m32_cycles += 1
         if self._m32_cycles % self._M32_LOG_INTERVAL == 0:
             self._log_m32_timing()

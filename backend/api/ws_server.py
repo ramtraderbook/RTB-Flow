@@ -158,6 +158,7 @@ class ConnectionManager:
             "data_health_alert",
             "generator_progress",
             "backtest_progress",
+            "passive_levels_update",  # throttle 1Hz, coalescing = último snapshot
         }
         self._pending_coalesced: dict[str, dict] = {}
         self._coalesced_tasks: dict[str, asyncio.Task] = {}
@@ -576,6 +577,21 @@ class ConnectionManager:
     def send_backtest_progress(self, data: dict) -> None:
         """Envía progreso del backtester al frontend."""
         self.broadcast_fire_and_forget({"type": "backtest_progress", "data": data})
+
+    def send_passive_levels_update(self, data: dict) -> None:
+        """Envía snapshot de niveles pasivos al frontend (throttled 1Hz via coalescing).
+
+        Schema del payload `data`:
+            ts (float): timestamp servidor epoch s
+            current_price (float): precio mid actual
+            preset (str): TIGHT | MEDIUM | WIDE
+            bucket_size (float): tamaño de bucket en USD
+            window_pct (float): % de ventana por lado
+            min_persistence_seconds (int): filtro anti-spoofing
+            bids (list): top-10 BID walls ordenados por z-score desc
+            asks (list): top-10 ASK walls ordenados por z-score desc
+        """
+        self.broadcast_fire_and_forget({"type": "passive_levels_update", "data": data})
 
     async def handle_client(self, websocket: WebSocket) -> None:
         """Maneja el ciclo de vida completo de un cliente WebSocket."""

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import useStore from './useStore'
 import useBacktestStore from './useBacktestStore'
+import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 
 /* eslint-disable react-hooks/exhaustive-deps */
 
@@ -383,6 +384,7 @@ export default function useWebSocket() {
         console.log('[WS] Conectado a', wsUrl)
         clearConnectTimeout()
         useStore.getState().setConnected(true)
+        usePassiveLevelsStore.getState().markStale(false)
         clearReconnectTimer()
 
         const sendHeartbeat = () => {
@@ -409,6 +411,7 @@ export default function useWebSocket() {
         flushIndicatorBuffer()
         invalidateCurrentSocket()
         useStore.getState().setConnected(false)
+        usePassiveLevelsStore.getState().markStale(true)
 
         if (shouldReconnectRef.current) {
           scheduleReconnect('close')
@@ -516,6 +519,11 @@ export default function useWebSocket() {
 
           case 'llm_activity':
             s.updateLLMActivity(data)
+            break
+
+          case 'passive_levels_update':
+            s.touchMarketData()
+            usePassiveLevelsStore.getState().applyPassiveLevelsUpdate(data)
             break
 
           case 'backtest_progress':

@@ -13,6 +13,7 @@ import NetPositionTable from '../components/NetPositionTable'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
 import FootprintLiveTable from '../components/FootprintLiveTable'
+import PassiveLevelsTable from '../components/PassiveLevelsTable'
 import DeltaEnhancedTable from '../components/DeltaEnhancedTable'
 import CVDTable from '../components/CVDTable'
 import ImbalanceTable from '../components/ImbalanceTable'
@@ -105,9 +106,21 @@ export default function TradingPage() {
             </div>
           </div>
 
-          {/* Columna 3 — Footprint Live */}
-          <div id="panel-footprint-live" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', minWidth: '320px' }}>
-            <FootprintLiveTable />
+          {/* Columna 3 — Footprint Live (60%) + Passive Levels (40%) */}
+          <div id="col-3-stack" className="fixed-dashboard-column" style={{
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            gap: '8px',
+            overflow: 'hidden',
+            minWidth: '320px',
+          }}>
+            <div id="panel-footprint-live" style={{ flex: '1 1 60%', minHeight: '240px', overflow: 'hidden' }}>
+              <FootprintLiveTable />
+            </div>
+            <div id="panel-passive-levels" style={{ flex: '1 1 40%', minHeight: '220px', overflow: 'hidden' }}>
+              <PassiveLevelsTable />
+            </div>
           </div>
 
           {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}

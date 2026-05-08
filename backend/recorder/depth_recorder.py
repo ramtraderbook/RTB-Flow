@@ -305,6 +305,78 @@ class DepthRecorder:
 
         return aggregated, total_snapshots
 
+    async def query_passive_levels_history(
+        self,
+        bucket_size: float,
+        win_low: float,
+        win_high: float,
+        lookback_days: int = 14,
+        min_qty: float = 1.0,
+        min_appearances: int = 5,
+    ) -> list[dict]:
+        """Reconstruye first_seen por bucket para restauración al arranque.
+
+        Consulta los últimos `lookback_days` días de snapshots y agrupa niveles
+        por bucket (MEDIUM=250, TIGHT=100, WIDE=500) dentro de la ventana de precio.
+
+        Args:
+            bucket_size: Tamaño del bucket en USD (100, 250 o 500).
+            win_low: Precio mínimo de la ventana.
+            win_high: Precio máximo de la ventana.
+            lookback_days: Días hacia atrás a consultar (default 14).
+            min_qty: Cantidad mínima para considerar un nivel relevante.
+            min_appearances: Apariciones mínimas para incluir el bucket (anti-efímero).
+
+        Returns:
+            Lista de dicts con: side, bucket_price, first_seen_s (epoch s).
+            Máximo 200 filas (LIMIT del query).
+        """
+        from datetime import datetime, timedelta
+        cutoff_ts = int(
+            (datetime.utcnow() - timedelta(days=lookback_days)).timestamp()
+        )
+
+        results: list[dict] = []
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                # Índice idx_levels_snapshot y idx_snapshots_timestamp aceleran JOIN
+                query = """
+                    SELECT
+                        ROUND(dl.price_level / :bucket) * :bucket AS bucket_price,
+                        CASE WHEN dl.bid_qty >= dl.ask_qty THEN 'bid' ELSE 'ask' END AS side,
+                        MIN(s.timestamp) AS first_seen_ts,
+                        MAX(s.timestamp) AS last_seen_ts,
+                        COUNT(*) AS appearances
+                    FROM depth_snapshots s
+                    JOIN depth_levels dl ON dl.snapshot_id = s.id
+                    WHERE s.timestamp >= :cutoff
+                      AND dl.price_level BETWEEN :win_low AND :win_high
+                      AND (dl.bid_qty >= :min_qty OR dl.ask_qty >= :min_qty)
+                    GROUP BY bucket_price, side
+                    HAVING appearances >= :min_appearances
+                    ORDER BY first_seen_ts ASC
+                    LIMIT 200
+                """
+                params = {
+                    "bucket": bucket_size,
+                    "cutoff": cutoff_ts,
+                    "win_low": win_low,
+                    "win_high": win_high,
+                    "min_qty": min_qty,
+                    "min_appearances": min_appearances,
+                }
+                async with db.execute(query, params) as cursor:
+                    async for row in cursor:
+                        results.append({
+                            "side": row["side"],
+                            "bucket_price": float(row["bucket_price"]),
+                            "first_seen_s": float(row["first_seen_ts"]),  # epoch s
+                        })
+        except Exception as exc:
+            logger.warning("query_passive_levels_history error: %s", exc)
+        return results
+
     async def get_stats(self) -> dict:
         """Estadísticas del recorder para monitoreo."""
         oldest = None

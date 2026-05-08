@@ -1198,6 +1198,53 @@ async def get_persistent_walls(
     return await analyzer.analyze(hours_back=hours, current_price=price, price_range_pct=range_pct)
 
 
+@router.get("/dom/passive-levels")
+async def get_passive_levels(
+    preset: str = Query(default="MEDIUM", description="Preset del tracker: TIGHT | MEDIUM | WIDE"),
+) -> dict:
+    """Snapshot actual de niveles pasivos del orderbook (para carga inicial del frontend).
+
+    Devuelve los top-10 BID y ASK walls filtrados por z-score >= 2.0
+    y persistencia >= 30 segundos.
+
+    Args:
+        preset: Preset a aplicar antes de devolver el snapshot. Default MEDIUM.
+
+    Returns:
+        Snapshot con bids, asks, preset activo, precio actual y metadatos.
+    """
+    if not _app_state or not _app_state.indicator_registry:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    depth_module = _app_state.indicator_registry.get_module("depth")
+    if not depth_module or not hasattr(depth_module, "passive_levels"):
+        raise HTTPException(status_code=503, detail="PassiveLevelTracker no disponible")
+
+    tracker = depth_module.passive_levels
+
+    # Cambiar preset si difiere del actual (en runtime, seguro)
+    valid_presets = ("TIGHT", "MEDIUM", "WIDE")
+    if preset.upper() not in valid_presets:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Preset inválido: {preset!r}. Válidos: {list(valid_presets)}",
+        )
+    if preset.upper() != tracker._preset:
+        tracker.set_preset(preset.upper())
+
+    top = tracker.get_top_levels(n=10)
+    return {
+        "ts": time.time(),
+        "current_price": depth_module._current_price,
+        "preset": tracker._preset,
+        "bucket_size": tracker._bucket_size,
+        "window_pct": tracker._window_pct,
+        "min_persistence_seconds": 30,
+        "bids": top["bids"],
+        "asks": top["asks"],
+    }
+
+
 @router.get("/depth/wall-history")
 async def get_wall_history(
     price: float = Query(..., description="Precio del nivel a consultar"),
