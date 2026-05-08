@@ -95,11 +95,20 @@ eliminaría muros longevos importantes. Ver ADR para la justificación.
 
 ## Los 3 presets
 
-| Preset  | Bucket | Ventana (cada lado) | Default |
-|---------|--------|----------------------|---------|
-| TIGHT   | $100   | ±2,5% del mid-price  | No      |
-| MEDIUM  | $250   | ±5% del mid-price    | Sí      |
-| WIDE    | $500   | ±10% del mid-price   | No      |
+| Preset  | Bucket | Ventana (cada lado) | Default | Para qué |
+|---------|--------|----------------------|---------|----------|
+| TIGHT   | $50    | ±0,5% del mid-price  | No      | Micro-walls cerca del precio (alta resolución) |
+| MEDIUM  | $100   | ±1,5% del mid-price  | Sí      | Walls típicos intradía |
+| WIDE    | $250   | ±5% del mid-price    | No      | Zonas de liquidez profundas (walls institucionales) |
+
+> **v3 — Erratum (calibración real basada en diagnóstico de Binance):** los presets
+> originales (±2,5%/±5%/±10%) eran funcionalmente idénticos en cobertura porque
+> `@depth@100ms` solo provee acumulación profunda hasta ~3-5% en sesiones largas.
+> El esquema actual ($50/$100/$250 con ventanas distintas) hace que cada preset
+> muestre datos visualmente distintos: TIGHT zoom fino cerca del precio, WIDE
+> captura walls institucionales más alejados. Además `TRACKED_MAX_ABSENCE_S` se
+> redujo de 300s (5 min) a 90s (Opción B) — walls qty=0 se eliminan más rápido
+> sin perder anti-flicker para micro-cancelaciones.
 
 La preferencia se persiste en `localStorage` bajo la clave `rtbflow_passive_levels_preset`.
 Al cambiar preset, se hace fetch REST inmediato al backend y re-render de la tabla.
@@ -177,8 +186,8 @@ El frontend usa este comportamiento intencionalmente para sincronizar al cambiar
 ```json
 {
   "preset": "MEDIUM",
-  "bucket_size": 250,
-  "window_pct": 5.0,
+  "bucket_size": 100,
+  "window_pct": 1.5,
   "min_persistence_seconds": 30,
   "current_price": 96500.0,
   "bids": [
@@ -208,8 +217,8 @@ Emitido a 1Hz (throttle via coalescing en `ws_server.py`).
     "ts": 1746651234567,
     "current_price": 96500.0,
     "preset": "MEDIUM",
-    "bucket_size": 250,
-    "window_pct": 5.0,
+    "bucket_size": 100,
+    "window_pct": 1.5,
     "min_persistence_seconds": 30,
     "bids": [
       {
@@ -347,8 +356,8 @@ Para validar el feature completo en entorno real con backend live:
      TIGHT / MEDIUM / WIDE.
 
 3. **Cambiar preset:**
-   - Hacer clic en TIGHT → tabla debe refrescar con ventana ±2,5% y buckets de $100.
-   - Hacer clic en WIDE → ventana ±10% y buckets de $500.
+   - Hacer clic en TIGHT → tabla debe refrescar con ventana ±0,5% y buckets de $50.
+   - Hacer clic en WIDE → ventana ±5% y buckets de $250.
    - Verificar que `localStorage['rtbflow_passive_levels_preset']` cambia en DevTools.
 
 4. **WS stale (WS desconectado):**

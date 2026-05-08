@@ -16,9 +16,9 @@ const TREND_FLAT   = '#94a3b8'   // = gris
 const TREND_DOWN   = '#f97316'   // ↓ naranja
 
 const PRESET_CONFIG = {
-  TIGHT:  { label: 'TIGHT',  desc: '±2,5%' },
-  MEDIUM: { label: 'MEDIUM', desc: '±5%'   },
-  WIDE:   { label: 'WIDE',   desc: '±10%'  },
+  TIGHT:  { label: 'TIGHT',  desc: '$50 / ±0,5% — micro-walls cerca del precio'        },
+  MEDIUM: { label: 'MEDIUM', desc: '$100 / ±1,5% — walls típicos intradía'             },
+  WIDE:   { label: 'WIDE',   desc: '$250 / ±5% — zonas de liquidez profundas'          },
 }
 
 const PRESETS = ['TIGHT', 'MEDIUM', 'WIDE']

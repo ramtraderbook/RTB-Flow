@@ -11,7 +11,7 @@ Tracked Walls (v2):
   Un wall "TRACKED" es un bucket que alguna vez cumplió z >= Z_THRESHOLD durante
   MIN_PERSISTENCE_S segundos. Una vez TRACKED, persiste aunque su z-score baje
   momentáneamente, hasta que:
-    - qty=0 por más de TRACKED_MAX_ABSENCE_S (5 min) → drop
+    - qty=0 por más de TRACKED_MAX_ABSENCE_S (90 s) → drop
     - qty < 20% del peak por más de TRACKED_MAX_REDUCED_S (3 min) → drop
 
 Bandas de color (para frontend PR3):
@@ -32,9 +32,9 @@ from typing import Optional
 # ── Constantes ─────────────────────────────────────────────────────────────────
 
 PRESETS: dict[str, tuple[float, float]] = {
-    "TIGHT":  (100.0,  2.5),
-    "MEDIUM": (250.0,  5.0),
-    "WIDE":   (500.0, 10.0),
+    "TIGHT":  ( 50.0, 0.5),  # micro-walls cerca del precio (alta resolución)
+    "MEDIUM": (100.0, 1.5),  # walls típicos intradía
+    "WIDE":   (250.0, 5.0),  # zonas de liquidez profundas (walls institucionales)
 }
 
 Z_THRESHOLD = 2.0          # z mínimo para ser candidato
@@ -46,7 +46,7 @@ MAX_BUCKETS_PER_SIDE = 200 # deque cap — evicción por z mínimo
 
 # ── Constantes Tracked Walls ───────────────────────────────────────────────────
 
-TRACKED_MAX_ABSENCE_S = 300.0      # qty=0 por más de 5 min → drop
+TRACKED_MAX_ABSENCE_S = 90.0       # qty=0 por más de 90s → drop (Opción B)
 TRACKED_MIN_PCT_OF_PEAK = 0.20     # qty < 20% del peak → entra a "reducido"
 TRACKED_MAX_REDUCED_S = 180.0      # 3 min reducido por debajo del 20% → drop
 
@@ -133,6 +133,7 @@ class PassiveLevelTracker:
         self._update_buckets(bids, asks, now)
         self._compute_zscores()
         self._update_tracking_state(now)
+        self._enforce_cap()
         self._clean_stale(now)
         self._update_indicators(now)
 
@@ -340,11 +341,23 @@ class PassiveLevelTracker:
                     prev_qty=qty,
                 )
 
-        # Aplicar cap evicción: si supera MAX_BUCKETS, eliminar los de z mínimo
-        if len(buckets) > MAX_BUCKETS_PER_SIDE:
-            sorted_by_z = sorted(buckets.items(), key=lambda kv: kv[1].zscore)
-            excess = len(buckets) - MAX_BUCKETS_PER_SIDE
-            for bp, _ in sorted_by_z[:excess]:
+    def _enforce_cap(self) -> None:
+        """Aplica MAX_BUCKETS_PER_SIDE evictando los de z mínimo.
+
+        Se ejecuta DESPUÉS de _compute_zscores para que la evicción priorice
+        preservar walls importantes (z alto). Buckets TRACKED están protegidos
+        del cap — solo se evictan no-tracked.
+        """
+        for buckets in (self._bid_buckets, self._ask_buckets):
+            if len(buckets) <= MAX_BUCKETS_PER_SIDE:
+                continue
+            non_tracked = [(bp, b) for bp, b in buckets.items() if not b.tracked]
+            tracked_count = len(buckets) - len(non_tracked)
+            target_evict = len(buckets) - MAX_BUCKETS_PER_SIDE
+            if tracked_count >= MAX_BUCKETS_PER_SIDE:
+                continue  # Todos los slots los ocupan TRACKED — no evictar
+            sorted_non_tracked = sorted(non_tracked, key=lambda kv: kv[1].zscore)
+            for bp, _ in sorted_non_tracked[:target_evict]:
                 del buckets[bp]
 
     def _mark_removed(self, side: str, bp: float, now: float) -> None:

@@ -3920,11 +3920,11 @@ es estructuralmente real en mercados de futuros.
 
 #### Los 3 presets
 
-| Preset | Bucket | Ventana   | Default |
-|--------|--------|-----------|---------|
-| TIGHT  | $100   | ±2,5% mid | No      |
-| MEDIUM | $250   | ±5% mid   | Sí      |
-| WIDE   | $500   | ±10% mid  | No      |
+| Preset | Bucket | Ventana   | Default | Para qué                                            |
+|--------|--------|-----------|---------|-----------------------------------------------------|
+| TIGHT  | $50    | ±0,5% mid | No      | Micro-walls cerca del precio (alta resolución)      |
+| MEDIUM | $100   | ±1,5% mid | Sí      | Walls típicos intradía                              |
+| WIDE   | $250   | ±5% mid   | No      | Zonas de liquidez profundas (walls institucionales) |
 
 El usuario elige el preset desde la UI; se persiste en localStorage y cambia en runtime sin restart.
 
@@ -3942,7 +3942,7 @@ El usuario elige el preset desde la UI; se persiste en localStorage y cambia en 
 
 | Condición | Umbral |
 |-----------|--------|
-| `qty = 0` de forma continua | > 5 minutos (`TRACKED_MAX_ABSENCE_S = 300s`) |
+| `qty = 0` de forma continua | > 90 segundos (`TRACKED_MAX_ABSENCE_S = 90s`) — Opción B |
 | `qty < 20% del peak_qty` | > 3 minutos (`TRACKED_MAX_REDUCED_S = 180s`) |
 
 Si qty se recupera antes del timeout, el contador se resetea y el wall permanece.
@@ -3988,7 +3988,7 @@ optional_conditions:
 | Objetivo | Detectar qty anómala instantánea | Detectar muros persistentes y confirmados |
 | Umbral | Absoluto (5 BTC) + sigma estático | Z-score MAD dinámico por ventana |
 | Anti-spoofing | No (reporta inmediato) | Sí (30s de persistencia continua) |
-| Preset | Sin ventana (todo el libro) | 3 ventanas: ±2.5% / ±5% / ±10% |
+| Preset | Sin ventana (todo el libro) | 3 ventanas: ±0,5% / ±1,5% / ±5% |
 | Backtesting | Disponible (Módulo 3.2 full) | No (live only) |
 | Indicadores en YAML | `bid_wall_count`, `nearest_bid_wall` | `passive_wall_zscore_bid`, etc. |
 

@@ -60,23 +60,23 @@ class TestBucketing:
         assert 100_000.0 in t._bid_buckets
         assert abs(t._bid_buckets[100_000.0].qty - 8.0) < 0.01
 
-    def test_tight_bucket_size_100(self):
-        """TIGHT usa bucket_size=100."""
+    def test_tight_bucket_size_50(self):
+        """TIGHT usa bucket_size=50, window=±0,5% (micro-walls cerca del precio)."""
         t = make_tracker("TIGHT", price=100_000.0)
-        assert t._bucket_size == 100.0
-        assert t._window_pct == 2.5
+        assert t._bucket_size == 50.0
+        assert t._window_pct == 0.5
 
-    def test_wide_bucket_size_500(self):
-        """WIDE usa bucket_size=500."""
+    def test_wide_bucket_size_250(self):
+        """WIDE usa bucket_size=250, window=±5% (zonas de liquidez profundas)."""
         t = make_tracker("WIDE", price=100_000.0)
-        assert t._bucket_size == 500.0
-        assert t._window_pct == 10.0
-
-    def test_medium_preset_defaults(self):
-        """MEDIUM es el default: bucket=250, window=5%."""
-        t = make_tracker("MEDIUM", price=100_000.0)
         assert t._bucket_size == 250.0
         assert t._window_pct == 5.0
+
+    def test_medium_preset_defaults(self):
+        """MEDIUM es el default: bucket=100, window=±1,5% (walls típicos intradía)."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        assert t._bucket_size == 100.0
+        assert t._window_pct == 1.5
 
     def test_levels_outside_window_excluded(self):
         """Niveles fuera de la ventana ±5% no crean buckets."""
@@ -888,13 +888,15 @@ class TestMemoryBound:
 
     def test_cap_preserves_high_z_buckets(self):
         """Después del cap, los buckets con z alto deben haberse preservado."""
-        t = make_tracker("WIDE", price=100_000.0)
+        # Usamos price=$2M con WIDE (±5% = $100k window, bucket=$250) para que
+        # quepan >200 buckets distintos y se dispare el cap MAX_BUCKETS_PER_SIDE.
+        t = make_tracker("WIDE", price=2_000_000.0)
 
         # 210 buckets: los primeros 5 con qty=100 (z muy alto), el resto con qty=1
         bids = {}
         high_z_prices = []
         for i in range(210):
-            price = 91_000.0 + i * 450.0
+            price = 1_950_000.0 + i * 475.0  # spacing >$250 garantiza buckets distintos
             if i < 5:
                 bids[price] = 100.0
                 high_z_prices.append(price)

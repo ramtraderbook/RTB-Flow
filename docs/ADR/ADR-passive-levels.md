@@ -207,7 +207,7 @@ elegible (visible en la tabla y computado en indicadores) aunque su z-score caig
 momentáneamente por debajo del umbral.
 
 El estado TRACKED se pierde solo bajo condiciones de desgaste sostenido:
-- `qty = 0` por más de `TRACKED_MAX_ABSENCE_S = 300s` (5 minutos)
+- `qty = 0` por más de `TRACKED_MAX_ABSENCE_S = 90s` (Opción B — antes 300s)
 - `qty < 20% del peak_qty` por más de `TRACKED_MAX_REDUCED_S = 180s` (3 minutos)
 
 ### Alternativas descartadas
@@ -239,8 +239,63 @@ nivel. Se mantiene `max_qty` como alias retrocompatible de `peak_qty`.
 - `trend` (+1/0/-1) permite ver si el muro está siendo reforzado o consumido.
 
 **Negativas:**
-- Un wall puede permanecer en tabla hasta 5 minutos después de ser consumido totalmente
+- Un wall puede permanecer en tabla hasta 90 segundos después de ser consumido totalmente
   (si qty va a 0 exactamente). Aceptable — es tiempo máximo, en la práctica la ejecución
   o cancelación es visible mucho antes via pct_remaining.
 - `peak_qty` solo crece — si el tracker se reinicia, peak_qty empieza desde la qty actual
   (no desde el máximo histórico real). Sin persistencia SQLite del peak.
+
+---
+
+## Evolución v3 — Recalibración de presets basada en diagnóstico empírico
+
+### Contexto
+
+Tras la v2 (Tracked Walls), el usuario observó que los 3 presets (TIGHT/MEDIUM/WIDE)
+mostraban exactamente los mismos walls, sin variación funcional. Investigamos:
+
+1. **REST snapshot** `GET /fapi/v1/depth?symbol=BTCUSDT&limit=1000`: en la
+   diagnóstico real (precio mid $79.760), los 1.000 niveles entregados cubrieron
+   solo **±0,17%** del precio (de $79.624 a $79.889) — la liquidez de BTCUSDT
+   está extremadamente concentrada cerca del precio.
+2. **WS `@depth@100ms`**: el stream diferencial acumula niveles más profundos
+   con el tiempo. Tras varias horas de operación, el book interno cubre rangos
+   de ±3-5% (visible en el panel DOM, donde se ven walls reales a $81.500,
+   $82.000, $77.500 cuando el precio está en $79.500-$80.000).
+
+Los presets v2 (±2,5% / ±5% / ±10%) eran todos idénticos en cobertura útil
+porque el book real raramente excede ±5%.
+
+### Decisión
+
+Reconfigurar los presets para que cada uno represente un **trade-off diferente
+de granularidad vs. ámbito**:
+
+| Preset  | Bucket | Ventana | Para qué                                          |
+|---------|--------|---------|---------------------------------------------------|
+| TIGHT   | $50    | ±0,5%   | Micro-walls cerca del precio (alta resolución)    |
+| MEDIUM  | $100   | ±1,5%   | Walls típicos intradía (default)                  |
+| WIDE    | $250   | ±5%     | Zonas de liquidez profundas (walls institucionales) |
+
+Esto da diferenciación visual real: TIGHT zoomea cerca del precio con alta
+granularidad; WIDE captura walls a varios % del precio agrupados en zonas.
+
+### Bug colateral arreglado
+
+Durante el cambio se detectó que `_enforce_cap()` (que limita a `MAX_BUCKETS_PER_SIDE = 200`)
+se ejecutaba **antes** de `_compute_zscores()`, por lo que la evicción "por z mínimo"
+ordenaba con z=0 en todos los buckets — efectivamente FIFO, no by-z. El cap se movió
+a ejecutarse **después** de `_compute_zscores`, y ahora también protege explícitamente
+los buckets TRACKED del cap.
+
+### Consecuencias
+
+**Positivas:**
+- Cada preset muestra datos visualmente distintos.
+- WIDE ahora captura walls institucionales lejos del precio (ej: walls a +3% / -2,5%).
+- El cap fix preserva walls importantes en escenarios de alta densidad de buckets.
+
+**Negativas:**
+- Tras restart, los presets que cambien tienen que reconstruir el book interno —
+  los walls profundos solo aparecen tras minutos de acumulación vía WS diff.
+
