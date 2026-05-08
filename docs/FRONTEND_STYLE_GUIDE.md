@@ -364,3 +364,16 @@ El `TradingPage` mantiene siempre la arquitectura de 5 columnas y resuelve la re
 4. **Overflow por panel:** los wrappers `.indicator-panel-shell` usan `overflow-x: auto` como fallback para tablas anchas, evitando cortes visuales cuando un panel individual necesita más ancho.
 
 **Regla crítica:** no usar `width: max-content` en la grilla principal del dashboard. Esa configuración genera expansión artificial del grid e inconsistencias con las container queries de la columna 5.
+
+---
+
+## 14. Paneles compactos de contexto operativo
+
+Cuando un panel combine métricas por timeframe con métricas globales, separar explícitamente ambos alcances:
+
+- Las métricas por timeframe deben usar columnas por TF y colores de rol (`TF_ROLE_COLORS`).
+- Las métricas globales deben ir en una sección propia, sin columnas 1H/4H/1D.
+- Los pares comparables deben quedar en la misma fila o columna para reducir carga cognitiva: `OB 5%` junto a `OB 10%`, `Net Long` junto a `Net Short`.
+- En resúmenes compactos de orderbook, mostrar solo el ratio cuando el espacio es limitado; usar verde si domina BID (`ratio > 1`) y rojo si domina ASK (`ratio < 1`).
+
+Ejemplo actual: `ORDER FLOW SNAPSHOT` (`frontend/src/components/FootprintLiveTable.jsx`) resume footprint/order flow por TF y contexto global sin mezclar alcances.
