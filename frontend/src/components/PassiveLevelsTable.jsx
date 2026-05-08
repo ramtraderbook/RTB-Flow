@@ -271,14 +271,14 @@ const TOOLTIP_Z = (
       📈 Z-SCORE &amp; TREND
     </div>
     <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
-      Significancia estadística (MAD) + dirección del qty (5% threshold)
+      Significancia por banda de distancia + trend del qty (5% threshold)
     </div>
     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
       <tbody>
         {[
-          ['z >= 4σ', '#ef4444', 'Wall extremadamente anómalo'],
-          ['z 3–4σ',  '#f97316', 'Wall muy importante'],
-          ['z 2–3σ',  '#f59e0b', 'Wall importante (umbral mínimo Z_THRESHOLD)'],
+          ['z >= 4σ', '#ef4444', 'Wall extremadamente anómalo en su banda'],
+          ['z 3–4σ',  '#f97316', 'Wall muy importante en su banda'],
+          ['z 2–3σ',  '#f59e0b', 'Wall importante (umbral mínimo Z_THRESHOLD=2.0)'],
           ['↑ creciendo', '#22c55e', 'qty creciendo (>+5% vs anterior)'],
           ['= estable',   '#94a3b8', 'qty estable (±5%)'],
           ['↓ cayendo',   '#f97316', 'qty cayendo (>-5% vs anterior)'],
@@ -291,7 +291,7 @@ const TOOLTIP_Z = (
       </tbody>
     </table>
     <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
-      Z-score MAD robusto a outliers, computado sobre todos los buckets dentro de la ventana del preset.
+      Z-score MAD calculado <b>por banda de distancia al precio</b> (v5) — los walls compiten solo con sus pares de banda, no con la masa de market making cercana. TIGHT 1 banda, MEDIUM 2 [0,1%][1%,3%], WIDE 3 [0,1%][1%,3%][3%,10%]. Banda esparsa (&lt;2 buckets) → fallback a stats globales del lado.
     </div>
   </div>
 )
