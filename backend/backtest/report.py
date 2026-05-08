@@ -1,7 +1,7 @@
 import os
 import json
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -25,7 +25,7 @@ class ReportGenerator:
         """Genera reporte completo y guarda archivos. Retorna path del directorio."""
 
         # Crear directorio de resultados
-        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe_name = strategy_name.replace(" ", "_").lower()
         result_dir = os.path.join(
             self.config.output_dir,

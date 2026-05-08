@@ -1,7 +1,7 @@
 """Clasificador de Modo de Mercado."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from backend.signals.models import MarketMode
@@ -19,7 +19,7 @@ class MarketModeClassifier:
     def __init__(self, registry: "IndicatorRegistry") -> None:
         self.registry = registry
         self.current_mode = MarketMode.RANGE
-        self.mode_since: float = datetime.utcnow().timestamp() * 1000
+        self.mode_since: float = datetime.now(timezone.utc).timestamp() * 1000
         self._backtest_mode: bool = False
 
     async def classify(self) -> MarketMode:
@@ -62,7 +62,7 @@ class MarketModeClassifier:
             new_mode = self.current_mode
 
         if new_mode != self.current_mode:
-            self.mode_since = datetime.utcnow().timestamp() * 1000
+            self.mode_since = datetime.now(timezone.utc).timestamp() * 1000
             self.current_mode = new_mode
             _mode_log = logger.debug if self._backtest_mode else logger.info
             _mode_log("Modo de mercado cambiado a: %s", new_mode.value)

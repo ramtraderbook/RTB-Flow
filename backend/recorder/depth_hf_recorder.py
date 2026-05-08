@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import pandas as pd
@@ -178,7 +178,7 @@ class DepthHFRecorder:
         # Agrupar por fecha UTC
         by_date: dict[str, list[dict]] = defaultdict(list)
         for row in rows:
-            date_str = datetime.utcfromtimestamp(row["timestamp"] / 1000).strftime("%Y-%m-%d")
+            date_str = datetime.fromtimestamp(row["timestamp"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
             by_date[date_str].append(row)
 
         for date_str, date_rows in by_date.items():
@@ -213,7 +213,7 @@ class DepthHFRecorder:
         if self._running:
             return False
         self._running = True
-        self._recording_since = datetime.utcnow()
+        self._recording_since = datetime.now(timezone.utc)
         self._session_snapshots = 0
         logger.info(
             "DepthHFRecorder iniciado — 1 snapshot/s → %s",
@@ -242,7 +242,7 @@ class DepthHFRecorder:
         await self._flush_async()
         duration_min = 0.0
         if self._recording_since:
-            duration_min = (datetime.utcnow() - self._recording_since).total_seconds() / 60
+            duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
         info = self.get_data_info()
         summary = {
             "status": "stopped",
@@ -324,7 +324,7 @@ class DepthHFRecorder:
         """Estado completo: sesión actual + datos acumulados en disco."""
         duration_min = 0.0
         if self._running and self._recording_since:
-            duration_min = (datetime.utcnow() - self._recording_since).total_seconds() / 60
+            duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
 
         info = self.get_data_info()
         return {

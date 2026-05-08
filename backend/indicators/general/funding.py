@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 SAMPLE_INTERVAL_S = 1800   # 1 muestra cada 30 minutos
@@ -30,7 +30,7 @@ class FundingTracker:
         """Actualiza con datos del markPrice stream y retorna indicadores."""
         rate      = data.get("funding_rate", 0.0)
         next_time = data.get("next_funding_time", 0)
-        ts_ms     = data.get("timestamp", datetime.utcnow().timestamp() * 1000)
+        ts_ms     = data.get("timestamp", datetime.now(timezone.utc).timestamp() * 1000)
         ts_s      = ts_ms / 1000
 
         self._last_rate      = rate
@@ -51,7 +51,7 @@ class FundingTracker:
         )
 
         # ── Countdown próximo funding ───────────────────────────────────────
-        now_ms      = datetime.utcnow().timestamp() * 1000
+        now_ms      = datetime.now(timezone.utc).timestamp() * 1000
         countdown_s = max(0.0, (next_time - now_ms) / 1000) if next_time else 0.0
 
         # ── Tendencia (primera vs última entrada del historial) ─────────────

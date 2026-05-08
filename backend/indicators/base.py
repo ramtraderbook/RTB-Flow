@@ -6,7 +6,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from backend.utils.logger import get_logger
@@ -69,7 +69,7 @@ class BaseIndicatorModule(ABC):
             name=name,
             value=value,
             module=self.module_name,
-            timestamp=timestamp or datetime.utcnow().timestamp() * 1000,
+            timestamp=timestamp or datetime.now(timezone.utc).timestamp() * 1000,
             timeframe=timeframe,
             metadata=metadata or {},
         )

@@ -4,7 +4,7 @@ import logging
 import math
 from dataclasses import dataclass
 from collections import defaultdict, deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 from backend.config import TIMEFRAMES
 
@@ -102,7 +102,7 @@ class NakedVPOCTracker:
                     continue
                 if abs(vpoc["price"] - current_price) / vpoc["price"] <= tol:
                     vpoc["visited"] = True
-                    vpoc["visited_at"] = datetime.utcnow()
+                    vpoc["visited_at"] = datetime.now(timezone.utc)
                     newly_visited.append(vpoc.copy())
         return newly_visited
 
@@ -504,7 +504,7 @@ class FootprintCalculator:
                 timeframe=timeframe,
                 vpoc_price=vpoc_price,
                 vpoc_volume=vpoc_volume,
-                bar_close_time=datetime.utcnow(),
+                bar_close_time=datetime.now(timezone.utc),
             )
             self.naked_vpoc_tracker.increment_bars(timeframe)
 

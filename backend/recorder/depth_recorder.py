@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -159,7 +159,7 @@ class DepthRecorder:
         if not dom_levels or not current_price:
             return
 
-        timestamp = int(datetime.utcnow().timestamp())
+        timestamp = int(datetime.now(timezone.utc).timestamp())
 
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("PRAGMA journal_mode=WAL")
@@ -183,7 +183,7 @@ class DepthRecorder:
     async def _cleanup_old_records(self) -> None:
         """Elimina registros más antiguos que max_days."""
         cutoff = int(
-            (datetime.utcnow() - timedelta(days=self.max_days)).timestamp()
+            (datetime.now(timezone.utc) - timedelta(days=self.max_days)).timestamp()
         )
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("PRAGMA journal_mode=WAL")
@@ -218,7 +218,7 @@ class DepthRecorder:
             Lista de {timestamp, market_price, bid_qty, ask_qty}.
         """
         cutoff = int(
-            (datetime.utcnow() - timedelta(hours=hours_back)).timestamp()
+            (datetime.now(timezone.utc) - timedelta(hours=hours_back)).timestamp()
         )
         tolerance = price_level * tolerance_pct / 100
 
@@ -257,7 +257,7 @@ class DepthRecorder:
             Tupla de (lista de niveles agregados, total de snapshots en el periodo).
         """
         cutoff = int(
-            (datetime.utcnow() - timedelta(hours=hours_back)).timestamp()
+            (datetime.now(timezone.utc) - timedelta(hours=hours_back)).timestamp()
         )
         low = current_price * (1 - price_range_pct / 100)
         high = current_price * (1 + price_range_pct / 100)
@@ -331,9 +331,9 @@ class DepthRecorder:
             Lista de dicts con: side, bucket_price, first_seen_s (epoch s).
             Máximo 200 filas (LIMIT del query).
         """
-        from datetime import datetime, timedelta
+        from datetime import datetime, timedelta, timezone
         cutoff_ts = int(
-            (datetime.utcnow() - timedelta(days=lookback_days)).timestamp()
+            (datetime.now(timezone.utc) - timedelta(days=lookback_days)).timestamp()
         )
 
         results: list[dict] = []

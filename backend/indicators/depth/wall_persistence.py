@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -89,7 +89,7 @@ class WallPersistenceAnalyzer:
             result["total_snapshots"] = total_snapshots
             return result
 
-        now_ts = int(datetime.utcnow().timestamp())
+        now_ts = int(datetime.now(timezone.utc).timestamp())
 
         # Calcular promedios globales (para determinar significancia relativa)
         if not aggregated:
@@ -160,7 +160,7 @@ class WallPersistenceAnalyzer:
             "message": quality_msg,
         }
         self._last_result = result
-        self._last_analysis_time = datetime.utcnow()
+        self._last_analysis_time = datetime.now(timezone.utc)
         return result
 
     async def compare_with_current_dom(

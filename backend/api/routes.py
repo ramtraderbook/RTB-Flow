@@ -1123,11 +1123,11 @@ async def get_depth_recorder_status() -> dict:
     if not _app_state or not _app_state.depth_recorder:
         raise HTTPException(status_code=503, detail="DepthRecorder no inicializado")
     stats = await _app_state.depth_recorder.get_stats()
-    from datetime import datetime
+    from datetime import datetime, timezone
     def _fmt_ts(ts):
         if not ts:
             return None
-        return datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     return {
         "running": stats.get("is_running", False),
         "interval_seconds": stats.get("interval_seconds", 30),
@@ -1279,10 +1279,10 @@ async def start_depth_hf_recorder() -> dict:
         since = hf._recording_since.strftime("%H:%M:%S UTC") if hf._recording_since else "—"
         raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
     started = await hf.start()
-    from datetime import datetime
+    from datetime import datetime, timezone
     return {
         "status": "started",
-        "recording_since": datetime.utcnow().isoformat(),
+        "recording_since": datetime.now(timezone.utc).isoformat(),
     }
 
 
