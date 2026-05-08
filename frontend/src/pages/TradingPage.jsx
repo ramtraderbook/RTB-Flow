@@ -4,6 +4,7 @@ import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
 import AggressiveOrders from '../components/AggressiveOrders'
+import WhalePercentiles from '../components/WhalePercentiles'
 import LiquidationsTable from '../components/LiquidationsTable'
 import PriceLevelsTable from '../components/PriceLevelsTable'
 import VwapMultiTable from '../components/VwapMultiTable'
@@ -83,7 +84,7 @@ export default function TradingPage() {
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '300px minmax(380px, 440px) minmax(320px, 420px) minmax(480px, 540px) minmax(760px, 1fr)',
+            gridTemplateColumns: '380px minmax(380px, 440px) minmax(320px, 420px) minmax(480px, 540px) minmax(760px, 1fr)',
             gap: '8px',
             padding: '8px',
             width: '100%',
@@ -91,9 +92,20 @@ export default function TradingPage() {
             boxSizing: 'border-box',
           }}
         >
-          {/* Columna 1 — Órdenes Agresivas */}
-          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '300px' }}>
-            <AggressiveOrders />
+          {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
+          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '380px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
+            <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
+              <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" />
+            </div>
+            {/* Tabla pequeña: solo whales ≥ 1 BTC */}
+            <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
+              <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" />
+            </div>
+            {/* Panel de percentiles whale */}
+            <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>
+              <WhalePercentiles />
+            </div>
           </div>
 
           {/* Columna 2 — DOM + OB Depth */}

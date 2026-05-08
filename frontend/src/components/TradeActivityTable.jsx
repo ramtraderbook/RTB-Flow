@@ -1,3 +1,5 @@
+import { useState, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
 
@@ -68,6 +70,187 @@ function fmtNum(val) {
   return val.toFixed(0)
 }
 
+// ─── Tooltip content ──────────────────────────────────────────────────────────
+
+const TOOLTIP_P = (
+  <div>
+    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      PERCENTIL — Posición vs historia de trades
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      P60 = el 60% de velas históricas tuvieron menos trades que esta
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['P < 25',  '#3b82f6', 'Muy bajo. Poca actividad. Señales débiles.'],
+          ['P25–75',  '#cbd5e1', 'Normal. Condiciones estándar.'],
+          ['P > 75',  '#f59e0b', 'Elevado. Mucha actividad. Mayor liquidez.'],
+          ['P > 90',  '#ef4444', 'Excepcional. Evento o noticia macro.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
+      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+        Trades mide cantidad de operaciones, no tamaño. Combiná con Signal para detectar si son whale o retail.
+      </div>
+    </div>
+  </div>
+)
+
+const TOOLTIP_TREND = (
+  <div>
+    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      TREND — Dirección de la actividad reciente
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Ratio = SMA6 / SMA24 del conteo de trades en ese TF
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['⬆⬆ SURGE',     '#22c55e', 'Ratio > 2.0 — Actividad explosiva.'],
+          ['⬆  RISING',    '#4ade80', 'Ratio > 1.2 — Actividad en aumento.'],
+          ['—  NORMAL',    '#cbd5e1', 'Ratio 0.8–1.2 — Actividad estable.'],
+          ['⬇  DECLINING', '#f59e0b', 'Ratio < 0.8 — Actividad bajando.'],
+          ['⬇⬇ DRY',       '#ef4444', 'Ratio < 0.5 — Escasez de operaciones.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
+      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+        Los ratios de Trend en trades usan ventanas más cortas que Volume para mayor sensibilidad al flujo de órdenes.
+      </div>
+    </div>
+  </div>
+)
+
+const TOOLTIP_REGIME = (
+  <div>
+    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      REGIME — Clasificación absoluta de actividad
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Derivado del percentil de trades (P)
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['FRENZY', '#ef4444', 'P ≥ 95 — Actividad extrema. Máxima alerta.'],
+          ['ACTIVE', '#f59e0b', 'P ≥ 75 — Alta actividad. Buenas condiciones.'],
+          ['NORMAL', '#cbd5e1', 'P 25–74 — Actividad dentro de lo esperado.'],
+          ['QUIET',  '#3b82f6', 'P 10–24 — Actividad baja. Señales menos fiables.'],
+          ['DEAD',   '#64748b', 'P < 10 — Sin actividad. No operar scalping.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
+      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+        Diferencia clave con Volume: aquí FRENZY puede ser retail ruidoso. Confirmá con Signal.
+      </div>
+    </div>
+  </div>
+)
+
+const TOOLTIP_SIGNAL = (
+  <div>
+    <div style={{ color: '#06b6d4', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      SIGNAL — Divergencia volumen vs trades
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Compara el percentil de volumen con el percentil de trades
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['WHALE',   '#f59e0b', 'Vol P≥75 pero Trades P<50 — Pocos trades, tamaño grande. Institucional.'],
+          ['RETAIL',  '#ef4444', 'Trades P≥75 pero Vol P<50 — Muchos trades pequeños. Ruido retail.'],
+          ['NEUTRAL', '#475569', 'Sin divergencia significativa.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #0e4a6a' }}>
+      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+        WHALE = manos fuertes moviendo tamaño. RETAIL = muchas órdenes chicas, probable noise sin dirección clara.
+      </div>
+    </div>
+  </div>
+)
+
+// ─── ColumnTooltip component ──────────────────────────────────────────────────
+
+function ColumnTooltip({ label, content, align = 'right' }) {
+  const [visible, setVisible] = useState(false)
+  const [coords, setCoords] = useState({ top: 0, left: 0 })
+  const ref = useRef(null)
+
+  const show = () => {
+    if (ref.current) {
+      const rect = ref.current.getBoundingClientRect()
+      setCoords({
+        top: rect.bottom + window.scrollY + 6,
+        left: align === 'right'
+          ? rect.right + window.scrollX - 310
+          : rect.left + window.scrollX,
+      })
+    }
+    setVisible(true)
+  }
+
+  return (
+    <span
+      ref={ref}
+      style={{ position: 'relative', cursor: 'help', display: 'inline-block' }}
+      onMouseEnter={show}
+      onMouseLeave={() => setVisible(false)}
+    >
+      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      {visible && createPortal(
+        <div style={{
+          position: 'absolute',
+          top: coords.top,
+          left: coords.left,
+          zIndex: 99999,
+          backgroundColor: '#0f1b2d',
+          border: '1px solid #1e3a5f',
+          borderRadius: 6,
+          padding: '10px 12px',
+          width: 310,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          pointerEvents: 'none',
+          fontFamily: 'monospace',
+          fontSize: '0.7rem',
+        }}>
+          {content}
+        </div>,
+        document.body
+      )}
+    </span>
+  )
+}
+
+// ─── Main component ───────────────────────────────────────────────────────────
+
 export default function TradeActivityTable() {
   const indicators = useStore((s) => s.indicators)
   const general = indicators?.general || {}
@@ -108,10 +291,18 @@ export default function TradeActivityTable() {
           <span>TF</span>
           <span className="text-right">Trades</span>
           <span className="text-right">Avg</span>
-          <span className="text-right">P</span>
-          <span className="text-center">Trend</span>
-          <span className="text-center">Regime</span>
-          <span className="text-center">Signal</span>
+          <span className="text-right">
+            <ColumnTooltip label="P" content={TOOLTIP_P} align="right" />
+          </span>
+          <span className="text-center">
+            <ColumnTooltip label="Trend" content={TOOLTIP_TREND} align="left" />
+          </span>
+          <span className="text-center">
+            <ColumnTooltip label="Regime" content={TOOLTIP_REGIME} align="left" />
+          </span>
+          <span className="text-center">
+            <ColumnTooltip label="Signal" content={TOOLTIP_SIGNAL} align="left" />
+          </span>
         </div>
 
         {/* Rows */}

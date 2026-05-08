@@ -1,8 +1,8 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { formatNumber, formatTimeMs } from '../utils/format'
 
-// Thresholds disponibles para filtrar órdenes agresivas
 const THRESHOLDS = [
   { label: '≥0.001', value: 0.001 },
   { label: '≥0.01',  value: 0.01  },
@@ -12,102 +12,175 @@ const THRESHOLDS = [
   { label: '≥1.0',   value: 1.0   },
 ]
 
-const WINDOWS = ['5m', '15m', '1h']
+// ─── Tooltip content ──────────────────────────────────────────────────────────
 
-function regimeStyle(regime) {
-  switch (regime) {
-    case 'EXTREME':   return { color: '#ef4444', bg: 'rgba(239,68,68,0.15)',   label: 'EXTREMO'  }
-    case 'HIGH':      return { color: '#f59e0b', bg: 'rgba(245,158,11,0.12)',  label: 'ALTO'     }
-    case 'ABOVE_AVG': return { color: '#22d3ee', bg: 'rgba(34,211,238,0.10)', label: 'SOBRE AVG'}
-    case 'NORMAL':    return { color: '#94a3b8', bg: 'transparent',            label: 'NORMAL'   }
-    case 'LOW':       return { color: '#475569', bg: 'transparent',            label: 'BAJO'     }
-    default:          return { color: '#334155', bg: 'transparent',            label: '—'        }
+const TOOLTIP_SIDE = (
+  <div>
+    <div style={{ color: '#3b82f6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      SIDE — Dirección de la orden
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['BUY',  '#22c55e', 'Orden agresiva compradora — toma liquidez del ask.'],
+          ['SELL', '#ef4444', 'Orden agresiva vendedora — toma liquidez del bid.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+)
+
+const TOOLTIP_TIPO = (
+  <div>
+    <div style={{ color: '#3b82f6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      TIPO — Clasificación por tamaño
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['WHALE', '#f59e0b', '≥ 0.1 BTC — Orden institucional grande.'],
+          ['LARGE', '#94a3b8', '≥ 0.01 BTC — Orden de tamaño relevante.'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #1e3a5f' }}>
+      <div style={{ color: '#7a9bbf', fontSize: '0.6rem', fontStyle: 'italic' }}>
+        BTC en amarillo = orden ≥ 0.1 BTC (whale). El filtro del header controla el mínimo visible.
+      </div>
+    </div>
+  </div>
+)
+
+// ─── ColumnTooltip ────────────────────────────────────────────────────────────
+
+function ColumnTooltip({ label, content, align = 'right' }) {
+  const [visible, setVisible] = useState(false)
+  const [coords, setCoords] = useState({ top: 0, left: 0 })
+  const ref = useRef(null)
+
+  const show = () => {
+    if (ref.current) {
+      const rect = ref.current.getBoundingClientRect()
+      setCoords({
+        top: rect.bottom + window.scrollY + 6,
+        left: align === 'right'
+          ? rect.right + window.scrollX - 310
+          : rect.left + window.scrollX,
+      })
+    }
+    setVisible(true)
   }
+
+  return (
+    <span
+      ref={ref}
+      style={{ cursor: 'help', display: 'inline-block' }}
+      onMouseEnter={show}
+      onMouseLeave={() => setVisible(false)}
+    >
+      <span style={{ borderBottom: '1px dashed #334155', paddingBottom: 1 }}>{label}</span>
+      {visible && createPortal(
+        <div style={{
+          position: 'absolute',
+          top: coords.top,
+          left: coords.left,
+          zIndex: 99999,
+          backgroundColor: '#0f1b2d',
+          border: '1px solid #1e3a5f',
+          borderRadius: 6,
+          padding: '10px 12px',
+          width: 310,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          pointerEvents: 'none',
+          fontFamily: 'monospace',
+          fontSize: '0.7rem',
+        }}>
+          {content}
+        </div>,
+        document.body
+      )}
+    </span>
+  )
 }
 
-function dominantStyle(dominant) {
-  if (dominant === 'BUY')  return { color: '#22c55e', label: 'BUY ▲' }
-  if (dominant === 'SELL') return { color: '#ef4444', label: 'SELL ▼' }
-  return { color: '#475569', label: 'NEUTRO' }
-}
+// ─── Main component ───────────────────────────────────────────────────────────
 
-function fmtPct(val) {
-  if (val == null) return '—'
-  return `P${Math.round(val)}`
-}
-
-function pctColor(val) {
-  if (val == null) return '#475569'
-  if (val >= 95) return '#ef4444'
-  if (val >= 80) return '#f59e0b'
-  if (val >= 60) return '#22d3ee'
-  if (val >= 40) return '#94a3b8'
-  return '#475569'
-}
-
-const TF_LABELS = { '5m': '5m', '15m': '15m', '1h': '1h' }
-
-export default function AggressiveOrders() {
+/**
+ * Props:
+ *   defaultThreshold  — valor inicial del filtro (default 0.01)
+ *   showSelector      — mostrar botones de threshold (default true)
+ *   title             — título del panel (default "ÓRDENES AGRESIVAS")
+ */
+export default function AggressiveOrders({
+  defaultThreshold = 0.01,
+  showSelector = true,
+  title = 'ÓRDENES AGRESIVAS',
+}) {
   const orders = useStore((s) => s.aggressiveOrders)
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
-  const [threshold, setThreshold] = useState(0.01)
+  const [threshold, setThreshold] = useState(defaultThreshold)
 
   const filteredOrders = useMemo(
     () => orders.filter((o) => o.quantity >= threshold),
     [orders, threshold]
   )
 
-  // Extraer percentile stats de cada ventana
-  const pctStats = useMemo(() => {
-    return WINDOWS.reduce((acc, tf) => {
-      acc[tf] = of[`aggressive_percentile_${tf}`] || null
-      return acc
-    }, {})
-  }, [of])
-
-  const hasPercentileData = WINDOWS.some((tf) => pctStats[tf]?.total_whale_pct != null)
-
   return (
     <div
       className="rounded flex flex-col"
       style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%' }}
     >
-      {/* Header con selector de threshold */}
+      {/* Header */}
       <div
         className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap"
         style={{ borderBottom: '1px solid #1e293b' }}
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#3b82f6' }} />
         <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">
-          ÓRDENES AGRESIVAS
+          {title}
         </span>
 
-        {/* Selector de threshold */}
-        <div className="flex items-center gap-0.5 ml-auto">
-          {THRESHOLDS.map((t) => (
-            <button
-              key={t.value}
-              onClick={() => setThreshold(t.value)}
-              className="px-1 py-0.5 rounded transition-colors"
-              style={{
-                backgroundColor: threshold === t.value ? '#1e3a5f' : 'transparent',
-                color:            threshold === t.value ? '#60a5fa' : '#475569',
-                border: `1px solid ${threshold === t.value ? '#2563eb' : '#1e293b'}`,
-                cursor: 'pointer',
-                fontSize: '9px',
-                fontFamily: 'monospace',
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+        {showSelector && (
+          <div className="flex items-center gap-0.5 ml-auto">
+            {THRESHOLDS.map((t) => (
+              <button
+                key={t.value}
+                onClick={() => setThreshold(t.value)}
+                className="px-1 py-0.5 rounded transition-colors"
+                style={{
+                  backgroundColor: threshold === t.value ? '#1e3a5f' : 'transparent',
+                  color:            threshold === t.value ? '#60a5fa' : '#475569',
+                  border: `1px solid ${threshold === t.value ? '#2563eb' : '#1e293b'}`,
+                  cursor: 'pointer',
+                  fontSize: '9px',
+                  fontFamily: 'monospace',
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {!showSelector && (
+          <span className="ml-auto font-mono" style={{ color: '#475569', fontSize: '9px' }}>
+            ≥{defaultThreshold} BTC
+          </span>
+        )}
       </div>
 
-      {/* Header tabla de órdenes */}
+      {/* Column headers */}
       <div
-        className="grid font-mono text-xs px-2 py-1 flex-shrink-0"
+        className="grid font-mono flex-shrink-0 px-2 py-1"
         style={{
           gridTemplateColumns: '65px 1fr 65px 55px 55px',
           borderBottom: '1px solid #1e293b',
@@ -120,11 +193,15 @@ export default function AggressiveOrders() {
         <span className="text-right pr-1">HORA</span>
         <span className="text-center">PRECIO</span>
         <span className="text-center">BTC</span>
-        <span className="text-center">SIDE</span>
-        <span className="text-center">TIPO</span>
+        <span className="text-center">
+          <ColumnTooltip label="SIDE" content={TOOLTIP_SIDE} align="right" />
+        </span>
+        <span className="text-center">
+          <ColumnTooltip label="TIPO" content={TOOLTIP_TIPO} align="right" />
+        </span>
       </div>
 
-      {/* Filas scrollables */}
+      {/* Rows */}
       <div className="overflow-y-auto flex-1">
         {filteredOrders.length === 0 ? (
           <div className="flex items-center justify-center h-full text-sm" style={{ color: '#475569' }}>
@@ -172,150 +249,13 @@ export default function AggressiveOrders() {
         )}
       </div>
 
-      {/* Footer conteo */}
+      {/* Footer */}
       <div
         className="px-3 py-1 font-mono text-xs flex-shrink-0 flex justify-between items-center"
         style={{ borderTop: '1px solid #1e293b', color: '#94a3b8' }}
       >
         <span style={{ color: '#475569' }}>Mostrando: {filteredOrders.length}</span>
         <span style={{ color: '#475569' }}>Total: {orders.length}</span>
-      </div>
-
-      {/* ── Panel de Percentiles ─────────────────────────────────── */}
-      <div
-        className="flex-shrink-0"
-        style={{ borderTop: '2px solid #1e3a5f' }}
-      >
-        {/* Header percentiles */}
-        <div
-          className="px-2 py-1 flex items-center gap-2"
-          style={{ borderBottom: '1px solid #1e293b' }}
-        >
-          <div className="w-1 h-3 rounded" style={{ backgroundColor: '#f59e0b' }} />
-          <span style={{ color: '#64748b', fontSize: '9px', fontWeight: 700, letterSpacing: '0.08em' }}>
-            ACTIVIDAD WHALE — PERCENTILES
-          </span>
-        </div>
-
-        {!hasPercentileData ? (
-          <div
-            className="px-3 py-2 text-center"
-            style={{ color: '#334155', fontSize: '9px', fontStyle: 'italic' }}
-          >
-            Acumulando historial (mín. 5 barras)...
-          </div>
-        ) : (
-          <>
-            {/* Column headers */}
-            <div
-              className="grid px-2 py-0.5 font-mono"
-              style={{
-                gridTemplateColumns: '30px 38px 38px 38px 50px 44px',
-                color: '#334155',
-                fontSize: '8px',
-                fontWeight: 700,
-                letterSpacing: '0.05em',
-                borderBottom: '1px solid #0d1520',
-              }}
-            >
-              <span>VNT</span>
-              <span className="text-center">🐳 B</span>
-              <span className="text-center">🐳 S</span>
-              <span className="text-center">TOT</span>
-              <span className="text-center">Régimen</span>
-              <span className="text-center">Sesgo</span>
-            </div>
-
-            {/* Rows por ventana */}
-            {WINDOWS.map((tf, i) => {
-              const stats = pctStats[tf]
-              if (!stats) return null
-
-              const totalPct = stats.total_whale_pct
-              const regime   = regimeStyle(stats.regime)
-              const dominant = dominantStyle(stats.dominant)
-
-              return (
-                <div
-                  key={tf}
-                  className="grid px-2 py-0.5 font-mono items-center"
-                  style={{
-                    gridTemplateColumns: '30px 38px 38px 38px 50px 44px',
-                    backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
-                    borderBottom: '1px solid #0d1520',
-                    fontSize: '10px',
-                  }}
-                >
-                  {/* Ventana */}
-                  <span style={{ color: '#64748b', fontWeight: 600 }}>{TF_LABELS[tf]}</span>
-
-                  {/* Whale BUY percentile */}
-                  <span className="text-center" style={{ color: pctColor(stats.whale_buy_pct), fontWeight: 600 }}>
-                    {fmtPct(stats.whale_buy_pct)}
-                  </span>
-
-                  {/* Whale SELL percentile */}
-                  <span className="text-center" style={{ color: pctColor(stats.whale_sell_pct), fontWeight: 600 }}>
-                    {fmtPct(stats.whale_sell_pct)}
-                  </span>
-
-                  {/* Total whale percentile */}
-                  <span className="text-center" style={{ color: pctColor(totalPct), fontWeight: 700 }}>
-                    {fmtPct(totalPct)}
-                  </span>
-
-                  {/* Régimen */}
-                  <div className="flex justify-center">
-                    {stats.regime ? (
-                      <span
-                        style={{
-                          color: regime.color,
-                          backgroundColor: regime.bg,
-                          borderRadius: '3px',
-                          padding: '0px 4px',
-                          fontSize: '8px',
-                          fontWeight: 700,
-                        }}
-                      >
-                        {regime.label}
-                      </span>
-                    ) : (
-                      <span style={{ color: '#334155' }}>—</span>
-                    )}
-                  </div>
-
-                  {/* Sesgo dominante */}
-                  <span className="text-center" style={{ color: dominant.color, fontWeight: 700, fontSize: '9px' }}>
-                    {dominant.label}
-                  </span>
-                </div>
-              )
-            })}
-
-            {/* Sub-fila detalle: conteo actual de whales */}
-            {WINDOWS.map((tf) => {
-              const stats = pctStats[tf]
-              if (!stats || stats.total_whale_pct == null) return null
-              const wB = stats.whale_buy_now  ?? 0
-              const wS = stats.whale_sell_now ?? 0
-              const vB = stats.whale_vol_buy  ?? 0
-              const vS = stats.whale_vol_sell ?? 0
-              if (wB === 0 && wS === 0) return null
-              return (
-                <div
-                  key={`detail-${tf}`}
-                  className="px-2 pb-0.5 font-mono"
-                  style={{ fontSize: '8px', color: '#475569', borderBottom: '1px solid #0d1520' }}
-                >
-                  <span style={{ color: '#334155' }}>{tf} →</span>{' '}
-                  <span style={{ color: '#22c55e' }}>🐳{wB} ({vB.toFixed(1)} BTC)</span>
-                  {' '}
-                  <span style={{ color: '#ef4444' }}>🐳{wS} ({vS.toFixed(1)} BTC)</span>
-                </div>
-              )
-            })}
-          </>
-        )}
       </div>
     </div>
   )
