@@ -1,7 +1,7 @@
 """PassiveLevelTracker — detecta y rastrea niveles pasivos persistentes en el orderbook.
 
 Algoritmo:
-- Agrupa niveles del book por bucket fijo (TIGHT $50/±0,5%, MEDIUM $100/±1,5%, WIDE $250/±10%).
+- Agrupa niveles del book por bucket fijo (TIGHT $50/±1%, MEDIUM $100/±3%, WIDE $250/±10%).
 - Calcula z-score robusto por lado usando mediana + MAD (1.4826 * mad).
 - Candidatos: z >= 2.0. Elegibles para publicación: persistencia >= 30s.
 - Filtro anti-spoofing: reaparición después de > WALL_REAPPEAR_WINDOW (3s) resetea first_seen.
@@ -32,9 +32,9 @@ from typing import Optional
 # ── Constantes ─────────────────────────────────────────────────────────────────
 
 PRESETS: dict[str, tuple[float, float]] = {
-    "TIGHT":  ( 50.0,  0.5),  # micro-walls cerca del precio (alta resolución)
-    "MEDIUM": (100.0,  1.5),  # walls típicos intradía
-    "WIDE":   (250.0, 10.0),  # análisis de profundidad — máximo rango
+    "TIGHT":  ( 50.0,  1.0),  # micro-walls cerca del precio (alta resolución)
+    "MEDIUM": (100.0,  3.0),  # walls intradía (zona operativa típica)
+    "WIDE":   (250.0, 10.0),  # análisis de profundidad institucional
 }
 
 Z_THRESHOLD = 2.0          # z mínimo para ser candidato

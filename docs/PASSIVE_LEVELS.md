@@ -97,8 +97,8 @@ eliminaría muros longevos importantes. Ver ADR para la justificación.
 
 | Preset  | Bucket | Ventana (cada lado) | Default | Para qué |
 |---------|--------|----------------------|---------|----------|
-| TIGHT   | $50    | ±0,5% del mid-price  | No      | Micro-walls cerca del precio (alta resolución) |
-| MEDIUM  | $100   | ±1,5% del mid-price  | Sí      | Walls típicos intradía |
+| TIGHT   | $50    | ±1% del mid-price    | No      | Micro-walls cerca del precio (alta resolución) |
+| MEDIUM  | $100   | ±3% del mid-price    | Sí      | Walls intradía (zona operativa típica) |
 | WIDE    | $250   | ±5% del mid-price    | No      | Zonas de liquidez profundas (walls institucionales) |
 
 > **v3 — Erratum (calibración real basada en diagnóstico de Binance):** los presets
@@ -356,7 +356,7 @@ Para validar el feature completo en entorno real con backend live:
      TIGHT / MEDIUM / WIDE.
 
 3. **Cambiar preset:**
-   - Hacer clic en TIGHT → tabla debe refrescar con ventana ±0,5% y buckets de $50.
+   - Hacer clic en TIGHT → tabla debe refrescar con ventana ±1% y buckets de $50.
    - Hacer clic en WIDE → ventana ±5% y buckets de $250.
    - Verificar que `localStorage['rtbflow_passive_levels_preset']` cambia en DevTools.
 

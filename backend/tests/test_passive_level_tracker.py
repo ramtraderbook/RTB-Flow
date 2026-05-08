@@ -63,10 +63,10 @@ class TestBucketing:
         assert abs(t._bid_buckets[100_000.0].qty - 8.0) < 0.01
 
     def test_tight_bucket_size_50(self):
-        """TIGHT usa bucket_size=50, window=±0,5% (micro-walls cerca del precio)."""
+        """TIGHT usa bucket_size=50, window=±1% (micro-walls cerca del precio)."""
         t = make_tracker("TIGHT", price=100_000.0)
         assert t._bucket_size == 50.0
-        assert t._window_pct == 0.5
+        assert t._window_pct == 1.0
 
     def test_wide_bucket_size_250_window_10(self):
         """WIDE usa bucket_size=250, window=±10% (análisis de profundidad institucional)."""
@@ -75,10 +75,10 @@ class TestBucketing:
         assert t._window_pct == 10.0
 
     def test_medium_preset_defaults(self):
-        """MEDIUM es el default: bucket=100, window=±1,5% (walls típicos intradía)."""
+        """MEDIUM es el default: bucket=100, window=±3% (zona operativa típica)."""
         t = make_tracker("MEDIUM", price=100_000.0)
         assert t._bucket_size == 100.0
-        assert t._window_pct == 1.5
+        assert t._window_pct == 3.0
 
     def test_levels_outside_window_excluded(self):
         """Niveles fuera de la ventana ±5% no crean buckets."""

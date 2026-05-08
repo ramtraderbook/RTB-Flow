@@ -3922,8 +3922,8 @@ es estructuralmente real en mercados de futuros.
 
 | Preset | Bucket | Ventana    | Default | Para qué                                              |
 |--------|--------|------------|---------|-------------------------------------------------------|
-| TIGHT  | $50    | ±0,5% mid  | No      | Micro-walls cerca del precio (alta resolución)        |
-| MEDIUM | $100   | ±1,5% mid  | Sí      | Walls típicos intradía                                |
+| TIGHT  | $50    | ±1% mid    | No      | Micro-walls cerca del precio (alta resolución)        |
+| MEDIUM | $100   | ±3% mid    | Sí      | Walls intradía — zona operativa típica                |
 | WIDE   | $250   | ±10% mid   | No      | Análisis de profundidad institucional (v4: era ±5%)   |
 
 El usuario elige el preset desde la UI; se persiste en localStorage y cambia en runtime sin restart.
@@ -4002,7 +4002,7 @@ optional_conditions:
 | Objetivo | Detectar qty anómala instantánea | Detectar muros persistentes y confirmados |
 | Umbral | Absoluto (5 BTC) + sigma estático | Z-score MAD dinámico por ventana |
 | Anti-spoofing | No (reporta inmediato) | Sí (30s de persistencia continua) |
-| Preset | Sin ventana (todo el libro) | 3 ventanas: ±0,5% / ±1,5% / ±10% |
+| Preset | Sin ventana (todo el libro) | 3 ventanas: ±1% / ±3% / ±10% |
 | Backtesting | Disponible (Módulo 3.2 full) | No (live only) |
 | Indicadores en YAML | `bid_wall_count`, `nearest_bid_wall` | `passive_wall_zscore_bid`, etc. |
 

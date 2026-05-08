@@ -273,8 +273,8 @@ de granularidad vs. ámbito**:
 
 | Preset  | Bucket | Ventana | Para qué                                          |
 |---------|--------|---------|---------------------------------------------------|
-| TIGHT   | $50    | ±0,5%   | Micro-walls cerca del precio (alta resolución)    |
-| MEDIUM  | $100   | ±1,5%   | Walls típicos intradía (default)                  |
+| TIGHT   | $50    | ±1%     | Micro-walls cerca del precio (alta resolución)    |
+| MEDIUM  | $100   | ±3%     | Walls intradía — zona operativa típica (default)  |
 | WIDE    | $250   | ±5%     | Zonas de liquidez profundas (walls institucionales) |
 
 Esto da diferenciación visual real: TIGHT zoomea cerca del precio con alta
