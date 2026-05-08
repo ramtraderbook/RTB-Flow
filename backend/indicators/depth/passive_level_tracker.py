@@ -1,7 +1,7 @@
 """PassiveLevelTracker — detecta y rastrea niveles pasivos persistentes en el orderbook.
 
 Algoritmo:
-- Agrupa niveles del book por bucket fijo (TIGHT $100, MEDIUM $250, WIDE $500).
+- Agrupa niveles del book por bucket fijo (TIGHT $50/±0,5%, MEDIUM $100/±1,5%, WIDE $250/±10%).
 - Calcula z-score robusto por lado usando mediana + MAD (1.4826 * mad).
 - Candidatos: z >= 2.0. Elegibles para publicación: persistencia >= 30s.
 - Filtro anti-spoofing: reaparición después de > WALL_REAPPEAR_WINDOW (3s) resetea first_seen.
@@ -32,9 +32,9 @@ from typing import Optional
 # ── Constantes ─────────────────────────────────────────────────────────────────
 
 PRESETS: dict[str, tuple[float, float]] = {
-    "TIGHT":  ( 50.0, 0.5),  # micro-walls cerca del precio (alta resolución)
-    "MEDIUM": (100.0, 1.5),  # walls típicos intradía
-    "WIDE":   (250.0, 5.0),  # zonas de liquidez profundas (walls institucionales)
+    "TIGHT":  ( 50.0,  0.5),  # micro-walls cerca del precio (alta resolución)
+    "MEDIUM": (100.0,  1.5),  # walls típicos intradía
+    "WIDE":   (250.0, 10.0),  # análisis de profundidad — máximo rango
 }
 
 Z_THRESHOLD = 2.0          # z mínimo para ser candidato
@@ -49,6 +49,10 @@ MAX_BUCKETS_PER_SIDE = 200 # deque cap — evicción por z mínimo
 TRACKED_MAX_ABSENCE_S = 90.0       # qty=0 por más de 90s → drop (Opción B)
 TRACKED_MIN_PCT_OF_PEAK = 0.20     # qty < 20% del peak → entra a "reducido"
 TRACKED_MAX_REDUCED_S = 180.0      # 3 min reducido por debajo del 20% → drop
+
+# ── Constantes Peak Decay ──────────────────────────────────────────────────────
+
+PEAK_DECAY_AFTER_S = 14400.0       # 4 horas sin tocar el peak → decay suave
 
 
 # ── Dataclass ──────────────────────────────────────────────────────────────────
@@ -69,6 +73,8 @@ class BucketInfo:
     prev_qty: float = 0.0             # para computar trend
     qty_zero_since: float = 0.0       # cuando empezó qty=0 (0.0 = no está en cero)
     qty_reduced_since: float = 0.0    # cuando bajó del 20% del peak (0.0 = no está reducido)
+    # ── Peak Decay (v4) ─────────────────────────────────────────────────────
+    peak_seen_at: float = 0.0         # timestamp del último update del peak
 
 
 # ── Tracker principal ──────────────────────────────────────────────────────────
@@ -117,9 +123,11 @@ class PassiveLevelTracker:
             return
         self._preset = preset
         self._bucket_size, self._window_pct = PRESETS[preset]
-        # Purgar buckets que caen fuera de la nueva ventana
-        self._purge_out_of_window()
-        self._logger.info("PassiveLevelTracker: preset cambiado a %s", preset)
+        # Reconstruir desde cero — el bucketing distinto invalida los buckets viejos
+        self._bid_buckets.clear()
+        self._ask_buckets.clear()
+        self._recently_removed.clear()
+        self._logger.info("PassiveLevelTracker: preset cambiado a %s — buckets reconstruidos", preset)
 
     def set_price(self, price: float) -> None:
         """Recibe precio actual desde DepthModule.process_trade_sync."""
@@ -132,6 +140,7 @@ class PassiveLevelTracker:
         now = time.time()
         self._update_buckets(bids, asks, now)
         self._compute_zscores()
+        self._apply_peak_decay(now)
         self._update_tracking_state(now)
         self._enforce_cap()
         self._clean_stale(now)
@@ -312,6 +321,7 @@ class PassiveLevelTracker:
                 b.last_seen = now
                 if qty > b.peak_qty:  # peak_qty solo crece, nunca decrece
                     b.peak_qty = qty
+                    b.peak_seen_at = now  # actualizar peak_seen_at solo cuando el peak crece
             else:
                 # Bucket nuevo o fue marcado como removido (qty=0)
                 # Determinar si es reaparición rápida (anti-flicker)
@@ -326,6 +336,7 @@ class PassiveLevelTracker:
                         b.last_seen = now
                         if qty > b.peak_qty:
                             b.peak_qty = qty
+                            b.peak_seen_at = now
                         self._recently_removed.pop(key, None)
                         continue
                     else:
@@ -338,8 +349,21 @@ class PassiveLevelTracker:
                 buckets[bp] = BucketInfo(
                     bucket_price=bp, qty=qty, side=side,
                     first_seen=first_seen, last_seen=now, peak_qty=qty,
-                    prev_qty=qty,
+                    prev_qty=qty, peak_seen_at=now,
                 )
+
+    def _apply_peak_decay(self, now: float) -> None:
+        """Decay del peak si lleva >4h sin tocarse — evita peaks fantasma."""
+        for buckets in (self._bid_buckets, self._ask_buckets):
+            for b in buckets.values():
+                if b.peak_seen_at == 0.0:
+                    continue  # bucket reciente, sin peak histórico aún
+                if now - b.peak_seen_at > PEAK_DECAY_AFTER_S:
+                    # Decay suave: peak baja a max(qty * 1.5, qty actual)
+                    new_peak = max(b.qty * 1.5, b.qty)
+                    if new_peak < b.peak_qty:
+                        b.peak_qty = new_peak
+                        b.peak_seen_at = now
 
     def _enforce_cap(self) -> None:
         """Aplica MAX_BUCKETS_PER_SIDE evictando los de z mínimo.
@@ -523,11 +547,13 @@ class PassiveLevelTracker:
             trend = 0
 
         pct_remaining = (b.qty / b.peak_qty) if b.peak_qty > 0 else 1.0
+        peak_age = (now - b.peak_seen_at) if b.peak_seen_at > 0 else 0.0
 
         return {
             "price": b.bucket_price,
             "qty": b.qty,
             "peak_qty": b.peak_qty,
+            "peak_age_seconds": round(peak_age, 1),
             "pct_remaining": round(pct_remaining, 4),
             "trend": trend,
             "zscore": round(b.zscore, 4),

@@ -3920,13 +3920,15 @@ es estructuralmente real en mercados de futuros.
 
 #### Los 3 presets
 
-| Preset | Bucket | Ventana   | Default | Para qué                                            |
-|--------|--------|-----------|---------|-----------------------------------------------------|
-| TIGHT  | $50    | ±0,5% mid | No      | Micro-walls cerca del precio (alta resolución)      |
-| MEDIUM | $100   | ±1,5% mid | Sí      | Walls típicos intradía                              |
-| WIDE   | $250   | ±5% mid   | No      | Zonas de liquidez profundas (walls institucionales) |
+| Preset | Bucket | Ventana    | Default | Para qué                                              |
+|--------|--------|------------|---------|-------------------------------------------------------|
+| TIGHT  | $50    | ±0,5% mid  | No      | Micro-walls cerca del precio (alta resolución)        |
+| MEDIUM | $100   | ±1,5% mid  | Sí      | Walls típicos intradía                                |
+| WIDE   | $250   | ±10% mid   | No      | Análisis de profundidad institucional (v4: era ±5%)   |
 
 El usuario elige el preset desde la UI; se persiste en localStorage y cambia en runtime sin restart.
+**v4:** al cambiar preset, todos los buckets se limpian (`clear()` completo) porque el bucketing
+distinto invalida las keys existentes. El repoblado es inmediato vía fetch REST del frontend.
 
 #### Persistencia, Anti-spoofing y Tracked Walls (v2)
 
@@ -3948,6 +3950,18 @@ El usuario elige el preset desde la UI; se persiste en localStorage y cambia en 
 Si qty se recupera antes del timeout, el contador se resetea y el wall permanece.
 
 **Buckets no TRACKED:** limpieza original — `STALE_BUCKET_TTL = 60s` si `qty = 0`.
+
+#### Peak Decay (v4) — `PEAK_DECAY_AFTER_S = 14400`
+
+`peak_qty` solo crece en circunstancias normales. Para evitar "peaks fantasma" (peaks medidos
+hace horas que distorsionan `pct_remaining`), se introduce decay suave:
+
+- Nuevo campo `peak_seen_at`: timestamp del ÚLTIMO ciclo en que `qty > peak_qty`.
+- Solo se actualiza cuando el peak CRECE — no en cada ciclo.
+- Después de 4h sin crecer: `peak_qty = max(qty * 1.5, qty)`.
+- Suave y reversible: si la qty sube de nuevo, el peak crece normalmente.
+
+El campo `peak_age_seconds` se serializa en el payload WS/REST (tiempo desde `peak_seen_at`).
 
 #### Indicadores que Produce (8 keys, sin sufijo `_{tf}`)
 
@@ -3988,7 +4002,7 @@ optional_conditions:
 | Objetivo | Detectar qty anómala instantánea | Detectar muros persistentes y confirmados |
 | Umbral | Absoluto (5 BTC) + sigma estático | Z-score MAD dinámico por ventana |
 | Anti-spoofing | No (reporta inmediato) | Sí (30s de persistencia continua) |
-| Preset | Sin ventana (todo el libro) | 3 ventanas: ±0,5% / ±1,5% / ±5% |
+| Preset | Sin ventana (todo el libro) | 3 ventanas: ±0,5% / ±1,5% / ±10% |
 | Backtesting | Disponible (Módulo 3.2 full) | No (live only) |
 | Indicadores en YAML | `bid_wall_count`, `nearest_bid_wall` | `passive_wall_zscore_bid`, etc. |
 

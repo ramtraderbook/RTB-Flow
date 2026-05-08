@@ -17,6 +17,7 @@ import pytest
 
 from backend.indicators.depth.passive_level_tracker import (
     PassiveLevelTracker,
+    BucketInfo,
     PRESETS,
     Z_THRESHOLD,
     MIN_PERSISTENCE_S,
@@ -25,6 +26,7 @@ from backend.indicators.depth.passive_level_tracker import (
     TRACKED_MAX_ABSENCE_S,
     TRACKED_MIN_PCT_OF_PEAK,
     TRACKED_MAX_REDUCED_S,
+    PEAK_DECAY_AFTER_S,
 )
 
 
@@ -66,11 +68,11 @@ class TestBucketing:
         assert t._bucket_size == 50.0
         assert t._window_pct == 0.5
 
-    def test_wide_bucket_size_250(self):
-        """WIDE usa bucket_size=250, window=±5% (zonas de liquidez profundas)."""
+    def test_wide_bucket_size_250_window_10(self):
+        """WIDE usa bucket_size=250, window=±10% (análisis de profundidad institucional)."""
         t = make_tracker("WIDE", price=100_000.0)
         assert t._bucket_size == 250.0
-        assert t._window_pct == 5.0
+        assert t._window_pct == 10.0
 
     def test_medium_preset_defaults(self):
         """MEDIUM es el default: bucket=100, window=±1,5% (walls típicos intradía)."""
@@ -90,17 +92,17 @@ class TestBucketing:
         assert any(bp >= 98_500.0 for bp in t._bid_buckets)
 
     def test_preset_change_purges_out_of_window(self):
-        """Cambiar de WIDE a TIGHT purga buckets fuera de ±2.5%."""
+        """Cambiar de WIDE a TIGHT limpia todos los buckets (preset reset v4)."""
         t = make_tracker("WIDE", price=100_000.0)
         # WIDE ±10% → 90_000 está dentro
         bids = {90_500.0: 20.0, 99_750.0: 5.0}
         feed(t, bids, {})
         assert len(t._bid_buckets) >= 1
 
-        t.set_preset("TIGHT")  # ±2.5% → solo 97_500-102_500
-        # 90_500 debe haber sido purgado
-        assert 90_500.0 not in t._bid_buckets
-        assert 91_000.0 not in t._bid_buckets
+        t.set_preset("TIGHT")  # preset reset → limpia todo
+        # Todos los buckets deben haber sido eliminados
+        assert len(t._bid_buckets) == 0
+        assert len(t._ask_buckets) == 0
 
     def test_unknown_preset_ignored(self):
         """Un preset desconocido no cambia el estado."""
@@ -1238,3 +1240,210 @@ class TestTrackedWalls:
         level = result["bids"][0]
         assert "tracked" in level, "El campo 'tracked' debe estar en el payload WS"
         assert level["tracked"] is True
+
+
+# ── Section 6 — Peak Decay (v4) ───────────────────────────────────────────────
+
+class TestPeakDecay:
+    """Tests del mecanismo de peak decay introducido en v4.
+
+    El peak decae a max(qty * 1.5, qty) si no se toca en más de PEAK_DECAY_AFTER_S (4h).
+    """
+
+    def test_peak_seen_at_initialized_on_creation(self):
+        """Al crearse un bucket nuevo, peak_seen_at == now (epoch)."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        before = time.time()
+        bids = {99_000.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        after = time.time()
+
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+        assert bp in t._bid_buckets
+        b = t._bid_buckets[bp]
+        assert before <= b.peak_seen_at <= after, (
+            f"peak_seen_at debe ser epoch cercano a now, got {b.peak_seen_at}"
+        )
+
+    def test_peak_seen_at_updated_when_peak_grows(self):
+        """Cuando qty > peak_qty, peak_seen_at se actualiza al timestamp actual."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Primera feed: wall con qty=50
+        bids_low = {99_000.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids_low, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+
+        # Guardar peak_seen_at inicial y retroceder artificialmente
+        t._bid_buckets[bp].peak_seen_at -= 3600.0  # simular 1h atrás
+        old_peak_seen_at = t._bid_buckets[bp].peak_seen_at
+
+        # Segunda feed: qty sube → nuevo peak
+        before = time.time()
+        bids_high = {99_000.0: 1.0, 100_000.0: 80.0}
+        feed(t, bids_high, {})
+        after = time.time()
+
+        b = t._bid_buckets[bp]
+        assert b.peak_qty == 80.0, "peak_qty debe actualizarse"
+        assert b.peak_seen_at > old_peak_seen_at, "peak_seen_at debe actualizarse al crecer el peak"
+        assert before <= b.peak_seen_at <= after
+
+    def test_peak_seen_at_NOT_updated_when_qty_below_peak(self):
+        """Cuando qty < peak_qty, peak_seen_at NO se modifica (caso clave)."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Crear bucket con peak alto
+        bids_high = {99_000.0: 1.0, 100_000.0: 80.0}
+        feed(t, bids_high, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+
+        # Anclar peak_seen_at en un tiempo conocido
+        frozen_time = time.time() - 7200.0  # 2h atrás
+        t._bid_buckets[bp].peak_seen_at = frozen_time
+
+        # Feed con qty < peak → NO debe cambiar peak_seen_at
+        bids_low = {99_000.0: 1.0, 100_000.0: 40.0}
+        feed(t, bids_low, {})
+
+        b = t._bid_buckets[bp]
+        assert b.peak_qty == 80.0, "peak_qty no debe bajar"
+        assert abs(b.peak_seen_at - frozen_time) < 0.5, (
+            f"peak_seen_at NO debe cambiar cuando qty < peak. "
+            f"Expected ~{frozen_time}, got {b.peak_seen_at}"
+        )
+
+    def test_peak_decay_after_4h_when_qty_low(self):
+        """Peak decae a max(qty*1.5, qty) si peak_seen_at > 4h y qty < peak."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Crear bucket con peak alto
+        bids = {99_000.0: 1.0, 100_000.0: 100.0}
+        feed(t, bids, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+
+        # Retrotraer peak_seen_at a 5h atrás (> PEAK_DECAY_AFTER_S)
+        t._bid_buckets[bp].peak_seen_at = time.time() - (PEAK_DECAY_AFTER_S + 3600.0)
+        t._bid_buckets[bp].peak_qty = 100.0
+
+        # Simular qty baja en el siguiente ciclo
+        bids_low = {99_000.0: 1.0, 100_000.0: 10.0}
+        feed(t, bids_low, {})
+
+        b = t._bid_buckets[bp]
+        # peak debe haber decaído a max(10 * 1.5, 10) = 15.0
+        assert b.peak_qty < 100.0, "peak_qty debe haber decaído"
+        assert b.peak_qty <= 15.0 + 0.01, (
+            f"peak_qty debe ser max(qty*1.5, qty)=15, got {b.peak_qty}"
+        )
+
+    def test_peak_decay_does_not_trigger_within_4h(self):
+        """Peak NO decae si peak_seen_at es hace menos de 4h."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Crear bucket con peak alto
+        bids = {99_000.0: 1.0, 100_000.0: 100.0}
+        feed(t, bids, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+
+        # Retrotraer peak_seen_at a solo 3h atrás (< PEAK_DECAY_AFTER_S)
+        t._bid_buckets[bp].peak_seen_at = time.time() - (PEAK_DECAY_AFTER_S - 3600.0)
+        t._bid_buckets[bp].peak_qty = 100.0
+
+        # Simular qty baja
+        bids_low = {99_000.0: 1.0, 100_000.0: 10.0}
+        feed(t, bids_low, {})
+
+        b = t._bid_buckets[bp]
+        assert b.peak_qty == 100.0, (
+            f"peak_qty NO debe decaer si peak_seen_at < 4h. Got {b.peak_qty}"
+        )
+
+    def test_peak_age_seconds_in_serialization(self):
+        """El campo peak_age_seconds está presente en el payload de _serialize."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        bids = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+        t._bid_buckets[bp].first_seen -= 35.0  # para que sea elegible
+
+        result = t.get_top_levels()
+        assert len(result["bids"]) > 0, "Debe haber al menos un nivel elegible"
+
+        level = result["bids"][0]
+        assert "peak_age_seconds" in level, (
+            "El campo peak_age_seconds debe estar en el payload WS"
+        )
+        assert isinstance(level["peak_age_seconds"], float), (
+            "peak_age_seconds debe ser float"
+        )
+        assert level["peak_age_seconds"] >= 0.0
+
+
+# ── Section 7 — Preset Reset (v4) ────────────────────────────────────────────
+
+class TestPresetReset:
+    """Tests del comportamiento de reset al cambiar preset (v4).
+
+    Al cambiar de preset, todos los buckets se limpian porque el bucketing
+    distinto invalida las keys existentes.
+    """
+
+    def test_set_preset_clears_all_buckets(self):
+        """Cambiar de preset limpia todos los buckets de ambos lados."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Poblar con buckets
+        bids = {99_000.0: 1.0, 99_250.0: 5.0, 100_000.0: 50.0}
+        asks = {101_000.0: 1.0, 101_250.0: 30.0}
+        feed(t, bids, asks)
+
+        assert len(t._bid_buckets) > 0, "Debe haber buckets antes del reset"
+        assert len(t._ask_buckets) > 0, "Debe haber ask buckets antes del reset"
+
+        # Cambiar a preset diferente
+        t.set_preset("WIDE")
+
+        assert len(t._bid_buckets) == 0, (
+            "Cambiar preset debe limpiar todos los bid_buckets"
+        )
+        assert len(t._ask_buckets) == 0, (
+            "Cambiar preset debe limpiar todos los ask_buckets"
+        )
+        assert len(t._recently_removed) == 0, (
+            "Cambiar preset debe limpiar recently_removed"
+        )
+
+    def test_set_preset_same_preset_keeps_buckets(self):
+        """Cambiar al mismo preset NO limpia los buckets."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        bids = {99_000.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        bucket_count = len(t._bid_buckets)
+        assert bucket_count > 0
+
+        # Setear el mismo preset → no debe limpiar
+        t.set_preset("MEDIUM")
+
+        assert len(t._bid_buckets) == bucket_count, (
+            "Setear el mismo preset NO debe limpiar los buckets"
+        )
+
+    def test_set_preset_unknown_preset_keeps_state(self):
+        """Un preset inválido NO limpia nada — estado se mantiene intacto."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        bids = {99_000.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        bucket_count = len(t._bid_buckets)
+        original_preset = t._preset
+
+        # Preset inválido
+        t.set_preset("INVALID_PRESET_XYZ")
+
+        assert t._preset == original_preset, "Preset no debe cambiar con preset inválido"
+        assert len(t._bid_buckets) == bucket_count, (
+            "Buckets no deben limpiarse con preset inválido"
+        )

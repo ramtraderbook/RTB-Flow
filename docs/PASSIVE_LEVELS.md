@@ -378,3 +378,74 @@ Para validar el feature completo en entorno real con backend live:
 7. **Persistencia:**
    - Observar que los niveles muestran tiempo de persistencia (e.g., "2h 15m", "45m", "30s").
    - Ningún nivel debería aparecer con persistencia < 30s (filtro anti-spoofing).
+
+---
+
+## Erratum v4 — Peak decay, preset reset, columna Peak Age y tooltips
+
+### 1. Cambio de WIDE: ±5% → ±10%
+
+En v3 WIDE usaba `window_pct = 5.0`. En v4 se bumpeó a `10.0`:
+
+```python
+PRESETS = {
+    "TIGHT":  ( 50.0,  0.5),
+    "MEDIUM": (100.0,  1.5),
+    "WIDE":   (250.0, 10.0),  # antes 5.0
+}
+```
+
+**Motivación:** el usuario necesita análisis de profundidad institucional hasta ±10% del precio.
+Con WIDE la ventana cubre $180.000–$220.000 cuando BTC está a $200.000, revelando muros
+institucionales alejados que el preset MEDIUM no alcanza.
+
+### 2. Bug fix: cambio de preset limpia buckets
+
+**Problema:** `set_preset()` solo llamaba `_purge_out_of_window()` al cambiar preset. Eso
+dejaba buckets con `bucket_size` del preset anterior — los mismos precios se agregan a buckets
+de $100 cuando el nuevo preset es $250, creando duplicados silenciosos y keys inconsistentes.
+
+**Solución:** al cambiar preset, limpiar todo desde cero:
+
+```python
+def set_preset(self, preset):
+    ...
+    self._bid_buckets.clear()
+    self._ask_buckets.clear()
+    self._recently_removed.clear()
+```
+
+El frontend ya hacía fetch REST inmediato al cambiar preset, por lo que el repoblado es
+instantáneo sin percibir el gap.
+
+### 3. Peak decay después de 4h sin actualizar el peak
+
+**Problema:** un wall cuyo `peak_qty` se midió hace muchas horas (ej: una ballena que retiró
+su orden) mantenía ese peak como referencia, haciendo que el `% restante` (qty/peak_qty) fuera
+artificialmente bajo y el wall pareciera "casi consumido" cuando en realidad ya no hay referencia
+válida.
+
+**Solución:** nuevo campo `peak_seen_at` en `BucketInfo` y constante `PEAK_DECAY_AFTER_S = 14400`:
+
+- `peak_seen_at` se inicializa al crear el bucket y **solo se actualiza cuando qty > peak_qty** (no en cada ciclo).
+- Después de 4h sin tocarse: `peak_qty = max(qty * 1.5, qty)` — decay suave que mantiene un
+  pequeño buffer por encima de la qty actual.
+
+### 4. Nueva columna Peak Age
+
+La tabla pasó de 6 a 7 columnas: **Precio | Qty | Peak | Peak Age | % | z↕ | Persist.**
+
+`peak_age_seconds` se serializa en el payload WS/REST. El frontend formatea y colorea:
+
+| Rango       | Color   | Significado |
+|-------------|---------|-------------|
+| < 30m       | `#94a3b8` gris | Peak fresco |
+| 30m–2h      | `#cbd5e1` gris claro | Peak reciente |
+| 2h–4h       | `#f59e0b` amber | Peak envejeciendo |
+| >= 4h       | `#f97316` naranja | Peak en decay automático |
+
+### 5. Tooltips educativos
+
+5 headers tienen tooltip: **Peak**, **Peak Age**, **%**, **z↕**, **Persist.**
+Patrón copiado de `TradeActivityTable.jsx`: `ColumnTooltip` con `createPortal` a `document.body`
+para evitar clipping por `overflow: hidden`.

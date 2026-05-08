@@ -299,3 +299,87 @@ los buckets TRACKED del cap.
 - Tras restart, los presets que cambien tienen que reconstruir el book interno —
   los walls profundos solo aparecen tras minutos de acumulación vía WS diff.
 
+---
+
+## Evolución v4 — Peak decay, preset reset y tooltips educativos
+
+**Fecha:** 2026-05
+
+### Contexto
+
+Tres problemas detectados en uso real:
+
+1. **Peaks fantasma:** walls cuyo peak se midió hace horas mantienen ese valor como referencia.
+   Cuando la ballena retiró su orden, el peak sigue alto y el `%` aparece artificialmente bajo
+   aunque el nivel hoy sea completamente distinto. Distorsiona el análisis.
+
+2. **Bug de cambio de preset:** al cambiar preset, `set_preset()` solo purgaba buckets fuera
+   de la nueva ventana. Los buckets con `bucket_size` del preset anterior permanecían con keys
+   de precio que no reciben updates correctos con el nuevo `bucket_size`, creando duplicados
+   silenciosos.
+
+3. **Tooltips faltantes:** 5 columnas no tenían explicación accesible (Peak, %, z↕, Persist.
+   y la nueva Peak Age).
+
+### Decisiones
+
+#### DS-4-1 — Peak decay suave a las 4h
+
+**Problema:** `peak_qty` solo crece. Sin mecanismo de decay, un peak viejo distorsiona
+`pct_remaining` indefinidamente.
+
+**Decisión:**
+- Nuevo campo `peak_seen_at` en `BucketInfo`: timestamp del ÚLTIMO ciclo en que `qty > peak_qty`.
+- `PEAK_DECAY_AFTER_S = 14400` (4 horas).
+- Nuevo método `_apply_peak_decay(now)`, llamado después de `_compute_zscores` y antes de
+  `_enforce_cap` en cada ciclo de `on_book_changes`.
+- Decay: `peak_qty = max(qty * 1.5, qty)` — mantiene buffer del 50% sobre la qty actual.
+  Suave y reversible: si el nivel vuelve a subir, `peak_qty` crece de nuevo.
+
+**Alternativas descartadas:**
+- *Rolling window del peak (últimas N horas):* más preciso pero requiere buffer circular
+  de qtys históricas por bucket — complejidad innecesaria y memoria adicional.
+- *Resetear first_seen al "morir" el wall:* pierde la información histórica de persistencia
+  — un wall que lleva 6h activo con fluctuaciones no debería perder su historia.
+
+#### DS-4-2 — Preset reset: clear completo en lugar de purge-out-of-window
+
+**Problema:** al cambiar de MEDIUM ($100/bucket) a WIDE ($250/bucket), el bucket en precio
+$100.000 del preset anterior y el bucket en $100.000 del nuevo preset son la misma key numérica
+pero representan agregaciones distintas. La mezcla produce valores incorrectos.
+
+**Decisión:** `set_preset()` hace `clear()` completo de `_bid_buckets`, `_ask_buckets` y
+`_recently_removed`. El frontend ya hace fetch REST inmediato al cambiar preset, por lo que
+el gap es imperceptible (< 200ms hasta la respuesta del backend).
+
+**Alternativa descartada:** migrar buckets usando el nuevo bucketing — demasiado complejo
+sin ganancia operativa real (los primeros segundos después del cambio tienen pocos buckets
+de todas formas).
+
+#### DS-4-3 — Columna Peak Age
+
+Nueva columna entre Peak y % para mostrar `peak_age_seconds` serializado por el backend.
+Color semántico alineado con el umbral `PEAK_DECAY_AFTER_S`:
+- < 30m: gris (fresco) — < 30m
+- 30m–2h: gris claro — estable
+- 2h–4h: amber — envejeciendo, próximo al decay
+- >= 4h: naranja — en decay activo
+
+#### DS-4-4 — Tooltips con createPortal
+
+Patrón copiado de `TradeActivityTable.jsx` (`ColumnTooltip` con `createPortal` a
+`document.body`) para evitar clipping por `overflow: hidden` del contenedor de la tabla.
+5 tooltips con umbrales derivados del código real del backend (no hardcodeados en el frontend).
+
+### Consecuencias
+
+**Positivas:**
+- Eliminación de peaks fantasma que distorsionaban el `%` y sugerían falsamente que un
+  wall estaba "casi consumido".
+- Bug de cambio de preset resuelto — el comportamiento ahora es predecible y sin estado corrupto.
+- Tooltips educativos disponibles on-hover sin salir de la UI.
+
+**Negativas:**
+- El decay de 4h es un heurístico. En condiciones especiales (mercado parado por un evento macro,
+  wall real que no se toca en días), el peak decaerá aunque el nivel siga siendo relevante.
+  Aceptable: el campo `Peak Age` permite al trader ver cuándo ocurrió el último peak y evaluar.

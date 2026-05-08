@@ -1,4 +1,5 @@
-import { useEffect, useCallback, useRef } from 'react'
+import { useEffect, useCallback, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 import { formatNumber } from '../utils/format'
 
@@ -16,9 +17,9 @@ const TREND_FLAT   = '#94a3b8'   // = gris
 const TREND_DOWN   = '#f97316'   // ↓ naranja
 
 const PRESET_CONFIG = {
-  TIGHT:  { label: 'TIGHT',  desc: '$50 / ±0,5% — micro-walls cerca del precio'        },
-  MEDIUM: { label: 'MEDIUM', desc: '$100 / ±1,5% — walls típicos intradía'             },
-  WIDE:   { label: 'WIDE',   desc: '$250 / ±5% — zonas de liquidez profundas'          },
+  TIGHT:  { label: 'TIGHT',  desc: '$50 / ±0,5% — micro-walls cerca del precio'              },
+  MEDIUM: { label: 'MEDIUM', desc: '$100 / ±1,5% — walls típicos intradía'                   },
+  WIDE:   { label: 'WIDE',   desc: '$250 / ±10% — análisis de profundidad institucional'    },
 }
 
 const PRESETS = ['TIGHT', 'MEDIUM', 'WIDE']
@@ -59,6 +60,36 @@ function formatPersistence(seconds) {
   return h > 0 ? `${d}d ${h}h` : `${d}d`
 }
 
+/**
+ * Formatea segundos de peak age de forma compacta:
+ * <60s    → Xs
+ * <3600s  → Xm
+ * <86400s → Xh
+ * >=86400 → Xd
+ */
+function formatPeakAge(seconds) {
+  if (!seconds || seconds < 0) return '0s'
+  const s = Math.floor(seconds)
+  if (s < 60)    return `${s}s`
+  if (s < 3600)  return `${Math.floor(s / 60)}m`
+  if (s < 86400) return `${Math.floor(s / 3600)}h`
+  return `${Math.floor(s / 86400)}d`
+}
+
+/**
+ * Color del Peak Age según antigüedad del peak.
+ * < 30m:   gris dim (fresco)
+ * 30m-2h:  gris claro
+ * 2h-4h:   amber (envejeciendo)
+ * >= 4h:   naranja (en decay)
+ */
+function peakAgeColor(seconds) {
+  if (!seconds || seconds < 1800) return TEXT_DIM            // < 30m
+  if (seconds < 7200)  return '#cbd5e1'                      // 30m-2h
+  if (seconds < 14400) return '#f59e0b'                      // 2h-4h
+  return '#f97316'                                           // >= 4h
+}
+
 function formatZScore(z) {
   return formatNumber(z, 1) + 'σ'
 }
@@ -90,9 +121,209 @@ function formatPrice(price) {
 }
 
 function formatQty(qty) {
-  // 4 decimales para BTC — formato europeo incluido en formatNumber
   return formatNumber(qty, 4) + ' BTC'
 }
+
+// ── ColumnTooltip ──────────────────────────────────────────────────────────
+
+function ColumnTooltip({ label, content, align = 'right' }) {
+  const [visible, setVisible] = useState(false)
+  const [coords, setCoords] = useState({ top: 0, left: 0 })
+  const ref = useRef(null)
+
+  const show = () => {
+    if (ref.current) {
+      const rect = ref.current.getBoundingClientRect()
+      setCoords({
+        top: rect.bottom + window.scrollY + 6,
+        left: align === 'right'
+          ? rect.right + window.scrollX - 310
+          : rect.left + window.scrollX,
+      })
+    }
+    setVisible(true)
+  }
+
+  return (
+    <span
+      ref={ref}
+      style={{ position: 'relative', cursor: 'help', display: 'inline-block' }}
+      onMouseEnter={show}
+      onMouseLeave={() => setVisible(false)}
+    >
+      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      {visible && createPortal(
+        <div style={{
+          position: 'absolute',
+          top: coords.top,
+          left: coords.left,
+          zIndex: 99999,
+          backgroundColor: '#0f1b2d',
+          border: '1px solid #1e3a5f',
+          borderRadius: 6,
+          padding: '10px 12px',
+          width: 310,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          pointerEvents: 'none',
+          fontFamily: 'monospace',
+          fontSize: '0.7rem',
+        }}>
+          {content}
+        </div>,
+        document.body
+      )}
+    </span>
+  )
+}
+
+// ── Contenido de Tooltips ──────────────────────────────────────────────────
+
+const TOOLTIP_PEAK = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      📊 PEAK — Tamaño máximo del wall
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Mayor qty observada desde que el wall fue trackeado
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['>= 100 BTC', '#22d3ee', 'Wall institucional grande'],
+          ['50–99 BTC',  '#f59e0b', 'Wall significativo'],
+          ['20–49 BTC',  '#94a3b8', 'Wall menor'],
+          ['< 20 BTC',   '#475569', 'Volumen normal'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
+      Si el peak no se toca en más de 4h (PEAK_DECAY_AFTER_S), decae automáticamente a max(qty actual × 1.5, qty) para reflejar el estado reciente del nivel.
+    </div>
+  </div>
+)
+
+const TOOLTIP_PEAK_AGE = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      ⏰ PEAK AGE — Hace cuánto se midió el peak
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Tiempo desde la última actualización del peak histórico
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['< 30m',    '#22d3ee', 'Peak fresco, wall acaba de tener volumen máximo'],
+          ['30m–2h',   '#94a3b8', 'Peak reciente, referencia confiable'],
+          ['2h–4h',    '#f59e0b', 'Peak envejecido, evaluá si sigue siendo relevante'],
+          ['>= 4h',    '#ef4444', 'Peak en decay automático'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
+      Tras 4h sin actualizarse, el peak baja gradualmente al max(qty × 1.5, qty actual) para no distorsionar el % restante.
+    </div>
+  </div>
+)
+
+const TOOLTIP_PCT = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      📉 % RESTANTE — Cuánto del peak sigue activo
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      qty actual / peak_qty
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['>= 80%', '#94a3b8', 'Wall intacto, sigue cerca del peak'],
+          ['50–80%', '#f59e0b', 'Wall siendo consumido o reducido'],
+          ['20–50%', '#22d3ee', 'Wall reducido sustancialmente'],
+          ['< 20%',  '#ef4444', 'Wall casi consumido, próximo a salir del tracking'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
+      Si % se mantiene &lt; 20% por más de 3 min (TRACKED_MAX_REDUCED_S=180s), el wall se elimina del tracking.
+    </div>
+  </div>
+)
+
+const TOOLTIP_Z = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      📈 Z-SCORE &amp; TREND
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Significancia estadística (MAD) + dirección del qty (5% threshold)
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['z >= 4σ', '#ef4444', 'Wall extremadamente anómalo'],
+          ['z 3–4σ',  '#f97316', 'Wall muy importante'],
+          ['z 2–3σ',  '#f59e0b', 'Wall importante (umbral mínimo Z_THRESHOLD)'],
+          ['↑ creciendo', '#22c55e', 'qty creciendo (>+5% vs anterior)'],
+          ['= estable',   '#94a3b8', 'qty estable (±5%)'],
+          ['↓ cayendo',   '#f97316', 'qty cayendo (>-5% vs anterior)'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
+      Z-score MAD robusto a outliers, computado sobre todos los buckets dentro de la ventana del preset.
+    </div>
+  </div>
+)
+
+const TOOLTIP_PERSIST = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      ⏱️ PERSISTENCIA — Edad del wall
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Tiempo desde first_seen del bucket en el orderbook
+    </div>
+    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.65rem' }}>
+      <tbody>
+        {[
+          ['< 30s',    '#475569', 'No elegible aún (filtro anti-spoofing)'],
+          ['30s–30m',  '#22d3ee', 'Wall con relevancia inicial'],
+          ['30m–4h',   '#f59e0b', 'Wall intradía consolidado'],
+          ['>= 4h',    '#94a3b8', 'Wall persistente / institucional'],
+        ].map(([range, color, desc]) => (
+          <tr key={range} style={{ borderBottom: '1px solid #1e293b' }}>
+            <td style={{ color, fontWeight: 700, paddingRight: 8, paddingTop: 3, paddingBottom: 3, whiteSpace: 'nowrap' }}>{range}</td>
+            <td style={{ color: '#cbd5e1' }}>{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <div style={{ marginTop: 8, padding: '5px 7px', backgroundColor: '#081120', borderRadius: 4, borderLeft: '2px solid #92400e', color: '#7a9bbf', fontStyle: 'italic', fontSize: '0.65rem' }}>
+      Walls que reaparecen en &lt; 3s (WALL_REAPPEAR_WINDOW) conservan su first_seen original. Solo entran walls con persistencia ≥ 30s y z ≥ 2σ.
+    </div>
+  </div>
+)
 
 // ── Fila de nivel ──────────────────────────────────────────────────────────
 
@@ -109,6 +340,11 @@ function LevelRow({ level, side }) {
   const pctBg     = pctCellBg(pct)
   const pctText   = Math.round(pct * 100) + '%'
 
+  // Campos v4 — Peak Decay
+  const peakAgeSec = level.peak_age_seconds ?? 0
+  const peakAgeStr = formatPeakAge(peakAgeSec)
+  const peakAgeCol = peakAgeColor(peakAgeSec)
+
   return (
     <tr style={{ background: bg }}>
       <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', whiteSpace: 'nowrap' }}>
@@ -119,6 +355,9 @@ function LevelRow({ level, side }) {
       </td>
       <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {formatQty(peakQty)}
+      </td>
+      <td style={{ color: peakAgeCol, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+        {peakAgeStr}
       </td>
       <td style={{ background: pctBg, color: TEXT, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {pctText}
@@ -139,7 +378,7 @@ function LevelRow({ level, side }) {
 function PivotRow({ price }) {
   return (
     <tr style={{ background: 'rgba(245,158,11,0.12)', borderTop: `1px solid ${PIVOT_COLOR}`, borderBottom: `1px solid ${PIVOT_COLOR}` }}>
-      <td colSpan={6} style={{ color: PIVOT_COLOR, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'center', fontWeight: 700 }}>
+      <td colSpan={7} style={{ color: PIVOT_COLOR, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'center', fontWeight: 700 }}>
         {formatPrice(price)} ← actual
       </td>
     </tr>
@@ -147,12 +386,7 @@ function PivotRow({ price }) {
 }
 
 // ── Header de tabla ────────────────────────────────────────────────────────
-// Render dos filas de header. Soporta wrap en <thead> (para la primera sección,
-// arriba de la tabla) o como filas sueltas dentro de un <tbody> (para la segunda
-// sección, BIDS). HTML5 sólo permite UN <thead> por <table>, por eso BIDS va
-// como filas-header dentro de su tbody — válido y semánticamente equivalente.
-//
-// Columnas v2: Precio | Qty | Peak | % | z↕ | Persist.
+// Columnas v4: Precio | Qty | Peak | Peak Age | % | z↕ | Persist.
 
 function HeaderRows({ side }) {
   const color = side === 'bid' ? GREEN : RED
@@ -160,17 +394,28 @@ function HeaderRows({ side }) {
   return (
     <>
       <tr style={{ borderBottom: `1px solid ${BORDER}` }}>
-        <th colSpan={6} style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', background: BG_HEADER, letterSpacing: '0.08em' }}>
+        <th colSpan={7} style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', background: BG_HEADER, letterSpacing: '0.08em' }}>
           {label}
         </th>
       </tr>
       <tr style={{ background: BG_HEADER }}>
         <th style={thStyle}>Precio</th>
         <th style={{ ...thStyle, textAlign: 'right' }}>Qty</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>Peak</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>%</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>z↕</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>Persist.</th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>
+          <ColumnTooltip label="Peak" content={TOOLTIP_PEAK} align="right" />
+        </th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>
+          <ColumnTooltip label="Peak Age" content={TOOLTIP_PEAK_AGE} align="right" />
+        </th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>
+          <ColumnTooltip label="%" content={TOOLTIP_PCT} align="right" />
+        </th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>
+          <ColumnTooltip label="z↕" content={TOOLTIP_Z} align="right" />
+        </th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>
+          <ColumnTooltip label="Persist." content={TOOLTIP_PERSIST} align="right" />
+        </th>
       </tr>
     </>
   )
@@ -323,11 +568,12 @@ export default function PassiveLevelsTable() {
       <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
           <colgroup>
-            <col style={{ width: '26%' }} />
-            <col style={{ width: '22%' }} />
-            <col style={{ width: '20%' }} />
+            <col style={{ width: '23%' }} />
+            <col style={{ width: '19%' }} />
+            <col style={{ width: '17%' }} />
             <col style={{ width: '9%' }} />
-            <col style={{ width: '10%' }} />
+            <col style={{ width: '8%' }} />
+            <col style={{ width: '11%' }} />
             <col style={{ width: '13%' }} />
           </colgroup>
 
@@ -336,7 +582,7 @@ export default function PassiveLevelsTable() {
           <tbody>
             {sortedAsks.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={7} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles ask
                 </td>
               </tr>
@@ -359,7 +605,7 @@ export default function PassiveLevelsTable() {
             <HeaderRows side="bid" />
             {sortedBids.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={7} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles bid
                 </td>
               </tr>
