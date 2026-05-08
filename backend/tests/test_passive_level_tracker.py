@@ -1555,3 +1555,121 @@ class TestBandedZscore:
             # Bandas estrictamente crecientes
             for i in range(1, len(bands)):
                 assert bands[i] > bands[i-1], f"{preset}: bandas no estrictamente crecientes"
+
+
+# ── Section v6 — Outer-pool fallback (Opción C) ──────────────────────────────
+
+class TestOuterPoolFallback:
+    """Banda esparsa en WIDE usa pool de bandas externas (excluye band 0 dense)."""
+
+    def test_wide_sparse_band2_uses_outer_pool_not_global(self):
+        """Wall solitario en banda 2 de WIDE compite contra pool outer (sin band 0).
+
+        Antes (v5): fallback global incluía monstruos band 0 → wall lejano no qualifica.
+        Ahora (v6): pool excluye band 0 → wall lejano sí qualifica.
+        """
+        t = make_tracker("WIDE", price=100_000.0)
+        bids = {}
+        # Band 0 (0-1%): buckets densos con qty grandes (market making).
+        # Bucket size=$250 — uso paso $250 para garantizar buckets distintos.
+        for i in range(8):
+            bids[99_000.0 + i * 250.0] = 50.0 + i * 5.0  # 50-85 BTC
+        # Band 1 (1-3%): 4 buckets con qty pequeña (paso $250)
+        for i in range(4):
+            bids[97_500.0 + i * 250.0] = 2.0 + i * 0.5  # 2.0-3.5 BTC
+        # Band 2 (3-10%): solo 1 wall solitario de 25 BTC (esparsa, < MIN_BAND_POPULATION)
+        bids[95_000.0] = 25.0
+        feed(t, bids, {})
+
+        wall_b2_bp = round(95_000.0 / t._bucket_size) * t._bucket_size
+        wall_b2 = t._bid_buckets[wall_b2_bp]
+        # Con outer-pool fallback: pool = band 1 [2.0, 2.5, 3.0, 3.5] + band 2 [25.0]
+        # = [2.0, 2.5, 3.0, 3.5, 25.0] → median 3.0, MAD pequeño → z para 25 muy alto
+        # Con fallback global (v5): incluiría band 0 (50-85) → median ~30 → z negativo
+        assert wall_b2.zscore >= Z_THRESHOLD, (
+            f"Wall solo en band 2 debería qualificar via outer-pool fallback "
+            f"(z={wall_b2.zscore}, esperado >= {Z_THRESHOLD})"
+        )
+
+    def test_wide_sparse_band_falls_back_to_global_when_outer_pool_also_sparse(self):
+        """Si band 1 y band 2 ambas <2 buckets juntas → fallback final a global."""
+        t = make_tracker("WIDE", price=100_000.0)
+        bids = {}
+        # Band 0: dense (12 buckets)
+        for i in range(12):
+            bids[99_000.0 + i * 100.0] = 30.0
+        # Band 2: solo 1 bucket (no hay band 1 — outer pool tiene solo 1 elemento → no qualifica)
+        bids[95_000.0] = 15.0
+        feed(t, bids, {})
+
+        wall_b2_bp = round(95_000.0 / t._bucket_size) * t._bucket_size
+        wall_b2 = t._bid_buckets[wall_b2_bp]
+        # Outer pool tiene solo el wall (1 elemento) → fallback global (median 30, MAD 0)
+        # z = (15 - 30) / sigma → negativo. Test: que no rompa, no que qualifique.
+        assert wall_b2.zscore < 0, (
+            f"Con outer pool insuficiente, fallback global aplica (z={wall_b2.zscore})"
+        )
+
+    def test_medium_sparse_band_still_uses_global_fallback(self):
+        """MEDIUM solo tiene 2 bandas — no hay outer pool, mantiene global fallback."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bids = {}
+        # Band 0: 12 buckets pequeños (1 BTC c/u)
+        for i in range(12):
+            bids[99_500.0 + i * 50.0] = 1.0
+        # Band 1: 1 wall solitario de 30 BTC
+        bids[98_000.0] = 30.0
+        feed(t, bids, {})
+
+        wall_bp = round(98_000.0 / t._bucket_size) * t._bucket_size
+        wall = t._bid_buckets[wall_bp]
+        # Fallback global (median ~1, MAD ~0) → wall destaca masivamente
+        assert wall.zscore > 4.0, (
+            f"MEDIUM con band 1 esparsa cae a global y wall debería destacar (z={wall.zscore})"
+        )
+
+    def test_wide_dense_band_does_not_use_outer_pool(self):
+        """Si la banda tiene población suficiente, usa stats propias (no pool)."""
+        t = make_tracker("WIDE", price=100_000.0)
+        bids = {}
+        # Band 0: 5 buckets pequeños
+        for i in range(5):
+            bids[99_500.0 + i * 100.0] = 50.0
+        # Band 1: 5 buckets normales + 1 wall
+        for i in range(5):
+            bids[98_000.0 + i * 100.0] = 5.0
+        bids[97_500.0] = 25.0  # wall en band 1 (banda con 6 buckets ≥ MIN_BAND_POPULATION)
+        feed(t, bids, {})
+
+        wall_bp = round(97_500.0 / t._bucket_size) * t._bucket_size
+        wall = t._bid_buckets[wall_bp]
+        # Banda 1 tiene 6 buckets [5,5,5,5,5,25] → usa stats propias, no fallback
+        # median=5, MAD=0 → sigma=epsilon, z muy alto
+        assert wall.zscore > 4.0, (
+            f"Wall en banda densa usa stats propias (z={wall.zscore})"
+        )
+
+    def test_outer_pool_excludes_band_0_explicitly(self):
+        """Verificar que outer pool excluye band 0 incluso cuando band 0 tiene outliers."""
+        t = make_tracker("WIDE", price=100_000.0)
+        bids = {}
+        # Band 0: 1 monstruo gigante (que aplastaría stats globales)
+        bids[100_000.0] = 500.0
+        # Resto de band 0: pequeño
+        for i in range(8):
+            bids[99_500.0 + i * 50.0] = 2.0
+        # Band 1: 4 buckets normales
+        for i in range(4):
+            bids[97_500.0 + i * 100.0] = 5.0
+        # Band 2: 1 wall solitario de 20 BTC
+        bids[95_000.0] = 20.0
+        feed(t, bids, {})
+
+        wall_b2_bp = round(95_000.0 / t._bucket_size) * t._bucket_size
+        wall_b2 = t._bid_buckets[wall_b2_bp]
+        # Outer pool = band 1 + band 2 = [5,5,5,5,20] median 5, sigma chico → wall con z alto
+        # Si hubiese caído a global (con monstruo 500), wall b2 sería casi z=0 o negativo
+        assert wall_b2.zscore >= Z_THRESHOLD, (
+            f"Wall en band 2 debería qualificar gracias al outer pool excluyendo band 0 "
+            f"(z={wall_b2.zscore})"
+        )

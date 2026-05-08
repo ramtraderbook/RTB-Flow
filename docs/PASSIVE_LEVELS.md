@@ -503,3 +503,37 @@ comparación estadística).
 - Sin umbrales hardcoded en BTC: cada banda ajusta su threshold según su población
 - En zonas con masa similar de market making (ej: rangos de consolidación), el
   comportamiento es idéntico al z-score global (todos dentro de una sola banda)
+
+---
+
+## Erratum v6 — Outer-pool fallback para bandas esparsas (Opción C)
+
+### Problema detectado tras v5
+
+Con z-score por banda implementado (v5), las bandas con menos de `MIN_BAND_POPULATION = 2`
+buckets caían en fallback a stats globales del lado. Pero las stats globales **incluyen
+band 0** (la zona dense de market making) — el problema original que v5 buscaba resolver.
+
+Resultado: en WIDE con preset ±10%, walls solitarios genuinos en band 2 (3-10% del
+precio) seguían sin destacar porque el global aplastaba sus z-scores.
+
+### Solución v6 — Pool de bandas externas (Opción C)
+
+Cuando una banda es esparsa, se usa un fallback **inteligente**:
+
+1. **WIDE (3 bandas)**: si banda 1 o 2 es esparsa, se computa un **outer pool** = pool
+   de buckets activos en bandas 1+ (excluyendo band 0). Este pool refleja la liquidez
+   típica fuera de la zona de market making → walls solitarios en bandas profundas
+   compiten contra una baseline realista.
+
+2. **MEDIUM/TIGHT (1-2 bandas)**: no hay "outer pool" porque solo hay 1-2 bandas en total.
+   Se mantiene el fallback global (comportamiento v5).
+
+3. **Fallback final**: si el outer pool resulta esparso también (<2 buckets total entre
+   bandas 1+), se cae a stats globales del lado. Caso edge.
+
+### Resultado operativo esperado
+
+- En WIDE, walls institucionales aislados en bandas profundas (band 2 ≥ 3% del precio)
+  ahora qualifican comparados contra la liquidez típica de bandas no-cercanas.
+- En MEDIUM y TIGHT no hay cambio (no aplica el problema).

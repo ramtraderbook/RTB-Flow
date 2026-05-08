@@ -455,3 +455,68 @@ asimétrica). Implementaciones consideradas:
 detección de wall lejano gracias al banding, fallback global para banda
 esparsa, independencia de bandas (wall en banda 0 no contamina banda 1),
 consistencia de PRESET_BANDS vs PRESETS.
+
+---
+
+## Evolución v6 — Outer-pool fallback (Opción C)
+
+### Contexto
+
+Tras desplegar v5 (banded z-score), el usuario reportó que la tabla seguía mostrando
+solo 2-3 walls cerca del precio durante observación de 20+ minutos. Análisis:
+
+- v5 calcula z-score por banda — correcto cuando la banda tiene población suficiente
+- Bandas esparsas caían a fallback global, lo cual incluía band 0 (zona densa de market
+  making) → mismo problema que v5 quería resolver
+
+Walls solitarios genuinos en band 2 (3-10% del precio en WIDE) no qualificaban porque
+la mediana global era dominada por los monstruos de band 0.
+
+### Decisión
+
+Fallback de tres niveles para bandas esparsas:
+
+```python
+if len(band_buckets) >= MIN_BAND_POPULATION:
+    # Stats propias (banda densa)
+elif outer_pool_stats is not None and band_idx >= 1:
+    # WIDE: pool de bandas 1+ (excluye band 0 monsters)
+else:
+    # Fallback final: stats globales del lado
+```
+
+`outer_pool_stats` se pre-computa cuando el preset tiene >=3 bandas (solo WIDE) y
+contiene buckets activos en bandas 1+ (excluye band 0). Si el pool es esparso (<2
+buckets), no se construye y se cae a global.
+
+### Alternativas descartadas
+
+**Lower Z_THRESHOLD a 1.5** (descartado): introduce ruido en TODAS las bandas, no solo
+en las esparsas. El usuario quería el filtro estricto, no relajarlo globalmente.
+
+**Override por qty absoluta (ej: ≥30 BTC siempre qualifica)** (descartado): reintroduce
+hardcoded BTC threshold que el sistema explícitamente busca evitar.
+
+**Fallback a banda vecina (band 1 para band 2 sparse)** (considerado pero más complejo):
+funcionalmente similar al outer pool si solo hay 2 bandas no-0, pero con caso edge si la
+banda vecina también es esparsa. El outer pool generaliza mejor.
+
+### Consecuencias
+
+**Positivas:**
+- Walls aislados en bandas profundas de WIDE ahora qualifican consistentemente
+- Sin reintroducir thresholds en BTC
+- Comportamiento de MEDIUM/TIGHT inalterado (no aplicable)
+
+**Negativas:**
+- Outer pool depende de que band 1 tenga liquidez típica (no extremadamente sparse).
+  Si band 1 está totalmente vacía y solo hay 1 wall en band 2, el outer pool tiene 1
+  elemento → fallback a global → comportamiento v5.
+- Mayor complejidad: 3 caminos de fallback en lugar de 2.
+
+### Tests
+
+`TestOuterPoolFallback` con 5 tests cubre: WIDE band 2 esparsa qualifica via outer pool,
+fallback final a global cuando outer pool insuficiente, MEDIUM mantiene fallback global,
+banda densa usa stats propias (no pool), outer pool excluye band 0 explícitamente
+(monstruo en band 0 no afecta wall en band 2).

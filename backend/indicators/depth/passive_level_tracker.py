@@ -429,13 +429,27 @@ class PassiveLevelTracker:
                 return i
         return len(bands) - 1  # fallback: última banda (no debería pasar si está en ventana)
 
+    def _stats(self, buckets_list: list[BucketInfo]) -> tuple[float, float]:
+        """Devuelve (median, sigma_eq) para una lista de buckets activos."""
+        qtys = [b.qty for b in buckets_list]
+        median = statistics.median(qtys)
+        mad = statistics.median([abs(q - median) for q in qtys])
+        sigma_eq = max(1.4826 * mad, MAD_EPSILON)
+        return median, sigma_eq
+
     def _compute_side_zscores(self, buckets: dict[float, BucketInfo]) -> None:
         """Z-score robusto MAD por banda — buckets compiten solo con sus pares de banda.
 
-        Si una banda es esparsa (< MIN_BAND_POPULATION buckets), sus buckets caen
-        en fallback a las stats GLOBALES del lado. Esto preserva la detección de
-        walls aislados en zonas profundas (ej: una orden institucional sola en
-        banda [3%, 10%] sigue siendo detectable comparada al global).
+        Cuando una banda es esparsa (< MIN_BAND_POPULATION buckets), aplicamos
+        un fallback que prioriza preservar la sensibilidad a walls institucionales
+        en zonas profundas (Opción C — "outer pool" en lugar de global directo):
+
+        1. Para WIDE (3 bandas): si banda 1 o 2 es esparsa, fallback a pool de
+           bandas externas (1 ∪ 2 sin banda 0). Esto evita que la masa de market
+           making cercano (band 0) aplaste el wall solitario en zona profunda.
+        2. Para MEDIUM/TIGHT (1-2 bandas): no hay "outer pool" — fallback a stats
+           globales del lado (comportamiento original).
+        3. Si el outer pool queda esparso también: fallback final a global del lado.
         """
         active = [b for b in buckets.values() if b.qty > 0]
         if not active:
@@ -443,11 +457,13 @@ class PassiveLevelTracker:
                 b.zscore = 0.0
             return
 
-        # Stats globales del lado (fallback para bandas esparsas)
-        all_qtys = [b.qty for b in active]
-        global_median = statistics.median(all_qtys)
-        global_mad = statistics.median([abs(q - global_median) for q in all_qtys])
-        global_sigma = max(1.4826 * global_mad, MAD_EPSILON)
+        # Inactivos → z=0
+        for b in buckets.values():
+            if b.qty <= 0:
+                b.zscore = 0.0
+
+        # Stats globales del lado (fallback final)
+        global_median, global_sigma = self._stats(active)
 
         # Agrupar por banda
         bands_buckets: dict[int, list[BucketInfo]] = {}
@@ -455,24 +471,27 @@ class PassiveLevelTracker:
             idx = self._band_index(b.bucket_price)
             bands_buckets.setdefault(idx, []).append(b)
 
-        # Inactivos → z=0
-        for b in buckets.values():
-            if b.qty <= 0:
-                b.zscore = 0.0
+        bands_count = len(PRESET_BANDS[self._preset])
 
-        # Computar z-score MAD dentro de cada banda (o fallback global si esparsa)
+        # Pre-computar stats del "outer pool" (bandas 1+, excluyendo band 0) para WIDE.
+        # Solo se usa si hay >=3 bandas Y el pool tiene población suficiente.
+        outer_pool_stats: tuple[float, float] | None = None
+        if bands_count >= 3:
+            outer_pool = [b for b in active if self._band_index(b.bucket_price) >= 1]
+            if len(outer_pool) >= MIN_BAND_POPULATION:
+                outer_pool_stats = self._stats(outer_pool)
+
+        # Computar z-score MAD por banda (o fallback inteligente si esparsa)
         for band_idx, band_buckets in bands_buckets.items():
-            if len(band_buckets) < MIN_BAND_POPULATION:
-                # Banda esparsa → fallback a stats globales (wall solitario sigue detectable)
-                for b in band_buckets:
-                    b.zscore = (b.qty - global_median) / global_sigma
-                continue
-
-            qtys = [b.qty for b in band_buckets]
-            median = statistics.median(qtys)
-            deviations = [abs(q - median) for q in qtys]
-            mad = statistics.median(deviations)
-            sigma_eq = max(1.4826 * mad, MAD_EPSILON)
+            if len(band_buckets) >= MIN_BAND_POPULATION:
+                # Banda con población suficiente → stats propias
+                median, sigma_eq = self._stats(band_buckets)
+            elif outer_pool_stats is not None and band_idx >= 1:
+                # Banda esparsa exterior en WIDE → usar outer pool (excluye band 0)
+                median, sigma_eq = outer_pool_stats
+            else:
+                # Sin outer pool (TIGHT/MEDIUM) o banda 0 esparsa → fallback global
+                median, sigma_eq = global_median, global_sigma
 
             for b in band_buckets:
                 b.zscore = (b.qty - median) / sigma_eq
