@@ -3893,7 +3893,7 @@ al `WallDetector` (no lo reemplaza):
 | Componente | Umbral | Anti-spoofing | Algoritmo |
 |-----------|--------|---------------|-----------|
 | `WallDetector` | Absoluto (≥5 BTC) + sigma estático | No | mean + 2σ |
-| `PassiveLevelTracker` | Z-score MAD dinámico (z ≥ 2.0) | Sí (30s) | MAD robusto por lado |
+| `PassiveLevelTracker` | Z-score MAD dinámico (z ≥ 2.0) | Sí (30s) | MAD robusto **por banda de distancia** (v5) |
 
 #### Algoritmo — Z-score MAD
 
@@ -3905,8 +3905,16 @@ Para cada lado (bid / ask) por separado:
        Solo niveles dentro de [mid × (1 - window_pct/100), mid × (1 + window_pct/100)]
        Sumar qty de niveles raw que caigan en el mismo bucket
 
-  2. Calcular z-score MAD:
-       mediana = mediana(qtys de todos los buckets del lado)
+  2. Agrupar buckets por BANDA de distancia al precio (v5):
+       TIGHT  → 1 banda  [0, 1%]
+       MEDIUM → 2 bandas [0, 1%], [1%, 3%]
+       WIDE   → 3 bandas [0, 1%], [1%, 3%], [3%, 10%]
+     Cada banda computa su z-score independiente — walls lejanos no se aplastan
+     por la masa de market making cerca del precio. Si una banda tiene <2 buckets
+     activos (esparsa), sus buckets caen en fallback a stats globales del lado.
+
+  3. Calcular z-score MAD (por banda o global si esparsa):
+       mediana = mediana(qtys de buckets en la banda)
        MAD     = mediana(|qty - mediana| para cada bucket)
        sigma_eq = 1.4826 × MAD
        z(bucket) = (qty - mediana) / max(sigma_eq, 0.01)

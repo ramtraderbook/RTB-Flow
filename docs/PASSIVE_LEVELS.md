@@ -43,17 +43,33 @@ especifica `round()` como decisión explícita porque produce agrupación más c
 La diferencia es invisible en BTCUSDT donde los precios se mueven en intervalos frecuentes. Ver
 `docs/ADR/ADR-passive-levels.md` para el análisis completo.
 
-### 2. Z-score MAD robusto
+### 2. Z-score MAD robusto **POR BANDA** (v5)
 
-Para cada lado (bid/ask por separado):
+Para cada lado (bid/ask por separado), **dentro de cada banda de distancia al precio**:
 
 ```
-buckets_side  = lista de qty de todos los buckets en la ventana
-mediana       = mediana(buckets_side)
-MAD           = mediana(|qty - mediana| para cada qty en buckets_side)
-sigma_eq      = 1.4826 × MAD        # equivalente a std bajo normalidad
-zscore(qty)   = (qty - mediana) / max(sigma_eq, 0.01)
+banda          = banda según distancia(bucket, precio_actual) y PRESET_BANDS[preset]
+buckets_banda  = buckets activos en esa banda
+mediana        = mediana(buckets_banda)
+MAD            = mediana(|qty - mediana| para cada qty en buckets_banda)
+sigma_eq       = 1.4826 × MAD                       # equivalente a std bajo normalidad
+zscore(qty)    = (qty - mediana) / max(sigma_eq, 0.01)
 ```
+
+**Por qué bandas:** la liquidez en BTCUSDT está enormemente concentrada cerca del precio. Un
+z-score sobre toda la ventana queda dominado por la masa de buckets pegados al precio, y walls
+significativos a 2-3% se descartan como "promedio". El banding hace que cada zona compita solo
+con sus pares, exponiendo walls institucionales en zonas profundas.
+
+| Preset | Bandas |
+|--------|--------|
+| TIGHT  | 1 banda: [0, 1%] |
+| MEDIUM | 2 bandas: [0, 1%], [1%, 3%] |
+| WIDE   | 3 bandas: [0, 1%], [1%, 3%], [3%, 10%] |
+
+**Fallback global para bandas esparsas:** si una banda tiene < `MIN_BAND_POPULATION = 2`
+buckets activos, los buckets caen al cómputo de stats GLOBALES del lado (preserva detección
+de walls solitarios en zonas profundas).
 
 Se usa MAD (Median Absolute Deviation) en lugar de media+std porque los walls son exactamente
 los outliers que se busca detectar — mean+std se contamina con esos outliers y subestima su
@@ -99,7 +115,7 @@ eliminaría muros longevos importantes. Ver ADR para la justificación.
 |---------|--------|----------------------|---------|----------|
 | TIGHT   | $50    | ±1% del mid-price    | No      | Micro-walls cerca del precio (alta resolución) |
 | MEDIUM  | $100   | ±3% del mid-price    | Sí      | Walls intradía (zona operativa típica) |
-| WIDE    | $250   | ±5% del mid-price    | No      | Zonas de liquidez profundas (walls institucionales) |
+| WIDE    | $250   | ±10% del mid-price   | No      | Análisis de profundidad institucional |
 
 > **v3 — Erratum (calibración real basada en diagnóstico de Binance):** los presets
 > originales (±2,5%/±5%/±10%) eran funcionalmente idénticos en cobertura porque
@@ -449,3 +465,41 @@ La tabla pasó de 6 a 7 columnas: **Precio | Qty | Peak | Peak Age | % | z↕ | 
 5 headers tienen tooltip: **Peak**, **Peak Age**, **%**, **z↕**, **Persist.**
 Patrón copiado de `TradeActivityTable.jsx`: `ColumnTooltip` con `createPortal` a `document.body`
 para evitar clipping por `overflow: hidden`.
+
+---
+
+## Erratum v5 — Z-score por bandas de distancia (anti-aplastamiento)
+
+### Problema detectado
+
+El cálculo de z-score MAD sobre toda la ventana del preset **"aplastaba" walls
+significativos en zonas profundas**. En BTCUSDT la liquidez está enormemente
+concentrada cerca del precio (market making denso), entonces:
+
+- La mediana global y el MAD están dominados por buckets cercanos al precio
+- Walls a 2-3% del precio (institucionales medianos) quedaban con z-score bajo
+- Solo aparecían los **monstruos** cerca del precio, perdiendo profundidad
+
+### Solución: bandas de distancia independientes
+
+Cada preset define un set de bandas. El z-score se computa **dentro de cada
+banda** — los buckets compiten solo con sus pares de la misma zona.
+
+| Preset | Bandas |
+|--------|--------|
+| TIGHT  | 1 banda: [0, 1%] |
+| MEDIUM | 2 bandas: [0, 1%], [1%, 3%] |
+| WIDE   | 3 bandas: [0, 1%], [1%, 3%], [3%, 10%] |
+
+Constante `MIN_BAND_POPULATION = 2`: si una banda tiene menos de 2 buckets
+activos, sus buckets caen en **fallback a stats globales del lado** (preserva
+detección de walls aislados en zonas profundas que de otra forma quedarían sin
+comparación estadística).
+
+### Resultado operativo
+
+- **Walls a 2-3% (MEDIUM)** que antes se descartaban ahora aparecen
+- **Walls a 5-8% (WIDE)** son visibles cuando hay liquidez institucional ahí
+- Sin umbrales hardcoded en BTC: cada banda ajusta su threshold según su población
+- En zonas con masa similar de market making (ej: rangos de consolidación), el
+  comportamiento es idéntico al z-score global (todos dentro de una sola banda)

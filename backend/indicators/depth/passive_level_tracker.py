@@ -37,6 +37,17 @@ PRESETS: dict[str, tuple[float, float]] = {
     "WIDE":   (250.0, 10.0),  # análisis de profundidad institucional
 }
 
+# Bandas de distancia (en %) por preset — el z-score se calcula DENTRO de cada
+# banda independientemente, para que walls lejanos no compitan con la masa de
+# market making cerca del precio. Los upper bounds son exclusivos del nivel siguiente.
+PRESET_BANDS: dict[str, list[float]] = {
+    "TIGHT":  [1.0],                # 1 banda: [0, 1%]
+    "MEDIUM": [1.0, 3.0],           # 2 bandas: [0, 1%], [1%, 3%]
+    "WIDE":   [1.0, 3.0, 10.0],     # 3 bandas: [0, 1%], [1%, 3%], [3%, 10%]
+}
+
+MIN_BAND_POPULATION = 2  # mínimo de buckets en banda para computar z-score (sino → z=0)
+
 Z_THRESHOLD = 2.0          # z mínimo para ser candidato
 MIN_PERSISTENCE_S = 30.0   # segundos mínimos para ser elegible
 WALL_REAPPEAR_WINDOW = 3.0 # segundos: reaparición rápida reutiliza first_seen
@@ -397,26 +408,74 @@ class PassiveLevelTracker:
     # ── Lógica interna — Z-score MAD ──────────────────────────────────────────
 
     def _compute_zscores(self) -> None:
-        """Calcula z-score MAD por lado sobre los buckets activos en ventana."""
+        """Calcula z-score MAD POR BANDA de distancia al precio.
+
+        Cada banda tiene su propia población — un wall lejos del precio compite
+        solo con sus pares de banda, no con la masa de market making cercano.
+        Esto evita que walls institucionales en zonas profundas se descarten
+        por el efecto-aplastamiento del z-score global.
+        """
+        if self._current_price <= 0:
+            return
         self._compute_side_zscores(self._bid_buckets)
         self._compute_side_zscores(self._ask_buckets)
 
+    def _band_index(self, bucket_price: float) -> int:
+        """Devuelve el índice de banda (0..N-1) según la distancia al precio actual."""
+        bands = PRESET_BANDS[self._preset]
+        distance_pct = abs(bucket_price - self._current_price) / self._current_price * 100.0
+        for i, upper in enumerate(bands):
+            if distance_pct <= upper:
+                return i
+        return len(bands) - 1  # fallback: última banda (no debería pasar si está en ventana)
+
     def _compute_side_zscores(self, buckets: dict[float, BucketInfo]) -> None:
-        """Z-score robusto MAD para un lado del book."""
+        """Z-score robusto MAD por banda — buckets compiten solo con sus pares de banda.
+
+        Si una banda es esparsa (< MIN_BAND_POPULATION buckets), sus buckets caen
+        en fallback a las stats GLOBALES del lado. Esto preserva la detección de
+        walls aislados en zonas profundas (ej: una orden institucional sola en
+        banda [3%, 10%] sigue siendo detectable comparada al global).
+        """
         active = [b for b in buckets.values() if b.qty > 0]
         if not active:
             for b in buckets.values():
                 b.zscore = 0.0
             return
 
-        qtys = [b.qty for b in active]
-        median = statistics.median(qtys)
-        deviations = [abs(q - median) for q in qtys]
-        mad = statistics.median(deviations)
-        sigma_eq = max(1.4826 * mad, MAD_EPSILON)
+        # Stats globales del lado (fallback para bandas esparsas)
+        all_qtys = [b.qty for b in active]
+        global_median = statistics.median(all_qtys)
+        global_mad = statistics.median([abs(q - global_median) for q in all_qtys])
+        global_sigma = max(1.4826 * global_mad, MAD_EPSILON)
 
+        # Agrupar por banda
+        bands_buckets: dict[int, list[BucketInfo]] = {}
         for b in active:
-            b.zscore = (b.qty - median) / sigma_eq
+            idx = self._band_index(b.bucket_price)
+            bands_buckets.setdefault(idx, []).append(b)
+
+        # Inactivos → z=0
+        for b in buckets.values():
+            if b.qty <= 0:
+                b.zscore = 0.0
+
+        # Computar z-score MAD dentro de cada banda (o fallback global si esparsa)
+        for band_idx, band_buckets in bands_buckets.items():
+            if len(band_buckets) < MIN_BAND_POPULATION:
+                # Banda esparsa → fallback a stats globales (wall solitario sigue detectable)
+                for b in band_buckets:
+                    b.zscore = (b.qty - global_median) / global_sigma
+                continue
+
+            qtys = [b.qty for b in band_buckets]
+            median = statistics.median(qtys)
+            deviations = [abs(q - median) for q in qtys]
+            mad = statistics.median(deviations)
+            sigma_eq = max(1.4826 * mad, MAD_EPSILON)
+
+            for b in band_buckets:
+                b.zscore = (b.qty - median) / sigma_eq
 
         # Buckets con qty=0 → z=0
         for b in buckets.values():

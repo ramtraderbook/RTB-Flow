@@ -19,6 +19,8 @@ from backend.indicators.depth.passive_level_tracker import (
     PassiveLevelTracker,
     BucketInfo,
     PRESETS,
+    PRESET_BANDS,
+    MIN_BAND_POPULATION,
     Z_THRESHOLD,
     MIN_PERSISTENCE_S,
     WALL_REAPPEAR_WINDOW,
@@ -1447,3 +1449,109 @@ class TestPresetReset:
         assert len(t._bid_buckets) == bucket_count, (
             "Buckets no deben limpiarse con preset inválido"
         )
+
+
+# ── Section v5 — Banded Z-score (zonas de profundidad independientes) ────────
+
+class TestBandedZscore:
+    """Tests para z-score por banda — walls lejanos no se aplastan por la masa cercana."""
+
+    def test_band_index_for_tight(self):
+        """TIGHT tiene 1 sola banda — todos los buckets caen en idx 0."""
+        t = make_tracker("TIGHT", price=100_000.0)
+        assert t._band_index(100_500.0) == 0
+        assert t._band_index(99_500.0) == 0
+
+    def test_band_index_for_medium(self):
+        """MEDIUM: banda 0=[0,1%], banda 1=(1%,3%]."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        assert t._band_index(100_500.0) == 0   # 0,5% del precio → banda 0
+        assert t._band_index(99_500.0) == 0    # -0,5% → banda 0
+        assert t._band_index(102_000.0) == 1   # +2% → banda 1
+        assert t._band_index(98_000.0) == 1    # -2% → banda 1
+        assert t._band_index(100_000.0) == 0   # 0% → banda 0
+
+    def test_band_index_for_wide(self):
+        """WIDE: banda 0=[0,1%], banda 1=(1%,3%], banda 2=(3%,10%]."""
+        t = make_tracker("WIDE", price=100_000.0)
+        assert t._band_index(100_500.0) == 0
+        assert t._band_index(102_000.0) == 1
+        assert t._band_index(105_000.0) == 2   # +5% → banda 2
+        assert t._band_index(95_000.0) == 2    # -5% → banda 2
+
+    def test_distant_wall_visible_thanks_to_banding(self):
+        """Wall lejano que antes se diluía por la masa cercana ahora califica.
+
+        Sin banding: 15 buckets cerca con qty 30-100 BTC + 1 wall a 2,5% con
+        qty 50 BTC → mediana global ~50, wall NO outlier → z bajo, no aparece.
+
+        Con banding: el wall a 2,5% (banda 1) compite solo con sus pares de banda.
+        """
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bids = {}
+        # Banda 0: 8 buckets densos cerca del precio
+        for i in range(8):
+            bids[99_500.0 + i * 100.0] = 30.0 + i * 8.0  # qty: 30, 38, 46, ..., 86
+        # Banda 1: 4 buckets con qty homogénea + 1 wall destacado
+        for i in range(4):
+            bids[98_000.0 + i * 100.0] = 5.0 + i * 1.0   # qty: 5, 6, 7, 8
+        bids[97_500.0] = 50.0  # wall a 2,5% del precio — destacado en su banda
+        feed(t, bids, {})
+
+        wall_bp = round(97_500.0 / t._bucket_size) * t._bucket_size
+        wall = t._bid_buckets[wall_bp]
+        # Con banding, el wall debe destacarse en su banda
+        assert wall.zscore >= Z_THRESHOLD, (
+            f"Wall lejano debería pasar threshold por banding (z={wall.zscore})"
+        )
+
+    def test_sparse_band_fallback_to_global_stats(self):
+        """Banda con < MIN_BAND_POPULATION buckets → fallback a stats globales."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bids = {}
+        # Banda 0: 9 buckets pequeños (1 BTC c/u)
+        for i in range(9):
+            bids[99_500.0 + i * 50.0] = 1.0
+        # Banda 1: solo 1 wall enorme — banda esparsa, fallback global
+        bids[98_000.0] = 30.0
+        feed(t, bids, {})
+
+        wall_bp = round(98_000.0 / t._bucket_size) * t._bucket_size
+        wall = t._bid_buckets[wall_bp]
+        # Con fallback global (mediana global ~1, MAD chico), el wall destaca
+        assert wall.zscore > 4.0, (
+            f"Wall solitario en banda esparsa debería destacar via fallback (z={wall.zscore})"
+        )
+
+    def test_each_band_independent_population(self):
+        """Wall en banda 0 NO contamina las stats de banda 1."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bids = {}
+        # Banda 0: monstruo de 200 BTC + 7 normales de 30 BTC
+        bids[100_000.0] = 200.0
+        for i in range(7):
+            bids[99_500.0 + i * 50.0] = 30.0
+        # Banda 1: 4 buckets normales (5 BTC) + 1 wall moderado de 25 BTC
+        for i in range(4):
+            bids[98_000.0 + i * 100.0] = 5.0
+        bids[97_500.0] = 25.0  # wall en su banda — 5x el resto
+        feed(t, bids, {})
+
+        wall_b1_bp = round(97_500.0 / t._bucket_size) * t._bucket_size
+        wall_b1 = t._bid_buckets[wall_b1_bp]
+        # El monstruo de 200 BTC en banda 0 NO debe afectar al wall de banda 1
+        assert wall_b1.zscore >= Z_THRESHOLD, (
+            f"Wall en banda 1 debería destacar independiente del monstruo en banda 0 (z={wall_b1.zscore})"
+        )
+
+    def test_preset_bands_config_consistency(self):
+        """Cada preset tiene bandas definidas y la última banda coincide con window_pct."""
+        for preset, (bucket_size, window_pct) in PRESETS.items():
+            assert preset in PRESET_BANDS, f"{preset} sin bandas definidas"
+            bands = PRESET_BANDS[preset]
+            assert bands[-1] == window_pct, (
+                f"{preset}: última banda {bands[-1]}% debe coincidir con window {window_pct}%"
+            )
+            # Bandas estrictamente crecientes
+            for i in range(1, len(bands)):
+                assert bands[i] > bands[i-1], f"{preset}: bandas no estrictamente crecientes"

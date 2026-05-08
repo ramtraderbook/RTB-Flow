@@ -383,3 +383,75 @@ Patrón copiado de `TradeActivityTable.jsx` (`ColumnTooltip` con `createPortal` 
 - El decay de 4h es un heurístico. En condiciones especiales (mercado parado por un evento macro,
   wall real que no se toca en días), el peak decaerá aunque el nivel siga siendo relevante.
   Aceptable: el campo `Peak Age` permite al trader ver cuándo ocurrió el último peak y evaluar.
+
+---
+
+## Evolución v5 — Z-score por bandas de distancia
+
+### Contexto
+
+Tras la recalibración v4 con WIDE ±10%, el usuario observó que la tabla seguía
+mostrando solo 3-4 walls cerca del precio aunque el book interno había
+acumulado liquidez profunda. Diagnóstico:
+
+> "Recién caigo en cuenta que casi siempre los niveles más pesados o con mayor
+> cantidad de órdenes serán los niveles próximos al precio. [...] estos niveles
+> próximos al precio afectan el cálculo del Z-score y por esta razón se descartan
+> los demás niveles importantes."
+
+El usuario tenía razón. Análisis matemático con población típica BTCUSDT:
+
+- Cerca del precio (0-1%): 15 buckets con 30-100 BTC (market making denso)
+- Zona profunda (2-3%): 5 buckets con 5-50 BTC (incluyendo walls institucionales)
+
+Mediana global ≈ 30-50 BTC, MAD ≈ 15. Un wall de 50 BTC a 2,5% del precio:
+z = (50 - 30) / 22 = 0,9 → no qualifica (z < 2). El wall era "promedio en lo
+global" pero **destacado en su zona** — la métrica perdía esa información.
+
+### Decisión
+
+Reemplazar `_compute_zscores` global por `_compute_side_zscores` con **bandas
+de distancia** definidas por preset. Cada banda computa median + MAD sobre su
+propia población.
+
+```python
+PRESET_BANDS = {
+    "TIGHT":  [1.0],
+    "MEDIUM": [1.0, 3.0],
+    "WIDE":   [1.0, 3.0, 10.0],
+}
+MIN_BAND_POPULATION = 2  # fallback a stats globales si banda esparsa
+```
+
+### Por qué fallback a global y no a banda vecina
+
+Bandas con <2 buckets son raras (solo en arranque o presets con liquidez muy
+asimétrica). Implementaciones consideradas:
+
+1. **Z=0 fijo si banda esparsa** (descartado): pierde detección de walls
+   solitarios genuinos en zonas profundas.
+2. **Mergear con banda vecina** (descartado): complica el algoritmo y
+   contamina la zona con datos de otra distancia.
+3. **Fallback a stats globales del lado** (elegido): comparación honesta de
+   "este bucket vs la población típica del side", preservando detección de
+   walls aislados.
+
+### Consecuencias
+
+**Positivas:**
+- Walls institucionales en zonas profundas ahora aparecen
+- Cada banda tiene threshold dinámico que se ajusta a su propia densidad
+- Sin umbrales hardcoded en BTC
+
+**Negativas:**
+- Walls dentro de una banda densa con qty similar entre sí no destacan (correcto:
+  no son anómalos en su contexto, no deberían aparecer como walls)
+- Población mínima por banda (2 buckets) puede no cumplirse al arranque del
+  tracker — fallback global lo cubre
+
+### Tests
+
+`TestBandedZscore` con 7 tests cubre: indexación de bandas por preset,
+detección de wall lejano gracias al banding, fallback global para banda
+esparsa, independencia de bandas (wall en banda 0 no contamina banda 1),
+consistencia de PRESET_BANDS vs PRESETS.
