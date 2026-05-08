@@ -252,6 +252,70 @@ un warning — no hay crash.
 
 ---
 
+---
+
+## Tracked Walls (v2)
+
+### ¿Qué es un wall TRACKED?
+
+Un wall pasa al estado **TRACKED** cuando cumple dos condiciones simultáneamente:
+- `zscore >= 2.0` (z-score MAD por encima del umbral)
+- Persistencia continua `>= 30 segundos` (anti-spoofing ya validado)
+
+Una vez TRACKED, el muro **permanece visible en la tabla aunque su z-score caiga momentáneamente** por debajo del umbral. Esto resuelve el problema del "parpadeo": las órdenes individuales dentro de un nivel de precio entran y salen del book en milisegundos, pero eso no significa que el muro haya desaparecido operativamente.
+
+### Cuándo se elimina un wall TRACKED
+
+Un bucket TRACKED solo se elimina bajo dos condiciones de desgaste persistente:
+
+| Condición | Umbral | Descripción |
+|-----------|--------|-------------|
+| Ausencia total | `qty = 0` por > **5 minutos** | Las órdenes que sostenían el muro fueron canceladas o ejecutadas |
+| Reducción extrema | `qty < 20% del peak_qty` por > **3 minutos** | El muro fue consumido sustancialmente y no se repuso |
+
+Si la qty se recupera antes de que venza el timer, el contador se resetea y el wall permanece.
+
+### Las nuevas columnas
+
+La tabla muestra 6 columnas en v2 (antes eran 4):
+
+| Columna | Descripción |
+|---------|-------------|
+| **Precio** | Precio del bucket (agrupado según preset) |
+| **Qty** | Cantidad actual en el nivel |
+| **Peak** | Cantidad máxima observada desde `first_seen`. Solo crece, nunca decrece |
+| **%** | `qty / peak_qty` como porcentaje. Color según desgaste del muro |
+| **z↕** | Z-score MAD + indicador de tendencia (↑/=/↓) |
+| **Persist.** | Tiempo desde `first_seen` |
+
+### Color coding de la columna %
+
+| Rango | Color de celda | Significado |
+|-------|----------------|-------------|
+| `>= 80%` | Sin highlight | Wall intacto — las órdenes siguen activas |
+| `50% <= x < 80%` | Amber `rgba(245,158,11,0.18)` | Wall siendo consumido |
+| `< 50%` | Naranja `rgba(249,115,22,0.22)` | Wall reducido sustancialmente |
+
+### Trend indicator
+
+El campo `trend` en el payload WS indica si la qty del nivel está creciendo o cayendo entre ciclos consecutivos:
+
+| Valor | Símbolo | Color | Descripción |
+|-------|---------|-------|-------------|
+| `+1` | `↑` | Verde `#22c55e` | qty creció > 5% vs ciclo anterior |
+| `0` | `=` | Gris `#94a3b8` | qty estable (cambio < 5%) |
+| `-1` | `↓` | Naranja `#f97316` | qty cayó > 5% vs ciclo anterior |
+
+El threshold del 5% evita ruido por fluctuaciones mínimas de centavos de BTC.
+
+### Anti-flicker: por qué los walls ahora persisten
+
+**Antes (v1):** cuando la qty de un nivel bajaba momentáneamente (por una ejecución parcial o actualización del book), el z-score caía y el wall desaparecía de la tabla. Al volver a subir, reaparecía — creando el efecto de parpadeo.
+
+**Ahora (v2):** una vez que el wall ha sido TRACKED (confirmado como muro real por z >= 2.0 durante 30s), la tabla lo muestra continuamente. El z-score sigue computándose en cada ciclo (y se muestra en la columna z↕), pero ya no es el criterio de visibilidad. El muro solo desaparece si el desgaste es sostenido (5 min sin qty, o 3 min por debajo del 20% del peak).
+
+---
+
 ## Limitaciones conocidas
 
 - **Solo modo live.** El tracker NO se instancia en el backtester. Los indicadores del

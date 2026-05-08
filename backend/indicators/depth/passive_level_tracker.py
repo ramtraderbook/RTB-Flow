@@ -7,6 +7,13 @@ Algoritmo:
 - Filtro anti-spoofing: reaparición después de > WALL_REAPPEAR_WINDOW (3s) resetea first_seen.
 - Top-10 por lado, ordenados por z-score descendente.
 
+Tracked Walls (v2):
+  Un wall "TRACKED" es un bucket que alguna vez cumplió z >= Z_THRESHOLD durante
+  MIN_PERSISTENCE_S segundos. Una vez TRACKED, persiste aunque su z-score baje
+  momentáneamente, hasta que:
+    - qty=0 por más de TRACKED_MAX_ABSENCE_S (5 min) → drop
+    - qty < 20% del peak por más de TRACKED_MAX_REDUCED_S (3 min) → drop
+
 Bandas de color (para frontend PR3):
   2.0 <= z < 3.0  → sin highlight
   3.0 <= z < 4.0  → amber rgba(245,158,11,0.18)
@@ -37,6 +44,12 @@ STALE_BUCKET_TTL = 60.0    # segundos: cuánto conservar buckets fuera de ventan
 MAD_EPSILON = 0.01         # BTC: evita div/0 cuando el libro es homogéneo
 MAX_BUCKETS_PER_SIDE = 200 # deque cap — evicción por z mínimo
 
+# ── Constantes Tracked Walls ───────────────────────────────────────────────────
+
+TRACKED_MAX_ABSENCE_S = 300.0      # qty=0 por más de 5 min → drop
+TRACKED_MIN_PCT_OF_PEAK = 0.20     # qty < 20% del peak → entra a "reducido"
+TRACKED_MAX_REDUCED_S = 180.0      # 3 min reducido por debajo del 20% → drop
+
 
 # ── Dataclass ──────────────────────────────────────────────────────────────────
 
@@ -50,6 +63,12 @@ class BucketInfo:
     last_seen: float           # epoch s
     peak_qty: float
     zscore: float = 0.0
+    # ── Tracked Walls (v2) ──────────────────────────────────────────────────
+    tracked: bool = False              # ¿alguna vez calificó como wall importante?
+    tracked_since: float = 0.0        # timestamp cuando se volvió tracked
+    prev_qty: float = 0.0             # para computar trend
+    qty_zero_since: float = 0.0       # cuando empezó qty=0 (0.0 = no está en cero)
+    qty_reduced_since: float = 0.0    # cuando bajó del 20% del peak (0.0 = no está reducido)
 
 
 # ── Tracker principal ──────────────────────────────────────────────────────────
@@ -113,14 +132,22 @@ class PassiveLevelTracker:
         now = time.time()
         self._update_buckets(bids, asks, now)
         self._compute_zscores()
+        self._update_tracking_state(now)
         self._clean_stale(now)
         self._update_indicators(now)
 
     def get_top_levels(self, n: int = 10) -> dict:
-        """Payload para WS: top-N bids y asks filtrados por persistencia >= 30s."""
+        """Payload para WS: top-N bids y asks filtrados.
+
+        Un bucket es elegible si:
+        - Es TRACKED (alguna vez cumplió z>=2.0 durante 30s), O
+        - Cumple z >= Z_THRESHOLD AND persistencia >= MIN_PERSISTENCE_S (comportamiento original)
+        """
         now = time.time()
 
         def eligible(b: BucketInfo) -> bool:
+            if b.tracked:
+                return True
             return b.zscore >= Z_THRESHOLD and (now - b.first_seen) >= MIN_PERSISTENCE_S
 
         bids_eligible = [b for b in self._bid_buckets.values() if eligible(b)]
@@ -279,16 +306,29 @@ class PassiveLevelTracker:
             if bp in buckets and buckets[bp].qty > 0:
                 # Bucket activo — actualizar en lugar de recrear
                 b = buckets[bp]
+                b.prev_qty = b.qty   # guardar antes de actualizar para trend
                 b.qty = qty
                 b.last_seen = now
-                b.peak_qty = max(b.peak_qty, qty)
+                if qty > b.peak_qty:  # peak_qty solo crece, nunca decrece
+                    b.peak_qty = qty
             else:
                 # Bucket nuevo o fue marcado como removido (qty=0)
                 # Determinar si es reaparición rápida (anti-flicker)
                 removed_at = self._recently_removed.get(key)
                 if removed_at is not None and (now - removed_at) < WALL_REAPPEAR_WINDOW:
                     # Anti-flicker: conservar first_seen original
-                    first_seen = buckets[bp].first_seen if bp in buckets else now
+                    if bp in buckets:
+                        # Reutilizar bucket existente (conserva tracked, peak_qty, etc.)
+                        b = buckets[bp]
+                        b.prev_qty = b.qty
+                        b.qty = qty
+                        b.last_seen = now
+                        if qty > b.peak_qty:
+                            b.peak_qty = qty
+                        self._recently_removed.pop(key, None)
+                        continue
+                    else:
+                        first_seen = now
                     self._recently_removed.pop(key, None)
                 else:
                     # Reaparición tardía o bucket completamente nuevo → resetear
@@ -297,6 +337,7 @@ class PassiveLevelTracker:
                 buckets[bp] = BucketInfo(
                     bucket_price=bp, qty=qty, side=side,
                     first_seen=first_seen, last_seen=now, peak_qty=qty,
+                    prev_qty=qty,
                 )
 
         # Aplicar cap evicción: si supera MAX_BUCKETS, eliminar los de z mínimo
@@ -312,7 +353,9 @@ class PassiveLevelTracker:
         self._recently_removed[key] = now
         # Marcar qty=0 para que no aparezca como eligible pero conservar first_seen
         if bp in (self._bid_buckets if side == "bid" else self._ask_buckets):
-            (self._bid_buckets if side == "bid" else self._ask_buckets)[bp].qty = 0.0
+            b = (self._bid_buckets if side == "bid" else self._ask_buckets)[bp]
+            b.prev_qty = b.qty
+            b.qty = 0.0
 
     # ── Lógica interna — Z-score MAD ──────────────────────────────────────────
 
@@ -343,16 +386,63 @@ class PassiveLevelTracker:
             if b.qty <= 0:
                 b.zscore = 0.0
 
+    # ── Lógica interna — Tracked Walls ────────────────────────────────────────
+
+    def _update_tracking_state(self, now: float) -> None:
+        """Actualiza el estado TRACKED de todos los buckets.
+
+        Un bucket se convierte en TRACKED cuando cumple:
+          - zscore >= Z_THRESHOLD
+          - (now - first_seen) >= MIN_PERSISTENCE_S
+          - tracked == False (primera vez)
+        Una vez TRACKED, permanece hasta que _clean_stale lo elimine.
+        """
+        for buckets in (self._bid_buckets, self._ask_buckets):
+            for b in buckets.values():
+                if not b.tracked:
+                    if b.zscore >= Z_THRESHOLD and (now - b.first_seen) >= MIN_PERSISTENCE_S:
+                        b.tracked = True
+                        b.tracked_since = now
+
     # ── Lógica interna — limpieza ──────────────────────────────────────────────
 
     def _clean_stale(self, now: float) -> None:
-        """Purga buckets con last_seen > STALE_BUCKET_TTL y qty=0."""
-        cutoff = now - STALE_BUCKET_TTL
+        """Purga buckets stale según su estado TRACKED o no.
+
+        - TRACKED: permanece hasta que qty=0 >5min O qty<20% peak >3min
+        - No TRACKED: comportamiento original (STALE_BUCKET_TTL si qty=0)
+        """
         for buckets in (self._bid_buckets, self._ask_buckets):
             for bp in list(buckets.keys()):
                 b = buckets[bp]
-                if b.qty <= 0 and b.last_seen < cutoff:
-                    del buckets[bp]
+                if b.tracked:
+                    # Lógica de eliminación especial para TRACKED walls
+                    if b.qty <= 0:
+                        # Setear qty_zero_since si aún no está en cero
+                        if b.qty_zero_since == 0.0:
+                            b.qty_zero_since = now
+                        elif now - b.qty_zero_since > TRACKED_MAX_ABSENCE_S:
+                            del buckets[bp]
+                            continue
+                    else:
+                        # qty > 0 → resetear contador de ausencia
+                        b.qty_zero_since = 0.0
+
+                        # Verificar si qty está por debajo del 20% del peak
+                        if b.peak_qty > 0 and b.qty < b.peak_qty * TRACKED_MIN_PCT_OF_PEAK:
+                            if b.qty_reduced_since == 0.0:
+                                b.qty_reduced_since = now
+                            elif now - b.qty_reduced_since > TRACKED_MAX_REDUCED_S:
+                                del buckets[bp]
+                                continue
+                        else:
+                            # qty >= 20% del peak → resetear contador de reducción
+                            b.qty_reduced_since = 0.0
+                else:
+                    # Comportamiento original para no-TRACKED
+                    cutoff = now - STALE_BUCKET_TTL
+                    if b.qty <= 0 and b.last_seen < cutoff:
+                        del buckets[bp]
 
     def _purge_out_of_window(self) -> None:
         """Elimina buckets que caen fuera de la nueva ventana tras cambio de preset."""
@@ -369,6 +459,8 @@ class PassiveLevelTracker:
     def _update_indicators(self, now: float) -> None:
         """Actualiza el dict de indicadores para IndicatorRegistry."""
         def eligible(b: BucketInfo) -> bool:
+            if b.tracked:
+                return True
             return b.zscore >= Z_THRESHOLD and (now - b.first_seen) >= MIN_PERSISTENCE_S
 
         bids_eligible = sorted(
@@ -399,11 +491,35 @@ class PassiveLevelTracker:
     # ── Serialización ─────────────────────────────────────────────────────────
 
     def _serialize(self, b: BucketInfo, now: float) -> dict:
+        """Serializa un bucket al formato del payload WS/REST.
+
+        Campos:
+          price, qty, peak_qty, pct_remaining, trend (+1/0/-1), zscore,
+          persistence_seconds, first_seen_ts, tracked, max_qty (alias de peak_qty)
+        """
+        # Trend: +1 si qty creció >5% vs prev_qty, -1 si cayó >5%, 0 si estable
+        if b.prev_qty > 0:
+            ratio = b.qty / b.prev_qty
+            if ratio > 1.05:
+                trend = 1
+            elif ratio < 0.95:
+                trend = -1
+            else:
+                trend = 0
+        else:
+            trend = 0
+
+        pct_remaining = (b.qty / b.peak_qty) if b.peak_qty > 0 else 1.0
+
         return {
             "price": b.bucket_price,
             "qty": b.qty,
+            "peak_qty": b.peak_qty,
+            "pct_remaining": round(pct_remaining, 4),
+            "trend": trend,
             "zscore": round(b.zscore, 4),
             "persistence_seconds": round(now - b.first_seen, 1),
             "first_seen_ts": int(b.first_seen * 1000),
-            "max_qty": b.peak_qty,
+            "tracked": b.tracked,
+            "max_qty": b.peak_qty,  # alias para retrocompatibilidad con tests existentes
         }

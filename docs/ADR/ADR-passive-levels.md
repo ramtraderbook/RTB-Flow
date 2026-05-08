@@ -189,3 +189,58 @@ del módulo Depth.
 - Solo modo live (no disponible en backtests).
 - Cap de 200 por lado: en mercados muy fragmentados puede perderse contexto.
 - Deuda técnica: `datetime.utcnow()` en `depth_recorder.py` (preexistente, fuera de scope).
+
+---
+
+## Evolución v2 — Tracked Walls
+
+**Fecha:** 2026-05
+**Motivación:** Los walls "parpadeaban" en la tabla cuando su qty fluctuaba, aunque el nivel
+siguiera siendo operativamente relevante. Las órdenes individuales dentro de un nivel de
+precio entran y salen en milisegundos; eso no significa que el muro haya desaparecido.
+
+### Decisión
+
+Introducir estado **TRACKED** en `BucketInfo`. Un bucket pasa a TRACKED cuando por primera vez
+cumple `zscore >= Z_THRESHOLD` durante `MIN_PERSISTENCE_S` segundos. Una vez TRACKED, permanece
+elegible (visible en la tabla y computado en indicadores) aunque su z-score caiga
+momentáneamente por debajo del umbral.
+
+El estado TRACKED se pierde solo bajo condiciones de desgaste sostenido:
+- `qty = 0` por más de `TRACKED_MAX_ABSENCE_S = 300s` (5 minutos)
+- `qty < 20% del peak_qty` por más de `TRACKED_MAX_REDUCED_S = 180s` (3 minutos)
+
+### Alternativas descartadas
+
+**Aumentar `WALL_REAPPEAR_WINDOW` (de 3s a 30-60s):** conservaría el `first_seen` por más tiempo,
+pero no resuelve el problema de fondo. El z-score sigue oscilando y el wall sigue apareciendo/
+desapareciendo de la tabla. Solo retrasa el problema.
+
+**Media móvil exponencial (EMA) de qty para suavizar z-scores:** suavizaría las fluctuaciones
+pero añadiría latencia real a la detección — un wall nuevo tardaría más en aparecer. Además
+complica el algoritmo y hace el z-score menos interpretable (ya no refleja el estado actual
+del libro, sino un promedio histórico).
+
+**Umbral de hysteresis (entrar a z>=2, salir a z<1.5):** más simple que TRACKED, pero no
+resuelve la eliminación por desgaste sostenido (necesitás igualmente los timers de ausencia
+y reducción de peak).
+
+### Nuevos campos en payload WS
+
+Los campos `peak_qty`, `pct_remaining`, `trend`, y `tracked` se agregan al payload de cada
+nivel. Se mantiene `max_qty` como alias retrocompatible de `peak_qty`.
+
+### Consecuencias
+
+**Positivas:**
+- Eliminación del parpadeo: los muros importantes son estables en la tabla.
+- Semántica operativa correcta: "este nivel estuvo confirmado, te aviso cuando realmente desaparezca".
+- `peak_qty` y `pct_remaining` dan contexto de cuánto del muro original queda activo.
+- `trend` (+1/0/-1) permite ver si el muro está siendo reforzado o consumido.
+
+**Negativas:**
+- Un wall puede permanecer en tabla hasta 5 minutos después de ser consumido totalmente
+  (si qty va a 0 exactamente). Aceptable — es tiempo máximo, en la práctica la ejecución
+  o cancelación es visible mucho antes via pct_remaining.
+- `peak_qty` solo crece — si el tracker se reinicia, peak_qty empieza desde la qty actual
+  (no desde el máximo histórico real). Sin persistencia SQLite del peak.

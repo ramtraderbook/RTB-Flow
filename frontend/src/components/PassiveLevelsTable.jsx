@@ -11,6 +11,9 @@ const TEXT_DIM     = '#94a3b8'
 const GREEN        = '#22c55e'
 const RED          = '#ef4444'
 const PIVOT_COLOR  = '#f59e0b'
+const TREND_UP     = '#22c55e'   // ↑ verde
+const TREND_FLAT   = '#94a3b8'   // = gris
+const TREND_DOWN   = '#f97316'   // ↓ naranja
 
 const PRESET_CONFIG = {
   TIGHT:  { label: 'TIGHT',  desc: '±2,5%' },
@@ -60,6 +63,28 @@ function formatZScore(z) {
   return formatNumber(z, 1) + 'σ'
 }
 
+/**
+ * Devuelve el símbolo y color para el trend del wall.
+ * +1 → ↑ verde, 0 → = gris, -1 → ↓ naranja
+ */
+function trendIndicator(trend) {
+  if (trend === 1)  return { symbol: '↑', color: TREND_UP }
+  if (trend === -1) return { symbol: '↓', color: TREND_DOWN }
+  return { symbol: '=', color: TREND_FLAT }
+}
+
+/**
+ * Color de fondo para la celda % según pct_remaining.
+ * >= 80%: sin highlight (wall intacto)
+ * 50-80%: amber suave (siendo consumido)
+ * < 50%: naranja (reducido sustancialmente)
+ */
+function pctCellBg(pct) {
+  if (pct >= 0.8) return 'transparent'
+  if (pct >= 0.5) return 'rgba(245,158,11,0.18)'
+  return 'rgba(249,115,22,0.22)'
+}
+
 function formatPrice(price) {
   return '$' + formatNumber(price, 0)
 }
@@ -77,6 +102,13 @@ function LevelRow({ level, side }) {
   const sideColor = side === 'bid' ? GREEN : RED
   const persist   = formatPersistence(level.persistence_seconds)
 
+  // Campos v2 — Tracked Walls
+  const pct       = level.pct_remaining ?? 1.0
+  const peakQty   = level.peak_qty ?? level.max_qty ?? level.qty ?? 0
+  const trend     = trendIndicator(level.trend ?? 0)
+  const pctBg     = pctCellBg(pct)
+  const pctText   = Math.round(pct * 100) + '%'
+
   return (
     <tr style={{ background: bg }}>
       <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', whiteSpace: 'nowrap' }}>
@@ -85,8 +117,15 @@ function LevelRow({ level, side }) {
       <td style={{ color: sideColor, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {formatQty(level.qty)}
       </td>
+      <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+        {formatQty(peakQty)}
+      </td>
+      <td style={{ background: pctBg, color: TEXT, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+        {pctText}
+      </td>
       <td style={{ color: TEXT, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-        {formatZScore(z)}
+        {formatZScore(z)}{' '}
+        <span style={{ color: trend.color, fontWeight: 700 }}>{trend.symbol}</span>
       </td>
       <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {persist}
@@ -100,7 +139,7 @@ function LevelRow({ level, side }) {
 function PivotRow({ price }) {
   return (
     <tr style={{ background: 'rgba(245,158,11,0.12)', borderTop: `1px solid ${PIVOT_COLOR}`, borderBottom: `1px solid ${PIVOT_COLOR}` }}>
-      <td colSpan={4} style={{ color: PIVOT_COLOR, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'center', fontWeight: 700 }}>
+      <td colSpan={6} style={{ color: PIVOT_COLOR, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'center', fontWeight: 700 }}>
         {formatPrice(price)} ← actual
       </td>
     </tr>
@@ -112,6 +151,8 @@ function PivotRow({ price }) {
 // arriba de la tabla) o como filas sueltas dentro de un <tbody> (para la segunda
 // sección, BIDS). HTML5 sólo permite UN <thead> por <table>, por eso BIDS va
 // como filas-header dentro de su tbody — válido y semánticamente equivalente.
+//
+// Columnas v2: Precio | Qty | Peak | % | z↕ | Persist.
 
 function HeaderRows({ side }) {
   const color = side === 'bid' ? GREEN : RED
@@ -119,14 +160,16 @@ function HeaderRows({ side }) {
   return (
     <>
       <tr style={{ borderBottom: `1px solid ${BORDER}` }}>
-        <th colSpan={4} style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', background: BG_HEADER, letterSpacing: '0.08em' }}>
+        <th colSpan={6} style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', background: BG_HEADER, letterSpacing: '0.08em' }}>
           {label}
         </th>
       </tr>
       <tr style={{ background: BG_HEADER }}>
         <th style={thStyle}>Precio</th>
         <th style={{ ...thStyle, textAlign: 'right' }}>Qty</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>z</th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>Peak</th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>%</th>
+        <th style={{ ...thStyle, textAlign: 'right' }}>z↕</th>
         <th style={{ ...thStyle, textAlign: 'right' }}>Persist.</th>
       </tr>
     </>
@@ -280,10 +323,12 @@ export default function PassiveLevelsTable() {
       <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
           <colgroup>
-            <col style={{ width: '32%' }} />
-            <col style={{ width: '30%' }} />
-            <col style={{ width: '18%' }} />
+            <col style={{ width: '26%' }} />
+            <col style={{ width: '22%' }} />
             <col style={{ width: '20%' }} />
+            <col style={{ width: '9%' }} />
+            <col style={{ width: '10%' }} />
+            <col style={{ width: '13%' }} />
           </colgroup>
 
           {/* ASKs arriba */}
@@ -291,7 +336,7 @@ export default function PassiveLevelsTable() {
           <tbody>
             {sortedAsks.length === 0 ? (
               <tr>
-                <td colSpan={4} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={6} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles ask
                 </td>
               </tr>
@@ -314,7 +359,7 @@ export default function PassiveLevelsTable() {
             <HeaderRows side="bid" />
             {sortedBids.length === 0 ? (
               <tr>
-                <td colSpan={4} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={6} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles bid
                 </td>
               </tr>

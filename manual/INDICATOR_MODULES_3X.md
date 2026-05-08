@@ -3928,13 +3928,26 @@ es estructuralmente real en mercados de futuros.
 
 El usuario elige el preset desde la UI; se persiste en localStorage y cambia en runtime sin restart.
 
-#### Persistencia y Anti-spoofing
+#### Persistencia, Anti-spoofing y Tracked Walls (v2)
 
-- `first_seen` empieza a contar desde el primer ciclo donde el bucket tiene z ≥ 2.0.
-- Si el bucket desaparece por < 3s y reaparece, `first_seen` se reutiliza (anti-flicker).
-- Si desaparece por ≥ 3s, `first_seen` se resetea al momento de reaparición.
-- Solo se publican al WS y al IndicatorRegistry niveles con `now - first_seen ≥ 30s`.
-- Buckets con `last_seen` > 60s de antigüedad se limpian del tracking.
+**Flujo de tracking:**
+
+1. `first_seen` empieza a contar desde el primer ciclo donde el bucket tiene z ≥ 2.0.
+2. Si el bucket desaparece por < 3s y reaparece, `first_seen` se reutiliza (anti-flicker).
+3. Si desaparece por ≥ 3s, `first_seen` se resetea al momento de reaparición.
+4. Cuando un bucket cumple `z ≥ 2.0` Y `now - first_seen ≥ 30s`, pasa a estado **TRACKED**.
+5. Un bucket TRACKED permanece visible aunque su z-score baje momentáneamente.
+
+**Eliminación de buckets TRACKED:**
+
+| Condición | Umbral |
+|-----------|--------|
+| `qty = 0` de forma continua | > 5 minutos (`TRACKED_MAX_ABSENCE_S = 300s`) |
+| `qty < 20% del peak_qty` | > 3 minutos (`TRACKED_MAX_REDUCED_S = 180s`) |
+
+Si qty se recupera antes del timeout, el contador se resetea y el wall permanece.
+
+**Buckets no TRACKED:** limpieza original — `STALE_BUCKET_TTL = 60s` si `qty = 0`.
 
 #### Indicadores que Produce (8 keys, sin sufijo `_{tf}`)
 

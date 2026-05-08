@@ -22,6 +22,9 @@ from backend.indicators.depth.passive_level_tracker import (
     MIN_PERSISTENCE_S,
     WALL_REAPPEAR_WINDOW,
     MAX_BUCKETS_PER_SIDE,
+    TRACKED_MAX_ABSENCE_S,
+    TRACKED_MIN_PCT_OF_PEAK,
+    TRACKED_MAX_REDUCED_S,
 )
 
 
@@ -987,3 +990,249 @@ class TestWSPayloadSize:
         assert len(serialized) < 100, (
             f"Payload vacío tiene {len(serialized)} bytes — debería ser mínimo"
         )
+
+
+# ── Section 5 — Tracked Walls ─────────────────────────────────────────────────
+
+class TestTrackedWalls:
+    """Tests del modelo 'Tracked Walls' introducido en v2.
+
+    Un wall TRACKED es un bucket que alguna vez cumplió z>=2.0 durante 30s.
+    Una vez TRACKED, persiste aunque su z-score baje momentáneamente, hasta que:
+      - qty=0 por más de TRACKED_MAX_ABSENCE_S (5 min) → drop
+      - qty < 20% del peak por más de TRACKED_MAX_REDUCED_S (3 min) → drop
+    """
+
+    def _make_wall_tracked(self, tracker: PassiveLevelTracker, wall_price: float = 100_000.0) -> float:
+        """Helper: crea un wall, lo hace pasar el umbral de persistencia, retorna bucket_price."""
+        bids = {
+            99_000.0: 1.0,
+            99_250.0: 1.0,
+            99_500.0: 1.0,
+            wall_price: 50.0,
+        }
+        feed(tracker, bids, {})
+        bp = round(wall_price / tracker._bucket_size) * tracker._bucket_size
+        # Simular 35s de persistencia
+        tracker._bid_buckets[bp].first_seen -= 35.0
+        # Trigger update_tracking_state
+        feed(tracker, bids, {})
+        return bp
+
+    def test_wall_becomes_tracked_after_persistence_threshold(self):
+        """Bucket que cumple z>=2 + 30s queda con tracked=True."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        assert bp in t._bid_buckets
+        assert t._bid_buckets[bp].tracked is True
+        assert t._bid_buckets[bp].tracked_since > 0.0
+
+    def test_tracked_wall_persists_when_qty_fluctuates_below_threshold(self):
+        """Wall TRACKED sigue visible aunque z baje a <2.0 momentáneamente."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        assert t._bid_buckets[bp].tracked is True
+
+        # Bajar qty a algo que cause z < 2.0 (todos iguales → z=0)
+        bids_uniform = {
+            99_000.0: 5.0,
+            99_250.0: 5.0,
+            99_500.0: 5.0,
+            100_000.0: 5.0,  # misma qty que el resto → z≈0
+        }
+        feed(t, bids_uniform, {})
+
+        # El wall debe seguir siendo elegible porque está TRACKED
+        result = t.get_top_levels()
+        prices_in_result = [level["price"] for level in result["bids"]]
+        assert bp in prices_in_result, (
+            f"Wall TRACKED en {bp} debe seguir visible aunque z<2. "
+            f"Resultado: {prices_in_result}"
+        )
+
+    def test_tracked_wall_removed_after_qty_zero_5min(self):
+        """Wall TRACKED con qty=0 por >5min se elimina."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        assert t._bid_buckets[bp].tracked is True
+
+        # Simular qty=0 con qty_zero_since hace >5min (TRACKED_MAX_ABSENCE_S)
+        t._bid_buckets[bp].qty = 0.0
+        t._bid_buckets[bp].qty_zero_since = time.time() - TRACKED_MAX_ABSENCE_S - 10.0
+        t._bid_buckets[bp].last_seen = time.time() - TRACKED_MAX_ABSENCE_S - 10.0
+
+        # Trigger clean_stale
+        import time as _time
+        t._clean_stale(_time.time())
+
+        assert bp not in t._bid_buckets, (
+            "Wall TRACKED con qty=0 por >5min debe ser eliminado"
+        )
+
+    def test_tracked_wall_removed_after_qty_below_20pct_peak_3min(self):
+        """Wall TRACKED con qty < 20% del peak por >3min se elimina."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        assert t._bid_buckets[bp].tracked is True
+
+        # peak_qty=50.0, qty=8.0 (16% del peak — por debajo del 20%)
+        t._bid_buckets[bp].peak_qty = 50.0
+        t._bid_buckets[bp].qty = 8.0  # < 20% de 50 = 10
+        t._bid_buckets[bp].qty_reduced_since = time.time() - TRACKED_MAX_REDUCED_S - 10.0
+
+        import time as _time
+        t._clean_stale(_time.time())
+
+        assert bp not in t._bid_buckets, (
+            "Wall TRACKED con qty<20% peak por >3min debe ser eliminado"
+        )
+
+    def test_tracked_wall_qty_recovery_resets_zero_timer(self):
+        """Wall TRACKED con qty=0 que vuelve a >0 antes de 5min: NO se elimina."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        # Marcar qty_zero_since como reciente (1 min atrás — dentro de los 5min)
+        t._bid_buckets[bp].qty = 0.0
+        t._bid_buckets[bp].qty_zero_since = time.time() - 60.0
+
+        # Volver qty a >0 via feed
+        bids = {
+            99_000.0: 1.0,
+            99_250.0: 1.0,
+            99_500.0: 1.0,
+            100_000.0: 30.0,  # volvió el wall
+        }
+        feed(t, bids, {})
+
+        # Después del feed, qty_zero_since debe resetearse a 0.0
+        assert t._bid_buckets[bp].qty_zero_since == 0.0, (
+            "qty_zero_since debe resetearse cuando qty vuelve a >0"
+        )
+        assert bp in t._bid_buckets, "Wall recuperado NO debe ser eliminado"
+
+    def test_peak_qty_only_grows_never_shrinks(self):
+        """peak_qty crece con qty pero no decrece cuando qty baja."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Primera feed: wall con qty=50
+        bids_high = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids_high, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+        assert t._bid_buckets[bp].peak_qty == 50.0
+
+        # Segunda feed: qty baja a 20
+        bids_low = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 20.0}
+        feed(t, bids_low, {})
+        # peak_qty NO debe haber bajado
+        assert t._bid_buckets[bp].peak_qty == 50.0, (
+            "peak_qty no debe bajar cuando qty decrece"
+        )
+
+        # Tercera feed: qty sube a 80 (nuevo peak)
+        bids_higher = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 80.0}
+        feed(t, bids_higher, {})
+        assert t._bid_buckets[bp].peak_qty == 80.0, (
+            "peak_qty debe actualizarse cuando qty supera el peak anterior"
+        )
+
+    def test_trend_indicator_growing_stable_shrinking(self):
+        """trend +1 cuando qty crece >5%, 0 si estable, -1 si cae >5%."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Feed inicial
+        bids = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+        t._bid_buckets[bp].first_seen -= 35.0
+        feed(t, bids, {})
+
+        # Verificar trend=0 (qty estable, mismo valor)
+        result = t.get_top_levels()
+        wall_levels = [l for l in result["bids"] if l["price"] == bp]
+        assert len(wall_levels) == 1
+        # qty no cambió → trend puede ser 0
+        assert wall_levels[0]["trend"] in (0, 1, -1), "trend debe ser +1, 0 o -1"
+
+        # Subir qty >5% → trend=+1
+        bids_grow = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 60.0}  # +20% vs 50
+        feed(t, bids_grow, {})
+        result_grow = t.get_top_levels()
+        wall_grow = [l for l in result_grow["bids"] if l["price"] == bp]
+        assert len(wall_grow) == 1
+        assert wall_grow[0]["trend"] == 1, (
+            f"qty creció >5% → trend debe ser +1, got {wall_grow[0]['trend']}"
+        )
+
+        # Bajar qty >5% → trend=-1
+        bids_shrink = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 40.0}  # -33% vs 60
+        feed(t, bids_shrink, {})
+        result_shrink = t.get_top_levels()
+        wall_shrink = [l for l in result_shrink["bids"] if l["price"] == bp]
+        assert len(wall_shrink) == 1
+        assert wall_shrink[0]["trend"] == -1, (
+            f"qty cayó >5% → trend debe ser -1, got {wall_shrink[0]['trend']}"
+        )
+
+    def test_pct_remaining_in_serialization(self):
+        """pct_remaining se computa correctamente en _serialize."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        bids = {99_000.0: 1.0, 99_250.0: 1.0, 100_000.0: 50.0}
+        feed(t, bids, {})
+        bp = round(100_000.0 / t._bucket_size) * t._bucket_size
+        t._bid_buckets[bp].first_seen -= 35.0
+        feed(t, bids, {})
+
+        # Forzar peak_qty a 100 y qty a 40 → pct_remaining = 0.4
+        t._bid_buckets[bp].peak_qty = 100.0
+        t._bid_buckets[bp].qty = 40.0
+
+        result = t.get_top_levels()
+        wall = [l for l in result["bids"] if l["price"] == bp]
+        assert len(wall) == 1
+        assert abs(wall[0]["pct_remaining"] - 0.4) < 0.01, (
+            f"pct_remaining debe ser 0.4, got {wall[0]['pct_remaining']}"
+        )
+        assert "peak_qty" in wall[0], "peak_qty debe estar en el payload"
+        assert wall[0]["peak_qty"] == 100.0
+
+    def test_untracked_wall_still_excluded_when_z_low(self):
+        """Bucket que NUNCA fue tracked y tiene z<2.0 NO aparece en get_top_levels."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+
+        # Libro homogéneo: z≈0 para todos, ninguno llega a ser tracked
+        bids_uniform = {
+            99_000.0: 5.0,
+            99_250.0: 5.0,
+            99_500.0: 5.0,
+            100_000.0: 5.0,
+        }
+        feed(t, bids_uniform, {})
+
+        # Forzar first_seen antiguo para que no sea por el filtro de persistencia
+        for b in t._bid_buckets.values():
+            b.first_seen -= 35.0
+
+        feed(t, bids_uniform, {})
+
+        result = t.get_top_levels()
+        # Sin ningún bucket tracked ni z>=2, no debe aparecer nada
+        assert result["bids"] == [], (
+            "Buckets con z<2.0 no tracked no deben aparecer"
+        )
+
+    def test_tracked_field_in_ws_payload(self):
+        """El campo 'tracked' aparece en el payload WS."""
+        t = make_tracker("MEDIUM", price=100_000.0)
+        bp = self._make_wall_tracked(t)
+
+        result = t.get_top_levels()
+        assert len(result["bids"]) > 0
+        level = result["bids"][0]
+        assert "tracked" in level, "El campo 'tracked' debe estar en el payload WS"
+        assert level["tracked"] is True
