@@ -384,7 +384,13 @@ class AppState:
                 dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
 
                 if self.indicator_scheduler:
-                    self.indicator_scheduler.push_depth(depth)
+                    # Pasar el SNAPSHOT COMPLETO del book (no el diff WS) — el diff
+                    # solo contiene los niveles que cambiaron en los últimos ~100ms.
+                    # Los indicadores del Módulo 3.2 necesitan ver TODO el orderbook
+                    # para detectar walls que persisten sin cambios (ej: walls
+                    # institucionales estáticos). Bug detectado en v6 — los walls
+                    # de >100 BTC no aparecían porque solo recibíamos diffs.
+                    self.indicator_scheduler.push_depth(self.dom_processor.get_book_snapshot())
                 else:
                     depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
                     if depth_indicator_due:
