@@ -89,7 +89,7 @@ function TableVisibilityPicker({ visible, setVisible }) {
   }, [])
 
   return (
-    <div ref={wrapRef} style={{ position: 'relative', padding: '4px 2px 0 2px', display: 'flex', justifyContent: 'flex-end' }}>
+    <div ref={wrapRef} style={{ position: 'relative', padding: '4px 2px 0 2px', display: 'flex', justifyContent: 'flex-end', flexShrink: 0 }}>
       <button
         type="button"
         onClick={() => setOpen(o => !o)}
@@ -315,7 +315,7 @@ export default function TradingPage() {
             {COLUMN5_TABLES.filter(t => visibleTables[t.id]).map(t => {
               const Cmp = t.Component
               return (
-                <div key={t.id} id={t.panelId} className={t.shell || undefined}>
+                <div key={t.id} id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
                   <Cmp />
                 </div>
               )
