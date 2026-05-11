@@ -224,7 +224,7 @@ export default function TradingPage() {
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '380px minmax(380px, 440px) minmax(400px, 500px) minmax(480px, 540px) minmax(760px, 1fr)',
+            gridTemplateColumns: '340px minmax(420px, 490px) minmax(400px, 500px) minmax(480px, 540px) minmax(760px, 1fr)',
             gap: '8px',
             padding: '8px',
             width: '100%',
@@ -233,7 +233,7 @@ export default function TradingPage() {
           }}
         >
           {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
-          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '380px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
               <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
