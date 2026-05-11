@@ -10,6 +10,7 @@ import aiosqlite
 import pytest
 
 from backend.api.orderbook_changes import (
+    MIN_APPEARANCES,
     TOP_N_PER_SIDE,
     VALID_BUCKETS,
     VALID_WINDOWS,
@@ -78,6 +79,7 @@ def test_constants_consistency():
     assert VALID_WINDOWS == ("1h", "4h", "12h", "1D")
     assert VALID_BUCKETS == (100, 250)
     assert TOP_N_PER_SIDE == 25
+    assert MIN_APPEARANCES >= 2
     for w in VALID_WINDOWS:
         assert w in WINDOW_CONFIG
         secs, pct = WINDOW_CONFIG[w]
@@ -160,19 +162,133 @@ async def test_ask_net_change_negative():
 
 @pytest.mark.asyncio
 async def test_zero_net_change_excluded():
-    """Bucket con net=0 (mismo qty inicial y final) NO aparece."""
+    """Bucket con last_qty == first_qty (mismo en primera y última aparición) NO aparece."""
     now = int(time.time())
     path = await _build_db([
         (now - 200, 96500.0, [(96700.0, 0.0, 10.0)]),
-        (now - 170, 96500.0, [(96700.0, 0.0, 50.0)]),   # +40
-        (now - 140, 96500.0, [(96700.0, 0.0, 10.0)]),   # -40 → net = 0
+        (now - 170, 96500.0, [(96700.0, 0.0, 50.0)]),
+        (now - 140, 96500.0, [(96700.0, 0.0, 10.0)]),   # last_ask == first_ask → net = 0
     ])
     try:
         clear_cache()
         out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
-        # Net = 0 → bucket descartado (no es movimiento direccional)
         assert out["asks"] == []
         assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_bucket_missing_in_middle_snapshot_no_phantom_cancellation():
+    """Bucket presente en t1, AUSENTE en t2, presente en t3 con qty similar a t1.
+
+    Antes (bug): t1=qty>0, t2=qty=0 (asumido) → falso 'subtracted', luego t3 revive →
+    también contado como 'added'. Sumando deltas se infla la actividad.
+
+    Ahora: se ignora el snapshot intermedio donde el bucket no aparece. Net = qty(t3)
+    − qty(t1). Si son iguales → bucket descartado (sin movimiento direccional).
+    """
+    now = int(time.time())
+    path = await _build_db([
+        (now - 300, 96500.0, [(96700.0, 0.0, 20.0), (96800.0, 0.0, 5.0)]),
+        (now - 200, 96500.0, [(96800.0, 0.0, 5.0)]),                       # 96700 ausente
+        (now - 100, 96500.0, [(96700.0, 0.0, 20.0), (96800.0, 0.0, 5.0)]),  # 96700 vuelve con misma qty
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        # 96700: first=20, last=20 → net=0 → descartado
+        # 96800: first=5, last=5 → net=0 → descartado
+        assert out["asks"] == []
+        assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_dom_publication_shift_does_not_fabricate_subtractions():
+    """Reproduce el bug del VPS: precio se mueve, DOMProcessor deja de publicar
+    niveles lejanos. El algoritmo antiguo los reportaba como 'subtracted'.
+
+    Snapshots: t1 publica buckets 96700..97000. t2 y t3 ya no publican 97000
+    (DOM cambió de rango). Los buckets 96700..96900 cambian poco.
+
+    Esperado: 97000 NO debe aparecer como subtracted (su última aparición real
+    es t1 con qty=8, no hay segundo punto para computar delta → cae bajo
+    MIN_APPEARANCES).
+    """
+    now = int(time.time())
+    path = await _build_db([
+        (now - 300, 96500.0, [
+            (96700.0, 0.0, 5.0), (96800.0, 0.0, 6.0),
+            (96900.0, 0.0, 7.0), (97000.0, 0.0, 8.0),
+        ]),
+        (now - 200, 96500.0, [
+            (96700.0, 0.0, 6.0), (96800.0, 0.0, 6.0),
+            (96900.0, 0.0, 8.0),
+        ]),
+        (now - 100, 96500.0, [
+            (96700.0, 0.0, 7.0), (96800.0, 0.0, 7.0),
+            (96900.0, 0.0, 9.0),
+        ]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        prices_with_change = {r["price"] for r in out["asks"]}
+        # 97000 aparece solo en 1 snapshot → MIN_APPEARANCES=2 → descartado.
+        # NO debe aparecer como subtracted=8.
+        assert 97000.0 not in prices_with_change
+        # 96700, 96800, 96900 tienen cambios netos pequeños y reales.
+        # Verificamos que ninguno reporte un subtracted > qty inicial razonable.
+        for row in out["asks"]:
+            assert row["subtracted"] < 5.0, f"subtracted artificial en {row}"
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_bucket_with_single_appearance_skipped():
+    """Bucket que aparece en 1 sólo snapshot → menos que MIN_APPEARANCES → descartado."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 300, 96500.0, [(96600.0, 0.0, 100.0)]),
+        (now - 200, 96500.0, [(96700.0, 0.0, 10.0)]),
+        (now - 100, 96500.0, [(96700.0, 0.0, 15.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        prices = {r["price"] for r in out["asks"]}
+        # 96600 aparece 1 vez → descartado (no fabrica subtracted de 100 BTC).
+        assert 96600.0 not in prices
+        # 96700 aparece 2 veces (cumple MIN_APPEARANCES) → +5 added.
+        assert 96700.0 in prices
+        row_96700 = next(r for r in out["asks"] if r["price"] == 96700.0)
+        assert row_96700["added"] == 5.0
+        assert row_96700["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_bucket_appears_late_is_measured():
+    """Bucket ausente al principio y presente al final: usa primera y última
+    apariciones reales — no asume qty=0 al principio."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 300, 96500.0, [(96600.0, 0.0, 50.0)]),
+        (now - 200, 96500.0, [(96600.0, 0.0, 50.0), (96800.0, 0.0, 10.0)]),  # 96800 nace
+        (now - 100, 96500.0, [(96600.0, 0.0, 50.0), (96800.0, 0.0, 25.0)]),  # 96800 crece
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        row_96800 = next((r for r in out["asks"] if r["price"] == 96800.0), None)
+        assert row_96800 is not None
+        # Primera aparición real qty=10, última qty=25 → net=+15.
+        assert row_96800["added"] == 15.0
+        assert row_96800["subtracted"] == 0.0
     finally:
         os.unlink(path)
 

@@ -10,13 +10,26 @@ Semántica:
 - Net = 0 → el bucket se descarta (sin movimiento direccional).
 
 Esto reproduce el comportamiento de plataformas tipo Bookmap, donde cada fila
-muestra solo UN lado (verde si neto positivo, rojo si neto negativo). Suprime
-el ruido del market making que mueve órdenes constantemente sin cambiar el qty
-final.
+muestra solo UN lado (verde si neto positivo, rojo si neto negativo).
 
-Implementación: suma de deltas consecutivos = qty_final − qty_inicial (telescópico),
-así que computacionalmente equivale a comparar primer y último snapshot del bucket
-en la ventana.
+Robustez frente a publicación variable del DOM (v2):
+El DOMProcessor publica distintos rangos de niveles en cada snapshot según
+proximidad al spread y agregación interna. Eso implica que un bucket puede
+aparecer en un snapshot y NO aparecer en el siguiente — no porque haya sido
+cancelado sino porque dejó de publicarse. El algoritmo anterior trataba toda
+ausencia como qty=0 → reportaba cancelaciones falsas (toda la tabla en rojo
+cuando el precio se movía).
+
+Algoritmo actual:
+1. Para cada bucket, registrar **únicamente los snapshots donde aparece**.
+2. Si aparece en menos de `MIN_APPEARANCES` snapshots → se descarta
+   (datos insuficientes).
+3. Tomar el primer y último snapshot donde aparece dentro de la ventana.
+4. Net = qty(last_appearance) − qty(first_appearance).
+
+Trade-off: si una liquidez se cancela del todo y el DOM deja de publicarla,
+el algoritmo registra como `last` el último snapshot donde aún se publicaba
+(qty residual o 0 explícito). No fabrica subtracted ficticios.
 
 Diseño:
 - Top-N por lado por |net| como filtro adaptativo (independiente de volatilidad).
@@ -47,6 +60,13 @@ VALID_WINDOWS: tuple[str, ...] = tuple(WINDOW_CONFIG.keys())
 VALID_BUCKETS: tuple[int, ...] = (100, 250)
 TOP_N_PER_SIDE: int = 25
 CACHE_TTL_S: float = 30.0
+
+# Mínimo de snapshots en los que un bucket debe aparecer para considerarlo
+# medible. Por debajo de este umbral, el bucket se descarta (sin datos
+# confiables para computar net). Vale para todos los TFs por igual: si un
+# bucket solo aparece 1 vez no podemos calcular un delta; si aparece pocas
+# veces el resultado es ruido.
+MIN_APPEARANCES: int = 2
 
 # Cache: (window, bucket) -> (monotonic_ts, payload)
 _cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
@@ -136,40 +156,41 @@ async def compute_orderbook_changes(
     if len(snap_order) < 2:
         return _empty_payload(window, bucket, window_pct, current_price, len(snap_order))
 
-    # bucket -> {bid_added, bid_subtracted, ask_added, ask_subtracted}
-    agg: dict[float, dict[str, float]] = {}
+    # Por cada bucket trackeamos solo los snapshots donde APARECE realmente.
+    # Estructura: bk -> {"first": [bid, ask], "last": [bid, ask], "count": n}
+    # - "first" se setea al primer snapshot donde aparece el bucket.
+    # - "last" se actualiza en cada snapshot donde reaparece.
+    # - "count" cuenta apariciones (no consecutivas, total dentro de la ventana).
+    bucket_track: dict[float, dict[str, Any]] = {}
 
-    for i in range(len(snap_order) - 1):
-        a = snapshots[snap_order[i]]
-        b = snapshots[snap_order[i + 1]]
-        all_buckets = set(a.keys()) | set(b.keys())
-        for bk in all_buckets:
-            a_bid, a_ask = a.get(bk, [0.0, 0.0])
-            b_bid, b_ask = b.get(bk, [0.0, 0.0])
-            d_bid = b_bid - a_bid
-            d_ask = b_ask - a_ask
-            e = agg.setdefault(
-                bk, {"bid_added": 0.0, "bid_subtracted": 0.0, "ask_added": 0.0, "ask_subtracted": 0.0}
-            )
-            if d_bid > 0:
-                e["bid_added"] += d_bid
-            elif d_bid < 0:
-                e["bid_subtracted"] += -d_bid
-            if d_ask > 0:
-                e["ask_added"] += d_ask
-            elif d_ask < 0:
-                e["ask_subtracted"] += -d_ask
+    for sid in snap_order:
+        buckets_in_snap = snapshots[sid]
+        for bk, qtys in buckets_in_snap.items():
+            track = bucket_track.get(bk)
+            if track is None:
+                bucket_track[bk] = {
+                    "first": [qtys[0], qtys[1]],
+                    "last":  [qtys[0], qtys[1]],
+                    "count": 1,
+                }
+            else:
+                track["last"] = [qtys[0], qtys[1]]
+                track["count"] += 1
 
     ask_rows: list[dict[str, Any]] = []
     bid_rows: list[dict[str, Any]] = []
 
-    # Reducimos a NET por bucket: net = added - subtracted.
-    # Si net > 0 → fila con added=net, subtracted=0
-    # Si net < 0 → fila con added=0, subtracted=|net|
-    # Si net = 0 → se descarta (sin movimiento direccional).
-    for bk, e in agg.items():
+    # Net = qty(última aparición) − qty(primera aparición), por lado.
+    # Esto NO trata la ausencia de un bucket en algún snapshot como qty=0:
+    # solo se considera lo que efectivamente se publicó.
+    for bk, track in bucket_track.items():
+        if track["count"] < MIN_APPEARANCES:
+            continue
+        first_bid, first_ask = track["first"]
+        last_bid,  last_ask  = track["last"]
+
         if bk >= current_price:
-            net = e["ask_added"] - e["ask_subtracted"]
+            net = last_ask - first_ask
             if net > 0:
                 ask_rows.append({
                     "price": float(bk),
@@ -185,7 +206,7 @@ async def compute_orderbook_changes(
                     "_activity": -net,
                 })
         else:
-            net = e["bid_added"] - e["bid_subtracted"]
+            net = last_bid - first_bid
             if net > 0:
                 bid_rows.append({
                     "price": float(bk),
