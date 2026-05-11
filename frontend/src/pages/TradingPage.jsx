@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
@@ -27,9 +27,149 @@ import OBDepthTable from '../components/OBDepthTable'
 import DepthSignalsPanel from '../components/DepthSignalsPanel'
 import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 
+const COLUMN5_TABLES = [
+  { id: 'levels',        label: 'Price Levels',              group: 'Core',        Component: PriceLevelsTable,    panelId: 'panel-levels',        shell: 'indicator-panel-shell indicator-panel-shell--compact' },
+  { id: 'vwap',          label: 'VWAP',                      group: 'Core',        Component: VwapMultiTable,      panelId: 'panel-vwap',          shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'vp',            label: 'Volume Profile',            group: 'Core',        Component: VolumeProfileTable,  panelId: 'panel-vp',            shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'oi',            label: 'Open Interest',             group: 'Core',        Component: OITable,             panelId: 'panel-oi',            shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'netpos',        label: 'Net Position (Top L/S)',    group: 'Order Flow',  Component: NetPositionTable,    panelId: 'panel-netpos',        shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'raw-liq',       label: 'Raw Liquidations',          group: 'Order Flow',  Component: LiquidationsTable,   panelId: 'panel-raw-liq',       shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'delta',         label: 'Delta',                     group: 'Order Flow',  Component: DeltaEnhancedTable,  panelId: 'panel-delta',         shell: 'indicator-panel-shell indicator-panel-shell--delta' },
+  { id: 'cvd',           label: 'CVD',                       group: 'Order Flow',  Component: CVDTable,            panelId: 'panel-cvd',           shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'imbalance',     label: 'Imbalance',                 group: 'Order Flow',  Component: ImbalanceTable,      panelId: 'panel-imbalance',     shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'absorption',    label: 'Absorción',                 group: 'Order Flow',  Component: AbsorptionTable,     panelId: 'panel-absorption',    shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'liq-of',        label: 'Liquidations (OF)',         group: 'Order Flow',  Component: LiquidationsEnhanced,panelId: 'panel-liq',           shell: '' },
+  { id: 'trapped',       label: 'Trapped Traders',           group: 'Order Flow',  Component: TrappedTradersTable, panelId: 'panel-trapped',       shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'sweeps',        label: 'Sweeps',                    group: 'Order Flow',  Component: SweepTable,          panelId: 'panel-sweeps',        shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'depth-alerts',  label: 'Depth Alerts',              group: 'Depth',       Component: DepthAlertsPanel,    panelId: 'panel-depth-alerts',  shell: '' },
+  { id: 'depth-signals', label: 'Depth Signals',             group: 'Depth',       Component: DepthSignalsPanel,   panelId: 'panel-depth-signals', shell: '' },
+]
+
+const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, oi: true }
+const STORAGE_KEY = 'rtb.column5.visibleTables.v1'
+
+function loadVisibleTables() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return { ...DEFAULT_VISIBLE }
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') return parsed
+  } catch { /* ignore */ }
+  return { ...DEFAULT_VISIBLE }
+}
+
+function TableVisibilityPicker({ visible, setVisible }) {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    return () => document.removeEventListener('mousedown', onDoc)
+  }, [open])
+
+  const visibleCount = COLUMN5_TABLES.filter(t => visible[t.id]).length
+  const total = COLUMN5_TABLES.length
+
+  const toggle = (id) => setVisible(v => ({ ...v, [id]: !v[id] }))
+  const showOnlyDefault = () => setVisible({ ...DEFAULT_VISIBLE })
+  const showAll = () => setVisible(Object.fromEntries(COLUMN5_TABLES.map(t => [t.id, true])))
+  const hideAll = () => setVisible({})
+
+  const grouped = useMemo(() => {
+    const g = {}
+    for (const t of COLUMN5_TABLES) {
+      if (!g[t.group]) g[t.group] = []
+      g[t.group].push(t)
+    }
+    return g
+  }, [])
+
+  return (
+    <div ref={wrapRef} style={{ position: 'relative', padding: '4px 2px 0 2px', display: 'flex', justifyContent: 'flex-end' }}>
+      <button
+        type="button"
+        onClick={() => setOpen(o => !o)}
+        style={{
+          fontFamily: 'monospace',
+          fontSize: '0.72rem',
+          padding: '4px 10px',
+          background: '#0f1b2d',
+          border: '1px solid #1e3a5f',
+          borderRadius: 4,
+          color: '#cbd5e1',
+          cursor: 'pointer',
+          userSelect: 'none',
+        }}
+      >
+        ⚙ Tablas ({visibleCount}/{total})
+      </button>
+      {open && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 4px)',
+            right: 0,
+            zIndex: 9999,
+            width: 280,
+            maxHeight: 460,
+            overflowY: 'auto',
+            background: '#0f1b2d',
+            border: '1px solid #1e3a5f',
+            borderRadius: 6,
+            boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+            padding: 10,
+            fontFamily: 'monospace',
+            fontSize: '0.72rem',
+            color: '#cbd5e1',
+          }}
+        >
+          <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+            <button type="button" onClick={showOnlyDefault} style={pickerBtn}>Solo default</button>
+            <button type="button" onClick={showAll} style={pickerBtn}>Mostrar todo</button>
+            <button type="button" onClick={hideAll} style={pickerBtn}>Ocultar todo</button>
+          </div>
+          {Object.entries(grouped).map(([group, items]) => (
+            <div key={group} style={{ marginBottom: 8 }}>
+              <div style={{ color: '#64748b', fontSize: '0.65rem', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 4 }}>{group}</div>
+              {items.map(t => (
+                <label key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 2px', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={!!visible[t.id]} onChange={() => toggle(t.id)} />
+                  <span>{t.label}</span>
+                </label>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const pickerBtn = {
+  fontFamily: 'monospace',
+  fontSize: '0.68rem',
+  padding: '3px 8px',
+  background: '#1e293b',
+  border: '1px solid #334155',
+  borderRadius: 3,
+  color: '#cbd5e1',
+  cursor: 'pointer',
+}
+
 export default function TradingPage() {
   const location = useLocation()
   const col3Ref = useRef(null)
+  const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(visibleTables))
+    } catch { /* ignore */ }
+  }, [visibleTables])
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
   useEffect(() => {
@@ -118,7 +258,7 @@ export default function TradingPage() {
             </div>
           </div>
 
-          {/* Columna 3 — Footprint Live (60%) + Passive Levels (40%) */}
+          {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
           <div id="col-3-stack" className="fixed-dashboard-column" style={{
             display: 'flex',
             flexDirection: 'column',
@@ -127,10 +267,10 @@ export default function TradingPage() {
             overflow: 'hidden',
             minWidth: '320px',
           }}>
-            <div id="panel-footprint-live" style={{ flex: '1 1 60%', minHeight: '240px', overflow: 'hidden' }}>
+            <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
               <FootprintLiveTable />
             </div>
-            <div id="panel-passive-levels" style={{ flex: '1 1 40%', minHeight: '220px', overflow: 'hidden' }}>
+            <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
               <PassiveLevelsTable />
             </div>
           </div>
@@ -155,7 +295,7 @@ export default function TradingPage() {
             </div>
           </div>
 
-          {/* Columna 5 — Resto de indicadores */}
+          {/* Columna 5 — Indicadores configurables por el usuario */}
           <div
             ref={col3Ref}
             className="indicator-column-container"
@@ -171,48 +311,15 @@ export default function TradingPage() {
               containerName: 'indicator-column',
             }}
           >
-            {/* ── Fila 1: Price Levels (full width) ── */}
-            <div
-              id="panel-levels-row"
-              className="indicator-row"
-              style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}
-            >
-              <div id="panel-levels" className="indicator-panel-shell indicator-panel-shell--compact"><PriceLevelsTable /></div>
-            </div>
-            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
-              <div id="panel-vwap" className="indicator-panel-shell indicator-panel-shell--wide"><VwapMultiTable /></div>
-              <div id="panel-vp" className="indicator-panel-shell indicator-panel-shell--wide"><VolumeProfileTable /></div>
-            </div>
-            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'start' }}>
-              <div id="panel-oi" className="indicator-panel-shell indicator-panel-shell--wide"><OITable /></div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 }}>
-                <div id="panel-netpos" className="indicator-panel-shell indicator-panel-shell--wide"><NetPositionTable /></div>
-                <div id="panel-raw-liq" className="indicator-panel-shell indicator-panel-shell--wide"><LiquidationsTable /></div>
-              </div>
-            </div>
-
-            {/* ── Delta + CVD lado a lado ── */}
-            <div className="indicator-row indicator-row--pair indicator-row--delta" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 0.85fr)', gap: '8px', alignItems: 'stretch', minHeight: '420px' }}>
-              <div id="panel-delta" className="indicator-panel-shell indicator-panel-shell--delta"><DeltaEnhancedTable /></div>
-              <div id="panel-cvd" className="indicator-panel-shell indicator-panel-shell--wide"><CVDTable /></div>
-            </div>
-
-            {/* ── Imbalance + Absorción ── */}
-            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
-              <div id="panel-imbalance" className="indicator-panel-shell indicator-panel-shell--wide"><ImbalanceTable /></div>
-              <div id="panel-absorption" className="indicator-panel-shell indicator-panel-shell--wide"><AbsorptionTable /></div>
-            </div>
-
-            {/* ── Módulo 3.1 — Order Flow ── */}
-            <div id="panel-liq"><LiquidationsEnhanced /></div> {/* interpreted TF summaries */}
-            <div className="indicator-row indicator-row--pair" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px', alignItems: 'stretch' }}>
-              <div id="panel-trapped" className="indicator-panel-shell indicator-panel-shell--wide"><TrappedTradersTable /></div>
-              <div id="panel-sweeps" className="indicator-panel-shell indicator-panel-shell--wide"><SweepTable /></div>
-            </div>
-
-            {/* ── Módulo 3.2 — Profundidad ── */}
-            <DepthAlertsPanel />
-            <DepthSignalsPanel />
+            <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+            {COLUMN5_TABLES.filter(t => visibleTables[t.id]).map(t => {
+              const Cmp = t.Component
+              return (
+                <div key={t.id} id={t.panelId} className={t.shell || undefined}>
+                  <Cmp />
+                </div>
+              )
+            })}
           </div>
         </div>
       </div>

@@ -1,7 +1,26 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+const TOOLTIP_IMBALANCE = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      IMBALANCE — Desbalance agresivo por nivel
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Detecta zonas donde un lado del flujo golpea mucho más fuerte que el otro.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>B Cnt</span> = imbalances de compra.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>S Cnt</span> = imbalances de venta.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Stacked</span> = varios imbalances alineados; señal más fuerte.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>Dominant</span> = lado que domina la ventana.</div>
+      <div><span style={{ color: '#22d3ee', fontWeight: 700 }}>Diag</span> = imbalance diagonal; agresión cruzada relevante.</div>
+    </div>
+  </div>
+)
 
 function dominantBadge(dominant) {
   if (dominant === 'BUY')
@@ -103,6 +122,9 @@ export default function ImbalanceTable() {
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
           <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
             IMBALANCE
+          </span>
+          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+            <InfoTooltip label="?" content={TOOLTIP_IMBALANCE} align="left" />
           </span>
         </div>
         {anyStacked && (

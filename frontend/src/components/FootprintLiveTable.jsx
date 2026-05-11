@@ -10,9 +10,9 @@ const C = {
   teal: '#14b8a6',
   blue: '#38bdf8',
   muted: '#475569',
-  text: '#cbd5e1',
-  label: '#94a3b8',
-  dimLabel: '#64748b',
+  text: '#e2e8f0',
+  label: '#cbd5e1',
+  dimLabel: '#94a3b8',
   border: '#1e293b',
   borderDark: '#0f172a',
   bgPanel: '#111827',
@@ -28,6 +28,11 @@ const FOOTPRINT_TFS = [
 ]
 
 const GRID_COLUMNS = '58px repeat(3, minmax(0, 1fr))'
+const SHARP_TEXT = {
+  WebkitFontSmoothing: 'antialiased',
+  MozOsxFontSmoothing: 'grayscale',
+  textRendering: 'geometricPrecision',
+}
 
 function formatDuration(seconds) {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—'
@@ -74,9 +79,19 @@ function fmtPlainPct(val, decimals = 1) {
   return `${formatNumber(Number(val), decimals)}%`
 }
 
+function fmtPercentile(val) {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return '—'
+  return `P${formatNumber(Number(val), 0)}`
+}
+
 function fmtRatio(val) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return '—'
   return formatNumber(Number(val), 2)
+}
+
+function clampPct(val) {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return 0
+  return Math.min(100, Math.max(0, Number(val)))
 }
 
 function fundingLabel(direction) {
@@ -121,6 +136,43 @@ function whaleRegimeLabel(regime) {
   return '—'
 }
 
+function hasWhalePct(stats) {
+  return stats?.total_whale_pct !== null && stats?.total_whale_pct !== undefined && Number.isFinite(Number(stats.total_whale_pct))
+}
+
+function vwapColor(position) {
+  if (position === 'ABOVE') return C.green
+  if (position === 'BELOW') return C.red
+  return C.yellow
+}
+
+function vwapItem(label, price, position) {
+  return {
+    label,
+    color: vwapColor(position),
+    value: `${fmtPrice(price)} · ${position || '—'}`,
+  }
+}
+
+function obItem(label, ratio) {
+  return {
+    label,
+    color: obRatioColor(ratio),
+    value: fmtRatio(ratio),
+  }
+}
+
+function volumeProfileItem(label, tf) {
+  return {
+    label,
+    levels: [
+      { label: 'VAH', color: C.green, value: fmtPrice(tf.vah) },
+      { label: 'VPOC', color: C.yellow, value: fmtPrice(tf.vpoc) },
+      { label: 'VAL', color: C.red, value: fmtPrice(tf.val) },
+    ],
+  }
+}
+
 function toneSigned(val) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return C.muted
   const num = Number(val)
@@ -163,7 +215,7 @@ export default function FootprintLiveTable() {
   const rows = FOOTPRINT_TFS.map(({ key, label, role }) => {
     const totalBuy = orderflow[`footprint_live_total_buy_${key}`]
     const totalSell = orderflow[`footprint_live_total_sell_${key}`]
-    const totalVol = orderflow[`footprint_live_total_vol_${key}`]
+    const totalVol = general[`volume_${key}`]
 
     // Fuente canónica: Volume Profile usa indicators.general.vpoc_{tf}.
     // 1h no existe en VolumeProfileCalculator; solo ahí usamos el VPOC live del footprint.
@@ -198,6 +250,10 @@ export default function FootprintLiveTable() {
 
   const byTf = Object.fromEntries(rows.map((row) => [row.key, row]))
   const whale5m = orderflow['aggressive_percentile_5m'] || null
+  const whale1h = orderflow['aggressive_percentile_1h'] || null
+  const whaleSummary = (stats) => hasWhalePct(stats)
+    ? `${fmtPercentile(stats.total_whale_pct)} · ${stats.dominant || 'NEUTRO'} · ${whaleRegimeLabel(stats.regime)}`
+    : 'Sin datos'
   const metricRows = [
     { label: 'Vol', color: C.text, value: (row) => fmtCompact(row.totalVol) },
     { label: 'ASK', color: C.green, value: (row) => fmtCompact(row.askVol) },
@@ -215,65 +271,81 @@ export default function FootprintLiveTable() {
       value: `${fmtSigned(general['funding_rate_current'], 4)}% · ${fundingLabel(general['funding_direction'])}`,
     },
     {
-      label: 'VWAP Sesión',
-      color: general['vwap_session_position'] === 'ABOVE' ? C.green : general['vwap_session_position'] === 'BELOW' ? C.red : C.yellow,
-      value: `${fmtPrice(general['vwap_session'])} · ${general['vwap_session_position'] || '—'} · ${fmtPct(general['price_vs_vwap_session_pct'], 2)}`,
-    },
-    {
       label: 'OI Percentil',
       color: C.yellow,
       value: `24H ${fmtPlainPct(oi.percentile_24h, 0)} · 7D ${fmtPlainPct(oi.percentile_week, 0)}`,
     },
     {
-      label: 'OB Pressure',
-      color: pressureColor(depth['ob_depth_pressure']),
-      value: pressureLabel(depth['ob_depth_pressure']),
+      label: 'VWAP',
+      span: 2,
+      accent: C.teal,
+      items: [
+        vwapItem('Sesión', general['vwap_session'], general['vwap_session_position']),
+        vwapItem('Semanal', general['vwap_weekly'], general['vwap_weekly_position']),
+        vwapItem('Mensual', general['vwap_monthly'], general['vwap_monthly_position']),
+      ],
     },
     {
-      label: 'OB 5%',
-      color: obRatioColor(depth['ob_depth_ratio_5pct']),
-      value: fmtRatio(depth['ob_depth_ratio_5pct']),
+      label: 'Volume Profile',
+      span: 2,
+      accent: C.yellow,
+      items: [
+        volumeProfileItem('Diario', { vah: general['vah_1D'], vpoc: general['vpoc_1D'], val: general['val_1D'] }),
+        volumeProfileItem('Semanal', { vah: general['vah_1W'], vpoc: general['vpoc_1W'], val: general['val_1W'] }),
+        volumeProfileItem('Mensual', { vah: general['vah_1M'], vpoc: general['vpoc_1M'], val: general['val_1M'] }),
+      ],
     },
     {
-      label: 'OB 10%',
-      color: obRatioColor(depth['ob_depth_ratio_10pct']),
-      value: fmtRatio(depth['ob_depth_ratio_10pct']),
+      label: 'OrderBook',
+      span: 2,
+      accent: pressureColor(depth['ob_depth_pressure']),
+      badge: pressureLabel(depth['ob_depth_pressure']),
+      badgeColor: pressureColor(depth['ob_depth_pressure']),
+      items: [
+        obItem('Ratio 2%', depth['ob_depth_ratio_2pct']),
+        obItem('Ratio 5%', depth['ob_depth_ratio_5pct']),
+        obItem('Ratio 10%', depth['ob_depth_ratio_10pct']),
+      ],
     },
     {
-      label: 'Net Long',
-      color: C.green,
-      value: fmtPlainPct(general['net_long_pct'], 1),
+      label: 'Top Traders L/S',
+      span: 2,
+      accent: C.blue,
+      type: 'longShortBar',
+      longPct: general['net_long_pct'],
+      shortPct: general['net_short_pct'],
+      ratio: general['net_ls_ratio'],
     },
     {
-      label: 'Net Short',
-      color: C.red,
-      value: fmtPlainPct(general['net_short_pct'], 1),
-    },
-    {
-      label: 'Whale 5m',
-      color: whaleDominantColor(whale5m?.dominant),
-      value: whale5m ? `${fmtPlainPct(whale5m.total_whale_pct, 0)} · ${whale5m.dominant || 'NEUTRO'} · ${whaleRegimeLabel(whale5m.regime)}` : '—',
+      label: 'Whale Percentiles',
+      span: 2,
+      accent: C.yellow,
+      type: 'whalePair',
+      items: [
+        { label: 'Percentil 5m', stats: whale5m },
+        { label: 'Percentil 1h', stats: whale1h },
+      ],
     },
   ]
 
   return (
-    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <div className="rounded" style={{ ...SHARP_TEXT, backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div style={{ minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
         <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: `1px solid ${C.border}` }}>
           <div className="flex items-center gap-2">
             <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
             <div>
-              <div className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>ORDER FLOW SNAPSHOT</div>
-              <div className="text-[9px] uppercase tracking-widest" style={{ color: C.muted }}>Footprint + contexto</div>
+              <div className="text-sm font-bold tracking-widest" style={{ color: '#e5edf8' }}>ORDER FLOW SNAPSHOT</div>
+              <div className="text-[9px] uppercase tracking-wider" style={{ color: C.dimLabel }}>Footprint + contexto</div>
             </div>
           </div>
-          <div className="text-right text-[10px] font-mono">
+          <div className="text-right text-[10px] font-mono" style={{ ...SHARP_TEXT }}>
             <div style={{ color: freshnessTone, fontWeight: 700 }}>{freshnessLabel}</div>
             <div style={{ color: C.dimLabel }}>HB {formatDuration(wsAgeMs / 1000)} · Feed {formatDuration(feedAgeMs / 1000)}</div>
           </div>
         </div>
 
-        <div className="grid px-3 py-1 font-semibold" style={{ gridTemplateColumns: GRID_COLUMNS, borderBottom: `1px solid ${C.border}`, color: C.muted, fontSize: '9px', letterSpacing: '0.05em' }}>
+        <div className="grid px-3 py-1 font-bold" style={{ gridTemplateColumns: GRID_COLUMNS, borderBottom: `1px solid ${C.border}`, color: C.dimLabel, fontSize: '9.5px', letterSpacing: '0.035em' }}>
           <span>Métrica</span>
           {FOOTPRINT_TFS.map(({ key, label, role }) => (
             <span key={key} className="text-right" style={{ color: TF_ROLE_COLORS[role]?.text || tfColor(key) }}>{label}</span>
@@ -285,12 +357,12 @@ export default function FootprintLiveTable() {
             const rowBg = i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent'
             return (
               <div key={metric.label} className="grid px-3 py-1.5 items-center font-mono" style={{ gridTemplateColumns: GRID_COLUMNS, backgroundColor: rowBg, borderBottom: `1px solid ${C.borderDark}` }}>
-                <span style={{ color: typeof metric.color === 'function' ? C.label : metric.color, fontWeight: 700, fontSize: '10px' }}>{metric.label}</span>
+                <span style={{ color: typeof metric.color === 'function' ? C.label : metric.color, fontWeight: 800, fontSize: '10.5px' }}>{metric.label}</span>
                 {FOOTPRINT_TFS.map(({ key }) => {
                   const tfRow = byTf[key]
                   const color = typeof metric.color === 'function' ? metric.color(tfRow) : metric.color
                   return (
-                    <span key={key} className="text-right" style={{ color, fontWeight: 600, fontSize: '10px' }}>
+                    <span key={key} className="text-right" style={{ color, fontWeight: 800, fontSize: '11px' }}>
                       {metric.value(tfRow)}
                     </span>
                   )
@@ -307,10 +379,10 @@ export default function FootprintLiveTable() {
               backgroundColor: 'rgba(56,189,248,0.06)',
             }}
           >
-            <span className="text-[9px] uppercase tracking-widest font-semibold" style={{ color: C.blue }}>
+            <span className="text-[9.5px] uppercase tracking-wider font-bold" style={{ color: C.blue }}>
               Contexto global
             </span>
-            <span className="text-[8px] uppercase tracking-widest" style={{ color: C.muted }}>
+            <span className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>
               No depende de TF
             </span>
           </div>
@@ -321,15 +393,93 @@ export default function FootprintLiveTable() {
                 key={row.label}
                 className="px-3 py-1.5 font-mono"
                 style={{
-                  borderRight: i % 2 === 0 ? `1px solid ${C.borderDark}` : 'none',
-                  borderBottom: i < globalRows.length - 2 ? `1px solid ${C.borderDark}` : 'none',
+                  gridColumn: row.span === 2 ? 'span 2' : 'auto',
+                  borderRight: row.span === 2 ? 'none' : (i % 2 === 0 ? `1px solid ${C.borderDark}` : 'none'),
+                  borderBottom: i < globalRows.length - 1 ? `1px solid ${C.borderDark}` : 'none',
                   backgroundColor: i % 3 === 0 ? 'rgba(30,41,59,0.22)' : 'transparent',
                 }}
               >
-                <div className="text-[9px] uppercase tracking-widest" style={{ color: C.muted }}>{row.label}</div>
-                <div className="mt-0.5 truncate" style={{ color: row.color, fontWeight: 700, fontSize: '10px' }} title={row.value}>
-                  {row.value}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {row.accent ? <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: row.accent }} /> : null}
+                    <div className="text-[9px] uppercase tracking-wider truncate font-bold" style={{ color: C.dimLabel }}>{row.label}</div>
+                  </div>
+                  {row.badge ? (
+                    <span
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[8px] uppercase tracking-widest font-bold"
+                      style={{ color: row.badgeColor, backgroundColor: `${row.badgeColor}1a`, border: `1px solid ${row.badgeColor}33` }}
+                    >
+                      {row.badge}
+                    </span>
+                  ) : null}
                 </div>
+                {row.type === 'longShortBar' ? (
+                  <div className="mt-2">
+                    <div className="flex items-end justify-between gap-3 font-mono">
+                      <span className="text-[10px] font-bold" style={{ color: C.green }}>
+                        Longs: {fmtPlainPct(row.longPct, 1)}
+                      </span>
+                      <span className="text-[11px] font-bold" style={{ color: '#f8fafc' }}>
+                        Ratio: {fmt(row.ratio, 3)}
+                      </span>
+                      <span className="text-[10px] font-bold" style={{ color: C.red }}>
+                        Shorts: {fmtPlainPct(row.shortPct, 1)}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-3 rounded overflow-hidden flex" style={{ backgroundColor: C.borderDark }}>
+                      <div style={{ width: `${clampPct(row.longPct)}%`, backgroundColor: C.green, transition: 'width 0.3s ease' }} />
+                      <div style={{ width: `${clampPct(row.shortPct)}%`, backgroundColor: C.red, transition: 'width 0.3s ease' }} />
+                    </div>
+                  </div>
+                ) : row.type === 'whalePair' ? (
+                  <div className="mt-1.5 grid grid-cols-2 gap-2">
+                    {row.items.map((item) => {
+                      const hasPct = hasWhalePct(item.stats)
+                      const color = hasPct ? whaleDominantColor(item.stats?.dominant) : C.dimLabel
+                      const totalPct = clampPct(item.stats?.total_whale_pct)
+                      return (
+                        <div key={item.label} className="rounded px-2 py-1.5" style={{ backgroundColor: 'rgba(15,23,42,0.58)', border: `1px solid ${C.borderDark}` }}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>{item.label}</span>
+                            <span className="text-[8px] uppercase tracking-widest font-bold" style={{ color }}>{hasPct ? (item.stats?.dominant || 'NEUTRO') : 'SIN DATA'}</span>
+                          </div>
+                          <div className="mt-1 truncate" style={{ color, fontWeight: 800, fontSize: '11px' }} title={whaleSummary(item.stats)}>
+                            {whaleSummary(item.stats)}
+                          </div>
+                          <div className="mt-1 h-1 rounded overflow-hidden" style={{ backgroundColor: C.borderDark }}>
+                            <div style={{ width: `${totalPct}%`, height: '100%', backgroundColor: color }} />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : row.items ? (
+                  <div className="mt-1 grid grid-cols-3 gap-2">
+                    {row.items.map((item) => (
+                      <div key={item.label} className="min-w-0 rounded px-1.5 py-1" style={{ backgroundColor: 'rgba(15,23,42,0.48)', border: `1px solid ${C.borderDark}` }}>
+                        <div className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>{item.label}</div>
+                        {item.levels ? (
+                          <div className="mt-0.5 grid gap-0.5">
+                            {item.levels.map((level) => (
+                              <div key={level.label} className="flex items-center justify-between gap-1" title={`${level.label} ${level.value}`}>
+                                <span className="text-[8.5px]" style={{ color: C.dimLabel, fontWeight: 600 }}>{level.label}</span>
+                                <span className="truncate" style={{ color: level.color, fontWeight: 800, fontSize: '10px' }}>{level.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="mt-0.5 truncate" style={{ color: item.color, fontWeight: 800, fontSize: '11px' }} title={item.value}>
+                            {item.value}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-0.5 truncate" style={{ color: row.color, fontWeight: 800, fontSize: '11px' }} title={row.value}>
+                    {row.value}
+                  </div>
+                )}
               </div>
             ))}
           </div>

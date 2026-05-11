@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { formatNumber } from '../utils/format'
+import InfoTooltip from './InfoTooltip'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -9,6 +10,24 @@ const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
 const BG = '#111827'
 const BG_ALT = '#1a2332'
+
+const TOOLTIP_TOP_TRADERS = (
+  <div>
+    <div style={{ color: BLUE, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      TOP TRADERS L/S — Posicionamiento whale
+    </div>
+    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+      Mide el sesgo long/short de cuentas grandes. No es señal de entrada sola: se lee con precio, OI y order flow.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>Longs &gt; Shorts</span> = whales más cargados al alza.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>Shorts &gt; Longs</span> = whales más cargados a la baja.</div>
+      <div><span style={{ color: BLUE, fontWeight: 700 }}>Ratio L/S</span> resume relación long/short.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>Percentil 7D extremo</span> = posicionamiento fuera de lo normal; puede anticipar squeeze o reversión.</div>
+      <div><span style={{ color: GRAY, fontWeight: 700 }}>Divergencia</span> compara cambio del ratio contra movimiento del precio.</div>
+    </div>
+  </div>
+)
 
 function TrendBadge({ trend }) {
   const config = {
@@ -49,7 +68,7 @@ function MiniBar({ value, min, max, color = BLUE }) {
 
 function DivergencePanel({ divergence }) {
   if (!divergence) return null
-  const { type, signal, ratio_change, price_change_pct } = divergence
+  const { signal, ratio_change, price_change_pct } = divergence
 
   const signalConfig = {
     WHALES_BUYING_DIP: { color: GREEN, bg: '#22c55e20', label: '✅ Whales Comprando Dip', desc: 'Precio baja + Whales acumulan Longs' },
@@ -107,6 +126,9 @@ export default function NetPositionTable() {
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#38bdf8' }} />
           <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
             TOP TRADERS L/S
+          </span>
+          <span className="text-[10px]" style={{ color: GRAY }}>
+            <InfoTooltip label="?" content={TOOLTIP_TOP_TRADERS} align="left" />
           </span>
         </div>
         {isExtreme && (

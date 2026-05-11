@@ -1,6 +1,7 @@
 import useStore from '../hooks/useStore'
 import { formatNumber, formatUSD } from '../utils/format'
 import { tfColor } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -12,6 +13,25 @@ const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
 const BG = '#0d1117'
 const BG_ALT = '#1a2332'
+
+const TOOLTIP_LIQUIDATIONS_OF = (
+  <div>
+    <div style={{ color: RED, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      LIQUIDATIONS (OF) — Liquidaciones agregadas por TF
+    </div>
+    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+      Resume liquidaciones por ventana y las clasifica según dominancia, severidad y contexto.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: RED, fontWeight: 700 }}>LONGS</span> dominan = longs liquidados; presión vendedora.</div>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>SHORTS</span> dominan = shorts liquidados; presión compradora.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>HIGH/EXTREME</span> = evento fuera de lo normal.</div>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>CONTINUATION</span> = liquidaciones apoyan continuación.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>EXHAUSTION</span> = posible barrida final/reversión.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>CASCADE</span> = aceleración de liquidaciones en 60s.</div>
+    </div>
+  </div>
+)
 
 function Badge({ label, color, bg }) {
   return (
@@ -130,6 +150,9 @@ export default function LiquidationsEnhanced() {
       <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: `1px solid ${BORDER}` }}>
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#e11d48' }} />
         <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">LIQUIDATIONS (OF)</span>
+        <span className="text-[10px]" style={{ color: GRAY }}>
+          <InfoTooltip label="?" content={TOOLTIP_LIQUIDATIONS_OF} align="left" />
+        </span>
         {cascadeActive && (
           <Badge
             label={`CASCADE ${cascadeDirection || ''}`.trim()}

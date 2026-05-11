@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { formatNumber, formatUSD, formatTimeMs } from '../utils/format'
+import InfoTooltip from './InfoTooltip'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -9,6 +10,24 @@ const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
 const BG = '#111827'
 const BG_ALT = '#1a2332'
+
+const TOOLTIP_RAW_LIQUIDATIONS = (
+  <div>
+    <div style={{ color: RED, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      RAW LIQUIDATIONS — Tape crudo
+    </div>
+    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+      Lista eventos individuales de liquidación. Sirve para ver shock inmediato, no para decidir dirección aislada.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: RED, fontWeight: 700 }}>LONG LIQ</span> = longs forzados a cerrar; venta agresiva.</div>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>SHORT LIQ</span> = shorts forzados a cerrar; compra agresiva.</div>
+      <div><span style={{ color: BLUE, fontWeight: 700 }}>LIVE TAPE</span> = baseline maduro; lectura más confiable.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>BASELINE BUILDING</span> = todavía calibrando historial.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>CASCADE</span> = múltiples liquidaciones en poco tiempo; riesgo de aceleración.</div>
+    </div>
+  </div>
+)
 
 function Badge({ label, color, bg }) {
   return (
@@ -51,6 +70,9 @@ export default function LiquidationsTable() {
       <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: `1px solid ${BORDER}` }}>
         <div className="w-1 h-4 rounded" style={{ backgroundColor: RED }} />
         <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">RAW LIQUIDATIONS</span>
+        <span className="text-[10px]" style={{ color: GRAY }}>
+          <InfoTooltip label="?" content={TOOLTIP_RAW_LIQUIDATIONS} align="left" />
+        </span>
         <Badge label={summaryBadge.label} color={summaryBadge.color} bg={summaryBadge.bg} />
         {cascadeActive && (
           <Badge

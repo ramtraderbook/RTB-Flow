@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import InfoTooltip from './InfoTooltip'
 
 /* --- Helpers de formato --- */
 
@@ -49,6 +50,25 @@ const C = {
   bgAlert: 'rgba(167, 139, 250, 0.15)',
 }
 
+const TOOLTIP_VWAP = (
+  <div>
+    <div style={{ color: C.purple, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      VWAP — Precio promedio ponderado por volumen
+    </div>
+    <div style={{ color: C.label, marginBottom: 8, fontSize: '0.65rem' }}>
+      Marca el precio justo del flujo negociado para cada período.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: C.text, fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: C.green, fontWeight: 700 }}>ABOVE</span> = precio sobre VWAP; sesgo comprador si confirma con Delta/CVD.</div>
+      <div><span style={{ color: C.red, fontWeight: 700 }}>BELOW</span> = precio bajo VWAP; sesgo vendedor si confirma con flujo.</div>
+      <div><span style={{ color: C.purple, fontWeight: 700 }}>Desv%</span> = distancia del precio al VWAP.</div>
+      <div><span style={{ color: C.yellow, fontWeight: 700 }}>±1 SD</span> = zona normal de extensión/reversión intradía.</div>
+      <div><span style={{ color: C.red, fontWeight: 700 }}>±2 SD</span> = extensión fuerte; no perseguir sin confirmación.</div>
+      <div><span style={{ color: C.purple, fontWeight: 700 }}>TAP</span> = toque de VWAP/banda; mirar reacción, absorción y CVD.</div>
+    </div>
+  </div>
+)
+
 /* --- Animacion tap --- */
 const tapStyle = `
 @keyframes tapPulse {
@@ -98,6 +118,9 @@ export default function VwapMultiTable() {
       <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
         <div className="w-1 h-4 rounded" style={{ backgroundColor: C.purple }} />
         <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>VWAP</span>
+        <span className="text-[10px]" style={{ color: C.muted }}>
+          <InfoTooltip label="?" content={TOOLTIP_VWAP} align="left" />
+        </span>
       </div>
 
       <div className="font-mono text-xs" style={{ flex: 1 }}>

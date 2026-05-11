@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { formatNumber } from '../utils/format'
+import InfoTooltip from './InfoTooltip'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -21,6 +22,25 @@ const PERIODS = [
   { key: 'semiannual', label: 'Semestre', prevLabel: 'Sem. Ant.' },
   { key: 'annual', label: 'Año', prevLabel: 'Año Ant.' },
 ]
+
+const TOOLTIP_PRICE_LEVELS = (
+  <div>
+    <div style={{ color: YELLOW, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      PRICE LEVELS — Soportes/resistencias por período
+    </div>
+    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+      Resume máximos/mínimos relevantes y qué tan cerca está el precio actual de cada zona.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>Max</span> = resistencia del período actual.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>Min</span> = soporte del período actual.</div>
+      <div><span style={{ color: ORANGE, fontWeight: 700 }}>Dist</span> = distancia porcentual desde el precio actual al nivel.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>TAP</span> = precio tocando zona relevante; vigilar reacción.</div>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>BREAK</span> = ruptura; buscar confirmación con volumen/order flow.</div>
+      <div><span style={{ color: ORANGE, fontWeight: 700 }}>FALSE</span> = falsa ruptura; posible reversión.</div>
+    </div>
+  </div>
+)
 
 function fmt(val) {
   if (!val || val === 0) return '—'
@@ -140,6 +160,9 @@ export default function PriceLevelsTable() {
           <div className="w-1 h-4 rounded" style={{ backgroundColor: ORANGE }} />
           <span className="text-sm font-semibold tracking-widest" style={{ color: GRAY }}>
             PRICE LEVELS
+          </span>
+          <span className="text-[10px]" style={{ color: GRAY_DIM }}>
+            <InfoTooltip label="?" content={TOOLTIP_PRICE_LEVELS} align="left" />
           </span>
         </div>
         <div className="flex items-center gap-3">

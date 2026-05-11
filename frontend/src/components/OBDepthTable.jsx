@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import InfoTooltip from './InfoTooltip'
 
 const DEPTHS = [
   { key: '1pct', label: '1%' },
@@ -6,6 +7,25 @@ const DEPTHS = [
   { key: '5pct', label: '5%' },
   { key: '10pct', label: '10%' },
 ]
+
+const TOOLTIP_OB_DEPTH = (
+  <div>
+    <div style={{ color: '#38bdf8', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      OB DEPTH — Liquidez pasiva del book
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Compara liquidez BID vs ASK dentro de distintas profundidades alrededor del precio.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>Bid Liq.</span> = liquidez compradora pasiva; posible soporte.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>Ask Liq.</span> = liquidez vendedora pasiva; posible resistencia.</div>
+      <div><span style={{ color: '#38bdf8', fontWeight: 700 }}>Ratio &gt; 1</span> = domina BID; más soporte relativo.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>Ratio &lt; 1</span> = domina ASK; más techo relativo.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>BAL</span> = book equilibrado; no sobreinterpretar.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Clave</span>: combinar con agresiones, Delta y sweeps.</div>
+    </div>
+  </div>
+)
 
 function fmtBTC(val) {
   if (val == null || val === '') return '—'
@@ -53,6 +73,9 @@ export default function OBDepthTable() {
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#38bdf8' }} />
         <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">OB DEPTH — LIQUIDEZ</span>
+        <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+          <InfoTooltip label="?" content={TOOLTIP_OB_DEPTH} align="left" />
+        </span>
         {globalPressure && (
           <span
             className="ml-auto text-xs font-bold"
@@ -90,7 +113,6 @@ export default function OBDepthTable() {
           const bid = depth[`ob_depth_bid_${key}`]
           const ask = depth[`ob_depth_ask_${key}`]
           const ratio = depth[`ob_depth_ratio_${key}`]
-          const pressureRaw = depth[`ob_depth_pressure`] // global pressure field
           // Per-depth pressure derived from ratio
           const depthRatio = ratio != null ? Number(ratio) : null
           let pressureVal = null

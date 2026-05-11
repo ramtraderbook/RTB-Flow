@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
-import { formatNumber, formatPercent2, formatTimeMs } from '../utils/format'
+import { formatNumber, formatTimeMs } from '../utils/format'
+import InfoTooltip from './InfoTooltip'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -9,6 +10,25 @@ const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
 const BG = '#111827'
 const BG_ALT = '#1a2332'
+
+const TOOLTIP_OPEN_INTEREST = (
+  <div>
+    <div style={{ color: YELLOW, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      OPEN INTEREST — Contratos abiertos
+    </div>
+    <div style={{ color: GRAY, marginBottom: 8, fontSize: '0.65rem' }}>
+      Mide cuánto posicionamiento abierto existe en el mercado. No es dirección por sí solo: se interpreta con precio.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: GREEN, fontWeight: 700 }}>OI sube + precio sube</span> = tendencia confirmada / nuevos longs.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>OI sube + precio baja</span> = presión short / riesgo de short squeeze.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>OI baja + precio sube</span> = short covering; movimiento menos sostenible.</div>
+      <div><span style={{ color: RED, fontWeight: 700 }}>OI baja + precio baja</span> = capitulación / cierre de posiciones.</div>
+      <div><span style={{ color: BLUE, fontWeight: 700 }}>Percentil</span> = ubicación del OI actual vs su rango histórico.</div>
+      <div><span style={{ color: YELLOW, fontWeight: 700 }}>Flush</span> = caída brusca de OI; suele acompañar liquidaciones.</div>
+    </div>
+  </div>
+)
 
 function TrendBadge({ trend }) {
   const config = {
@@ -167,6 +187,9 @@ export default function OITable() {
         <div className="w-1 h-4 rounded" style={{ backgroundColor: YELLOW }} />
         <span className="text-sm font-semibold tracking-widest" style={{ color: GRAY }}>
           OPEN INTEREST
+        </span>
+        <span className="text-[10px]" style={{ color: GRAY }}>
+          <InfoTooltip label="?" content={TOOLTIP_OPEN_INTEREST} align="left" />
         </span>
       </div>
 

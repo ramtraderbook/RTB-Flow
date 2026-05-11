@@ -1,7 +1,27 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+const TOOLTIP_ABSORPTION = (
+  <div>
+    <div style={{ color: '#fb923c', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      ABSORCIÓN — Agresión que no logra desplazar precio
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Mide cuando entran compras/ventas agresivas pero el precio no avanza: alguien las está absorbiendo.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>Compra</span> = compras absorbidas; posible techo si no avanza.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>Venta</span> = ventas absorbidas; posible piso si no rompe.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Cluster</span> = absorción persistente/agrupada; mayor relevancia.</div>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>P1 BULL</span> = absorción compradora relevante para rebote.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>P1 BEAR</span> = absorción vendedora relevante para rechazo.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Pct alto</span> = evento raro vs historial.</div>
+    </div>
+  </div>
+)
 
 function fmtPercentile(val) {
   if (val == null || val === undefined) return '—'
@@ -83,6 +103,9 @@ export default function AbsorptionTable() {
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#fb923c' }} />
           <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
             ABSORCIÓN
+          </span>
+          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+            <InfoTooltip label="?" content={TOOLTIP_ABSORPTION} align="left" />
           </span>
         </div>
         {absorptionActive && (

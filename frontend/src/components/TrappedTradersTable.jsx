@@ -1,8 +1,27 @@
 import { useState } from 'react'
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+const TOOLTIP_TRAPPED = (
+  <div>
+    <div style={{ color: '#8b5cf6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      TRADERS ATRAPADOS — Posiciones en pérdida
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Detecta zonas donde compradores o vendedores quedaron mal posicionados y pueden salir forzados.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>LONGS atrapados</span> = compradores bajo presión; si pierden soporte pueden vender.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>SHORTS atrapados</span> = vendedores bajo presión; si rompe arriba pueden cubrir.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>STRONG/EXTREME</span> = mayor riesgo de squeeze o flush.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>Max Loss</span> = pérdida máxima estimada del grupo atrapado.</div>
+      <div><span style={{ color: '#8b5cf6', fontWeight: 700 }}>Zonas</span> = niveles donde quedó atrapado el volumen.</div>
+    </div>
+  </div>
+)
 
 function fmtPrice(val) {
   if (val == null) return '—'
@@ -136,17 +155,14 @@ export default function TrappedTradersTable() {
   // Read TF-specific indicators
   const longsActive    = of[`trapped_longs_active_${activeTF}`]
   const longsCount     = of[`trapped_longs_count_${activeTF}`] ?? 0
-  const longsVol       = of[`trapped_longs_volume_${activeTF}`] ?? 0
   const longsZones     = of[`trapped_longs_zones_${activeTF}`] || []
   const shortsActive   = of[`trapped_shorts_active_${activeTF}`]
   const shortsCount    = of[`trapped_shorts_count_${activeTF}`] ?? 0
-  const shortsVol      = of[`trapped_shorts_volume_${activeTF}`] ?? 0
   const shortsZones    = of[`trapped_shorts_zones_${activeTF}`] || []
 
   // New v2.0 indicators
   const longsPct       = of[`trapped_longs_count_pct_${activeTF}`]
   const shortsPct      = of[`trapped_shorts_count_pct_${activeTF}`]
-  const volPct         = of[`trapped_volume_pct_${activeTF}`]
   const severity       = of[`trapped_severity_${activeTF}`]
   const dominant       = of[`trapped_dominant_${activeTF}`]
   const maxLossPct     = of[`trapped_max_loss_pct_${activeTF}`] ?? 0
@@ -172,6 +188,9 @@ export default function TrappedTradersTable() {
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#8b5cf6' }} />
         <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
           TRADERS ATRAPADOS
+        </span>
+        <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+          <InfoTooltip label="?" content={TOOLTIP_TRAPPED} align="left" />
         </span>
       </div>
 

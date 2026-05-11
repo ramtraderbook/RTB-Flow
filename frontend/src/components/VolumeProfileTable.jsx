@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import InfoTooltip from './InfoTooltip'
 
 /* --- Helpers de formato --- */
 
@@ -50,6 +51,25 @@ const TAP_KEYS = {
   vah:  (tf) => `vah_${tf}_tap`,
   val:  (tf) => `val_${tf}_tap`,
 }
+
+const TOOLTIP_VOLUME_PROFILE = (
+  <div>
+    <div style={{ color: C.yellow, fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      Volume Profile — Mapa de aceptación por volumen
+    </div>
+    <div style={{ color: C.label, marginBottom: 8, fontSize: '0.65rem' }}>
+      Muestra dónde se negoció más volumen y dónde el precio fue aceptado o rechazado.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: C.text, fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: C.yellow, fontWeight: 700 }}>VPOC</span> = precio con más volumen; imán o pivote principal.</div>
+      <div><span style={{ color: C.green, fontWeight: 700 }}>VAH</span> = borde superior del área de valor; posible resistencia/aceptación alcista.</div>
+      <div><span style={{ color: C.red, fontWeight: 700 }}>VAL</span> = borde inferior del área de valor; posible soporte/aceptación bajista.</div>
+      <div><span style={{ color: C.green, fontWeight: 700 }}>ABOVE</span> = precio por encima del nivel; nivel queda como soporte potencial.</div>
+      <div><span style={{ color: C.red, fontWeight: 700 }}>BELOW</span> = precio por debajo del nivel; nivel queda como resistencia potencial.</div>
+      <div><span style={{ color: C.yellow, fontWeight: 700 }}>Naked VPOC</span> = VPOC no revisitado; zona pendiente de retesteo.</div>
+    </div>
+  </div>
+)
 
 /* --- Animacion tap --- */
 const tapStyle = `
@@ -145,6 +165,9 @@ export default function VolumeProfileTable() {
         <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
           <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
           <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>Volume Profile</span>
+          <span className="text-[10px]" style={{ color: C.muted }}>
+            <InfoTooltip label="?" content={TOOLTIP_VOLUME_PROFILE} align="left" />
+          </span>
         </div>
 
         {/* Section 1: VP Levels by Timeframe */}

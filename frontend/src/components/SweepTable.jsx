@@ -1,4 +1,24 @@
 import useStore from '../hooks/useStore'
+import InfoTooltip from './InfoTooltip'
+
+const TOOLTIP_SWEEPS = (
+  <div>
+    <div style={{ color: '#22d3ee', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      SWEEPS — Barridas agresivas de liquidez
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Detecta ejecuciones agresivas que barren varios niveles del libro rápidamente.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>BUY ↑</span> = barrida compradora; toma liquidez del ask.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>SELL ↓</span> = barrida vendedora; toma liquidez del bid.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>FUERTE/EXTREMO</span> = impulso agresivo fuera de lo normal.</div>
+      <div><span style={{ color: '#22d3ee', fontWeight: 700 }}>Dominant</span> = lado dominante por ventana.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>Pct</span> = rareza del evento vs historial.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>Clave</span>: confirmar si hay continuación o solo barrida de stops.</div>
+    </div>
+  </div>
+)
 
 function fmtBTC(val) {
   if (val == null) return '—'
@@ -95,6 +115,9 @@ export default function SweepTable() {
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22d3ee' }} />
           <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
             SWEEPS
+          </span>
+          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+            <InfoTooltip label="?" content={TOOLTIP_SWEEPS} align="left" />
           </span>
         </div>
         {sweepDetected && (

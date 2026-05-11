@@ -1,0 +1,52 @@
+import { useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+
+export default function InfoTooltip({ label = '?', content, align = 'right' }) {
+  const [visible, setVisible] = useState(false)
+  const [coords, setCoords] = useState({ top: 0, left: 0 })
+  const ref = useRef(null)
+
+  const show = () => {
+    if (ref.current) {
+      const rect = ref.current.getBoundingClientRect()
+      setCoords({
+        top: rect.bottom + window.scrollY + 6,
+        left: align === 'right'
+          ? rect.right + window.scrollX - 310
+          : rect.left + window.scrollX,
+      })
+    }
+    setVisible(true)
+  }
+
+  return (
+    <span
+      ref={ref}
+      style={{ cursor: 'help', display: 'inline-block' }}
+      onMouseEnter={show}
+      onMouseLeave={() => setVisible(false)}
+    >
+      <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
+      {visible && createPortal(
+        <div style={{
+          position: 'absolute',
+          top: coords.top,
+          left: coords.left,
+          zIndex: 99999,
+          backgroundColor: '#0f1b2d',
+          border: '1px solid #1e3a5f',
+          borderRadius: 6,
+          padding: '10px 12px',
+          width: 310,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.8)',
+          pointerEvents: 'none',
+          fontFamily: 'monospace',
+          fontSize: '0.7rem',
+        }}>
+          {content}
+        </div>,
+        document.body
+      )}
+    </span>
+  )
+}

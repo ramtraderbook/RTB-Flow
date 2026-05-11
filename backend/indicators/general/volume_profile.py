@@ -53,10 +53,15 @@ def _bucket(price: float) -> float:
 
 def _is_new_week(ts_ms: int, current_week_start: int) -> bool:
     """Detecta si el timestamp pertenece a una semana nueva (lunes 00:00 UTC)."""
+    return _week_start_ms(ts_ms) > current_week_start
+
+
+def _week_start_ms(ts_ms: int) -> int:
+    """Calcula el inicio de semana UTC (lunes 00:00) para un timestamp."""
     dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
     monday = dt - timedelta(days=dt.weekday())
     monday_start = monday.replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(monday_start.timestamp() * 1000) > current_week_start
+    return int(monday_start.timestamp() * 1000)
 
 
 def _is_new_month(ts_ms: int, current_month_start: int) -> bool:
@@ -731,10 +736,10 @@ class VolumeProfileCalculator:
         if tf == "1W":
             # Semanal: detectar inicio de semana (lunes 00:00 UTC)
             if self._bar_starts[tf] == 0:
-                self._bar_starts[tf] = _period_start_ms(ts_ms, period_s)
+                self._bar_starts[tf] = _week_start_ms(ts_ms)
             if _is_new_week(ts_ms, self._bar_starts[tf]):
                 closed = calc.on_bar_close()
-                self._bar_starts[tf] = _period_start_ms(ts_ms, period_s)
+                self._bar_starts[tf] = _week_start_ms(ts_ms)
                 return closed if closed else None
         else:
             # 4h y 1D: cálculo estándar por duración

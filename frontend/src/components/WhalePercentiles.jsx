@@ -38,6 +38,24 @@ function pctColor(val) {
 
 // ─── Tooltip content ──────────────────────────────────────────────────────────
 
+const TOOLTIP_VNT = (
+  <div>
+    <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      VNT — Ventana de lectura
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Cómo interpretar rápido la actividad whale por ventana:
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>TOT alto + BUY ▲</span> = whales activos y presión compradora clara.</div>
+      <div><span style={{ color: '#f59e0b', fontWeight: 700 }}>TOT alto + SELL ▼</span> = whales activos y presión vendedora clara.</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>TOT alto + NEUTRO</span> = mucha actividad institucional, pero pelea; no asumir dirección.</div>
+      <div><span style={{ color: '#22d3ee', fontWeight: 700 }}>B alto + S alto</span> = guerra de flujo; mirá DOM, Delta y CVD antes de operar.</div>
+      <div><span style={{ color: '#475569', fontWeight: 700 }}>TOT bajo</span> = poca participación whale; menor peso operativo.</div>
+    </div>
+  </div>
+)
+
 const TOOLTIP_PCT_B = (
   <div>
     <div style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
@@ -247,14 +265,14 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 
 export default function WhalePercentiles() {
   const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
 
   const pctStats = useMemo(() => {
+    const of = indicators?.orderflow || {}
     return WINDOWS.reduce((acc, tf) => {
       acc[tf] = of[`aggressive_percentile_${tf}`] || null
       return acc
     }, {})
-  }, [of])
+  }, [indicators?.orderflow])
 
   const hasData = WINDOWS.some((tf) => pctStats[tf]?.total_whale_pct != null)
 
@@ -290,7 +308,7 @@ export default function WhalePercentiles() {
               borderBottom: '1px solid #1e293b',
             }}
           >
-            <span>VNT</span>
+            <span><ColumnTooltip label="VNT" content={TOOLTIP_VNT} align="left" /></span>
             <span className="text-center">
               <ColumnTooltip label="🐳 B" content={TOOLTIP_PCT_B} align="left" />
             </span>
