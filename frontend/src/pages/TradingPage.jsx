@@ -224,11 +224,11 @@ export default function TradingPage() {
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '380px minmax(380px, 440px) minmax(320px, 420px) minmax(480px, 540px) minmax(760px, 1fr)',
+            gridTemplateColumns: '380px minmax(380px, 440px) minmax(400px, 500px) minmax(480px, 540px) minmax(760px, 1fr)',
             gap: '8px',
             padding: '8px',
             width: '100%',
-            minWidth: '2320px',
+            minWidth: '2400px',
             boxSizing: 'border-box',
           }}
         >
@@ -265,7 +265,7 @@ export default function TradingPage() {
             height: '100%',
             gap: '8px',
             overflow: 'hidden',
-            minWidth: '320px',
+            minWidth: '400px',
           }}>
             <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
               <FootprintLiveTable />
