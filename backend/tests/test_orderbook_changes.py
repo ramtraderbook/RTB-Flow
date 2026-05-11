@@ -10,6 +10,7 @@ import aiosqlite
 import pytest
 
 from backend.api.orderbook_changes import (
+    MAX_GAP_S,
     MIN_APPEARANCES,
     TOP_N_PER_SIDE,
     VALID_BUCKETS,
@@ -80,6 +81,7 @@ def test_constants_consistency():
     assert VALID_BUCKETS == (100, 250)
     assert TOP_N_PER_SIDE == 25
     assert MIN_APPEARANCES >= 2
+    assert MAX_GAP_S > 60  # debe ser mayor al intervalo nominal de 30s
     for w in VALID_WINDOWS:
         assert w in WINDOW_CONFIG
         secs, pct = WINDOW_CONFIG[w]
@@ -465,5 +467,149 @@ async def test_cache_separate_per_key():
         assert a["window"] != b["window"]
         # Diferente window_pct cacheado
         assert a["window_pct"] != b["window_pct"]
+    finally:
+        os.unlink(path)
+
+
+# ── Gap detection (segmento continuo más reciente) ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_continuous_recording_no_gaps_detected():
+    """Sin gaps temporales → has_gaps=False, snapshot_count = total."""
+    now = int(time.time())
+    # 4 snapshots cada 30s = continuo, sin gaps
+    path = await _build_db([
+        (now - 120, 96500.0, [(96700.0, 0.0, 5.0)]),
+        (now -  90, 96500.0, [(96700.0, 0.0, 7.0)]),
+        (now -  60, 96500.0, [(96700.0, 0.0, 9.0)]),
+        (now -  30, 96500.0, [(96700.0, 0.0, 11.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["has_gaps"] is False
+        assert out["snapshot_count"] == 4
+        assert out["total_snapshots_in_window"] == 4
+        # Net = 11 - 5 = +6 (todo el bloque continuo)
+        row = out["asks"][0]
+        assert row["added"] == 6.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_gap_trims_to_recent_segment_only():
+    """Reproduce el caso del VPS post-reinicio o laptop con sesiones intermitentes.
+
+    Snapshots: 3 hace mucho (sesión vieja) + GAP de >120s + 3 recientes (sesión nueva).
+    El algoritmo debe usar SOLO los 3 recientes — comparar entre sesiones distintas
+    produciría artefactos porque el precio se movió en el gap.
+    """
+    now = int(time.time())
+    path = await _build_db([
+        # Sesión vieja: bucket con qty bajo
+        (now - 1500, 96500.0, [(96700.0, 0.0, 5.0)]),
+        (now - 1470, 96500.0, [(96700.0, 0.0, 6.0)]),
+        (now - 1440, 96500.0, [(96700.0, 0.0, 7.0)]),
+        # GAP de ~1200s entre sesiones
+        # Sesión nueva: mismo bucket pero con qty mucho mayor (mercado se movió)
+        (now -  240, 96500.0, [(96700.0, 0.0, 200.0)]),
+        (now -  210, 96500.0, [(96700.0, 0.0, 210.0)]),
+        (now -  180, 96500.0, [(96700.0, 0.0, 220.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["has_gaps"] is True
+        # Total en ventana = 6, pero efectivo = 3 (solo la sesión nueva)
+        assert out["total_snapshots_in_window"] == 6
+        assert out["snapshot_count"] == 3
+        # Net del segmento reciente: 220 - 200 = +20 (NO +215 cruzando el gap)
+        row = out["asks"][0]
+        assert row["price"] == 96700.0
+        assert row["added"] == 20.0
+        assert row["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_multiple_gaps_uses_most_recent_segment():
+    """Múltiples gaps en la ventana → usar el segmento más reciente."""
+    now = int(time.time())
+    path = await _build_db([
+        # Segmento 1
+        (now - 2500, 96500.0, [(96700.0, 0.0, 1.0)]),
+        (now - 2470, 96500.0, [(96700.0, 0.0, 2.0)]),
+        # GAP
+        # Segmento 2
+        (now - 1500, 96500.0, [(96700.0, 0.0, 50.0)]),
+        (now - 1470, 96500.0, [(96700.0, 0.0, 60.0)]),
+        (now - 1440, 96500.0, [(96700.0, 0.0, 70.0)]),
+        # GAP
+        # Segmento 3 (el más reciente)
+        (now -  120, 96500.0, [(96700.0, 0.0, 100.0)]),
+        (now -   90, 96500.0, [(96700.0, 0.0, 110.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["has_gaps"] is True
+        assert out["snapshot_count"] == 2  # solo el segmento 3
+        # Net del último segmento: 110 - 100 = +10
+        assert out["asks"][0]["added"] == 10.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_gap_segment_with_single_snapshot_returns_empty():
+    """Si el segmento más reciente tiene 1 solo snapshot → empty payload.
+
+    Datos no confiables: el recorder acaba de arrancar después de un gap.
+    """
+    now = int(time.time())
+    path = await _build_db([
+        # Segmento viejo con varios snapshots
+        (now - 2000, 96500.0, [(96700.0, 0.0, 5.0)]),
+        (now - 1970, 96500.0, [(96700.0, 0.0, 10.0)]),
+        # GAP
+        # Segmento reciente con UN solo snapshot (recorder recién arrancó)
+        (now -   30, 96500.0, [(96700.0, 0.0, 100.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["has_gaps"] is True
+        assert out["snapshot_count"] == 1
+        # No hay suficientes datos para computar deltas → tabla vacía
+        assert out["asks"] == []
+        assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_effective_window_seconds_matches_segment_span():
+    """`effective_window_seconds` debe reflejar el tiempo real del segmento usado."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 1500, 96500.0, [(96700.0, 0.0, 5.0)]),   # aislado por gap
+        # Gap de 1200s
+        (now -  300, 96500.0, [(96700.0, 0.0, 10.0)]),
+        (now -  270, 96500.0, [(96700.0, 0.0, 11.0)]),
+        (now -  240, 96500.0, [(96700.0, 0.0, 13.0)]),
+        (now -  210, 96500.0, [(96700.0, 0.0, 15.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        # Segmento reciente: 4 snapshots de (now-300) a (now-210) = 90s
+        assert out["has_gaps"] is True
+        assert out["snapshot_count"] == 4
+        assert 85 <= out["effective_window_seconds"] <= 95
+        # Net en el segmento: 15 - 10 = +5
+        assert out["asks"][0]["added"] == 5.0
     finally:
         os.unlink(path)

@@ -32,6 +32,16 @@ function formatPrice(price) {
   return formatNumber(price, 0)
 }
 
+function formatDuration(seconds) {
+  if (!seconds || seconds < 0) return '0s'
+  const s = Math.floor(seconds)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return m > 0 ? `${h}h ${m}m` : `${h}h`
+}
+
 function formatQty(qty) {
   if (qty == null || qty === 0) return ''
   const abs = Math.abs(qty)
@@ -202,6 +212,9 @@ export default function OrderBookChangesTable() {
     bids: [],
     currentPrice: 0,
     snapshotCount: 0,
+    totalSnapshotsInWindow: 0,
+    effectiveWindowSeconds: 0,
+    hasGaps: false,
     windowPct: 0,
   })
   const [loading, setLoading] = useState(false)
@@ -239,6 +252,9 @@ export default function OrderBookChangesTable() {
         bids: json.bids ?? [],
         currentPrice: json.current_price ?? 0,
         snapshotCount: json.snapshot_count ?? 0,
+        totalSnapshotsInWindow: json.total_snapshots_in_window ?? 0,
+        effectiveWindowSeconds: json.effective_window_seconds ?? 0,
+        hasGaps: json.has_gaps ?? false,
         windowPct: json.window_pct ?? 0,
       })
     } catch (err) {
@@ -296,6 +312,13 @@ export default function OrderBookChangesTable() {
   const maxActivity = allRows.reduce((m, r) => Math.max(m, r.added, r.subtracted), 0)
 
   const hasData = sortedAsks.length > 0 || sortedBids.length > 0
+
+  // ¿La ventana efectiva es notablemente menor a la solicitada?
+  // Solicitada en segundos según el TF seleccionado.
+  const requestedSecondsMap = { '1h': 3600, '4h': 14400, '12h': 43200, '1D': 86400 }
+  const requestedSeconds = requestedSecondsMap[window] || 3600
+  // Mostrar aviso si la ventana efectiva cubre menos del 80% de la solicitada
+  const showWindowWarning = data.hasGaps && data.effectiveWindowSeconds < requestedSeconds * 0.8
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -378,13 +401,30 @@ export default function OrderBookChangesTable() {
         </div>
       </div>
 
+      {/* Aviso de gaps de grabación — solo si la ventana efectiva << solicitada */}
+      {showWindowWarning && (
+        <div style={{
+          padding: '3px 8px',
+          background: 'rgba(245,158,11,0.08)',
+          borderBottom: `1px solid ${BORDER}`,
+          color: PIVOT_COLOR,
+          fontSize: '9px',
+          fontFamily: 'monospace',
+          letterSpacing: '0.03em',
+          textAlign: 'center',
+          flexShrink: 0,
+        }} title="El recorder tiene huecos temporales — solo se usa el segmento continuo más reciente para evitar artefactos.">
+          ⚠ {window} solicitado · {formatDuration(data.effectiveWindowSeconds)} efectivo (gaps detectados)
+        </div>
+      )}
+
       {/* Cuerpo */}
       <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', background: BG }}>
         {!hasData && !loading && (
           <div style={{ color: TEXT_DIM, fontSize: '10px', padding: '12px 8px', textAlign: 'center', fontStyle: 'italic' }}>
             {error ? `Error: ${error}` : (data.snapshotCount < 2
-              ? `Sin datos suficientes (${data.snapshotCount} snapshot${data.snapshotCount === 1 ? '' : 's'} en ventana)`
-              : 'Sin cambios significativos en la ventana')}
+              ? `Sin datos suficientes — ${data.snapshotCount} snapshot${data.snapshotCount === 1 ? '' : 's'} continuo${data.snapshotCount === 1 ? '' : 's'} en ventana (total ${data.totalSnapshotsInWindow})`
+              : 'Sin cambios netos significativos en la ventana')}
           </div>
         )}
         {hasData && (

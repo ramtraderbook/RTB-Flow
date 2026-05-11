@@ -21,11 +21,21 @@ ausencia como qty=0 → reportaba cancelaciones falsas (toda la tabla en rojo
 cuando el precio se movía).
 
 Algoritmo actual:
-1. Para cada bucket, registrar **únicamente los snapshots donde aparece**.
-2. Si aparece en menos de `MIN_APPEARANCES` snapshots → se descarta
-   (datos insuficientes).
-3. Tomar el primer y último snapshot donde aparece dentro de la ventana.
-4. Net = qty(last_appearance) − qty(first_appearance).
+1. Cargar todos los snapshots de la ventana.
+2. Detectar gaps temporales entre snapshots consecutivos (> MAX_GAP_S = 120s)
+   → indica que el recorder se pausó o reinició entremedio.
+3. Segmentar la corrida en bloques continuos. **Usar solo el segmento más
+   reciente** para evitar comparar qty atravesando pausas (durante las
+   cuales el precio probablemente se movió, generando artefactos).
+4. Para cada bucket, registrar únicamente los snapshots del segmento efectivo
+   donde aparece.
+5. Si aparece en menos de `MIN_APPEARANCES` snapshots → se descarta.
+6. Net = qty(last_appearance) − qty(first_appearance).
+
+El payload incluye `effective_window_seconds` (cuánto cubre realmente la
+ventana efectiva tras trimming) y `has_gaps` (bool) para que el frontend
+informe al usuario cuando la ventana solicitada se vio reducida por gaps
+de grabación.
 
 Trade-off: si una liquidez se cancela del todo y el DOM deja de publicarla,
 el algoritmo registra como `last` el último snapshot donde aún se publicaba
@@ -68,19 +78,36 @@ CACHE_TTL_S: float = 30.0
 # veces el resultado es ruido.
 MIN_APPEARANCES: int = 2
 
+# Gap máximo entre dos snapshots consecutivos para considerarlos parte de
+# la misma "corrida continua". Mayor que esto = el recorder se pausó o
+# reinició entre medio. El intervalo nominal de grabación es 30s; usamos
+# 120s (= 4× el intervalo) para tolerar latencias normales pero detectar
+# pausas reales sin falsos positivos.
+MAX_GAP_S: int = 120
+
 # Cache: (window, bucket) -> (monotonic_ts, payload)
 _cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _cache_lock = asyncio.Lock()
 
 
 def _empty_payload(
-    window: str, bucket: int, window_pct: float, current_price: float, snap_count: int = 0
+    window: str,
+    bucket: int,
+    window_pct: float,
+    current_price: float,
+    snap_count: int = 0,
+    total_in_window: int = 0,
+    effective_window_seconds: int = 0,
+    has_gaps: bool = False,
 ) -> dict[str, Any]:
     return {
         "window": window,
         "bucket_size": bucket,
         "window_pct": window_pct,
         "snapshot_count": snap_count,
+        "total_snapshots_in_window": total_in_window,
+        "effective_window_seconds": effective_window_seconds,
+        "has_gaps": has_gaps,
         "current_price": current_price,
         "ts": int(time.time() * 1000),
         "asks": [],
@@ -122,13 +149,15 @@ async def compute_orderbook_changes(
     # snap_id -> {bucket_price: [bid_qty, ask_qty]}
     snapshots: dict[int, dict[float, list[float]]] = {}
     snap_order: list[int] = []
+    snap_ts: dict[int, int] = {}
 
     try:
         async with aiosqlite.connect(db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
-                SELECT s.id AS sid, l.price_level, l.bid_qty, l.ask_qty
+                SELECT s.id AS sid, s.timestamp AS ts,
+                       l.price_level, l.bid_qty, l.ask_qty
                 FROM depth_snapshots s
                 JOIN depth_levels l ON l.snapshot_id = s.id
                 WHERE s.timestamp >= ?
@@ -142,6 +171,7 @@ async def compute_orderbook_changes(
                     if sid not in snapshots:
                         snapshots[sid] = {}
                         snap_order.append(sid)
+                        snap_ts[sid] = int(row["ts"])
                     bk = round(row["price_level"] / bucket) * bucket
                     entry = snapshots[sid].get(bk)
                     if entry is None:
@@ -153,17 +183,50 @@ async def compute_orderbook_changes(
         logger.warning("orderbook_changes query error: %s", exc)
         return _empty_payload(window, bucket, window_pct, current_price)
 
-    if len(snap_order) < 2:
-        return _empty_payload(window, bucket, window_pct, current_price, len(snap_order))
+    total_in_window = len(snap_order)
+    if total_in_window < 2:
+        return _empty_payload(
+            window, bucket, window_pct, current_price,
+            snap_count=total_in_window, total_in_window=total_in_window,
+        )
 
-    # Por cada bucket trackeamos solo los snapshots donde APARECE realmente.
+    # Detectar gaps temporales y segmentar la corrida en bloques continuos.
+    # Usamos SOLO el segmento más reciente para evitar cruzar pausas/reinicios
+    # del recorder, que producirían artefactos al comparar qty antes y después
+    # del gap (precio probablemente se movió en el medio).
+    segments: list[list[int]] = []
+    current_seg: list[int] = [snap_order[0]]
+    for i in range(1, len(snap_order)):
+        prev_ts = snap_ts[snap_order[i - 1]]
+        this_ts = snap_ts[snap_order[i]]
+        if this_ts - prev_ts > MAX_GAP_S:
+            segments.append(current_seg)
+            current_seg = []
+        current_seg.append(snap_order[i])
+    if current_seg:
+        segments.append(current_seg)
+
+    has_gaps = len(segments) > 1
+    effective_snap_order = segments[-1]  # segmento más reciente
+    effective_count = len(effective_snap_order)
+
+    if effective_count < 2:
+        return _empty_payload(
+            window, bucket, window_pct, current_price,
+            snap_count=effective_count, total_in_window=total_in_window,
+            has_gaps=has_gaps,
+        )
+
+    effective_window_seconds = (
+        snap_ts[effective_snap_order[-1]] - snap_ts[effective_snap_order[0]]
+    )
+
+    # Por cada bucket trackeamos solo los snapshots donde APARECE realmente,
+    # restringido al segmento continuo más reciente.
     # Estructura: bk -> {"first": [bid, ask], "last": [bid, ask], "count": n}
-    # - "first" se setea al primer snapshot donde aparece el bucket.
-    # - "last" se actualiza en cada snapshot donde reaparece.
-    # - "count" cuenta apariciones (no consecutivas, total dentro de la ventana).
     bucket_track: dict[float, dict[str, Any]] = {}
 
-    for sid in snap_order:
+    for sid in effective_snap_order:
         buckets_in_snap = snapshots[sid]
         for bk, qtys in buckets_in_snap.items():
             track = bucket_track.get(bk)
@@ -245,7 +308,10 @@ async def compute_orderbook_changes(
         "window": window,
         "bucket_size": bucket,
         "window_pct": window_pct,
-        "snapshot_count": len(snap_order),
+        "snapshot_count": effective_count,
+        "total_snapshots_in_window": total_in_window,
+        "effective_window_seconds": effective_window_seconds,
+        "has_gaps": has_gaps,
         "current_price": current_price,
         "ts": now_s * 1000,
         "asks": ask_rows,
