@@ -1245,6 +1245,78 @@ async def get_passive_levels(
     }
 
 
+@router.get("/dom/orderbook-changes")
+async def get_orderbook_changes(
+    window: str = Query(default="1h", description="Ventana: 1h | 4h | 12h | 1D"),
+    bucket: int = Query(default=100, description="Tamaño de bucket en USD: 100 | 250"),
+) -> dict:
+    """Cambios del orderbook (added/subtracted) por bucket en una ventana.
+
+    Calcula sobre los snapshots históricos del DepthRecorder 30s/SQLite las
+    cantidades agregadas y restadas en cada nivel de precio agrupado por bucket.
+    Devuelve top-25 buckets por lado (bid/ask) según actividad absoluta.
+
+    Args:
+        window: Ventana temporal — `1h`, `4h`, `12h` o `1D`.
+        bucket: Tamaño de bucket en USD — `100` o `250`.
+
+    Returns:
+        Payload con `asks`, `bids`, metadatos del cómputo.
+    """
+    from backend.api.orderbook_changes import (
+        VALID_BUCKETS,
+        VALID_WINDOWS,
+        WINDOW_CONFIG,
+        get_orderbook_changes_cached,
+    )
+
+    if window not in VALID_WINDOWS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"window inválido: {window!r}. Válidos: {list(VALID_WINDOWS)}",
+        )
+    if bucket not in VALID_BUCKETS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"bucket inválido: {bucket!r}. Válidos: {list(VALID_BUCKETS)}",
+        )
+    if not _app_state or not _app_state.depth_recorder:
+        # Devolver payload vacío en vez de 503 para que el frontend
+        # muestre estado "sin datos" sin romper.
+        window_pct = WINDOW_CONFIG[window][1]
+        return {
+            "window": window,
+            "bucket_size": bucket,
+            "window_pct": window_pct,
+            "snapshot_count": 0,
+            "current_price": 0.0,
+            "ts": int(time.time() * 1000),
+            "asks": [],
+            "bids": [],
+        }
+
+    current_price = float(getattr(_app_state, "last_price", 0.0) or 0.0)
+    if current_price <= 0:
+        window_pct = WINDOW_CONFIG[window][1]
+        return {
+            "window": window,
+            "bucket_size": bucket,
+            "window_pct": window_pct,
+            "snapshot_count": 0,
+            "current_price": 0.0,
+            "ts": int(time.time() * 1000),
+            "asks": [],
+            "bids": [],
+        }
+
+    return await get_orderbook_changes_cached(
+        db_path=_app_state.depth_recorder.db_path,
+        window=window,
+        bucket=bucket,
+        current_price=current_price,
+    )
+
+
 @router.get("/depth/wall-history")
 async def get_wall_history(
     price: float = Query(..., description="Precio del nivel a consultar"),

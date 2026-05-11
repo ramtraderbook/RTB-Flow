@@ -247,16 +247,23 @@ export default function DomTable() {
     [allLevels]
   )
 
-  // Auto-scroll to center on price row on first load
-  useEffect(() => {
-    if (!hasScrolled.current && priceRowRef.current && scrollRef.current) {
+  // Centra el scroll en la fila del precio actual
+  const centerOnPrice = useCallback(() => {
+    if (priceRowRef.current && scrollRef.current) {
       const container = scrollRef.current
       const row = priceRowRef.current
       const scrollTarget = row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2
       container.scrollTop = scrollTarget
+    }
+  }, [])
+
+  // Auto-scroll to center on price row on first load
+  useEffect(() => {
+    if (!hasScrolled.current && priceRowRef.current && scrollRef.current) {
+      centerOnPrice()
       hasScrolled.current = true
     }
-  }, [askLevels.length])
+  }, [askLevels.length, centerOnPrice])
 
   const handleCustomSubmit = useCallback(() => {
     const val = parseInt(customInput, 10)
@@ -303,6 +310,22 @@ export default function DomTable() {
         <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">DOM</span>
 
         <div className="flex items-center gap-0.5 ml-auto">
+          <button
+            onClick={centerOnPrice}
+            className="px-1 py-0.5 rounded transition-colors"
+            style={{
+              backgroundColor: 'transparent',
+              color: '#94a3b8',
+              border: '1px solid #1e293b',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontFamily: 'monospace',
+              marginRight: '4px',
+            }}
+            title="Centrar en precio actual"
+          >
+            ⊕
+          </button>
           {GROUP_PRESETS.map((preset) => (
             <button
               key={preset}

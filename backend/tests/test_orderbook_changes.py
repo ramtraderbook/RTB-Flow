@@ -1,0 +1,353 @@
+"""Tests para backend.api.orderbook_changes."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+
+import aiosqlite
+import pytest
+
+from backend.api.orderbook_changes import (
+    TOP_N_PER_SIDE,
+    VALID_BUCKETS,
+    VALID_WINDOWS,
+    WINDOW_CONFIG,
+    clear_cache,
+    compute_orderbook_changes,
+    get_orderbook_changes_cached,
+)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────
+
+
+async def _build_db(snapshots: list[tuple[int, float, list[tuple[float, float, float]]]]) -> str:
+    """Crea un SQLite temporal con la estructura de depth_history.db.
+
+    Args:
+        snapshots: lista de (timestamp, market_price, levels) donde
+                   levels = [(price_level, bid_qty, ask_qty), ...].
+
+    Returns:
+        Ruta absoluta al archivo SQLite generado.
+    """
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+
+    async with aiosqlite.connect(path) as db:
+        await db.execute("""
+            CREATE TABLE depth_snapshots (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                price     REAL NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE depth_levels (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id INTEGER NOT NULL,
+                price_level REAL NOT NULL,
+                bid_qty     REAL NOT NULL,
+                ask_qty     REAL NOT NULL
+            )
+        """)
+
+        for ts, price, levels in snapshots:
+            cur = await db.execute(
+                "INSERT INTO depth_snapshots (timestamp, price) VALUES (?, ?)",
+                (ts, price),
+            )
+            sid = cur.lastrowid
+            for pl, bq, aq in levels:
+                await db.execute(
+                    "INSERT INTO depth_levels (snapshot_id, price_level, bid_qty, ask_qty) "
+                    "VALUES (?, ?, ?, ?)",
+                    (sid, pl, bq, aq),
+                )
+        await db.commit()
+
+    return path
+
+
+# ── Tests ─────────────────────────────────────────────────────────────────
+
+
+def test_constants_consistency():
+    assert VALID_WINDOWS == ("1h", "4h", "12h", "1D")
+    assert VALID_BUCKETS == (100, 250)
+    assert TOP_N_PER_SIDE == 25
+    for w in VALID_WINDOWS:
+        assert w in WINDOW_CONFIG
+        secs, pct = WINDOW_CONFIG[w]
+        assert secs > 0 and pct > 0
+
+
+@pytest.mark.asyncio
+async def test_empty_db_returns_empty_payload():
+    path = await _build_db([])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["asks"] == []
+        assert out["bids"] == []
+        assert out["snapshot_count"] == 0
+        assert out["bucket_size"] == 100
+        assert out["window"] == "1h"
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_single_snapshot_returns_empty():
+    """Con 1 solo snapshot no se pueden computar deltas."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 100, 96500.0, [(96600.0, 0.0, 10.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["snapshot_count"] == 1
+        assert out["asks"] == []
+        assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_ask_net_change_positive():
+    """Ask qty sube y luego baja → se reporta el NET (semántica Bookmap)."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 5.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 15.0)]),   # +10
+        (now - 140, 96500.0, [(96700.0, 0.0, 8.0)]),    # -7  → net = +3
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert out["snapshot_count"] == 3
+        assert len(out["asks"]) == 1
+        assert out["bids"] == []
+        row = out["asks"][0]
+        assert row["price"] == 96700.0
+        assert row["added"] == 3.0
+        assert row["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_ask_net_change_negative():
+    """Ask qty baja netamente → solo subtracted, added=0."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 20.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 25.0)]),   # +5
+        (now - 140, 96500.0, [(96700.0, 0.0, 5.0)]),    # -20 → net = -15
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        row = out["asks"][0]
+        assert row["added"] == 0.0
+        assert row["subtracted"] == 15.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_zero_net_change_excluded():
+    """Bucket con net=0 (mismo qty inicial y final) NO aparece."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 10.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 50.0)]),   # +40
+        (now - 140, 96500.0, [(96700.0, 0.0, 10.0)]),   # -40 → net = 0
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        # Net = 0 → bucket descartado (no es movimiento direccional)
+        assert out["asks"] == []
+        assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_bid_side_classification_below_current_price():
+    """Buckets debajo del precio actual se clasifican como bid."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96200.0, 10.0, 0.0)]),
+        (now - 170, 96500.0, [(96200.0, 25.0, 0.0)]),   # +15
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        assert len(out["bids"]) == 1
+        assert out["asks"] == []
+        assert out["bids"][0]["price"] == 96200.0
+        assert out["bids"][0]["added"] == 15.0
+        assert out["bids"][0]["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_bucket_rebucketing_with_250():
+    """Distintos price_levels caen al mismo bucket con bucket=250."""
+    now = int(time.time())
+    # 96712 y 96788 ambos redondean a 96750 con bucket=250
+    path = await _build_db([
+        (now - 200, 96500.0, [
+            (96712.0, 0.0, 3.0),
+            (96788.0, 0.0, 2.0),
+        ]),
+        (now - 170, 96500.0, [
+            (96712.0, 0.0, 5.0),
+            (96788.0, 0.0, 4.0),
+        ]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 250, 96500.0)
+        assert len(out["asks"]) == 1
+        bk = out["asks"][0]
+        assert bk["price"] == 96750.0
+        # Snap1 bucket=5, Snap2 bucket=9 → +4
+        assert bk["added"] == 4.0
+        assert bk["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_top_n_per_side_filter():
+    """Con > TOP_N_PER_SIDE buckets, solo se devuelven los top por actividad."""
+    now = int(time.time())
+    # 30 buckets ask, cada uno con activity creciente
+    levels_a = [(96500.0 + 100 * i, 0.0, 1.0) for i in range(1, 31)]
+    levels_b = [(96500.0 + 100 * i, 0.0, 1.0 + i) for i in range(1, 31)]
+    path = await _build_db([
+        (now - 200, 96500.0, levels_a),
+        (now - 170, 96500.0, levels_b),
+    ])
+    try:
+        clear_cache()
+        # Usar ventana 1D para evitar que window_pct=1.5% filtre buckets lejanos
+        out = await compute_orderbook_changes(path, "1D", 100, 96500.0)
+        assert len(out["asks"]) == TOP_N_PER_SIDE
+        # Top debe ser el bucket más alejado (mayor delta)
+        # i=30 → +30, i=29 → +29, etc. Los top 25 son i=30..6 → precios 99500..97100
+        top_prices = {r["price"] for r in out["asks"]}
+        assert 99500.0 in top_prices  # bucket i=30 (mayor delta)
+        # Buckets más pequeños no deben aparecer
+        assert 96600.0 not in top_prices  # bucket i=1 (menor delta)
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_asks_sorted_by_price_desc():
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [
+            (96600.0, 0.0, 1.0),
+            (96700.0, 0.0, 1.0),
+            (96800.0, 0.0, 1.0),
+        ]),
+        (now - 170, 96500.0, [
+            (96600.0, 0.0, 5.0),
+            (96700.0, 0.0, 10.0),
+            (96800.0, 0.0, 7.0),
+        ]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        prices = [r["price"] for r in out["asks"]]
+        assert prices == sorted(prices, reverse=True)
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_window_pct_filters_out_of_range():
+    """Buckets fuera de la ventana de precio del TF deben ser descartados."""
+    now = int(time.time())
+    # En 1h la ventana es ±1.5% del precio. 96500 ± 1.5% = [95052, 97947].
+    # 98500 está fuera → debe ser ignorado.
+    path = await _build_db([
+        (now - 200, 96500.0, [(98500.0, 0.0, 1.0), (96700.0, 0.0, 1.0)]),
+        (now - 170, 96500.0, [(98500.0, 0.0, 10.0), (96700.0, 0.0, 10.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        prices = {r["price"] for r in out["asks"]}
+        assert 96700.0 in prices
+        assert 98500.0 not in prices
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_invalid_window_raises():
+    clear_cache()
+    with pytest.raises(ValueError):
+        await compute_orderbook_changes("/tmp/x.db", "30m", 100, 96500.0)
+
+
+@pytest.mark.asyncio
+async def test_invalid_bucket_raises():
+    clear_cache()
+    with pytest.raises(ValueError):
+        await compute_orderbook_changes("/tmp/x.db", "1h", 500, 96500.0)
+
+
+@pytest.mark.asyncio
+async def test_invalid_current_price_raises():
+    clear_cache()
+    with pytest.raises(ValueError):
+        await compute_orderbook_changes("/tmp/x.db", "1h", 100, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_cache_hits_within_ttl():
+    """La segunda llamada con misma key NO recomputa (devuelve mismo ts)."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 1.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 5.0)]),
+    ])
+    try:
+        clear_cache()
+        first = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
+        second = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
+        # Mismo objeto cacheado → mismo ts exacto
+        assert first["ts"] == second["ts"]
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_cache_separate_per_key():
+    """Cambiar window o bucket invalida cache (computa de nuevo)."""
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 1.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 5.0)]),
+    ])
+    try:
+        clear_cache()
+        a = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
+        b = await get_orderbook_changes_cached(path, "4h", 100, 96500.0)
+        assert a["window"] != b["window"]
+        # Diferente window_pct cacheado
+        assert a["window_pct"] != b["window_pct"]
+    finally:
+        os.unlink(path)

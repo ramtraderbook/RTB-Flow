@@ -14,7 +14,7 @@ import NetPositionTable from '../components/NetPositionTable'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
 import FootprintLiveTable from '../components/FootprintLiveTable'
-import PassiveLevelsTable from '../components/PassiveLevelsTable'
+import DomPanel from '../components/DomPanel'
 import DeltaEnhancedTable from '../components/DeltaEnhancedTable'
 import CVDTable from '../components/CVDTable'
 import ImbalanceTable from '../components/ImbalanceTable'
@@ -271,7 +271,7 @@ export default function TradingPage() {
               <FootprintLiveTable />
             </div>
             <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
-              <PassiveLevelsTable />
+              <DomPanel />
             </div>
           </div>
 

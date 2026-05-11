@@ -506,8 +506,6 @@ export default function PassiveLevelsTable() {
     <div
       style={{
         background: BG,
-        border: `1px solid ${BORDER}`,
-        borderRadius: '6px',
         height: '100%',
         display: 'flex',
         flexDirection: 'column',
@@ -516,24 +514,20 @@ export default function PassiveLevelsTable() {
         transition: 'opacity 0.3s ease',
       }}
     >
-      {/* Header */}
+      {/* Header — selector de preset (sin título, el tab ya lo provee) */}
       <div style={{
         padding: '4px 8px',
         borderBottom: `1px solid ${BORDER}`,
         background: BG_HEADER,
         display: 'flex',
         alignItems: 'center',
-        justifyContent: 'space-between',
+        justifyContent: 'flex-end',
         flexShrink: 0,
         gap: '8px',
       }}>
-        <span style={{ color: TEXT_DIM, fontSize: '10px', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', whiteSpace: 'nowrap' }}>
-          PASSIVE LEVELS
-        </span>
-
         {/* Stale indicator */}
         {stale && (
-          <span style={{ color: PIVOT_COLOR, fontSize: '9px', fontWeight: 600, animation: 'none' }}>
+          <span style={{ color: PIVOT_COLOR, fontSize: '9px', fontWeight: 600, animation: 'none', marginRight: 'auto' }}>
             Reconectando…
           </span>
         )}
