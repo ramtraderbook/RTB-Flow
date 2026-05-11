@@ -35,8 +35,11 @@ const useStore = create((set) => ({
   // DOM — raw format: {bids: [[p,q],...], asks: [[p,q],...], bid_total, ask_total, ratio}
   dom: { bids: [], asks: [], bid_total: 0, ask_total: 0, ratio: 0 },
 
-  // Órdenes agresivas (últimas 200)
+  // Órdenes agresivas (últimas 200 — todas >= 0.01 BTC)
   aggressiveOrders: [],
+
+  // Órdenes whale (últimas 100 — todas >= 1 BTC, array independiente)
+  whaleOrders: [],
 
   // Liquidaciones (últimas 100)
   liquidations: [],
@@ -99,6 +102,13 @@ const useStore = create((set) => ({
     if (!Array.isArray(orders) || !orders.length) return
     set((state) => ({
       aggressiveOrders: [...orders.slice().reverse(), ...state.aggressiveOrders].slice(0, 200),
+    }))
+  },
+
+  addWhaleOrdersBatch: (orders) => {
+    if (!Array.isArray(orders) || !orders.length) return
+    set((state) => ({
+      whaleOrders: [...orders.slice().reverse(), ...state.whaleOrders].slice(0, 100),
     }))
   },
 
@@ -210,8 +220,10 @@ const useStore = create((set) => ({
       update.dom = data.dom
       hasMarketData = true
     }
-    if (data.aggressiveOrders)
+    if (data.aggressiveOrders) {
       update.aggressiveOrders = data.aggressiveOrders.slice(0, 200)
+      update.whaleOrders = data.aggressiveOrders.filter((o) => o.quantity >= 1.0).slice(0, 100)
+    }
     if (data.aggressiveOrders && data.aggressiveOrders.length > 0) hasMarketData = true
     if (data.liquidations)
       update.liquidations = data.liquidations.slice(0, 100)

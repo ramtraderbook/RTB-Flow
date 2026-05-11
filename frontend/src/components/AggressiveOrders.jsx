@@ -118,16 +118,46 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 /**
  * Props:
  *   defaultThreshold  — valor inicial del filtro (default 0.01)
- *   showSelector      — mostrar botones de threshold (default true)
+ *   showSelector      — mostrar botones de threshold predefinidos (default true)
+ *   showInput         — mostrar input numérico editable (default false; se activa automáticamente si !showSelector)
+ *   storeKey          — qué array del store usar: 'aggressiveOrders' | 'whaleOrders' (default 'aggressiveOrders')
  *   title             — título del panel (default "ÓRDENES AGRESIVAS")
  */
 export default function AggressiveOrders({
   defaultThreshold = 0.01,
   showSelector = true,
+  showInput = false,
+  storeKey = 'aggressiveOrders',
   title = 'ÓRDENES AGRESIVAS',
 }) {
-  const orders = useStore((s) => s.aggressiveOrders)
+  const orders = useStore((s) => s[storeKey])
   const [threshold, setThreshold] = useState(defaultThreshold)
+  const [inputValue, setInputValue] = useState(String(defaultThreshold))
+
+  // Determina si mostrar input editable: explícito o automático si !showSelector
+  const renderInput = showInput || !showSelector
+
+  const handleInputChange = (e) => {
+    setInputValue(e.target.value)
+  }
+
+  const handleInputCommit = () => {
+    const parsed = parseFloat(inputValue.replace(',', '.'))
+    if (!isNaN(parsed) && parsed > 0) {
+      setThreshold(parsed)
+      setInputValue(String(parsed))
+    } else {
+      setInputValue(String(threshold))
+    }
+  }
+
+  const handleInputKeyDown = (e) => {
+    if (e.key === 'Enter') e.target.blur()
+    if (e.key === 'Escape') {
+      setInputValue(String(threshold))
+      e.target.blur()
+    }
+  }
 
   const filteredOrders = useMemo(
     () => orders.filter((o) => o.quantity >= threshold),
@@ -171,10 +201,37 @@ export default function AggressiveOrders({
           </div>
         )}
 
-        {!showSelector && (
+        {!showSelector && !renderInput && (
           <span className="ml-auto font-mono" style={{ color: '#475569', fontSize: '9px' }}>
             ≥{defaultThreshold} BTC
           </span>
+        )}
+
+        {renderInput && (
+          <div className="flex items-center gap-1 ml-auto">
+            <span style={{ color: '#475569', fontSize: '9px', fontFamily: 'monospace' }}>≥</span>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={inputValue}
+              onChange={handleInputChange}
+              onBlur={handleInputCommit}
+              onKeyDown={handleInputKeyDown}
+              style={{
+                width: '48px',
+                backgroundColor: '#0d1520',
+                border: '1px solid #2563eb',
+                borderRadius: 3,
+                color: '#60a5fa',
+                fontSize: '9px',
+                fontFamily: 'monospace',
+                padding: '1px 4px',
+                textAlign: 'right',
+                outline: 'none',
+              }}
+            />
+            <span style={{ color: '#475569', fontSize: '9px', fontFamily: 'monospace' }}>BTC</span>
+          </div>
         )}
       </div>
 

@@ -219,7 +219,10 @@ export default function useWebSocket() {
     const buffered = tradeBufferRef.current
     if (!buffered.length) return
     tradeBufferRef.current = []
-    useStore.getState().addAggressiveOrdersBatch(buffered)
+    const store = useStore.getState()
+    store.addAggressiveOrdersBatch(buffered)
+    const whales = buffered.filter((o) => o.quantity >= 1.0)
+    if (whales.length) store.addWhaleOrdersBatch(whales)
   }
 
   const scheduleAggressiveOrdersFlush = () => {
@@ -557,7 +560,9 @@ export default function useWebSocket() {
 
             // Órdenes y liquidaciones recientes
             if (data.recent_orders) {
-              snap.aggressiveOrders = data.recent_orders.map(normalizeTrade)
+              const mapped = data.recent_orders.map(normalizeTrade)
+              snap.aggressiveOrders = mapped
+              snap.whaleOrders = mapped.filter((o) => o.quantity >= 1.0).slice(0, 100)
             }
             if (data.recent_liqs) {
               snap.liquidations = data.recent_liqs.map(normalizeLiquidation)
