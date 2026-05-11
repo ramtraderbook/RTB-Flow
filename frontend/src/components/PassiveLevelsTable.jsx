@@ -121,7 +121,7 @@ function formatPrice(price) {
 }
 
 function formatQty(qty) {
-  return formatNumber(qty, 4) + ' BTC'
+  return formatNumber(qty, 2) + ' BTC'
 }
 
 // ── ColumnTooltip ──────────────────────────────────────────────────────────
