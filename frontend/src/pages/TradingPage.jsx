@@ -45,8 +45,8 @@ const COLUMN5_TABLES = [
   { id: 'depth-signals', label: 'Depth Signals',             group: 'Depth',       Component: DepthSignalsPanel,   panelId: 'panel-depth-signals', shell: '' },
 ]
 
-const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, oi: true }
-const STORAGE_KEY = 'rtb.column5.visibleTables.v1'
+const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, delta: true }
+const STORAGE_KEY = 'rtb.column5.visibleTables.v2'
 
 function loadVisibleTables() {
   try {
@@ -236,11 +236,11 @@ export default function TradingPage() {
           <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '380px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
-              <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" />
+              <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
             </div>
             {/* Tabla pequeña: solo whales ≥ 1 BTC */}
             <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
-              <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" />
+              <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
             </div>
             {/* Panel de percentiles whale */}
             <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>

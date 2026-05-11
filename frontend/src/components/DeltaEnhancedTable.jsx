@@ -1,7 +1,28 @@
 import useStore from '../hooks/useStore'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+const TOOLTIP_DELTA = (
+  <div>
+    <div style={{ color: '#6366f1', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      DELTA ORDER FLOW — Presión compradora vs vendedora por TF
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Delta = volumen comprador agresivo − volumen vendedor agresivo. Positivo = compradores empujan; negativo = vendedores empujan.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Delta</span> = delta de la última barra cerrada del TF.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>D.Actual</span> = delta de la barra en curso (en vivo).</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Acum Ventana</span> = suma del delta en la ventana operativa del TF (5m=8h, 15m=16h, 1h=1d, 4h=7d, 1D=1m). En naranja cuando aún está cargando historial.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Ratio</span> = delta / volumen total de la ventana. Mide qué tan unilateral es el flujo.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Fuerza%</span> = magnitud del desequilibrio normalizado.</div>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>BUYERS</span> / <span style={{ color: '#ef4444', fontWeight: 700 }}>SELLERS</span> = lado dominante según delta acumulado.</div>
+      <div style={{ color: '#94a3b8', marginTop: 4 }}>Sub-fila inferior: ventana del TF, volúmenes B/S y progreso de carga del historial.</div>
+    </div>
+  </div>
+)
 
 // Horizonte operativo por TF — refleja DELTA_ACCUM_BARS_BY_TF del backend
 const ACCUM_WINDOW = {
@@ -110,6 +131,9 @@ export default function DeltaEnhancedTable() {
             <div className="w-1 h-4 rounded" style={{ backgroundColor: '#6366f1' }} />
             <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
               DELTA ORDER FLOW
+            </span>
+            <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+              <InfoTooltip label="?" content={TOOLTIP_DELTA} align="left" />
             </span>
           </div>
           <span className="text-xs" style={{ color: '#475569' }}>

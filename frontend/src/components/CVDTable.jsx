@@ -1,7 +1,30 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+const TOOLTIP_CVD = (
+  <div>
+    <div style={{ color: '#14b8a6', fontWeight: 700, marginBottom: 6, fontSize: '0.7rem', letterSpacing: '0.05em' }}>
+      CVD — Cumulative Volume Delta
+    </div>
+    <div style={{ color: '#94a3b8', marginBottom: 8, fontSize: '0.65rem' }}>
+      Suma acumulada del delta barra a barra. La curva del CVD muestra hacia dónde se acumula presión compradora o vendedora. Las divergencias con precio anticipan agotamientos.
+    </div>
+    <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>CVD</span> = valor acumulado actual del delta en el TF.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Delta</span> = delta de la barra actual del TF.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Cambio</span> = variación del CVD vs barra anterior.</div>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>RISING ↑</span> = CVD en alza (compradores acumulan).</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>FALLING ↓</span> = CVD en baja (vendedores acumulan).</div>
+      <div><span style={{ color: '#94a3b8', fontWeight: 700 }}>FLAT →</span> = sin cambio relevante.</div>
+      <div><span style={{ color: '#22c55e', fontWeight: 700 }}>ALCISTA ↑↑</span> = precio hace mínimo más bajo pero CVD no — posible piso.</div>
+      <div><span style={{ color: '#ef4444', fontWeight: 700 }}>BAJISTA ↓↓</span> = precio hace máximo más alto pero CVD no — posible techo.</div>
+      <div style={{ color: '#94a3b8', marginTop: 4 }}>Doble flecha (↑↑/↓↓) = divergencia STRONG. Una flecha = divergencia débil.</div>
+    </div>
+  </div>
+)
 
 // Horizonte operativo por TF — igual que DeltaEnhancedTable
 const ACCUM_WINDOW = {
@@ -78,6 +101,9 @@ export default function CVDTable() {
             <div className="w-1 h-4 rounded" style={{ backgroundColor: '#14b8a6' }} />
             <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
               CUMULATIVE VOLUME DELTA
+            </span>
+            <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+              <InfoTooltip label="?" content={TOOLTIP_CVD} align="left" />
             </span>
           </div>
         </div>
