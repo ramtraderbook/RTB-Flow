@@ -295,7 +295,7 @@ export default function LLMIterationsTable({ iterations }) {
                          YAML
                        </button>
                      )}
-                     {iter.outcome === 'pass' && iter.strategy_id && (
+                     {iter.strategy_id && (iter.total_trades ?? 0) > 0 && (
                        <button
                          style={{ ...S.dlBtn, color: '#a78bfa', marginLeft: 3 }}
                          onClick={() => setTradesPanel({ id: iter.strategy_id, name: iter.strategy_name })}

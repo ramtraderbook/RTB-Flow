@@ -1228,7 +1228,7 @@ class GeneratorStorage:
                    li.total_trades, li.net_profit, li.exit_reasons_json,
                    li.fitness_breakdown_json, li.created_at, li.outcome,
                    li.cost_usd, li.latency_ms, li.tokens_in, li.tokens_out,
-                   gs.direction, gs.equity_curve_json, gs.fitness_json
+                   gs.id AS strategy_id, gs.direction, gs.equity_curve_json, gs.fitness_json
             FROM llm_iterations li
             LEFT JOIN generator_strategies gs
               ON gs.run_id = li.run_id AND gs.iteration_number = li.iteration
