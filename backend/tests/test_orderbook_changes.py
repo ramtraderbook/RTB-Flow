@@ -10,6 +10,7 @@ import aiosqlite
 import pytest
 
 from backend.api.orderbook_changes import (
+    DUPLICATE_TS_WINDOW_S,
     MAX_GAP_S,
     MIN_APPEARANCES,
     TOP_N_PER_SIDE,
@@ -82,6 +83,7 @@ def test_constants_consistency():
     assert TOP_N_PER_SIDE == 25
     assert MIN_APPEARANCES >= 2
     assert MAX_GAP_S > 60  # debe ser mayor al intervalo nominal de 30s
+    assert 0 < DUPLICATE_TS_WINDOW_S < 30  # menor al intervalo de 30s
     for w in VALID_WINDOWS:
         assert w in WINDOW_CONFIG
         secs, pct = WINDOW_CONFIG[w]
@@ -586,6 +588,63 @@ async def test_gap_segment_with_single_snapshot_returns_empty():
         # No hay suficientes datos para computar deltas → tabla vacía
         assert out["asks"] == []
         assert out["bids"] == []
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_dual_recorder_detected_by_timestamp_collision():
+    """Reproduce el bug del VPS: DOS recorders concurrentes con feeds distintos
+    escribiendo a la misma DB. Cada uno graba cada 30s pero offset entre ellos
+    es < 20s, así que los snapshots aparecen "intercalados de a pares".
+
+    El algoritmo detecta colisión de timestamps y mantiene el snapshot cuyo
+    `price` está más cerca de current_price (el feed real), descartando el
+    stale (zombie).
+    """
+    now = int(time.time())
+    # Pares intercalados a ~8s de distancia (señal de dual recorder):
+    # Serie REAL a 96500, Serie ZOMBIE a 95500 (1% off)
+    path = await _build_db([
+        (now - 300, 96500.0, [(96700.0, 0.0, 10.0)]),  # real
+        (now - 292, 95500.0, [(96700.0, 0.0, 100.0)]),  # zombie (8s después)
+        (now - 270, 96500.0, [(96700.0, 0.0, 12.0)]),  # real
+        (now - 262, 95500.0, [(96700.0, 0.0, 105.0)]),  # zombie
+        (now - 240, 96500.0, [(96700.0, 0.0, 15.0)]),  # real
+        (now - 232, 95500.0, [(96700.0, 0.0, 110.0)]),  # zombie
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        # Solo se usan los 3 snapshots reales (price más cercano a current=96500)
+        # Net = 15 - 10 = +5 (no +110 mezclando con zombie)
+        row = next(r for r in out["asks"] if r["price"] == 96700.0)
+        assert row["added"] == 5.0
+        assert row["subtracted"] == 0.0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_no_collision_when_snapshots_spaced_normally():
+    """Snapshots con spacing >= 20s NO se consideran colisión.
+
+    Recording interval normal es 30s. Una sola corrida no genera colisiones.
+    """
+    now = int(time.time())
+    path = await _build_db([
+        (now - 120, 96500.0, [(96700.0, 0.0, 5.0)]),
+        (now -  90, 96500.0, [(96700.0, 0.0, 7.0)]),
+        (now -  60, 96500.0, [(96700.0, 0.0, 9.0)]),
+        (now -  30, 96500.0, [(96700.0, 0.0, 11.0)]),
+    ])
+    try:
+        clear_cache()
+        out = await compute_orderbook_changes(path, "1h", 100, 96500.0)
+        # Todos los snapshots usados, net = 11 - 5 = +6
+        assert out["snapshot_count"] == 4
+        row = next(r for r in out["asks"] if r["price"] == 96700.0)
+        assert row["added"] == 6.0
     finally:
         os.unlink(path)
 

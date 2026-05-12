@@ -220,6 +220,70 @@ def _kill_pid(pid: int) -> None:
         logger.debug("taskkill falló para PID %d: %s", pid, exc)
 
 
+def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
+    """Detecta TODOS los python.exe corriendo `uvicorn backend.main:app`.
+
+    Resuelve el problema del "doble backend": cuando una sesión anterior dejó
+    un python.exe corriendo el uvicorn pero perdió el puerto 8000 (porque otra
+    instancia se lo tomó), su DepthRecorder sigue grabando snapshots a la misma
+    DB en paralelo. El supervisor solo mira el puerto, así que no lo detecta.
+
+    Args:
+        exclude_pid: opcionalmente excluye un PID (típicamente el propio del
+                     supervisor, para no auto-matarse).
+
+    Returns:
+        Lista de PIDs de procesos uvicorn backend.main encontrados.
+    """
+    pids: list[int] = []
+    # Usamos PowerShell + Get-CimInstance porque `wmic` está deprecado en Win11.
+    # El output viene como JSON: lista (o objeto) con {ProcessId, CommandLine}.
+    ps_script = (
+        "Get-CimInstance Win32_Process -Filter "
+        "\"Name='python.exe' OR Name='python3.exe' OR Name='pythonw.exe'\" "
+        "| Where-Object { $_.CommandLine -like '*uvicorn*' "
+        "-and $_.CommandLine -like '*backend.main*' } "
+        "| Select-Object ProcessId,CommandLine "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True, text=True, timeout=20,
+        )
+        out = (result.stdout or "").strip()
+        if not out:
+            return pids
+        data = json.loads(out)
+        # ConvertTo-Json devuelve objeto si es 1 resultado, lista si son varios
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = int(item.get("ProcessId", 0))
+            except (ValueError, TypeError):
+                continue
+            if pid > 0 and pid != exclude_pid:
+                pids.append(pid)
+    except Exception as exc:
+        logger.debug("Get-CimInstance falló detectando uvicorn: %s", exc)
+    return pids
+
+
+def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
+    """Mata todos los procesos uvicorn backend.main detectados.
+
+    Returns:
+        Cantidad de PIDs terminados.
+    """
+    pids = _find_rtb_backend_pids(exclude_pid=exclude_pid)
+    for pid in pids:
+        logger.warning("Backend uvicorn huérfano detectado (PID %d) — matando", pid)
+        _kill_pid(pid)
+    return len(pids)
+
+
 def _get_pid_from_port(port: int) -> int | None:
     """Obtiene el PID del proceso en LISTENING en el puerto dado (sin matarlo)."""
     try:
@@ -453,6 +517,14 @@ def _restart_backend(state: dict) -> bool:
         _kill_pid(tracked_pid)
         logger.info("Proceso backend rastreado (PID %d) terminado", tracked_pid)
 
+    # Cazar uvicorn huérfanos (procesos zombie que perdieron el puerto pero siguen
+    # corriendo el DepthRecorder y corrompiendo la DB con escrituras paralelas).
+    orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
+    if orphans_killed:
+        logger.warning(
+            "Se eliminaron %d backends huérfanos antes del reinicio", orphans_killed
+        )
+
     time.sleep(PORT_KILL_WAIT_S)
 
     # Lanzar nuevo uvicorn
@@ -669,11 +741,28 @@ def _run_supervisor_loop() -> None:
 
     # ── Verificación / arranque inicial ──
     logger.info("Verificando estado inicial del backend...")
+
+    # Antes que nada: cazar uvicorn huérfanos. Si hay backends ya corriendo
+    # de sesiones previas no rastreadas (o un manual `python -m uvicorn`),
+    # los matamos para evitar el "doble backend" que corrompe la DB.
+    listening_pid = _get_pid_from_port(8000)
+    all_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
+    orphans = [pid for pid in all_backend_pids if pid != listening_pid]
+    if orphans:
+        logger.warning(
+            "Detectados %d backend(s) uvicorn huérfanos al arranque: %s — matando",
+            len(orphans), orphans,
+        )
+        for pid in orphans:
+            _kill_pid(pid)
+        time.sleep(PORT_KILL_WAIT_S)
+        # Tras matar los huérfanos, re-verificar el estado del backend válido
+        listening_pid = _get_pid_from_port(8000)
+
     data = _get("/health/hot-path")
     if data is not None and data.get("healthy", False):
-        backend_pid = _get_pid_from_port(8000)
-        if backend_pid:
-            state["backend_pid"] = backend_pid
+        if listening_pid:
+            state["backend_pid"] = listening_pid
             _save_state(state)
         logger.info("Backend ya corriendo (PID %s) — no se necesita reinicio", state.get("backend_pid"))
         _ensure_recorder(state)

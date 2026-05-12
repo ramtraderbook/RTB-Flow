@@ -85,6 +85,16 @@ MIN_APPEARANCES: int = 2
 # pausas reales sin falsos positivos.
 MAX_GAP_S: int = 120
 
+# Detección de DUAL-RECORDER: dos procesos backend escribiendo simultáneamente
+# a depth_history.db con feeds de mercado distintos. Se detecta por TIMESTAMP
+# COLLISION — el recorder graba cada 30s, así que dos snapshots dentro de
+# DUPLICATE_TS_WINDOW_S segundos casi seguro son de procesos distintos. Cuando
+# se detecta una colisión, se mantiene el snapshot cuyo `price` está más cerca
+# del `current_price` (feed real) y se descarta el otro (feed stale).
+# Threshold de 20s: el intervalo nominal es 30s, una colisión < 20s es señal
+# inequívoca de dual recorder (un recorder solo no graba dos veces tan rápido).
+DUPLICATE_TS_WINDOW_S: int = 20
+
 # Cache: (window, bucket) -> (monotonic_ts, payload)
 _cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _cache_lock = asyncio.Lock()
@@ -150,13 +160,14 @@ async def compute_orderbook_changes(
     snapshots: dict[int, dict[float, list[float]]] = {}
     snap_order: list[int] = []
     snap_ts: dict[int, int] = {}
+    snap_price: dict[int, float] = {}  # mid-price del snapshot (para outlier filter)
 
     try:
         async with aiosqlite.connect(db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
-                SELECT s.id AS sid, s.timestamp AS ts,
+                SELECT s.id AS sid, s.timestamp AS ts, s.price AS sprice,
                        l.price_level, l.bid_qty, l.ask_qty
                 FROM depth_snapshots s
                 JOIN depth_levels l ON l.snapshot_id = s.id
@@ -172,6 +183,7 @@ async def compute_orderbook_changes(
                         snapshots[sid] = {}
                         snap_order.append(sid)
                         snap_ts[sid] = int(row["ts"])
+                        snap_price[sid] = float(row["sprice"])
                     bk = round(row["price_level"] / bucket) * bucket
                     entry = snapshots[sid].get(bk)
                     if entry is None:
@@ -182,6 +194,36 @@ async def compute_orderbook_changes(
     except Exception as exc:
         logger.warning("orderbook_changes query error: %s", exc)
         return _empty_payload(window, bucket, window_pct, current_price)
+
+    # Detección de DUAL-RECORDER: si encontramos dos snapshots con timestamps
+    # muy cercanos (< DUPLICATE_TS_WINDOW_S), hay dos recorders concurrentes.
+    # Mantenemos el snapshot cuyo `price` está más cerca de `current_price`
+    # (feed real del mercado) y descartamos el otro (feed stale del zombie).
+    if len(snap_order) >= 2:
+        # snap_order ya está ordenado cronológicamente por la query.
+        kept: list[int] = [snap_order[0]]
+        removed_dup = 0
+        for sid in snap_order[1:]:
+            prev_sid = kept[-1]
+            dt = snap_ts[sid] - snap_ts[prev_sid]
+            if dt < DUPLICATE_TS_WINDOW_S:
+                # Colisión: elegir el que tenga price más cercano a current_price
+                d_curr  = abs(snap_price[sid]      - current_price)
+                d_prev  = abs(snap_price[prev_sid] - current_price)
+                if d_curr < d_prev:
+                    # El actual es mejor: reemplaza al previo
+                    kept[-1] = sid
+                # else: descartamos el actual (no lo agregamos)
+                removed_dup += 1
+            else:
+                kept.append(sid)
+        if removed_dup > 0:
+            logger.info(
+                "orderbook_changes: descartados %d snapshots por colisión de "
+                "timestamp (< %ds) — probable dual-recorder. current=%.1f",
+                removed_dup, DUPLICATE_TS_WINDOW_S, current_price,
+            )
+        snap_order = kept
 
     total_in_window = len(snap_order)
     if total_in_window < 2:
