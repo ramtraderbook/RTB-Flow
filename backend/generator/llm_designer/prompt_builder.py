@@ -1727,7 +1727,7 @@ class PromptBuilder:
                 "**no thresholds numéricos extremos** como `delta_accum < -40000` que "
                 "casi nunca se cumplen junto con el trigger. Target sano: 2-8 trades/día.\n"
                 "**⚠️ Anti-patrón de 0 trades observado — NO hagas esto:**\n"
-                "    ❌ `volume_5m_regime == 'EXPLOSIVE'` + `delta_strength_5m == 'STRONG'` como required → 0 trades (ambos son eventos raros; simultáneos = casi nunca)\n"
+                "    ❌ `volume_5m_regime == 'EXPLOSIVE'` + otro filtro orderflow demasiado selectivo en required → 0 trades (si combinás dos filtros raros, casi nunca coinciden)\n"
                 "    Regla: máximo UNO raro/selectivo en required; el otro en optional."
             )
         if trades_per_day > 8:

@@ -1180,7 +1180,9 @@ class StrategyIterator:
                 if catalog:
                     allowed_names: set[str] = set(catalog.keys())
                     validate_errors = validate_strategy_dict_with_catalog(
-                        yaml_dict, allowed_names=allowed_names
+                        yaml_dict,
+                        allowed_names=allowed_names,
+                        catalog=catalog,
                     )
                 else:
                     # Sin catálogo disponible: solo validación estructural
@@ -1734,15 +1736,6 @@ class StrategyIterator:
                 "reemplazá volume != DEAD por == HIGH o usa un filtro de otra family."
             )
 
-        if {"volume_5m_regime", "delta_strength_5m"}.issubset(required_names):
-            volume_explosive = any(name == "volume_5m_regime" and op == "==" and _norm(value) == "EXPLOSIVE" for name, op, value in conds)
-            delta_strong = any(name == "delta_strength_5m" and op == "==" and _norm(value) == "STRONG" for name, op, value in conds)
-            if volume_explosive and delta_strong:
-                errors.append(
-                    "volume_5m_regime == EXPLOSIVE + delta_strength_5m == STRONG produjo 0 trades; "
-                    "deja solo uno en required y mueve el otro a optional."
-                )
-
         return errors
 
     async def _run_semantic_validation_with_retry(
@@ -1965,7 +1958,9 @@ class StrategyIterator:
                 _catalog_local = self._get_semantic_catalog()
                 if _catalog_local:
                     _strict_errors = validate_strategy_dict_with_catalog(
-                        yaml_dict, allowed_names=set(_catalog_local.keys())
+                        yaml_dict,
+                        allowed_names=set(_catalog_local.keys()),
+                        catalog=_catalog_local,
                     )
                 else:
                     _strict_errors = []

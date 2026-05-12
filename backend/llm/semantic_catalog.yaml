@@ -84,18 +84,18 @@ orderflow:
     role_hint: filter
     data_type: str
     semantic_description: >
-      Descripción textual de la dominancia en la barra 5m: BUY | SELL | NEUTRAL.
+      Descripción textual de la dominancia en la barra 5m: BUYERS | SELLERS | NEUTRAL.
     interpretation: >
-      BUY: compradores dominan. SELL: vendedores dominan.
+      BUYERS: compradores dominan. SELLERS: vendedores dominan.
   - name: "delta_strength_5m"
     horizon: scalping
     family: orderflow_momentum
     role_hint: filter
-    data_type: str
+    data_type: float
     semantic_description: >
-      Fuerza de la dominancia en la barra 5m: STRONG | MODERATE | WEAK.
+      Fuerza del delta en la barra 5m como % del volumen total.
     interpretation: >
-      STRONG + BUY = señal de entrada larga confiable.
+      Mayor porcentaje = desequilibrio más intenso. Debe leerse junto con delta_dominance_5m para conocer la dirección.
     requires_context: [delta_dominance_5m]
   - name: "delta_accum_24bars_5m"
     horizon: scalping
@@ -215,18 +215,18 @@ orderflow:
     role_hint: filter
     data_type: str
     semantic_description: >
-      Descripción textual de la dominancia en la barra 15m: BUY | SELL | NEUTRAL.
+      Descripción textual de la dominancia en la barra 15m: BUYERS | SELLERS | NEUTRAL.
     interpretation: >
-      BUY: compradores dominan. SELL: vendedores dominan.
+      BUYERS: compradores dominan. SELLERS: vendedores dominan.
   - name: "delta_strength_15m"
     horizon: intraday
     family: orderflow_momentum
     role_hint: filter
-    data_type: str
+    data_type: float
     semantic_description: >
-      Fuerza de la dominancia en la barra 15m: STRONG | MODERATE | WEAK.
+      Fuerza del delta en la barra 15m como % del volumen total.
     interpretation: >
-      STRONG + BUY = señal de entrada larga confiable.
+      Mayor porcentaje = desequilibrio más intenso. Debe leerse junto con delta_dominance_15m para conocer la dirección.
     requires_context: [delta_dominance_15m]
   - name: "delta_accum_24bars_15m"
     horizon: intraday
@@ -346,18 +346,18 @@ orderflow:
     role_hint: filter
     data_type: str
     semantic_description: >
-      Descripción textual de la dominancia en la barra 1h: BUY | SELL | NEUTRAL.
+      Descripción textual de la dominancia en la barra 1h: BUYERS | SELLERS | NEUTRAL.
     interpretation: >
-      BUY: compradores dominan. SELL: vendedores dominan.
+      BUYERS: compradores dominan. SELLERS: vendedores dominan.
   - name: "delta_strength_1h"
     horizon: intraday_long
     family: orderflow_momentum
     role_hint: filter
-    data_type: str
+    data_type: float
     semantic_description: >
-      Fuerza de la dominancia en la barra 1h: STRONG | MODERATE | WEAK.
+      Fuerza del delta en la barra 1h como % del volumen total.
     interpretation: >
-      STRONG + BUY = señal de entrada larga confiable.
+      Mayor porcentaje = desequilibrio más intenso. Debe leerse junto con delta_dominance_1h para conocer la dirección.
     requires_context: [delta_dominance_1h]
   - name: "delta_accum_24bars_1h"
     horizon: intraday_long
@@ -477,18 +477,18 @@ orderflow:
     role_hint: filter
     data_type: str
     semantic_description: >
-      Descripción textual de la dominancia en la barra 4h: BUY | SELL | NEUTRAL.
+      Descripción textual de la dominancia en la barra 4h: BUYERS | SELLERS | NEUTRAL.
     interpretation: >
-      BUY: compradores dominan. SELL: vendedores dominan.
+      BUYERS: compradores dominan. SELLERS: vendedores dominan.
   - name: "delta_strength_4h"
     horizon: macro_context
     family: orderflow_momentum
     role_hint: filter
-    data_type: str
+    data_type: float
     semantic_description: >
-      Fuerza de la dominancia en la barra 4h: STRONG | MODERATE | WEAK.
+      Fuerza del delta en la barra 4h como % del volumen total.
     interpretation: >
-      STRONG + BUY = señal de entrada larga confiable.
+      Mayor porcentaje = desequilibrio más intenso. Debe leerse junto con delta_dominance_4h para conocer la dirección.
     requires_context: [delta_dominance_4h]
   - name: "delta_accum_24bars_4h"
     horizon: macro_context
@@ -608,18 +608,18 @@ orderflow:
     role_hint: filter
     data_type: str
     semantic_description: >
-      Descripción textual de la dominancia en la barra 1D: BUY | SELL | NEUTRAL.
+      Descripción textual de la dominancia en la barra 1D: BUYERS | SELLERS | NEUTRAL.
     interpretation: >
-      BUY: compradores dominan. SELL: vendedores dominan.
+      BUYERS: compradores dominan. SELLERS: vendedores dominan.
   - name: "delta_strength_1D"
     horizon: macro
     family: orderflow_momentum
     role_hint: filter
-    data_type: str
+    data_type: float
     semantic_description: >
-      Fuerza de la dominancia en la barra 1D: STRONG | MODERATE | WEAK.
+      Fuerza del delta en la barra 1D como % del volumen total.
     interpretation: >
-      STRONG + BUY = señal de entrada larga confiable.
+      Mayor porcentaje = desequilibrio más intenso. Debe leerse junto con delta_dominance_1D para conocer la dirección.
     requires_context: [delta_dominance_1D]
   - name: "delta_accum_24bars_1D"
     horizon: macro

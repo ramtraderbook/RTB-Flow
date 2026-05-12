@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Any, List, Tuple
 
 from backend.signals.models import Strategy
 from backend.utils.logger import get_logger
@@ -380,15 +380,19 @@ def validate_strategy_dict_strict(
 def validate_strategy_dict_with_catalog(
     yaml_dict: dict,
     allowed_names: "set[str]",
+    catalog: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Validación estricta de nombres de indicadores contra un conjunto de nombres permitidos.
 
     Usado como fallback cuando no hay IndicatorRegistry disponible (ej: subprocess/process=True).
     Extiende validate_strategy_dict() rechazando indicadores que no aparecen en allowed_names.
+    Si se provee `catalog`, también valida que `value` sea compatible con el
+    `data_type` declarado para el indicador resuelto.
 
     Args:
         yaml_dict:     dict parseado del YAML (post yaml.safe_load).
         allowed_names: conjunto de nombres de indicadores conocidos (ej: del catálogo semántico).
+        catalog:       lookup opcional {indicator_name: entry_catalog} para validar tipos.
 
     Returns:
         list[str]: errores encontrados. Lista vacía = válido.
@@ -419,19 +423,82 @@ def validate_strategy_dict_with_catalog(
         if not isinstance(indicator, str) or not indicator.strip():
             continue
         indicator = indicator.strip()
+        resolved_name = indicator
         # Verificar nombre exacto o con sufijo _tf en allowed_names
-        exists = (
-            indicator in allowed_names
-            or (timeframe and f"{indicator}_{timeframe}" in allowed_names)
-        )
+        exists = indicator in allowed_names
+        if not exists and timeframe and f"{indicator}_{timeframe}" in allowed_names:
+            resolved_name = f"{indicator}_{timeframe}"
+            exists = True
         if not exists:
             tf_hint = f" (timeframe={timeframe})" if timeframe else ""
             errors.append(
                 f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el catálogo de "
                 f"indicadores conocidos (posible indicador inventado)"
             )
+            continue
+
+        if catalog:
+            entry = catalog.get(resolved_name)
+            type_error = _validate_catalog_value_type(
+                value=cond.get("value"),
+                data_type=entry.get("data_type") if isinstance(entry, dict) else None,
+                context=ctx,
+                indicator=indicator,
+                timeframe=timeframe,
+            )
+            if type_error:
+                errors.append(type_error)
 
     return errors
+
+
+def _validate_catalog_value_type(
+    value: Any,
+    data_type: str | None,
+    context: str,
+    indicator: str,
+    timeframe: str | None,
+) -> str | None:
+    """Valida que `value` respete el data_type declarado en el catálogo."""
+    if not isinstance(data_type, str):
+        return None
+
+    tf_hint = f" (timeframe={timeframe})" if timeframe else ""
+    expected = data_type.strip().lower()
+
+    if expected == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return (
+                f"{context}.value para indicator='{indicator}'{tf_hint} debe ser numérico "
+                f"(float) según el catálogo; recibido {type(value).__name__}"
+            )
+        return None
+
+    if expected == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return (
+                f"{context}.value para indicator='{indicator}'{tf_hint} debe ser int "
+                f"según el catálogo; recibido {type(value).__name__}"
+            )
+        return None
+
+    if expected == "str":
+        if not isinstance(value, str):
+            return (
+                f"{context}.value para indicator='{indicator}'{tf_hint} debe ser str "
+                f"según el catálogo; recibido {type(value).__name__}"
+            )
+        return None
+
+    if expected == "bool":
+        if not isinstance(value, bool):
+            return (
+                f"{context}.value para indicator='{indicator}'{tf_hint} debe ser bool "
+                f"según el catálogo; recibido {type(value).__name__}"
+            )
+        return None
+
+    return None
 
 
 def _indicator_exists_in_module(

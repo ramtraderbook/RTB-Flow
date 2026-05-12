@@ -184,6 +184,59 @@ class TestValidateStrategyDictWithCatalog:
             f"Indicador inventado en optional debe ser rechazado. Errores: {errors}"
         )
 
+    def test_catalog_rejects_string_value_for_float_indicator(self, catalog: dict, catalog_names: set) -> None:
+        """delta_strength_* no puede compararse con strings tipo 'STRONG'."""
+        yaml_dict = {
+            "name": "test_delta_strength_type",
+            "direction": "LONG",
+            "required_conditions": [
+                {
+                    "module": "orderflow",
+                    "indicator": "delta_strength",
+                    "timeframe": "15m",
+                    "operator": "==",
+                    "value": "STRONG",
+                    "description": "contrato inválido",
+                }
+            ],
+            "exit_config": {"stop_loss": {"type": "pct_from_entry", "value": 0.5}},
+        }
+        errors = validate_strategy_dict_with_catalog(
+            yaml_dict,
+            allowed_names=catalog_names,
+            catalog=catalog,
+        )
+        assert any("delta_strength" in e and "debe ser numérico" in e for e in errors), (
+            f"delta_strength con value string debe ser rechazado. Errores: {errors}"
+        )
+
+    def test_catalog_accepts_numeric_value_for_float_indicator(self, catalog: dict, catalog_names: set) -> None:
+        """delta_strength_* acepta valores numéricos cuando el tipo coincide."""
+        yaml_dict = {
+            "name": "test_delta_strength_numeric",
+            "direction": "LONG",
+            "required_conditions": [
+                {
+                    "module": "orderflow",
+                    "indicator": "delta_strength",
+                    "timeframe": "15m",
+                    "operator": ">",
+                    "value": 0,
+                    "description": "contrato válido por tipo",
+                }
+            ],
+            "exit_config": {"stop_loss": {"type": "pct_from_entry", "value": 0.5}},
+        }
+        errors = validate_strategy_dict_with_catalog(
+            yaml_dict,
+            allowed_names=catalog_names,
+            catalog=catalog,
+        )
+        type_errors = [e for e in errors if "delta_strength" in e and "debe ser" in e]
+        assert not type_errors, (
+            f"delta_strength con value numérico no debe fallar por tipo. Errores: {errors}"
+        )
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Fix #2: breakout_confirmation — role_hint=filter permite usar en required
