@@ -1,0 +1,314 @@
+/**
+ * VirtualizedTradesTable — Tabla virtualizada de trades de una estrategia.
+ *
+ * Props:
+ *   trades          — array de TradeRow
+ *   total           — total de trades (para el footer)
+ *   loading         — boolean
+ *   hasMore         — boolean
+ *   sort            — { field, order }
+ *   setSort         — (key) => void
+ *   loadMore        — () => void
+ *   onSelectTrade   — opcional (trade) => void
+ */
+
+import { useRef, useEffect, useCallback } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { formatPrice, formatPnl, formatPct, formatTimestamp, formatDuration } from '../../utils/formatNumber'
+import { formatNumber } from '../../utils/formatNumber'
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+
+const dirColor = (d) => d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#94a3b8'
+const pnlColor = (v) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
+const reasonColor = (r) => {
+  if (!r) return '#94a3b8'
+  if (r.includes('take_profit')) return '#22c55e'
+  if (r.includes('stop') || r.includes('loss')) return '#ef4444'
+  if (r.includes('trail')) return '#22d3ee'
+  if (r.includes('context') || r.includes('exhaustion') || r.includes('max_hold')) return '#f59e0b'
+  if (r.includes('breakeven')) return '#94a3b8'
+  return '#a78bfa'
+}
+// ── Columnas ──────────────────────────────────────────────────────────────────
+
+const COLUMNS = [
+  { key: 'trade_idx',         label: '#',          sortable: true,  width: 42,  align: 'center' },
+  { key: 'direction',         label: 'DIR',        sortable: false, width: 46,  align: 'center' },
+  { key: 'entry_time',        label: 'ENTRADA',    sortable: true,  width: 140, align: 'left' },
+  { key: 'entry_price',       label: 'ENTRY $',    sortable: false, width: 90,  align: 'right' },
+  { key: 'exit_time',         label: 'SALIDA',     sortable: true,  width: 140, align: 'left' },
+  { key: 'exit_price',        label: 'EXIT $',     sortable: false, width: 90,  align: 'right' },
+  { key: 'duration_seconds',  label: 'DUR',        sortable: true,  width: 70,  align: 'right' },
+  { key: 'pnl_net',           label: 'PnL NETO',   sortable: true,  width: 90,  align: 'right' },
+  { key: 'pnl_pct',           label: 'PnL %',      sortable: true,  width: 72,  align: 'right' },
+  { key: 'exit_reason',       label: 'RAZÓN SALIDA', sortable: false, width: 110, align: 'left' },
+]
+
+const ROW_H = 36
+const OVERSCAN = 10
+
+// ── Estilos ───────────────────────────────────────────────────────────────────
+
+const S = {
+  container: {
+    position: 'relative',
+    overflowX: 'auto',
+    overflowY: 'hidden',
+    width: '100%',
+  },
+  scrollBox: {
+    height: 600,
+    overflowY: 'auto',
+    overflowX: 'auto',
+    position: 'relative',
+  },
+  table: {
+    width: '100%',
+    minWidth: 920,
+    borderCollapse: 'collapse',
+    fontFamily: 'monospace',
+    fontSize: 11,
+  },
+  thead: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 10,
+    background: '#0f172a',
+  },
+  th: (active, sortable) => ({
+    padding: '5px 6px',
+    textAlign: 'left',
+    borderBottom: '1px solid #1e293b',
+    color: active ? '#93c5fd' : '#6b7280',
+    fontWeight: active ? 'bold' : 'normal',
+    cursor: sortable ? 'pointer' : 'default',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+    fontSize: 10,
+    background: '#0f172a',
+  }),
+  tBody: (totalH) => ({
+    display: 'block',
+    height: totalH,
+    position: 'relative',
+  }),
+  row: (idx, isOdd) => ({
+    position: 'absolute',
+    top: idx * ROW_H,
+    left: 0,
+    width: '100%',
+    display: 'table',
+    tableLayout: 'fixed',
+    background: isOdd ? '#0d1117' : 'transparent',
+    borderBottom: '1px solid #1e293b22',
+  }),
+  td: (align = 'left') => ({
+    padding: '4px 6px',
+    color: '#e5e7eb',
+    verticalAlign: 'middle',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: 11,
+    textAlign: align,
+  }),
+  emptyMsg: {
+    padding: '32px 0',
+    textAlign: 'center',
+    color: '#4b5563',
+    fontFamily: 'monospace',
+    fontSize: 12,
+  },
+  loader: {
+    padding: '8px 0',
+    textAlign: 'center',
+    color: '#4b5563',
+    fontFamily: 'monospace',
+    fontSize: 11,
+  },
+  chevron: (active, order) => ({
+    display: 'inline-block',
+    marginLeft: 3,
+    color: active ? '#93c5fd' : '#4b5563',
+    fontSize: 9,
+  }),
+}
+
+// ── Formateo de celda por columna ─────────────────────────────────────────────
+
+function renderCell(col, trade) {
+  switch (col.key) {
+    case 'trade_idx':
+      return <span style={{ color: '#4b5563' }}>{trade.trade_idx ?? '—'}</span>
+    case 'direction':
+      return (
+        <span style={{
+          color: dirColor(trade.direction),
+          fontWeight: 'bold',
+          fontSize: 10,
+          background: `${dirColor(trade.direction)}18`,
+          padding: '1px 4px',
+          borderRadius: 3,
+        }}>
+          {trade.direction || '—'}
+        </span>
+      )
+    case 'entry_time':
+      return <span style={{ color: '#93c5fd' }}>{formatTimestamp(trade.entry_time)}</span>
+    case 'entry_price':
+      return <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatPrice(trade.entry_price)}</span>
+    case 'exit_time':
+      return <span style={{ color: '#a5b4fc' }}>{formatTimestamp(trade.exit_time)}</span>
+    case 'exit_price':
+      return <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatPrice(trade.exit_price)}</span>
+    case 'duration_seconds':
+      return <span>{formatDuration(trade.duration_seconds)}</span>
+    case 'pnl_net':
+      return (
+        <span style={{ color: pnlColor(trade.pnl_net), fontVariantNumeric: 'tabular-nums' }}>
+          {formatPnl(trade.pnl_net)}
+        </span>
+      )
+    case 'pnl_pct':
+      return (
+        <span style={{ color: pnlColor(trade.pnl_pct), fontVariantNumeric: 'tabular-nums' }}>
+          {formatPct(trade.pnl_pct)}
+        </span>
+      )
+    case 'exit_reason':
+      return (
+        <span
+          style={{
+            color: reasonColor(trade.exit_reason),
+            background: `${reasonColor(trade.exit_reason)}18`,
+            borderRadius: 3,
+            padding: '1px 4px',
+            fontSize: 10,
+          }}
+          title={trade.exit_reason}
+        >
+          {trade.exit_reason || '—'}
+        </span>
+      )
+    default:
+      return '—'
+  }
+}
+
+// ── Componente ────────────────────────────────────────────────────────────────
+
+export default function VirtualizedTradesTable({
+  trades,
+  total,
+  loading,
+  hasMore,
+  sort,
+  setSort,
+  loadMore,
+  onSelectTrade,
+}) {
+  const parentRef = useRef(null)
+  const sentinelRef = useRef(null)
+
+  const rowVirtualizer = useVirtualizer({
+    count: trades.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => ROW_H,
+    overscan: OVERSCAN,
+  })
+
+  // IntersectionObserver sentinel → loadMore
+  const loadMoreStable = useCallback(() => {
+    if (hasMore && !loading) loadMore()
+  }, [hasMore, loading, loadMore])
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current
+    if (!sentinel) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting) loadMoreStable()
+      },
+      { root: parentRef.current, threshold: 0.1 }
+    )
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [loadMoreStable])
+
+  if (!loading && trades.length === 0) {
+    return <div style={S.emptyMsg}>No hay trades para los filtros seleccionados.</div>
+  }
+
+  const totalSize = rowVirtualizer.getTotalSize()
+  const virtualItems = rowVirtualizer.getVirtualItems()
+
+  return (
+    <div style={S.container}>
+      <div ref={parentRef} style={S.scrollBox}>
+        <table style={S.table}>
+          {/* thead sticky */}
+          <thead style={S.thead}>
+            <tr>
+              {COLUMNS.map((col) => {
+                const isActive = sort.field === col.key
+                return (
+                  <th
+                    key={col.key}
+                    style={{ ...S.th(isActive, col.sortable), width: col.width, textAlign: col.align }}
+                    onClick={col.sortable ? () => setSort(col.key) : undefined}
+                  >
+                    {col.label}
+                    {col.sortable && (
+                      <span style={S.chevron(isActive)}>
+                        {isActive ? (sort.order === 'asc' ? ' ▲' : ' ▼') : ' ⇅'}
+                      </span>
+                    )}
+                  </th>
+                )
+              })}
+            </tr>
+          </thead>
+
+          {/* tbody virtualizado como bloque absoluto */}
+          <tbody style={{ display: 'block', height: totalSize, position: 'relative' }}>
+            {virtualItems.map((virtualRow) => {
+              const trade = trades[virtualRow.index]
+              if (!trade) return null
+              return (
+                <tr
+                  key={trade.id ?? virtualRow.index}
+                  style={{
+                    ...S.row(virtualRow.start / ROW_H, virtualRow.index % 2 === 1),
+                    top: virtualRow.start,
+                    cursor: onSelectTrade ? 'pointer' : 'default',
+                  }}
+                  onClick={onSelectTrade ? () => onSelectTrade(trade) : undefined}
+                >
+                  {COLUMNS.map((col) => (
+                    <td key={col.key} style={{ ...S.td(col.align), width: col.width }}>
+                      {renderCell(col, trade)}
+                    </td>
+                  ))}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+
+        {/* Sentinel para IntersectionObserver */}
+        {hasMore && (
+          <div ref={sentinelRef} style={S.loader}>
+            {loading ? 'Cargando más trades...' : ''}
+          </div>
+        )}
+
+        {!hasMore && trades.length > 0 && (
+          <div style={S.loader}>
+            {formatNumber(trades.length, 0)} de {formatNumber(total, 0)} trades
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

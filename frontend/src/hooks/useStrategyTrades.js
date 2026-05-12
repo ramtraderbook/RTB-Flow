@@ -1,0 +1,199 @@
+/**
+ * useStrategyTrades — Hook para cargar trades y stats de una estrategia.
+ *
+ * API pública:
+ *   const { trades, total, stats, loading, error, hasMore,
+ *           filters, setFilters, sort, setSort, loadMore, reload }
+ *         = useStrategyTrades(strategyId, { pageSize: 100 })
+ *
+ * Comportamiento:
+ * - Al montar: fetch página 0 + stats en paralelo.
+ * - Cambio de filters/sort: reset trades=[], offset=0, refetch.
+ * - stats es GLOBAL de la estrategia (no filtrado); no cambia con filtros.
+ * - AbortController cancela requests previos al cambiar parámetros.
+ * - loadMore incrementa por pageSize (máx 100).
+ */
+
+import { useState, useEffect, useCallback, useRef } from 'react'
+
+const API = '/api/generator'
+const DEFAULT_PAGE = 100
+
+function buildQuery(params) {
+  const q = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== null && v !== undefined && v !== '') q.set(k, v)
+  })
+  return q.toString() ? `?${q}` : ''
+}
+
+function errorMessage(status) {
+  if (status === 404) return 'Estrategia no encontrada.'
+  if (status === 422) return 'Parámetros inválidos en la consulta.'
+  if (status === 503) return 'Backend no disponible. Reintentá en un momento.'
+  return `Error HTTP ${status}.`
+}
+
+export default function useStrategyTrades(strategyId, { pageSize = DEFAULT_PAGE } = {}) {
+  const effectivePageSize = Math.min(pageSize, DEFAULT_PAGE)
+  const [trades, setTrades] = useState([])
+  const [total, setTotal] = useState(0)
+  const [stats, setStats] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [error, setError] = useState(null)
+  const [offset, setOffset] = useState(0)
+
+  const [filters, setFiltersRaw] = useState({
+    pnl_filter: '',
+    exit_reason: '',
+    direction: '',
+    market_mode: '',
+    is_partial: '',
+  })
+
+  const [sort, setSortRaw] = useState({
+    field: 'trade_idx',
+    order: 'asc',
+  })
+
+  // Ref para AbortController de lista
+  const abortRef = useRef(null)
+
+  const setFilters = useCallback((partial) => {
+    setFiltersRaw((prev) => ({ ...prev, ...partial }))
+  }, [])
+
+  const setSort = useCallback((next) => {
+    setSortRaw((prev) => {
+      if (typeof next === 'string') {
+        return {
+          field: next,
+          order: prev.field === next ? (prev.order === 'asc' ? 'desc' : 'asc') : 'asc',
+        }
+      }
+      const field = next?.field || prev.field
+      const order = next?.order || (prev.field === field ? (prev.order === 'asc' ? 'desc' : 'asc') : 'asc')
+      return { field, order }
+    })
+  }, [])
+
+  // Fetch stats (global, no filtrado)
+  const fetchStats = useCallback(async () => {
+    if (!strategyId) return
+    try {
+      const res = await fetch(`${API}/strategies/${strategyId}/trades/stats`)
+      if (!res.ok) return
+      const data = await res.json()
+      setStats(data)
+    } catch (_) {
+      // stats son secundarios, no bloquear
+    }
+  }, [strategyId])
+
+  // Fetch página de trades
+  const fetchTrades = useCallback(
+    async (currentOffset, reset, signal) => {
+      if (!strategyId) return
+      const params = {
+        offset: currentOffset,
+        limit: effectivePageSize,
+        sort: sort.field,
+        order: sort.order,
+        ...(filters.pnl_filter && { pnl_filter: filters.pnl_filter }),
+        ...(filters.exit_reason && { exit_reason: filters.exit_reason }),
+        ...(filters.direction && { direction: filters.direction }),
+        ...(filters.market_mode && { market_mode: filters.market_mode }),
+        ...(filters.is_partial !== '' && { is_partial: filters.is_partial }),
+      }
+      const url = `${API}/strategies/${strategyId}/trades${buildQuery(params)}`
+
+      try {
+        const res = await fetch(url, { signal })
+        if (!res.ok) throw new Error(errorMessage(res.status))
+        const data = await res.json()
+        if (reset) {
+          setTrades(data.trades || [])
+        } else {
+          setTrades((prev) => [...prev, ...(data.trades || [])])
+        }
+        setTotal(data.total ?? 0)
+        setError(null)
+      } catch (err) {
+        if (err.name === 'AbortError') return
+        setError(err.message)
+      }
+    },
+    [strategyId, sort, filters, effectivePageSize]
+  )
+
+  // Efecto principal: cuando cambian strategyId, sort o filters → reset completo
+  useEffect(() => {
+    if (!strategyId) return
+    // Cancelar request previo
+    if (abortRef.current) abortRef.current.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    setOffset(0)
+    setTrades([])
+    setTotal(0)
+    setError(null)
+    setLoading(true)
+
+    Promise.all([
+      fetchTrades(0, true, controller.signal),
+      fetchStats(),
+    ]).finally(() => {
+      setLoading(false)
+    })
+
+    return () => {
+      controller.abort()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strategyId, sort.field, sort.order, filters.pnl_filter, filters.exit_reason, filters.direction, filters.market_mode, filters.is_partial])
+
+  const hasMore = trades.length < total
+
+  const loadMore = useCallback(async () => {
+    if (!hasMore || loadingMore || loading) return
+    const nextOffset = offset + effectivePageSize
+    setOffset(nextOffset)
+    setLoadingMore(true)
+    const controller = new AbortController()
+    await fetchTrades(nextOffset, false, controller.signal)
+    setLoadingMore(false)
+  }, [hasMore, loadingMore, loading, offset, effectivePageSize, fetchTrades])
+
+  const reload = useCallback(() => {
+    if (!strategyId) return
+    if (abortRef.current) abortRef.current.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setOffset(0)
+    setTrades([])
+    setTotal(0)
+    setError(null)
+    setLoading(true)
+    Promise.all([
+      fetchTrades(0, true, controller.signal),
+      fetchStats(),
+    ]).finally(() => setLoading(false))
+  }, [strategyId, fetchTrades, fetchStats])
+
+  return {
+    trades,
+    total,
+    stats,
+    loading: loading || loadingMore,
+    error,
+    hasMore,
+    filters,
+    setFilters,
+    sort,
+    setSort,
+    loadMore,
+    reload,
+  }
+}

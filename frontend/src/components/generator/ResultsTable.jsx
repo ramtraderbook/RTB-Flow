@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import DetailPanel from './DetailPanel'
+import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Utilidades de formato ─────────────────────────────────────────────────────
 
@@ -146,6 +147,9 @@ export default function ResultsTable() {
   const [hoverRow, setHoverRow] = useState(null)
   const [savingId, setSavingId] = useState(null)
   const [confirmSaveId, setConfirmSaveId] = useState(null)
+
+  // Trades panel modal
+  const [tradesPanel, setTradesPanel] = useState(null) // { id, name }
 
   // Detail panel state
   const [detailData, setDetailData] = useState(null)
@@ -384,20 +388,27 @@ export default function ResultsTable() {
                       >
                         YAML
                       </button>
-                      <button
-                        style={S.btn(
-                          confirmSaveId === s.id ? '#fbbf24'
-                          : savingId === s.id ? '#6b7280'
-                          : '#4ade80'
-                        )}
-                        onClick={() => handleSave(s)}
-                        disabled={savingId === s.id}
-                        title="Guardar en produccion"
-                      >
-                        {savingId === s.id ? '...'
-                          : confirmSaveId === s.id ? 'Confirmar'
-                          : 'Save'}
-                      </button>
+                       <button
+                         style={S.btn(
+                           confirmSaveId === s.id ? '#fbbf24'
+                           : savingId === s.id ? '#6b7280'
+                           : '#4ade80'
+                         )}
+                         onClick={() => handleSave(s)}
+                         disabled={savingId === s.id}
+                         title="Guardar en produccion"
+                       >
+                         {savingId === s.id ? '...'
+                           : confirmSaveId === s.id ? 'Confirmar'
+                           : 'Save'}
+                       </button>
+                       <button
+                         style={S.btn('#a78bfa')}
+                         onClick={() => setTradesPanel({ id: s.id, name: s.strategy_name })}
+                         title="Ver operaciones cerradas"
+                       >
+                         Trades
+                       </button>
                     </td>
                   </tr>,
 
@@ -428,6 +439,32 @@ export default function ResultsTable() {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Modal: Operaciones cerradas por estrategia */}
+      {tradesPanel && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 100,
+            background: 'rgba(0,0,0,0.75)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+            padding: '24px 16px',
+            overflowY: 'auto',
+          }}
+          onClick={(e) => { if (e.target === e.currentTarget) setTradesPanel(null) }}
+        >
+          <div style={{ width: '100%', maxWidth: 1100 }}>
+            <StrategyTradesPanel
+              strategyId={tradesPanel.id}
+              strategyName={tradesPanel.name}
+              onClose={() => setTradesPanel(null)}
+            />
+          </div>
         </div>
       )}
     </div>

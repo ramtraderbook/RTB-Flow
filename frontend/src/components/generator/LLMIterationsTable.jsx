@@ -2,6 +2,7 @@ import { useState } from 'react'
 import LLMOutcomeBadge from './LLMOutcomeBadge'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import { formatNumber } from '../../utils/format'
+import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
@@ -135,6 +136,7 @@ const COLUMNS = [
 
 export default function LLMIterationsTable({ iterations }) {
   const [expandedId, setExpandedId] = useState(null)
+  const [tradesPanel, setTradesPanel] = useState(null) // { id, name }
 
   if (!iterations || iterations.length === 0) {
     return (
@@ -286,14 +288,23 @@ export default function LLMIterationsTable({ iterations }) {
                     {totalTokens > 0 ? fmtTokens(totalTokens) : '—'}
                   </td>
 
-                  {/* Actions */}
-                  <td style={S.tdActions} onClick={(e) => e.stopPropagation()}>
-                    {iter.yaml_content && (
-                      <button style={S.dlBtn} onClick={() => downloadYaml(iter)} title="Descargar YAML">
-                        YAML
-                      </button>
-                    )}
-                  </td>
+                   {/* Actions */}
+                   <td style={S.tdActions} onClick={(e) => e.stopPropagation()}>
+                     {iter.yaml_content && (
+                       <button style={S.dlBtn} onClick={() => downloadYaml(iter)} title="Descargar YAML">
+                         YAML
+                       </button>
+                     )}
+                     {iter.outcome === 'pass' && iter.strategy_id && (
+                       <button
+                         style={{ ...S.dlBtn, color: '#a78bfa', marginLeft: 3 }}
+                         onClick={() => setTradesPanel({ id: iter.strategy_id, name: iter.strategy_name })}
+                         title="Ver operaciones cerradas"
+                       >
+                         Trades
+                       </button>
+                     )}
+                   </td>
                 </tr>,
 
                 // Expanded row
@@ -309,6 +320,32 @@ export default function LLMIterationsTable({ iterations }) {
           </tbody>
         </table>
       </div>
+
+      {/* Modal: Operaciones cerradas por estrategia */}
+      {tradesPanel && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 100,
+            background: 'rgba(0,0,0,0.75)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+            padding: '24px 16px',
+            overflowY: 'auto',
+          }}
+          onClick={(e) => { if (e.target === e.currentTarget) setTradesPanel(null) }}
+        >
+          <div style={{ width: '100%', maxWidth: 1100 }}>
+            <StrategyTradesPanel
+              strategyId={tradesPanel.id}
+              strategyName={tradesPanel.name}
+              onClose={() => setTradesPanel(null)}
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
