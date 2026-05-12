@@ -106,3 +106,18 @@ python scripts/supervisor.py stop               # Flush recorder + kill frontend
 - Backend logs en append (`"a"`) — se acumulan entre reinicios.
 - El supervisor NO necesita ser resiliente a sus propios crashes. Si muere, reiniciar manualmente.
 - Al arrancar con backend ya corriendo: detecta el PID vía `netstat`, no lo reinicia, solo asegura recorder y frontend.
+
+### Detección y eliminación de orphan uvicorns
+
+El supervisor solo mata el proceso LISTENING en puerto 8000, pero en ciertos escenarios queda un proceso `python.exe` huérfano corriendo `uvicorn backend.main:app` que perdió el puerto (otro backend se lo tomó) y sigue corriendo su `DepthRecorder` asyncio task, escribiendo en paralelo a `depth_history.db`. El resultado es **dos recorders concurrentes** con feeds de mercado distintos → snapshots intercalados → tablas de OB Changes con valores artificiales.
+
+**Cómo se detecta** (`_find_rtb_backend_pids`):
+- Usa `Get-CimInstance Win32_Process` via PowerShell (`wmic` está deprecado en Win11).
+- Filtra procesos cuyo CommandLine incluya `uvicorn` y `backend.main`.
+- Excluye el PID del propio supervisor.
+
+**Cuándo se ejecuta el barrido**:
+1. **Al startup del supervisor** — ANTES de aceptar cualquier backend ya corriendo en puerto 8000. Mata cualquier uvicorn no rastreado.
+2. **En cada `_restart_backend()`** — después del kill por puerto, caza orphans que sobrevivieron.
+
+**Síntoma visible cuando hay orphans no detectados**: la tabla de OB Changes en el frontend muestra patrones imposibles (todo rojo, valores enormes, o filas con qty negativas mayores al qty actual del DOM). Si lo notás, parar y arrancar el supervisor de nuevo limpia la situación.

@@ -370,8 +370,13 @@ async def get_orderbook_changes_cached(
     """Wrapper con cache TTL=30s sobre `compute_orderbook_changes`.
 
     El cache key incluye solo (window, bucket) — current_price varía
-    continuamente pero su impacto en el resultado es marginal dentro de 30s,
-    y la cache se invalida con la frecuencia del DepthRecorder de todos modos.
+    continuamente pero su impacto en el cómputo pesado (filas, net change) es
+    marginal dentro de 30s.
+
+    Para evitar mostrar un precio actual desfasado en la UI (el endpoint suele
+    consumirse cada pocos segundos pero el cómputo se cachea), al servir un
+    cache hit hacemos OVERLAY de `current_price` y `ts` LIVE sobre el payload.
+    Las filas asks/bids y la metadata pesada siguen viniendo del cache.
     """
     key = (window, bucket)
     now_m = time.monotonic()
@@ -381,7 +386,12 @@ async def get_orderbook_changes_cached(
         if cached is not None:
             cached_at, payload = cached
             if now_m - cached_at < CACHE_TTL_S:
-                return payload
+                # Cache hit: overlay LIVE current_price + ts.
+                return {
+                    **payload,
+                    "current_price": current_price,
+                    "ts": int(time.time() * 1000),
+                }
 
     payload = await compute_orderbook_changes(db_path, window, bucket, current_price)
 

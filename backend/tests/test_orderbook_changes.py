@@ -438,7 +438,11 @@ async def test_invalid_current_price_raises():
 
 @pytest.mark.asyncio
 async def test_cache_hits_within_ttl():
-    """La segunda llamada con misma key NO recomputa (devuelve mismo ts)."""
+    """La segunda llamada con misma key NO recomputa el cómputo pesado.
+
+    `ts` y `current_price` SÍ se refrescan en cada hit (overlay live).
+    Verificamos que las filas pesadas (asks/bids) sean el mismo objeto cacheado.
+    """
     now = int(time.time())
     path = await _build_db([
         (now - 200, 96500.0, [(96700.0, 0.0, 1.0)]),
@@ -448,8 +452,38 @@ async def test_cache_hits_within_ttl():
         clear_cache()
         first = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
         second = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
-        # Mismo objeto cacheado → mismo ts exacto
-        assert first["ts"] == second["ts"]
+        # Filas cacheadas — mismo cómputo
+        assert first["asks"] == second["asks"]
+        assert first["bids"] == second["bids"]
+        assert first["snapshot_count"] == second["snapshot_count"]
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_overlays_live_current_price():
+    """Cache hit debe devolver el current_price LIVE pasado al wrapper, no el viejo.
+
+    Mantiene cacheadas las filas asks/bids (cómputo pesado) pero refresca el
+    precio mostrado en la fila pivote para que la UI no muestre lag.
+    """
+    now = int(time.time())
+    path = await _build_db([
+        (now - 200, 96500.0, [(96700.0, 0.0, 1.0)]),
+        (now - 170, 96500.0, [(96700.0, 0.0, 5.0)]),
+    ])
+    try:
+        clear_cache()
+        first = await get_orderbook_changes_cached(path, "1h", 100, 96500.0)
+        # Segunda llamada con DIFERENTE current_price — cache hit pero overlay
+        second = await get_orderbook_changes_cached(path, "1h", 100, 96502.5)
+        assert first["current_price"] == 96500.0
+        assert second["current_price"] == 96502.5
+        # Las filas siguen siendo las cacheadas (mismo cómputo)
+        assert first["asks"] == second["asks"]
+        assert first["bids"] == second["bids"]
+        # ts también refrescado (>= primero, puede ser igual o mayor)
+        assert second["ts"] >= first["ts"]
     finally:
         os.unlink(path)
 
