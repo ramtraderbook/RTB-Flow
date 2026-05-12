@@ -1,0 +1,110 @@
+name: "vpoc_daily_breakout_weekly_vwap_long"
+version: "3.1"
+description: "Long intradia de breakout confirmado sobre maximo diario, alineado con VWAP semanal y filtro de VPOC diario. Exige dominancia compradora en 15m para evitar entradas contra flujo." 
+direction: "LONG"
+enabled: false
+primary_timeframe: "15m"
+cooldown_seconds: 300
+max_daily_trades: 10
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "price_high_daily_breakout"
+    operator: "=="
+    value: true
+    description: "Breakout confirmado del maximo diario previo"
+
+  - module: "general"
+    indicator: "vpoc_1D_tap"
+    operator: "=="
+    value: true
+    description: "Tap fresco en VPOC diario"
+
+  - module: "general"
+    indicator: "vpoc_1D_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Precio confirmado arriba del VPOC diario"
+
+  - module: "general"
+    indicator: "vwap_weekly_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Contexto semanal alcista sobre VWAP"
+
+  - module: "orderflow"
+    indicator: "delta_dominance"
+    timeframe: "15m"
+    operator: "=="
+    value: "BUYERS"
+    description: "Dominancia compradora confirmada en 15m"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "cvd_direction"
+      timeframe: "15m"
+      operator: "=="
+      value: "RISING"
+      description: "CVD 15m acompanando la ruptura"
+
+    - module: "general"
+      indicator: "volume_15m_unusual"
+      operator: "=="
+      value: true
+      description: "Volumen 15m anomalo para validar breakout"
+
+    - module: "general"
+      indicator: "price_high_daily_breakout_false"
+      operator: "=="
+      value: false
+      description: "No es false breakout del maximo diario"
+
+    - module: "general"
+      indicator: "trades_15m_vol_divergence"
+      operator: "=="
+      value: "WHALE"
+      description: "Participacion institucional con divergencia WHALE"
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 2.5
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 3.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "percentage"
+    activation_rr: 1.0
+    pct: 1.0
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - vpoc
+  - daily
+  - vwap
+  - breakout
+  - orderflow
+  - intraday
+  - long
