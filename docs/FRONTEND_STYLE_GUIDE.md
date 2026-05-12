@@ -214,16 +214,7 @@ Estos colores son para estructura visual, NO para datos.
 2. **Columna 2:** DOM arriba + OB DEPTH — LIQUIDEZ abajo
 3. **Columna 3:** LIVE FOOTPRINT en columna dedicada
 4. **Columna 4:** Histórico de Señales arriba (`flex: 1`) + Volume Analysis + Trade Activity apilados debajo
-5. **Columna 5:**
-   - Price Levels full width
-   - VWAP Multi + Volume Profile
-   - Open Interest | (Top Traders L/S arriba + RAW LIQUIDATIONS abajo)
-   - Delta Order Flow + Cumulative Volume Delta
-   - Imbalance + Absorción
-   - Liquidations Enhanced
-   - Traders Atrapados + Sweeps
-   - Depth Alerts
-   - Depth Signals
+5. **Columna 5 (configurable por el usuario):** ver sección 10.6 para detalles del picker y reglas de orden. Layout: **una tabla por fila, full-width**. Visibilidad controlada vía localStorage.
 
 **Regla de UX para liquidaciones:**
 - **RAW panel = tape-only.** Es el stream `forceOrder` sin interpretación de squeeze/exhaustion.
@@ -241,14 +232,10 @@ Estos colores son para estructura visual, NO para datos.
 
 ### Reglas actuales de composición del layout
 
-- **Delta** ocupa más ancho que **CVD** en su fila.
 - **Histórico de Señales** vive en columna propia y debe ocupar el espacio vertical restante con scroll interno.
 - **Volume Analysis** y **Trade Activity** viven debajo del Histórico de Señales en la misma columna para aprovechar altura disponible.
-- **Price Levels** ocupa la primera fila completa de la columna de indicadores.
-- **Imbalance** y **Absorción** se comparan en paralelo (misma fila).
-- **Traders Atrapados** y **Sweeps** se comparan en paralelo (misma fila).
-- **RAW LIQUIDATIONS** vive debajo de **Top Traders L/S**, no en el bloque inferior de Order Flow.
 - **OB DEPTH** vive debajo de **DOM**, no en el bloque final de profundidad.
+- **Columna 5** ya no usa pareo lateral entre paneles (`Imbalance ↔ Absorción`, `Delta ↔ CVD`, etc.). Cada tabla seleccionada se renderiza en una fila full-width siguiendo el orden canónico definido en `COLUMN5_TABLES` (ver sección 10.6).
 
 ### LIVE FOOTPRINT — Agrupación visual por timeframe
 
@@ -288,6 +275,61 @@ Esto permite una lectura más limpia en 4H y 1D sin tocar el backend.
 - `WARM-UP` significa que el panel todavía está juntando historia suficiente para pasar de tape bruto a lectura útil.
 - `NO EVENTS` significa ausencia real de tape reciente; no debe confundirse con mercado tranquilo.
 - `MATURE` significa que la lectura OF ya puede usar percentiles, confianza y contexto sin degradación.
+
+---
+
+## 10.6. Columna 5 — Tablas seleccionables por el usuario
+
+La columna 5 del dashboard expone **15 tablas** de indicadores. El usuario elige cuáles ver desde un picker en la propia columna; el resto queda oculto. Selección persistida en `localStorage` y restaurada al recargar.
+
+### Defaults al primer load
+
+Cuando no hay preferencia guardada, se muestran solo estas cuatro:
+
+1. Price Levels
+2. VWAP
+3. Volume Profile
+4. Delta Order Flow
+
+El resto de las tablas (Open Interest, Net Position, Raw Liquidations, CVD, Imbalance, Absorción, Liquidations Enhanced, Trapped, Sweeps, Depth Alerts, Depth Signals) están disponibles pero ocultas hasta que el usuario las active.
+
+### Orden canónico (fuente de verdad)
+
+El array `COLUMN5_TABLES` en `frontend/src/pages/TradingPage.jsx` define el orden de renderizado. **Las tablas siempre aparecen en este orden, independientemente del orden en que el usuario las activa:**
+
+```
+Core         : levels, vwap, vp, oi
+Order Flow   : netpos, raw-liq, delta, cvd, imbalance, absorption, liq-of, trapped, sweeps
+Depth        : depth-alerts, depth-signals
+```
+
+Activar `Sweeps` y luego `Imbalance` produce el mismo orden visual que activarlas al revés — `Imbalance` aparece arriba de `Sweeps` porque así lo dicta `COLUMN5_TABLES`.
+
+### Picker UI
+
+- Botón **⚙ Tablas (N/15)** anclado a la esquina superior derecha de la columna 5.
+- Click abre un popover con checkboxes agrupados por categoría (`Core`, `Order Flow`, `Depth`).
+- Acciones rápidas: **Solo default** · **Mostrar todo** · **Ocultar todo**.
+- Click fuera del popover lo cierra.
+
+### Persistencia
+
+- Key: `rtb.column5.visibleTables.v2` (bump de versión al cambiar defaults; pisa preferencias previas).
+- Valor: objeto `{ [id]: boolean }` con los IDs de `COLUMN5_TABLES`.
+- Escritura: `useEffect` serializa cada cambio del state inmediatamente.
+- Lectura: `loadVisibleTables()` se ejecuta lazy al montar `TradingPage`. Si la key no existe, devuelve `DEFAULT_VISIBLE`.
+
+### Reglas de render
+
+- Una tabla por fila, `flexShrink: 0` para que cada panel mantenga su altura natural y la columna scrollee correctamente.
+- Cada tabla envuelta en su shell (`indicator-panel-shell`, `--compact`, `--wide`, o `--delta`) según corresponda en `COLUMN5_TABLES`.
+- El picker tiene `flexShrink: 0` y `position: relative` para anclar el popover sin afectar el scroll de la columna.
+
+### Cambiar defaults o agregar tablas nuevas
+
+1. Editar `COLUMN5_TABLES` en `frontend/src/pages/TradingPage.jsx`: agregar/quitar entradas respetando el orden canónico deseado.
+2. Si cambian los defaults (`DEFAULT_VISIBLE`), **bumpear `STORAGE_KEY`** (v2 → v3, etc.) para que las preferencias guardadas con la versión anterior se descarten y los nuevos defaults tomen efecto en el próximo load.
+3. Si se agregan tooltips a tablas nuevas, seguir el patrón de `AbsorptionTable.jsx` (componente `InfoTooltip` + objeto de contenido constante exportado).
 
 ---
 
