@@ -381,6 +381,8 @@ class GeneratorEngine:
             result.yaml_content = yaml.dump(strategy_dict, allow_unicode=True, default_flow_style=False)
             result.equity_curve = equity_curve
             result.exit_reasons_summary = metrics.get("by_exit_reason", {})
+            # Propagar trades para persistencia en generator_trades
+            result.trades = [t.to_dict() if hasattr(t, "to_dict") else t for t in (trades or [])]
             all_results.append(result)
 
             if result.passes_filters:

@@ -21,7 +21,10 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
+import yaml
 
+from backend.signals.semantic_validator import load_semantic_catalog
+from backend.signals.strategy_validator import validate_strategy_dict_with_catalog
 from backend.utils.logger import get_logger
 from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
 
@@ -339,6 +342,31 @@ def _manual_body_to_generator_config(body: RunManualBody):
     return _body_to_generator_config(run_body)
 
 
+def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
+    """Valida el YAML manual contra el catálogo antes de lanzar el backtest."""
+    try:
+        yaml_dict = yaml.safe_load(yaml_content)
+    except yaml.YAMLError as exc:
+        raise HTTPException(status_code=400, detail=f"YAML inválido: {exc}") from exc
+
+    if not isinstance(yaml_dict, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="El YAML manual debe representar una sola estrategia (dict raíz).",
+        )
+
+    catalog = load_semantic_catalog()
+    errors = validate_strategy_dict_with_catalog(
+        yaml_dict,
+        allowed_names=set(catalog.keys()),
+        catalog=catalog,
+    )
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+
+    return yaml_dict
+
+
 # ── Background runners ────────────────────────────────────────────────────────
 
 async def _run_in_background(config, run_id: str) -> None:
@@ -507,6 +535,9 @@ async def start_run(body: RunBody) -> dict:
     engine = _get_engine()
     config = _body_to_generator_config(body)
 
+    if config.mode == "manual":
+        _validate_manual_yaml_or_raise(config.manual_yaml or "")
+
     # Generar run_id anticipado (el engine lo genera internamente también, se sobreescribe)
     import time
     anticipated_run_id = f"gen_{int(time.time())}"
@@ -596,6 +627,7 @@ async def run_manual(body: RunManualBody) -> dict:
 
     # Construir GeneratorConfig (solo para extraer campos del combinator/backtest)
     config = _manual_body_to_generator_config(body)
+    _validate_manual_yaml_or_raise(body.yaml_content)
 
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
@@ -1708,3 +1740,252 @@ async def delete_llm_run(run_id: str) -> dict:
 #
 # DELETE /api/generator/llm/runs/{run_id}:
 # curl -X DELETE http://localhost:8000/api/generator/llm/runs/llm_1711234567
+#
+# ── Fase 2: Trades por estrategia/run ─────────────────────────────────────────
+#
+# GET /api/generator/strategies/{id}/trades
+# curl "http://localhost:8000/api/generator/strategies/1/trades?limit=50&sort=pnl_net&order=desc"
+#
+# GET /api/generator/strategies/{id}/trades/stats
+# curl "http://localhost:8000/api/generator/strategies/1/trades/stats"
+#
+# GET /api/generator/runs/{run_id}/trades
+# curl "http://localhost:8000/api/generator/runs/gen_001/trades?limit=100&pnl_filter=win"
+
+
+# ── Modelos Pydantic — Trades (Fase 2) ────────────────────────────────────────
+
+class TradeRow(BaseModel):
+    """Fila individual de generator_trades serializada para la API."""
+    id: int
+    strategy_id: int
+    run_id: str
+    trade_idx: int
+    trade_id: int | None = None
+    strategy_name: str | None = None
+    direction: str
+    entry_time: int
+    entry_price: float
+    exit_time: int | None = None
+    exit_price: float | None = None
+    pnl_gross: float | None = None
+    pnl_net: float | None = None
+    pnl_pct: float | None = None
+    entry_fee: float | None = None
+    exit_fee: float | None = None
+    fees: float | None = None
+    exit_reason: str | None = None
+    duration_seconds: float | None = None
+    max_favorable: float | None = None
+    max_adverse: float | None = None
+    convergence_score: int | None = None
+    market_mode: str | None = None
+    position_size_usdt: float | None = None
+    leverage: int | None = None
+    is_partial: bool = False
+
+
+class TradesListResponse(BaseModel):
+    """Respuesta paginada de trades."""
+    strategy_id: int | None = None
+    run_id: str | None = None
+    total: int
+    offset: int
+    limit: int
+    trades: list[TradeRow]
+
+
+class TradesStatsResponse(BaseModel):
+    """Estadísticas agregadas de trades de una estrategia."""
+    strategy_id: int
+    total_trades: int
+    wins: int
+    losses: int
+    breakevens: int
+    win_rate: float
+    total_pnl_net: float
+    avg_pnl_net: float | None = None
+    best_trade_pnl: float | None = None
+    worst_trade_pnl: float | None = None
+    avg_duration_seconds: float | None = None
+    exit_reasons: dict[str, int]
+    by_direction: dict[str, int]
+    by_market_mode: dict[str, int]
+    first_entry_time: int | None = None
+    last_exit_time: int | None = None
+
+
+# ── Whitelists de validación ───────────────────────────────────────────────────
+
+_VALID_SORT_FIELDS = frozenset(
+    {"trade_idx", "entry_time", "exit_time", "pnl_net", "pnl_pct", "duration_seconds"}
+)
+_VALID_ORDERS = frozenset({"asc", "desc"})
+_VALID_PNL_FILTERS = frozenset({"win", "loss", "breakeven"})
+_VALID_DIRECTIONS = frozenset({"LONG", "SHORT"})
+_VALID_EXIT_REASONS = frozenset({
+    "take_profit_1", "take_profit_2", "stop_loss", "trailing_stop",
+    "max_hold_time", "context_invalidation", "exhaustion", "breakeven",
+    "manual", "unknown",
+})
+
+
+def _validate_trades_params(
+    sort: str,
+    order: str,
+    pnl_filter: str | None,
+    direction: str | None,
+) -> None:
+    """Valida parámetros comunes de endpoints de trades. Lanza HTTPException 400 si falla."""
+    if sort not in _VALID_SORT_FIELDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"sort inválido: '{sort}'. Valores permitidos: {sorted(_VALID_SORT_FIELDS)}",
+        )
+    if order not in _VALID_ORDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"order inválido: '{order}'. Valores permitidos: asc, desc",
+        )
+    if pnl_filter is not None and pnl_filter not in _VALID_PNL_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"pnl_filter inválido: '{pnl_filter}'. Valores permitidos: {sorted(_VALID_PNL_FILTERS)}",
+        )
+    if direction is not None and direction not in _VALID_DIRECTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"direction inválido: '{direction}'. Valores permitidos: LONG, SHORT",
+        )
+
+
+def _row_to_trade(d: dict) -> TradeRow:
+    """Convierte un dict de sqlite a TradeRow normalizando is_partial."""
+    d = dict(d)
+    d["is_partial"] = bool(d.get("is_partial", 0))
+    return TradeRow(**{k: v for k, v in d.items() if k in TradeRow.model_fields})
+
+
+# ── Endpoints de trades (Fase 2) ───────────────────────────────────────────────
+
+@router.get("/strategies/{strategy_id}/trades", response_model=TradesListResponse)
+async def list_strategy_trades(
+    strategy_id: int,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    sort: str = Query(default="trade_idx"),
+    order: str = Query(default="asc"),
+    pnl_filter: str | None = Query(default=None),
+    exit_reason: str | None = Query(default=None),
+    direction: str | None = Query(default=None),
+    market_mode: str | None = Query(default=None),
+    is_partial: bool | None = Query(default=None),
+) -> TradesListResponse:
+    """Lista trades de una estrategia con paginación, ordenación y filtros."""
+    _validate_trades_params(sort, order, pnl_filter, direction)
+    if exit_reason is not None and exit_reason not in _VALID_EXIT_REASONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"exit_reason inválido: '{exit_reason}'. Valores conocidos: {sorted(_VALID_EXIT_REASONS)}",
+        )
+
+    storage = _get_storage()
+    filters = {
+        "pnl_filter": pnl_filter,
+        "exit_reason": exit_reason,
+        "direction": direction,
+        "market_mode": market_mode,
+        "is_partial": is_partial,
+    }
+    try:
+        rows, total = await storage.list_strategy_trades(
+            strategy_id=strategy_id,
+            offset=offset,
+            limit=limit,
+            sort=sort,
+            order=order,
+            filters=filters,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
+    except Exception as exc:
+        logger.error("list_strategy_trades error: %s", exc)
+        raise HTTPException(status_code=500, detail="Error interno consultando trades")
+
+    return TradesListResponse(
+        strategy_id=strategy_id,
+        total=total,
+        offset=offset,
+        limit=limit,
+        trades=[_row_to_trade(r) for r in rows],
+    )
+
+
+@router.get("/strategies/{strategy_id}/trades/stats", response_model=TradesStatsResponse)
+async def get_strategy_trades_stats(strategy_id: int) -> TradesStatsResponse:
+    """Estadísticas agregadas de trades de una estrategia (sin cargar todos los trades)."""
+    storage = _get_storage()
+    try:
+        stats = await storage.get_strategy_trades_stats(strategy_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
+    except Exception as exc:
+        logger.error("get_strategy_trades_stats error: %s", exc)
+        raise HTTPException(status_code=500, detail="Error interno consultando estadísticas")
+
+    return TradesStatsResponse(**stats)
+
+
+@router.get("/runs/{run_id}/trades", response_model=TradesListResponse)
+async def list_run_trades(
+    run_id: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    sort: str = Query(default="trade_idx"),
+    order: str = Query(default="asc"),
+    pnl_filter: str | None = Query(default=None),
+    exit_reason: str | None = Query(default=None),
+    direction: str | None = Query(default=None),
+    market_mode: str | None = Query(default=None),
+    is_partial: bool | None = Query(default=None),
+    strategy_id: int | None = Query(default=None),
+) -> TradesListResponse:
+    """Lista trades de un run completo (cross-strategy) con paginación y filtros."""
+    _validate_trades_params(sort, order, pnl_filter, direction)
+    if exit_reason is not None and exit_reason not in _VALID_EXIT_REASONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"exit_reason inválido: '{exit_reason}'. Valores conocidos: {sorted(_VALID_EXIT_REASONS)}",
+        )
+
+    storage = _get_storage()
+    filters = {
+        "pnl_filter": pnl_filter,
+        "exit_reason": exit_reason,
+        "direction": direction,
+        "market_mode": market_mode,
+        "is_partial": is_partial,
+        "strategy_id": strategy_id,
+    }
+    try:
+        rows, total = await storage.list_run_trades(
+            run_id=run_id,
+            offset=offset,
+            limit=limit,
+            sort=sort,
+            order=order,
+            filters=filters,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    except Exception as exc:
+        logger.error("list_run_trades error: %s", exc)
+        raise HTTPException(status_code=500, detail="Error interno consultando trades")
+
+    return TradesListResponse(
+        run_id=run_id,
+        total=total,
+        offset=offset,
+        limit=limit,
+        trades=[_row_to_trade(r) for r in rows],
+    )

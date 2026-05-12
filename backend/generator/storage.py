@@ -5,11 +5,13 @@ Tablas:
   - generator_runs:       Un run completo (config, estado, totales)
   - generator_strategies: Estrategias individuales con fitness, YAML y equity curve
   - llm_iterations:       Metadata por iteración de runs LLM (timing, yaml path, etc.)
+  - generator_trades:     Trades individuales cerrados/abiertos por estrategia (v10)
 
 Schema version: PRAGMA user_version
   v0 → tablas originales (combinator)
   v1 → columnas run_type/source en generator_runs, tabla llm_iterations, WAL mode
   v2 → columnas LLM completas en generator_runs y generator_strategies
+  v10 → tabla generator_trades con FK a generator_strategies
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -84,6 +86,46 @@ CREATE_GENERATOR_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_gen_runs_run_id ON generator_runs(run_id);",
     "CREATE INDEX IF NOT EXISTS idx_gen_strats_run_id ON generator_strategies(run_id);",
     "CREATE INDEX IF NOT EXISTS idx_gen_strats_fitness ON generator_strategies(fitness_score DESC);",
+]
+
+# ─── DDL generator_trades (v10) ───────────────────────────────────────────────
+
+CREATE_GENERATOR_TRADES = """
+CREATE TABLE IF NOT EXISTS generator_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy_id INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    trade_idx INTEGER NOT NULL,
+    trade_id INTEGER,
+    strategy_name TEXT,
+    direction TEXT NOT NULL,
+    entry_time INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    exit_time INTEGER,
+    exit_price REAL,
+    pnl_gross REAL,
+    pnl_net REAL,
+    pnl_pct REAL,
+    entry_fee REAL,
+    exit_fee REAL,
+    fees REAL,
+    exit_reason TEXT,
+    duration_seconds REAL,
+    max_favorable REAL,
+    max_adverse REAL,
+    convergence_score INTEGER,
+    market_mode TEXT,
+    position_size_usdt REAL,
+    leverage INTEGER,
+    is_partial INTEGER DEFAULT 0,
+    FOREIGN KEY (strategy_id) REFERENCES generator_strategies(id) ON DELETE CASCADE
+);
+"""
+
+CREATE_GENERATOR_TRADES_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_gen_trades_strategy ON generator_trades(strategy_id);",
+    "CREATE INDEX IF NOT EXISTS idx_gen_trades_run ON generator_trades(run_id);",
+    "CREATE INDEX IF NOT EXISTS idx_gen_trades_exit_time ON generator_trades(exit_time DESC);",
 ]
 
 # ─── DDL llm_iterations (v1) ──────────────────────────────────────────────────
@@ -179,6 +221,7 @@ class GeneratorStorage:
 
         # Habilitar WAL para mejor concurrencia (idempotente)
         await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
 
         # Crear tablas base
         for stmt in [CREATE_GENERATOR_RUNS, CREATE_GENERATOR_STRATEGIES]:
@@ -218,6 +261,9 @@ class GeneratorStorage:
             current_version = 8
         if current_version < 9:
             await self._migrate_to_v9(conn)
+            current_version = 9
+        if current_version < 10:
+            await self._migrate_to_v10(conn)
 
         await conn.commit()
         logger.info(
@@ -350,6 +396,14 @@ class GeneratorStorage:
             )
         await conn.execute("PRAGMA user_version = 9;")
 
+    async def _migrate_to_v10(self, conn: Any) -> None:
+        """Migración v9->v10: tabla generator_trades para persistir trades por estrategia."""
+        logger.info("GeneratorStorage: aplicando migracion v9->v10")
+        await conn.execute(CREATE_GENERATOR_TRADES)
+        for idx in CREATE_GENERATOR_TRADES_INDEXES:
+            await conn.execute(idx)
+        await conn.execute("PRAGMA user_version = 10;")
+
     async def save_rejected_strategy(
         self,
         run_id: str,
@@ -447,6 +501,87 @@ class GeneratorStorage:
                 run_id, iteration_number, rejection_layer, exc,
             )
 
+    async def _bulk_insert_trades(
+        self,
+        conn: Any,
+        strategy_id: int,
+        run_id: str,
+        trades: list[dict],
+    ) -> int:
+        """Inserta en bulk los trades de una estrategia en generator_trades.
+
+        No hace commit — el caller es responsable de la transacción atómica.
+        Retorna 0 si la lista está vacía.
+
+        Args:
+            conn:        Conexión aiosqlite activa.
+            strategy_id: ID de la fila en generator_strategies.
+            run_id:      run_id del run (desnormalizado para queries directas).
+            trades:      Lista de dicts con campos del SimulatedTrade.to_dict().
+
+        Returns:
+            Número de trades insertados.
+        """
+        if not trades:
+            return 0
+
+        rows = []
+        for trade_idx, t in enumerate(trades):
+            # entry_time / exit_time: float ms → int si no es None
+            entry_time = t.get("entry_time")
+            exit_time = t.get("exit_time")
+            entry_time_int = int(entry_time) if entry_time is not None else None
+            exit_time_int = int(exit_time) if exit_time is not None else None
+            entry_fee = t.get("entry_fee")
+            exit_fee = t.get("exit_fee")
+            fees = (entry_fee or 0.0) + (exit_fee or 0.0)
+
+            rows.append((
+                strategy_id,
+                run_id,
+                trade_idx,
+                t.get("id"),
+                t.get("strategy_name"),
+                t.get("direction") or "",
+                entry_time_int,
+                t.get("entry_price"),
+                exit_time_int,
+                t.get("exit_price"),
+                t.get("pnl_gross"),
+                t.get("pnl_net"),
+                t.get("pnl_pct"),
+                entry_fee,
+                exit_fee,
+                fees,
+                t.get("exit_reason"),
+                t.get("duration_seconds"),
+                t.get("max_favorable"),
+                t.get("max_adverse"),
+                t.get("convergence_score"),
+                t.get("market_mode", ""),
+                t.get("position_size_usdt"),
+                t.get("leverage"),
+                1 if t.get("is_partial") else 0,
+            ))
+
+        await conn.executemany(
+            """
+            INSERT INTO generator_trades (
+                strategy_id, run_id, trade_idx, trade_id, strategy_name, direction,
+                entry_time, entry_price, exit_time, exit_price,
+                pnl_gross, pnl_net, pnl_pct, entry_fee, exit_fee, fees, exit_reason, duration_seconds,
+                max_favorable, max_adverse, convergence_score, market_mode,
+                position_size_usdt, leverage, is_partial
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        logger.info(
+            "GeneratorStorage: %d trades insertados para strategy_id=%d run=%s",
+            len(rows), strategy_id, run_id,
+        )
+        return len(rows)
+
     async def save_run(self, result: "GeneratorResult") -> int:
         """Guarda un run completo (run + todas las estrategias evaluadas).
 
@@ -487,54 +622,66 @@ class GeneratorStorage:
         run_db_id = cursor.lastrowid
 
         # Guardar todas las estrategias evaluadas (all_results)
-        rows = []
-        for r in result.all_results:
-            fitness_d = r.to_dict()
-            equity_json = json.dumps(r.equity_curve)
-            rows.append((
-                result.run_id,
-                r.strategy_name,
-                r.direction,
-                r.yaml_content,
-                r.fitness_score,
-                r.profit_factor,
-                r.win_rate,
-                r.max_drawdown_pct,
-                r.total_trades,
-                r.net_profit,
-                r.ret_dd_ratio,
-                r.stagnation_pct,
-                r.stability,
-                r.sharpe,
-                r.avg_duration_minutes,
-                r.payout_ratio,
-                r.max_consecutive_losses,
-                1 if r.passes_filters else 0,
-                json.dumps(r.filter_failures),
-                json.dumps(fitness_d, default=str),
-                equity_json,
-                now_iso,
-            ))
+        # Inserción individual para capturar strategy_id y asociar trades.
+        total_trades_inserted = 0
+        try:
+            for r in result.all_results:
+                fitness_d = r.to_dict()
+                equity_json = json.dumps(r.equity_curve)
+                strat_cursor = await conn.execute(
+                    """
+                    INSERT INTO generator_strategies (
+                        run_id, strategy_name, direction, yaml_content,
+                        fitness_score, profit_factor, win_rate, max_drawdown_pct,
+                        total_trades, net_profit, ret_dd_ratio, stagnation_pct,
+                        stability, sharpe, avg_duration_minutes, payout_ratio,
+                        max_consecutive_losses, passes_filters, filter_failures,
+                        fitness_json, equity_curve_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        result.run_id,
+                        r.strategy_name,
+                        r.direction,
+                        r.yaml_content,
+                        r.fitness_score,
+                        r.profit_factor,
+                        r.win_rate,
+                        r.max_drawdown_pct,
+                        r.total_trades,
+                        r.net_profit,
+                        r.ret_dd_ratio,
+                        r.stagnation_pct,
+                        r.stability,
+                        r.sharpe,
+                        r.avg_duration_minutes,
+                        r.payout_ratio,
+                        r.max_consecutive_losses,
+                        1 if r.passes_filters else 0,
+                        json.dumps(r.filter_failures),
+                        json.dumps(fitness_d, default=str),
+                        equity_json,
+                        now_iso,
+                    ),
+                )
+                strategy_id = strat_cursor.lastrowid or 0
 
-        if rows:
-            await conn.executemany(
-                """
-                INSERT INTO generator_strategies (
-                    run_id, strategy_name, direction, yaml_content,
-                    fitness_score, profit_factor, win_rate, max_drawdown_pct,
-                    total_trades, net_profit, ret_dd_ratio, stagnation_pct,
-                    stability, sharpe, avg_duration_minutes, payout_ratio,
-                    max_consecutive_losses, passes_filters, filter_failures,
-                    fitness_json, equity_curve_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
+                # Obtener trades del FitnessResult (si existen)
+                trades_raw: list[dict] = getattr(r, "trades", None) or []
+                if trades_raw:
+                    n = await self._bulk_insert_trades(
+                        conn, strategy_id, result.run_id, trades_raw
+                    )
+                    total_trades_inserted += n
 
-        await conn.commit()
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+
         logger.info(
-            "GeneratorStorage: run %s guardado (id=%d, strategies=%d)",
-            result.run_id, run_db_id, len(rows),
+            "GeneratorStorage: run %s guardado (id=%d, strategies=%d, trades=%d)",
+            result.run_id, run_db_id, len(result.all_results), total_trades_inserted,
         )
         return run_db_id
 
@@ -853,6 +1000,14 @@ class GeneratorStorage:
                 ),
             ) as cur:
                 strategy_id = cur.lastrowid or 0
+
+            # Insertar trades en la misma transacción (antes del commit)
+            if trades:
+                await self._bulk_insert_trades(conn, strategy_id, run_id, trades)
+                logger.info(
+                    "GeneratorStorage: %d trades persistidos para run=%s iter=%d",
+                    len(trades), run_id, iteration_number,
+                )
 
             await conn.execute(
                 """
@@ -1560,6 +1715,302 @@ class GeneratorStorage:
         )
         await conn.commit()
         logger.info("GeneratorStorage: manual run %s creado (pending)", run_id)
+
+    # ── Métodos de consulta de trades (Fase 2) ─────────────────────────────────
+
+    _TRADES_SORT_WHITELIST = frozenset(
+        {"trade_idx", "entry_time", "exit_time", "pnl_net", "pnl_pct", "duration_seconds"}
+    )
+    _TRADES_ORDER_WHITELIST = frozenset({"asc", "desc"})
+
+    async def list_strategy_trades(
+        self,
+        strategy_id: int,
+        offset: int = 0,
+        limit: int = 100,
+        sort: str = "trade_idx",
+        order: str = "asc",
+        filters: dict | None = None,
+    ) -> tuple[list[dict], int]:
+        """Lista trades de una estrategia con paginación, ordenación y filtros.
+
+        Retorna (rows, total_count). Lanza KeyError si strategy_id no existe.
+        """
+        conn = self._db._conn
+        assert conn is not None
+
+        # Verificar existencia
+        async with conn.execute(
+            "SELECT id FROM generator_strategies WHERE id = ?", (strategy_id,)
+        ) as cur:
+            if not await cur.fetchone():
+                raise KeyError(f"Estrategia {strategy_id} no encontrada")
+
+        # Validar sort/order (ya deben estar validados en la capa de rutas, doble seguro)
+        if sort not in self._TRADES_SORT_WHITELIST:
+            sort = "trade_idx"
+        if order not in self._TRADES_ORDER_WHITELIST:
+            order = "asc"
+
+        where_clauses = ["strategy_id = ?"]
+        params: list[Any] = [strategy_id]
+
+        if filters:
+            pnl_filter = filters.get("pnl_filter")
+            if pnl_filter == "win":
+                where_clauses.append("pnl_net > 0")
+            elif pnl_filter == "loss":
+                where_clauses.append("pnl_net < 0")
+            elif pnl_filter == "breakeven":
+                where_clauses.append("pnl_net = 0")
+
+            if filters.get("exit_reason"):
+                where_clauses.append("exit_reason = ?")
+                params.append(filters["exit_reason"])
+
+            if filters.get("direction"):
+                where_clauses.append("direction = ?")
+                params.append(filters["direction"])
+
+            if filters.get("market_mode"):
+                where_clauses.append("market_mode = ?")
+                params.append(filters["market_mode"])
+
+            if filters.get("is_partial") is not None:
+                where_clauses.append("is_partial = ?")
+                params.append(1 if filters["is_partial"] else 0)
+
+        where_sql = " AND ".join(where_clauses)
+
+        # COUNT
+        async with conn.execute(
+            f"SELECT COUNT(*) FROM generator_trades WHERE {where_sql}", params
+        ) as cur:
+            row = await cur.fetchone()
+            total = row[0] if row else 0
+
+        # SELECT
+        query = (
+            f"SELECT * FROM generator_trades WHERE {where_sql} "
+            f"ORDER BY {sort} {order.upper()} "
+            f"LIMIT ? OFFSET ?"
+        )
+        async with conn.execute(query, [*params, limit, offset]) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            result = [dict(zip(cols, r)) for r in rows]
+
+        return result, total
+
+    async def list_run_trades(
+        self,
+        run_id: str,
+        offset: int = 0,
+        limit: int = 100,
+        sort: str = "trade_idx",
+        order: str = "asc",
+        filters: dict | None = None,
+    ) -> tuple[list[dict], int]:
+        """Lista trades de un run completo (cross-strategy) con paginación y filtros.
+
+        Retorna (rows, total_count). Lanza KeyError si run_id no existe.
+        Incluye strategy_name y strategy_id en cada row.
+        """
+        conn = self._db._conn
+        assert conn is not None
+
+        # Verificar existencia del run
+        async with conn.execute(
+            "SELECT id FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            if not await cur.fetchone():
+                raise KeyError(f"Run {run_id} no encontrado")
+
+        if sort not in self._TRADES_SORT_WHITELIST:
+            sort = "trade_idx"
+        if order not in self._TRADES_ORDER_WHITELIST:
+            order = "asc"
+
+        where_clauses = ["t.run_id = ?"]
+        params: list[Any] = [run_id]
+
+        if filters:
+            pnl_filter = filters.get("pnl_filter")
+            if pnl_filter == "win":
+                where_clauses.append("t.pnl_net > 0")
+            elif pnl_filter == "loss":
+                where_clauses.append("t.pnl_net < 0")
+            elif pnl_filter == "breakeven":
+                where_clauses.append("t.pnl_net = 0")
+
+            if filters.get("exit_reason"):
+                where_clauses.append("t.exit_reason = ?")
+                params.append(filters["exit_reason"])
+
+            if filters.get("direction"):
+                where_clauses.append("t.direction = ?")
+                params.append(filters["direction"])
+
+            if filters.get("market_mode"):
+                where_clauses.append("t.market_mode = ?")
+                params.append(filters["market_mode"])
+
+            if filters.get("is_partial") is not None:
+                where_clauses.append("t.is_partial = ?")
+                params.append(1 if filters["is_partial"] else 0)
+
+            if filters.get("strategy_id") is not None:
+                where_clauses.append("t.strategy_id = ?")
+                params.append(filters["strategy_id"])
+
+        where_sql = " AND ".join(where_clauses)
+
+        join_sql = (
+            "FROM generator_trades t "
+            "LEFT JOIN generator_strategies s ON s.id = t.strategy_id"
+        )
+
+        async with conn.execute(
+            f"SELECT COUNT(*) {join_sql} WHERE {where_sql}", params
+        ) as cur:
+            row = await cur.fetchone()
+            total = row[0] if row else 0
+
+        query = (
+            f"SELECT t.*, COALESCE(t.strategy_name, s.strategy_name) AS strategy_name_resolved, "
+            f"s.id AS _strat_id "
+            f"{join_sql} WHERE {where_sql} "
+            f"ORDER BY t.{sort} {order.upper()} "
+            f"LIMIT ? OFFSET ?"
+        )
+        async with conn.execute(query, [*params, limit, offset]) as cur:
+            rows = await cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            result = []
+            for r in rows:
+                d = dict(zip(cols, r))
+                # Normalizar strategy_name y strategy_id
+                d["strategy_name"] = d.pop("strategy_name_resolved", d.get("strategy_name"))
+                if d.get("_strat_id") is not None:
+                    d["strategy_id"] = d.pop("_strat_id")
+                else:
+                    d.pop("_strat_id", None)
+                result.append(d)
+
+        return result, total
+
+    async def get_strategy_trades_stats(self, strategy_id: int) -> dict:
+        """Estadísticas agregadas de trades de una estrategia (SQL puro, sin cargar todos).
+
+        Lanza KeyError si strategy_id no existe.
+        Retorna dict con métricas: total_trades, wins, losses, breakevens, win_rate,
+        total_pnl_net, avg_pnl_net, best_trade_pnl, worst_trade_pnl,
+        avg_duration_seconds, exit_reasons, by_direction, by_market_mode,
+        first_entry_time, last_exit_time.
+        """
+        conn = self._db._conn
+        assert conn is not None
+
+        # Verificar existencia
+        async with conn.execute(
+            "SELECT id FROM generator_strategies WHERE id = ?", (strategy_id,)
+        ) as cur:
+            if not await cur.fetchone():
+                raise KeyError(f"Estrategia {strategy_id} no encontrada")
+
+        # Métricas agregadas principales
+        async with conn.execute(
+            """
+            SELECT
+                COUNT(*)                        AS total_trades,
+                SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END)  AS wins,
+                SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END)  AS losses,
+                SUM(CASE WHEN pnl_net = 0 THEN 1 ELSE 0 END)  AS breakevens,
+                SUM(pnl_net)                    AS total_pnl_net,
+                AVG(pnl_net)                    AS avg_pnl_net,
+                MAX(pnl_net)                    AS best_trade_pnl,
+                MIN(pnl_net)                    AS worst_trade_pnl,
+                AVG(duration_seconds)           AS avg_duration_seconds,
+                MIN(entry_time)                 AS first_entry_time,
+                MAX(exit_time)                  AS last_exit_time
+            FROM generator_trades
+            WHERE strategy_id = ?
+            """,
+            (strategy_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            cols = [d[0] for d in cur.description]
+            agg = dict(zip(cols, row)) if row else {}
+
+        total = agg.get("total_trades") or 0
+        wins = agg.get("wins") or 0
+        win_rate = round(wins / total * 100.0, 2) if total > 0 else 0.0
+        total_pnl_net = agg.get("total_pnl_net") or 0.0
+
+        # exit_reasons
+        exit_reasons: dict[str, int] = {}
+        async with conn.execute(
+            """
+            SELECT exit_reason, COUNT(*) AS cnt
+            FROM generator_trades
+            WHERE strategy_id = ?
+            GROUP BY exit_reason
+            ORDER BY cnt DESC
+            """,
+            (strategy_id,),
+        ) as cur:
+            for r in await cur.fetchall():
+                key = r[0] or "unknown"
+                exit_reasons[key] = r[1]
+
+        # by_direction
+        by_direction: dict[str, int] = {}
+        async with conn.execute(
+            """
+            SELECT direction, COUNT(*) AS cnt
+            FROM generator_trades
+            WHERE strategy_id = ?
+            GROUP BY direction
+            """,
+            (strategy_id,),
+        ) as cur:
+            for r in await cur.fetchall():
+                dir_key = r[0] or "UNKNOWN"
+                by_direction[dir_key] = r[1] or 0
+
+        # by_market_mode
+        by_market_mode: dict[str, int] = {}
+        async with conn.execute(
+            """
+            SELECT market_mode, COUNT(*) AS cnt
+            FROM generator_trades
+            WHERE strategy_id = ?
+            GROUP BY market_mode
+            """,
+            (strategy_id,),
+        ) as cur:
+            for r in await cur.fetchall():
+                mode_key = r[0] or "UNKNOWN"
+                by_market_mode[mode_key] = r[1] or 0
+
+        return {
+            "strategy_id": strategy_id,
+            "total_trades": total,
+            "wins": wins,
+            "losses": agg.get("losses") or 0,
+            "breakevens": agg.get("breakevens") or 0,
+            "win_rate": win_rate,
+            "total_pnl_net": total_pnl_net,
+            "avg_pnl_net": agg.get("avg_pnl_net"),
+            "best_trade_pnl": agg.get("best_trade_pnl"),
+            "worst_trade_pnl": agg.get("worst_trade_pnl"),
+            "avg_duration_seconds": agg.get("avg_duration_seconds"),
+            "exit_reasons": exit_reasons,
+            "by_direction": by_direction,
+            "by_market_mode": by_market_mode,
+            "first_entry_time": agg.get("first_entry_time"),
+            "last_exit_time": agg.get("last_exit_time"),
+        }
 
     async def request_stop(self, run_id: str) -> bool:
         """Escribe stop_requested=1 para cualquier run (manual o LLM).
