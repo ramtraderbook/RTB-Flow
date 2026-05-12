@@ -1,0 +1,93 @@
+# ORDER FLOW SNAPSHOT
+
+Panel compacto de lectura operativa. Combina métricas de Order Flow por timeframe con contexto global de mercado. Es **read-only** — consume indicadores, no genera señales.
+
+**Frontend:** `frontend/src/components/FootprintLiveTable.jsx`  
+**Título:** `ORDER FLOW SNAPSHOT` / subtítulo: `Footprint + contexto`
+
+---
+
+## Flujo de datos
+
+```
+Binance WS/REST
+      │
+      ▼
+IndicatorRegistry  (backend/indicators/)
+      │
+      ▼
+ws_server.py  →  type:"snapshot" (inicial)  +  type:"indicator_update" (ciclo 2s)
+      │
+      ▼
+useStore.js  →  state.indicators  +  state.oi
+      │
+      ▼
+FootprintLiveTable.jsx
+```
+
+El componente suscribe exactamente a dos slices del store:
+
+```js
+const indicators = useStore((s) => s.indicators)  // { general, orderflow, depth }
+const oi         = useStore((s) => s.oi)           // { change_*, percentile_* }
+```
+
+---
+
+## Sección A — Grid por timeframe (1H · 4H · 1D)
+
+Columnas: `Métrica | 1H | 4H | 1D`
+
+| Fila | Registry key | Módulo backend | Notas |
+|------|-------------|----------------|-------|
+| **Vol** | `general.volume_{tf}` | Módulo 3.0 — VolumeAnalyzer | Volumen total de la barra cerrada |
+| **ASK** | `orderflow.footprint_live_total_buy_{tf}` | Módulo 3.1 — footprint.py | Volumen agresivo comprador acumulado en la barra |
+| **BID** | `orderflow.footprint_live_total_sell_{tf}` | Módulo 3.1 — footprint.py | Volumen agresivo vendedor acumulado en la barra |
+| **VPOC** | `general.vpoc_{tf}` *(canónico)* → fallback `orderflow.footprint_live_vpoc_{tf}` | Módulo 3.0 (4H/1D) / 3.1 (1H) | `VolumeProfileCalculator` no genera `vpoc_1h`, por eso 1H usa el VPOC live del footprint |
+| **Delta** | `orderflow.delta_{tf}` | Módulo 3.1 — delta.py | Delta de la barra cerrada (no parcial/current) |
+| **CVD** | `orderflow.cvd_{tf}` | Módulo 3.1 — cvd.py | CVD acumulado por horizonte (ver mapa en `manual/INDICATOR_MODULES_3X.md`) |
+| **OI Δ** | `oi.change_1h_pct` / `oi.change_4h_pct` / `oi.change_day_pct` | Slice `oi` (REST polling 60s) | Cambio porcentual de Open Interest; fuente separada de `indicators` |
+
+Los colores de columna se aplican con `TF_ROLE_COLORS` según el rol de cada TF:
+- `1H` → rol `'Intradía-L'`
+- `4H` → rol `'Contexto/IA'`
+- `1D` → rol `'Macro/IA'`
+
+---
+
+## Sección B — Contexto global (sin TF)
+
+Separador visual: `Contexto global / No depende de TF`
+
+| Fila | Registry keys | Módulo backend | Notas |
+|------|--------------|----------------|-------|
+| **Funding** | `general.funding_rate_current`, `general.funding_direction` | Módulo 3.0 | `long_pays` / `short_pays` / `Neutral`. Verde si ≥ 0, rojo si < 0 |
+| **OI Percentil** | `oi.percentile_24h`, `oi.percentile_week` | Slice `oi` | Percentil del OI actual vs ventana 24H y 7D |
+| **VWAP** | `general.vwap_session/weekly/monthly` + `_position` | Módulo 3.0 — VWAP calculator | Precio + posición (`ABOVE`/`BELOW`). Verde=above, rojo=below, amarillo=at |
+| **Volume Profile** | `general.vah_{1D/1W/1M}`, `general.vpoc_{1D/1W/1M}`, `general.val_{1D/1W/1M}` | Módulo 3.0 — VolumeProfileCalculator | 3 columnas: Diario / Semanal / Mensual. Cada una muestra VAH (verde), VPOC (amarillo), VAL (rojo) |
+| **OrderBook** | `depth.ob_depth_pressure`, `depth.ob_depth_ratio_2pct`, `depth.ob_depth_ratio_5pct`, `depth.ob_depth_ratio_10pct` | Módulo 3.2 | Badge de presión dominante (`BID_HEAVY`/`ASK_HEAVY`/`BALANCED`). Ratio > 1 verde (BID domina), < 1 rojo (ASK domina) |
+| **Top Traders L/S** | `general.net_long_pct`, `general.net_short_pct`, `general.net_ls_ratio` | Módulo 3.0 — TopTraderRatio | Barra proporcional verde/rojo + ratio numérico |
+| **Whale Percentiles** | `orderflow.aggressive_percentile_5m`, `orderflow.aggressive_percentile_1h` | Módulo 3.1 — aggressive.py | Dos tarjetas: ventana 5m y 1h. Cada una muestra percentil, dominante (BUY/SELL/NEUTRO) y régimen (EXTREMO/ALTO/SOBRE AVG/NORMAL/BAJO) con barra de porcentaje |
+
+---
+
+## Header — Badge de freshness
+
+| Estado | Condición |
+|--------|-----------|
+| `LIVE` | Conectado + heartbeat ≤ 60s + feed ≤ 90s |
+| `STALE FEED` | Conectado, heartbeat ok, pero `lastMarketDataAt` > 90s |
+| `HEARTBEAT STALE` | Conectado pero `lastHeartbeatAt` > 60s |
+| `DISCONNECTED` | WS desconectado |
+
+Muestra también: `HB <edad>` (tiempo desde último heartbeat) y `Feed <edad>` (tiempo desde último dato de mercado).
+
+---
+
+## Notas de implementación
+
+- `footprint_live_total_buy/sell_{tf}` se actualizan tick a tick (no en el ciclo de 2s del IndicatorScheduler); usan throttle interno en `footprint.py`.
+- `volume_{tf}` proviene del `VolumeAnalyzer` del Módulo 3.0, no del footprint. Esto asegura consistencia con `VOLUME ANALYSIS`.
+- `vpoc_1h` no existe en `VolumeProfileCalculator` (umbral mínimo de barras). El fallback a `footprint_live_vpoc_1h` es intencional.
+- El slice `oi` no pertenece a `indicators`; lo alimenta el REST polling de OI (cada 60s). Sus keys son planas (`oi.change_1h_pct`, no `indicators.oi.*`).
+- CVD en el grid usa la barra cerrada por TF, no `cvd_current`. Esto evita que 1H/4H/1D muestren el mismo valor parcial.

@@ -347,6 +347,8 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/SEMANTIC_CATALOG.md`](docs/SEMANTIC_CATALOG.md) | Catálogo semántico del LLM Generator |
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |
+| [`docs/ORDER_FLOW_SNAPSHOT.md`](docs/ORDER_FLOW_SNAPSHOT.md) | Panel ORDER FLOW SNAPSHOT: fuentes por fila, registry keys, flujo de datos, badge de freshness |
+| [`docs/SIGNAL_HISTORY.md`](docs/SIGNAL_HISTORY.md) | Panel HISTÓRICO DE SEÑALES: flujo, signalsCatalog (~170 detectores), signalsStore, componente removido SignalHistoryTable |
 | [`docs/ADR/`](docs/ADR/) | Architecture Decision Records (decisiones de arquitectura: footprint lifecycle, pipeline LLM v2 semantic, etc.) |
 
 ### Regla de oro
@@ -355,6 +357,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 - ¿Vas a tocar el **motor de señales**? → `manual/ENTRY_DESIGN.md` + `docs/SIGNAL_ENGINE.md`
 - ¿Vas a escribir/depurar un **YAML**? → `manual/MANUAL_YAML.md`
 - ¿Vas a tocar el **frontend**? → `docs/FRONTEND_STYLE_GUIDE.md` + `docs/DOM_FOOTPRINT.md`
+- ¿Vas a tocar **ORDER FLOW SNAPSHOT**? → `docs/ORDER_FLOW_SNAPSHOT.md`
 - ¿Vas a tocar el **LLM Generator**? → `manual/GENERATOR.md` + `docs/LLM_GENERATOR.md`
 
 ---
