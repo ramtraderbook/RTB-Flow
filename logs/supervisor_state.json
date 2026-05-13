@@ -1,10 +1,10 @@
 {
   "supervisor_pid": 106132,
   "started_at": "2026-05-13T15:02:07+00:00",
-  "backend_pid": null,
-  "frontend_pid": null,
+  "backend_pid": 45240,
+  "frontend_pid": 120824,
   "restart_count": 15,
-  "last_restart": "2026-05-12T22:59:40+00:00",
+  "last_restart": "2026-05-13T15:02:41+00:00",
   "restart_timestamps": [],
   "hot_path_degraded_count": 0,
   "cooldown_count": 0,
