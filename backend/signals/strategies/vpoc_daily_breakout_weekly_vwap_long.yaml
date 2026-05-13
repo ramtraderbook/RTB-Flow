@@ -85,10 +85,10 @@ optional_conditions:
       description: "Delta acumulado 15m positivo en ventana intradia"
 
     - module: "orderflow"
-      indicator: "aggressive_burst_direction"
+      indicator: "aggressive_burst_detected"
       operator: "=="
-      value: "BUY"
-      description: "Burst agresivo comprador acompana la ruptura"
+      value: true
+      description: "Burst de ordenes agresivas acompana la ruptura"
 
 exit_conditions:
   - module: "orderflow"

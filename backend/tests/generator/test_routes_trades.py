@@ -138,11 +138,82 @@ def _make_app(storage: Any) -> FastAPI:
     return app
 
 
+def _make_validation_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(router)
+    return app
+
+
 def _cleanup():
     set_generator_components(engine=None, storage=None, ws_manager=None)
 
 
 # ── Tests básicos ─────────────────────────────────────────────────────────────
+
+
+def test_validate_yaml_rejects_unknown_catalog_indicator():
+    """La validación manual debe fallar antes del run si el catálogo no conoce el indicador."""
+    yaml_content = """
+name: "bad_manual_strategy"
+direction: "LONG"
+required_conditions:
+  - module: "general"
+    indicator: "price_high_daily_breakout"
+    operator: "=="
+    value: true
+    description: "Breakout diario"
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "aggressive_burst_direction"
+      operator: "=="
+      value: "BUY"
+      description: "Indicador runtime no catalogado"
+exit_config:
+  stop_loss:
+    type: "fixed_pct"
+    value: 0.5
+"""
+
+    with TestClient(_make_validation_app()) as client:
+        r = client.post("/api/generator/validate-yaml", json={"yaml_content": yaml_content})
+
+    assert r.status_code == 400
+    assert "aggressive_burst_direction" in r.json()["detail"]
+
+
+def test_validate_yaml_accepts_cataloged_manual_strategy():
+    """La UI usa este endpoint para validar con las mismas reglas de /run-manual."""
+    yaml_content = """
+name: "valid_manual_strategy"
+direction: "LONG"
+required_conditions:
+  - module: "general"
+    indicator: "price_high_daily_breakout"
+    operator: "=="
+    value: true
+    description: "Breakout diario"
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "orderflow"
+      indicator: "aggressive_burst_detected"
+      operator: "=="
+      value: true
+      description: "Burst agresivo catalogado"
+exit_config:
+  stop_loss:
+    type: "fixed_pct"
+    value: 0.5
+"""
+
+    with TestClient(_make_validation_app()) as client:
+        r = client.post("/api/generator/validate-yaml", json={"yaml_content": yaml_content})
+
+    assert r.status_code == 200
+    assert r.json()["valid"] is True
+    assert r.json()["strategy_name"] == "valid_manual_strategy"
 
 
 @pytest.mark.asyncio

@@ -641,6 +641,24 @@ function validateYaml(content) {
   return errors
 }
 
+async function validateYamlForManualRun(content) {
+  const localErrors = validateYaml(content)
+  if (localErrors.length > 0) return localErrors
+
+  try {
+    const res = await fetch('/api/generator/validate-yaml', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ yaml_content: content }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) return [data.detail || `Error validando YAML (HTTP ${res.status})`]
+    return [data.message || 'OK — YAML valido para run manual']
+  } catch (err) {
+    return [`No se pudo validar YAML contra backend: ${err.message}`]
+  }
+}
+
 // ── Opciones ──────────────────────────────────────────────────────────────────
 
 const TF_OPTIONS = [
@@ -1408,10 +1426,12 @@ export default function ConfigPanel() {
     setCombinator({ modules: mods })
   }
 
-  const handleValidateYaml = () => {
-    const errors = validateYaml(config.manual_yaml)
-    setYamlErrors(errors)
-    if (errors.length === 0) setYamlErrors(['OK — estructura basica valida'])
+  const handleValidateYaml = async () => {
+    const effectiveYaml = overridesEnabled
+      ? patchYamlWithOverrides(config.manual_yaml, overrides)
+      : config.manual_yaml
+    const result = await validateYamlForManualRun(effectiveYaml)
+    setYamlErrors(result)
   }
 
   const handleRun = async () => {
@@ -1420,14 +1440,16 @@ export default function ConfigPanel() {
     if (activeTab === 'llm') {
       await startLLMRun()
     } else if (activeTab === 'manual') {
-      const errors = validateYaml(config.manual_yaml)
-      if (errors.length > 0) { setYamlErrors(errors); return }
       // Si los overrides están habilitados, parchamos el YAML antes de enviarlo.
       // No mutamos el textarea — el YAML enviado al backend es el parchado, no el visual.
       const effectiveYaml = overridesEnabled
         ? patchYamlWithOverrides(config.manual_yaml, overrides)
         : config.manual_yaml
       // Config manual: manda yaml_content + fechas + fees
+      const validation = await validateYamlForManualRun(effectiveYaml)
+      const hasValidationError = validation.some((msg) => !msg.startsWith('OK'))
+      setYamlErrors(validation)
+      if (hasValidationError) return
       const manualConfig = {
         yaml_content: effectiveYaml,
         combinator: { backtest_mode: c.backtest_mode },

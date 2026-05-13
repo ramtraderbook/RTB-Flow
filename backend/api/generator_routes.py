@@ -2,7 +2,7 @@
 Endpoints REST del Generador de Estrategias — RTB-Flow v1.0
 
 Prefijo: /api/generator
-11 endpoints: run, run-manual, stop, status, runs, runs/{id},
+12 endpoints: run, run-manual, validate-yaml, stop, status, runs, runs/{id},
               runs/{id}/strategies, strategies/{id}, strategies/{id}/yaml,
               strategies/{id}/save, catalog
 """
@@ -124,6 +124,10 @@ class RunManualBody(BaseModel):
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
+
+
+class ValidateYamlBody(BaseModel):
+    yaml_content: str
 
 
 class StopBody(BaseModel):
@@ -365,6 +369,17 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
     return yaml_dict
+
+
+@router.post("/validate-yaml")
+async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
+    """Valida un YAML manual con las mismas reglas que /run-manual."""
+    yaml_dict = _validate_manual_yaml_or_raise(body.yaml_content)
+    return {
+        "valid": True,
+        "strategy_name": yaml_dict.get("name"),
+        "message": "OK — YAML valido para run manual",
+    }
 
 
 # ── Background runners ────────────────────────────────────────────────────────
