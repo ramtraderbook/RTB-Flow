@@ -1,15 +1,14 @@
 name: "vpoc_daily_breakout_weekly_vwap_long"
-version: "3.1"
-description: "Long intradia de breakout confirmado sobre maximo diario, alineado con VWAP semanal y filtro de VPOC diario. Exige dominancia compradora en 15m para evitar entradas contra flujo." 
+version: "3.3"
+description: "Long intradia de breakout confirmado sobre maximo diario, alineado con VWAP semanal y VPOC diario. Exige impulso comprador inmediato en 5m, CVD, volumen y dominancia 15m para evitar rupturas sin continuacion." 
 direction: "LONG"
-enabled: false
+enabled: true
 primary_timeframe: "15m"
 cooldown_seconds: 300
 max_daily_trades: 10
 
 allowed_market_modes:
   - TRENDING_BULLISH
-  - TRANSITION
 
 required_conditions:
   - module: "general"
@@ -36,6 +35,12 @@ required_conditions:
     value: "ABOVE"
     description: "Contexto semanal alcista sobre VWAP"
 
+  - module: "general"
+    indicator: "price_high_daily_breakout_false"
+    operator: "=="
+    value: false
+    description: "No es false breakout del maximo diario"
+
   - module: "orderflow"
     indicator: "delta_dominance"
     timeframe: "15m"
@@ -43,35 +48,62 @@ required_conditions:
     value: "BUYERS"
     description: "Dominancia compradora confirmada en 15m"
 
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "15m"
+    operator: "=="
+    value: "RISING"
+    description: "CVD 15m acompanando la ruptura"
+
+  - module: "general"
+    indicator: "volume_15m_unusual"
+    operator: "=="
+    value: true
+    description: "Volumen 15m anomalo para validar breakout"
+
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: ">"
+    value: 100
+    description: "Impulso comprador inmediato en 5m mayor a 100 BTC"
+
 optional_conditions:
   min_required: 1
   conditions:
-    - module: "orderflow"
-      indicator: "cvd_direction"
-      timeframe: "15m"
-      operator: "=="
-      value: "RISING"
-      description: "CVD 15m acompanando la ruptura"
-
-    - module: "general"
-      indicator: "volume_15m_unusual"
-      operator: "=="
-      value: true
-      description: "Volumen 15m anomalo para validar breakout"
-
-    - module: "general"
-      indicator: "price_high_daily_breakout_false"
-      operator: "=="
-      value: false
-      description: "No es false breakout del maximo diario"
-
     - module: "general"
       indicator: "trades_15m_vol_divergence"
       operator: "=="
       value: "WHALE"
       description: "Participacion institucional con divergencia WHALE"
 
-exit_conditions: []
+    - module: "orderflow"
+      indicator: "delta_accum_24bars"
+      timeframe: "15m"
+      operator: ">"
+      value: 0
+      description: "Delta acumulado 15m positivo en ventana intradia"
+
+    - module: "orderflow"
+      indicator: "aggressive_burst_direction"
+      operator: "=="
+      value: "BUY"
+      description: "Burst agresivo comprador acompana la ruptura"
+
+exit_conditions:
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "Delta 5m negativo: momentum comprador perdido"
+
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "15m"
+    operator: "!="
+    value: "RISING"
+    description: "CVD 15m deja de acompanar la ruptura"
 
 stop_loss:
   type: "fixed_pct"
