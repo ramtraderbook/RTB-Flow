@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
+import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 const S = {
@@ -1414,6 +1415,8 @@ export default function ConfigPanel() {
   }
 
   const handleRun = async () => {
+    if (config.notification_sound_enabled) primeGeneratorDoneSound()
+
     if (activeTab === 'llm') {
       await startLLMRun()
     } else if (activeTab === 'manual') {
@@ -1477,6 +1480,54 @@ export default function ConfigPanel() {
             {t === 'auto' ? 'AUTO' : t === 'manual' ? 'MANUAL' : 'LLM'}
           </button>
         ))}
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          background: '#0f172a',
+          border: '1px solid #1f2937',
+          borderRadius: 6,
+          padding: '6px 8px',
+          marginBottom: 10,
+          cursor: 'pointer',
+        }}
+        title="Reproduce un aviso sonoro cuando termina un run AUTO, MANUAL o LLM."
+      >
+        <span style={{ color: config.notification_sound_enabled ? '#e5e7eb' : '#6b7280', fontSize: 11 }}>
+          SONIDO AL TERMINAR RUN
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            style={{
+              background: 'transparent',
+              border: '1px solid #374151',
+              borderRadius: 4,
+              color: '#9ca3af',
+              padding: '2px 8px',
+              fontFamily: 'monospace',
+              fontSize: 10,
+              cursor: 'pointer',
+            }}
+            onClick={() => {
+              primeGeneratorDoneSound()
+              playGeneratorDoneSound()
+            }}
+          >
+            PROBAR
+          </button>
+          <Toggle
+            value={!!config.notification_sound_enabled}
+            onChange={(v) => {
+              if (v) primeGeneratorDoneSound()
+              setConfig({ notification_sound_enabled: v })
+            }}
+          />
+        </div>
       </div>
 
       {/* ── Tab: AUTO ─────────────────────────────────────────────────── */}

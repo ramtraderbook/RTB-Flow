@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import useStore from '../../hooks/useStore'
 import { useGeneratorStore } from '../../hooks/useGenerator'
+import { playGeneratorDoneSound } from '../../utils/generatorSound'
 
 // ── Constantes de estado ──────────────────────────────────────────────────────
 
 const ACTIVE_STATES = new Set(['started', 'generating', 'backtesting'])
+const ALERT_STATES = new Set(['completed', 'failed', 'error'])
 
 const STATUS_COLOR = {
   started:     '#93c5fd',
@@ -13,6 +15,7 @@ const STATUS_COLOR = {
   paused:      '#fbbf24',
   completed:   '#4ade80',
   stopped:     '#fbbf24',
+  failed:      '#f87171',
   error:       '#f87171',
   idle:        '#6b7280',
 }
@@ -24,6 +27,7 @@ const STATUS_BG = {
   paused:      '#431407',
   completed:   '#052e16',
   stopped:     '#431407',
+  failed:      '#450a0a',
   error:       '#450a0a',
   idle:        '#1f2937',
 }
@@ -35,6 +39,7 @@ const STATUS_LABEL = {
   paused:      'PAUSADO',
   completed:   'COMPLETADO',
   stopped:     'DETENIDO',
+  failed:      'ERROR',
   error:       'ERROR',
   idle:        'IDLE',
 }
@@ -779,6 +784,7 @@ function ErrorBox({ msg }) {
 
 export default function ProgressPanel() {
   const { status, progress, runId, runType } = useGeneratorStore()
+  const notificationSoundEnabled = useGeneratorStore((s) => s.config.notification_sound_enabled)
   const wsProgress = useStore((s) => s.generatorProgress)
   const { syncProgress } = useGeneratorStore()
 
@@ -790,6 +796,8 @@ export default function ProgressPanel() {
   const [localElapsed, setLocalElapsed] = useState(0)
   const timerRef     = useRef(null)
   const lastRunIdRef = useRef(null)
+  const activeRunIdsRef = useRef(new Set())
+  const alertedRunIdsRef = useRef(new Set())
 
   useEffect(() => {
     const isActive = ACTIVE_STATES.has(status)
@@ -805,6 +813,22 @@ export default function ProgressPanel() {
     }
     return () => { if (timerRef.current) clearInterval(timerRef.current) }
   }, [status, runId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!runId) return
+
+    if (ACTIVE_STATES.has(status)) {
+      activeRunIdsRef.current.add(runId)
+      return
+    }
+
+    if (!ALERT_STATES.has(status)) return
+    if (!activeRunIdsRef.current.has(runId)) return
+    if (alertedRunIdsRef.current.has(runId)) return
+
+    alertedRunIdsRef.current.add(runId)
+    if (notificationSoundEnabled) playGeneratorDoneSound()
+  }, [status, runId, notificationSoundEnabled])
 
   const backendElapsed = progress?.elapsed_seconds || 0
   const elapsed = Math.round(backendElapsed > localElapsed ? backendElapsed : localElapsed)

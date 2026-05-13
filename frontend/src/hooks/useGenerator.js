@@ -16,6 +16,18 @@ import { useShallow } from 'zustand/react/shallow'
 
 const API = '/api/generator'
 const LS_KEY = 'rtbflow_active_llm_run_id'
+const NOTIFICATION_SOUND_LS_KEY = 'rtbflow_generator_notification_sound_enabled'
+
+function getDefaultNotificationSoundEnabled() {
+  try {
+    const stored = localStorage.getItem(NOTIFICATION_SOUND_LS_KEY)
+    if (stored === 'true') return true
+    if (stored === 'false') return false
+  } catch {
+    return true
+  }
+  return true
+}
 
 // ── Config por defecto ────────────────────────────────────────────────────────
 
@@ -45,10 +57,10 @@ export const DEFAULT_CONFIG = {
     max_pct: 10.0,
     fixed_usd_amount: 100.0,
   },
-  date_from: '2026-01-01',
-  date_to: '2026-03-10',
-  initial_capital: 500,
-  leverage: 5,
+  date_from: '2025-10-01',
+  date_to: '2026-04-10',
+  initial_capital: 1000,
+  leverage: 1,
   slippage_pct: 0.01,
   taker_fee: 0.00055,
   maker_fee: 0.00020,
@@ -59,6 +71,7 @@ export const DEFAULT_CONFIG = {
   max_consecutive_losses: 15,
   min_avg_trade_pnl: 0.0,
   max_stagnation_pct: 30.0,
+  notification_sound_enabled: getDefaultNotificationSoundEnabled(),
   seed: null,
   shuffle: true,
   llm: {
@@ -152,8 +165,16 @@ export const useGeneratorStore = create((set, get) => ({
 
   // ── Acciones UI ──────────────────────────────────────────────────────────
 
-  setConfig: (partial) =>
-    set((s) => ({ config: { ...s.config, ...partial } })),
+  setConfig: (partial) => {
+    if (Object.hasOwn(partial, 'notification_sound_enabled')) {
+      try {
+        localStorage.setItem(NOTIFICATION_SOUND_LS_KEY, String(!!partial.notification_sound_enabled))
+      } catch {
+        void 0
+      }
+    }
+    set((s) => ({ config: { ...s.config, ...partial } }))
+  },
 
   setCombinator: (partial) =>
     set((s) => ({
