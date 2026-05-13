@@ -50,11 +50,12 @@ const OVERSCAN = 10
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 
+const GRID_TEMPLATE = COLUMNS.map((c) => `${c.width}px`).join(' ')
+const MIN_WIDTH = COLUMNS.reduce((sum, c) => sum + c.width, 0)
+
 const S = {
   container: {
     position: 'relative',
-    overflowX: 'auto',
-    overflowY: 'hidden',
     width: '100%',
   },
   scrollBox: {
@@ -63,55 +64,55 @@ const S = {
     overflowX: 'auto',
     position: 'relative',
   },
-  table: {
-    width: '100%',
-    minWidth: 920,
-    borderCollapse: 'collapse',
+  inner: {
+    minWidth: MIN_WIDTH,
     fontFamily: 'monospace',
     fontSize: 11,
   },
-  thead: {
+  headerRow: {
+    display: 'grid',
+    gridTemplateColumns: GRID_TEMPLATE,
     position: 'sticky',
     top: 0,
     zIndex: 10,
     background: '#0f172a',
-  },
-  th: (active, sortable) => ({
-    padding: '5px 6px',
-    textAlign: 'left',
     borderBottom: '1px solid #1e293b',
+  },
+  th: (active, sortable, align) => ({
+    padding: '5px 6px',
+    textAlign: align,
     color: active ? '#93c5fd' : '#6b7280',
     fontWeight: active ? 'bold' : 'normal',
     cursor: sortable ? 'pointer' : 'default',
     userSelect: 'none',
     whiteSpace: 'nowrap',
     fontSize: 10,
-    background: '#0f172a',
   }),
   tBody: (totalH) => ({
-    display: 'block',
     height: totalH,
     position: 'relative',
   }),
-  row: (idx, isOdd) => ({
+  row: (isOdd, clickable) => ({
     position: 'absolute',
-    top: idx * ROW_H,
     left: 0,
-    width: '100%',
-    display: 'table',
-    tableLayout: 'fixed',
+    right: 0,
+    height: ROW_H,
+    display: 'grid',
+    gridTemplateColumns: GRID_TEMPLATE,
     background: isOdd ? '#0d1117' : 'transparent',
     borderBottom: '1px solid #1e293b22',
+    cursor: clickable ? 'pointer' : 'default',
   }),
   td: (align = 'left') => ({
     padding: '4px 6px',
     color: '#e5e7eb',
-    verticalAlign: 'middle',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: align === 'right' ? 'flex-end' : align === 'center' ? 'center' : 'flex-start',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: 11,
-    textAlign: align,
   }),
   emptyMsg: {
     padding: '32px 0',
@@ -127,7 +128,7 @@ const S = {
     fontFamily: 'monospace',
     fontSize: 11,
   },
-  chevron: (active, order) => ({
+  chevron: (active) => ({
     display: 'inline-block',
     marginLeft: 3,
     color: active ? '#93c5fd' : '#4b5563',
@@ -246,68 +247,65 @@ export default function VirtualizedTradesTable({
   return (
     <div style={S.container}>
       <div ref={parentRef} style={S.scrollBox}>
-        <table style={S.table}>
-          {/* thead sticky */}
-          <thead style={S.thead}>
-            <tr>
-              {COLUMNS.map((col) => {
-                const isActive = sort.field === col.key
-                return (
-                  <th
-                    key={col.key}
-                    style={{ ...S.th(isActive, col.sortable), width: col.width, textAlign: col.align }}
-                    onClick={col.sortable ? () => setSort(col.key) : undefined}
-                  >
-                    {col.label}
-                    {col.sortable && (
-                      <span style={S.chevron(isActive)}>
-                        {isActive ? (sort.order === 'asc' ? ' ▲' : ' ▼') : ' ⇅'}
-                      </span>
-                    )}
-                  </th>
-                )
-              })}
-            </tr>
-          </thead>
+        <div style={S.inner}>
+          {/* Header row (sticky) — single grid */}
+          <div style={S.headerRow}>
+            {COLUMNS.map((col) => {
+              const isActive = sort.field === col.key
+              return (
+                <div
+                  key={col.key}
+                  style={S.th(isActive, col.sortable, col.align)}
+                  onClick={col.sortable ? () => setSort(col.key) : undefined}
+                >
+                  {col.label}
+                  {col.sortable && (
+                    <span style={S.chevron(isActive)}>
+                      {isActive ? (sort.order === 'asc' ? ' ▲' : ' ▼') : ' ⇅'}
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
 
-          {/* tbody virtualizado como bloque absoluto */}
-          <tbody style={{ display: 'block', height: totalSize, position: 'relative' }}>
+          {/* Body — virtualized rows, same grid template as header */}
+          <div style={S.tBody(totalSize)}>
             {virtualItems.map((virtualRow) => {
               const trade = trades[virtualRow.index]
               if (!trade) return null
               return (
-                <tr
+                <div
                   key={trade.id ?? virtualRow.index}
                   style={{
-                    ...S.row(virtualRow.start / ROW_H, virtualRow.index % 2 === 1),
+                    ...S.row(virtualRow.index % 2 === 1, !!onSelectTrade),
                     top: virtualRow.start,
-                    cursor: onSelectTrade ? 'pointer' : 'default',
                   }}
                   onClick={onSelectTrade ? () => onSelectTrade(trade) : undefined}
                 >
                   {COLUMNS.map((col) => (
-                    <td key={col.key} style={{ ...S.td(col.align), width: col.width }}>
+                    <div key={col.key} style={S.td(col.align)}>
                       {renderCell(col, trade)}
-                    </td>
+                    </div>
                   ))}
-                </tr>
+                </div>
               )
             })}
-          </tbody>
-        </table>
-
-        {/* Sentinel para IntersectionObserver */}
-        {hasMore && (
-          <div ref={sentinelRef} style={S.loader}>
-            {loading ? 'Cargando más trades...' : ''}
           </div>
-        )}
 
-        {!hasMore && trades.length > 0 && (
-          <div style={S.loader}>
-            {formatNumber(trades.length, 0)} de {formatNumber(total, 0)} trades
-          </div>
-        )}
+          {/* Sentinel para IntersectionObserver */}
+          {hasMore && (
+            <div ref={sentinelRef} style={S.loader}>
+              {loading ? 'Cargando más trades...' : ''}
+            </div>
+          )}
+
+          {!hasMore && trades.length > 0 && (
+            <div style={S.loader}>
+              {formatNumber(trades.length, 0)} de {formatNumber(total, 0)} trades
+            </div>
+          )}
+        </div>
       </div>
     </div>
   )
