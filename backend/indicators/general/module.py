@@ -582,25 +582,6 @@ class GeneralModule(BaseIndicatorModule):
         if total_vol <= 0:
             total_vol = float(data.get("volume", 0) or 0)
 
-        # En backtest vectorizado no se llama process_trade(), por lo que los
-        # Volume Profile trade-based (4h/1D/1W) quedaban vacíos y `vah_1D_*`
-        # nunca se publicaba. Alimentamos VP una sola vez por barra base 5m con
-        # un trade sintético para mantener paridad mínima sin romper el hot path.
-        if self._backtest_mode and timeframe == "5m" and total_vol > 0:
-            close = data.get("close")
-            ts = data.get("timestamp") or period_start
-            if close is not None and close > 0:
-                vp_result = self.volume_profile.update_trade({
-                    "timestamp": int(ts),
-                    "price": float(close),
-                    "quantity": total_vol,
-                    "is_buyer_maker": float(data.get("sell_volume", 0) or 0) >= float(data.get("buy_volume", 0) or 0),
-                })
-                if self._db:
-                    self._schedule_vp_persist(vp_result)
-                for name, value in self.volume_profile.get_indicators().items():
-                    self._set(name, value)
-
         vol_indicators = {}
         vol_percentile = None
         if need_volume or need_trade_activity:
