@@ -1,0 +1,192 @@
+"""Gate de disponibilidad de indicadores para el backtester vectorizado.
+
+El backtester NUNCA llama process_trade() — solo on_period_close().
+Los indicadores que dependen del camino trade-by-trade llegan None en backtest
+y producen 0 trades silenciosos. Este módulo detecta ese caso y aborta con
+un error accionable ANTES de iniciar el replay.
+
+Uso:
+    from backend.backtest.indicator_availability import check_indicators_available
+    bad = check_indicators_available(signal_engine.get_referenced_indicators_by_module())
+    if bad:
+        raise BacktestInvalidStrategyError(...)
+"""
+from __future__ import annotations
+
+
+# ─── Familias trade-only (sin proceso trade-by-trade → nunca se computan) ─────
+#
+# Por qué cada familia es trade-only:
+#
+# MÓDULO GENERAL — Volume Profile (vpoc/vah/val 4h/1D/1W)
+#   VolumeProfileCalculator.TIMEFRAMES_VP marca 4h, 1D, 1W con source="trade".
+#   Los datos solo llegan vía update_trade() → nunca llamado en backtest.
+#   En backtest, initialize_for_backtest() es un stub vacío (sin REST, sin seed).
+#   Resultado: vpoc_*/vah_*/val_* de esos TFs y sus derivados (_position, _tap)
+#   quedan None/0 para siempre.
+#
+# MÓDULO GENERAL — Naked VPOCs tap/daily/weekly
+#   naked_vpocs_daily / naked_vpocs_weekly dependen del Volume Profile trade-based.
+#   naked_vpoc_daily_tap / naked_vpoc_weekly_tap idem.
+#   naked_vpoc_nearest también (requiere datos VP de 1D/1W vivos).
+#   OJO: naked_vpoc_count_* y naked_vpoc_nearest_above/below_* SÍ funcionan
+#   (se computan por period_close desde klines históricos). No los marcamos.
+#
+# MÓDULO GENERAL — VWAP semanal/mensual
+#   VWAPMultiperiodCalculator.initialize() hace fetch REST de 720 klines 1h.
+#   GeneralModule.initialize_for_backtest() es stub vacío: no llama initialize().
+#   Sin seed REST, vwap_weekly y vwap_monthly quedan None todo el backtest.
+#   OJO: vwap_session, vwap_5m/15m/1h/4h/1D SÍ funcionan (period_close). No los marcamos.
+#
+# MÓDULO ORDERFLOW — sweep_detected, aggressive_burst_detected
+#   Seteados explícitamente a None en OrderFlowModule.initialize_for_backtest()
+#   porque requieren el stream aggTrade tick-by-tick de SweepDetector y
+#   AggressiveOrderTracker. Ver module.py líneas ~120.
+#
+# MÓDULO ORDERFLOW — absorption_buy_cluster_* / absorption_sell_cluster_*
+#   Los clusters de absorción son eventos que ocurren dentro del trade tick-by-tick.
+#   Seteados a None en initialize_for_backtest() para todos los TFs.
+#   OJO: absorption_active_* y absorption_ratio_* SÍ funcionan (period_close los calcula
+#   desde precomputed_buy/sell inyectados por el backtester vectorizado). No los marcamos.
+#
+# MÓDULO ORDERFLOW — liq_* (todas las familias de liquidaciones)
+#   process_liquidation() solo se llama desde el stream forceOrder en live.
+#   En backtest ese stream no existe. Todos los liq_* están seteados a None
+#   en initialize_for_backtest(). Ver module.py líneas ~125-160.
+
+# Prefijos exactos de keys trade-only (sin TF, se matchean con startswith)
+# Cada entrada tiene un comentario indicando el módulo fuente.
+
+_GENERAL_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
+    # Volume Profile 4h — source="trade" en VolumeProfileCalculator
+    "vpoc_4h",
+    "vah_4h",
+    "val_4h",
+    # Volume Profile 1D — source="trade"
+    "vpoc_1D",
+    "vah_1D",
+    "val_1D",
+    # Volume Profile 1W — source="trade"
+    "vpoc_1W",
+    "vah_1W",
+    "val_1W",
+    # Naked VPOCs basados en Volume Profile trade-based de 1D/1W
+    "naked_vpocs_daily",
+    "naked_vpocs_weekly",
+    "naked_vpoc_daily_tap",
+    "naked_vpoc_weekly_tap",
+    "naked_vpoc_nearest",
+    # VWAP multiperiod — sin seed REST en backtest (initialize_for_backtest es stub)
+    "vwap_weekly",
+    "vwap_monthly",
+})
+
+_ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
+    # Seteados explícitamente a None en initialize_for_backtest()
+    "sweep_detected",
+    "aggressive_burst_detected",
+    # Clusters de absorción (eventos tick-by-tick)
+    "absorption_buy_cluster_",
+    "absorption_sell_cluster_",
+    # Todas las familias de liquidaciones (sin stream forceOrder en backtest)
+    "liq_",
+})
+
+# Indicadores de false-positive conocidos — NO son trade-only aunque
+# compartan substring con prefijos de arriba:
+#   - footprint_vah_* / footprint_vpoc_* / footprint_val_*   → period_close
+#   - naked_vpoc_count_*                                      → period_close
+#   - naked_vpoc_nearest_above_* / naked_vpoc_nearest_below_* → period_close
+#   - absorption_active_* / absorption_ratio_*                → period_close
+#   - vwap_session, vwap_5m, vwap_15m, vwap_1h, vwap_4h, vwap_1D → period_close
+#
+# El matching más restrictivo (ver _is_general_trade_only / _is_orderflow_trade_only)
+# evita que estos caigan en el gate.
+
+_GENERAL_SAFELIST_PREFIXES: frozenset[str] = frozenset({
+    # footprint_* nunca son trade-only en el contexto de este gate
+    "footprint_vah",
+    "footprint_vpoc",
+    "footprint_val",
+    # naked_vpoc_count y nearest_above/below sí funcionan
+    "naked_vpoc_count",
+    "naked_vpoc_nearest_above",
+    "naked_vpoc_nearest_below",
+    # vwap con TF corto (session, 5m, 15m, 1h, 4h, 1D) — period_close
+    "vwap_session",
+    "vwap_5m",
+    "vwap_15m",
+    "vwap_1h",
+    "vwap_4h",
+    "vwap_1D",
+    # vwap_weekly_position y vwap_monthly_position son derivados de vwap_weekly/monthly
+    # y por tanto también trade-only — no los ponemos en la safelist.
+})
+
+_ORDERFLOW_SAFELIST_PREFIXES: frozenset[str] = frozenset({
+    # absorption_active y absorption_ratio funcionan vía period_close
+    "absorption_active",
+    "absorption_ratio",
+})
+
+
+def _is_general_trade_only(key: str) -> bool:
+    """True si key es un indicador general no computable en backtest vectorizado."""
+    # Safelist primero: si está en ella, no es trade-only
+    for safe in _GENERAL_SAFELIST_PREFIXES:
+        if key.startswith(safe):
+            return False
+    # Luego verificar contra prefijos trade-only
+    for prefix in _GENERAL_TRADE_ONLY_PREFIXES:
+        if key.startswith(prefix):
+            return True
+    return False
+
+
+def _is_orderflow_trade_only(key: str) -> bool:
+    """True si key es un indicador orderflow no computable en backtest vectorizado."""
+    # Safelist primero
+    for safe in _ORDERFLOW_SAFELIST_PREFIXES:
+        if key.startswith(safe):
+            return False
+    # Luego verificar contra prefijos trade-only
+    for prefix in _ORDERFLOW_TRADE_ONLY_PREFIXES:
+        if key.startswith(prefix):
+            return True
+    return False
+
+
+def is_trade_only(module: str, indicator_key: str) -> bool:
+    """Retorna True si indicator_key del módulo module no es computable en backtest vectorizado.
+
+    Args:
+        module: "general" | "orderflow" | cualquier otro (siempre False para otros módulos).
+        indicator_key: clave normalizada del registro (ej: "vah_1D_position", "liq_cascade_active").
+
+    Returns:
+        True si el indicador requiere process_trade() y no puede computarse en backtest.
+    """
+    if module == "general":
+        return _is_general_trade_only(indicator_key)
+    if module == "orderflow":
+        return _is_orderflow_trade_only(indicator_key)
+    return False
+
+
+def check_indicators_available(refs: dict[str, set[str]]) -> list[str]:
+    """Verifica que todos los indicadores referenciados sean computables en backtest vectorizado.
+
+    Args:
+        refs: dict retornado por SignalEngine.get_referenced_indicators_by_module().
+              Formato: {"general": {"vah_1D_position", "ohlcv_close", ...}, "orderflow": {...}}.
+
+    Returns:
+        Lista ordenada de strings "modulo.indicador" con los indicadores no computables.
+        Lista vacía significa que todo está OK y el backtest puede proceder.
+    """
+    offenders: list[str] = []
+    for module, keys in refs.items():
+        for key in keys:
+            if is_trade_only(module, key):
+                offenders.append(f"{module}.{key}")
+    return sorted(offenders)

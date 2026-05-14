@@ -18,6 +18,8 @@ from backend.backtest.simulator import TradeSimulator, SimulatedTrade
 from backend.backtest.metrics import BacktestMetrics
 from backend.backtest.report import ReportGenerator
 from backend.backtest.data_loader import DataLoader
+from backend.backtest.indicator_availability import check_indicators_available
+from backend.signals.models import BacktestInvalidStrategyError
 
 if TYPE_CHECKING:
     from backend.storage.database import Database
@@ -136,10 +138,24 @@ class BacktestReplay:
         if config.force_enabled:
             for s in signal_engine.strategies.values():
                 s.enabled = True
+
+        # Gate estricto: abortar si alguna estrategia referencia indicadores
+        # que requieren process_trade() (nunca llamado en el backtester vectorizado).
+        refs = signal_engine.get_referenced_indicators_by_module()
+        unavailable = check_indicators_available(refs)
+        if unavailable:
+            offender_list = "\n".join(f"  - {k}" for k in unavailable)
+            raise BacktestInvalidStrategyError(
+                "La estrategia referencia indicadores no computables en el backtester vectorizado\n"
+                "(requieren procesamiento trade-by-trade que ningún modo de backtest realiza):\n"
+                f"{offender_list}\n"
+                "Quitá esas condiciones de la estrategia o validala de otra forma."
+            )
+
         if config.mode == "fast":
             general_mod = registry.get_module("general")
             orderflow_mod = registry.get_module("orderflow")
-            refs = signal_engine.get_referenced_indicators_by_module()
+            # refs ya calculado arriba — reutilizar
             if general_mod is not None and hasattr(general_mod, "configure_fast_backtest"):
                 general_mod.configure_fast_backtest(refs.get("general", set()))
             if orderflow_mod is not None and hasattr(orderflow_mod, "configure_fast_backtest"):

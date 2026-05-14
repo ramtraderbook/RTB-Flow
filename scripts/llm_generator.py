@@ -1239,6 +1239,39 @@ async def cmd_submit(args: argparse.Namespace) -> int:
         await db.close()
         return 1
 
+    # 6c. Gate de indicadores trade-only: verificar que ningún indicador referenciado
+    #     requiera process_trade() tick-by-tick (no disponible en ningún modo de backtest).
+    indicator_refs: dict[str, set[str]] = {}
+
+    def _collect_refs(conditions: list[dict]) -> None:
+        for cond in conditions:
+            mod = cond.get("module", "")
+            ind = cond.get("indicator", "")
+            tf = cond.get("timeframe")
+            if not mod or not ind:
+                continue
+            key = ind.split(".", 1)[0]
+            if tf and not key.endswith(f"_{tf}"):
+                key = f"{key}_{tf}"
+            indicator_refs.setdefault(mod, set()).add(key)
+
+    req = yaml_data.get("required_conditions") or yaml_data.get("entry_conditions", [])
+    _collect_refs(req)
+    opt_block = yaml_data.get("optional_conditions")
+    if isinstance(opt_block, dict):
+        _collect_refs(opt_block.get("conditions", []))
+    _collect_refs(yaml_data.get("exit_conditions") or [])
+
+    from backend.backtest.indicator_availability import check_indicators_available
+    trade_only_errors = check_indicators_available(indicator_refs)
+    if trade_only_errors:
+        _err("YAML rechazado — indicadores no computables en el backtester vectorizado:")
+        _err("(requieren procesamiento trade-by-trade que ningún modo de backtest realiza)")
+        for k in trade_only_errors:
+            _err(f"  • {k}")
+        await db.close()
+        return 1
+
     # 7. Validación de catálogo / disponibilidad de indicadores — FATAL
     if not args.skip_catalog_check:
         # Usar catalog_snapshot si está disponible (garantiza reproducibilidad)

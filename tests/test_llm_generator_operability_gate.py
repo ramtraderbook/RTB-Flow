@@ -8,6 +8,8 @@ Cubre:
   5. Estrategia con módulo 'depth' en optional_conditions + modo 'fast'    → rechazada
   6. Estrategia con módulo 'depth' en exit_conditions + modo 'fast'        → rechazada
   7. Módulo desconocido → pasa (no bloqueamos; el catálogo lo valida)
+  8. Gate de indicadores trade-only: vah_1D_position rechazada (ningún modo)
+  9. Gate de indicadores trade-only: estrategia válida pasa
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.join(_ROOT, "scripts"))
 
 from llm_generator import _validate_module_operability  # noqa: E402
+from backend.backtest.indicator_availability import check_indicators_available  # noqa: E402
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -166,3 +169,103 @@ class TestYamlVacio:
         }
         errors = _validate_module_operability(yaml_data, "fast")
         assert errors == []
+
+
+# ── Gate de indicadores trade-only (nivel indicador, mode-independent) ────────
+
+
+def _build_indicator_refs(yaml_data: dict) -> dict[str, set[str]]:
+    """Replica la lógica de _collect_refs de cmd_submit para construir el dict de refs."""
+    refs: dict[str, set[str]] = {}
+
+    def _collect(conditions: list[dict]) -> None:
+        for cond in conditions:
+            mod = cond.get("module", "")
+            ind = cond.get("indicator", "")
+            tf = cond.get("timeframe")
+            if not mod or not ind:
+                continue
+            key = ind.split(".", 1)[0]
+            if tf and not key.endswith(f"_{tf}"):
+                key = f"{key}_{tf}"
+            refs.setdefault(mod, set()).add(key)
+
+    req = yaml_data.get("required_conditions") or yaml_data.get("entry_conditions", [])
+    _collect(req)
+    opt_block = yaml_data.get("optional_conditions")
+    if isinstance(opt_block, dict):
+        _collect(opt_block.get("conditions", []))
+    _collect(yaml_data.get("exit_conditions") or [])
+    return refs
+
+
+class TestGateIndicadoresTradeOnly:
+    """Indicadores que requieren process_trade() → rechazados en cualquier modo."""
+
+    def test_vah_1D_position_es_rechazado(self) -> None:
+        """vah_1D_position es trade-only — rechazado siempre."""
+        yaml_data = {
+            "required_conditions": [
+                {"module": "general", "indicator": "vah_1D_position", "operator": ">", "value": 0},
+            ],
+        }
+        refs = _build_indicator_refs(yaml_data)
+        errors = check_indicators_available(refs)
+        assert len(errors) > 0
+        assert "general.vah_1D_position" in errors
+
+    def test_sweep_detected_es_rechazado(self) -> None:
+        yaml_data = {
+            "required_conditions": [
+                {"module": "orderflow", "indicator": "sweep_detected", "operator": "==", "value": True},
+            ],
+        }
+        refs = _build_indicator_refs(yaml_data)
+        errors = check_indicators_available(refs)
+        assert "orderflow.sweep_detected" in errors
+
+    def test_liq_cascade_active_es_rechazado(self) -> None:
+        yaml_data = {
+            "optional_conditions": {
+                "min_required": 1,
+                "conditions": [
+                    {"module": "orderflow", "indicator": "liq_cascade_active", "operator": "==", "value": True},
+                ],
+            },
+        }
+        refs = _build_indicator_refs(yaml_data)
+        errors = check_indicators_available(refs)
+        assert "orderflow.liq_cascade_active" in errors
+
+    def test_estrategia_solo_indicadores_validos_pasa(self) -> None:
+        """Estrategia con indicadores computables en backtest → pasa el gate."""
+        yaml_data = {
+            "required_conditions": [
+                {"module": "general", "indicator": "ohlcv_close", "operator": ">", "value": 90000},
+                {"module": "general", "indicator": "vwap_session", "operator": "<", "value": 95000},
+                {"module": "orderflow", "indicator": "delta", "timeframe": "5m", "operator": ">", "value": 0},
+            ],
+            "optional_conditions": {
+                "min_required": 1,
+                "conditions": [
+                    {"module": "orderflow", "indicator": "cvd", "timeframe": "15m", "operator": ">", "value": 0},
+                    {"module": "orderflow", "indicator": "absorption_active", "timeframe": "4h", "operator": "==", "value": True},
+                    {"module": "general", "indicator": "naked_vpoc_count", "timeframe": "4h", "operator": ">", "value": 2},
+                ],
+            },
+        }
+        refs = _build_indicator_refs(yaml_data)
+        errors = check_indicators_available(refs)
+        assert errors == [], f"No debería haber errores, pero hubo: {errors}"
+
+    def test_footprint_vah_no_es_falso_positivo(self) -> None:
+        """footprint_vah_* comparte 'vah' pero SÍ funciona en backtest — no debe ser rechazado."""
+        yaml_data = {
+            "required_conditions": [
+                {"module": "orderflow", "indicator": "footprint_vah", "timeframe": "4h",
+                 "operator": ">", "value": 0},
+            ],
+        }
+        refs = _build_indicator_refs(yaml_data)
+        errors = check_indicators_available(refs)
+        assert errors == [], f"footprint_vah_4h no debería ser rechazado: {errors}"
