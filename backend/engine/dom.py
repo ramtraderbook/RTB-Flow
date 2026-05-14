@@ -47,14 +47,43 @@ class DOMProcessor:
         self._sells: dict[int, float] = defaultdict(float)  # bucket → qty sold
         self._footprint_start: float = time.time()
 
+        # Validación de secuencia (protocolo Binance Futures @depth@100ms).
+        # _last_update_id = `u` del último diff aplicado con éxito.
+        # _book_valid = False ante gap detectado o REST init pendiente.
+        # _initialized = True tras initialize_book() (libro listo para diffs).
+        self._last_update_id: int | None = None
+        self._book_valid: bool = False
+        self._initialized: bool = False
+
     def update_price(self, price: float) -> None:
         self._current_price = price
 
     def initialize_book(self, bids: list[list[float]], asks: list[list[float]]) -> None:
-        """Inicializa el libro completo desde un snapshot REST."""
+        """Inicializa el libro completo desde un snapshot REST.
+
+        Resetea el tracking de secuencia: el próximo diff WS toma su `u` como
+        nuevo baseline (alineación pragmática — no buffer de eventos previo
+        al snapshot, ver TODO en la cabecera del módulo).
+        """
         self._bids = {p: q for p, q in bids if q > 0}
         self._asks = {p: q for p, q in asks if q > 0}
-        logger.info("Libro DOM inicializado: %d bids, %d asks", len(self._bids), len(self._asks))
+        self._last_update_id = None
+        self._book_valid = True
+        self._initialized = True
+        logger.info(
+            "Libro DOM inicializado: %d bids, %d asks (esperando primer diff WS para fijar baseline)",
+            len(self._bids), len(self._asks),
+        )
+
+    def is_book_valid(self) -> bool:
+        """True si el libro está inicializado y la cadena de diffs no tiene gap."""
+        return self._initialized and self._book_valid
+
+    def invalidate_book(self, reason: str) -> None:
+        """Marca el libro como inválido (no aplicar más diffs hasta REST resync)."""
+        if self._book_valid:
+            logger.warning("DOM book INVALIDATED: %s", reason)
+        self._book_valid = False
 
     def apply_diff(self, bids: list[list[float]], asks: list[list[float]]) -> None:
         """Aplica diffs del stream @depth@100ms (qty=0 significa eliminar nivel)."""
@@ -69,14 +98,43 @@ class DOMProcessor:
             else:
                 self._asks[price] = qty
 
-    def apply_depth_update(self, depth_data: dict[str, Any]) -> None:
-        """Aplica un update depth sin construir la vista agrupada.
+    def apply_depth_update(self, depth_data: dict[str, Any]) -> bool:
+        """Aplica un update depth con validación de secuencia Binance.
 
-        Mantiene el libro crudo siempre al día y pospone el cálculo caro de
-        buckets/footprint hasta que realmente haya que exponer el snapshot.
+        Protocolo Futures @depth@100ms: cada evento trae `U` (primer update id),
+        `u` (último) y `pu` (último `u` del evento anterior). Para una cadena
+        continua debe cumplirse `event.pu == prev_event.u`.
+
+        Returns:
+            True si se aplicó. False si el libro no está inicializado o se
+            detectó gap (en ese caso NO se aplica el diff para no corromper más
+            el libro y se marca `_book_valid = False`).
         """
+        if not self._initialized:
+            # Snapshot REST aún no inicializó el libro — descartar diff.
+            return False
+
+        first_u = int(depth_data.get("first_update_id", 0) or 0)
+        final_u = int(depth_data.get("final_update_id", 0) or 0)
+        prev_u  = int(depth_data.get("prev_final_update_id", -1) or -1)
+
+        if self._last_update_id is None:
+            # Primer diff post-init: tomar `u` como baseline (alineación pragmática).
+            self._last_update_id = final_u
+            self._book_valid = True
+        else:
+            # Continuidad de cadena: pu debe igualar al último u aplicado.
+            if prev_u != self._last_update_id:
+                self.invalidate_book(
+                    f"gap secuencia: pu={prev_u} != last_u={self._last_update_id} "
+                    f"(U={first_u}, u={final_u})"
+                )
+                return False
+            self._last_update_id = final_u
+
         self.apply_diff(depth_data.get("bids", []), depth_data.get("asks", []))
         self._last_depth_timestamp = float(depth_data.get("timestamp", 0) or 0.0)
+        return True
 
     def get_book_snapshot(self) -> dict:
         """Devuelve una vista ligera del libro crudo para cálculos internos."""

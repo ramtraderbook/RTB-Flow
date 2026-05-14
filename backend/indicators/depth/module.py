@@ -34,6 +34,7 @@ class DepthModule(BaseIndicatorModule):
         self._alert_callback: Callable | None = None
         self._passive_levels_callback: Callable | None = None
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
+        self._signal_engine: Any | None = None  # Inyectado via set_signal_engine()
         self._current_price: float = 0.0
         self._last_indicator_update: float = 0.0
         self._indicator_throttle: float = 0.5  # segundos
@@ -81,6 +82,19 @@ class DepthModule(BaseIndicatorModule):
         self._m32_cycles: int = 0
         self._M32_LOG_INTERVAL = 60  # log every ~60 throttled publishes
 
+        # ── [MODULE32-DETECT] timing de la cadena _on_book_changes ─────────
+        # _publish_indicators (MODULE32-TIMING) solo mide leer get_indicators().
+        # El costo real está en los detectores de _on_book_changes — esto lo
+        # mide por detector para identificar cuál domina el ciclo del scheduler.
+        _DETECT_STEPS_32 = [
+            "dom", "ob_depth", "heatmap", "pulling", "stacking", "walls",
+            "layering", "pay_movement", "absorption_passive", "exhaustion",
+            "walls_get_current", "ltht", "spoofing", "flipping", "passive_levels",
+        ]
+        self._m32_detect_sum_ms: dict[str, float] = {k: 0.0 for k in _DETECT_STEPS_32}
+        self._m32_detect_calls: int = 0
+        self._M32_DETECT_LOG_INTERVAL = 120  # log cada ~120 invocaciones (~4min)
+
     def get_metadata(self) -> dict[str, dict]:
         return {
             "dom_levels": {"type": "list", "description": "Niveles DOM agrupados por $100"},
@@ -110,6 +124,10 @@ class DepthModule(BaseIndicatorModule):
     def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Registra el loop principal para emitir alertas desde threads."""
         self._runtime_loop = loop
+
+    def set_signal_engine(self, signal_engine: Any) -> None:
+        """Inyecta SignalEngine para emitir touch_source de ob_depth (REST cada 30s)."""
+        self._signal_engine = signal_engine
 
     def set_wall_persistence(self, analyzer: WallPersistenceAnalyzer) -> None:
         """Inyecta el WallPersistenceAnalyzer y arranca su tarea periódica."""
@@ -167,25 +185,60 @@ class DepthModule(BaseIndicatorModule):
 
     def _on_book_changes(self, changes, bids: dict, asks: dict) -> None:
         """Listener del BookTracker — dispara cadena de detección."""
+        _ms = 1000.0
+        _d = self._m32_detect_sum_ms
+
+        _t = time.perf_counter()
         mid_price = self.dom.update(bids, asks)
+        _t0 = time.perf_counter(); _d["dom"] += (_t0 - _t) * _ms
         self.ob_depth.update(bids, asks, mid_price)
+        _t1 = time.perf_counter(); _d["ob_depth"] += (_t1 - _t0) * _ms
         self.heatmap.update(bids, asks)
+        _t2 = time.perf_counter(); _d["heatmap"] += (_t2 - _t1) * _ms
         self.pulling.on_book_changes(changes, bids, asks)
+        _t3 = time.perf_counter(); _d["pulling"] += (_t3 - _t2) * _ms
         self.stacking.on_book_changes(changes, bids, asks)
+        _t4 = time.perf_counter(); _d["stacking"] += (_t4 - _t3) * _ms
         self.walls.on_book_changes(changes, bids, asks)
+        _t5 = time.perf_counter(); _d["walls"] += (_t5 - _t4) * _ms
         self.layering.on_book_changes(changes, bids, asks)
+        _t6 = time.perf_counter(); _d["layering"] += (_t6 - _t5) * _ms
         self.pay_movement.on_book_changes(changes, bids, asks)
+        _t7 = time.perf_counter(); _d["pay_movement"] += (_t7 - _t6) * _ms
         self.absorption_passive.on_book_changes(changes, bids, asks)
+        _t8 = time.perf_counter(); _d["absorption_passive"] += (_t8 - _t7) * _ms
         self.exhaustion.update(bids, asks, mid_price)
+        _t9 = time.perf_counter(); _d["exhaustion"] += (_t9 - _t8) * _ms
 
         # Dependientes de walls
         wall_bids, wall_asks = self.walls.get_current_walls()
+        _t10 = time.perf_counter(); _d["walls_get_current"] += (_t10 - _t9) * _ms
         self.ltht.update(wall_bids, wall_asks, changes)
+        _t11 = time.perf_counter(); _d["ltht"] += (_t11 - _t10) * _ms
         self.spoofing.update(wall_bids, wall_asks, mid_price, changes)
+        _t12 = time.perf_counter(); _d["spoofing"] += (_t12 - _t11) * _ms
         self.flipping.update(wall_bids, wall_asks, mid_price)
+        _t13 = time.perf_counter(); _d["flipping"] += (_t13 - _t12) * _ms
 
         # Tracker de niveles pasivos — sigue mismo patrón que WallDetector
         self.passive_levels.on_book_changes(changes, bids, asks)
+        _t14 = time.perf_counter(); _d["passive_levels"] += (_t14 - _t13) * _ms
+
+        # ── [MODULE32-DETECT] log top-5 detectores cada N invocaciones ─────
+        self._m32_detect_calls += 1
+        if self._m32_detect_calls >= self._M32_DETECT_LOG_INTERVAL:
+            n = self._m32_detect_calls
+            top = sorted(_d.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            total = sum(_d.values())
+            self.logger.info(
+                "[MODULE32-DETECT] calls=%d | top5=[%s] | total_avg=%.2fms",
+                n,
+                ", ".join(f"{k}:{v / n:.2f}ms" for k, v in top),
+                total / n,
+            )
+            for k in _d:
+                _d[k] = 0.0
+            self._m32_detect_calls = 0
 
         # Emitir indicadores cada 500ms
         now = time.monotonic()
@@ -458,6 +511,11 @@ class DepthModule(BaseIndicatorModule):
                     await self.ob_depth.update_rest_depth(self.rest_client)
                 except Exception:
                     pass
+                else:
+                    # Freshness: sin este touch, condiciones `ob_depth_*` quedan
+                    # stale permanentes y fallan silenciosamente en estrategias.
+                    if self._signal_engine is not None:
+                        self._signal_engine.touch_source("ob_depth", time.time() * 1000)
 
     def get_all_values(self) -> dict:
         """Retorna todos los indicadores del módulo."""

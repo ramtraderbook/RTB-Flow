@@ -113,6 +113,14 @@ class AppState:
         self.price_timestamp: int = 0
         self.last_aggtrade_ts_ms: int | None = None
 
+        # Resync emergente del libro DOM ante gap de secuencia Binance.
+        # _dom_resync_event lo dispara el handler de depth; _periodic_depth_rest_fetch
+        # lo escucha. Rate-limit: máximo 1 resync emergente cada 5s para evitar
+        # storm de REST calls si la cadena se rompe repetidamente.
+        self._dom_resync_event: asyncio.Event = asyncio.Event()
+        self._last_emergency_resync_ts: float = 0.0
+        self._dom_emergency_resync_min_interval_s: float = 5.0
+
         # Throttle del DOM (enviar al frontend cada 500ms)
         self._last_dom_broadcast: float = 0.0
         # Throttle del procesamiento depth pesado del módulo 3.2
@@ -371,7 +379,19 @@ class AppState:
             if event_type == "depth":
                 depth = payload
                 with self._telemetry_span("runtime.critical_event.depth.dom.apply_depth_update"):
-                    self.dom_processor.apply_depth_update(depth)
+                    applied = self.dom_processor.apply_depth_update(depth)
+
+                if not applied:
+                    # Libro inválido (gap de secuencia o init pendiente). NO
+                    # tocar freshness, NO empujar al scheduler, NO broadcast.
+                    # Disparar resync emergente con rate-limit.
+                    if not self.dom_processor.is_book_valid():
+                        now_mono = time.monotonic()
+                        if now_mono - self._last_emergency_resync_ts >= self._dom_emergency_resync_min_interval_s:
+                            self._last_emergency_resync_ts = now_mono
+                            self._dom_resync_event.set()
+                            logger.warning("DOM gap detectado -> resync REST emergente disparado")
+                    return
 
                 if self.signal_engine:
                     self.signal_engine.touch_source("depth", depth["timestamp"])
@@ -724,13 +744,25 @@ async def _periodic_db_flush() -> None:
 
 
 async def _periodic_depth_rest_fetch() -> None:
-    """Re-sincroniza el libro local con REST cada 60 segundos para evitar drift.
+    """Re-sincroniza el libro local con REST.
 
-    El libro se mantiene principalmente via diffs del stream @depth@100ms.
-    El REST actúa como corrección periódica.
+    Dos disparadores:
+    - Timer periódico (60s): corrección anti-drift por defecto.
+    - `state._dom_resync_event`: gap de secuencia detectado en el stream WS
+      (rate-limit aplicado en el handler para no inundar a Binance).
+
+    El libro se mantiene principalmente via diffs del stream @depth@100ms;
+    REST actúa como corrección periódica y de emergencia.
     """
     while True:
-        await asyncio.sleep(60)
+        try:
+            await asyncio.wait_for(state._dom_resync_event.wait(), timeout=60.0)
+            triggered_by_gap = True
+        except asyncio.TimeoutError:
+            triggered_by_gap = False
+        finally:
+            state._dom_resync_event.clear()
+
         if not state.rest_client:
             continue
         try:
@@ -745,7 +777,10 @@ async def _periodic_depth_rest_fetch() -> None:
                     {"bids": len(depth.get("bids", [])), "asks": len(depth.get("asks", []))},
                 ):
                     state.dom_processor.initialize_book(depth["bids"], depth["asks"])
-            logger.info("Libro DOM re-sincronizado desde REST")
+            logger.info(
+                "Libro DOM re-sincronizado desde REST (%s)",
+                "emergente por gap" if triggered_by_gap else "periódico 60s",
+            )
         except Exception as exc:
             logger.warning("Error en resync REST del libro DOM: %s", exc)
 
@@ -1157,6 +1192,11 @@ async def lifespan(app: FastAPI):
 
     # Inyectar DB para persistencia de posición abierta (crash recovery)
     state.signal_engine.set_database(state.db)
+
+    # Inyectar SignalEngine en módulos que pollean sources REST (top_traders,
+    # ob_depth) para que emitan touch_source() y no queden stale permanentes.
+    general_module.set_signal_engine(state.signal_engine)
+    depth_module.set_signal_engine(state.signal_engine)
     _restored = await state.signal_engine.restore_position_from_db()
     if _restored:
         logger.warning(

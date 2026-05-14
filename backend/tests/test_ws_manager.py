@@ -109,8 +109,13 @@ def test_aggtrade_overflow_fails_fast_without_dropping_oldest(monkeypatch) -> No
     assert item.data["seq"] == 1
 
 
-def test_depth_queue_coalesces_to_latest_message() -> None:
-    """Depth debe conservar solo la última actualización pendiente."""
+def test_depth_queue_accumulates_all_messages_in_order() -> None:
+    """Depth NO coalesce: acumula todos los diffs en orden.
+
+    El coalescing previo (latest_only=True) drenaba la cola por cada evento
+    nuevo, rompiendo la cadena de secuencia U/u/pu y disparando gaps falsos.
+    Ahora se procesan todos los diffs en orden FIFO.
+    """
 
     manager = BinanceWSManager("wss://example.test/stream", queue_maxsize=8)
 
@@ -119,12 +124,13 @@ def test_depth_queue_coalesces_to_latest_message() -> None:
     manager._enqueue("depth", {"seq": 3})
 
     stats = manager.get_stats()["queues"]["depth"]
-    assert stats["dropped"] == 2
-    assert stats["size"] == 1
-    assert stats["latest_only"] is True
+    assert stats["dropped"] == 0
+    assert stats["size"] == 3
+    assert stats["latest_only"] is False
 
-    item = manager._queues["depth"].get_nowait()
-    assert item.data["seq"] == 3
+    assert manager._queues["depth"].get_nowait().data["seq"] == 1
+    assert manager._queues["depth"].get_nowait().data["seq"] == 2
+    assert manager._queues["depth"].get_nowait().data["seq"] == 3
 
 
 def test_manager_accepts_split_futures_urls() -> None:

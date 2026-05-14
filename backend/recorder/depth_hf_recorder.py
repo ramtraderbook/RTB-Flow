@@ -70,6 +70,10 @@ class DepthHFRecorder:
         self._last_periodic_flush_s: int = 0  # último flush periódico
         self._flush_task: asyncio.Task | None = None
         self._periodic_flush_task: asyncio.Task | None = None
+        # Lock compartido por AMBOS paths de flush (periódico + buffer-lleno).
+        # Sin esto, los dos tasks pueden correr en paralelo sobre el mismo
+        # Parquet diario (read-modify-write) y pisarse mutuamente.
+        self._flush_lock: asyncio.Lock = asyncio.Lock()
 
     # ── Setup ─────────────────────────────────────────────────────────────
 
@@ -162,16 +166,37 @@ class DepthHFRecorder:
     # ── Flush a disco ──────────────────────────────────────────────────────
 
     async def _flush_async(self) -> None:
-        """Mueve el buffer actual a disco en un executor (non-blocking)."""
-        if not self._buffer:
-            return
-        buf = self._buffer.copy()
-        self._buffer.clear()
-        loop = asyncio.get_event_loop()
-        try:
-            await loop.run_in_executor(None, self._write_parquet, buf)
-        except Exception as exc:
-            logger.error("DepthHFRecorder error en flush: %s", exc)
+        """Mueve el buffer actual a disco serializando los dos paths de flush.
+
+        Patrón write-then-clear:
+        1. Snapshot del buffer (no se borra todavía).
+        2. Intento de escribir a Parquet.
+        3. SOLO si la escritura fue exitosa, se eliminan del buffer las filas
+           ya persistidas (manteniendo las nuevas que llegaron mientras escribía).
+        4. Si la escritura falla, el buffer queda intacto para reintento.
+
+        Protegido por `_flush_lock`: el flush periódico y el flush por buffer
+        lleno nunca corren en paralelo sobre el mismo archivo Parquet diario.
+        """
+        async with self._flush_lock:
+            if not self._buffer:
+                return
+            buf = self._buffer.copy()
+            written = len(buf)
+            loop = asyncio.get_event_loop()
+            try:
+                await loop.run_in_executor(None, self._write_parquet, buf)
+            except Exception as exc:
+                # NO limpiar el buffer: las filas siguen pendientes para el
+                # próximo intento de flush. Sin esto perdíamos datos en silencio.
+                logger.error(
+                    "DepthHFRecorder error en flush (%d snapshots quedan en buffer): %s",
+                    len(self._buffer), exc,
+                )
+                return
+            # Éxito: descartar SOLO las filas que efectivamente se escribieron,
+            # preservando las que llegaron al buffer durante el await.
+            del self._buffer[:written]
 
     def _write_parquet(self, rows: list[dict]) -> None:
         """Escribe/append filas a los archivos Parquet diarios."""

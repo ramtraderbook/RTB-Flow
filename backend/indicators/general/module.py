@@ -38,6 +38,7 @@ class GeneralModule(BaseIndicatorModule):
         self._db: Any | None = None  # Database, inyectada opcionalmente via set_database()
         self._last_trade_publish_monotonic: float = 0.0
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
+        self._signal_engine: Any | None = None  # Inyectado via set_signal_engine()
 
         # Caché de klines para VP
         self._cached_klines_1d: list[dict] = []
@@ -83,6 +84,10 @@ class GeneralModule(BaseIndicatorModule):
     def set_runtime_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Registra el loop principal para follow-ups async desde threads."""
         self._runtime_loop = loop
+
+    def set_signal_engine(self, signal_engine: Any) -> None:
+        """Inyecta SignalEngine para emitir touch_source de fuentes REST (top_traders)."""
+        self._signal_engine = signal_engine
 
     async def initialize(self) -> None:
         """Carga datos históricos y arranca polling tasks."""
@@ -709,6 +714,14 @@ class GeneralModule(BaseIndicatorModule):
         """Callback de NetPositionTracker."""
         for name, value in net_data.items():
             self._set(name, value)
+        # Freshness: el poller corre cada 5min; sin este touch, condiciones
+        # `net_*` quedan stale permanentes y fallan silenciosamente.
+        if self._signal_engine is not None:
+            ts_ms = net_data.get("timestamp")
+            if ts_ms is None:
+                import time as _time
+                ts_ms = _time.time() * 1000
+            self._signal_engine.touch_source("top_traders", ts_ms)
         if self._on_update:
             await self._on_update({"source": "net_positions", "indicators": net_data})
 

@@ -25,10 +25,11 @@ def parse_depth(data: dict) -> dict:
     """Parsea un mensaje del stream depth@100ms.
 
     Args:
-        data: Payload del stream con bids y asks.
+        data: Payload del stream con bids, asks e IDs de secuencia.
 
     Returns:
-        Dict con bids, asks (hasta 20 niveles) y timestamp.
+        Dict con bids, asks, timestamp y IDs de secuencia (U/u/pu) para
+        validar continuidad del libro local frente a gaps de Binance.
     """
     bids = [[float(p), float(q)] for p, q in data.get("b", [])]
     asks = [[float(p), float(q)] for p, q in data.get("a", [])]
@@ -36,6 +37,9 @@ def parse_depth(data: dict) -> dict:
         "bids": bids,
         "asks": asks,
         "timestamp": int(data.get("T", data.get("E", 0))),
+        "first_update_id": int(data.get("U", 0)),   # U
+        "final_update_id": int(data.get("u", 0)),   # u
+        "prev_final_update_id": int(data.get("pu", -1)),  # pu (-1 = ausente)
     }
 
 

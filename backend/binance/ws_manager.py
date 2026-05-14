@@ -120,8 +120,17 @@ class BinanceWSManager:
                 queue_maxsize=max(queue_maxsize, WS_AGG_TRADE_QUEUE_MAXSIZE),
             ),
             "depth": _StreamPolicy(
-                queue_maxsize=min(queue_maxsize, WS_DEPTH_QUEUE_MAXSIZE),
-                latest_only=True,
+                # `max`: WS_DEPTH_QUEUE_MAXSIZE actúa como PISO ahora que
+                # mantenemos cadena de secuencia U/u/pu en DOMProcessor.
+                queue_maxsize=max(queue_maxsize, WS_DEPTH_QUEUE_MAXSIZE),
+                # latest_only=False: con latest_only=True, _drain_queue() en
+                # _enqueue() VACIABA la cola previa por cada evento nuevo —
+                # rompía la cadena pu↔last_u cuando el handler tardaba más de
+                # 100ms (común con push_depth + snapshot del scheduler). Ahora
+                # procesamos todos los diffs en orden. Si bajo carga extrema
+                # la cola se llena a 1024, drop-oldest dispara gap detectado
+                # por DOMProcessor → resync REST emergente (red de seguridad).
+                latest_only=False,
             ),
             "markPrice": _StreamPolicy(
                 queue_maxsize=min(queue_maxsize, WS_MARK_PRICE_QUEUE_MAXSIZE),
