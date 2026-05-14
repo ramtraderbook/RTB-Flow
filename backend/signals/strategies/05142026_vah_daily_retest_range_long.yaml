@@ -1,0 +1,124 @@
+name: "05142026_vah_daily_retest_range_long"
+version: "1.2"
+description: "CONGELADA: micro-scalp long de retest/aceptacion sobre VAH diario en regimen RANGE. Backtests v1.0-v1.1 no demostraron edge suficiente ni muestra util; conservar como baseline historico, no operar."
+direction: "LONG"
+enabled: false
+primary_timeframe: "15m"
+cooldown_seconds: 1800
+max_daily_trades: 3
+
+allowed_market_modes:
+  - RANGE
+
+required_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Aceptacion sobre VAH diario: el precio se mantiene por encima del limite superior del area de valor"
+
+  - module: "general"
+    indicator: "vah_1D_tap"
+    operator: "=="
+    value: true
+    description: "Retest fresco del VAH diario; esta estrategia busca reaccion en el nivel, no perseguir ruptura tardia"
+
+  - module: "general"
+    indicator: "vwap_session_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Precio por encima del VWAP de sesion para mantener sesgo comprador intradia"
+
+  - module: "general"
+    indicator: "volume_15m_percentile"
+    operator: ">="
+    value: 75
+    description: "Volumen 15m alto pero no necesariamente extremo para confirmar participacion en el retest"
+
+  - module: "orderflow"
+    indicator: "delta_dominance"
+    timeframe: "15m"
+    operator: "=="
+    value: "BUYERS"
+    description: "Dominancia compradora en la barra de retest"
+
+  - module: "orderflow"
+    indicator: "delta_ratio"
+    timeframe: "15m"
+    operator: ">"
+    value: 0.55
+    description: "Ratio comprador suficiente para validar reaccion sin exigir desequilibrio extremo"
+
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "15m"
+    operator: "=="
+    value: "RISING"
+    description: "CVD 15m acompana la reaccion compradora desde el VAH"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "general"
+      indicator: "trades_15m_vol_divergence"
+      operator: "=="
+      value: "WHALE"
+      description: "Participacion de mayor tamano relativo durante el retest"
+
+    - module: "general"
+      indicator: "oi_trend_1h"
+      operator: "=="
+      value: "rising"
+      description: "Open Interest 1h creciente como confirmacion opcional de interes nuevo"
+
+    - module: "orderflow"
+      indicator: "delta_accum_24bars"
+      timeframe: "15m"
+      operator: ">"
+      value: 0
+      description: "Delta acumulado intradia positivo como confirmacion opcional de sesgo comprador"
+
+exit_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "!="
+    value: "ABOVE"
+    description: "Salida tactica: si pierde aceptacion sobre VAH diario, la tesis de retest queda invalidada"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 1.0
+
+take_profit:
+  type: "rr_ratio"
+  value: 0.3
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 0.6
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "percentage"
+    activation_rr: 0.3
+    pct: 0.5
+  tp1_close_pct: 50
+  context_invalidation: false
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - vah
+  - daily
+  - retest
+  - range
+  - volume-profile
+  - vwap-session
+  - orderflow
+  - scalp
+  - long

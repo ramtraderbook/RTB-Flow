@@ -1,0 +1,67 @@
+name: "05142026_test_generator_manual_vah_position_only"
+version: "1.0"
+description: "TEST DIAGNOSTICO: estrategia minima para verificar si generator/backtester emite trades con solo vah_1D_position == ABOVE en RANGE. No operar."
+direction: "LONG"
+enabled: true
+primary_timeframe: "15m"
+cooldown_seconds: 1800
+max_daily_trades: 5
+
+allowed_market_modes:
+  - RANGE
+
+required_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m"
+
+optional_conditions:
+  min_required: 0
+  conditions:
+    - module: "general"
+      indicator: "trades_15m_vol_divergence"
+      operator: "=="
+      value: "WHALE"
+      description: "Participacion de mayor tamano relativo durante el retest"
+
+exit_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "!="
+    value: "ABOVE"
+    description: "Salida tactica: si pierde aceptacion sobre VAH diario, la tesis queda invalidada"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 1.0
+
+take_profit:
+  type: "rr_ratio"
+  value: 0.6
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 1.2
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "percentage"
+    activation_rr: 0.5
+    pct: 0.5
+  tp1_close_pct: 50
+  context_invalidation: false
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - generator-manual
+  - vah
+  - diagnostic

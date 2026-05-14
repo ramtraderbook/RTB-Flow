@@ -1,0 +1,123 @@
+name: "05142026_vah_daily_breakout_long"
+version: "4.3"
+description: "Scalp long de aceptacion/reaccion sobre VAH diario en regimen RANGE. Exige precio sobre VAH, VWAP de sesion, volumen alto 15m y order flow comprador; el tap de VAH queda como contexto para ampliar muestra sin perder sesgo."
+direction: "LONG"
+enabled: true
+primary_timeframe: "15m"
+cooldown_seconds: 1800
+max_daily_trades: 3
+
+allowed_market_modes:
+  - RANGE
+
+required_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m"
+
+  - module: "general"
+    indicator: "vwap_session_position"
+    operator: "=="
+    value: "ABOVE"
+    description: "Precio por encima del VWAP de sesion/dia para validar sesgo comprador intradia"
+
+  - module: "general"
+    indicator: "volume_15m_percentile"
+    operator: ">="
+    value: 75
+    description: "Volumen 15m en percentil alto para ampliar muestra sin perder participacion relevante"
+
+  - module: "orderflow"
+    indicator: "delta_dominance"
+    timeframe: "15m"
+    operator: "=="
+    value: "BUYERS"
+    description: "Dominancia compradora en la barra operativa 15m"
+
+  - module: "orderflow"
+    indicator: "delta_ratio"
+    timeframe: "15m"
+    operator: ">"
+    value: 0.55
+    description: "Ratio comprador suficiente para ampliar muestra sin perder sesgo comprador"
+
+  - module: "orderflow"
+    indicator: "cvd_direction"
+    timeframe: "15m"
+    operator: "=="
+    value: "RISING"
+    description: "CVD 15m acompana la ruptura con acumulacion compradora"
+
+optional_conditions:
+  min_required: 0
+  conditions:
+    - module: "general"
+      indicator: "vah_1D_tap"
+      operator: "=="
+      value: true
+      description: "Tap reciente del VAH diario como contexto de frescura estructural, sin bloquear entrada"
+
+    - module: "general"
+      indicator: "trades_15m_vol_divergence"
+      operator: "=="
+      value: "WHALE"
+      description: "Participacion de mayor tamano relativo durante la ruptura"
+
+    - module: "general"
+      indicator: "oi_trend_1h"
+      operator: "=="
+      value: "rising"
+      description: "Open Interest 1h creciente como confirmacion opcional de interes nuevo"
+
+    - module: "orderflow"
+      indicator: "delta_accum_24bars"
+      timeframe: "15m"
+      operator: ">"
+      value: 0
+      description: "Delta acumulado intradia positivo como contexto de sesgo, sin bloquear reaccion temprana"
+
+exit_conditions:
+  - module: "general"
+    indicator: "vah_1D_position"
+    operator: "!="
+    value: "ABOVE"
+    description: "Salida tactica: si pierde aceptacion sobre VAH diario, la tesis de breakout queda invalidada"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 1.0
+
+take_profit:
+  type: "rr_ratio"
+  value: 0.6
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 1.2
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "percentage"
+    activation_rr: 0.5
+    pct: 0.5
+  tp1_close_pct: 50
+  context_invalidation: false
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false
+
+tags:
+  - vah
+  - daily
+  - volume-profile
+  - vwap-session
+  - breakout
+  - orderflow
+  - intraday
+  - long
