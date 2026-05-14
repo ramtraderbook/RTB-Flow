@@ -653,6 +653,7 @@ class GeneralModule(BaseIndicatorModule):
                     self._set("vwap_session", vwap)
                     self._set(f"vwap_{timeframe}", vwap)
                     self._set("price_above_vwap_session", close > vwap)
+                    self._set("vwap_session_position", "ABOVE" if close > vwap else "BELOW")
             _mark("publish_ohlcv_vwap", _t0)
 
         total_ms = sum(prof.values())
