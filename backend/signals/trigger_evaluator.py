@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, TYPE_CHECKING
 from backend.signals.context_state import ContextState
 from backend.signals.freshness import FreshnessTracker, get_source_for_indicator
 from backend.signals.models import (
+    BacktestInvalidStrategyError,
     EvaluationResult,
     OptionalConditionsConfig,
     SignalCondition,
@@ -59,9 +60,11 @@ class TriggerEvaluator:
         self.registry = registry
         # None en backtest (sin datos de frescura) → todos los checks se omiten.
         self._freshness_tracker: Optional[FreshnessTracker] = freshness_tracker
-        # En backtest, los módulos ausentes se tratan como neutros (True).
-        # En live, se tratan como fallidos (False).
+        # En backtest: módulo ausente aborta (BacktestInvalidStrategyError).
+        # Indicador None → False en backtest y live (paridad con live).
         self._backtest_mode: bool = False
+        # Nombre del modo de backtest ('fast', 'precise', 'full') para mensajes de error.
+        self._backtest_mode_str: str | None = None
 
     # ── Evaluación principal ───────────────────────────────────────────
 
@@ -243,8 +246,23 @@ class TriggerEvaluator:
           (aggTrade, depth) ya fueron comprobados en el Nivel 1 — aquí solo
           aplica a sources no-críticos como open_interest, top_traders, etc.
         """
+        # Si el módulo no existe y estamos en backtest → error estructural (abortar).
+        # En live, el módulo debería existir siempre; por seguridad devuelve False.
         if self.registry.get_module(condition.module) is None:
-            return self._backtest_mode
+            if self._backtest_mode:
+                mode_label = self._backtest_mode_str
+                if mode_label:
+                    raise BacktestInvalidStrategyError(
+                        f"La estrategia usa el módulo '{condition.module}' que no está activo "
+                        f"en modo backtest '{mode_label}'. "
+                        f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                    )
+                raise BacktestInvalidStrategyError(
+                    f"La estrategia usa el módulo '{condition.module}' que no está activo "
+                    f"en este modo de backtest. "
+                    f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                )
+            return False
 
         # ── Per-condition staleness (Nivel 2) ────────────────────────────────
         # Solo aplica en live (freshness_tracker activo) y si tenemos now_ms.
@@ -272,13 +290,14 @@ class TriggerEvaluator:
 
         value = self.registry.get(condition.module, indicator_name)
         if value is None:
-            return self._backtest_mode
+            # Indicador None = warmup o dato faltante → False, igual en backtest y live.
+            return False
 
         # Extraer subfield si el valor es un dict
         if subfield and isinstance(value, dict):
             value = value.get(subfield)
             if value is None:
-                return self._backtest_mode
+                return False
 
         op_func = _OPS.get(condition.operator)
         if op_func is None:

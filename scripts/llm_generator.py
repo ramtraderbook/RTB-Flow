@@ -52,8 +52,8 @@ from typing import Any
 
 import yaml
 
-# Forzar UTF-8 en consola Windows
-if sys.platform == "win32":
+# Forzar UTF-8 en consola Windows — solo cuando se ejecuta como script, no cuando se importa
+if __name__ == "__main__" and sys.platform == "win32":
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True)
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace", line_buffering=True)
@@ -65,6 +65,7 @@ from backend.backtest.config import BacktestConfig
 from backend.backtest.replay import BacktestReplay
 from backend.generator.combinator import StrategyCombinator
 from backend.generator.fitness import FitnessEvaluator, FitnessFilters
+from backend.generator.llm_designer.indicator_catalog import _MODULE_MODES
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.storage.database import Database
@@ -508,6 +509,40 @@ def _validate_exit_constraints(yaml_data: dict, run_config: dict) -> list[str]:
             errors.append(
                 "exit_config.exit_on_exhaustion=false no permitido (run constraint: allow)"
             )
+
+    return errors
+
+
+def _validate_module_operability(yaml_data: dict, backtest_mode: str) -> list[str]:
+    """Verifica que todos los módulos usados en yaml_data estén activos en backtest_mode.
+
+    Fuente de verdad: _MODULE_MODES importado de indicator_catalog.
+    Retorna lista de errores (vacía si todo OK).
+    """
+    errors: list[str] = []
+
+    def _check(conditions: list[dict]) -> None:
+        for cond in conditions:
+            mod = cond.get("module", "")
+            if not mod:
+                continue
+            allowed_modes = _MODULE_MODES.get(mod)
+            if allowed_modes is None:
+                continue
+            if backtest_mode not in allowed_modes:
+                errors.append(
+                    f"El módulo '{mod}' no está activo en modo backtest "
+                    f"'{backtest_mode}' (disponible en: {allowed_modes}). "
+                    f"Quitá las condiciones de '{mod}' o cambiá el modo a uno de {allowed_modes}."
+                )
+
+    req = yaml_data.get("required_conditions") or yaml_data.get("entry_conditions", [])
+    _check(req)
+    opt_block = yaml_data.get("optional_conditions")
+    if isinstance(opt_block, dict):
+        _check(opt_block.get("conditions", []))
+    exit_conditions = yaml_data.get("exit_conditions") or []
+    _check(exit_conditions)
 
     return errors
 
@@ -1189,6 +1224,17 @@ async def cmd_submit(args: argparse.Namespace) -> int:
     if exit_errors:
         _err("YAML viola constraints del run:")
         for e in exit_errors:
+            _err(f"  • {e}")
+        await db.close()
+        return 1
+
+    # 6b. Gate de operabilidad: verificar que todos los módulos usados en la estrategia
+    #     estén disponibles en el modo de backtest configurado — FATAL
+    operability_errors = _validate_module_operability(yaml_data, llm_cfg.backtest_mode)
+
+    if operability_errors:
+        _err("YAML rechazado — módulos incompatibles con el modo de backtest:")
+        for e in operability_errors:
             _err(f"  • {e}")
         await db.close()
         return 1

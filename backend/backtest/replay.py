@@ -129,7 +129,7 @@ class BacktestReplay:
 
         # 3. SignalEngine
         signal_engine = SignalEngine(registry)
-        signal_engine.set_backtest_mode(True)
+        signal_engine.set_backtest_mode(True, mode_str=config.mode)
         signal_engine.trigger_evaluator._freshness_tracker = None  # sin frescura en backtest
         signal_engine.exit_manager._freshness_tracker = None       # sin frescura en backtest (fix: SL/TP gate)
         signal_engine.load_strategies_from_dir(strategies_dir)

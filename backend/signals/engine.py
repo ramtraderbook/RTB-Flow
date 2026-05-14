@@ -9,6 +9,7 @@ from backend.signals.context_state import ContextState
 from backend.signals.context_evaluator import ContextEvaluator
 from backend.signals.trigger_evaluator import TriggerEvaluator
 from backend.signals.models import (
+    BacktestInvalidStrategyError,
     EvaluationResult,
     ExitConfig,
     Signal,
@@ -127,11 +128,19 @@ class SignalEngine:
         """
         self._position_manager = pm
 
-    def set_backtest_mode(self, enabled: bool) -> None:
-        """Activa/desactiva modo backtest y propaga la bandera a subcomponentes."""
+    def set_backtest_mode(self, enabled: bool, mode_str: str | None = None) -> None:
+        """Activa/desactiva modo backtest y propaga la bandera a subcomponentes.
+
+        Args:
+            enabled: True para activar modo backtest.
+            mode_str: Nombre del modo ('fast', 'precise', 'full'). Opcional.
+                      Usado en mensajes de error para indicar qué modo está activo.
+        """
         self._backtest_mode = enabled
+        self._backtest_mode_str: str | None = mode_str
         self.context_evaluator._backtest_mode = enabled
         self.trigger_evaluator._backtest_mode = enabled
+        self.trigger_evaluator._backtest_mode_str = mode_str
         self.market_mode_classifier._backtest_mode = enabled
         self.exit_manager._backtest_mode = enabled
         self.signal_logger._backtest_mode = enabled
@@ -545,10 +554,23 @@ class SignalEngine:
     # ── Evaluación de condición individual ────────────────────────────
 
     def _evaluate_condition(self, condition: SignalCondition) -> bool:
-        # Si el módulo no existe (ej: depth en backtest), en modo backtest
-        # la condición se considera neutral (True) para no bloquear señales.
+        # Si el módulo no existe y estamos en backtest → error estructural (abortar).
+        # En live, el módulo debería existir siempre; por seguridad devuelve False.
         if self.registry.get_module(condition.module) is None:
-            return self._backtest_mode
+            if self._backtest_mode:
+                mode_label = getattr(self, "_backtest_mode_str", None)
+                if mode_label:
+                    raise BacktestInvalidStrategyError(
+                        f"La estrategia usa el módulo '{condition.module}' que no está activo "
+                        f"en modo backtest '{mode_label}'. "
+                        f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                    )
+                raise BacktestInvalidStrategyError(
+                    f"La estrategia usa el módulo '{condition.module}' que no está activo "
+                    f"en este modo de backtest. "
+                    f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                )
+            return False
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator
@@ -562,16 +584,17 @@ class SignalEngine:
 
         value = self.registry.get(condition.module, indicator_name)
         if value is None:
-            return getattr(self, "_backtest_mode", False)
+            # Indicador None = warmup o dato faltante → False, igual en backtest y live.
+            return False
 
         # Extraer subfield si el valor es un dict
         if subfield:
             if isinstance(value, dict):
                 value = value.get(subfield)
                 if value is None:
-                    return getattr(self, "_backtest_mode", False)
+                    return False
             else:
-                return getattr(self, "_backtest_mode", False)
+                return False
 
         op_func = _OPS.get(condition.operator)
         if op_func is None:

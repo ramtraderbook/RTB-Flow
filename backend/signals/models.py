@@ -7,6 +7,13 @@ from enum import Enum
 from datetime import datetime
 
 
+class BacktestInvalidStrategyError(Exception):
+    """La estrategia referencia un módulo que no está activo en el modo de backtest dado.
+
+    Indica un error estructural: el backtest debe abortarse, no silenciarse.
+    """
+
+
 class SignalType(Enum):
     LONG = "LONG"
     SHORT = "SHORT"

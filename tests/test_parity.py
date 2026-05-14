@@ -1,10 +1,12 @@
 import asyncio
 from typing import Any, Sequence
 
+import pytest
+
 from backend.indicators.base import BaseIndicatorModule, IndicatorRegistry
 from backend.signals.context_state import ContextState
 from backend.signals.engine import SignalEngine
-from backend.signals.models import SignalCondition, SignalType, Strategy
+from backend.signals.models import BacktestInvalidStrategyError, SignalCondition, SignalType, Strategy
 
 
 class StubIndicatorModule(BaseIndicatorModule):
@@ -117,7 +119,14 @@ def test_same_signals_backtest_vs_live_sim() -> None:
     assert live_signals[0].type == backtest_signals[0].type == SignalType.LONG
 
 
-def test_depth_absent_asymmetry_documented() -> None:
+def test_depth_absent_aborts_backtest() -> None:
+    """Módulo ausente en backtest → BacktestInvalidStrategyError (no señal silenciosa).
+
+    Comportamiento anterior (incorrecto): depth ausente era "neutral" en backtest (True),
+    lo que producía señales LONG fantasma sin datos de profundidad.
+    Comportamiento correcto: abortar con excepción clara para que el caller
+    sepa que la estrategia es incompatible con el modo de backtest activo.
+    """
     depth_condition = SignalCondition(
         module="depth",
         indicator="dom_imbalance_pct",
@@ -127,13 +136,14 @@ def test_depth_absent_asymmetry_documented() -> None:
     )
     now_ms = 1_000_000.0
 
+    # En live: depth ausente → False (condición no cumplida), sin excepción.
     engine_live = _build_engine([depth_condition])
     engine_live.touch_source("aggTrade", now_ms)
     engine_live.touch_source("depth", now_ms)
-    # Known asymmetry: depth module absence is neutral in backtest but fatal in live.
     live_signals = asyncio.run(_evaluate_with_context(engine_live, now_ms))
     assert live_signals == []
 
+    # En backtest: depth ausente → BacktestInvalidStrategyError (abortar, no silenciar).
     engine_backtest = _build_engine([depth_condition])
     engine_backtest._backtest_mode = True
     engine_backtest.trigger_evaluator._backtest_mode = True
@@ -141,7 +151,8 @@ def test_depth_absent_asymmetry_documented() -> None:
     engine_backtest.exit_manager._freshness_tracker = None
     engine_backtest.touch_source("aggTrade", now_ms)
     engine_backtest.touch_source("depth", now_ms)
-    backtest_signals = asyncio.run(_evaluate_with_context(engine_backtest, now_ms))
 
-    assert len(backtest_signals) == 1
-    assert backtest_signals[0].type == SignalType.LONG
+    with pytest.raises(BacktestInvalidStrategyError) as exc_info:
+        asyncio.run(_evaluate_with_context(engine_backtest, now_ms))
+
+    assert "depth" in str(exc_info.value)
