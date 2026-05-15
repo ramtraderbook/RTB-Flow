@@ -1,0 +1,4491 @@
+{
+  "generated_at": "2026-05-15T01:55:37.848875Z",
+  "modes_audited": [
+    "fast",
+    "precise",
+    "full"
+  ],
+  "coverage": {
+    "general": {
+      "bar_stats_4h_history": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_15m_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_15m_high": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_15m_low": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_15m_open": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1D_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1D_high": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1D_low": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1D_open": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1h_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1h_high": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1h_low": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_1h_open": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_4h_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_4h_high": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_4h_low": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_4h_open": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_5m_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_5m_high": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_5m_low": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_5m_open": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "ohlcv_close": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "price_above_vwap_session": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_vol_divergence": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_15m_zscore": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "trades_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1D_avg": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1D_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_regime": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_vol_divergence": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1D_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "trades_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_vol_divergence": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_1h_zscore": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_vol_divergence": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_4h_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_vol_divergence": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trades_5m_zscore": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_atr": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_sma_long": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_sma_short": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_15m_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1D_atr": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_avg": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1D_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_regime": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_sma_long": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_sma_short": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1D_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": false
+      },
+      "volume_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_atr": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_sma_long": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_sma_short": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_1h_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_atr": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_sma_long": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_sma_short": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_4h_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_atr": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_avg": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_increasing": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_lookback": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_percentile": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_regime": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_sma_long": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_sma_short": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_unusual": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "volume_5m_zscore": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_session": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "vwap_session_position": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      }
+    },
+    "orderflow": {
+      "absorption_active_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_active_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_active_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_active_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_active_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_avg_delta_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_avg_delta_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_avg_delta_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_avg_delta_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_avg_delta_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_cluster_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_buy_cluster_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_buy_cluster_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_buy_cluster_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_buy_cluster_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_buy_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_streak_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_streak_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_streak_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_streak_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_streak_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_strength_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_strength_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_strength_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_strength_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_buy_strength_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_percentile_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_percentile_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_percentile_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_percentile_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_percentile_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_cluster_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_sell_cluster_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_sell_cluster_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_sell_cluster_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_sell_cluster_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "absorption_sell_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_streak_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_streak_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_streak_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_streak_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_streak_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_strength_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_strength_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_strength_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_strength_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "absorption_sell_strength_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_change_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_change_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_change_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_change_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_change_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_direction_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_direction_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_direction_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_direction_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_direction_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_15m_bars_ago": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_15m_strength": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1D_bars_ago": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1D_strength": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1h_bars_ago": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_1h_strength": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_4h_bars_ago": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_4h_strength": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_5m_bars_ago": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_divergence_5m_strength": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_history_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_history_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_history_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_history_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "cvd_history_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_15m_n": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_1D_n": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_1h_n": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_4h_n": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_24bars_5m_n": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_horizon_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_horizon_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_horizon_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_horizon_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_horizon_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_window_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_window_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_window_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_window_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_accum_window_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_buy_volume_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_buy_volume_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_buy_volume_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_buy_volume_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_buy_volume_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_cumulative_session": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_current_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_current_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_current_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_current_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_current_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_dominance_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_dominance_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_dominance_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_dominance_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_dominance_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_history_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_history_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_history_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_history_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_history_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_24bars_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_24bars_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_24bars_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_24bars_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_24bars_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_ratio_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_sell_volume_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_sell_volume_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_sell_volume_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_sell_volume_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_sell_volume_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_strength_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_strength_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_strength_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_strength_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "delta_strength_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_high_vol_nodes_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_high_vol_nodes_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_high_vol_nodes_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_high_vol_nodes_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_high_vol_nodes_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_duration_s_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_duration_s_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_duration_s_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_elapsed_s_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_elapsed_s_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_elapsed_s_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_end_ts_1D": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_end_ts_1h": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_end_ts_4h": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_last_trade_ts_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_last_trade_ts_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_last_trade_ts_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_levels_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_levels_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_levels_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_poc_delta_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_poc_delta_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_poc_delta_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_profile_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_profile_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_profile_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_live_progress_pct_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_progress_pct_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_progress_pct_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_remaining_s_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_remaining_s_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_remaining_s_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_seeded_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_seeded_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_seeded_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_start_ts_1D": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_start_ts_1h": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_start_ts_4h": {
+        "fast": false,
+        "precise": true,
+        "full": false
+      },
+      "footprint_live_state_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_state_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_state_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_buy_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_buy_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_buy_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_sell_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_sell_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_sell_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_vol_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_vol_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_total_vol_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_trade_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_trade_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_trade_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_vpoc_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_vpoc_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_live_vpoc_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_low_vol_nodes_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_low_vol_nodes_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_low_vol_nodes_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_low_vol_nodes_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_low_vol_nodes_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_poc_delta_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_poc_delta_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_poc_delta_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_poc_delta_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_poc_delta_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_profile_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_profile_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_profile_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_profile_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_profile_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_single_prints_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_single_prints_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_single_prints_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_single_prints_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_single_prints_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "footprint_vah_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vah_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vah_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vah_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vah_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_val_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_val_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_val_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_val_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_val_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vpoc_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vpoc_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vpoc_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vpoc_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "footprint_vpoc_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_percentile_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_percentile_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_percentile_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_percentile_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_percentile_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_buy_zones_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_buy_zones_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_buy_zones_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_buy_zones_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_buy_zones_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_diagonal_buy_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_buy_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_buy_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_buy_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_buy_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_sell_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_sell_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_sell_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_sell_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_diagonal_sell_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_dominant_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_dominant_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_dominant_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_dominant_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_dominant_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_percentile_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_percentile_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_percentile_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_percentile_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_percentile_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_sell_zones_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_sell_zones_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_sell_zones_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_sell_zones_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_sell_zones_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_buy_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_buy_zone_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_buy_zone_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_buy_zone_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_buy_zone_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_buy_zone_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_sell_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_stacked_sell_zone_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_sell_zone_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_sell_zone_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_sell_zone_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_stacked_sell_zone_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "imbalance_trend_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_trend_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_trend_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_trend_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "imbalance_trend_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "liq_above_avg_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_above_avg_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_above_avg_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_above_avg_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_above_avg_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_bar_range_pct_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_bar_range_pct_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_bar_range_pct_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_bar_range_pct_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_bar_range_pct_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_cascade_active": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "liq_cascade_count": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_cascade_direction": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_cascade_volume": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_confidence_score_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_confidence_score_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_confidence_score_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_confidence_score_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_confidence_score_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_context_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_context_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_context_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_context_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_context_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_count_percentile_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_count_percentile_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_count_percentile_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_count_percentile_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_count_percentile_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_dominant_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_dominant_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_dominant_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_dominant_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_dominant_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_events_per_min_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_events_per_min_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_events_per_min_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_events_per_min_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_events_per_min_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_history_bars_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_history_bars_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_history_bars_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_history_bars_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_history_bars_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_imbalance_pct_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_imbalance_pct_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_imbalance_pct_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_imbalance_pct_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_imbalance_pct_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_count_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_count_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_count_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_count_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_value_usd_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_value_usd_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_value_usd_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_value_usd_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_value_usd_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_volume_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_volume_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_volume_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_volume_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_long_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_percentile_ready_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_percentile_ready_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_percentile_ready_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_percentile_ready_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_percentile_ready_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_price_direction_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_price_direction_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_price_direction_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_price_direction_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_price_direction_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_context_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_context_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_context_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_context_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_context_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_dominant_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_dominant_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_dominant_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_dominant_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_dominant_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_signal_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_signal_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_signal_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_signal_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_raw_signal_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_readiness_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_readiness_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_readiness_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_readiness_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_readiness_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_recent_list": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_severity_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_severity_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_severity_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_severity_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_severity_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_count_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_count_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_count_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_count_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_value_usd_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_value_usd_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_value_usd_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_value_usd_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_value_usd_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_volume_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_volume_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_volume_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_volume_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_short_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_signal_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_signal_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_signal_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_signal_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_signal_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_count_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_count_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_count_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_count_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_value_usd_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_value_usd_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_value_usd_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_value_usd_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_value_usd_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_volume_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_volume_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_volume_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_volume_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_total_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_value_percentile_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_value_percentile_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_value_percentile_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_value_percentile_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_value_percentile_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_window_label_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_window_label_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_window_label_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_window_label_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "liq_window_label_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "naked_vpoc_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "naked_vpoc_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "naked_vpoc_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "naked_vpoc_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "naked_vpoc_nearest_above_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_bars_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_bars_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_bars_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_bars_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_bars_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_dist_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_dist_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_dist_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_dist_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_above_dist_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_bars_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_bars_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_bars_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_bars_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_bars_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_dist_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_dist_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_dist_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_dist_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "naked_vpoc_nearest_below_dist_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "oi_alignment_15m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_15m_components": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_1D": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_1D_components": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_1h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_1h_components": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_4h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_4h_components": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_5m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_5m_components": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_strength_15m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_strength_1D": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_strength_1h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_strength_4h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_alignment_strength_5m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_entering_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_entering_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_entering_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_entering_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_entering_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_exiting_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_exiting_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_exiting_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_exiting_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_longs_exiting_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_entering_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_entering_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_entering_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_entering_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_entering_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_exiting_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_exiting_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_exiting_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_exiting_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_shorts_exiting_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_15m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_15m_bars": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_1D": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_1D_bars": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_1h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_1h_bars": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_4h": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_4h_bars": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_5m": {
+        "fast": false,
+        "precise": true,
+        "full": true
+      },
+      "oi_squeeze_5m_bars": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_dominant_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_dominant_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_dominant_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_dominant_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_dominant_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_active_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_active_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_active_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_active_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_active_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_count_pct_15m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_longs_count_pct_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_count_pct_1h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_longs_count_pct_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_count_pct_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_longs_nearest_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_nearest_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_nearest_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_nearest_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_nearest_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_volume_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_volume_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_volume_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_volume_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_volume_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_longs_zones_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_zones_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_zones_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_zones_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_longs_zones_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_max_loss_pct_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_max_loss_pct_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_max_loss_pct_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_max_loss_pct_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_max_loss_pct_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_severity_15m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_severity_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_severity_1h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_severity_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_severity_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_shorts_active_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_active_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_active_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_active_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_active_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_count_pct_15m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_shorts_count_pct_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_count_pct_1h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_shorts_count_pct_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_count_pct_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_shorts_nearest_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_nearest_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_nearest_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_nearest_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_nearest_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_volume_15m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_volume_1D": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_volume_1h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_volume_4h": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_volume_5m": {
+        "fast": true,
+        "precise": true,
+        "full": true
+      },
+      "trapped_shorts_zones_15m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_zones_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_zones_1h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_zones_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_shorts_zones_5m": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_volume_pct_15m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_volume_pct_1D": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_volume_pct_1h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "trapped_volume_pct_4h": {
+        "fast": false,
+        "precise": false,
+        "full": false
+      },
+      "trapped_volume_pct_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      }
+    },
+    "depth": {
+      "ask_wall_count": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ask_wall_near_price": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ask_walls": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "bid_wall_count": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "bid_wall_near_price": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "bid_walls": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "channeling_active": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_ask_total": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_best_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_best_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_bid_total": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_imbalance_pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_levels": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_mid_price": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_pressure": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_ratio": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_spread": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "dom_spread_ticks": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_above": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_above_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_below": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_below_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_nearest_above": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_nearest_below": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "exhaustion_signal": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_count_30m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_detected": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_direction": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_to_resistance_count": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_to_support_count": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "flipping_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "heatmap_cold_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "heatmap_data": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "heatmap_hot_zones_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "heatmap_hot_zones_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_dynamic_active": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_dynamic_direction": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_dynamic_moves": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_dynamic_side": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_signal": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_ask_levels": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_ask_qty": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_bid_levels": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "layering_static_bid_qty": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ltht_count_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ltht_count_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "nearest_ask_wall": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "nearest_bid_wall": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ask_10pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ask_1pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ask_2pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ask_5pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_bid_10pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_bid_1pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_bid_2pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_bid_5pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_pressure": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ratio_10pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ratio_1pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ratio_2pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_ratio_5pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_total_10pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_total_1pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_total_2pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "ob_depth_total_5pct": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_absorption_active": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_absorption_direction": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_absorption_volume_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_absorption_volume_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_count_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_count_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_persistence_ask_h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_persistence_bid_h": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_price_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_price_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_zscore_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "passive_wall_zscore_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_down_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_down_detected": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_down_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_movement_direction": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_up_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_up_detected": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pay_up_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_ask_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_ask_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_bid_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_bid_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_direction_signal": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_dominant": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_near_price": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_significant_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "pulling_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "refreshing_active": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "refreshing_levels": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "refreshing_side": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "sat_on_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "sat_on_offer": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_ask_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_bid_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_detected": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_direction": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_recent": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "spoofing_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_ask_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_ask_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_bid_count_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_bid_volume_5m": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_direction_signal": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_dominant": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_near_price": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_significant_last": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "stacking_zones": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "thick_wall_ask": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "thick_wall_bid": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "wall_dominant": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "wall_total_ask_qty": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      },
+      "wall_total_bid_qty": {
+        "fast": false,
+        "precise": false,
+        "full": true
+      }
+    }
+  }
+}
