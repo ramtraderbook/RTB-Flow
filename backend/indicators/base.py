@@ -56,6 +56,26 @@ class BaseIndicatorModule(ABC):
         self._indicators: dict[str, IndicatorValue] = {}
         self.logger = get_logger(f"indicators.{module_name}")
 
+    def _now_ms(self) -> float:
+        """Reloj de referencia para timestamps de indicadores.
+
+        En LIVE: wall-clock UTC (datetime.now).
+        En BACKTEST: sim-time del último trade procesado (_last_trade_ts_s).
+        Esto garantiza que dos runs idénticos en backtest produzcan
+        IndicatorValue.timestamp idénticos — pre-requisito para
+        determinismo end-to-end del backtester. En live el comportamiento
+        es idéntico al anterior porque wall ≡ sim.
+        """
+        if getattr(self, "_backtest_mode", False):
+            ts_s = getattr(self, "_last_trade_ts_s", 0.0)
+            # En backtest, antes del primer trade aún no hay sim-time. Devolver
+            # 0.0 (sentinel determinístico) en vez de wall-clock para que los
+            # _set() de initialize_for_backtest queden estampados igual entre
+            # runs. El primer trade procesado actualiza _last_trade_ts_s y a
+            # partir de ahí los timestamps son los del exchange.
+            return ts_s * 1000.0
+        return datetime.now(timezone.utc).timestamp() * 1000
+
     def _set(
         self,
         name: str,
@@ -69,7 +89,7 @@ class BaseIndicatorModule(ABC):
             name=name,
             value=value,
             module=self.module_name,
-            timestamp=timestamp or datetime.now(timezone.utc).timestamp() * 1000,
+            timestamp=timestamp if timestamp is not None else self._now_ms(),
             timeframe=timeframe,
             metadata=metadata or {},
         )

@@ -25,7 +25,7 @@ def test_orderflow_trade_publication_is_throttled_but_delta_stays_current(monkey
         publish_spy = Mock()
         monkeypatch.setattr(module, "_update_realtime_indicators", publish_spy)
         monkeypatch.setattr(pytime, "monotonic", lambda: 100.0)
-        module._last_trade_publish_monotonic = 100.0
+        module._last_trade_publish_ref = 100.0
 
         trade = {
             "price": 100.0,

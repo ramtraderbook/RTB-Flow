@@ -28,12 +28,52 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 - **Si hay conflicto scalping vs swing → siempre priorizar scalping.**
 - **Módulo AI nunca se conecta al Motor de Señales** ni condiciona la generación/evaluación de señales.
 - **Los módulos de indicadores y el Motor de Señales son AGNÓSTICOS al origen de datos.** El mismo código funciona en live y backtesting. Solo cambia de dónde vienen los datos y a dónde van las órdenes.
+- **FIDELITY backtest ↔ live/paper/real es INVIOLABLE.** Ver sección "Fidelity" más abajo. El propósito del backtester es validar estrategias que luego operarán en real. Si el backtester miente, todo lo demás es humo.
+- **El backtester debe ser DETERMINÍSTICO.** Mismo código + mismos datos + misma config → bit-exact las mismas métricas. Si dos runs idénticos divergen, hay un bug. Tests en `backend/tests/test_backtest_determinism.py`.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
 - El backtester valida primero en ventanas cortas con tick-by-tick (modos `precise`/`full`), NO en rangos largos con klines (`fast`).
 - DepthHFRecorder 1s/Parquet sirve al backtest scalping. DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live.
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
 - **Nunca** usar `cat`/`grep`/`find`/`sed`/`ls`. Usar `bat`/`rg`/`fd`/`sd`/`eza` (instalar via brew si falta).
+
+---
+
+## Fidelity Backtester ↔ Live/Paper/Real (CORE)
+
+El backtester existe para encontrar estrategias con edge que luego operarán **con dinero real**. Si el comportamiento del backtester diverge del de live aunque sea sutilmente, el "edge" detectado en histórico es ilusorio y el sistema entero pierde sentido. Por eso esta es la regla más importante del proyecto.
+
+### Principios
+
+1. **Una sola fuente de tiempo: sim-time del exchange.** Cualquier decisión que afecte indicadores publicados, señales generadas, throttling, ventanas o resets debe basarse en `trade["timestamp"]` (= wall-clock en live ≡ sim-clock en backtest). **Prohibido** `time.monotonic()` o `datetime.now()` en código que afecte la salida del pipeline. Helper estándar: `BaseIndicatorModule._now_ms()` — en backtest retorna sim-time, en live retorna wall-clock.
+
+2. **Un solo código path para indicadores.** Modules como `GeneralModule`, `OrderFlowModule`, `DepthModule` corren idéntico en backtest y live. Lo que cambia es:
+   - **En live**: trades llegan vía WS (`ws_manager` → `process_trade`).
+   - **En backtest**: trades se reproducen desde aggTrades parquet (`replay._replay_precise` → `process_trade_sync`).
+   - Ambos paths invocan los mismos métodos de los sub-calculadores. No hay branches "if backtest do X else do Y" en la lógica de indicadores.
+
+3. **Throttles por sim-time, no wall-clock.** Patrón canónico:
+   ```python
+   now = self._last_trade_ts_s if self._backtest_mode else time.monotonic()
+   if now - self._last_throttle_ref >= THROTTLE_S:
+       self._last_throttle_ref = now
+       self._do_publish()
+   ```
+   En live, `_last_trade_ts_s` también avanza con cada trade — el comportamiento es idéntico al de `time.monotonic()` durante operación normal. En backtest, garantiza determinismo + reproducibilidad de live.
+
+4. **Tests de determinismo son obligatorios.** Cualquier PR que toque módulos de indicadores, replay, signal_engine o backtester debe pasar `backend/tests/test_backtest_determinism.py` sin excepciones. Si un test falla, hay un wall-clock leak en alguna parte.
+
+5. **Tests de fidelity para optimizaciones.** Si se optimiza un cálculo (caching, vectorización, etc.), agregar test que compare output del path optimizado vs path original sobre datos sintéticos. Ejemplo: `backend/tests/test_bar_stats_cache_fidelity.py`.
+
+6. **Backtester valida → Paper trading → Real.** El módulo de Paso 9 (paper trading) replica la fidelity entre backtest y live. Solo cuando una estrategia tenga edge consistente en backtester Y se replique en paper sobre datos live, pasa a Paso 10 (capital real). Romper fidelity en cualquier punto invalida los pasos siguientes.
+
+### Anti-patrones (NO HACER)
+
+- ❌ `time.time()` o `datetime.now()` para timestampar valores que el signal_engine va a leer.
+- ❌ `time.monotonic()` para throttling de publicación dentro de `process_trade_sync` (rompe determinismo).
+- ❌ "Optimizaciones" en backtest que NO se aplican en live (ej: saltarse sub-calculadores). Si se omite algo en backtest, se debe omitir en live también — o no se omite en ninguno.
+- ❌ Branches `if backtest_mode: ...` dentro de la lógica de indicadores. Solo se aceptan en helpers de tiempo/IO (como `_now_ms()`).
+- ❌ Tests que pasan en live pero no en backtest (o viceversa) — eso ya es una violación de fidelity.
 
 ---
 

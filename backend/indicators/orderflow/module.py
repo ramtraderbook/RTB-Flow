@@ -54,7 +54,14 @@ class OrderFlowModule(BaseIndicatorModule):
         # Estado del último trade (timestamp y precio del exchange, no time.time())
         self._last_trade_ts_s: float = 0.0
         self._last_trade_price: float = 0.0
-        self._last_trade_publish_monotonic: float = 0.0
+        # Reloj de referencia para el throttle de publicación.
+        # En LIVE: time.monotonic() (wall-clock).
+        # En BACKTEST: trade["timestamp"]/1000 (sim-time). Esto garantiza
+        # determinismo (mismas decisiones de throttle para los mismos datos
+        # independiente de la velocidad de la máquina) Y fidelity (en live
+        # wall ≡ sim, así que el comportamiento es idéntico).
+        self._last_trade_publish_ref: float = 0.0
+        self._backtest_mode: bool = False
 
         # Callback para alertas P1
         self._on_alert: Any | None = None
@@ -147,6 +154,7 @@ class OrderFlowModule(BaseIndicatorModule):
         )
         self._backtest_vectorized = True
         self._backtest_has_liquidations = has_liquidation_data
+        self._backtest_mode = True
         await self._set_backtest_timing_window()
         self._update_all_realtime_indicators()
 
@@ -262,10 +270,12 @@ class OrderFlowModule(BaseIndicatorModule):
 
         # Publicar solo el delta corriente en la ruta caliente; el resto de
         # indicadores se refresca con throttle para no frenar el event loop.
+        # En backtest, el throttle usa sim-time (timestamp del trade) para
+        # garantizar determinismo independiente de la velocidad de la máquina.
         self._update_delta_current()
-        now = time.monotonic()
-        if now - self._last_trade_publish_monotonic >= TRADE_PUBLISH_THROTTLE_S:
-            self._last_trade_publish_monotonic = now
+        now = self._last_trade_ts_s if self._backtest_mode else time.monotonic()
+        if now - self._last_trade_publish_ref >= TRADE_PUBLISH_THROTTLE_S:
+            self._last_trade_publish_ref = now
             self._update_realtime_indicators()
 
     def _process_trade_sync_timed(self, trade: dict) -> None:
@@ -293,9 +303,9 @@ class OrderFlowModule(BaseIndicatorModule):
         self._last_trade_price = float(trade.get("price", 0.0) or 0.0)
 
         self._update_delta_current(); t10 = pc()
-        now = time.monotonic()
-        if now - self._last_trade_publish_monotonic >= TRADE_PUBLISH_THROTTLE_S:
-            self._last_trade_publish_monotonic = now
+        now = self._last_trade_ts_s if self._backtest_mode else time.monotonic()
+        if now - self._last_trade_publish_ref >= TRADE_PUBLISH_THROTTLE_S:
+            self._last_trade_publish_ref = now
             self._update_realtime_indicators()
         t11 = pc()
 

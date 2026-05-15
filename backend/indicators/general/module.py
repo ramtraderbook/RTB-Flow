@@ -37,7 +37,12 @@ class GeneralModule(BaseIndicatorModule):
         self._rest = rest_client
         self._on_update: Any | None = None
         self._db: Any | None = None  # Database, inyectada opcionalmente via set_database()
-        self._last_trade_publish_monotonic: float = 0.0
+        # Reloj de referencia para el throttle de publicación.
+        # En LIVE: time.monotonic() (wall-clock).
+        # En BACKTEST: trade["timestamp"]/1000 (sim-time). Garantiza
+        # determinismo + fidelity (en live wall ≡ sim, comportamiento idéntico).
+        self._last_trade_publish_ref: float = 0.0
+        self._last_trade_ts_s: float = 0.0
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
         self._signal_engine: Any | None = None  # Inyectado via set_signal_engine()
 
@@ -457,10 +462,14 @@ class GeneralModule(BaseIndicatorModule):
             self._log_m30_timing()
         # ──────────────────────────────────────────────────────────────────
 
-        now = time.monotonic()
-        if now - self._last_trade_publish_monotonic < TRADE_PUBLISH_THROTTLE_S:
+        # En backtest, throttle por sim-time (timestamp del trade) para
+        # determinismo. En live, wall-clock como siempre.
+        ts_ms = float(trade.get("timestamp", 0) or 0.0)
+        self._last_trade_ts_s = ts_ms / 1000.0 if ts_ms else 0.0
+        now = self._last_trade_ts_s if self._backtest_mode else time.monotonic()
+        if now - self._last_trade_publish_ref < TRADE_PUBLISH_THROTTLE_S:
             return
-        self._last_trade_publish_monotonic = now
+        self._last_trade_publish_ref = now
 
         for tf_data in ohlcv_data.values():
             for name, value in tf_data.items():
