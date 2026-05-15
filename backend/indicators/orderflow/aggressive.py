@@ -1,5 +1,6 @@
 """AggressiveOrderTracker — Tracking mejorado de órdenes agresivas whale/large."""
 from __future__ import annotations
+import bisect
 import time
 from collections import deque
 
@@ -87,6 +88,16 @@ class AggressiveOrderTracker:
         # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}
         self._snap_history: dict[str, deque] = {
             tf: deque(maxlen=bars) for tf, bars in SNAPSHOT_HISTORY.items()
+        }
+
+        # Cache de arrays sorted por (tf, campo) para percentile_rank con bisect.
+        # Reconstruido en snapshot_rolling_window — barato porque pasa cada N min
+        # sim. Antes get_percentile_stats hacía 8 list comps × 3 TFs × 126k calls
+        # por día (~96M iteraciones), todo recomputable solo cuando hist cambia.
+        # Con este cache, las 8 list comps suceden ~288 veces/día (por snap),
+        # no 126k. Y _percentile_rank usa bisect O(log n) en vez de O(n).
+        self._snap_sorted: dict[str, dict[str, list]] = {
+            tf: {} for tf in SNAPSHOT_HISTORY
         }
 
         # Último snapshot guardado por ventana (para evitar duplicados)
@@ -213,6 +224,47 @@ class AggressiveOrderTracker:
         })
         self._last_snap_ts[window] = now_ts
 
+        # Reconstruir arrays sorted del cache. Una sola pasada por hist, 8
+        # listas, luego sort. ~96 items × constant = barato. Esto reemplaza
+        # las 8 list comps por call que hacía get_percentile_stats.
+        hist = self._snap_history[window]
+        whale_buy_arr  = []
+        whale_sell_arr = []
+        large_buy_arr  = []
+        large_sell_arr = []
+        total_whale_arr = []
+        total_large_arr = []
+        vol_buy_arr    = []
+        vol_sell_arr   = []
+        for b in hist:
+            whale_buy_arr.append(b["whale_buy"])
+            whale_sell_arr.append(b["whale_sell"])
+            large_buy_arr.append(b["large_buy"])
+            large_sell_arr.append(b["large_sell"])
+            total_whale_arr.append(b["total_whale"])
+            total_large_arr.append(b["total_large"])
+            vol_buy_arr.append(b["whale_vol_buy"])
+            vol_sell_arr.append(b["whale_vol_sell"])
+        whale_buy_arr.sort()
+        whale_sell_arr.sort()
+        large_buy_arr.sort()
+        large_sell_arr.sort()
+        total_whale_arr.sort()
+        total_large_arr.sort()
+        vol_buy_arr.sort()
+        vol_sell_arr.sort()
+        self._snap_sorted[window] = {
+            "whale_buy": whale_buy_arr,
+            "whale_sell": whale_sell_arr,
+            "large_buy": large_buy_arr,
+            "large_sell": large_sell_arr,
+            "total_whale": total_whale_arr,
+            "total_large": total_large_arr,
+            "vol_buy": vol_buy_arr,
+            "vol_sell": vol_sell_arr,
+            "count": len(hist),
+        }
+
     def detect_burst(self, now_ts_s: float | None = None) -> dict:
         """Detecta ≥5 whales en la misma dirección en <60s."""
         now_ts = now_ts_s if now_ts_s is not None else time.time()
@@ -299,10 +351,11 @@ class AggressiveOrderTracker:
         window_seconds = {"5m": 300, "15m": 900, "1h": 3600}
 
         for tf, seconds in window_seconds.items():
-            hist = list(self._snap_history[tf])
+            sorted_arrays = self._snap_sorted.get(tf) or {}
+            n_hist = sorted_arrays.get("count", 0)
             current = self._get_rolling_raw(seconds, now_ts_s=now_ts)
 
-            if len(hist) < 5:
+            if n_hist < 5:
                 # Historial insuficiente — no calcular percentiles
                 result[tf] = {
                     "whale_buy_pct": None,
@@ -315,31 +368,27 @@ class AggressiveOrderTracker:
                     "vol_sell_pct": None,
                     "regime": None,
                     "dominant": "NEUTRAL",
-                    "bars_history": len(hist),
+                    "bars_history": n_hist,
                 }
                 continue
 
-            hist_whale_buy  = [b["whale_buy"]  for b in hist]
-            hist_whale_sell = [b["whale_sell"] for b in hist]
-            hist_large_buy  = [b["large_buy"]  for b in hist]
-            hist_large_sell = [b["large_sell"] for b in hist]
-            hist_total_whale = [b["total_whale"] for b in hist]
-            hist_total_large = [b["total_large"] for b in hist]
-            hist_vol_buy    = [b["whale_vol_buy"]  for b in hist]
-            hist_vol_sell   = [b["whale_vol_sell"] for b in hist]
-
-            whale_buy_pct  = _percentile_rank(current["whale_buy_count"],  hist_whale_buy)
-            whale_sell_pct = _percentile_rank(current["whale_sell_count"], hist_whale_sell)
-            large_buy_pct  = _percentile_rank(current["large_buy_count"],  hist_large_buy)
-            large_sell_pct = _percentile_rank(current["large_sell_count"], hist_large_sell)
-            total_whale_pct = _percentile_rank(
-                current["whale_buy_count"] + current["whale_sell_count"], hist_total_whale
-            )
-            total_large_pct = _percentile_rank(
-                current["large_buy_count"] + current["large_sell_count"], hist_total_large
-            )
-            vol_buy_pct  = _percentile_rank(current["whale_buy_vol"],  hist_vol_buy)
-            vol_sell_pct = _percentile_rank(current["whale_sell_vol"], hist_vol_sell)
+            # bisect_left(sorted, value) = count_below = misma semántica que
+            # sum(1 for h in history if h < value). O(log n) vs O(n).
+            n = n_hist
+            whale_buy_pct  = bisect.bisect_left(sorted_arrays["whale_buy"],  current["whale_buy_count"])  / n * 100.0
+            whale_sell_pct = bisect.bisect_left(sorted_arrays["whale_sell"], current["whale_sell_count"]) / n * 100.0
+            large_buy_pct  = bisect.bisect_left(sorted_arrays["large_buy"],  current["large_buy_count"])  / n * 100.0
+            large_sell_pct = bisect.bisect_left(sorted_arrays["large_sell"], current["large_sell_count"]) / n * 100.0
+            total_whale_pct = bisect.bisect_left(
+                sorted_arrays["total_whale"],
+                current["whale_buy_count"] + current["whale_sell_count"],
+            ) / n * 100.0
+            total_large_pct = bisect.bisect_left(
+                sorted_arrays["total_large"],
+                current["large_buy_count"] + current["large_sell_count"],
+            ) / n * 100.0
+            vol_buy_pct  = bisect.bisect_left(sorted_arrays["vol_buy"],  current["whale_buy_vol"])  / n * 100.0
+            vol_sell_pct = bisect.bisect_left(sorted_arrays["vol_sell"], current["whale_sell_vol"]) / n * 100.0
 
             # Régimen basado en el percentil total de whales (indicador principal)
             regime = _classify_percentile(total_whale_pct)
@@ -365,7 +414,7 @@ class AggressiveOrderTracker:
                 "vol_sell_pct":    round(vol_sell_pct, 1),
                 "regime":          regime,
                 "dominant":        dominant,
-                "bars_history":    len(hist),
+                "bars_history":    n_hist,
                 # Valores actuales (para referencia en frontend)
                 "whale_buy_now":   current["whale_buy_count"],
                 "whale_sell_now":  current["whale_sell_count"],
