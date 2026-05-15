@@ -129,10 +129,34 @@ def _warm_up_orderflow_module(module: object) -> None:
 # ─── Construcción desde IndicatorRegistry en runtime ─────────────────────────
 
 
+def _is_computable_in_mode(
+    module: str,
+    key: str,
+    backtest_mode: str,
+    has_liquidation_data: bool,
+) -> bool:
+    """True si el indicador es computable en el modo dado.
+
+    Filtro indicador-level: usa `check_indicators_available` como única fuente
+    de verdad. Garantiza que el Generator (manual/auto/LLM) NUNCA ofrezca un
+    indicador que el gate del backtest después va a rechazar.
+    """
+    from backend.backtest.indicator_availability import check_indicators_available
+
+    trade_aware = backtest_mode in ("precise", "full")
+    offenders = check_indicators_available(
+        {module: {key}},
+        has_liquidation_data=has_liquidation_data,
+        trade_aware=trade_aware,
+    )
+    return len(offenders) == 0
+
+
 def build_allowed_catalog_from_registry(
     registry: "IndicatorRegistry",
     modules: list[str],
     backtest_mode: str = "precise",
+    has_liquidation_data: bool = False,
 ) -> dict[str, list[dict]]:
     """Construye el catálogo ÚNICAMENTE desde el IndicatorRegistry en runtime.
 
@@ -147,6 +171,9 @@ def build_allowed_catalog_from_registry(
         registry: IndicatorRegistry ya inicializado con módulos registrados.
         modules: Módulos a incluir, ej: ["orderflow", "general"].
         backtest_mode: Modo de backtest para filtrar disponibilidad.
+        has_liquidation_data: True si hay datos de liquidaciones grabados para
+            el rango. Cuando es True, los indicadores liq_* permanecen en el
+            catálogo. Cuando es False, se excluyen.
 
     Returns:
         Dict {module_name: [{"name", "module", "type", "description"}, ...]}
@@ -200,7 +227,11 @@ def build_allowed_catalog_from_registry(
         if mod_name == "general" and metadata and not all_indicators:
             # GeneralModule no tiene indicadores registrados sin datos live —
             # usar metadata directamente como fuente de claves
-            entries = _build_general_from_metadata(metadata, mod_name, allowed_modes)
+            entries = _build_general_from_metadata(
+                metadata, mod_name, allowed_modes,
+                backtest_mode=backtest_mode,
+                has_liquidation_data=has_liquidation_data,
+            )
             if entries:
                 result[mod_name] = entries
             continue
@@ -210,6 +241,10 @@ def build_allowed_catalog_from_registry(
             value = ind_value.value if ind_value is not None else None
 
             if _should_skip_key(key, value):
+                continue
+
+            # Filtro indicador-level: excluir lo no computable en el modo objetivo
+            if not _is_computable_in_mode(mod_name, key, backtest_mode, has_liquidation_data):
                 continue
 
             # Tipo: desde el valor actual o desde metadata
@@ -242,6 +277,8 @@ def _build_general_from_metadata(
     metadata: dict[str, dict],
     mod_name: str,
     allowed_modes: list[str],
+    backtest_mode: str = "precise",
+    has_liquidation_data: bool = False,
 ) -> list[dict]:
     """Construye entradas para el módulo general desde get_metadata().
 
@@ -280,6 +317,9 @@ def _build_general_from_metadata(
     entries: list[dict] = []
     for key, meta in merged.items():
         if _should_skip_key(key, None):
+            continue
+        # Filtro indicador-level: excluir lo no computable en el modo objetivo
+        if not _is_computable_in_mode(mod_name, key, backtest_mode, has_liquidation_data):
             continue
         type_ = meta.get("type", "str")
         if type_ in ("dict", "list"):
