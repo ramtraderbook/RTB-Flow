@@ -121,8 +121,69 @@ class BarStatsCalculator:
         # Bandera por TF: ¿se recibió al menos un update de OI en esta barra?
         self._oi_updated: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
 
+        # ── Cache de window stats ────────────────────────────────────────────
+        # Las stats (avg_vol/avg_delta/avg_oi_change/vol_std/delta_std/last_bar)
+        # solo cambian cuando se cierra una barra: dependen de _history[tf] y
+        # de la lista oi_change de cada barra cerrada. NO dependen del acc
+        # corriente. Por eso se cachean y solo se recalculan en el cierre.
+        # Fidelity 100% preservada: recomputar por trade vs por close da el
+        # mismo valor exacto, porque el window solo cambia al cerrar.
+        self._cache_dirty: dict[str, bool] = {tf: True for tf in TIMEFRAMES}
+        self._c_avg_vol: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        self._c_avg_delta: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        self._c_avg_oi_change: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_vol_std: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_delta_std: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_last_bar: dict[str, dict] = {tf: {} for tf in TIMEFRAMES}
+        self._c_has_min_entries: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
+
+    def _recompute_window_stats(self, tf: str) -> None:
+        """Recalcula y cachea las stats del window. Solo se llama en cierre de barra."""
+        hist = list(self._history[tf])
+        lookback = LOOKBACK[tf]
+        window = hist[-lookback:]
+        n_window = len(window)
+
+        if n_window:
+            avg_vol = sum(b["total_volume"] for b in window) / n_window
+            avg_delta = sum(b["delta"] for b in window) / n_window
+        else:
+            avg_vol = 0.0
+            avg_delta = 0.0
+
+        oi_vals_valid = [b["oi_change"] for b in window if b["oi_change"] is not None]
+        avg_oi_change = sum(oi_vals_valid) / len(oi_vals_valid) if oi_vals_valid else None
+
+        min_entries = MIN_STDDEV[tf]
+        has_min = n_window >= min_entries
+        if has_min:
+            vols = [b["total_volume"] for b in window]
+            deltas = [b["delta"] for b in window]
+            vol_std = _stddev(vols)
+            delta_std = _stddev(deltas)
+        else:
+            vol_std = None
+            delta_std = None
+
+        self._c_avg_vol[tf] = avg_vol
+        self._c_avg_delta[tf] = avg_delta
+        self._c_avg_oi_change[tf] = avg_oi_change
+        self._c_vol_std[tf] = vol_std
+        self._c_delta_std[tf] = delta_std
+        self._c_last_bar[tf] = hist[-1] if hist else {}
+        self._c_has_min_entries[tf] = has_min
+        self._cache_dirty[tf] = False
+
     def update_trade(self, trade: dict) -> dict:
-        """Actualiza con un trade y retorna indicadores."""
+        """Actualiza con un trade y retorna indicadores.
+
+        Optimización: las stats del window (avg_vol/avg_delta/avg_oi_change/
+        vol_std/delta_std/last_bar) se cachean y solo se recalculan al cerrar
+        una barra. El hot path por trade queda en O(1) — solo se actualiza el
+        accumulator corriente y se derivan vol_vs_avg_pct y delta_vs_avg_pct
+        a partir del cache + acc actual. Fidelity idéntica a la versión que
+        recomputaba por trade: el window solo cambia al cerrar barra.
+        """
         ts_ms  = trade["timestamp"]
         result: dict[str, dict] = {}
 
@@ -151,46 +212,26 @@ class BarStatsCalculator:
                 acc = acc2
                 self._period_oi_start[tf] = self._last_oi
                 self._oi_updated[tf] = False   # reset para la nueva barra
+                self._cache_dirty[tf] = True   # invalidar cache de window
 
             acc.add_trade(trade)
 
-            # ── Calcular stats sobre el historial ────────────────────────────
-            hist     = list(self._history[tf])
-            lookback = LOOKBACK[tf]
-            window   = hist[-lookback:]
-            n_window = len(window)
+            # Recomputar cache si está sucio (solo tras cerrar una barra)
+            if self._cache_dirty[tf]:
+                self._recompute_window_stats(tf)
 
-            # NOTE: oi_change in bar_stats is per-bar OI change (within 4h/1h window),
-            # NOT the removed tick-to-tick oi_change from OITracker.
-            # Promedios (excluir oi_change = None del promedio)
-            avg_vol   = (
-                sum(b["total_volume"] for b in window) / n_window
-                if n_window else 0.0
-            )
-            avg_delta = (
-                sum(b["delta"] for b in window) / n_window
-                if n_window else 0.0
-            )
-            oi_vals_valid = [
-                b["oi_change"] for b in window if b["oi_change"] is not None
-            ]
-            avg_oi_change = (
-                sum(oi_vals_valid) / len(oi_vals_valid)
-                if oi_vals_valid else None
-            )
+            avg_vol       = self._c_avg_vol[tf]
+            avg_delta     = self._c_avg_delta[tf]
+            avg_oi_change = self._c_avg_oi_change[tf]
+            vol_std       = self._c_vol_std[tf]
+            delta_std     = self._c_delta_std[tf]
+            has_min       = self._c_has_min_entries[tf]
 
-            # Stddev y distancia al promedio (solo si hay datos suficientes)
-            min_entries = MIN_STDDEV[tf]
-            if n_window >= min_entries:
-                vols   = [b["total_volume"] for b in window]
-                deltas = [b["delta"] for b in window]
-
-                vol_std   = _stddev(vols)
-                delta_std = _stddev(deltas)
-
+            # Distancia al promedio: depende del acc corriente (cambia cada trade)
+            # PERO solo se publica cuando n_window >= min_entries (igual que original).
+            if has_min:
                 current_vol   = acc.buy_volume + acc.sell_volume
                 current_delta = acc.buy_volume - acc.sell_volume
-
                 vol_vs_avg_pct = (
                     round((current_vol - avg_vol) / avg_vol * 100, 2)
                     if avg_vol > 0 else None
@@ -200,12 +241,11 @@ class BarStatsCalculator:
                     if avg_delta != 0 else None
                 )
             else:
-                vol_std = delta_std = None
                 vol_vs_avg_pct = delta_vs_avg_pct = None
 
             result[tf] = {
-                f"bar_stats_{tf}_current":       self._current[tf].to_dict(),
-                f"bar_stats_{tf}_last":          hist[-1] if hist else {},
+                f"bar_stats_{tf}_current":       acc.to_dict(),
+                f"bar_stats_{tf}_last":          self._c_last_bar[tf],
                 f"bar_stats_{tf}_avg_volume":    round(avg_vol, 4),
                 f"bar_stats_{tf}_avg_delta":     round(avg_delta, 4),
                 f"bar_stats_{tf}_avg_oi_change": round(avg_oi_change, 4) if avg_oi_change is not None else None,
@@ -257,6 +297,7 @@ class BarStatsCalculator:
             "period_start_ms": int(data.get("period_start", 0)),
         }
         self._history[tf].append(bar)
+        self._cache_dirty[tf] = True
 
     def get_history(self, tf: str, bars: int = 24) -> list[dict]:
         return list(self._history.get(tf, []))[-bars:]

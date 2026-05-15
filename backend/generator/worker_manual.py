@@ -55,8 +55,9 @@ def _silence_noisy_loggers() -> None:
         # y sin ellos no se puede diagnosticar si el worker se cuelga.
         "backend.indicators.orderflow.footprint",
         "backend.indicators.orderflow",
-        "backend.indicators.general",
-        "backend.indicators.general.module",
+        # backend.indicators.general también se mantiene a nivel default (INFO)
+        # para permitir el log [MODULE30-TIMING] cuando se activa el profiling
+        # con RTB_GENERAL_TIMING_INFO=1. Sin esto las métricas no salen.
     ]
     for name in noisy:
         logging.getLogger(name).setLevel(logging.ERROR)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
@@ -71,7 +72,11 @@ class GeneralModule(BaseIndicatorModule):
         ]
         self._m30_sum_ms: dict[str, float] = {k: 0.0 for k in _TIMING_CALCS}
         self._m30_cycles: int = 0
-        self._M30_LOG_INTERVAL = 60  # log every ~60 cycles
+        self._M30_LOG_INTERVAL = 60  # log every ~60 cycles (sobrescrito en backtest)
+        # Flag de diagnóstico: cuando True fuerza el log [MODULE30-TIMING] a INFO
+        # aunque estemos en backtest_mode. Se activa via env var
+        # RTB_GENERAL_TIMING_INFO=1 para campañas de profiling sin recompilar.
+        self._timing_log_force_info: bool = bool(os.environ.get("RTB_GENERAL_TIMING_INFO"))
 
     def set_update_callback(self, callback: Any) -> None:
         """Registra callback para notificar al frontend."""
@@ -129,6 +134,12 @@ class GeneralModule(BaseIndicatorModule):
         Los módulos se inicializan en estado vacío. Los datos de OI
         llegan intercalados por timestamp durante el replay.
         """
+        self._backtest_mode = True
+        # Cuando profiling está activo, agrandar la ventana de timing para
+        # promediar mejor y evitar spam (60 cycles → 50k cycles ≈ una vez por
+        # cada ~50k trades procesados).
+        if self._timing_log_force_info:
+            self._M30_LOG_INTERVAL = 50_000
         self.logger.info("GeneralModule inicializado para backtest (sin REST)")
         # No cargar klines históricos, no iniciar polling
         # Los indicadores se calculan desde los datos del replay
@@ -484,20 +495,34 @@ class GeneralModule(BaseIndicatorModule):
             self._set(name, value)
 
     def _log_m30_timing(self) -> None:
-        """Logs top-3 slowest sub-calculators averaged over the last ~60 cycles."""
+        """Logs top-3 slowest sub-calculators averaged over the last window."""
         cycles = max(self._m30_cycles, 1)
         avg = {k: v / cycles for k, v in self._m30_sum_ms.items()}
         total = sum(avg.values())
-        top3 = sorted(avg.items(), key=lambda x: x[1], reverse=True)[:3]
-        top3_str = ", ".join(f"{k}:{v:.1f}ms" for k, v in top3)
-        _timing_log = self.logger.debug if self._backtest_mode else self.logger.info
-        _timing_log(
-            "[MODULE30-TIMING] cycle=%d | top3=[%s] | total=%.1fms",
-            self._m30_cycles, top3_str, total,
-        )
-        # Reset accumulators for next window
+        # Imprimir TODOS los sub-calcs en backtest profiling para diagnóstico
+        # completo, ordenados de más caro a menos. En modo normal sigue top-3.
+        if self._timing_log_force_info:
+            all_sorted = sorted(avg.items(), key=lambda x: x[1], reverse=True)
+            detail_str = " | ".join(f"{k}:{v*1000:.1f}us" for k, v in all_sorted)
+            self.logger.info(
+                "[MODULE30-TIMING] cycles=%d total=%.1fus/trade | %s",
+                self._m30_cycles, total * 1000, detail_str,
+            )
+        else:
+            top3 = sorted(avg.items(), key=lambda x: x[1], reverse=True)[:3]
+            top3_str = ", ".join(f"{k}:{v:.1f}ms" for k, v in top3)
+            _timing_log = self.logger.debug if self._backtest_mode else self.logger.info
+            _timing_log(
+                "[MODULE30-TIMING] cycle=%d | top3=[%s] | total=%.1fms",
+                self._m30_cycles, top3_str, total,
+            )
+        # Reset accumulators y cycles juntos: el log es por ventana, así que
+        # el divisor debe ser la cantidad de cycles DE ESTA ventana, no el
+        # acumulado del run. Sin resetear cycles, el avg se divide por más
+        # cada ventana y el número impreso baja artificialmente con el tiempo.
         for k in self._m30_sum_ms:
             self._m30_sum_ms[k] = 0.0
+        self._m30_cycles = 0
 
     def _schedule_vp_persist(self, vp_result: dict) -> None:
         """Lanza tasks async para persistir barras cerradas y naked VPOCs."""

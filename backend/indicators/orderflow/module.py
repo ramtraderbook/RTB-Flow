@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import logging
+import os
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -61,6 +62,19 @@ class OrderFlowModule(BaseIndicatorModule):
         self._runtime_loop: asyncio.AbstractEventLoop | None = None
         self._fast_required_indicators: set[str] | None = None
 
+        # ── [MODULE31-TIMING] instrumentación per-sub-calculador ──────────
+        # Mide tiempo en process_trade_sync. Activado por RTB_ORDERFLOW_TIMING_INFO=1
+        # para profiling de backtests sin recompilar.
+        _TIMING_CALCS = [
+            "delta", "cvd", "imbalance", "absorption", "trapped",
+            "footprint", "aggressive", "sweep", "level_rejection",
+            "update_delta_current", "update_realtime",
+        ]
+        self._m31_sum_ms: dict[str, float] = {k: 0.0 for k in _TIMING_CALCS}
+        self._m31_cycles: int = 0
+        self._m31_log_interval: int = 60
+        self._timing_log_force_info: bool = bool(os.environ.get("RTB_ORDERFLOW_TIMING_INFO"))
+
     def set_alert_callback(self, callback: Any) -> None:
         """Registra callback para alertas P1 inmediatas."""
         self._on_alert = callback
@@ -103,6 +117,11 @@ class OrderFlowModule(BaseIndicatorModule):
             await self._seed_absorption_from_klines(rest_client)
             await self._seed_footprint_from_klines(rest_client)
 
+    async def _set_backtest_timing_window(self) -> None:
+        """Hook interno — agrandar ventana de timing en backtest para mejor avg."""
+        if self._timing_log_force_info:
+            self._m31_log_interval = 50_000
+
     async def initialize_for_backtest(
         self, has_liquidation_data: bool = False
     ) -> None:
@@ -128,6 +147,7 @@ class OrderFlowModule(BaseIndicatorModule):
         )
         self._backtest_vectorized = True
         self._backtest_has_liquidations = has_liquidation_data
+        await self._set_backtest_timing_window()
         self._update_all_realtime_indicators()
 
         # Indicadores que requieren process_trade() (tick-a-tick):
@@ -209,6 +229,10 @@ class OrderFlowModule(BaseIndicatorModule):
 
     def process_trade_sync(self, trade: dict) -> None:
         """Versión síncrona de process_trade para el scheduler."""
+        if self._timing_log_force_info:
+            self._process_trade_sync_timed(trade)
+            return
+
         self.delta.add_trade(trade)
         self.cvd.add_trade(trade)
         self.imbalance.add_trade(trade)
@@ -243,6 +267,66 @@ class OrderFlowModule(BaseIndicatorModule):
         if now - self._last_trade_publish_monotonic >= TRADE_PUBLISH_THROTTLE_S:
             self._last_trade_publish_monotonic = now
             self._update_realtime_indicators()
+
+    def _process_trade_sync_timed(self, trade: dict) -> None:
+        """Variante instrumentada de process_trade_sync. Mide cada sub-calc.
+
+        Activada por RTB_ORDERFLOW_TIMING_INFO=1. NO modificar lógica:
+        es un wrapper de medición que loguea acumulados periódicamente.
+        """
+        pc = time.perf_counter
+        t0 = pc()
+        self.delta.add_trade(trade); t1 = pc()
+        self.cvd.add_trade(trade); t2 = pc()
+        self.imbalance.add_trade(trade); t3 = pc()
+        self.absorption.add_trade(trade); t4 = pc()
+        self.trapped.add_trade(trade); t5 = pc()
+        self.footprint.add_trade(trade); t6 = pc()
+        self.aggressive.add_trade(trade); t7 = pc()
+        sweep = self.sweep.add_trade(trade); t8 = pc()
+        if sweep and self._on_alert:
+            self._dispatch_alert_sync({"type": "orderflow_sweep", "data": sweep})
+        self.level_rejection.add_trade(trade); t9 = pc()
+
+        ts_ms = float(trade.get("timestamp", 0) or 0.0)
+        self._last_trade_ts_s = ts_ms / 1000 if ts_ms else 0.0
+        self._last_trade_price = float(trade.get("price", 0.0) or 0.0)
+
+        self._update_delta_current(); t10 = pc()
+        now = time.monotonic()
+        if now - self._last_trade_publish_monotonic >= TRADE_PUBLISH_THROTTLE_S:
+            self._last_trade_publish_monotonic = now
+            self._update_realtime_indicators()
+        t11 = pc()
+
+        ms = 1000.0
+        s = self._m31_sum_ms
+        s["delta"]           += (t1 - t0) * ms
+        s["cvd"]             += (t2 - t1) * ms
+        s["imbalance"]       += (t3 - t2) * ms
+        s["absorption"]      += (t4 - t3) * ms
+        s["trapped"]         += (t5 - t4) * ms
+        s["footprint"]       += (t6 - t5) * ms
+        s["aggressive"]      += (t7 - t6) * ms
+        s["sweep"]           += (t8 - t7) * ms
+        s["level_rejection"] += (t9 - t8) * ms
+        s["update_delta_current"] += (t10 - t9) * ms
+        s["update_realtime"] += (t11 - t10) * ms
+        self._m31_cycles += 1
+        if self._m31_cycles % self._m31_log_interval == 0:
+            cycles = max(self._m31_cycles, 1)
+            avg = {k: v / cycles for k, v in s.items()}
+            total = sum(avg.values())
+            all_sorted = sorted(avg.items(), key=lambda x: x[1], reverse=True)
+            detail = " | ".join(f"{k}:{v*1000:.1f}us" for k, v in all_sorted)
+            self.logger.info(
+                "[MODULE31-TIMING] cycles=%d total=%.1fus/trade | %s",
+                self._m31_cycles, total * 1000, detail,
+            )
+            # Reset window — el avg debe dividirse por cycles de ESTA ventana
+            for k in s:
+                s[k] = 0.0
+            self._m31_cycles = 0
 
     def _dispatch_alert_sync(self, payload: dict[str, Any]) -> None:
         """Despacha una alerta async sobre el loop principal desde código sync."""
