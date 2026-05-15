@@ -50,8 +50,9 @@ def _silence_noisy_loggers() -> None:
         "signals.market_mode",
         "signals.context_evaluator",
         "signals.strategy_loader",
-        "backtest.replay",
-        "backtest.simulator",
+        # backtest.replay y backtest.simulator se mantienen en INFO: son la
+        # única fuente de progreso ("Procesando YYYY-MM-DD" y "seg=N | Capital")
+        # y sin ellos no se puede diagnosticar si el worker se cuelga.
         "backend.indicators.orderflow.footprint",
         "backend.indicators.orderflow",
         "backend.indicators.general",

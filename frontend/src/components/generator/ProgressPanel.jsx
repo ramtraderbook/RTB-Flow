@@ -793,26 +793,59 @@ export default function ProgressPanel() {
   }, [wsProgress])
 
   // ── Cronómetro client-side ────────────────────────────────────────────────
+  // Calculamos elapsed contra un ancla absoluta (Date.now() - startedAtMs) en
+  // lugar de acumular +1 por tick. El navegador throttlea setInterval cuando
+  // la pestaña está en background (hasta 1 vez/minuto), así que un timer
+  // acumulativo se atrasa proporcionalmente. Con ancla absoluta, cada tick
+  // recupera el tiempo real exacto sin importar cuántos ticks se perdieron.
   const [localElapsed, setLocalElapsed] = useState(0)
   const timerRef     = useRef(null)
+  const startedAtRef = useRef(null)
   const lastRunIdRef = useRef(null)
+  const syncedFromBackendRef = useRef(false)
   const activeRunIdsRef = useRef(new Set())
   const alertedRunIdsRef = useRef(new Set())
+
+  const recomputeElapsed = () => {
+    if (startedAtRef.current == null) return
+    setLocalElapsed(Math.max(0, Math.floor((Date.now() - startedAtRef.current) / 1000)))
+  }
 
   useEffect(() => {
     const isActive = ACTIVE_STATES.has(status)
     if (runId && runId !== lastRunIdRef.current && isActive) {
       lastRunIdRef.current = runId
+      startedAtRef.current = Date.now()
+      syncedFromBackendRef.current = false
       setLocalElapsed(0)
     }
     if (isActive) {
+      if (startedAtRef.current == null) startedAtRef.current = Date.now()
       if (timerRef.current) clearInterval(timerRef.current)
-      timerRef.current = setInterval(() => setLocalElapsed((p) => p + 1), 1000)
+      timerRef.current = setInterval(recomputeElapsed, 1000)
+      const onVisible = () => { if (document.visibilityState === 'visible') recomputeElapsed() }
+      document.addEventListener('visibilitychange', onVisible)
+      return () => {
+        document.removeEventListener('visibilitychange', onVisible)
+        if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
+      }
     } else {
       if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
     }
     return () => { if (timerRef.current) clearInterval(timerRef.current) }
   }, [status, runId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Sincronizar el ancla con el backend la primera vez que llega elapsed_seconds > 0.
+  // Esto cubre el caso de refresh: aunque el cliente perdió el startedAt original,
+  // el backend conoce el elapsed real y podemos re-anclar correctamente.
+  useEffect(() => {
+    const be = progress?.elapsed_seconds
+    if (!syncedFromBackendRef.current && typeof be === 'number' && be > 0 && ACTIVE_STATES.has(status)) {
+      startedAtRef.current = Date.now() - be * 1000
+      syncedFromBackendRef.current = true
+      recomputeElapsed()
+    }
+  }, [progress?.elapsed_seconds, status]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!runId) return

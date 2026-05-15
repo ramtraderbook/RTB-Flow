@@ -638,7 +638,63 @@ class GeneratorEngine:
 
             bt_config = self._make_backtest_config(yaml_path, config)
             replay = BacktestReplay()
-            result = await replay.run(bt_config, strategies_dir=tmpdir)
+
+            # Watchdog: si replay._last_timestamp no avanza en STALL_TIMEOUT_S
+            # segundos, cancelar el task. Cubre hangs reales del replay/simulator
+            # donde un bloqueo sincrónico (parquet corrupto, indicador roto,
+            # signal_engine.evaluate frozen) no responde al stop cooperativo.
+            STALL_TIMEOUT_S = 240.0
+            WATCHDOG_INTERVAL_S = 15.0
+
+            run_task = asyncio.create_task(
+                replay.run(bt_config, strategies_dir=tmpdir),
+                name=f"replay-{strategy_dict.get('name', 'strategy')}",
+            )
+            stall_state = {"last_ts": 0, "last_seen_at": time.time(), "stalled": False}
+
+            async def _stall_watchdog() -> None:
+                while not run_task.done():
+                    try:
+                        await asyncio.sleep(WATCHDOG_INTERVAL_S)
+                    except asyncio.CancelledError:
+                        return
+                    if run_task.done():
+                        return
+                    cur_ts = int(getattr(replay, "_last_timestamp", 0) or 0)
+                    now = time.time()
+                    if cur_ts != stall_state["last_ts"]:
+                        stall_state["last_ts"] = cur_ts
+                        stall_state["last_seen_at"] = now
+                        continue
+                    silent_for = now - stall_state["last_seen_at"]
+                    if silent_for > STALL_TIMEOUT_S:
+                        logger.error(
+                            "Backtest STALLED: sin avance en %.0fs (último ts simulado=%d). "
+                            "Cancelando replay para '%s'.",
+                            silent_for, cur_ts, strategy_dict.get("name", "?"),
+                        )
+                        stall_state["stalled"] = True
+                        run_task.cancel()
+                        return
+
+            wd_task = asyncio.create_task(_stall_watchdog(), name="backtest-watchdog")
+            try:
+                result = await run_task
+            except asyncio.CancelledError:
+                if stall_state["stalled"]:
+                    raise RuntimeError(
+                        f"Backtest hang detectado: sin avance en >{STALL_TIMEOUT_S:.0f}s "
+                        f"(último ts simulado={stall_state['last_ts']}). "
+                        "Revisá el log del worker para ver el último día/segmento procesado."
+                    )
+                raise
+            finally:
+                if not wd_task.done():
+                    wd_task.cancel()
+                    try:
+                        await wd_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
             return (
                 result.get("metrics", {}),
