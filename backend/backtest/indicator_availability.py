@@ -1,13 +1,17 @@
-"""Gate de disponibilidad de indicadores para el backtester vectorizado.
+"""Gate de disponibilidad de indicadores para el backtester.
 
-El backtester NUNCA llama process_trade() — solo on_period_close().
-Los indicadores que dependen del camino trade-by-trade llegan None en backtest
-y producen 0 trades silenciosos. Este módulo detecta ese caso y aborta con
-un error accionable ANTES de iniciar el replay.
+En modo vectorizado (fast, precise-legacy) el backtester NUNCA llama
+process_trade() — solo on_period_close(). Los indicadores que dependen del
+camino trade-by-trade llegan None y producen 0 trades silenciosos.
+
+En modo trade-aware (precise/full con replay_trade_aware=True) el backtester
+LLAMA process_trade() tick por tick. La mayoría de indicadores trade-only
+se vuelven computables. Solo permanecen bloqueados los que requieren
+inicialización REST que no existe en backtest (vwap_weekly/monthly).
 
 Uso:
     from backend.backtest.indicator_availability import check_indicators_available
-    bad = check_indicators_available(signal_engine.get_referenced_indicators_by_module())
+    bad = check_indicators_available(refs, has_liquidation_data=True, trade_aware=True)
     if bad:
         raise BacktestInvalidStrategyError(...)
 """
@@ -95,6 +99,29 @@ _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
     "liq_",
 })
 
+# En modo trade-aware, estos indicadores de orderflow dejan de ser trade-only
+# porque process_trade_sync() se llama tick por tick durante el replay.
+# Solo permanecen bloqueados aquellos que requieren el stream forceOrder live.
+_ORDERFLOW_TRADE_AWARE_UNLOCKED: frozenset[str] = frozenset({
+    "sweep_detected",
+    "aggressive_burst_detected",
+    "absorption_buy_cluster_",
+    "absorption_sell_cluster_",
+})
+
+# En modo trade-aware, estos indicadores del módulo general se desbloquean
+# porque general.process_trade_sync() llama volume_profile.update_trade().
+_GENERAL_TRADE_AWARE_UNLOCKED: frozenset[str] = frozenset({
+    "vpoc_4h", "vah_4h", "val_4h",
+    "vpoc_1D", "vah_1D", "val_1D",
+    "vpoc_1W", "vah_1W", "val_1W",
+    "naked_vpocs_daily", "naked_vpocs_weekly",
+    "naked_vpoc_daily_tap", "naked_vpoc_weekly_tap",
+    "naked_vpoc_nearest",
+})
+# vwap_weekly y vwap_monthly permanecen bloqueados: requieren seed REST
+# (720 klines 1h) que BacktestRESTStub no provee.
+
 # Indicadores de false-positive conocidos — NO son trade-only aunque
 # compartan substring con prefijos de arriba:
 #   - footprint_vah_* / footprint_vpoc_* / footprint_val_*   → period_close
@@ -179,8 +206,9 @@ def is_trade_only(module: str, indicator_key: str) -> bool:
 def check_indicators_available(
     refs: dict[str, set[str]],
     has_liquidation_data: bool = False,
+    trade_aware: bool = False,
 ) -> list[str]:
-    """Verifica que todos los indicadores referenciados sean computables en backtest vectorizado.
+    """Verifica que todos los indicadores referenciados sean computables en backtest.
 
     Args:
         refs: dict retornado por SignalEngine.get_referenced_indicators_by_module().
@@ -188,6 +216,10 @@ def check_indicators_available(
         has_liquidation_data: True si el DataLoader encontró datos de liquidaciones
               grabados por LiquidationRecorder para el rango del backtest.
               Cuando es True, los indicadores liq_* NO se marcan como no computables.
+        trade_aware: True cuando el replay llama process_trade() tick-by-tick
+              (modos precise/full). Desbloquea indicadores que antes solo
+              estaban disponibles en live. Los únicos que permanecen bloqueados
+              son los que requieren seed REST ausente en backtest (vwap_weekly/monthly).
 
     Returns:
         Lista ordenada de strings "modulo.indicador" con los indicadores no computables.
@@ -199,6 +231,18 @@ def check_indicators_available(
             # Si hay datos de liquidaciones, los indicadores liq_* son computables
             if has_liquidation_data and module == "orderflow" and key.startswith("liq_"):
                 continue
+
+            # En modo trade-aware, desbloquear indicadores que ya se computan
+            if trade_aware:
+                if module == "orderflow" and any(
+                    key.startswith(p) for p in _ORDERFLOW_TRADE_AWARE_UNLOCKED
+                ):
+                    continue
+                if module == "general" and any(
+                    key.startswith(p) for p in _GENERAL_TRADE_AWARE_UNLOCKED
+                ):
+                    continue
+
             if is_trade_only(module, key):
                 offenders.append(f"{module}.{key}")
     return sorted(offenders)

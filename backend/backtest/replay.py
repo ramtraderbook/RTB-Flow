@@ -140,21 +140,40 @@ class BacktestReplay:
                 s.enabled = True
 
         # Gate estricto: abortar si alguna estrategia referencia indicadores
-        # que requieren process_trade() (nunca llamado en el backtester vectorizado).
-        # has_liqs se determina ANTES de este gate (ver sección 5 más abajo).
-        refs = signal_engine.get_referenced_indicators_by_module()
+        # que no son computables en el modo de backtest elegido.
+        # - fast: vectorizado puro → sin process_trade() → muchos indicadores bloqueados.
+        # - precise/full: trade-aware → process_trade() tick por tick → casi todo desbloqueado.
+        # Si se ejecuta una estrategia específica, el gate solo la audita a ella.
+        # Las demás estrategias cargadas (no activas) no deben bloquear el backtest.
+        _gate_strategy_names: set[str] | None = None
+        if config.strategy_name and config.strategy_name in signal_engine.strategies:
+            _gate_strategy_names = {config.strategy_name}
+        refs = signal_engine.get_referenced_indicators_by_module(
+            strategy_names=_gate_strategy_names,
+        )
         # Calculamos has_liqs aquí para el gate; se recalcula luego para el replay.
         _has_liqs_for_gate = loader.has_liquidations(
             config.date_from, config.date_to, config.symbol
         )
-        unavailable = check_indicators_available(refs, has_liquidation_data=_has_liqs_for_gate)
+        # precise y full son trade-aware: llaman process_trade() en el replay
+        _trade_aware_mode = config.mode in ("precise", "full")
+        unavailable = check_indicators_available(
+            refs,
+            has_liquidation_data=_has_liqs_for_gate,
+            trade_aware=_trade_aware_mode,
+        )
         if unavailable:
             offender_list = "\n".join(f"  - {k}" for k in unavailable)
+            mode_desc = (
+                "trade-aware (precise/full llaman process_trade() tick por tick)"
+                if _trade_aware_mode
+                else "vectorizado (fast usa klines, sin process_trade())"
+            )
             raise BacktestInvalidStrategyError(
-                "La estrategia referencia indicadores no computables en el backtester vectorizado\n"
-                "(requieren procesamiento trade-by-trade que ningún modo de backtest realiza):\n"
+                f"La estrategia referencia indicadores no computables en modo {config.mode} "
+                f"({mode_desc}):\n"
                 f"{offender_list}\n"
-                "Quitá esas condiciones de la estrategia o validala de otra forma."
+                "Quitá esas condiciones de la estrategia o usá un modo compatible."
             )
 
         if config.mode == "fast":
@@ -292,7 +311,12 @@ class BacktestReplay:
     # ── Setup ────────────────────────────────────────────────────────────
 
     def _setup_modules(self):
-        """Crea registry con módulos General y OrderFlow para backtest."""
+        """Crea registry con módulos General y OrderFlow para backtest.
+
+        Nota: _backtest_vectorized se aplica SOLO en modo fast.
+        En precise/full se activa el replay trade-aware que llama process_trade()
+        tick por tick, por lo que _backtest_vectorized queda False.
+        """
         stub = _BacktestRESTStub()
         registry = IndicatorRegistry()
         general_mod = GeneralModule(stub)
@@ -662,11 +686,19 @@ class BacktestReplay:
         data_cache: Optional[dict] = None,
         has_liquidations: bool = False,
     ) -> None:
-        """Replay aggTrades vectorizado con numpy.
+        """Replay aggTrades trade-aware: llama process_trade_sync() tick por tick.
 
-        En vez de iterar trade-by-trade (155M iteraciones Python), agrupa los trades
-        en segmentos de 5m usando operaciones numpy y solo llama on_period_close()
-        en cada cierre de periodo. Speedup estimado: 500-2000x.
+        Estrategia híbrida: las estadísticas de segmento (buy_vol/sell_vol/vwap/etc.)
+        se siguen calculando con numpy para on_period_close(). Los trades individuales
+        se envían a process_trade_sync() para alimentar los calculadores que necesitan
+        datos tick-by-tick (footprint, trapped, sweep, imbalance, absorption, VP 4h/1D/1W).
+
+        La iteración usa slices numpy directamente para minimizar overhead Python:
+        ~72k trades/s → ~2 min para 7 días de aggTrades.
+
+        Doble conteo evitado: los módulos NO tienen _backtest_vectorized=True, por lo
+        que on_period_close_sync() no inyecta precomputed_delta en los buffers —
+        esos ya tienen datos reales acumulados por process_trade_sync().
         """
         import os
         import numpy as np
@@ -676,6 +708,15 @@ class BacktestReplay:
         orderflow = registry.get_module("orderflow")
         await general.initialize_for_backtest()
         await orderflow.initialize_for_backtest(has_liquidation_data=has_liquidations)
+
+        # TRADE-AWARE: desactivar el flag que inyecta datos vectorizados pre-close.
+        # Con process_trade_sync() activo, los sub-calculadores tienen datos reales.
+        # on_period_close_sync() no debe sobrescribirlos con precomputed_delta.
+        if hasattr(orderflow, "_backtest_vectorized"):
+            orderflow._backtest_vectorized = False
+        # Reactivar sweep/burst/absorption_cluster que initialize_for_backtest setea a None:
+        # en modo trade-aware process_trade_sync() los alimenta normalmente.
+        # No es necesario quitarlos del registro — se sobreescribirán en el primer trade.
 
         # Cargar OI history
         if data_cache is not None and "oi_lookup" in data_cache:
@@ -866,6 +907,22 @@ class BacktestReplay:
                         acc["pv_sum"]   += pv_sum
                         acc["count"]    += e - s
 
+                # ── Replay trade-aware: procesar trades del segmento tick por tick ──
+                # Los períodos ya están abiertos (open_footprint_period fue llamado
+                # en el bloque de cierres de período de arriba). Iterar el slice
+                # numpy directamente para minimizar overhead Python.
+                if general is not None and orderflow is not None:
+                    ts_sl = ts_arr[s:e]
+                    for i in range(e - s):
+                        trade_event = {
+                            "timestamp": int(ts_sl[i]),
+                            "price":     float(price_sl[i]),
+                            "quantity":  float(qty_sl[i]),
+                            "is_buyer_maker": bool(ibm_sl[i]),
+                        }
+                        general.process_trade_sync(trade_event)
+                        orderflow.process_trade_sync(trade_event)
+
                 # Reinicio diario
                 day = ts_last // 86_400_000
                 if day != prev_day and prev_day != -1:
@@ -936,7 +993,7 @@ class BacktestReplay:
         sim: TradeSimulator,
         has_liquidations: bool = False,
     ) -> None:
-        """Replay entrelazando aggTrades, depth snapshots 1s y liquidaciones.
+        """Replay trade-aware entrelazando aggTrades, depth snapshots 1s y liquidaciones.
 
         Para cada snapshot de depth:
           - Reconstruye dict {bids: [[p,q],...], asks: [[p,q],...], timestamp: ms}
@@ -945,12 +1002,22 @@ class BacktestReplay:
         Para cada liquidación:
           - Llama registry.process_liquidation() → activa LiquidationTracker
 
-        Para cada aggTrade (ya en modo vectorizado por segmentos 5m):
-          - Igual que _replay_precise
+        Para cada aggTrade:
+          - Llama process_trade_sync() tick por tick (trade-aware, igual que precise).
+          - También acumula estadísticas del segmento (numpy) para on_period_close().
         """
         import numpy as np
         import pandas as pd
         import os
+
+        # TRADE-AWARE (full): desactivar inyección vectorizada pre-close en orderflow.
+        # _setup_modules_full() ya llamó initialize_for_backtest() que setea
+        # _backtest_vectorized=True. Lo revertimos para que process_trade_sync()
+        # acumule datos reales y on_period_close_sync() no los sobrescriba.
+        orderflow_mod_full = registry.get_module("orderflow")
+        if orderflow_mod_full is not None and hasattr(orderflow_mod_full, "_backtest_vectorized"):
+            orderflow_mod_full._backtest_vectorized = False
+        general_mod_full = registry.get_module("general")
 
         self.logger.info("Cargando aggTrades para modo full...")
         df_trades = loader.load_agg_trades(config.date_from, config.date_to, config.symbol)
@@ -1123,6 +1190,7 @@ class BacktestReplay:
                 new_ps = (ts_first // dur_ms) * dur_ms
                 if tf_ps[tf] == 0:
                     tf_ps[tf] = new_ps
+                    await self._open_footprint_period(registry, tf, tf_ps[tf])
                 if new_ps > tf_ps[tf]:
                     acc = tf_acc[tf]
                     if acc["count"] > 0:
@@ -1143,6 +1211,7 @@ class BacktestReplay:
                         except Exception as exc:
                             self.logger.debug("Error on_period_close [%s]: %s", tf, exc)
                     tf_ps[tf] = new_ps
+                    await self._open_footprint_period(registry, tf, tf_ps[tf])
                     tf_acc[tf] = {
                         "buy_vol": buy_vol, "sell_vol": sell_vol, "pv_sum": pv_sum,
                         "count": e - s, "open": seg_open, "high": seg_high, "low": seg_low,
@@ -1160,6 +1229,19 @@ class BacktestReplay:
                     acc["sell_vol"] += sell_vol
                     acc["pv_sum"]   += pv_sum
                     acc["count"]    += e - s
+
+            # ── Replay trade-aware (full): procesar trades del segmento tick por tick ──
+            if general_mod_full is not None and orderflow_mod_full is not None:
+                ts_sl_f = ts_arr[s:e]
+                for i in range(e - s):
+                    trade_event_f = {
+                        "timestamp": int(ts_sl_f[i]),
+                        "price":     float(price_sl[i]),
+                        "quantity":  float(qty_sl[i]),
+                        "is_buyer_maker": bool(ibm_sl[i]),
+                    }
+                    general_mod_full.process_trade_sync(trade_event_f)
+                    orderflow_mod_full.process_trade_sync(trade_event_f)
 
             day = ts_last // 86_400_000
             if day != prev_day and prev_day != -1:

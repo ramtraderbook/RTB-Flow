@@ -342,9 +342,15 @@ class OrderFlowModule(BaseIndicatorModule):
             self.trapped.snapshot_window(timeframe, now_ts_s=now_ts_s)
             _mark("snapshot_windows", _t0)
 
-        # En modo backtest vectorizado, corregir delta_history con datos pre-calculados
-        # (delta.close_period() registró 0.0 porque process_trade() nunca se llamó)
-        if precomputed_delta != 0.0 and self.delta._history[timeframe]:
+        # En modo backtest VECTORIZADO, corregir delta_history con datos pre-calculados
+        # (delta.close_period() registró 0.0 porque process_trade() nunca se llamó).
+        # En modo TRADE-AWARE (_backtest_vectorized=False), process_trade_sync() ya
+        # acumuló los datos reales — no sobrescribir con los precomputed del data dict.
+        if (
+            getattr(self, "_backtest_vectorized", False)
+            and precomputed_delta != 0.0
+            and self.delta._history[timeframe]
+        ):
             self.delta._history[timeframe][-1] = {
                 "timestamp": period_start,
                 "delta": precomputed_delta,

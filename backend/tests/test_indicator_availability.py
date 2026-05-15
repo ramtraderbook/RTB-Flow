@@ -257,3 +257,98 @@ class TestCheckIndicatorsAvailable:
             "depth": {"dom_imbalance"},
         }
         assert check_indicators_available(refs) == []
+
+
+# ─── check_indicators_available — modo trade_aware ────────────────────────────
+
+
+class TestCheckIndicatorsAvailableTradeAware:
+    """Cuando trade_aware=True, los indicadores antes bloqueados se desbloquean.
+
+    En precise/full el replay llama process_trade_sync() tick por tick, por lo
+    que sweep_detected, absorption_cluster_*, vpoc_4h/1D/1W etc. pasan de
+    'no computable' a 'computable'.
+
+    Permanecen bloqueados solo los que requieren seed REST ausente en backtest:
+    vwap_weekly y vwap_monthly.
+    """
+
+    def test_sweep_detected_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"orderflow": {"sweep_detected"}}
+        sin_ta = check_indicators_available(refs, trade_aware=False)
+        con_ta = check_indicators_available(refs, trade_aware=True)
+        assert "orderflow.sweep_detected" in sin_ta
+        assert con_ta == []
+
+    def test_aggressive_burst_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"orderflow": {"aggressive_burst_detected"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_absorption_buy_cluster_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"orderflow": {"absorption_buy_cluster_5m", "absorption_sell_cluster_4h"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_vpoc_4h_desbloqueado_en_trade_aware(self) -> None:
+        """Volume Profile 4h se alimenta por process_trade() → computable en trade-aware."""
+        refs = {"general": {"vpoc_4h", "vah_4h", "val_4h"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_vpoc_1D_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"general": {"vpoc_1D", "vah_1D", "val_1D"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_vpoc_1W_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"general": {"vpoc_1W", "vah_1W"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_naked_vpocs_daily_desbloqueado_en_trade_aware(self) -> None:
+        refs = {"general": {"naked_vpocs_daily", "naked_vpoc_daily_tap"}}
+        assert check_indicators_available(refs, trade_aware=False) != []
+        assert check_indicators_available(refs, trade_aware=True) == []
+
+    def test_vwap_weekly_sigue_bloqueado_en_trade_aware(self) -> None:
+        """vwap_weekly requiere seed REST — permanece bloqueado incluso en trade_aware."""
+        refs = {"general": {"vwap_weekly"}}
+        assert check_indicators_available(refs, trade_aware=True) != []
+
+    def test_vwap_monthly_sigue_bloqueado_en_trade_aware(self) -> None:
+        """vwap_monthly igual que vwap_weekly — sin seed REST en backtest."""
+        refs = {"general": {"vwap_monthly"}}
+        assert check_indicators_available(refs, trade_aware=True) != []
+
+    def test_liq_desbloqueado_solo_cuando_hay_datos(self) -> None:
+        """liq_* se desbloquean por has_liquidation_data, no por trade_aware."""
+        refs = {"orderflow": {"liq_cascade_active", "liq_long_volume_5m"}}
+        # Sin liquidation data: sigue bloqueado aunque trade_aware=True
+        assert check_indicators_available(refs, trade_aware=True, has_liquidation_data=False) != []
+        # Con liquidation data: desbloqueado
+        assert check_indicators_available(refs, trade_aware=True, has_liquidation_data=True) == []
+
+    def test_trade_aware_false_comportamiento_original_preservado(self) -> None:
+        """Con trade_aware=False el comportamiento es idéntico al original."""
+        refs = {
+            "general": {"vah_1D_position", "vpoc_4h_tap", "ohlcv_close"},
+            "orderflow": {"sweep_detected", "delta_5m"},
+        }
+        result = check_indicators_available(refs, trade_aware=False)
+        assert "general.vah_1D_position" in result
+        assert "general.vpoc_4h_tap" in result
+        assert "orderflow.sweep_detected" in result
+        assert "general.ohlcv_close" not in result
+        assert "orderflow.delta_5m" not in result
+
+    def test_mix_desbloqueado_y_bloqueado(self) -> None:
+        """En trade_aware, algunos desbloquean y otros no."""
+        refs = {
+            "general": {"vpoc_4h", "vwap_weekly"},  # vpoc_4h sí, vwap_weekly no
+            "orderflow": {"sweep_detected"},          # sí desbloqueado
+        }
+        result = check_indicators_available(refs, trade_aware=True)
+        assert "general.vpoc_4h" not in result      # desbloqueado
+        assert "general.vwap_weekly" in result       # aún bloqueado
+        assert "orderflow.sweep_detected" not in result  # desbloqueado

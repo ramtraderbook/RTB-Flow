@@ -211,11 +211,19 @@ class SignalEngine:
     def add_strategy(self, strategy: Strategy) -> None:
         self.strategies[strategy.name] = strategy
 
-    def get_referenced_indicators_by_module(self) -> dict[str, set[str]]:
+    def get_referenced_indicators_by_module(
+        self,
+        strategy_names: set[str] | None = None,
+    ) -> dict[str, set[str]]:
         """Retorna indicadores realmente referenciados por las estrategias cargadas.
 
         Normaliza `indicator + timeframe` a la clave real del registry para poder
         activar fast-paths selectivos en backtest fast sin romper fidelidad.
+
+        Args:
+            strategy_names: Si se provee, solo considera esas estrategias por nombre.
+                Útil para el gate de indicadores cuando solo se corre una estrategia.
+                Si es None, considera todas las estrategias cargadas.
         """
         refs: dict[str, set[str]] = {}
 
@@ -227,7 +235,17 @@ class SignalEngine:
                 full = f"{full}_{timeframe}"
             refs.setdefault(module, set()).add(full)
 
-        for strategy in self.strategies.values():
+        strategies = self.strategies.values()
+        if strategy_names is not None:
+            # Filtrar por nombres específicos — independiente del flag enabled.
+            strategies = [s for s in strategies if s.name in strategy_names]
+        else:
+            # Sin filtro de nombre: solo auditar las habilitadas.
+            # Las estrategias disabled no participan en el backtest, por lo que
+            # sus indicadores no deben bloquear el gate.
+            strategies = [s for s in strategies if s.enabled]
+
+        for strategy in strategies:
             for cond in strategy.required_conditions:
                 _add(cond.module, cond.indicator, cond.timeframe)
 

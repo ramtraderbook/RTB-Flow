@@ -345,7 +345,7 @@ async def _run_audit_mode(
     import backend.backtest.replay as _replay_mod
     _original_check = _replay_mod.check_indicators_available
 
-    def _check_noop(refs):
+    def _check_noop(refs, has_liquidation_data=False, trade_aware=False):
         return []  # nunca abortar en auditoría
 
     _replay_mod.check_indicators_available = _check_noop
