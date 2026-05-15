@@ -402,7 +402,9 @@ class FootprintCalculator:
             self._check_counter = 0
             newly_visited = self.naked_vpoc_tracker.check_price(price)
             for vpoc in newly_visited:
-                logger.info("VPOC visitado: %s $%.0f", vpoc["timeframe"], vpoc["price"])
+                # DEBUG (no INFO): en trade-aware se dispara cientos de veces por segundo
+                # y mata performance en backtest. En live el throttle de 10 trades alcanza.
+                logger.debug("VPOC visitado: %s $%.0f", vpoc["timeframe"], vpoc["price"])
 
     def seed_live_bar_from_klines(self, timeframe: str, klines_1m: list[dict]) -> int:
         """Siembra el bucket vivo del TF con klines 1m del periodo actual.
