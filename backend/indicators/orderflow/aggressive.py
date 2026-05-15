@@ -71,6 +71,17 @@ class AggressiveOrderTracker:
         self._whale_sell: deque = deque()
         self._large_buy: deque = deque()
         self._large_sell: deque = deque()
+        # Running sums de quantity por bucket — evita iterar el bucket entero
+        # en cada get_all_indicators. Mantenidos incrementalmente en add_trade
+        # y _trim_old. Resultado matemáticamente idéntico al sum() recomputado.
+        self._whale_buy_qty: float = 0.0
+        self._whale_sell_qty: float = 0.0
+        # Cache de _get_rolling_raw por (seconds, now_ts_floor). Se invalida
+        # cuando add_trade cambia los buckets. Optimiza el caso común: en una
+        # sola llamada a get_all_indicators, _get_rolling_raw se invoca hasta
+        # 9 veces para los mismos (windows × seconds), todas con el mismo
+        # now_ts. Sin cache son 9 cómputos; con cache es 3 (uno por ventana).
+        self._rolling_cache: dict = {}
 
         # Historial de snapshots de ventanas rolling para percentiles
         # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}
@@ -86,6 +97,15 @@ class AggressiveOrderTracker:
         """Mantiene el bucket bajo un techo similar al deque principal."""
         while len(bucket) > max_keep:
             bucket.popleft()
+
+    def _trim_whale_buy(self, max_keep: int = 5000) -> None:
+        """Trim manteniendo running sum sincronizado."""
+        while len(self._whale_buy) > max_keep:
+            self._whale_buy_qty -= self._whale_buy.popleft()["quantity"]
+
+    def _trim_whale_sell(self, max_keep: int = 5000) -> None:
+        while len(self._whale_sell) > max_keep:
+            self._whale_sell_qty -= self._whale_sell.popleft()["quantity"]
 
     @staticmethod
     def _count_and_sum_recent(bucket: deque, cutoff_ms: float) -> tuple[int, float]:
@@ -129,10 +149,12 @@ class AggressiveOrderTracker:
         if category == "WHALE":
             if side == "BUY":
                 self._whale_buy.append(order)
-                self._trim_old(self._whale_buy)
+                self._whale_buy_qty += qty
+                self._trim_whale_buy()
             else:
                 self._whale_sell.append(order)
-                self._trim_old(self._whale_sell)
+                self._whale_sell_qty += qty
+                self._trim_whale_sell()
         else:
             if side == "BUY":
                 self._large_buy.append(order)
@@ -140,6 +162,10 @@ class AggressiveOrderTracker:
             else:
                 self._large_sell.append(order)
                 self._trim_old(self._large_sell)
+
+        # Invalidar cache de rolling — los buckets cambiaron
+        if self._rolling_cache:
+            self._rolling_cache.clear()
 
         # Actualizar ventana deslizante para burst
         now_ts = trade["timestamp"] / 1000  # a segundos
@@ -212,8 +238,16 @@ class AggressiveOrderTracker:
         (cuatro list comprehensions sobre hasta 5000 items), itera los 4 buckets
         pre-categorizados desde el final hacia atrás y corta apenas pasa cutoff.
         Resultado bit-idéntico al cálculo original.
+        Cachea por (seconds, now_ts_floor): en una sola llamada a
+        get_all_indicators, este método se invoca hasta 9 veces con los mismos
+        params; el cache reduce a 3 (uno por window).
         """
         now_ts = now_ts_s if now_ts_s is not None else time.time()
+        cache_key = (seconds, int(now_ts))
+        cached = self._rolling_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         cutoff_ms = (now_ts - seconds) * 1000
 
         wbc, wbv = self._count_and_sum_recent(self._whale_buy,  cutoff_ms)
@@ -221,7 +255,7 @@ class AggressiveOrderTracker:
         lbc, lbv = self._count_and_sum_recent(self._large_buy,  cutoff_ms)
         lsc, lsv = self._count_and_sum_recent(self._large_sell, cutoff_ms)
 
-        return {
+        result = {
             "whale_buy_count":  wbc,
             "whale_sell_count": wsc,
             "large_buy_count":  lbc,
@@ -233,6 +267,8 @@ class AggressiveOrderTracker:
             "buy_vol":  round(wbv + lbv, 4),
             "sell_vol": round(wsv + lsv, 4),
         }
+        self._rolling_cache[cache_key] = result
+        return result
 
     def _get_rolling(self, seconds: int, now_ts_s: float | None = None) -> dict:
         """Stats de órdenes en la última ventana de N segundos (formato legado)."""
@@ -348,10 +384,10 @@ class AggressiveOrderTracker:
         large_sell_count = len(self._large_sell)
 
         # Sumas de quantity sobre la cola entera (no rolling) — usadas para
-        # whale_dominance y whale_ratio. Igual que el original sumaba sobre
-        # todo el deque _orders filtrado por categoría/side.
-        whale_buy_vol  = sum(o["quantity"] for o in self._whale_buy)
-        whale_sell_vol = sum(o["quantity"] for o in self._whale_sell)
+        # whale_dominance y whale_ratio. Mantenidas como running sums en
+        # add_trade/_trim_whale_*; antes era sum() sobre 5000 items por call.
+        whale_buy_vol  = self._whale_buy_qty
+        whale_sell_vol = self._whale_sell_qty
         whale_ratio    = whale_buy_vol / whale_sell_vol if whale_sell_vol > 0 else 0.0
 
         if whale_buy_vol > whale_sell_vol * 1.2:
