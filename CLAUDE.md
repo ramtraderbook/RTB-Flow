@@ -343,6 +343,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DOM_PANEL.md`](docs/DOM_PANEL.md) | Panel inferior de la columna 3: tabs Passive Levels (z-score MAD, presets, 8 keys del registry) + OB Changes (net change por bucket, gap trimming, dual-recorder detection). Algoritmos, endpoints REST, frontend, checklist visual |
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
+| [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: Tier 1 (~633 listos), Tier 2 (~139 `liq_*` necesitan recorder forward), Tier 3 (~123 depth, deuda técnica). Cómo regenerar la cobertura empírica |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/SEMANTIC_CATALOG.md`](docs/SEMANTIC_CATALOG.md) | Catálogo semántico del LLM Generator |
@@ -353,6 +354,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 
 ### Regla de oro
 
+- ¿Vas a **escribir un YAML y necesitás saber qué indicadores funcionan**? → `docs/BACKTEST_INDICATOR_TIERS.md`
 - ¿Vas a tocar un **indicador**? → `manual/INDICATOR_MODULES_3X.md`
 - ¿Vas a tocar el **motor de señales**? → `manual/ENTRY_DESIGN.md` + `docs/SIGNAL_ENGINE.md`
 - ¿Vas a escribir/depurar un **YAML**? → `manual/MANUAL_YAML.md`
