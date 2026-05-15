@@ -103,61 +103,81 @@ class OrderFlowModule(BaseIndicatorModule):
             await self._seed_absorption_from_klines(rest_client)
             await self._seed_footprint_from_klines(rest_client)
 
-    async def initialize_for_backtest(self) -> None:
+    async def initialize_for_backtest(
+        self, has_liquidation_data: bool = False
+    ) -> None:
         """Inicialización para backtest — igual que initialize() pero sin logging de polling.
 
         En modo vectorizado (precise/fast), process_trade() nunca se llama, por lo que
-        indicadores que requieren datos tick-a-tick (absorption cluster, sweep, burst,
-        liquidaciones) nunca se actualizan. Se inicializan como None para que el
-        TriggerEvaluator los trate como "no computables" (modo permisivo en backtest),
-        en lugar de False que bloquearía las estrategias permanentemente.
+        indicadores que requieren datos tick-a-tick (absorption cluster, sweep, burst)
+        nunca se actualizan. Se inicializan como None para que el TriggerEvaluator
+        los trate como "no computables" (modo permisivo en backtest).
+
+        Las liquidaciones son distintas: si `has_liquidation_data=True`, el replay
+        inyectará eventos via process_liquidation() y los indicadores liq_* se
+        computarán normalmente. Solo se ponen a None si no hay datos de liquidaciones.
+
+        Args:
+            has_liquidation_data: True si el DataLoader encontró archivos de
+                liquidaciones grabados por LiquidationRecorder para el rango
+                del backtest. Determina si liq_* quedan None o se dejan computar.
         """
-        self.logger.info("OrderFlowModule inicializado para backtest")
+        self.logger.info(
+            "OrderFlowModule inicializado para backtest (has_liquidation_data=%s)",
+            has_liquidation_data,
+        )
         self._backtest_vectorized = True
+        self._backtest_has_liquidations = has_liquidation_data
         self._update_all_realtime_indicators()
-        # Indicadores que requieren process_trade() (tick-a-tick) o forceOrder stream:
-        # reset a None para que el TriggerEvaluator use modo permisivo en backtest.
+
+        # Indicadores que requieren process_trade() (tick-a-tick):
+        # siempre None en backtest vectorizado.
         self._set("sweep_detected", None)
         self._set("aggressive_burst_detected", None)
         for tf in TIMEFRAMES:
             self._set(f"absorption_sell_cluster_{tf}", None, timeframe=tf)
             self._set(f"absorption_buy_cluster_{tf}", None, timeframe=tf)
-            for key in (
-                f"liq_long_volume_{tf}",
-                f"liq_short_volume_{tf}",
-                f"liq_total_volume_{tf}",
-                f"liq_long_count_{tf}",
-                f"liq_short_count_{tf}",
-                f"liq_total_count_{tf}",
-                f"liq_long_value_usd_{tf}",
-                f"liq_short_value_usd_{tf}",
-                f"liq_total_value_usd_{tf}",
-                f"liq_imbalance_pct_{tf}",
-                f"liq_readiness_{tf}",
-                f"liq_confidence_score_{tf}",
-                f"liq_raw_dominant_{tf}",
-                f"liq_raw_signal_{tf}",
-                f"liq_raw_context_{tf}",
-                f"liq_dominant_{tf}",
-                f"liq_signal_{tf}",
-                f"liq_severity_{tf}",
-                f"liq_context_{tf}",
-                f"liq_price_direction_{tf}",
-                f"liq_bar_range_pct_{tf}",
-                f"liq_events_per_min_{tf}",
-                f"liq_above_avg_{tf}",
-                f"liq_history_bars_{tf}",
-                f"liq_window_label_{tf}",
-                f"liq_percentile_ready_{tf}",
-                f"liq_value_percentile_{tf}",
-                f"liq_count_percentile_{tf}",
-            ):
-                self._set(key, None)
-        self._set("liq_cascade_active", None)
-        self._set("liq_cascade_direction", None)
-        self._set("liq_cascade_volume", None)
-        self._set("liq_cascade_count", None)
-        self._set("liq_recent_list", [])
+
+        # Indicadores de liquidaciones: solo None si NO hay datos grabados.
+        # Si hay datos, process_liquidation() los actualizará durante el replay.
+        if not has_liquidation_data:
+            for tf in TIMEFRAMES:
+                for key in (
+                    f"liq_long_volume_{tf}",
+                    f"liq_short_volume_{tf}",
+                    f"liq_total_volume_{tf}",
+                    f"liq_long_count_{tf}",
+                    f"liq_short_count_{tf}",
+                    f"liq_total_count_{tf}",
+                    f"liq_long_value_usd_{tf}",
+                    f"liq_short_value_usd_{tf}",
+                    f"liq_total_value_usd_{tf}",
+                    f"liq_imbalance_pct_{tf}",
+                    f"liq_readiness_{tf}",
+                    f"liq_confidence_score_{tf}",
+                    f"liq_raw_dominant_{tf}",
+                    f"liq_raw_signal_{tf}",
+                    f"liq_raw_context_{tf}",
+                    f"liq_dominant_{tf}",
+                    f"liq_signal_{tf}",
+                    f"liq_severity_{tf}",
+                    f"liq_context_{tf}",
+                    f"liq_price_direction_{tf}",
+                    f"liq_bar_range_pct_{tf}",
+                    f"liq_events_per_min_{tf}",
+                    f"liq_above_avg_{tf}",
+                    f"liq_history_bars_{tf}",
+                    f"liq_window_label_{tf}",
+                    f"liq_percentile_ready_{tf}",
+                    f"liq_value_percentile_{tf}",
+                    f"liq_count_percentile_{tf}",
+                ):
+                    self._set(key, None)
+            self._set("liq_cascade_active", None)
+            self._set("liq_cascade_direction", None)
+            self._set("liq_cascade_volume", None)
+            self._set("liq_cascade_count", None)
+            self._set("liq_recent_list", [])
 
     def configure_fast_backtest(self, required_indicators: set[str] | None = None) -> None:
         """Activa fast-path selectivo para backtest fast.
@@ -589,10 +609,16 @@ class OrderFlowModule(BaseIndicatorModule):
         if need_liquidations:
             liq_indicators = self.liquidations.get_all_indicators()
             for k, v in liq_indicators.items():
-                # En backtest vectorizado, el forceOrder stream no está disponible.
-                # Volúmenes y cascade deben quedar como None (permisivo) para no bloquear
-                # estrategias que usan liq_short_volume/liq_long_volume como P3.
-                if getattr(self, "_backtest_vectorized", False) and k.startswith("liq_"):
+                # En backtest vectorizado sin datos de liquidaciones grabados,
+                # el forceOrder stream no está disponible. Los liq_* deben quedar
+                # None (permisivo) para no bloquear estrategias que los usan.
+                # Si has_liquidation_data=True, process_liquidation() ya los actualizó
+                # durante el replay, así que publicamos normalmente.
+                if (
+                    getattr(self, "_backtest_vectorized", False)
+                    and not getattr(self, "_backtest_has_liquidations", False)
+                    and k.startswith("liq_")
+                ):
                     continue
                 self._set(k, v)
 

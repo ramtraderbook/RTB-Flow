@@ -89,6 +89,9 @@ _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
     "absorption_buy_cluster_",
     "absorption_sell_cluster_",
     # Todas las familias de liquidaciones (sin stream forceOrder en backtest)
+    # NOTA: solo son trade-only si NO hay datos grabados por LiquidationRecorder.
+    # Cuando hay datos, el replay inyecta eventos via process_liquidation() y
+    # los indicadores se computan normalmente. Ver check_indicators_available().
     "liq_",
 })
 
@@ -173,12 +176,18 @@ def is_trade_only(module: str, indicator_key: str) -> bool:
     return False
 
 
-def check_indicators_available(refs: dict[str, set[str]]) -> list[str]:
+def check_indicators_available(
+    refs: dict[str, set[str]],
+    has_liquidation_data: bool = False,
+) -> list[str]:
     """Verifica que todos los indicadores referenciados sean computables en backtest vectorizado.
 
     Args:
         refs: dict retornado por SignalEngine.get_referenced_indicators_by_module().
               Formato: {"general": {"vah_1D_position", "ohlcv_close", ...}, "orderflow": {...}}.
+        has_liquidation_data: True si el DataLoader encontró datos de liquidaciones
+              grabados por LiquidationRecorder para el rango del backtest.
+              Cuando es True, los indicadores liq_* NO se marcan como no computables.
 
     Returns:
         Lista ordenada de strings "modulo.indicador" con los indicadores no computables.
@@ -187,6 +196,9 @@ def check_indicators_available(refs: dict[str, set[str]]) -> list[str]:
     offenders: list[str] = []
     for module, keys in refs.items():
         for key in keys:
+            # Si hay datos de liquidaciones, los indicadores liq_* son computables
+            if has_liquidation_data and module == "orderflow" and key.startswith("liq_"):
+                continue
             if is_trade_only(module, key):
                 offenders.append(f"{module}.{key}")
     return sorted(offenders)

@@ -31,6 +31,7 @@ from backend.indicators.orderflow import OrderFlowModule
 from backend.indicators.depth import DepthModule
 from backend.recorder.depth_recorder import DepthRecorder
 from backend.recorder.depth_hf_recorder import DepthHFRecorder
+from backend.recorder.liquidation_recorder import LiquidationRecorder
 from backend.indicators.depth.wall_persistence import WallPersistenceAnalyzer
 from backend.ai_analysis.module import AIAnalysisModule
 from backend.ai_analysis.routes import router as analysis_router, set_ai_module
@@ -96,6 +97,8 @@ class AppState:
         self.depth_recorder: DepthRecorder | None = None
         # DepthHFRecorder 1s/Parquet (acumulación para backtest modo full)
         self.depth_hf_recorder: DepthHFRecorder | None = None
+        # LiquidationRecorder — graba forceOrder a Parquet diario (para backtest liq_*)
+        self.liquidation_recorder: LiquidationRecorder | None = None
 
         # Paso 4 — Motor de señales
         self.signal_engine: SignalEngine | None = None
@@ -599,6 +602,9 @@ async def _on_mark_price(data: dict) -> None:
 
 async def _on_liquidation(liq: dict) -> None:
     """Maneja eventos de liquidación forzada."""
+    # Grabar en Parquet para backtest (síncrono, no bloquea — solo append al buffer)
+    if state.liquidation_recorder:
+        state.liquidation_recorder.on_liquidation(liq)
     state.enqueue_critical_event("liquidation", liq)
 
 
@@ -1178,6 +1184,14 @@ async def lifespan(app: FastAPI):
     state.depth_hf_recorder = DepthHFRecorder(data_dir="data", symbol=settings.symbol.lower())
     state.depth_hf_recorder.initialize(depth_module.dom)
 
+    # 3.7 — LiquidationRecorder — graba forceOrder stream a Parquet diario
+    # Siempre activo desde el arranque: cada liquidación live se persiste
+    # automáticamente para que el backtester pueda consumirla luego.
+    state.liquidation_recorder = LiquidationRecorder(
+        data_dir="data", symbol=settings.symbol.lower()
+    )
+    await state.liquidation_recorder.start()
+
     # 4. Paso 4 — Motor de señales
     import os
     state.signal_engine = SignalEngine(
@@ -1355,6 +1369,10 @@ async def lifespan(app: FastAPI):
     # Flush DepthHFRecorder 1s/Parquet (si estaba grabando o hay datos en buffer)
     if state.depth_hf_recorder:
         await state.depth_hf_recorder.shutdown()
+
+    # Flush LiquidationRecorder (siempre activo — persistir buffer pendiente)
+    if state.liquidation_recorder:
+        await state.liquidation_recorder.shutdown()
 
     # Detener ws_manager (Binance)
     await state.ws_manager.stop()

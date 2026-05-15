@@ -141,8 +141,13 @@ class BacktestReplay:
 
         # Gate estricto: abortar si alguna estrategia referencia indicadores
         # que requieren process_trade() (nunca llamado en el backtester vectorizado).
+        # has_liqs se determina ANTES de este gate (ver sección 5 más abajo).
         refs = signal_engine.get_referenced_indicators_by_module()
-        unavailable = check_indicators_available(refs)
+        # Calculamos has_liqs aquí para el gate; se recalcula luego para el replay.
+        _has_liqs_for_gate = loader.has_liquidations(
+            config.date_from, config.date_to, config.symbol
+        )
+        unavailable = check_indicators_available(refs, has_liquidation_data=_has_liqs_for_gate)
         if unavailable:
             offender_list = "\n".join(f"  - {k}" for k in unavailable)
             raise BacktestInvalidStrategyError(
@@ -197,7 +202,22 @@ class BacktestReplay:
         signal_engine.register_signal_callback(_on_signal)
         self._last_timestamp = 0
 
-        # 5. Replay según modo
+        # 5. Verificar disponibilidad de liquidaciones (independiente del modo)
+        # Reutilizamos el resultado del gate de indicadores calculado arriba.
+        has_liqs = _has_liqs_for_gate
+        if has_liqs:
+            self.logger.info(
+                "Liquidaciones disponibles para el rango — los indicadores liq_* se computarán."
+            )
+        else:
+            self.logger.warning(
+                "Sin datos de liquidaciones para %s [%s → %s]. "
+                "Los indicadores liq_* quedarán None. "
+                "Iniciá el backend en live y grabá con LiquidationRecorder para acumular datos.",
+                config.symbol, config.date_from, config.date_to,
+            )
+
+        # 5b. Replay según modo
         self.logger.info(
             "Iniciando replay [%s] %s → %s | modo=%s",
             config.symbol, config.date_from, config.date_to, config.mode,
@@ -205,15 +225,18 @@ class BacktestReplay:
 
         if config.mode == "fast":
             await self._replay_fast(
-                config, loader, registry, signal_engine, sim, data_cache=data_cache
+                config, loader, registry, signal_engine, sim,
+                data_cache=data_cache, has_liquidations=has_liqs,
             )
         elif config.mode == "full":
             await self._replay_full(
-                config, loader, registry, signal_engine, sim
+                config, loader, registry, signal_engine, sim,
+                has_liquidations=has_liqs,
             )
         else:
             await self._replay_precise(
-                config, loader, registry, signal_engine, sim, data_cache=data_cache
+                config, loader, registry, signal_engine, sim,
+                data_cache=data_cache, has_liquidations=has_liqs,
             )
 
         # 6. Cerrar posición abierta al final
@@ -351,6 +374,7 @@ class BacktestReplay:
         signal_engine: SignalEngine,
         sim: TradeSimulator,
         data_cache: Optional[dict] = None,
+        has_liquidations: bool = False,
     ) -> None:
         """Replay usando klines de 1 minuto.
 
@@ -365,7 +389,7 @@ class BacktestReplay:
         general = registry.get_module("general")
         orderflow = registry.get_module("orderflow")
         await general.initialize_for_backtest()
-        await orderflow.initialize_for_backtest()
+        await orderflow.initialize_for_backtest(has_liquidation_data=has_liquidations)
 
         # Usar caché si está disponible (evita I/O repetido en el LLM generator loop)
         if data_cache is not None and "klines" in data_cache:
@@ -376,6 +400,28 @@ class BacktestReplay:
         if df.empty:
             self.logger.warning("DataFrame de klines vacío.")
             return
+
+        # Cargar liquidaciones si están disponibles
+        liq_arr_ts: "np.ndarray | None" = None
+        liq_arr_price: "np.ndarray | None" = None
+        liq_arr_qty: "np.ndarray | None" = None
+        liq_arr_side: "list[str] | None" = None
+        liq_idx: int = 0
+        if has_liquidations:
+            df_liq = loader.load_liquidations(config.date_from, config.date_to, config.symbol)
+            if not df_liq.empty:
+                liq_arr_ts = df_liq["timestamp"].values.astype(np.int64)
+                liq_arr_price = df_liq["price"].values.astype(np.float64)
+                liq_arr_qty = df_liq["quantity"].values.astype(np.float64)
+                liq_arr_side = df_liq["side"].tolist()
+                self.logger.info(
+                    "Liquidaciones cargadas para modo fast: %d eventos", len(liq_arr_ts)
+                )
+            else:
+                self.logger.warning(
+                    "Archivos de liquidaciones existen pero están vacíos para el rango %s → %s",
+                    config.date_from, config.date_to,
+                )
 
         total = len(df)
         self.logger.info("Procesando %d klines (modo vectorizado)...", total)
@@ -436,6 +482,21 @@ class BacktestReplay:
             buy_vol     = float(tbv_arr[idx])
             sell_vol    = max(0.0, volume - buy_vol)
             pv_sum      = price_close * volume  # aproximación con close
+
+            # -- Inyectar liquidaciones que caen ANTES o EN este kline --
+            if liq_arr_ts is not None:
+                while liq_idx < len(liq_arr_ts) and liq_arr_ts[liq_idx] <= ts_ms:
+                    liq_event = {
+                        "timestamp": int(liq_arr_ts[liq_idx]),
+                        "price": float(liq_arr_price[liq_idx]),
+                        "quantity": float(liq_arr_qty[liq_idx]),
+                        "side": liq_arr_side[liq_idx],
+                    }
+                    try:
+                        await registry.process_liquidation(liq_event)
+                    except Exception as exc:
+                        self.logger.debug("Error process_liquidation (fast): %s", exc)
+                    liq_idx += 1
 
             # -- Detectar cierres de periodos --
             _t_period = time.perf_counter()
@@ -599,6 +660,7 @@ class BacktestReplay:
         signal_engine: SignalEngine,
         sim: TradeSimulator,
         data_cache: Optional[dict] = None,
+        has_liquidations: bool = False,
     ) -> None:
         """Replay aggTrades vectorizado con numpy.
 
@@ -613,7 +675,7 @@ class BacktestReplay:
         general = registry.get_module("general")
         orderflow = registry.get_module("orderflow")
         await general.initialize_for_backtest()
-        await orderflow.initialize_for_backtest()
+        await orderflow.initialize_for_backtest(has_liquidation_data=has_liquidations)
 
         # Cargar OI history
         if data_cache is not None and "oi_lookup" in data_cache:
@@ -651,6 +713,23 @@ class BacktestReplay:
         last_price   = 0.0
         ts_last      = 0
         seg_global   = 0  # contador global de segmentos para logs y asyncio.sleep
+
+        # Cargar liquidaciones para el modo precise (todo el rango en numpy)
+        liq_arr_ts_p: "np.ndarray | None" = None
+        liq_arr_price_p: "np.ndarray | None" = None
+        liq_arr_qty_p: "np.ndarray | None" = None
+        liq_arr_side_p: "list[str] | None" = None
+        liq_idx_p: int = 0
+        if has_liquidations:
+            df_liq_p = loader.load_liquidations(config.date_from, config.date_to, config.symbol)
+            if not df_liq_p.empty:
+                liq_arr_ts_p = df_liq_p["timestamp"].values.astype(np.int64)
+                liq_arr_price_p = df_liq_p["price"].values.astype(np.float64)
+                liq_arr_qty_p = df_liq_p["quantity"].values.astype(np.float64)
+                liq_arr_side_p = df_liq_p["side"].tolist()
+                self.logger.info(
+                    "Liquidaciones cargadas para modo precise: %d eventos", len(liq_arr_ts_p)
+                )
 
         # Decidir fuente de datos: caché (rango corto, LLM generator) o streaming día a día
         if data_cache is not None and "agg_trades" in data_cache:
@@ -699,6 +778,21 @@ class BacktestReplay:
                 seg_low  = float(price_sl.min())
                 seg_open = float(price_sl[0])
                 seg_close= float(price_sl[-1])
+
+                # -- Inyectar liquidaciones que caen ANTES o EN este segmento --
+                if liq_arr_ts_p is not None:
+                    while liq_idx_p < len(liq_arr_ts_p) and liq_arr_ts_p[liq_idx_p] <= ts_last:
+                        liq_event = {
+                            "timestamp": int(liq_arr_ts_p[liq_idx_p]),
+                            "price": float(liq_arr_price_p[liq_idx_p]),
+                            "quantity": float(liq_arr_qty_p[liq_idx_p]),
+                            "side": liq_arr_side_p[liq_idx_p],
+                        }
+                        try:
+                            await registry.process_liquidation(liq_event)
+                        except Exception as exc:
+                            self.logger.debug("Error process_liquidation (precise): %s", exc)
+                        liq_idx_p += 1
 
                 # MAE/MFE + ExitManager
                 if sim.position_open:
@@ -840,12 +934,16 @@ class BacktestReplay:
         registry: IndicatorRegistry,
         signal_engine: SignalEngine,
         sim: TradeSimulator,
+        has_liquidations: bool = False,
     ) -> None:
-        """Replay entrelazando aggTrades y depth snapshots 1s.
+        """Replay entrelazando aggTrades, depth snapshots 1s y liquidaciones.
 
         Para cada snapshot de depth:
           - Reconstruye dict {bids: [[p,q],...], asks: [[p,q],...], timestamp: ms}
           - Llama registry.process_depth() → activa BookTracker + Módulo 3.2
+
+        Para cada liquidación:
+          - Llama registry.process_liquidation() → activa LiquidationTracker
 
         Para cada aggTrade (ya en modo vectorizado por segmentos 5m):
           - Igual que _replay_precise
@@ -867,12 +965,36 @@ class BacktestReplay:
                 "Sin depth snapshots para el rango. El Módulo 3.2 no se activará en este backtest."
             )
 
+        # Cargar liquidaciones para modo full
+        liq_arr_ts_f: "np.ndarray | None" = None
+        liq_arr_price_f: "np.ndarray | None" = None
+        liq_arr_qty_f: "np.ndarray | None" = None
+        liq_arr_side_f: "list[str] | None" = None
+        liq_idx_f: int = 0
+        if has_liquidations:
+            df_liq_f = loader.load_liquidations(config.date_from, config.date_to, config.symbol)
+            if not df_liq_f.empty:
+                liq_arr_ts_f = df_liq_f["timestamp"].values.astype(np.int64)
+                liq_arr_price_f = df_liq_f["price"].values.astype(np.float64)
+                liq_arr_qty_f = df_liq_f["quantity"].values.astype(np.float64)
+                liq_arr_side_f = df_liq_f["side"].tolist()
+                self.logger.info(
+                    "Liquidaciones cargadas para modo full: %d eventos", len(liq_arr_ts_f)
+                )
+            else:
+                self.logger.warning(
+                    "Archivos de liquidaciones existen pero están vacíos para el rango %s → %s",
+                    config.date_from, config.date_to,
+                )
+
         total_trades = len(df_trades)
         total_depth = len(df_depth) if not df_depth.empty else 0
+        total_liqs = len(liq_arr_ts_f) if liq_arr_ts_f is not None else 0
         self.logger.info(
-            "Procesando %d aggTrades + %d depth snapshots (modo full)...",
+            "Procesando %d aggTrades + %d depth snapshots + %d liquidaciones (modo full)...",
             total_trades,
             total_depth,
+            total_liqs,
         )
 
         # Cargar OI history
@@ -958,6 +1080,21 @@ class BacktestReplay:
                     except Exception as exc:
                         self.logger.debug("Error process_depth: %s", exc)
                     depth_idx += 1
+
+            # ── Inyectar liquidaciones que caen ANTES o EN este segmento ──
+            if liq_arr_ts_f is not None:
+                while liq_idx_f < len(liq_arr_ts_f) and liq_arr_ts_f[liq_idx_f] <= ts_last:
+                    liq_event = {
+                        "timestamp": int(liq_arr_ts_f[liq_idx_f]),
+                        "price": float(liq_arr_price_f[liq_idx_f]),
+                        "quantity": float(liq_arr_qty_f[liq_idx_f]),
+                        "side": liq_arr_side_f[liq_idx_f],
+                    }
+                    try:
+                        await registry.process_liquidation(liq_event)
+                    except Exception as exc:
+                        self.logger.debug("Error process_liquidation (full): %s", exc)
+                    liq_idx_f += 1
 
             buy_mask = ~ibm_sl
             buy_vol  = float(qty_sl[buy_mask].sum())

@@ -75,6 +75,66 @@ class DataLoader:
             date_from, date_to, symbol, "depth_snapshots", "timestamp"
         )
 
+    def load_liquidations(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga liquidaciones grabadas por el LiquidationRecorder, ordenadas por timestamp.
+
+        Returns:
+            DataFrame con columnas: timestamp (int64 ms), price (float64),
+            quantity (float64), side (str). DataFrame vacío si no hay datos.
+        """
+        return self._load_range(
+            date_from, date_to, symbol, "liquidations", "timestamp"
+        )
+
+    def iter_liquidations_by_day(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ):
+        """Genera un DataFrame de liquidaciones por día.
+
+        Yields:
+            (date_str, pd.DataFrame) — un día a la vez, ordenado por timestamp.
+        """
+        dates = self._date_range(date_from, date_to)
+        dir_path = self._get_dir(symbol, "liquidations")
+
+        for date_str in dates:
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if not os.path.exists(path):
+                logger.debug("Archivo de liquidaciones no encontrado: %s", path)
+                continue
+            try:
+                df = pd.read_parquet(path)
+                if "timestamp" in df.columns:
+                    df.sort_values("timestamp", inplace=True)
+                    df.reset_index(drop=True, inplace=True)
+                yield date_str, df
+            except Exception as exc:
+                logger.error("Error leyendo liquidaciones %s: %s", path, exc)
+
+    def has_liquidations(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> bool:
+        """Retorna True si hay al menos un archivo de liquidaciones en el rango.
+
+        Args:
+            date_from: Fecha de inicio (YYYY-MM-DD).
+            date_to: Fecha de fin (YYYY-MM-DD).
+            symbol: Símbolo en minúsculas.
+
+        Returns:
+            True si existe al menos un Parquet de liquidaciones en el rango.
+        """
+        dir_path = self._get_dir(symbol, "liquidations")
+        if not os.path.isdir(dir_path):
+            return False
+        for date_str in self._date_range(date_from, date_to):
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if os.path.exists(path):
+                return True
+        return False
+
     # ------------------------------------------------------------------
     # Disponibilidad y rangos
     # ------------------------------------------------------------------
