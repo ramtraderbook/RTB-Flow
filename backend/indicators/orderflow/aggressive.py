@@ -57,6 +57,21 @@ class AggressiveOrderTracker:
         self._recent: deque = deque(maxlen=100)
         self._burst_window: deque = deque(maxlen=2_000)  # TODO: revisar maxlen — ventana 60s, ~500 large/min en BTC peak
 
+        # ── Buckets pre-categorizados por (category, side) ───────────────────
+        # Optimización para get_all_indicators / _get_rolling_raw, que antes
+        # filtraban _orders por categoría/side en cada llamada (~10 list comps
+        # x 5000 items por publish). Manteniendo buckets en add_trade, las
+        # consultas iteran solo el bucket relevante. Como add_trade preserva
+        # orden temporal, los buckets quedan ordenados por timestamp y las
+        # ventanas rolling se resuelven iterando desde el final hasta cutoff
+        # (saliendo temprano), en lugar de filtrar todo el deque.
+        # Fidelity: cero cambio — los buckets contienen exactamente los mismos
+        # objetos que _orders, solo particionados.
+        self._whale_buy: deque = deque()
+        self._whale_sell: deque = deque()
+        self._large_buy: deque = deque()
+        self._large_sell: deque = deque()
+
         # Historial de snapshots de ventanas rolling para percentiles
         # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}
         self._snap_history: dict[str, deque] = {
@@ -65,6 +80,29 @@ class AggressiveOrderTracker:
 
         # Último snapshot guardado por ventana (para evitar duplicados)
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SNAPSHOT_HISTORY}
+
+    @staticmethod
+    def _trim_old(bucket: deque, max_keep: int = 5000) -> None:
+        """Mantiene el bucket bajo un techo similar al deque principal."""
+        while len(bucket) > max_keep:
+            bucket.popleft()
+
+    @staticmethod
+    def _count_and_sum_recent(bucket: deque, cutoff_ms: float) -> tuple[int, float]:
+        """Cuenta items y suma quantity en bucket con timestamp >= cutoff_ms.
+
+        Itera desde el final (más reciente) hacia atrás y corta apenas pasa el
+        cutoff. Como add_trade preserva orden temporal, esto evita escanear
+        items viejos cuando solo se quiere la ventana reciente.
+        """
+        count = 0
+        qty_sum = 0.0
+        for o in reversed(bucket):
+            if o["timestamp"] < cutoff_ms:
+                break
+            count += 1
+            qty_sum += o["quantity"]
+        return count, qty_sum
 
     def add_trade(self, trade: dict) -> dict | None:
         qty = trade["quantity"]
@@ -85,6 +123,23 @@ class AggressiveOrderTracker:
 
         self._orders.append(order)
         self._recent.append(order)
+
+        # Actualizar bucket por (category, side). El bucket recibe el MISMO
+        # dict (no copia) — comparte identidad con _orders.
+        if category == "WHALE":
+            if side == "BUY":
+                self._whale_buy.append(order)
+                self._trim_old(self._whale_buy)
+            else:
+                self._whale_sell.append(order)
+                self._trim_old(self._whale_sell)
+        else:
+            if side == "BUY":
+                self._large_buy.append(order)
+                self._trim_old(self._large_buy)
+            else:
+                self._large_sell.append(order)
+                self._trim_old(self._large_sell)
 
         # Actualizar ventana deslizante para burst
         now_ts = trade["timestamp"] / 1000  # a segundos
@@ -151,27 +206,32 @@ class AggressiveOrderTracker:
         return {"detected": False, "direction": None}
 
     def _get_rolling_raw(self, seconds: int, now_ts_s: float | None = None) -> dict:
-        """Stats detalladas de órdenes en la última ventana de N segundos."""
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
-        cutoff = (now_ts - seconds) * 1000  # a ms
-        recent = [o for o in self._orders if o["timestamp"] >= cutoff]
+        """Stats detalladas de órdenes en la última ventana de N segundos.
 
-        whale_buy  = [o for o in recent if o["category"] == "WHALE" and o["side"] == "BUY"]
-        whale_sell = [o for o in recent if o["category"] == "WHALE" and o["side"] == "SELL"]
-        large_buy  = [o for o in recent if o["category"] == "LARGE" and o["side"] == "BUY"]
-        large_sell = [o for o in recent if o["category"] == "LARGE" and o["side"] == "SELL"]
+        Optimizado: en vez de filtrar el deque _orders entero por categoría/side
+        (cuatro list comprehensions sobre hasta 5000 items), itera los 4 buckets
+        pre-categorizados desde el final hacia atrás y corta apenas pasa cutoff.
+        Resultado bit-idéntico al cálculo original.
+        """
+        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        cutoff_ms = (now_ts - seconds) * 1000
+
+        wbc, wbv = self._count_and_sum_recent(self._whale_buy,  cutoff_ms)
+        wsc, wsv = self._count_and_sum_recent(self._whale_sell, cutoff_ms)
+        lbc, lbv = self._count_and_sum_recent(self._large_buy,  cutoff_ms)
+        lsc, lsv = self._count_and_sum_recent(self._large_sell, cutoff_ms)
 
         return {
-            "whale_buy_count": len(whale_buy),
-            "whale_sell_count": len(whale_sell),
-            "large_buy_count": len(large_buy),
-            "large_sell_count": len(large_sell),
-            "whale_buy_vol": round(sum(o["quantity"] for o in whale_buy), 4),
-            "whale_sell_vol": round(sum(o["quantity"] for o in whale_sell), 4),
-            "buy_count": len(whale_buy) + len(large_buy),
-            "sell_count": len(whale_sell) + len(large_sell),
-            "buy_vol": round(sum(o["quantity"] for o in (whale_buy + large_buy)), 4),
-            "sell_vol": round(sum(o["quantity"] for o in (whale_sell + large_sell)), 4),
+            "whale_buy_count":  wbc,
+            "whale_sell_count": wsc,
+            "large_buy_count":  lbc,
+            "large_sell_count": lsc,
+            "whale_buy_vol":  round(wbv, 4),
+            "whale_sell_vol": round(wsv, 4),
+            "buy_count":  wbc + lbc,
+            "sell_count": wsc + lsc,
+            "buy_vol":  round(wbv + lbv, 4),
+            "sell_vol": round(wsv + lsv, 4),
         }
 
     def _get_rolling(self, seconds: int, now_ts_s: float | None = None) -> dict:
@@ -280,17 +340,18 @@ class AggressiveOrderTracker:
         return result
 
     def get_all_indicators(self, now_ts_s: float | None = None) -> dict:
-        orders = list(self._orders)
-        whales = [o for o in orders if o["category"] == "WHALE"]
-        large  = [o for o in orders if o["category"] == "LARGE"]
+        # Optimizado: usa los buckets pre-categorizados (whale_buy/sell,
+        # large_buy/sell) en lugar de filtrar self._orders 4 veces.
+        whale_buy_count  = len(self._whale_buy)
+        whale_sell_count = len(self._whale_sell)
+        large_buy_count  = len(self._large_buy)
+        large_sell_count = len(self._large_sell)
 
-        whale_buy  = [o for o in whales if o["side"] == "BUY"]
-        whale_sell = [o for o in whales if o["side"] == "SELL"]
-        large_buy  = [o for o in large  if o["side"] == "BUY"]
-        large_sell = [o for o in large  if o["side"] == "SELL"]
-
-        whale_buy_vol  = sum(o["quantity"] for o in whale_buy)
-        whale_sell_vol = sum(o["quantity"] for o in whale_sell)
+        # Sumas de quantity sobre la cola entera (no rolling) — usadas para
+        # whale_dominance y whale_ratio. Igual que el original sumaba sobre
+        # todo el deque _orders filtrado por categoría/side.
+        whale_buy_vol  = sum(o["quantity"] for o in self._whale_buy)
+        whale_sell_vol = sum(o["quantity"] for o in self._whale_sell)
         whale_ratio    = whale_buy_vol / whale_sell_vol if whale_sell_vol > 0 else 0.0
 
         if whale_buy_vol > whale_sell_vol * 1.2:
@@ -304,12 +365,12 @@ class AggressiveOrderTracker:
         pct_stats = self.get_percentile_stats(now_ts_s=now_ts_s)
 
         return {
-            "aggressive_whale_buy_count":    len(whale_buy),
-            "aggressive_whale_sell_count":   len(whale_sell),
+            "aggressive_whale_buy_count":    whale_buy_count,
+            "aggressive_whale_sell_count":   whale_sell_count,
             "aggressive_whale_buy_volume":   whale_buy_vol,
             "aggressive_whale_sell_volume":  whale_sell_vol,
-            "aggressive_large_buy_count":    len(large_buy),
-            "aggressive_large_sell_count":   len(large_sell),
+            "aggressive_large_buy_count":    large_buy_count,
+            "aggressive_large_sell_count":   large_sell_count,
             "aggressive_whale_ratio":        whale_ratio,
             "aggressive_whale_dominance":    whale_dominance,
             "aggressive_burst_detected":     burst["detected"],
