@@ -79,12 +79,18 @@ import gzip
 import logging
 import pickle
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 
 CACHE_FORMAT_VERSION = 1
+
+
+def _day_key_from_ts_ms(ts_ms: int) -> str:
+    """Devuelve YYYY-MM-DD UTC del timestamp (formato día canónico)."""
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
 def _git_short_sha() -> str:
@@ -184,47 +190,213 @@ class CacheBuilder:
         return stats
 
 
+class DailyCacheBuilder:
+    """Versión multi-día del CacheBuilder.
+
+    Escribe un archivo por día UTC en cache_dir/YYYY-MM-DD.pkl.gz.
+    Auto-flush al detectar cambio de día (basado en ts_first del segmento).
+
+    Permite construir cache incrementalmente:
+      - Hoy buildeás 2026-01-01 a 2026-03-31 → 90 archivos
+      - Mañana extendés a 2026-06-30 → solo build 91 días nuevos
+      - Cualquier strategy puede evaluar sobre cualquier subset de días
+        sin re-buildear nada.
+    """
+
+    def __init__(self, cache_dir: str | Path, metadata_base: dict) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.metadata_base = {
+            "version": CACHE_FORMAT_VERSION,
+            "code_hash": _git_short_sha(),
+            **metadata_base,
+        }
+        self._current_day: str | None = None
+        self._events: list[dict] = []
+        self._days_written: list[str] = []
+
+    def _maybe_rollover(self, ts_ms: int) -> None:
+        """Detecta cambio de día y flushea el buffer actual."""
+        day = _day_key_from_ts_ms(ts_ms)
+        if day != self._current_day:
+            self._flush_current_day()
+            self._current_day = day
+
+    def _flush_current_day(self) -> None:
+        if not self._events or self._current_day is None:
+            return
+        path = self.cache_dir / f"{self._current_day}.pkl.gz"
+        metadata = {**self.metadata_base, "day": self._current_day}
+        payload = {"metadata": metadata, "events": self._events}
+        with gzip.open(path, "wb", compresslevel=4) as fh:
+            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        size_mb = path.stat().st_size / (1024 * 1024)
+        logger.info(
+            "  cache day %s: %d events (%.2f MB)",
+            self._current_day, len(self._events), size_mb,
+        )
+        self._days_written.append(self._current_day)
+        self._events = []
+
+    def record_segment(
+        self,
+        ts_first: int,
+        ts_last: int,
+        seg_high: float,
+        seg_low: float,
+        seg_close: float,
+    ) -> None:
+        self._maybe_rollover(ts_first)
+        self._events.append({
+            "type": "seg",
+            "ts_first": ts_first,
+            "ts_last": ts_last,
+            "seg_high": seg_high,
+            "seg_low": seg_low,
+            "seg_close": seg_close,
+        })
+
+    def record_evaluate(self, ts: int, snapshot: dict[str, dict[str, Any]]) -> None:
+        self._maybe_rollover(ts)
+        self._events.append({"type": "eval", "ts": ts, "snapshot": snapshot})
+
+    def record_daily_reset(self) -> None:
+        # NOTA: daily_reset se dispara DESPUÉS del cruce de día. Para que el
+        # reset quede en el día NUEVO (no en el anterior), no hacemos
+        # rollover acá — el próximo record_segment con el nuevo ts ya
+        # rollover'á y este reset terminará en el archivo correcto si lo
+        # consumimos primero. Pero como queremos que el reset_daily se
+        # ejecute al INICIO del día nuevo, lo metemos al buffer corriente
+        # y dejamos que se flushee con el día actual o el nuevo segun
+        # cuando aparezca. En la práctica, daily_reset llega DESPUÉS de un
+        # segmento del nuevo día (ese segmento ya rollover'ó), así que el
+        # reset cae en el día nuevo. ✓
+        self._events.append({"type": "daily_reset"})
+
+    def finalize(self) -> dict:
+        """Flushea el último día y retorna stats."""
+        self._flush_current_day()
+        total_size_mb = sum(
+            (self.cache_dir / f"{d}.pkl.gz").stat().st_size
+            for d in self._days_written
+        ) / (1024 * 1024)
+        stats = {
+            "days_written": len(self._days_written),
+            "first_day": self._days_written[0] if self._days_written else None,
+            "last_day": self._days_written[-1] if self._days_written else None,
+            "total_size_mb": round(total_size_mb, 2),
+            "dir": str(self.cache_dir),
+        }
+        logger.info(
+            "DailyCache built: %s — %d days, %.2f MB total",
+            self.cache_dir, len(self._days_written), total_size_mb,
+        )
+        return stats
+
+
 class CacheReader:
-    """Lee el cache y expone iterador cronológico de eventos."""
+    """Lee uno o más caches y expone iterador cronológico de eventos.
 
-    def __init__(self, cache_path: str | Path) -> None:
+    Acepta:
+    - Path a un archivo .pkl.gz único (cache de un build full-range)
+    - Path a un directorio con archivos YYYY-MM-DD.pkl.gz (cache multi-día)
+
+    En modo directorio, opcionalmente filtra por date_from/date_to inclusivo
+    (ambos en formato YYYY-MM-DD). Los días se cargan en orden cronológico.
+    """
+
+    def __init__(
+        self,
+        cache_path: str | Path,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> None:
         self.cache_path = Path(cache_path)
-        with gzip.open(self.cache_path, "rb") as fh:
-            payload = pickle.load(fh)
-        self.metadata: dict = payload["metadata"]
-        self._events: list[dict] = payload["events"]
+        self._files: list[Path] = []
+        self._metadatas: list[dict] = []
 
-        if self.metadata.get("version") != CACHE_FORMAT_VERSION:
-            raise ValueError(
-                f"Cache version mismatch: file={self.metadata.get('version')} "
-                f"expected={CACHE_FORMAT_VERSION}. Rebuild cache."
-            )
+        if self.cache_path.is_dir():
+            day_files = sorted(self.cache_path.glob("*.pkl.gz"))
+            for f in day_files:
+                # f.name = "2026-01-01.pkl.gz" → day = "2026-01-01"
+                # f.stem solo quita el último sufijo (.gz), no ambos.
+                day = f.name.replace(".pkl.gz", "")
+                if date_from is not None and day < date_from:
+                    continue
+                if date_to is not None and day > date_to:
+                    continue
+                self._files.append(f)
+            if not self._files:
+                raise FileNotFoundError(
+                    f"No cache files in {self.cache_path} matching "
+                    f"date_from={date_from} date_to={date_to}"
+                )
+        else:
+            self._files.append(self.cache_path)
+
+        # Cargar metadatas (sin events aún — events se streamean en iter_events)
+        for f in self._files:
+            with gzip.open(f, "rb") as fh:
+                payload = pickle.load(fh)
+            meta = payload["metadata"]
+            if meta.get("version") != CACHE_FORMAT_VERSION:
+                raise ValueError(
+                    f"Cache version mismatch: file={f.name} v={meta.get('version')} "
+                    f"expected={CACHE_FORMAT_VERSION}. Rebuild."
+                )
+            self._metadatas.append(meta)
+
+        # Compatibilidad con la interfaz vieja: si es un solo archivo, exponer
+        # metadata como antes. Si es multi-día, expone metadata del primer día.
+        self.metadata: dict = self._metadatas[0] if self._metadatas else {}
+        # Cache total de eventos (lazy si no se itera, pero len() lo materializa)
+        self._cached_events: list[dict] | None = None
+
+    def _materialize(self) -> list[dict]:
+        if self._cached_events is None:
+            events: list[dict] = []
+            for f in self._files:
+                with gzip.open(f, "rb") as fh:
+                    payload = pickle.load(fh)
+                events.extend(payload["events"])
+            self._cached_events = events
+        return self._cached_events
 
     def iter_events(self) -> Iterator[dict]:
-        """Iterador cronológico de eventos. El consumer despacha por tipo."""
-        return iter(self._events)
+        """Iterador cronológico — concatena días en orden si es multi-día."""
+        return iter(self._materialize())
 
     def __len__(self) -> int:
-        return len(self._events)
+        return len(self._materialize())
 
     @property
     def code_hash(self) -> str:
         return self.metadata.get("code_hash", "unknown")
 
+    @property
+    def n_days(self) -> int:
+        """Número de archivos de día cargados (1 si es single-file)."""
+        return len(self._files)
+
     def assert_compatible_code(self) -> None:
-        """Warning si el cache fue construido con otro commit del código.
+        """Warning si algún día del cache fue construido con otro commit.
 
         No falla — el usuario decide si confiar en el cache. Pero logueamos
         loud para que no confunda resultados entre commits con cambios
         sensibles al pipeline de indicadores.
         """
         current = _git_short_sha()
-        if current != self.code_hash and self.code_hash != "unknown":
+        mismatches = [
+            (f.name, meta.get("code_hash", "?"))
+            for f, meta in zip(self._files, self._metadatas)
+            if meta.get("code_hash") not in (current, "unknown")
+        ]
+        if mismatches:
             logger.warning(
-                "Cache built with code_hash=%s, current=%s — pipeline puede "
-                "haber cambiado. Considerar rebuild si los resultados se "
-                "desvían.",
-                self.code_hash, current,
+                "Cache built with %d files con code_hash distinto al actual (%s). "
+                "Pipeline puede haber cambiado — considerar rebuild. "
+                "Ejemplos: %s",
+                len(mismatches), current, mismatches[:3],
             )
 
 
@@ -258,6 +430,8 @@ async def replay_strategy_from_cache(
     cache_path: str | Path,
     strategy_yaml_path: str | Path,
     config,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict:
     """Evalúa una strategy contra un indicator stream cache pre-construido.
 
@@ -265,9 +439,14 @@ async def replay_strategy_from_cache(
     Speedup esperado: 50-100x vs full replay para iteración de strategies.
 
     Args:
-        cache_path: ruta al cache (.pkl.gz) generado por --build-cache
-        strategy_yaml_path: ruta a un YAML de strategy (o directorio)
-        config: BacktestConfig (initial_capital, leverage, etc.)
+        cache_path: ruta a .pkl.gz único O a un directorio con días
+            YYYY-MM-DD.pkl.gz (multi-day cache).
+        strategy_yaml_path: ruta a un YAML de strategy (o directorio).
+        config: BacktestConfig (initial_capital, leverage, etc.).
+        date_from: filtra días desde (formato YYYY-MM-DD, solo si cache_path
+            es un directorio).
+        date_to: filtra días hasta (formato YYYY-MM-DD, solo si cache_path
+            es un directorio).
 
     Returns:
         Dict con metrics, trades, equity_curve — mismo shape que
@@ -279,7 +458,7 @@ async def replay_strategy_from_cache(
     from backend.backtest.metrics import BacktestMetrics
     from backend.signals.engine import SignalEngine
 
-    reader = CacheReader(cache_path)
+    reader = CacheReader(cache_path, date_from=date_from, date_to=date_to)
     reader.assert_compatible_code()
 
     # Setup minimal: registry vacío (los modules SOLO van a recibir snapshots).
@@ -408,6 +587,8 @@ async def evaluate_strategies_from_cache(
     cache_path: str | Path,
     strategy_yaml_paths: list[str | Path],
     config,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, dict]:
     """Evalúa MUCHAS strategies contra el mismo cache en una sola pasada.
 
@@ -443,7 +624,7 @@ async def evaluate_strategies_from_cache(
     from backend.backtest.metrics import BacktestMetrics
     from backend.signals.engine import SignalEngine
 
-    reader = CacheReader(cache_path)
+    reader = CacheReader(cache_path, date_from=date_from, date_to=date_to)
     reader.assert_compatible_code()
 
     if config.mode == "full":

@@ -110,6 +110,15 @@ Ejemplos:
              "Ese cache despues se puede usar para evaluar otras strategies sin "
              "re-correr el replay completo (ver replay_strategy_from_cache).",
     )
+    parser.add_argument(
+        "--build-cache-dir",
+        metavar="DIR",
+        default=None,
+        help="Como --build-cache pero escribe un archivo por día UTC en el "
+             "directorio (YYYY-MM-DD.pkl.gz). Permite cache incremental: "
+             "extender rangos sin re-buildear lo ya cacheado. RECOMENDADO para "
+             "rangos largos (semanas/meses).",
+    )
 
     return parser.parse_args()
 
@@ -188,9 +197,21 @@ async def run_backtest(args) -> None:
     try:
         replay = BacktestReplay()
 
-        # Si se pidió build-cache, instanciar CacheBuilder y pasarlo al replay
+        # Si se pidió build-cache(-dir), instanciar el builder apropiado y
+        # pasarlo al replay.
         cache_builder = None
-        if args.build_cache:
+        if args.build_cache_dir:
+            from backend.backtest.indicator_cache import DailyCacheBuilder
+            cache_builder = DailyCacheBuilder(
+                cache_dir=args.build_cache_dir,
+                metadata_base={
+                    "symbol": args.symbol,
+                    "mode": args.mode,
+                    "indicator_update_interval": 5,
+                    "built_by_strategy": args.strategy,
+                },
+            )
+        elif args.build_cache:
             from backend.backtest.indicator_cache import CacheBuilder
             cache_builder = CacheBuilder(
                 output_path=args.build_cache,
@@ -210,9 +231,14 @@ async def run_backtest(args) -> None:
 
         if cache_builder is not None:
             stats = cache_builder.finalize()
-            print(f"\nIndicator cache built: {stats['path']}")
-            print(f"  events={stats['events_total']} (segs={stats['segments']} evals={stats['evaluates']})")
-            print(f"  size={stats['file_size_mb']} MB")
+            if "days_written" in stats:
+                print(f"\nDailyIndicatorCache built: {stats['dir']}")
+                print(f"  days={stats['days_written']} ({stats['first_day']} -> {stats['last_day']})")
+                print(f"  total_size={stats['total_size_mb']} MB")
+            else:
+                print(f"\nIndicator cache built: {stats['path']}")
+                print(f"  events={stats['events_total']} (segs={stats['segments']} evals={stats['evaluates']})")
+                print(f"  size={stats['file_size_mb']} MB")
 
         print(f"\nReporte guardado en: {result['report_dir']}")
         if result.get("run_id"):
