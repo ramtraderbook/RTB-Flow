@@ -84,15 +84,31 @@ class NakedVPOCTracker:
             naked = naked[-self.max_history:]
         self._vpocs[timeframe] = naked + visited[-10:]
 
-    def check_price(self, current_price: float, timeframe: str | None = None) -> list[dict]:
+    def check_price(
+        self,
+        current_price: float,
+        timeframe: str | None = None,
+        now_ts_ms: int | None = None,
+    ) -> list[dict]:
         """Verifica si el precio actual toca algún VPOC naked.
 
         Cada TF usa su propia tolerancia — evita que un toque de scalping en 5m
         cancele un VPOC de 1D que el AI Module necesita para contexto macro.
         Si se pasa timeframe, solo evalúa ese TF.
 
+        Args:
+            current_price: precio actual.
+            timeframe: si se pasa, solo evalúa ese TF.
+            now_ts_ms: sim-time del momento del check (en ms). En backtest
+                debe pasarse para que `visited_at` sea sim-time. Si None,
+                cae a wall-clock (live default).
+
         Retorna lista de VPOCs recién visitados.
         """
+        if now_ts_ms is not None and now_ts_ms > 0:
+            now_dt = datetime.fromtimestamp(now_ts_ms / 1000.0, tz=timezone.utc)
+        else:
+            now_dt = datetime.now(timezone.utc)
         newly_visited = []
         tfs = [timeframe] if timeframe else list(self._vpocs.keys())
         for tf in tfs:
@@ -102,7 +118,7 @@ class NakedVPOCTracker:
                     continue
                 if abs(vpoc["price"] - current_price) / vpoc["price"] <= tol:
                     vpoc["visited"] = True
-                    vpoc["visited_at"] = datetime.now(timezone.utc)
+                    vpoc["visited_at"] = now_dt
                     newly_visited.append(vpoc.copy())
         return newly_visited
 
@@ -400,7 +416,7 @@ class FootprintCalculator:
         self._check_counter += 1
         if self._check_counter >= 10:
             self._check_counter = 0
-            newly_visited = self.naked_vpoc_tracker.check_price(price)
+            newly_visited = self.naked_vpoc_tracker.check_price(price, now_ts_ms=trade_ts_ms)
             for vpoc in newly_visited:
                 # DEBUG (no INFO): en trade-aware se dispara cientos de veces por segundo
                 # y mata performance en backtest. En live el throttle de 10 trades alcanza.
@@ -502,11 +518,21 @@ class FootprintCalculator:
                 if p["price"] == vpoc_price:
                     vpoc_volume = p["total_vol"]
                     break
+            # FIDELITY: bar_close_time = sim-time del cierre de barra
+            # (period_start + duración del TF). Antes usaba datetime.now()
+            # que en backtest era wall-clock del momento del backtest, no
+            # la sim-time del bar close. Eso rompía cualquier age-of-VPOC
+            # downstream (por ej. naked VPOC age en days).
+            tf_duration_ms = int(TIMEFRAMES.get(timeframe, 0)) * 1000
+            bar_close_ts_ms = period_start_ms + tf_duration_ms
+            bar_close_time = datetime.fromtimestamp(
+                bar_close_ts_ms / 1000.0, tz=timezone.utc
+            )
             self.naked_vpoc_tracker.add_vpoc(
                 timeframe=timeframe,
                 vpoc_price=vpoc_price,
                 vpoc_volume=vpoc_volume,
-                bar_close_time=datetime.now(timezone.utc),
+                bar_close_time=bar_close_time,
             )
             self.naked_vpoc_tracker.increment_bars(timeframe)
 

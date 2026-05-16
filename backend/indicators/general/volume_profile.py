@@ -477,8 +477,16 @@ class NakedVPOCTracker:
             result.extend(vpocs)
         return result
 
-    def get_nearest(self, current_price: float) -> dict | None:
+    def get_nearest(
+        self, current_price: float, now_ts_s: float | None = None
+    ) -> dict | None:
         """Encuentra el naked VPOC más cercano al precio actual.
+
+        Args:
+            current_price: precio actual.
+            now_ts_s: sim-time del momento del query (en segundos, epoch).
+                En backtest debe pasarse para que age_days sea sim-time.
+                Si None, cae a wall-clock (ok en live).
 
         Returns:
             Dict con price, timeframe, date_formed, distance_usd, age_days
@@ -491,10 +499,14 @@ class NakedVPOCTracker:
         nearest = min(all_vpocs, key=lambda v: abs(current_price - v["price"]))
         distance = abs(current_price - nearest["price"])
 
-        # Calcular age_days
+        # FIDELITY: usar now_ts_s (sim-time) si lo provee el caller.
         try:
             formed = datetime.fromisoformat(nearest["date_formed"].replace("Z", "+00:00"))
-            age_days = (datetime.now(timezone.utc) - formed).days
+            if now_ts_s is not None and now_ts_s > 0:
+                now_dt = datetime.fromtimestamp(now_ts_s, tz=timezone.utc)
+            else:
+                now_dt = datetime.now(timezone.utc)
+            age_days = (now_dt - formed).days
         except (ValueError, TypeError):
             age_days = 0
 
@@ -873,8 +885,9 @@ class VolumeProfileCalculator:
         naked_taps = self._naked.check_naked_vpoc_tap(price, now_s, self._tap)
         result.update(naked_taps)
 
-        # Nearest naked VPOC
-        nearest = self._naked.get_nearest(price)
+        # Nearest naked VPOC — pasar sim-time para age_days correcto en backtest
+        nearest_now_s = self._current_ts_ms / 1000.0 if self._current_ts_ms > 0 else None
+        nearest = self._naked.get_nearest(price, now_ts_s=nearest_now_s)
         result["naked_vpoc_nearest"] = nearest
 
         return result
@@ -896,10 +909,23 @@ class VolumeProfileCalculator:
         return None
 
     def _calc_age_days(self, date_formed: str) -> int:
-        """Calcula la edad en días desde la fecha de formación."""
+        """Calcula la edad en días desde la fecha de formación.
+
+        FIDELITY: usa el timestamp del último trade procesado (sim-time en
+        backtest, wall-time en live cuando wall ≡ sim) en lugar de
+        datetime.now(). Antes, en backtest, age_days reportaba la edad
+        relativa al wall-clock de cuando se corre el backtest, no a la
+        sim-time del backtest, dando edades absurdas (ej: VPOC formado
+        en sim 2025-01-01, leído en sim 2025-03-15, daba 500 días si el
+        backtest se corría en wall 2026-05).
+        """
         try:
             formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
-            return (datetime.now(timezone.utc) - formed).days
+            if self._current_ts_ms > 0:
+                now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
+            else:
+                now_dt = datetime.now(timezone.utc)
+            return (now_dt - formed).days
         except (ValueError, TypeError):
             return 0
 

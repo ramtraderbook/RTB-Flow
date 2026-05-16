@@ -71,6 +71,11 @@ class VWAPMultiPeriod:
         self._vwap_1y: float = 0.0
 
         self._current_price: float = 0.0
+        # FIDELITY: reloj de referencia (sim-time del último trade). Usado por
+        # get_indicators para is_active de taps en lugar de datetime.now().
+        # Sin esto, en backtest los taps stored con sim-time se comparaban
+        # contra wall-time → siempre/nunca activos.
+        self._last_ts_s: float = 0.0
 
         # Tap tracker para niveles VWAP sesión
         self._tap = _VwapTapTracker()
@@ -147,6 +152,8 @@ class VWAPMultiPeriod:
         # Verificar taps después de actualizar acumuladores
         vwap_session = self._session_pv / self._session_v if self._session_v > 0 else 0.0
         now_s = ts_ms / 1000 if ts_ms else 0.0
+        if now_s > 0:
+            self._last_ts_s = now_s
         if vwap_session > 0:
             self._tap.check_tap("vwap_session", price, vwap_session, _VWAP_TAP_TOLERANCE, now_s)
             # SD bands
@@ -181,7 +188,8 @@ class VWAPMultiPeriod:
         """Retorna todos los indicadores VWAP."""
         vwap_session = self._session_pv / self._session_v if self._session_v > 0 else 0.0
         price = self._current_price
-        now_s = datetime.now(timezone.utc).timestamp()
+        # FIDELITY: usar sim-time del último trade en lugar de wall-clock.
+        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
 
         def pct_diff(vwap: float) -> float:
             """Desviación porcentual del precio vs VWAP."""

@@ -101,6 +101,12 @@ class MultiPeriodVWAPCalculator:
         self._initialized_at: datetime | None = None
         self._current_price: float = 0.0
 
+        # Reloj de referencia: actualizado por update_with_trade con sim-time
+        # del último trade. Usado por get_indicators para taps en lugar de
+        # datetime.now() (que rompía fidelity en backtest porque check_tap
+        # usa sim-time pero is_active leía wall-time → mismatch perpetuo).
+        self._last_ts_s: float = 0.0
+
         # Tap tracker para niveles VWAP multiperíodo (cooldown 300s = 5 min)
         self._tap = _VwapTapTracker()
         self._tap.register_cooldown("vwap_weekly", 300)
@@ -310,7 +316,16 @@ class MultiPeriodVWAPCalculator:
             trade_timestamp_ms: Timestamp en milisegundos (para tap tracking).
         """
         self._current_price = trade_price
-        now_s = trade_timestamp_ms / 1000 if trade_timestamp_ms else datetime.now(timezone.utc).timestamp()
+        # En backtest los trades siempre vienen con timestamp del exchange.
+        # Si por algun motivo no llega, usamos el último visto (sim-time);
+        # en último caso fallback a wall-clock para no romper en live.
+        if trade_timestamp_ms:
+            now_s = trade_timestamp_ms / 1000
+        elif self._last_ts_s > 0:
+            now_s = self._last_ts_s
+        else:
+            now_s = datetime.now(timezone.utc).timestamp()
+        self._last_ts_s = now_s
 
         # Weekly
         if self._weekly_start is not None:
@@ -448,7 +463,12 @@ class MultiPeriodVWAPCalculator:
                           Si None, usa el último trade recibido.
         """
         price = current_price if current_price is not None else self._current_price
-        now_s = datetime.now(timezone.utc).timestamp()
+        # FIDELITY: usar el sim-time del último trade procesado, NO wall-clock.
+        # Sin esto, los _tap.is_active() comparaban check_tap stored en sim-time
+        # vs is_active leído en wall-time, dando taps "siempre activos" o
+        # "nunca activos" en backtest. Bug crítico para strategies que usen
+        # vwap_*_tap como condition.
+        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
 
         def _deviation(vwap: float | None) -> tuple[float | None, str | None]:
             if vwap is None or vwap == 0 or price == 0:
