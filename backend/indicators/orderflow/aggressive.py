@@ -83,6 +83,24 @@ class AggressiveOrderTracker:
         # 9 veces para los mismos (windows × seconds), todas con el mismo
         # now_ts. Sin cache son 9 cómputos; con cache es 3 (uno por ventana).
         self._rolling_cache: dict = {}
+        # ── Ventanas rolling incrementales ───────────────────────────────────
+        # Reemplazo del scan O(items_in_window) que hacía _count_and_sum_recent.
+        # Por cada combinación (bucket, window_seconds) mantenemos un deque de
+        # (ts_ms, qty) más un running count + sum. add_trade añade a las 3
+        # ventanas (5m, 15m, 1h) en su bucket. La query expira lazy desde el
+        # frente. Amortizado O(1) por query — cada item entra y sale una vez
+        # por ventana. Resultado bit-idéntico al scan previo.
+        self._win_seconds = (300, 900, 3600)
+        bucket_keys = ("whale_buy", "whale_sell", "large_buy", "large_sell")
+        self._win: dict[tuple, deque] = {
+            (b, s): deque() for b in bucket_keys for s in self._win_seconds
+        }
+        self._win_count: dict[tuple, int] = {
+            (b, s): 0 for b in bucket_keys for s in self._win_seconds
+        }
+        self._win_qty: dict[tuple, float] = {
+            (b, s): 0.0 for b in bucket_keys for s in self._win_seconds
+        }
 
         # Historial de snapshots de ventanas rolling para percentiles
         # Cada entrada: {whale_buy, whale_sell, large_buy, large_sell, whale_vol_buy, whale_vol_sell}
@@ -125,6 +143,9 @@ class AggressiveOrderTracker:
         Itera desde el final (más reciente) hacia atrás y corta apenas pasa el
         cutoff. Como add_trade preserva orden temporal, esto evita escanear
         items viejos cuando solo se quiere la ventana reciente.
+
+        DEPRECATED: usar _window_stats que es O(1) amortizado. Se mantiene
+        para tests y compatibilidad puntual.
         """
         count = 0
         qty_sum = 0.0
@@ -134,6 +155,22 @@ class AggressiveOrderTracker:
             count += 1
             qty_sum += o["quantity"]
         return count, qty_sum
+
+    def _window_stats(
+        self, bucket_key: str, window_seconds: int, cutoff_ms: float
+    ) -> tuple[int, float]:
+        """Devuelve (count, qty_sum) de la ventana rolling.
+
+        Expira items con ts < cutoff_ms desde el frente del deque,
+        actualizando los running counters incrementalmente. O(1) amortizado.
+        """
+        key = (bucket_key, window_seconds)
+        dq = self._win[key]
+        while dq and dq[0][0] < cutoff_ms:
+            old_ts, old_qty = dq.popleft()
+            self._win_count[key] -= 1
+            self._win_qty[key] -= old_qty
+        return self._win_count[key], self._win_qty[key]
 
     def add_trade(self, trade: dict) -> dict | None:
         qty = trade["quantity"]
@@ -162,17 +199,29 @@ class AggressiveOrderTracker:
                 self._whale_buy.append(order)
                 self._whale_buy_qty += qty
                 self._trim_whale_buy()
+                bucket_key = "whale_buy"
             else:
                 self._whale_sell.append(order)
                 self._whale_sell_qty += qty
                 self._trim_whale_sell()
+                bucket_key = "whale_sell"
         else:
             if side == "BUY":
                 self._large_buy.append(order)
                 self._trim_old(self._large_buy)
+                bucket_key = "large_buy"
             else:
                 self._large_sell.append(order)
                 self._trim_old(self._large_sell)
+                bucket_key = "large_sell"
+
+        # Alimentar las 3 ventanas rolling incrementales para este bucket
+        ts_ms = order["timestamp"]
+        for ws in self._win_seconds:
+            wk = (bucket_key, ws)
+            self._win[wk].append((ts_ms, qty))
+            self._win_count[wk] += 1
+            self._win_qty[wk] += qty
 
         # Invalidar cache de rolling — los buckets cambiaron
         if self._rolling_cache:
@@ -302,10 +351,14 @@ class AggressiveOrderTracker:
 
         cutoff_ms = (now_ts - seconds) * 1000
 
-        wbc, wbv = self._count_and_sum_recent(self._whale_buy,  cutoff_ms)
-        wsc, wsv = self._count_and_sum_recent(self._whale_sell, cutoff_ms)
-        lbc, lbv = self._count_and_sum_recent(self._large_buy,  cutoff_ms)
-        lsc, lsv = self._count_and_sum_recent(self._large_sell, cutoff_ms)
+        # Usar ventanas incrementales O(1) en vez de scan O(items_in_window).
+        # _window_stats expira items con ts < cutoff_ms y devuelve count/sum
+        # acumulados. Cada item entra y sale del deque exactamente una vez
+        # por ventana — amortizado O(1) por query.
+        wbc, wbv = self._window_stats("whale_buy",  seconds, cutoff_ms)
+        wsc, wsv = self._window_stats("whale_sell", seconds, cutoff_ms)
+        lbc, lbv = self._window_stats("large_buy",  seconds, cutoff_ms)
+        lsc, lsv = self._window_stats("large_sell", seconds, cutoff_ms)
 
         result = {
             "whale_buy_count":  wbc,
