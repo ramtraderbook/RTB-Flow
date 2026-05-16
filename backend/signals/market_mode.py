@@ -19,11 +19,20 @@ class MarketModeClassifier:
     def __init__(self, registry: "IndicatorRegistry") -> None:
         self.registry = registry
         self.current_mode = MarketMode.RANGE
-        self.mode_since: float = datetime.now(timezone.utc).timestamp() * 1000
+        # mode_since: timestamp del último cambio de modo. Inicializado en 0
+        # (se setea correctamente en el primer classify() con now_ms del caller).
+        # FIDELITY: usar wall-clock aquí rompía determinismo en backtest.
+        self.mode_since: float = 0.0
         self._backtest_mode: bool = False
 
-    async def classify(self) -> MarketMode:
-        """Clasifica el modo de mercado actual."""
+    async def classify(self, now_ms: float | None = None) -> MarketMode:
+        """Clasifica el modo de mercado actual.
+
+        Args:
+            now_ms: timestamp actual en epoch ms. En backtest debe pasarse el
+                sim-time del replay (no usar wall-clock). Si None, fallback a
+                wall-clock para compatibilidad con código legacy en live.
+        """
         bar_history = self.registry.get("general", "bar_stats_4h_history")
         vwap_session = self.registry.get("general", "vwap_session")
         vah = self.registry.get("general", "vah_4h")
@@ -62,7 +71,10 @@ class MarketModeClassifier:
             new_mode = self.current_mode
 
         if new_mode != self.current_mode:
-            self.mode_since = datetime.now(timezone.utc).timestamp() * 1000
+            # FIDELITY: usar sim-time pasado por el caller. Sin esto, backtests
+            # repetidos con mismos datos producen mode_since distintos
+            # (rompe determinismo end-to-end).
+            self.mode_since = now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000
             self.current_mode = new_mode
             _mode_log = logger.debug if self._backtest_mode else logger.info
             _mode_log("Modo de mercado cambiado a: %s", new_mode.value)

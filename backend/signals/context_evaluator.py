@@ -112,7 +112,8 @@ class ContextEvaluator:
         state.valid_until = next_4h_close_ms
 
         # Market Mode — classify() retorna MarketMode enum; extraer el string.
-        market_mode_enum = await self.market_mode.classify()
+        # Pasar sim-time (now_ms) para que mode_since sea sim-time en backtest.
+        market_mode_enum = await self.market_mode.classify(now_ms=now_ms)
         state.market_mode = market_mode_enum.value
 
         # Pre-calcular flags de permiso para ambas direcciones.
