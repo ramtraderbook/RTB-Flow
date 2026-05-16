@@ -400,3 +400,187 @@ async def replay_strategy_from_cache(
         "trades": sim.trade_history,
         "equity_curve": sim.equity_curve,
     }
+
+
+# ─── Capa 2 — Multi-strategy parallel evaluation ───────────────────────────
+
+async def evaluate_strategies_from_cache(
+    cache_path: str | Path,
+    strategy_yaml_paths: list[str | Path],
+    config,
+) -> dict[str, dict]:
+    """Evalúa MUCHAS strategies contra el mismo cache en una sola pasada.
+
+    Optimización vs llamar replay_strategy_from_cache N veces:
+    - 1 sola iteración del cache (no N)
+    - 1 sola restauración del registry por evento (no N)
+    - Cada strategy tiene su propio (SignalEngine, TradeSimulator) → posiciones
+      independientes, sin competencia por el slot único de signal_engine.
+
+    Para 1000 strategies × 1 día: Capa 1 sola = ~33 min (1000 × 2s); Capa 2 =
+    ~3-5 min (1 cache pass + 288k evaluaciones livianas).
+
+    Args:
+        cache_path: ruta al cache (.pkl.gz)
+        strategy_yaml_paths: lista de paths a YAMLs de strategy
+        config: BacktestConfig base. Cada strategy obtiene una copia con
+                strategy_name actualizado.
+
+    Returns:
+        Dict {strategy_name: {metrics, trades, equity_curve}} — uno por strategy.
+        Si una strategy falla a cargar/inicializar, su entrada tendrá
+        {"error": str} en lugar de metrics.
+
+    Fidelity: cada strategy aislada da resultados IDÉNTICOS bit-exact a
+    correr replay_strategy_from_cache solo para ella. Validado por
+    test_indicator_cache_fidelity (Capa 1) + test_indicator_cache_multi
+    (Capa 2).
+    """
+    import dataclasses as _dc
+    from pathlib import Path as _P
+    from backend.backtest.replay import BacktestReplay
+    from backend.backtest.simulator import TradeSimulator
+    from backend.backtest.metrics import BacktestMetrics
+    from backend.signals.engine import SignalEngine
+
+    reader = CacheReader(cache_path)
+    reader.assert_compatible_code()
+
+    if config.mode == "full":
+        raise NotImplementedError("Cache replay aún no soporta modo full")
+
+    # Setup compartido: una sola instancia de registry (el snapshot se inyecta
+    # ahí y todas las strategies leen del mismo objeto).
+    replay = BacktestReplay()
+    registry, general_mod, orderflow_mod = replay._setup_modules()
+    await general_mod.initialize_for_backtest()
+    await orderflow_mod.initialize_for_backtest(has_liquidation_data=False)
+
+    # ── Setup por strategy: cada una con su propio engine + sim ───────────
+    # Cada engine tiene su _current_position propia. Comparten el registry
+    # (read-only desde la perspectiva del signal_engine en backtest).
+    @_dc.dataclass
+    class _StrategyContext:
+        name: str
+        engine: SignalEngine
+        sim: TradeSimulator
+        exit_guard: dict  # mutable dict {"on": bool} para closure
+
+    contexts: list[_StrategyContext] = []
+    errors: dict[str, dict] = {}
+
+    for yaml_path in strategy_yaml_paths:
+        yp = _P(yaml_path)
+        if not yp.exists():
+            errors[yp.stem] = {"error": f"YAML not found: {yp}"}
+            continue
+        try:
+            # Per-strategy config (con name único)
+            per_cfg = _dc.replace(config, strategy_name=yp.stem)
+
+            engine = SignalEngine(registry)
+            engine.set_backtest_mode(True, mode_str=config.mode)
+            engine.trigger_evaluator._freshness_tracker = None
+            engine.exit_manager._freshness_tracker = None
+
+            # Cargar solo este YAML aislado (el dir padre puede tener otros)
+            engine.load_strategies_from_dir(str(yp.parent))
+            engine.strategies = {k: v for k, v in engine.strategies.items() if k == yp.stem}
+            if not engine.strategies:
+                errors[yp.stem] = {"error": "Strategy no se cargó (nombre no encontrado tras filtro)"}
+                continue
+            if per_cfg.force_enabled:
+                for s in engine.strategies.values():
+                    s.enabled = True
+
+            sim = TradeSimulator(per_cfg)
+            exit_guard = {"on": False}
+
+            # Capturar por nombre — closures sobre engine/sim/exit_guard
+            def _make_callback(_sim, _guard):
+                async def _on_signal(signal):
+                    if _guard["on"]:
+                        return
+                    signal_type = signal.type.value if hasattr(signal.type, "value") else str(signal.type)
+                    if signal_type in ("LONG", "SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
+                        price = signal.price or _sim.current_price
+                        if price and price > 0:
+                            _sim.on_signal(signal, price, signal.timestamp)
+                return _on_signal
+
+            engine.register_signal_callback(_make_callback(sim, exit_guard))
+            contexts.append(_StrategyContext(
+                name=yp.stem, engine=engine, sim=sim, exit_guard=exit_guard,
+            ))
+        except Exception as exc:
+            errors[yp.stem] = {"error": f"Setup failed: {exc}"}
+
+    logger.info(
+        "Evaluando %d strategies desde cache (%d events)",
+        len(contexts), len(reader),
+    )
+
+    # ── Iteración única del cache ─────────────────────────────────────────
+    last_price = 0.0
+    last_ts = 0
+
+    for event in reader.iter_events():
+        etype = event["type"]
+
+        if etype == "seg":
+            ts_first = event["ts_first"]
+            ts_last = event["ts_last"]
+            seg_high = event["seg_high"]
+            seg_low = event["seg_low"]
+            seg_close = event["seg_close"]
+
+            # Cada strategy hace MAE/MFE + exit check independiente
+            for ctx in contexts:
+                if ctx.sim.position_open:
+                    for check_price, check_ts in [
+                        (seg_low, ts_first),
+                        (seg_high, ts_last),
+                        (seg_close, ts_last),
+                    ]:
+                        ctx.sim.on_price_update(check_price, check_ts)
+                        if ctx.engine._current_position is not None:
+                            fully_closed = await replay._check_exit_at_price(
+                                ctx.engine, ctx.sim, check_price, check_ts,
+                            )
+                            if fully_closed:
+                                break
+                ctx.sim.on_price_update(seg_close, ts_last)
+
+            last_price = seg_close
+            last_ts = ts_last
+
+        elif etype == "daily_reset":
+            # Reset compartido del registry una vez, + cada engine
+            await registry.reset_daily()
+            for ctx in contexts:
+                ctx.engine.reset_daily()
+
+        elif etype == "eval":
+            ts = event["ts"]
+            snapshot = event["snapshot"]
+            # UNA sola restauración del registry — todas las strategies leen
+            # del mismo objeto.
+            _restore_registry_state(registry, snapshot, ts)
+            for ctx in contexts:
+                await ctx.engine.evaluate(float(ts))
+
+    # ── Cerrar posiciones abiertas + métricas ────────────────────────────
+    results: dict[str, dict] = dict(errors)
+    for ctx in contexts:
+        if ctx.sim.position_open and last_price > 0:
+            ctx.sim.force_close_all(last_price, last_ts)
+        metrics = BacktestMetrics.calculate(
+            ctx.sim.trade_history, config.initial_capital, ctx.sim.equity_curve
+        )
+        results[ctx.name] = {
+            "metrics": metrics,
+            "trades": ctx.sim.trade_history,
+            "equity_curve": ctx.sim.equity_curve,
+        }
+
+    return results
