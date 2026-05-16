@@ -1,0 +1,53 @@
+name: "05152026_diagnostic_vwap_tap_fidelity"
+version: "1.0"
+description: "TEST FIDELITY: verifica que vwap_session_tap se activa correctamente en backtest con sim-time. Pre-fix de wall-clock leak (commit 4332ee0) este tap quedaba siempre activo o siempre inactivo. Post-fix debe disparar trades en momentos plausibles (cada vez que precio toca VWAP de sesion con cooldown de 180s). No operar — solo diagnostico."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 600
+max_daily_trades: 50
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "vwap_session_tap"
+    operator: "=="
+    value: true
+    description: "Entrada cuando precio toca VWAP de sesion (test del tap tracker fidelity)"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.3
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - diagnostic
+  - vwap-tap
+  - fidelity
