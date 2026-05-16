@@ -197,6 +197,17 @@ class GeneratorConfig:
     shuffle: bool = True
     """Mezcla las estrategias antes de backtest para muestreo aleatorio del espacio."""
 
+    # ── Indicator stream cache (Capa 1/2) ────────────────────────────────────
+    cache_dir: str | None = None
+    """Directorio con cache de indicator stream (YYYY-MM-DD.pkl.gz).
+
+    Si se setea Y el cache cubre el rango [date_from, date_to], _backtest_single
+    usa replay_strategy_from_cache (skip total de process_trade_sync) en lugar
+    de full replay. Speedup ~70x por strategy. None = full replay siempre.
+
+    Auto-detect: si cache_dir es None pero existe el directorio default
+    'data/indicator_cache/{symbol}_{mode}/', se intenta usar automaticamente."""
+
 
 # ─── LLMRunConfig ─────────────────────────────────────────────────────────────
 

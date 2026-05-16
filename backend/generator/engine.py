@@ -637,6 +637,36 @@ class GeneratorEngine:
                 )
 
             bt_config = self._make_backtest_config(yaml_path, config)
+
+            # ── Fast path: indicator stream cache ─────────────────────────
+            # Si hay cache disponible cubriendo el rango [date_from, date_to]
+            # y el modo es compatible (precise, no full), usar Capa 1
+            # (replay_strategy_from_cache) en lugar de full replay.
+            # Speedup ~70x por strategy. Determinismo y fidelity garantizados
+            # por test_indicator_cache_fidelity.
+            cache_path = self._resolve_cache_dir(config, bt_config)
+            if cache_path is not None and self._cache_covers_range(
+                cache_path, config.date_from, config.date_to
+            ):
+                from backend.backtest.indicator_cache import replay_strategy_from_cache
+                logger.info(
+                    "Usando indicator cache para '%s' (%s → %s) — skip full replay",
+                    strategy_dict.get("name", "?"), config.date_from, config.date_to,
+                )
+                cache_result = await replay_strategy_from_cache(
+                    cache_path=cache_path,
+                    strategy_yaml_path=yaml_path,
+                    config=bt_config,
+                    date_from=config.date_from,
+                    date_to=config.date_to,
+                )
+                return (
+                    cache_result.get("metrics", {}),
+                    cache_result.get("equity_curve", []),
+                    cache_result.get("trades", []),
+                )
+
+            # ── Fallback: full replay con watchdog ────────────────────────
             replay = BacktestReplay()
 
             # Watchdog: si replay._last_timestamp no avanza en STALL_TIMEOUT_S
@@ -703,6 +733,61 @@ class GeneratorEngine:
             )
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # ── Cache helpers ────────────────────────────────────────────────────────
+
+    def _resolve_cache_dir(
+        self, config: GeneratorConfig, bt_config: "BacktestConfig"
+    ) -> str | None:
+        """Devuelve el cache_dir a usar, o None si no hay cache disponible.
+
+        Prioridad:
+        1. config.cache_dir si está explícito.
+        2. Auto-detect: data/indicator_cache/{symbol}_{mode}/ si existe.
+
+        Solo retorna paths que apuntan a un directorio existente con al
+        menos un .pkl.gz. El check de cobertura del rango se hace aparte.
+        """
+        from pathlib import Path as _P
+        # Solo precise soportado por cache MVP
+        if bt_config.mode != "precise":
+            return None
+        explicit = getattr(config, "cache_dir", None)
+        if explicit:
+            p = _P(explicit)
+            if p.is_dir() and any(p.glob("*.pkl.gz")):
+                return str(p)
+            return None
+        # Auto-detect
+        default = _P(self.data_dir) / "indicator_cache" / f"{bt_config.symbol}_{bt_config.mode}"
+        if default.is_dir() and any(default.glob("*.pkl.gz")):
+            return str(default)
+        return None
+
+    def _cache_covers_range(
+        self, cache_dir: str, date_from: str, date_to: str
+    ) -> bool:
+        """Verifica que el cache tiene archivos para CADA día en [date_from, date_to].
+
+        Implementación: enumera días en el rango y chequea que existe el
+        archivo YYYY-MM-DD.pkl.gz para cada uno. Si falta alguno, devuelve
+        False (caemos a full replay para garantizar fidelity).
+        """
+        from datetime import datetime, timedelta
+        from pathlib import Path as _P
+        try:
+            d = datetime.strptime(date_from, "%Y-%m-%d")
+            end = datetime.strptime(date_to, "%Y-%m-%d")
+        except ValueError:
+            return False
+        cache_p = _P(cache_dir)
+        while d <= end:
+            key = d.strftime("%Y-%m-%d")
+            if not (cache_p / f"{key}.pkl.gz").exists():
+                logger.debug("Cache no cubre día %s — fallback a full replay", key)
+                return False
+            d += timedelta(days=1)
+        return True
 
     # ── Config helpers ────────────────────────────────────────────────────────
 
