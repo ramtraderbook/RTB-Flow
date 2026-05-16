@@ -765,3 +765,119 @@ async def evaluate_strategies_from_cache(
         }
 
     return results
+
+
+# ─── Capa 3 — Process pool parallelism ─────────────────────────────────────
+
+def _worker_eval_chunk(
+    cache_path_str: str,
+    strategy_paths_chunk: list[str],
+    config_dict: dict,
+    date_from: str | None,
+    date_to: str | None,
+) -> dict[str, dict]:
+    """Worker function para multiprocessing.Pool. Top-level por requirement
+    de pickling en Windows (spawn).
+
+    Reconstruye un BacktestConfig desde el dict serializado, llama a
+    evaluate_strategies_from_cache para su chunk de strategies, devuelve
+    los resultados.
+
+    Stripping de trades antes de retornar: los trades pueden ser objetos
+    no-picklables o muy pesados (equity_curve). Devolvemos solo metrics
+    + count para minimizar IPC overhead. Si el caller necesita trades
+    detallados, debe re-evaluar la strategy winner via Capa 1 después.
+    """
+    import asyncio as _aio
+    from backend.backtest.config import BacktestConfig as _BC
+
+    cfg = _BC(**config_dict)
+    full = _aio.run(evaluate_strategies_from_cache(
+        cache_path=cache_path_str,
+        strategy_yaml_paths=strategy_paths_chunk,
+        config=cfg,
+        date_from=date_from,
+        date_to=date_to,
+    ))
+    # Stripped output (sin trades pesados/no-picklables) para IPC eficiente
+    stripped = {}
+    for name, r in full.items():
+        if "error" in r:
+            stripped[name] = r
+            continue
+        stripped[name] = {
+            "metrics": r["metrics"],
+            "n_trades": len(r.get("trades", [])),
+        }
+    return stripped
+
+
+def _chunkify(items: list, n_chunks: int) -> list[list]:
+    """Divide items en n_chunks aproximadamente iguales."""
+    if n_chunks <= 0:
+        return [items]
+    n = max(1, n_chunks)
+    chunks: list[list] = [[] for _ in range(n)]
+    for i, it in enumerate(items):
+        chunks[i % n].append(it)
+    return [c for c in chunks if c]
+
+
+def evaluate_strategies_parallel(
+    cache_path: str | Path,
+    strategy_yaml_paths: list[str | Path],
+    config,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    n_workers: int | None = None,
+) -> dict[str, dict]:
+    """Capa 3: evalúa N strategies usando multiprocessing.Pool.
+
+    Para sweeps masivos (>50 strategies) donde un solo core satura. Cada
+    worker carga su chunk de strategies + corre Capa 2 contra el cache.
+
+    Args:
+        cache_path: path al cache (file o directory).
+        strategy_yaml_paths: lista de paths a YAMLs.
+        config: BacktestConfig (será serializado via __dict__ a cada worker).
+        date_from, date_to: filtros opcionales del cache.
+        n_workers: cantidad de procesos. Default = max(1, cpu_count() - 1).
+
+    Returns:
+        Dict {strategy_name: {metrics, n_trades}}. Note: trades detallados
+        NO se transfieren entre procesos (overhead IPC). Si necesitás trades
+        de una strategy winner, re-evaluala con replay_strategy_from_cache.
+
+    Fidelity: idéntico bit-exact a Capa 2 (cada worker es Capa 2 sobre un
+    subset de strategies, no hay sharing de state entre strategies).
+
+    Speedup esperado: ~N-1 cores (1 reservado para coordinación) sobre
+    Capa 2 single-core, cuando el cuello de botella es per-strategy eval.
+    """
+    import multiprocessing as _mp
+    import dataclasses as _dc
+    if n_workers is None or n_workers <= 0:
+        import os as _os
+        n_workers = max(1, (_os.cpu_count() or 4) - 1)
+
+    chunks = _chunkify([str(p) for p in strategy_yaml_paths], n_workers)
+    cache_str = str(cache_path)
+    cfg_dict = _dc.asdict(config) if _dc.is_dataclass(config) else dict(config.__dict__)
+
+    logger.info(
+        "Capa 3 parallel eval: %d strategies en %d chunks de ~%d, %d workers",
+        len(strategy_yaml_paths), len(chunks),
+        max(len(c) for c in chunks) if chunks else 0, n_workers,
+    )
+
+    args_list = [
+        (cache_str, chunk, cfg_dict, date_from, date_to)
+        for chunk in chunks
+    ]
+
+    merged: dict[str, dict] = {}
+    with _mp.Pool(processes=n_workers) as pool:
+        for partial in pool.starmap(_worker_eval_chunk, args_list):
+            merged.update(partial)
+
+    return merged
