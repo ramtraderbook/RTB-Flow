@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 from backend.config import TIMEFRAMES
 from backend.indicators.base import IndicatorRegistry
@@ -60,6 +60,7 @@ class BacktestReplay:
         strategies_dir: str,
         db: Optional["Database"] = None,
         data_cache: Optional[dict] = None,
+        cache_builder: Any = None,
     ) -> dict:
         """Ejecuta un backtest completo.
 
@@ -256,6 +257,7 @@ class BacktestReplay:
             await self._replay_precise(
                 config, loader, registry, signal_engine, sim,
                 data_cache=data_cache, has_liquidations=has_liqs,
+                cache_builder=cache_builder,
             )
 
         # 6. Cerrar posición abierta al final
@@ -685,6 +687,7 @@ class BacktestReplay:
         sim: TradeSimulator,
         data_cache: Optional[dict] = None,
         has_liquidations: bool = False,
+        cache_builder: Any = None,
     ) -> None:
         """Replay aggTrades trade-aware: llama process_trade_sync() tick por tick.
 
@@ -923,11 +926,25 @@ class BacktestReplay:
                         general.process_trade_sync(trade_event)
                         orderflow.process_trade_sync(trade_event)
 
+                # Hook: registrar segmento en cache (OHLC para exit checks en
+                # cache replay). Va ANTES de daily_reset/evaluate para que el
+                # orden cronológico de eventos sea correcto.
+                if cache_builder is not None:
+                    cache_builder.record_segment(
+                        ts_first=ts_first,
+                        ts_last=ts_last,
+                        seg_high=seg_high,
+                        seg_low=seg_low,
+                        seg_close=seg_close,
+                    )
+
                 # Reinicio diario
                 day = ts_last // 86_400_000
                 if day != prev_day and prev_day != -1:
                     await registry.reset_daily()
                     signal_engine.reset_daily()
+                    if cache_builder is not None:
+                        cache_builder.record_daily_reset()
                 prev_day = day
 
                 # Evaluar señales según intervalo configurado
@@ -935,6 +952,13 @@ class BacktestReplay:
                 if elapsed >= config.indicator_update_interval:
                     await signal_engine.evaluate(float(ts_last))
                     last_eval_ts = ts_last
+                    if cache_builder is not None:
+                        # Snapshot del registry post-evaluate (los indicators
+                        # ya tienen el estado que el signal_engine acaba de ver).
+                        cache_builder.record_evaluate(
+                            ts=ts_last,
+                            snapshot=registry.get_snapshot(),
+                        )
 
                 sim.on_price_update(seg_close, ts_last)
                 last_price = seg_close

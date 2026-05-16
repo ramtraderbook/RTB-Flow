@@ -102,6 +102,14 @@ Ejemplos:
         "--force-enabled", action="store_true",
         help="Ignora 'enabled: false' en los YAMLs (útil para validar canónicas como ground truth)",
     )
+    parser.add_argument(
+        "--build-cache",
+        metavar="PATH",
+        default=None,
+        help="También construye un indicator stream cache en PATH (gzipped pickle). "
+             "Ese cache despues se puede usar para evaluar otras strategies sin "
+             "re-correr el replay completo (ver replay_strategy_from_cache).",
+    )
 
     return parser.parse_args()
 
@@ -179,7 +187,32 @@ async def run_backtest(args) -> None:
 
     try:
         replay = BacktestReplay()
-        result = await replay.run(config, strategies_dir, db=db)
+
+        # Si se pidió build-cache, instanciar CacheBuilder y pasarlo al replay
+        cache_builder = None
+        if args.build_cache:
+            from backend.backtest.indicator_cache import CacheBuilder
+            cache_builder = CacheBuilder(
+                output_path=args.build_cache,
+                metadata={
+                    "date_from": args.date_from,
+                    "date_to": args.date_to,
+                    "symbol": args.symbol,
+                    "mode": args.mode,
+                    "indicator_update_interval": 5,
+                    "built_by_strategy": args.strategy,
+                },
+            )
+
+        result = await replay.run(
+            config, strategies_dir, db=db, cache_builder=cache_builder,
+        )
+
+        if cache_builder is not None:
+            stats = cache_builder.finalize()
+            print(f"\nIndicator cache built: {stats['path']}")
+            print(f"  events={stats['events_total']} (segs={stats['segments']} evals={stats['evaluates']})")
+            print(f"  size={stats['file_size_mb']} MB")
 
         print(f"\nReporte guardado en: {result['report_dir']}")
         if result.get("run_id"):
