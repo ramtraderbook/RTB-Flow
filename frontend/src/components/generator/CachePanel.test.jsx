@@ -171,7 +171,36 @@ describe('CachePanel', () => {
         date_to: '2026-01-30',
         symbol: 'btcusdt',
         mode: 'precise',
+        workers: 8, // default del componente
       })
+    })
+  })
+
+  it('campo workers se envia con el POST y respeta el valor del input', async () => {
+    const user = userEvent.setup()
+    const buildCalls = []
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': [],
+      '/api/cache/build': (path, init) => {
+        buildCalls.push(JSON.parse(init.body))
+        return _jobPayload()
+      },
+    })
+
+    render(<CachePanel />)
+    await screen.findByText('5 dias')
+
+    // Cambiar el workers a 4
+    const workersInput = screen.getByTitle(/Cantidad de cores en paralelo/)
+    await user.clear(workersInput)
+    await user.type(workersInput, '4')
+
+    await user.click(screen.getByText('Buildear rango'))
+
+    await waitFor(() => {
+      expect(buildCalls).toHaveLength(1)
+      expect(buildCalls[0].workers).toBe(4)
     })
   })
 
@@ -195,6 +224,7 @@ describe('CachePanel', () => {
       expect(buildCalls[0]).toMatchObject({
         date_from: '2026-01-01',
         date_to: '2026-01-30',
+        workers: 8,
       })
     })
   })

@@ -129,6 +129,7 @@ function CachePanel() {
   const [job, setJob] = useState(null)
   const [dateFrom, setDateFrom] = useState('2026-01-01')
   const [dateTo, setDateTo] = useState(todayUtcIso())
+  const [workers, setWorkers] = useState(8)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const pollTimer = useRef(null)
@@ -204,6 +205,7 @@ function CachePanel() {
         body: JSON.stringify({
           date_from: from, date_to: to,
           symbol: 'btcusdt', mode: 'precise',
+          workers: Math.max(1, Math.min(32, parseInt(workers, 10) || 1)),
         }),
       })
       if (!r.ok) {
@@ -307,6 +309,22 @@ function CachePanel() {
             disabled={isActive}
           />
         </div>
+        <div style={styles.formRow}>
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Workers paralelos:</span>
+          <input
+            style={{ ...styles.input, width: 60 }}
+            type="number"
+            min={1}
+            max={32}
+            value={workers}
+            onChange={(e) => setWorkers(e.target.value)}
+            disabled={isActive}
+            title="Cantidad de cores en paralelo. 1=secuencial, 4-8 recomendado para rangos grandes."
+          />
+          <span style={{ color: '#6b7280', fontSize: 10 }}>
+            {workers > 1 ? `~${Math.round(8 / parseInt(workers, 10))}min/dia con paralelismo` : '~8min/dia secuencial'}
+          </span>
+        </div>
         <div style={{ display: 'flex', gap: 6 }}>
           <button
             style={styles.btn}
@@ -336,6 +354,7 @@ function CachePanel() {
               <span style={styles.jobStatusBadge(job.status)}>{job.status.toUpperCase()}</span>
               <span style={{ marginLeft: 6 }}>
                 {job.date_from} → {job.date_to}
+                {job.workers > 1 && ` · ${job.workers} workers`}
                 {job.elapsed_seconds != null && ` · ${job.elapsed_seconds}s`}
               </span>
             </div>

@@ -42,6 +42,22 @@ Por default el cache se escribe en `data/indicator_cache/btcusdt_precise/` con u
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
 ```
 
+**Paralelizar el build con `--workers N`** (RECOMENDADO para rangos grandes):
+```bash
+# Build con 8 workers en paralelo — ~Nx más rápido que secuencial
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
+```
+
+Cada worker procesa días distintos en su propio proceso (multiprocessing.Pool). Como cada día es un archivo independiente (`YYYY-MM-DD.pkl.gz`), no hay conflicto entre workers. Validación bit-exact: cache construido con N workers = cache construido secuencialmente para el mismo día.
+
+| Workers | 91 días estimado |
+|---|---|
+| 1 (secuencial) | ~14 horas |
+| 4 | ~3.5 horas |
+| 8 | ~2 horas |
+
+Desde el UI del Generator (panel "Indicator Cache"), el campo "Workers paralelos" envía este valor al endpoint `/api/cache/build`. Default = 8.
+
 ### 2. Mantenimiento incremental (cuando descargás data nueva)
 
 Mismo comando — solo agrega los días que falten:

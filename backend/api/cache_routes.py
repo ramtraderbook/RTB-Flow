@@ -42,12 +42,13 @@ router = APIRouter(prefix="/api/cache")
 class _CacheJob:
     """Estado de un build job. Lifecycle: queued → running → completed/failed/cancelled."""
 
-    def __init__(self, job_id: str, date_from: str, date_to: str, symbol: str, mode: str):
+    def __init__(self, job_id: str, date_from: str, date_to: str, symbol: str, mode: str, workers: int = 1):
         self.job_id = job_id
         self.date_from = date_from
         self.date_to = date_to
         self.symbol = symbol
         self.mode = mode
+        self.workers = workers
         self.status = "queued"
         self.proc: subprocess.Popen | None = None
         self.log_path: Path | None = None
@@ -68,6 +69,7 @@ class _CacheJob:
             "date_to": self.date_to,
             "symbol": self.symbol,
             "mode": self.mode,
+            "workers": self.workers,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_seconds": elapsed,
@@ -207,6 +209,10 @@ class BuildBody(BaseModel):
     date_to: str
     symbol: str = "btcusdt"
     mode: str = "precise"
+    workers: int = 1
+    """Cantidad de workers paralelos. 1 = secuencial (default), 4-8 recomendado
+    para rangos largos. Cada worker procesa días distintos en paralelo —
+    speedup aproximadamente Nx con N cores disponibles."""
 
 
 @router.post("/build")
@@ -228,9 +234,12 @@ async def cache_build(body: BuildBody) -> dict:
     if body.mode != "precise":
         raise HTTPException(status_code=400, detail="Solo modo 'precise' soportado por el cache MVP")
 
+    if body.workers < 1 or body.workers > 32:
+        raise HTTPException(status_code=400, detail="workers debe estar entre 1 y 32")
+
     # Crear job
     job_id = f"cache_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    job = _CacheJob(job_id, body.date_from, body.date_to, body.symbol, body.mode)
+    job = _CacheJob(job_id, body.date_from, body.date_to, body.symbol, body.mode, body.workers)
     _JOBS[job_id] = job
     _prune_jobs()
 
@@ -247,6 +256,7 @@ async def cache_build(body: BuildBody) -> dict:
         "--to", body.date_to,
         "--symbol", body.symbol,
         "--mode", body.mode,
+        "--workers", str(body.workers),
     ]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 

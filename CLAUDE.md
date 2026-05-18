@@ -332,6 +332,8 @@ python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2
 # Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
 # Build incremental — idempotente, solo construye días faltantes
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30
+# CON PARALELISMO (~Nx más rápido — 8 cores recomendado para rangos largos)
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
 # Dry-run para ver qué se buildearía sin ejecutar
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
 # Construir cache mientras corrés un backtest normal (mismo precio, side-effect)
@@ -367,13 +369,15 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 ### Comando único que necesitás recordar
 
 ```bash
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30
+# Con paralelismo (recomendado, ~Nx más rápido que secuencial)
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
 ```
 
 - **Idempotente**: corrélo cuando quieras, solo construye los días faltantes.
 - **Una vez por rango de fechas, NO por sesión del supervisor**. El cache vive en disco (`data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`) hasta que vos lo borres.
-- Tiempo: ~140s por día. 6 meses → ~7h. Lo dejás corriendo overnight.
+- Tiempo con `--workers 8`: ~3 min/día efectivos. 6 meses → ~2h (vs ~14h sin paralelismo).
 - Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
+- **Desde el UI**: panel "Indicator Cache" en el Generator tiene campo "Workers paralelos" — default 8.
 
 ### Cómo lo usás (transparente)
 
