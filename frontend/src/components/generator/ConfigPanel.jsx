@@ -197,6 +197,60 @@ function Toggle({ value, onChange }) {
   )
 }
 
+function SoundNotificationControl({ enabled, onChange }) {
+  return (
+    <div
+      style={{
+        background: '#0f172a',
+        border: `1px solid ${enabled ? '#22c55e' : '#374151'}`,
+        borderRadius: 6,
+        padding: '8px 10px',
+        marginBottom: 8,
+      }}
+      title="Reproduce un aviso sonoro cuando termina un run AUTO, MANUAL o LLM."
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div>
+          <div style={{ color: enabled ? '#4ade80' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
+            NOTIFICACION SONORA: {enabled ? 'ON' : 'OFF'}
+          </div>
+          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+            Aviso al terminar AUTO, MANUAL o LLM
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            style={{
+              background: 'transparent',
+              border: '1px solid #374151',
+              borderRadius: 4,
+              color: '#9ca3af',
+              padding: '2px 8px',
+              fontFamily: 'monospace',
+              fontSize: 10,
+              cursor: 'pointer',
+            }}
+            onClick={() => {
+              primeGeneratorDoneSound()
+              playGeneratorDoneSound()
+            }}
+          >
+            PROBAR
+          </button>
+          <Toggle
+            value={enabled}
+            onChange={(v) => {
+              if (v) primeGeneratorDoneSound()
+              onChange(v)
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── YAML placeholder ──────────────────────────────────────────────────────────
 
 const YAML_PLACEHOLDER = `name: mi_estrategia
@@ -1353,6 +1407,10 @@ function LLMConfigSection() {
 
       {/* Capital + Leverage */}
       <div style={S.section}>BACKTEST CAPITAL</div>
+      <SoundNotificationControl
+        enabled={!!config.notification_sound_enabled}
+        onChange={(v) => setConfig({ notification_sound_enabled: v })}
+      />
       <div style={S.row}>
         <div style={{ ...S.col, maxWidth: 120 }}>
           <div style={S.label}>CAPITAL USDT</div>
@@ -1434,6 +1492,47 @@ export default function ConfigPanel() {
     setYamlErrors(result)
   }
 
+  const handleCopyManualYaml = async () => {
+    const content = config.manual_yaml || ''
+    if (!content.trim()) return
+
+    try {
+      await navigator.clipboard.writeText(content)
+    } catch {
+      const textarea = document.createElement('textarea')
+      textarea.value = content
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      document.execCommand('copy')
+      document.body.removeChild(textarea)
+    }
+  }
+
+  const handleDownloadManualYaml = () => {
+    const content = config.manual_yaml || ''
+    if (!content.trim()) return
+
+    const match = content.match(/^\s*name:\s*["']?([^"'\n#]+)["']?/m)
+    const rawName = match?.[1]?.trim() || 'estrategia_manual'
+    const filename = `${rawName.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'estrategia_manual'}.yaml`
+    const blob = new Blob([content], { type: 'text/yaml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }
+
+  const handleClearManualYaml = () => {
+    setConfig({ manual_yaml: '' })
+    setYamlErrors([])
+  }
+
   const handleRun = async () => {
     if (config.notification_sound_enabled) primeGeneratorDoneSound()
 
@@ -1445,11 +1544,11 @@ export default function ConfigPanel() {
       const effectiveYaml = overridesEnabled
         ? patchYamlWithOverrides(config.manual_yaml, overrides)
         : config.manual_yaml
-      // Config manual: manda yaml_content + fechas + fees
       const validation = await validateYamlForManualRun(effectiveYaml)
       const hasValidationError = validation.some((msg) => !msg.startsWith('OK'))
       setYamlErrors(validation)
       if (hasValidationError) return
+      // Config manual: manda yaml_content + fechas + fees
       const manualConfig = {
         yaml_content: effectiveYaml,
         combinator: { backtest_mode: c.backtest_mode },
@@ -1502,54 +1601,6 @@ export default function ConfigPanel() {
             {t === 'auto' ? 'AUTO' : t === 'manual' ? 'MANUAL' : 'LLM'}
           </button>
         ))}
-      </div>
-
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          background: '#0f172a',
-          border: '1px solid #1f2937',
-          borderRadius: 6,
-          padding: '6px 8px',
-          marginBottom: 10,
-          cursor: 'pointer',
-        }}
-        title="Reproduce un aviso sonoro cuando termina un run AUTO, MANUAL o LLM."
-      >
-        <span style={{ color: config.notification_sound_enabled ? '#e5e7eb' : '#6b7280', fontSize: 11 }}>
-          SONIDO AL TERMINAR RUN
-        </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <button
-            type="button"
-            style={{
-              background: 'transparent',
-              border: '1px solid #374151',
-              borderRadius: 4,
-              color: '#9ca3af',
-              padding: '2px 8px',
-              fontFamily: 'monospace',
-              fontSize: 10,
-              cursor: 'pointer',
-            }}
-            onClick={() => {
-              primeGeneratorDoneSound()
-              playGeneratorDoneSound()
-            }}
-          >
-            PROBAR
-          </button>
-          <Toggle
-            value={!!config.notification_sound_enabled}
-            onChange={(v) => {
-              if (v) primeGeneratorDoneSound()
-              setConfig({ notification_sound_enabled: v })
-            }}
-          />
-        </div>
       </div>
 
       {/* ── Tab: AUTO ─────────────────────────────────────────────────── */}
@@ -1873,7 +1924,68 @@ export default function ConfigPanel() {
       {/* ── Tab: MANUAL ───────────────────────────────────────────────── */}
       {activeTab === 'manual' && (
         <div>
-          <div style={S.label}>YAML DE LA ESTRATEGIA</div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+            <div style={S.label}>YAML DE LA ESTRATEGIA</div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                style={{
+                  background: 'transparent',
+                  border: '1px solid #374151',
+                  borderRadius: 4,
+                  color: '#9ca3af',
+                  padding: '3px 8px',
+                  fontFamily: 'monospace',
+                  fontSize: 10,
+                  cursor: config.manual_yaml.trim() ? 'pointer' : 'not-allowed',
+                  opacity: config.manual_yaml.trim() ? 1 : 0.45,
+                }}
+                disabled={!config.manual_yaml.trim()}
+                onClick={handleCopyManualYaml}
+                title="Copia el YAML completo al portapapeles."
+              >
+                COPIAR
+              </button>
+              <button
+                type="button"
+                style={{
+                  background: 'transparent',
+                  border: '1px solid #374151',
+                  borderRadius: 4,
+                  color: '#9ca3af',
+                  padding: '3px 8px',
+                  fontFamily: 'monospace',
+                  fontSize: 10,
+                  cursor: config.manual_yaml.trim() ? 'pointer' : 'not-allowed',
+                  opacity: config.manual_yaml.trim() ? 1 : 0.45,
+                }}
+                disabled={!config.manual_yaml.trim()}
+                onClick={handleDownloadManualYaml}
+                title="Descarga el contenido actual como archivo .yaml."
+              >
+                DESCARGAR YAML
+              </button>
+              <button
+                type="button"
+                style={{
+                  background: 'transparent',
+                  border: '1px solid #7f1d1d',
+                  borderRadius: 4,
+                  color: '#f87171',
+                  padding: '3px 8px',
+                  fontFamily: 'monospace',
+                  fontSize: 10,
+                  cursor: config.manual_yaml.trim() ? 'pointer' : 'not-allowed',
+                  opacity: config.manual_yaml.trim() ? 1 : 0.45,
+                }}
+                disabled={!config.manual_yaml.trim()}
+                onClick={handleClearManualYaml}
+                title="Borra todo el contenido del editor para pegar una estrategia nueva."
+              >
+                LIMPIAR
+              </button>
+            </div>
+          </div>
           <textarea
             style={{ ...S.textarea, minHeight: 280 }}
             placeholder={YAML_PLACEHOLDER}
@@ -1898,7 +2010,7 @@ export default function ConfigPanel() {
             Validar YAML
           </button>
           {yamlErrors.length > 0 && (
-            <div style={yamlErrors[0] === 'OK — estructura basica valida'
+            <div style={yamlErrors.every((msg) => msg.startsWith('OK'))
               ? { ...S.yamlError, background: '#052e16', borderColor: '#22c55e', color: '#4ade80' }
               : S.yamlError}>
               {yamlErrors.map((e, i) => <div key={i}>{e}</div>)}
@@ -1932,6 +2044,10 @@ export default function ConfigPanel() {
       {/* ── Sección común: Backtest Config (solo auto/manual) ────────── */}
       {activeTab !== 'llm' && (<div>
       <div style={S.section}>BACKTEST</div>
+      <SoundNotificationControl
+        enabled={!!config.notification_sound_enabled}
+        onChange={(v) => setConfig({ notification_sound_enabled: v })}
+      />
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
