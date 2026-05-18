@@ -79,22 +79,67 @@ async def _build_one_day(
     strategies_dir: str,
 ) -> None:
     """Build el cache de UN día UTC. Reutiliza DailyCacheBuilder, que escribe
-    el archivo YYYY-MM-DD.pkl.gz al rollover (final del día) o en finalize."""
+    el archivo YYYY-MM-DD.pkl.gz al rollover (final del día) o en finalize.
+
+    Optimización: aísla el strategy a un dir temporal con un solo YAML para
+    evitar que signal_engine cargue las 20 strategies del dir real (el cache
+    captura el stream de indicators que es strategy-agnóstico — cualquier
+    strategy mínima sirve, pero cargar 20 multiplica el costo de evaluate)."""
+    import shutil
+    import tempfile
+
     cfg = BacktestConfig(
         **{**config_template.__dict__, "date_from": day, "date_to": day}
     )
-    replay = BacktestReplay()
-    builder = DailyCacheBuilder(
-        cache_dir=cache_dir,
-        metadata_base={
-            "symbol": cfg.symbol,
-            "mode": cfg.mode,
-            "indicator_update_interval": 5,
-            "built_by_strategy": cfg.strategy_name or "any",
-        },
-    )
-    await replay.run(cfg, strategies_dir, db=None, cache_builder=builder)
-    builder.finalize()
+
+    # Aislar la strategy a un tmpdir con solo el YAML necesario
+    src_yaml = Path(strategies_dir) / f"{cfg.strategy_name}.yaml"
+    if not src_yaml.exists():
+        src_yaml = Path(strategies_dir) / f"{cfg.strategy_name}.yml"
+
+    with tempfile.TemporaryDirectory(prefix=f"rtb_cache_{day}_") as tmp:
+        tmp_strat_dir = Path(tmp) / "strategies"
+        tmp_strat_dir.mkdir()
+        if src_yaml.exists():
+            shutil.copy(src_yaml, tmp_strat_dir / src_yaml.name)
+        else:
+            # Fallback: si no encontramos la strategy específica, copiamos todo
+            for f in Path(strategies_dir).glob("*.yaml"):
+                shutil.copy(f, tmp_strat_dir / f.name)
+                break  # solo el primer YAML
+
+        replay = BacktestReplay()
+        builder = DailyCacheBuilder(
+            cache_dir=cache_dir,
+            metadata_base={
+                "symbol": cfg.symbol,
+                "mode": cfg.mode,
+                "indicator_update_interval": 5,
+                "built_by_strategy": cfg.strategy_name or "any",
+            },
+        )
+        await replay.run(cfg, str(tmp_strat_dir), db=None, cache_builder=builder)
+        builder.finalize()
+
+
+def _build_one_day_worker(args_tuple: tuple) -> tuple[str, float, str | None]:
+    """Top-level worker function para multiprocessing.Pool.
+
+    Args:
+        args_tuple: (day, cache_dir_str, config_dict, strategies_dir)
+    Returns:
+        (day, elapsed_seconds, error_or_None)
+    """
+    import time as _time
+    day, cache_dir_str, config_dict, strategies_dir = args_tuple
+    t0 = _time.time()
+    try:
+        cfg = BacktestConfig(**config_dict)
+        asyncio.run(_build_one_day(day, Path(cache_dir_str), cfg, strategies_dir))
+        return (day, _time.time() - t0, None)
+    except Exception as exc:
+        import traceback
+        return (day, _time.time() - t0, f"{exc}\n{traceback.format_exc()}")
 
 
 def parse_args():
@@ -121,6 +166,11 @@ def parse_args():
                              "strategy mínima sirve.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Solo reporta qué se buildearía, no ejecuta.")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Cantidad de workers paralelos (multiprocessing). "
+                             "Default: 1 (secuencial). Recomendado: 4-8 para "
+                             "rangos grandes. Cada worker procesa días distintos "
+                             "en paralelo. Speedup ~Nx con N cores.")
     parser.add_argument("--quiet", "-q", action="store_true")
     return parser.parse_args()
 
@@ -195,15 +245,47 @@ async def main_async(args) -> int:
 
     import time
     t0 = time.time()
-    for i, day in enumerate(data_has, 1):
-        print(f"\n[{i}/{len(data_has)}] Building {day} ...")
-        td0 = time.time()
-        try:
-            await _build_one_day(day, cache_dir, config_template, strategies_dir)
-            print(f"   ok ({time.time() - td0:.1f}s)")
-        except Exception as exc:
-            print(f"   FAILED: {exc}")
-            logger.exception("Build %s failed", day)
+    workers = max(1, args.workers)
+
+    if workers == 1:
+        # Path secuencial (default) — útil para debug + máxima compatibilidad
+        for i, day in enumerate(data_has, 1):
+            print(f"\n[{i}/{len(data_has)}] Building {day} ...")
+            td0 = time.time()
+            try:
+                await _build_one_day(day, cache_dir, config_template, strategies_dir)
+                print(f"   ok ({time.time() - td0:.1f}s)")
+            except Exception as exc:
+                print(f"   FAILED: {exc}")
+                logger.exception("Build %s failed", day)
+    else:
+        # Path paralelo: cada worker procesa días distintos en su propio proceso.
+        # Speedup ~N cores. Cada día es independiente (escribe a su propio
+        # archivo YYYY-MM-DD.pkl.gz), sin conflicto entre workers.
+        import multiprocessing as _mp
+        import dataclasses as _dc
+        config_dict = _dc.asdict(config_template)
+        worker_args = [
+            (day, str(cache_dir), config_dict, strategies_dir)
+            for day in data_has
+        ]
+        print(f"\n[parallel] Building {len(data_has)} days con {workers} workers...")
+        completed = 0
+        failed = 0
+        with _mp.Pool(processes=workers) as pool:
+            for day, elapsed, err in pool.imap_unordered(
+                _build_one_day_worker, worker_args
+            ):
+                completed += 1
+                progress = f"[{completed}/{len(data_has)}]"
+                if err:
+                    failed += 1
+                    print(f"   {progress} {day} FAILED ({elapsed:.1f}s): {err.splitlines()[0]}")
+                    logger.error("Build %s failed: %s", day, err)
+                else:
+                    print(f"   {progress} {day} ok ({elapsed:.1f}s)")
+        if failed:
+            print(f"\n[WARNING] {failed}/{len(data_has)} días fallaron.")
 
     total = time.time() - t0
     print(f"\n== Done in {total:.1f}s ({total/60:.1f} min) ==")
