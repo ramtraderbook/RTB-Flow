@@ -38,6 +38,7 @@ from backend.ai_analysis.routes import router as analysis_router, set_ai_module
 from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import router as generator_router, set_generator_components
+from backend.api.cache_routes import router as cache_router
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1492,6 +1493,7 @@ app.add_middleware(
 app.include_router(routes.router)
 app.include_router(analysis_router)
 app.include_router(generator_router)
+app.include_router(cache_router)
 
 
 if __name__ == "__main__":

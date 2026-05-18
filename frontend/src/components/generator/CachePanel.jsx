@@ -1,0 +1,360 @@
+/**
+ * CachePanel — gestión del Indicator Stream Cache desde el UI.
+ *
+ * Muestra cobertura actual y permite buildear días faltantes sin terminal.
+ * Polling de status cada 5s en idle, cada 2s cuando hay job activo.
+ */
+import { useState, useEffect, useRef } from 'react'
+
+const styles = {
+  panel: {
+    background: '#111827',
+    border: '1px solid #1f2937',
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 8,
+  },
+  header: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  title: {
+    color: '#9ca3af',
+    fontSize: 11,
+    fontWeight: 'bold',
+    letterSpacing: '0.04em',
+    textTransform: 'uppercase',
+  },
+  statusRow: {
+    display: 'flex',
+    gap: 14,
+    marginBottom: 8,
+    color: '#d1d5db',
+    fontSize: 11,
+    flexWrap: 'wrap',
+  },
+  statusItem: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 80,
+  },
+  statusLabel: { color: '#6b7280', fontSize: 9, textTransform: 'uppercase' },
+  statusValue: { color: '#e5e7eb', fontSize: 12, fontWeight: 'bold' },
+  rangeLine: { color: '#9ca3af', fontSize: 10 },
+  warning: { color: '#fbbf24', fontSize: 10, marginTop: 4 },
+  formRow: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 },
+  input: {
+    background: '#0f172a',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#e5e7eb',
+    fontSize: 11,
+    padding: '4px 6px',
+    width: 110,
+  },
+  btn: {
+    background: '#0ea5e9',
+    border: 'none',
+    borderRadius: 4,
+    color: 'white',
+    fontSize: 11,
+    fontWeight: 'bold',
+    padding: '5px 10px',
+    cursor: 'pointer',
+  },
+  btnSecondary: {
+    background: 'transparent',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#9ca3af',
+    fontSize: 11,
+    padding: '5px 10px',
+    cursor: 'pointer',
+  },
+  btnDanger: {
+    background: 'transparent',
+    border: '1px solid #b91c1c',
+    borderRadius: 4,
+    color: '#fca5a5',
+    fontSize: 10,
+    padding: '3px 8px',
+    cursor: 'pointer',
+  },
+  jobBox: {
+    background: '#0f172a',
+    border: '1px solid #1e3a5f',
+    borderRadius: 4,
+    padding: 8,
+    marginTop: 6,
+    fontSize: 10,
+    color: '#9ca3af',
+  },
+  jobStatusBadge: (status) => ({
+    display: 'inline-block',
+    padding: '1px 6px',
+    borderRadius: 3,
+    fontSize: 9,
+    fontWeight: 'bold',
+    color: 'white',
+    background:
+      status === 'running' ? '#0ea5e9' :
+      status === 'completed' ? '#16a34a' :
+      status === 'failed' ? '#dc2626' :
+      status === 'cancelled' ? '#737373' : '#525252',
+  }),
+  logTail: {
+    fontFamily: 'monospace',
+    fontSize: 9,
+    background: '#020617',
+    color: '#94a3b8',
+    padding: 6,
+    marginTop: 6,
+    borderRadius: 3,
+    maxHeight: 140,
+    overflowY: 'auto',
+    whiteSpace: 'pre-wrap',
+  },
+}
+
+const API_BASE = ''  // misma origin que el frontend
+
+function todayUtcIso() {
+  return new Date().toISOString().slice(0, 10)
+}
+
+function CachePanel() {
+  const [status, setStatus] = useState(null)
+  const [job, setJob] = useState(null)
+  const [dateFrom, setDateFrom] = useState('2026-01-01')
+  const [dateTo, setDateTo] = useState(todayUtcIso())
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const pollTimer = useRef(null)
+
+  const fetchStatus = async () => {
+    try {
+      const r = await fetch(`${API_BASE}/api/cache/status?symbol=btcusdt&mode=precise`)
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      const j = await r.json()
+      setStatus(j)
+      // Si el cache tiene data, pre-popular date_from con el primer día disponible
+      if (j.data_first_day && !dateFromTouched.current) {
+        setDateFrom(j.data_first_day)
+      }
+      if (j.data_last_day && !dateToTouched.current) {
+        setDateTo(j.data_last_day)
+      }
+    } catch (e) {
+      setError(`Cache status: ${e.message}`)
+    }
+  }
+
+  const dateFromTouched = useRef(false)
+  const dateToTouched = useRef(false)
+
+  const fetchActiveJob = async () => {
+    try {
+      const r = await fetch(`${API_BASE}/api/cache/jobs`)
+      if (!r.ok) return
+      const jobs = await r.json()
+      // Job activo o último completado
+      const active = jobs.find((j) => j.status === 'running' || j.status === 'queued')
+      if (active) {
+        const r2 = await fetch(`${API_BASE}/api/cache/jobs/${active.job_id}`)
+        if (r2.ok) setJob(await r2.json())
+        return
+      }
+      const latest = jobs[0]
+      if (latest && (!job || job.job_id !== latest.job_id || job.status !== latest.status)) {
+        const r2 = await fetch(`${API_BASE}/api/cache/jobs/${latest.job_id}`)
+        if (r2.ok) setJob(await r2.json())
+      }
+    } catch (e) {
+      // silencio — endpoint puede no estar
+    }
+  }
+
+  // Polling adaptativo: rápido si hay job activo, lento en idle
+  useEffect(() => {
+    fetchStatus()
+    fetchActiveJob()
+    return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
+  }, [])
+
+  useEffect(() => {
+    if (pollTimer.current) clearInterval(pollTimer.current)
+    const isActive = job?.status === 'running' || job?.status === 'queued'
+    const interval = isActive ? 2000 : 8000
+    pollTimer.current = setInterval(() => {
+      fetchActiveJob()
+      if (!isActive) fetchStatus()  // refrescar coverage solo en idle
+    }, interval)
+    return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
+  }, [job?.status])
+
+  const handleBuild = async (from, to) => {
+    setError(null)
+    setBusy(true)
+    try {
+      const r = await fetch(`${API_BASE}/api/cache/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          date_from: from, date_to: to,
+          symbol: 'btcusdt', mode: 'precise',
+        }),
+      })
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        throw new Error(detail.detail || `HTTP ${r.status}`)
+      }
+      const j = await r.json()
+      setJob(j)
+    } catch (e) {
+      setError(`Build: ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCancel = async () => {
+    if (!job?.job_id) return
+    try {
+      await fetch(`${API_BASE}/api/cache/jobs/${job.job_id}/cancel`, { method: 'POST' })
+    } catch (e) {
+      setError(`Cancel: ${e.message}`)
+    }
+  }
+
+  if (!status) {
+    return (
+      <div style={styles.panel}>
+        <div style={styles.header}>
+          <div style={styles.title}>Indicator Cache</div>
+        </div>
+        <div style={{ color: '#6b7280', fontSize: 11 }}>Cargando...</div>
+      </div>
+    )
+  }
+
+  const hasGaps = status.missing_days > 0
+  const isActive = job?.status === 'running' || job?.status === 'queued'
+
+  return (
+    <div style={styles.panel}>
+      <div style={styles.header}>
+        <div style={styles.title}>Indicator Cache · {status.symbol} {status.mode}</div>
+        <button style={styles.btnSecondary} onClick={fetchStatus} disabled={busy}>↻</button>
+      </div>
+
+      <div style={styles.statusRow}>
+        <div style={styles.statusItem}>
+          <span style={styles.statusLabel}>Cacheado</span>
+          <span style={styles.statusValue}>{status.cached_days} dias</span>
+        </div>
+        <div style={styles.statusItem}>
+          <span style={styles.statusLabel}>Tamaño</span>
+          <span style={styles.statusValue}>{status.total_size_mb} MB</span>
+        </div>
+        <div style={styles.statusItem}>
+          <span style={styles.statusLabel}>Data disp.</span>
+          <span style={styles.statusValue}>{status.data_days} dias</span>
+        </div>
+        <div style={styles.statusItem}>
+          <span style={styles.statusLabel}>Faltan</span>
+          <span style={{
+            ...styles.statusValue,
+            color: hasGaps ? '#fbbf24' : '#16a34a',
+          }}>{status.missing_days}</span>
+        </div>
+      </div>
+
+      {(status.cached_first_day || status.data_first_day) && (
+        <div style={styles.rangeLine}>
+          Cache: {status.cached_first_day || '—'} → {status.cached_last_day || '—'} ·
+          Data: {status.data_first_day || '—'} → {status.data_last_day || '—'}
+        </div>
+      )}
+
+      {status.code_hash_warning && (
+        <div style={styles.warning}>
+          ⚠ Cache fue construido con otro commit del código.
+          Considerar rebuildear si tocaste backend/indicators/*.
+        </div>
+      )}
+
+      {/* Build form */}
+      <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #1f2937' }}>
+        <div style={styles.formRow}>
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Desde:</span>
+          <input
+            style={styles.input}
+            type="text"
+            value={dateFrom}
+            onChange={(e) => { dateFromTouched.current = true; setDateFrom(e.target.value) }}
+            placeholder="YYYY-MM-DD"
+            disabled={isActive}
+          />
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Hasta:</span>
+          <input
+            style={styles.input}
+            type="text"
+            value={dateTo}
+            onChange={(e) => { dateToTouched.current = true; setDateTo(e.target.value) }}
+            placeholder="YYYY-MM-DD"
+            disabled={isActive}
+          />
+        </div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            style={styles.btn}
+            onClick={() => handleBuild(dateFrom, dateTo)}
+            disabled={busy || isActive}
+          >
+            Buildear rango
+          </button>
+          {hasGaps && !isActive && status.data_first_day && status.data_last_day && (
+            <button
+              style={styles.btnSecondary}
+              onClick={() => handleBuild(status.data_first_day, status.data_last_day)}
+              disabled={busy}
+              title={`Construir los ${status.missing_days} días faltantes`}
+            >
+              Buildear faltantes ({status.missing_days})
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Job display */}
+      {job && (
+        <div style={styles.jobBox}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <span style={styles.jobStatusBadge(job.status)}>{job.status.toUpperCase()}</span>
+              <span style={{ marginLeft: 6 }}>
+                {job.date_from} → {job.date_to}
+                {job.elapsed_seconds != null && ` · ${job.elapsed_seconds}s`}
+              </span>
+            </div>
+            {isActive && (
+              <button style={styles.btnDanger} onClick={handleCancel}>cancelar</button>
+            )}
+          </div>
+          {job.error && <div style={{ color: '#fca5a5', marginTop: 4 }}>Error: {job.error}</div>}
+          {job.log_tail && (
+            <div style={styles.logTail}>{job.log_tail}</div>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div style={{ color: '#fca5a5', marginTop: 6, fontSize: 10 }}>{error}</div>
+      )}
+    </div>
+  )
+}
+
+export default CachePanel

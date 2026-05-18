@@ -323,6 +323,15 @@ python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2
 python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-03-01 --mode fast
 python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2025-03-20 --mode full
 
+# Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
+# Build incremental — idempotente, solo construye días faltantes
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30
+# Dry-run para ver qué se buildearía sin ejecutar
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
+# Construir cache mientras corrés un backtest normal (mismo precio, side-effect)
+python scripts/run_backtest.py --strategy X --from D1 --to D2 --mode precise \
+    --build-cache-dir data/indicator_cache/btcusdt_precise/
+
 # DepthHFRecorder
 python scripts/depth_recorder_cli.py start
 python scripts/depth_recorder_cli.py status
@@ -342,6 +351,54 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 **ContextEvaluator caché:** primera evaluación calcula y cachea `ContextState`. Recálculo solo al cruzar boundary de vela 4H. Reduce drásticamente tiempo de backtesting.
 
 **Logs en backtest:** `signal=HOLD` → DEBUG (silencioso). `signal=LONG/SHORT` → INFO. Live mode → INFO siempre.
+
+---
+
+## Indicator Stream Cache (CRÍTICO para hunt de edge)
+
+**Si vas a evaluar más de unas pocas strategies, usar el cache es obligatorio**. Sin él, 1000 strategies × 6 meses = ~21 días wall. Con él = ~2 horas.
+
+### Comando único que necesitás recordar
+
+```bash
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30
+```
+
+- **Idempotente**: corrélo cuando quieras, solo construye los días faltantes.
+- **Una vez por rango de fechas, NO por sesión del supervisor**. El cache vive en disco (`data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`) hasta que vos lo borres.
+- Tiempo: ~140s por día. 6 meses → ~7h. Lo dejás corriendo overnight.
+- Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
+
+### Cómo lo usás (transparente)
+
+Una vez construido, **cualquier run del Generator (Manual/Auto/LLM) detecta y usa el cache automáticamente**. No tenés que cambiar nada en tus YAMLs ni en el setup. Si el cache no cubre el rango pedido, fallback automático a full replay (sin perder fidelity).
+
+### Cuándo rebuildear
+
+- **Descargás data nueva** (días nuevos) → re-correr el script incremental, solo agrega los nuevos.
+- **Modificás código del pipeline de indicadores** (cualquier archivo en `backend/indicators/*`) → el cache viejo emite warning porque el `code_hash` no matchea. Decisión: rebuildear si el cambio afecta valores publicados.
+- **Querés extender el rango** → script incremental se encarga.
+
+Para todo lo demás (cambiar YAMLs, capital, leverage, fees, reiniciar supervisor) → **NO** rebuildear. El cache sigue válido.
+
+### Performance esperada con cache
+
+| Operación | Wall time |
+|---|---|
+| Build inicial 6 meses | ~7h (one-time) |
+| 1 strategy × 1 día | ~0.5s |
+| 1 strategy × 6 meses | ~30-60s |
+| 100 strategies × 6 meses (Capa 3 paralelo) | ~5-15 min |
+| 1000 strategies × 6 meses (Capa 3 paralelo) | ~1.5h |
+
+### Limitaciones MVP
+
+- **Solo modo `precise`** (modo `full` con depth dinámico aún no soportado).
+- **Solo BTCUSDT** (multi-symbol no implementado).
+
+### Documentación completa
+
+Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubleshooting en [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md).
 
 ---
 
@@ -384,6 +441,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
 | [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: Tier 1 (~633 listos), Tier 2 (~139 `liq_*` necesitan recorder forward), Tier 3 (~123 depth, deuda técnica). Cómo regenerar la cobertura empírica |
+| [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **Indicator Stream Cache** (Capa 1/2/3): cómo cachear el stream de indicadores para evaluar miles de strategies sin recomputar. Build incremental, APIs Python, performance, fidelity tests. Critical para hunt de edge a escala. |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/SEMANTIC_CATALOG.md`](docs/SEMANTIC_CATALOG.md) | Catálogo semántico del LLM Generator |
@@ -398,6 +456,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 - ¿Vas a tocar un **indicador**? → `manual/INDICATOR_MODULES_3X.md`
 - ¿Vas a tocar el **motor de señales**? → `manual/ENTRY_DESIGN.md` + `docs/SIGNAL_ENGINE.md`
 - ¿Vas a escribir/depurar un **YAML**? → `manual/MANUAL_YAML.md`
+- ¿Vas a **backtestear muchas strategies / hunt de edge**? → `docs/INDICATOR_CACHE.md`
 - ¿Vas a tocar el **frontend**? → `docs/FRONTEND_STYLE_GUIDE.md` + `docs/DOM_FOOTPRINT.md`
 - ¿Vas a tocar **ORDER FLOW SNAPSHOT**? → `docs/ORDER_FLOW_SNAPSHOT.md`
 - ¿Vas a tocar el **LLM Generator**? → `manual/GENERATOR.md` + `docs/LLM_GENERATOR.md`
