@@ -241,7 +241,18 @@ function CachePanel() {
     )
   }
 
-  const hasGaps = status.missing_days > 0
+  // Calcular missing dentro del rango seleccionado (date_from, date_to).
+  // Cruza data_days_list (con data) contra cached_days_list (ya construidos)
+  // y filtra por el rango actual del form. Esto hace que el contador FALTAN
+  // y el boton "Buildear faltantes" reflejen lo que el usuario realmente
+  // necesita para el rango pedido, no el global del cache.
+  const cachedSet = new Set(status.cached_days_list || [])
+  const dataInRange = (status.data_days_list || []).filter(
+    (d) => d >= dateFrom && d <= dateTo,
+  )
+  const missingInRange = dataInRange.filter((d) => !cachedSet.has(d))
+  const missingCountInRange = missingInRange.length
+  const hasGaps = missingCountInRange > 0
   const isActive = job?.status === 'running' || job?.status === 'queued'
 
   return (
@@ -265,11 +276,13 @@ function CachePanel() {
           <span style={styles.statusValue}>{status.data_days} dias</span>
         </div>
         <div style={styles.statusItem}>
-          <span style={styles.statusLabel}>Faltan</span>
+          <span style={styles.statusLabel}>Faltan (rango)</span>
           <span style={{
             ...styles.statusValue,
             color: hasGaps ? '#fbbf24' : '#16a34a',
-          }}>{status.missing_days}</span>
+          }} title={`${missingCountInRange} días con data y SIN cache en [${dateFrom}, ${dateTo}]. Global: ${status.missing_days}`}>
+            {missingCountInRange}
+          </span>
         </div>
       </div>
 
@@ -333,14 +346,14 @@ function CachePanel() {
           >
             Buildear rango
           </button>
-          {hasGaps && !isActive && status.data_first_day && status.data_last_day && (
+          {hasGaps && !isActive && missingInRange.length > 0 && (
             <button
               style={styles.btnSecondary}
-              onClick={() => handleBuild(status.data_first_day, status.data_last_day)}
+              onClick={() => handleBuild(missingInRange[0], missingInRange[missingInRange.length - 1])}
               disabled={busy}
-              title={`Construir los ${status.missing_days} días faltantes`}
+              title={`Construir los ${missingCountInRange} días faltantes dentro del rango ${dateFrom} -> ${dateTo}`}
             >
-              Buildear faltantes ({status.missing_days})
+              Buildear faltantes ({missingCountInRange})
             </button>
           )}
         </div>

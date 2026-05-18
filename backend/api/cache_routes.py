@@ -194,10 +194,17 @@ async def cache_status(symbol: str = "btcusdt", mode: str = "precise") -> dict:
         "cached_days": len(cached),
         "cached_first_day": cached_sorted[0] if cached_sorted else None,
         "cached_last_day": cached_sorted[-1] if cached_sorted else None,
+        # Lista completa de días cacheados — usada por el UI para calcular
+        # gaps dentro de un rango específico sin re-fetch. Liviana (strings
+        # YYYY-MM-DD, ~11 bytes c/u → 11KB para 1000 días).
+        "cached_days_list": cached_sorted,
         "total_size_mb": round(total_size / (1024 * 1024), 2),
         "data_days": len(data_avail),
         "data_first_day": data_sorted[0] if data_sorted else None,
         "data_last_day": data_sorted[-1] if data_sorted else None,
+        # Lista completa de días con data — UI calcula "qué falta en mi rango"
+        # cruzando data_days_list contra cached_days_list.
+        "data_days_list": data_sorted,
         "missing_days": len(missing),
         "missing_examples": missing[:10],
         "code_hash_warning": code_hash_warning,
