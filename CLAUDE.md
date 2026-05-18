@@ -244,9 +244,15 @@ pytest
 
 # Tests del LLM Generator (carpeta tests/ raíz, FUERA del scope default)
 pytest tests
+
+# Tests del frontend (Vitest + Testing Library)
+cd frontend && npm test          # run-once
+cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 ```
 
 **OJO:** `pytest.ini` tiene `testpaths = backend/tests`. La carpeta `tests/` raíz contiene tests del LLM Generator y NO se ejecuta con `pytest` solo — hay que pasarle el path explícito (`pytest tests`). Si modificás algo del LLM Generator, correr ambos.
+
+**Tests del frontend:** archivos `*.test.jsx` o `*.spec.jsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy cubren el `CachePanel` (11 tests); agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 

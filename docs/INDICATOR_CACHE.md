@@ -202,6 +202,8 @@ Capa 1 itera el cache una vez. Capa 2 itera el cache una vez pero evalúa N stra
 
 ## Tests
 
+### Backend (fidelity)
+
 ```bash
 # Fidelity bit-exact cache vs full replay (~2.5 min)
 pytest backend/tests/test_indicator_cache_fidelity.py
@@ -211,3 +213,23 @@ pytest backend/tests/test_indicator_cache_multi.py
 ```
 
 Ambos son slow tests (corren backtest real). Marcarlos con `--keep-going` si vas a correr el suite completo y querés que no aborten al primer error.
+
+### Frontend (UI)
+
+```bash
+cd frontend && npm test
+```
+
+Cubre `CachePanel.jsx` con 11 tests (~1.3s total):
+
+- Loading state inicial antes del primer fetch
+- Render correcto de cobertura (cached/missing/size/rangos)
+- Warning visible cuando `code_hash` mismatch
+- Botón "Buildear faltantes" aparece solo si hay gaps
+- Click "Buildear rango" → POST `/api/cache/build` con params del form
+- Click "Buildear faltantes" → POST con rango completo de data
+- Job activo renderiza badge `RUNNING` y log_tail
+- Botón cancelar visible solo cuando job está running
+- Error rojo si el endpoint falla
+
+Setup: Vitest + Testing Library + jsdom. Config en `frontend/vite.config.js` (sección `test`) + `frontend/src/test/setup.js`.

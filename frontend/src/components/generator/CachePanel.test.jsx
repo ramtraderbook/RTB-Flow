@@ -1,0 +1,248 @@
+/**
+ * Tests del CachePanel — verifica que la UI del Indicator Cache funciona.
+ *
+ * Cobertura:
+ * - Renderiza loading state inicial
+ * - Renderiza coverage correctamente (cached / missing / size / rangos)
+ * - Muestra warning si code_hash mismatch
+ * - Botón "Buildear faltantes" aparece solo cuando hay gaps
+ * - Click en "Buildear rango" llama POST /api/cache/build con params correctos
+ * - Click en "Buildear faltantes" usa el rango completo de data
+ * - Display de job activo con badge de status correcto
+ * - Botón cancelar visible solo cuando job está running
+ *
+ * Estrategia: mock global de fetch, render del componente, simular interacciones,
+ * assertir contra el DOM y contra las llamadas a fetch.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import CachePanel from './CachePanel'
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+function _statusPayload(overrides = {}) {
+  return {
+    symbol: 'btcusdt',
+    mode: 'precise',
+    cache_dir: 'data/indicator_cache/btcusdt_precise',
+    cached_days: 5,
+    cached_first_day: '2026-01-01',
+    cached_last_day: '2026-01-05',
+    total_size_mb: 24.5,
+    data_days: 30,
+    data_first_day: '2026-01-01',
+    data_last_day: '2026-01-30',
+    missing_days: 25,
+    missing_examples: ['2026-01-06', '2026-01-07'],
+    code_hash_warning: false,
+    ...overrides,
+  }
+}
+
+function _jobPayload(overrides = {}) {
+  return {
+    job_id: 'cache_12345_abc',
+    status: 'running',
+    date_from: '2026-01-06',
+    date_to: '2026-01-30',
+    symbol: 'btcusdt',
+    mode: 'precise',
+    started_at: 1716000000,
+    finished_at: 0,
+    elapsed_seconds: 42.5,
+    return_code: null,
+    error: null,
+    log_path: 'logs/cache_build_cache_12345_abc.log',
+    log_tail: '[1/25] Building 2026-01-06 ...\n   ok (140.5s)',
+    ...overrides,
+  }
+}
+
+/**
+ * Mock de fetch que despacha por URL pattern. Cada test define qué endpoints
+ * responden con qué payload. Útil porque CachePanel hace varias requests.
+ */
+function _mockFetch(routes) {
+  return vi.fn(async (url, init) => {
+    const path = typeof url === 'string' ? url : url.toString()
+    for (const [pattern, handler] of Object.entries(routes)) {
+      if (path.includes(pattern)) {
+        const result = typeof handler === 'function' ? handler(path, init) : handler
+        return {
+          ok: result.ok ?? true,
+          status: result.status ?? 200,
+          json: async () => result.body ?? result,
+        }
+      }
+    }
+    throw new Error(`No mock for ${path}`)
+  })
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────
+
+describe('CachePanel', () => {
+  beforeEach(() => {
+    // Reset fetch mock entre tests
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': [],
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('renderiza loading state inicial antes del primer fetch', () => {
+    // Mock que nunca resuelve — el componente queda en loading
+    global.fetch = vi.fn(() => new Promise(() => {}))
+    render(<CachePanel />)
+    expect(screen.getByText('Cargando...')).toBeInTheDocument()
+  })
+
+  it('muestra cobertura cache después del fetch inicial', async () => {
+    render(<CachePanel />)
+    expect(await screen.findByText('5 dias')).toBeInTheDocument()
+    expect(screen.getByText('24.5 MB')).toBeInTheDocument()
+    expect(screen.getByText('30 dias')).toBeInTheDocument()
+    // missing_days
+    expect(screen.getByText('25')).toBeInTheDocument()
+  })
+
+  it('renderiza el rango cacheado y el rango de data disponible', async () => {
+    render(<CachePanel />)
+    await waitFor(() => {
+      expect(screen.getByText(/Cache: 2026-01-01.*2026-01-05/)).toBeInTheDocument()
+      expect(screen.getByText(/Data: 2026-01-01.*2026-01-30/)).toBeInTheDocument()
+    })
+  })
+
+  it('muestra warning cuando code_hash no matchea', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload({ code_hash_warning: true }),
+      '/api/cache/jobs': [],
+    })
+    render(<CachePanel />)
+    expect(await screen.findByText(/Cache fue construido con otro commit/)).toBeInTheDocument()
+  })
+
+  it('botón "Buildear faltantes" aparece SOLO cuando hay gaps', async () => {
+    render(<CachePanel />)
+    expect(await screen.findByText(/Buildear faltantes \(25\)/)).toBeInTheDocument()
+  })
+
+  it('botón "Buildear faltantes" NO aparece si missing_days = 0', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload({ missing_days: 0 }),
+      '/api/cache/jobs': [],
+    })
+    render(<CachePanel />)
+    await screen.findByText('5 dias')  // esperar a que cargue
+    expect(screen.queryByText(/Buildear faltantes/)).not.toBeInTheDocument()
+  })
+
+  it('click en "Buildear rango" llama POST /api/cache/build con date_from/to del form', async () => {
+    const user = userEvent.setup()
+    const buildCalls = []
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': (path) => {
+        if (path.includes('/jobs/')) return _jobPayload()
+        return []
+      },
+      '/api/cache/build': (path, init) => {
+        buildCalls.push(JSON.parse(init.body))
+        return _jobPayload()
+      },
+    })
+
+    render(<CachePanel />)
+    // Esperar que cargue para que se pre-popule date_from/date_to con data_first/last
+    await screen.findByText('5 dias')
+
+    await user.click(screen.getByText('Buildear rango'))
+
+    await waitFor(() => {
+      expect(buildCalls).toHaveLength(1)
+      expect(buildCalls[0]).toMatchObject({
+        date_from: '2026-01-01',
+        date_to: '2026-01-30',
+        symbol: 'btcusdt',
+        mode: 'precise',
+      })
+    })
+  })
+
+  it('click en "Buildear faltantes" usa data_first_day/data_last_day', async () => {
+    const user = userEvent.setup()
+    const buildCalls = []
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': [],
+      '/api/cache/build': (path, init) => {
+        buildCalls.push(JSON.parse(init.body))
+        return _jobPayload()
+      },
+    })
+
+    render(<CachePanel />)
+    await user.click(await screen.findByText(/Buildear faltantes/))
+
+    await waitFor(() => {
+      expect(buildCalls).toHaveLength(1)
+      expect(buildCalls[0]).toMatchObject({
+        date_from: '2026-01-01',
+        date_to: '2026-01-30',
+      })
+    })
+  })
+
+  it('renderiza job activo con badge RUNNING', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': (path) => {
+        if (path.includes('/jobs/')) return _jobPayload({ status: 'running' })
+        return [_jobPayload({ status: 'running' })]
+      },
+    })
+
+    render(<CachePanel />)
+    expect(await screen.findByText('RUNNING')).toBeInTheDocument()
+    // log_tail visible
+    expect(screen.getByText(/Building 2026-01-06/)).toBeInTheDocument()
+  })
+
+  it('botón cancelar visible solo cuando job está running', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': (path) => {
+        if (path.includes('/jobs/')) return _jobPayload({ status: 'completed', finished_at: 1716000100 })
+        return [_jobPayload({ status: 'completed' })]
+      },
+    })
+
+    render(<CachePanel />)
+    await screen.findByText('COMPLETED')
+    expect(screen.queryByText('cancelar')).not.toBeInTheDocument()
+  })
+
+  it('muestra error rojo si POST /api/cache/build falla', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/cache/status': _statusPayload(),
+      '/api/cache/jobs': [],
+      '/api/cache/build': () => ({
+        ok: false, status: 400,
+        body: { detail: 'date_from > date_to' },
+      }),
+    })
+
+    render(<CachePanel />)
+    await screen.findByText('5 dias')
+    await user.click(screen.getByText('Buildear rango'))
+
+    expect(await screen.findByText(/Build:.*date_from > date_to/)).toBeInTheDocument()
+  })
+})

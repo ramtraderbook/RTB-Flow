@@ -16,4 +16,12 @@ export default defineConfig({
       },
     },
   },
+  // Vitest config — convive con la config de vite normal
+  test: {
+    globals: true,                  // describe/it/expect sin imports
+    environment: 'jsdom',           // DOM browser-like
+    setupFiles: ['./src/test/setup.js'],
+    include: ['src/**/*.{test,spec}.{js,jsx,ts,tsx}'],
+    css: false,                     // no procesar CSS en tests
+  },
 })
