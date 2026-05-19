@@ -72,4 +72,4 @@ Chain strategy: size-exception
 
 ## Phase 4: Cleanup / Documentation
 
-- [ ] Task 16: Verify `backend/` is untouched — run `git diff HEAD -- backend/` from worktree root, assert zero output. Commit all new files under `backend_nautilus/` and `openspec/` with message: `feat(nautilus): port CVD indicator as pilot (Fase 1)`.
+- [x] Task 16: Verify `backend/` is untouched — run `git diff HEAD -- backend/` from worktree root, assert zero output. Commit all new files under `backend_nautilus/` and `openspec/` with message: `feat(nautilus): port CVD indicator as pilot (Fase 1)`.
