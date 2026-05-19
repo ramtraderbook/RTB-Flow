@@ -313,13 +313,10 @@ class CacheReader:
     ) -> None:
         self.cache_path = Path(cache_path)
         self._files: list[Path] = []
-        self._metadatas: list[dict] = []
 
         if self.cache_path.is_dir():
             day_files = sorted(self.cache_path.glob("*.pkl.gz"))
             for f in day_files:
-                # f.name = "2026-01-01.pkl.gz" → day = "2026-01-01"
-                # f.stem solo quita el último sufijo (.gz), no ambos.
                 day = f.name.replace(".pkl.gz", "")
                 if date_from is not None and day < date_from:
                     continue
@@ -334,40 +331,63 @@ class CacheReader:
         else:
             self._files.append(self.cache_path)
 
-        # Cargar metadatas (sin events aún — events se streamean en iter_events)
+        # Lazy: NO cargar pickles en el constructor. Solo escaneamos nombres.
+        # La metadata del primer archivo se lee on-demand al primer acceso.
+        # Antes el constructor abría los 192 archivos solo para leer metadata
+        # (deserializando 1.5GB de events que después descartaba) → ~143s
+        # cold de puro waste.
+        self._metadata_first: dict | None = None
+        self._metadata_first_loaded: bool = False
+        self._code_hash_mismatches: list[tuple[str, str]] | None = None
+
+    def _load_first_metadata(self) -> dict:
+        """Lee metadata solo del primer archivo. O(1) en cantidad de archivos."""
+        if not self._metadata_first_loaded:
+            if self._files:
+                with gzip.open(self._files[0], "rb") as fh:
+                    payload = pickle.load(fh)
+                meta = payload["metadata"]
+                if meta.get("version") != CACHE_FORMAT_VERSION:
+                    raise ValueError(
+                        f"Cache version mismatch: file={self._files[0].name} "
+                        f"v={meta.get('version')} expected={CACHE_FORMAT_VERSION}. Rebuild."
+                    )
+                self._metadata_first = meta
+            self._metadata_first_loaded = True
+        return self._metadata_first or {}
+
+    @property
+    def metadata(self) -> dict:
+        """Lazy: lee metadata del primer archivo en el primer acceso."""
+        return self._load_first_metadata()
+
+    def iter_events(self) -> Iterator[dict]:
+        """Streaming reader: yields events archivo-por-archivo.
+
+        Memoria constante (~10 MB por archivo) en lugar de cargar 1.5GB
+        upfront. Cada archivo se cierra antes de abrir el siguiente — el
+        GC libera la memoria entre iteraciones.
+
+        Esto reemplaza al _materialize() previo que cargaba TODOS los
+        events a memoria upfront (~143s cold para 192 archivos).
+        """
         for f in self._files:
             with gzip.open(f, "rb") as fh:
                 payload = pickle.load(fh)
-            meta = payload["metadata"]
-            if meta.get("version") != CACHE_FORMAT_VERSION:
-                raise ValueError(
-                    f"Cache version mismatch: file={f.name} v={meta.get('version')} "
-                    f"expected={CACHE_FORMAT_VERSION}. Rebuild."
-                )
-            self._metadatas.append(meta)
-
-        # Compatibilidad con la interfaz vieja: si es un solo archivo, exponer
-        # metadata como antes. Si es multi-día, expone metadata del primer día.
-        self.metadata: dict = self._metadatas[0] if self._metadatas else {}
-        # Cache total de eventos (lazy si no se itera, pero len() lo materializa)
-        self._cached_events: list[dict] | None = None
-
-    def _materialize(self) -> list[dict]:
-        if self._cached_events is None:
-            events: list[dict] = []
-            for f in self._files:
-                with gzip.open(f, "rb") as fh:
-                    payload = pickle.load(fh)
-                events.extend(payload["events"])
-            self._cached_events = events
-        return self._cached_events
-
-    def iter_events(self) -> Iterator[dict]:
-        """Iterador cronológico — concatena días en orden si es multi-día."""
-        return iter(self._materialize())
+            yield from payload["events"]
+            # payload sale de scope al next iter → GC libera memoria
 
     def __len__(self) -> int:
-        return len(self._materialize())
+        """Cantidad de ARCHIVOS (no events). Evita materializar todo.
+
+        Para conteo exacto de events, usar count_events() (también
+        materializa pero al menos es explícito en la intención).
+        """
+        return len(self._files)
+
+    def count_events(self) -> int:
+        """Cuenta exacta de events streaming (NO carga todo a memoria a la vez)."""
+        return sum(1 for _ in self.iter_events())
 
     @property
     def code_hash(self) -> str:
@@ -379,24 +399,21 @@ class CacheReader:
         return len(self._files)
 
     def assert_compatible_code(self) -> None:
-        """Warning si algún día del cache fue construido con otro commit.
+        """Warning si el primer cache fue construido con otro commit.
 
-        No falla — el usuario decide si confiar en el cache. Pero logueamos
-        loud para que no confunda resultados entre commits con cambios
-        sensibles al pipeline de indicadores.
+        Solo chequea el primer archivo (lazy) para no pagar el costo de
+        deserializar 192 archivos solo por code_hash. Si el primer archivo
+        es de otro commit, asumimos que la mayoría también lo serán.
         """
         current = _git_short_sha()
-        mismatches = [
-            (f.name, meta.get("code_hash", "?"))
-            for f, meta in zip(self._files, self._metadatas)
-            if meta.get("code_hash") not in (current, "unknown")
-        ]
-        if mismatches:
+        first = self._load_first_metadata()
+        cached = first.get("code_hash", "unknown")
+        if current != cached and cached != "unknown":
             logger.warning(
-                "Cache built with %d files con code_hash distinto al actual (%s). "
-                "Pipeline puede haber cambiado — considerar rebuild. "
-                "Ejemplos: %s",
-                len(mismatches), current, mismatches[:3],
+                "Cache primer archivo construido con code_hash=%s, current=%s. "
+                "Pipeline puede haber cambiado — considerar rebuild si tocaste "
+                "backend/indicators/*.",
+                cached, current,
             )
 
 
@@ -520,7 +537,7 @@ async def replay_strategy_from_cache(
     last_ts = 0
 
     logger.info(
-        "Replaying strategy %s desde cache (%d events)",
+        "Replaying strategy %s desde cache (%d archivos, streaming)",
         list(signal_engine.strategies.keys()),
         len(reader),
     )
@@ -697,7 +714,7 @@ async def evaluate_strategies_from_cache(
             errors[yp.stem] = {"error": f"Setup failed: {exc}"}
 
     logger.info(
-        "Evaluando %d strategies desde cache (%d events)",
+        "Evaluando %d strategies desde cache (%d archivos, streaming)",
         len(contexts), len(reader),
     )
 
