@@ -248,6 +248,7 @@ class TestSyntheticParity:
                         f"cvd_divergence_{tf}": registry.get(f"cvd_divergence_{tf}"),
                         f"cvd_divergence_{tf}_bars_ago": registry.get(f"cvd_divergence_{tf}_bars_ago"),
                         f"cvd_divergence_{tf}_strength": registry.get(f"cvd_divergence_{tf}_strength"),
+                        f"cvd_history_{tf}": registry.get(f"cvd_history_{tf}"),
                     }
                     comparison_points.append((tf, nautilus_snap, master_snap))
                     next_bar_close[tf] += TIMEFRAMES[tf] * 1_000_000_000
@@ -256,7 +257,7 @@ class TestSyntheticParity:
 
         failures = []
         for tf, nautilus_snap, master_snap in comparison_points:
-            # Compare 6 scalar keys per TF (history excluded from byte-exact check)
+            # Compare 6 scalar keys per TF
             for key in [f"cvd_{tf}", f"cvd_change_{tf}"]:
                 n_val = nautilus_snap.get(key)
                 m_val = master_snap.get(key)
@@ -277,6 +278,24 @@ class TestSyntheticParity:
             m_ago = master_snap.get(f"cvd_divergence_{tf}_bars_ago")
             if n_ago != m_ago:
                 failures.append(f"cvd_divergence_{tf}_bars_ago: nautilus={n_ago}, master={m_ago}")
+
+            # cvd_history element-wise (FR-CF-3)
+            n_hist = nautilus_snap.get(f"cvd_history_{tf}")
+            m_hist = master_snap.get(f"cvd_history_{tf}")
+            if n_hist is not None and m_hist is not None:
+                if len(n_hist) != len(m_hist):
+                    failures.append(f"cvd_history_{tf}: len nautilus={len(n_hist)}, master={len(m_hist)}")
+                else:
+                    for i, (n_entry, m_entry) in enumerate(zip(n_hist, m_hist)):
+                        if isinstance(n_entry, dict) and isinstance(m_entry, dict):
+                            for hkey in ["cvd_value", "timestamp", "price"]:
+                                nv = n_entry.get(hkey)
+                                mv = m_entry.get(hkey)
+                                if nv is not None and mv is not None and isinstance(nv, float):
+                                    if abs(nv - mv) > 1e-9:
+                                        failures.append(
+                                            f"cvd_history_{tf}[{i}][{hkey}]: {nv} != {mv}"
+                                        )
 
         if failures:
             # Show first 10
@@ -388,6 +407,7 @@ class TestRealDayParity:
                             f"cvd_divergence_{tf_k}": registry.get(f"cvd_divergence_{tf_k}"),
                             f"cvd_divergence_{tf_k}_bars_ago": registry.get(f"cvd_divergence_{tf_k}_bars_ago"),
                             f"cvd_divergence_{tf_k}_strength": registry.get(f"cvd_divergence_{tf_k}_strength"),
+                            f"cvd_history_{tf_k}": registry.get(f"cvd_history_{tf_k}"),
                         }
                         comparison_points_after_cut.append((tf_k, nautilus_snap, master_snap))
 
@@ -418,6 +438,24 @@ class TestRealDayParity:
             m_ago = master_snap.get(f"cvd_divergence_{tf_k}_bars_ago")
             if n_ago != m_ago:
                 failures.append(f"cvd_divergence_{tf_k}_bars_ago: {n_ago} != {m_ago}")
+
+            # cvd_history element-wise (FR-CF-3)
+            n_hist = nautilus_snap.get(f"cvd_history_{tf_k}")
+            m_hist = master_snap.get(f"cvd_history_{tf_k}")
+            if n_hist is not None and m_hist is not None:
+                if len(n_hist) != len(m_hist):
+                    failures.append(f"cvd_history_{tf_k}: len {len(n_hist)} != {len(m_hist)}")
+                else:
+                    for i, (n_entry, m_entry) in enumerate(zip(n_hist, m_hist)):
+                        if isinstance(n_entry, dict) and isinstance(m_entry, dict):
+                            for hkey in ["cvd_value", "timestamp", "price"]:
+                                nv = n_entry.get(hkey)
+                                mv = m_entry.get(hkey)
+                                if nv is not None and mv is not None and isinstance(nv, float):
+                                    if abs(nv - mv) > 1e-9:
+                                        failures.append(
+                                            f"cvd_history_{tf_k}[{i}][{hkey}]: {nv} != {mv}"
+                                        )
 
         if failures:
             summary = "\n".join(failures[:10])

@@ -3,6 +3,11 @@
 Fase 1 pilot: ports the CVD indicator from master to Nautilus Actor,
 proving parity and performance targets.
 
+Fase 2 Lote 1 update:
+- Inherits BaseAccumulatorActor for shared warmup/bar-type scaffolding.
+- Adds publish_data(CVDSnapshot) call on every bar close (FR-CF-1).
+- data_dir injected via BaseAccumulatorActor.__init__ (FR-CF-2).
+
 Design:
 - CVDCalculator is the single source of truth (copied verbatim from master).
 - CVDActor is a thin glue: subscribe, convert tick, call calculator, publish snapshot.
@@ -12,19 +17,25 @@ Design:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from nautilus_trader.common.actor import Actor
-from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
+from nautilus_trader.core.data import Data as NautilusData
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick, DataType, CustomData
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.indicators.orderflow.cvd import CVDCalculator, TIMEFRAMES
+from backend_nautilus.indicators.base_accumulator_actor import (
+    BaseAccumulatorActor,
+    TIMEFRAMES,
+    _make_bar_type,
+    _bar_type_to_tf,
+    INSTRUMENT_ID_STR,
+)
+from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 if TYPE_CHECKING:
@@ -33,63 +44,67 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Constants
+# Re-export helpers for test compatibility
 # ---------------------------------------------------------------------------
 
-INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
-
-# BarType per timeframe — EXTERNAL aggregation type for historical/backtest data
 _TF_TO_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
-    "5m": (5, BarAggregation.MINUTE),
+    "5m":  (5,  BarAggregation.MINUTE),
     "15m": (15, BarAggregation.MINUTE),
-    "1h": (1, BarAggregation.HOUR),
-    "4h": (4, BarAggregation.HOUR),
-    "1D": (1, BarAggregation.DAY),
+    "1h":  (1,  BarAggregation.HOUR),
+    "4h":  (4,  BarAggregation.HOUR),
+    "1D":  (1,  BarAggregation.DAY),
 }
-
-
-def _make_bar_type(instrument_id: InstrumentId, tf: str) -> BarType:
-    step, agg = _TF_TO_BAR_SPEC[tf]
-    spec = BarSpecification(step, agg, PriceType.LAST)
-    return BarType(instrument_id, spec)
-
-
-def _bar_type_to_tf(bar_type: BarType) -> str | None:
-    spec = bar_type.spec
-    for tf, (step, agg) in _TF_TO_BAR_SPEC.items():
-        if spec.step == step and spec.aggregation == agg:
-            return tf
-    return None
 
 
 # ---------------------------------------------------------------------------
 # CVDSnapshot — lightweight payload published on each bar close
 # ---------------------------------------------------------------------------
 
-@dataclass
-class CVDSnapshot:
+class CVDSnapshot(NautilusData):
     """Snapshot of CVD state for one timeframe at bar close.
 
-    Published via Actor.publish_data and stored in RegistryAdapter.
+    Inherits from NautilusData so it can be published via Actor.publish_data
+    and stored in RegistryAdapter.
     """
-    instrument_id: str           # InstrumentId as string
-    timeframe: str
-    ts_event: int                # bar close timestamp (ns)
-    ts_init: int                 # actor processing timestamp (ns)
-    cvd: float
-    cvd_change: float
-    cvd_direction: str
-    cvd_divergence: str | None
-    cvd_divergence_bars_ago: int
-    cvd_divergence_strength: str | None
-    cvd_history: list             # list of dicts {timestamp, cvd_value, price}
+
+    def __new__(
+        cls,
+        instrument_id: str,
+        timeframe: str,
+        ts_event: int,
+        ts_init: int,
+        cvd: float,
+        cvd_change: float,
+        cvd_direction: str,
+        cvd_divergence: "str | None",
+        cvd_divergence_bars_ago: int,
+        cvd_divergence_strength: "str | None",
+        cvd_history: list,
+    ) -> "CVDSnapshot":
+        instance = super().__new__(cls, ts_event=ts_event, ts_init=ts_init)
+        instance.instrument_id = instrument_id
+        instance.timeframe = timeframe
+        instance.cvd = cvd
+        instance.cvd_change = cvd_change
+        instance.cvd_direction = cvd_direction
+        instance.cvd_divergence = cvd_divergence
+        instance.cvd_divergence_bars_ago = cvd_divergence_bars_ago
+        instance.cvd_divergence_strength = cvd_divergence_strength
+        instance.cvd_history = cvd_history
+        return instance
+
+    def __repr__(self) -> str:
+        return (
+            f"CVDSnapshot(tf={self.timeframe}, cvd={self.cvd:.4f}, "
+            f"ts_event={self.ts_event})"
+        )
 
 
 # ---------------------------------------------------------------------------
 # CVDActor
 # ---------------------------------------------------------------------------
 
-class CVDActor(Actor):
+class CVDActor(BaseAccumulatorActor):
     """Thin glue between NautilusTrader and CVDCalculator.
 
     Lifecycle:
@@ -107,17 +122,15 @@ class CVDActor(Actor):
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
         strict_warmup: bool = False,
     ) -> None:
-        super().__init__()
-        self._registry = registry
-        self._data_dir = Path(data_dir)
-        self._strict_warmup = strict_warmup
+        super().__init__(
+            registry=registry,
+            data_dir=data_dir,
+            strict_warmup=strict_warmup,
+            tfs=list(TIMEFRAMES.keys()),
+            enable_daily_reset=False,  # CVD manages its own timers (daily/weekly/quarterly)
+        )
 
         self._cvd_calc = CVDCalculator()
-        self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
-        self._bar_types: dict[str, BarType] = {}
-
-        # Warmup tracking
-        self._is_warmed_up: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
 
         # Day-crossing fallback — date of last processed tick (UTC)
         self._last_date: datetime | None = None
@@ -127,18 +140,11 @@ class CVDActor(Actor):
     # ------------------------------------------------------------------
 
     def on_start(self) -> None:
-        # Build bar types
-        for tf in TIMEFRAMES:
-            self._bar_types[tf] = _make_bar_type(self._instrument_id, tf)
+        # Build bar types and subscribe (via base helpers)
+        self._setup_bar_types()
+        self._subscribe_all()
 
-        # Subscribe to trade ticks
-        self.subscribe_trade_ticks(self._instrument_id)
-
-        # Subscribe to bars for all 5 TFs
-        for tf, bar_type in self._bar_types.items():
-            self.subscribe_bars(bar_type)
-
-        # Schedule resets using clock timers
+        # Schedule CVD-specific resets (daily/weekly/quarterly)
         self._schedule_resets()
 
         # Warmup from parquet (graceful — does not raise)
@@ -233,8 +239,8 @@ class CVDActor(Actor):
         self._cvd_calc.close_period(tf, period_start_s)
 
         # Build snapshot from calculator state
+        # get_all_indicators returns cvd_history_{tf} as hist[-50:] (matching master)
         all_ind = self._cvd_calc.get_all_indicators(tf)
-        hist = list(self._cvd_calc._history[tf])
 
         snapshot = CVDSnapshot(
             instrument_id=INSTRUMENT_ID_STR,
@@ -247,11 +253,15 @@ class CVDActor(Actor):
             cvd_divergence=all_ind[f"cvd_divergence_{tf}"],
             cvd_divergence_bars_ago=all_ind[f"cvd_divergence_{tf}_bars_ago"],
             cvd_divergence_strength=all_ind[f"cvd_divergence_{tf}_strength"],
-            cvd_history=hist,
+            cvd_history=all_ind[f"cvd_history_{tf}"],  # already sliced to [-50:] by master
         )
 
         # Publish to registry (flat keys)
         self._registry.set_snapshot(tf, snapshot)
+
+        # Publish snapshot on message bus (FR-CF-1)
+        data_type = DataType(CVDSnapshot, metadata={"tf": tf})
+        self.publish_data(data_type, snapshot)
 
     # ------------------------------------------------------------------
     # Warmup from Binance klines parquet
