@@ -368,12 +368,29 @@ class CacheReader:
         upfront. Cada archivo se cierra antes de abrir el siguiente — el
         GC libera la memoria entre iteraciones.
 
-        Esto reemplaza al _materialize() previo que cargaba TODOS los
-        events a memoria upfront (~143s cold para 192 archivos).
+        ── Daily reset entre archivos ──────────────────────────────────────
+        El cache build genera un archivo por DÍA UTC procesando cada día
+        independientemente (build_cache_incremental.py). Como _replay_precise
+        arranca con prev_day=-1 fresh por cada build, el cruce de día nunca
+        ocurre dentro de UN solo build → no se registra daily_reset.
+
+        Al leer múltiples días seguidos, necesitamos inyectar daily_reset
+        entre archivos para que el signal_engine resetee correctamente
+        max_daily_trades, cooldowns, etc. Sin esto, los counters se acumulan
+        de forma incorrecta a lo largo de meses (bug observado: strategies
+        permisivas que daban solo 10 trades en 6 meses).
         """
+        prev_day: str | None = None
         for f in self._files:
             with gzip.open(f, "rb") as fh:
                 payload = pickle.load(fh)
+            day_key = f.name.replace(".pkl.gz", "")
+            # Inyectar daily_reset al cruzar de archivo (= cruzar de día UTC).
+            # Necesario para que signal_engine resetee max_daily_trades cuando
+            # el cache es multi-día y cada archivo fue construido independiente.
+            if prev_day is not None and day_key != prev_day:
+                yield {"type": "daily_reset"}
+            prev_day = day_key
             yield from payload["events"]
             # payload sale de scope al next iter → GC libera memoria
 
@@ -425,12 +442,6 @@ def _restore_registry_state(registry, snapshot: dict[str, dict[str, Any]], ts_ms
     Mutates IndicatorValue wrappers IN-PLACE when ya existen, evitando
     la alocación de ~41M dataclass instances en 6 meses (cProfile mostró
     esta función como 48% del wall time del replay).
-
-    Solo se construye un IndicatorValue nuevo cuando es la primera vez
-    que se ve un (module, indicator) — luego se reusa el mismo objeto
-    cambiando value + timestamp. El signal_engine sigue leyendo via
-    registry.get() que termina en module.get_value() — observa los
-    valores actualizados igual que antes.
     """
     from backend.indicators.base import IndicatorValue
     ts_f = float(ts_ms)
@@ -442,18 +453,11 @@ def _restore_registry_state(registry, snapshot: dict[str, dict[str, Any]], ts_ms
         for ind_name, value in values.items():
             iv = existing_map.get(ind_name)
             if iv is None:
-                # Primera vez — alocar el wrapper
                 existing_map[ind_name] = IndicatorValue(
-                    name=ind_name,
-                    value=value,
-                    module=module_name,
-                    timestamp=ts_f,
-                    timeframe=None,
-                    metadata={},
+                    name=ind_name, value=value, module=module_name,
+                    timestamp=ts_f, timeframe=None, metadata={},
                 )
             else:
-                # Mutar in-place: solo value y timestamp cambian event-por-event.
-                # name/module/timeframe/metadata son fijos para esta key.
                 iv.value = value
                 iv.timestamp = ts_f
 
@@ -587,7 +591,13 @@ async def replay_strategy_from_cache(
             last_ts = ts_last
 
         elif etype == "daily_reset":
-            await registry.reset_daily()
+            # NOTA: solo reset signal_engine (daily_trade_count + daily_pnl).
+            # NO llamamos registry.reset_daily() porque en cache replay los
+            # IndicatorValue.value se restauran desde el snapshot en cada eval
+            # event — el state interno de los sub-calculadores (delta._session_delta
+            # etc.) es irrelevante porque nadie lo lee (process_trade_sync
+            # nunca se llama). Llamarlo introducia inconsistencia entre el
+            # state interno reseteado y los valores cacheados.
             signal_engine.reset_daily()
 
         elif etype == "eval":
@@ -768,8 +778,9 @@ async def evaluate_strategies_from_cache(
             last_ts = ts_last
 
         elif etype == "daily_reset":
-            # Reset compartido del registry una vez, + cada engine
-            await registry.reset_daily()
+            # Solo reset cada engine (daily_trade_count + daily_pnl).
+            # NO llamamos registry.reset_daily() — ver nota en
+            # replay_strategy_from_cache.
             for ctx in contexts:
                 ctx.engine.reset_daily()
 
