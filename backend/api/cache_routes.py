@@ -42,13 +42,25 @@ router = APIRouter(prefix="/api/cache")
 class _CacheJob:
     """Estado de un build job. Lifecycle: queued → running → completed/failed/cancelled."""
 
-    def __init__(self, job_id: str, date_from: str, date_to: str, symbol: str, mode: str, workers: int = 1):
+    def __init__(
+        self,
+        job_id: str,
+        date_from: str,
+        date_to: str,
+        symbol: str,
+        mode: str,
+        workers: int = 1,
+        chunk_days: int = 30,
+        warmup_days: int = 14,
+    ):
         self.job_id = job_id
         self.date_from = date_from
         self.date_to = date_to
         self.symbol = symbol
         self.mode = mode
         self.workers = workers
+        self.chunk_days = chunk_days
+        self.warmup_days = warmup_days
         self.status = "queued"
         self.proc: subprocess.Popen | None = None
         self.log_path: Path | None = None
@@ -70,6 +82,8 @@ class _CacheJob:
             "symbol": self.symbol,
             "mode": self.mode,
             "workers": self.workers,
+            "chunk_days": self.chunk_days,
+            "warmup_days": self.warmup_days,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_seconds": elapsed,
@@ -216,10 +230,18 @@ class BuildBody(BaseModel):
     date_to: str
     symbol: str = "btcusdt"
     mode: str = "precise"
-    workers: int = 1
-    """Cantidad de workers paralelos. 1 = secuencial (default), 4-8 recomendado
-    para rangos largos. Cada worker procesa días distintos en paralelo —
-    speedup aproximadamente Nx con N cores disponibles."""
+    workers: int = 8
+    """Cantidad de workers paralelos. Cada worker procesa UN chunk continuo.
+    Default 8. Speedup ~Nx cuando hay >= N chunks a buildear."""
+    chunk_days: int = 30
+    """Tamaño de cada chunk en días. Dentro del chunk el replay es continuo
+    (indicators acumulan history cross-day). Default 30. Más chico = más
+    paralelismo, más overhead. Más grande = menos overhead, menos paralelismo."""
+    warmup_days: int = 14
+    """Días previos a cada chunk que se replayan SIN escribir al cache
+    (solo calientan indicators tipo volume_15m_percentile, vwap_weekly).
+    Default 14. 0 = sin warmup (indicators cross-day pueden venir None
+    en los primeros días del chunk)."""
 
 
 @router.post("/build")
@@ -243,10 +265,17 @@ async def cache_build(body: BuildBody) -> dict:
 
     if body.workers < 1 or body.workers > 32:
         raise HTTPException(status_code=400, detail="workers debe estar entre 1 y 32")
+    if body.chunk_days < 1 or body.chunk_days > 365:
+        raise HTTPException(status_code=400, detail="chunk_days debe estar entre 1 y 365")
+    if body.warmup_days < 0 or body.warmup_days > 90:
+        raise HTTPException(status_code=400, detail="warmup_days debe estar entre 0 y 90")
 
     # Crear job
     job_id = f"cache_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    job = _CacheJob(job_id, body.date_from, body.date_to, body.symbol, body.mode, body.workers)
+    job = _CacheJob(
+        job_id, body.date_from, body.date_to, body.symbol, body.mode,
+        body.workers, body.chunk_days, body.warmup_days,
+    )
     _JOBS[job_id] = job
     _prune_jobs()
 
@@ -264,6 +293,8 @@ async def cache_build(body: BuildBody) -> dict:
         "--symbol", body.symbol,
         "--mode", body.mode,
         "--workers", str(body.workers),
+        "--chunk-days", str(body.chunk_days),
+        "--warmup-days", str(body.warmup_days),
     ]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 

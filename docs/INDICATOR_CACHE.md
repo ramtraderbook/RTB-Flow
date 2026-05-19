@@ -42,21 +42,38 @@ Por default el cache se escribe en `data/indicator_cache/btcusdt_precise/` con u
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
 ```
 
-**Paralelizar el build con `--workers N`** (RECOMENDADO para rangos grandes):
+### Chunks continuos + warmup (CRÍTICO para fidelity cross-day)
+
+El cache se construye en **chunks** de N días consecutivos. Dentro de cada chunk el replay es **continuo** (single process) → los indicadores acumulan history cross-day igual que en live. Antes el cache se construía día por día independientemente y eso rompía fidelity silenciosamente: indicadores tipo `volume_15m_percentile`, `vwap_weekly`, `vwap_monthly`, `volume_*_zscore` necesitan history acumulada y venían `None` cuando se construían como "1 día aislado". Strategies que dependían de esos indicadores daban 0 trades en backtest aunque debieran disparar en live.
+
+**Warmup**: cada chunk arranca con `--warmup-days W` días previos al `chunk_from`. Esos días se replayan pero NO se escriben al cache (`DailyCacheBuilder.min_save_day` los filtra). El registry queda caliente con history válida antes de empezar a guardar.
+
+**Paralelismo**: los chunks corren en paralelo (`--workers N`). Cada worker procesa UN chunk completo de forma continua. Trade-off: chunks chicos = más paralelismo pero más overhead de warmup; chunks grandes = menos overhead pero menos paralelismo.
+
 ```bash
-# Build con 8 workers en paralelo — ~Nx más rápido que secuencial
+# Defaults: chunks de 30 días + warmup 14d + 8 workers
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
+
+# Custom: chunks más chicos para más paralelismo
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 \
+    --chunk-days 15 --warmup-days 14 --workers 8
+
+# Sin warmup (rápido pero indicators cross-day pueden venir None los primeros días)
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-01-31 --warmup-days 0
 ```
 
-Cada worker procesa días distintos en su propio proceso (multiprocessing.Pool). Como cada día es un archivo independiente (`YYYY-MM-DD.pkl.gz`), no hay conflicto entre workers. Validación bit-exact: cache construido con N workers = cache construido secuencialmente para el mismo día.
+Cada día sigue siendo un archivo independiente (`YYYY-MM-DD.pkl.gz`). El cache reader inyecta `daily_reset` entre archivos (signal_engine.reset_daily) automáticamente. Validación bit-exact: cache continuo con warmup ≡ live mode end-to-end.
 
-| Workers | 91 días estimado |
-|---|---|
-| 1 (secuencial) | ~14 horas |
-| 4 | ~3.5 horas |
-| 8 | ~2 horas |
+**Performance estimada** (192 días, depende de hardware):
 
-Desde el UI del Generator (panel "Indicator Cache"), el campo "Workers paralelos" envía este valor al endpoint `/api/cache/build`. Default = 8.
+| Config | Wall-clock | Cross-day correcto |
+|---|---|---|
+| chunk=30 + warmup=14 + workers=8 | ~3h | ✅ |
+| chunk=15 + warmup=14 + workers=8 | ~2.5h | ✅ |
+| chunk=60 + warmup=14 + workers=4 | ~3.5h | ✅ |
+| **(viejo) per-day + workers=8** | ~1h | ❌ ROTO |
+
+Desde el UI del Generator (panel "Indicator Cache"), los campos **Workers / Chunk dias / Warmup dias** envían los valores al endpoint `/api/cache/build`. Defaults: 8 / 30 / 14.
 
 ### 2. Mantenimiento incremental (cuando descargás data nueva)
 

@@ -197,11 +197,13 @@ describe('CachePanel', () => {
         symbol: 'btcusdt',
         mode: 'precise',
         workers: 8, // default del componente
+        chunk_days: 30, // default del componente
+        warmup_days: 14, // default del componente
       })
     })
   })
 
-  it('campo workers se envia con el POST y respeta el valor del input', async () => {
+  it('campos workers/chunk/warmup se envian con el POST y respetan el valor del input', async () => {
     const user = userEvent.setup()
     const buildCalls = []
     global.fetch = _mockFetch({
@@ -216,16 +218,23 @@ describe('CachePanel', () => {
     render(<CachePanel />)
     await screen.findByText('5 dias')
 
-    // Cambiar el workers a 4
     const workersInput = screen.getByTitle(/Cantidad de cores en paralelo/)
     await user.clear(workersInput)
     await user.type(workersInput, '4')
+    const chunkInput = screen.getByTitle(/Tamano de cada chunk en dias/)
+    await user.clear(chunkInput)
+    await user.type(chunkInput, '15')
+    const warmupInput = screen.getByTitle(/Dias previos a cada chunk/)
+    await user.clear(warmupInput)
+    await user.type(warmupInput, '7')
 
     await user.click(screen.getByText('Buildear rango'))
 
     await waitFor(() => {
       expect(buildCalls).toHaveLength(1)
       expect(buildCalls[0].workers).toBe(4)
+      expect(buildCalls[0].chunk_days).toBe(15)
+      expect(buildCalls[0].warmup_days).toBe(7)
     })
   })
 
@@ -252,6 +261,8 @@ describe('CachePanel', () => {
         date_from: '2026-01-06',
         date_to: '2026-01-30',
         workers: 8,
+        chunk_days: 30,
+        warmup_days: 14,
       })
     })
   })

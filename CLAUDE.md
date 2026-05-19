@@ -331,10 +331,12 @@ python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2
 
 # Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
 # Build incremental — idempotente, solo construye días faltantes
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30
-# CON PARALELISMO (~Nx más rápido — 8 cores recomendado para rangos largos)
+# Defaults: chunks de 30 dias + warmup 14d + 8 workers (mantiene fidelity cross-day)
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
-# Dry-run para ver qué se buildearía sin ejecutar
+# Custom chunks/warmup (chunks chicos = mas paralelismo, mas overhead warmup)
+python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 \
+    --chunk-days 15 --warmup-days 14 --workers 8
+# Dry-run para ver el plan de chunks sin ejecutar
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
 # Construir cache mientras corrés un backtest normal (mismo precio, side-effect)
 python scripts/run_backtest.py --strategy X --from D1 --to D2 --mode precise \
@@ -373,11 +375,12 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
 ```
 
-- **Idempotente**: corrélo cuando quieras, solo construye los días faltantes.
+- **Idempotente**: corrélo cuando quieras, solo construye los chunks de días faltantes.
 - **Una vez por rango de fechas, NO por sesión del supervisor**. El cache vive en disco (`data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`) hasta que vos lo borres.
-- Tiempo con `--workers 8`: ~3 min/día efectivos. 6 meses → ~2h (vs ~14h sin paralelismo).
+- **Chunks continuos + warmup (CRÍTICO)**: cada chunk replay [warmup_days + chunk_days] días continuos. Indicators acumulan history cross-day correcta (volume_15m_percentile, vwap_weekly, etc. ya no vienen None). Antes el cache se buildeaba día por día independiente y eso rompía fidelity silenciosamente.
+- Tiempo con defaults (chunks 30d, warmup 14d, workers 8): ~3h para 6 meses. Overhead de warmup ~47% por chunk pero compensado con paralelismo.
 - Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
-- **Desde el UI**: panel "Indicator Cache" en el Generator tiene campo "Workers paralelos" — default 8.
+- **Desde el UI**: panel "Indicator Cache" en el Generator tiene campos "Workers / Chunk dias / Warmup dias" — defaults 8/30/14.
 
 ### Cómo lo usás (transparente)
 
@@ -395,7 +398,7 @@ Para todo lo demás (cambiar YAMLs, capital, leverage, fees, reiniciar superviso
 
 | Operación | Wall time |
 |---|---|
-| Build inicial 6 meses | ~7h (one-time) |
+| Build inicial 6 meses (chunks 30d + warmup 14d + 8 workers) | ~3h (one-time) |
 | 1 strategy × 1 día | ~0.5s |
 | 1 strategy × 6 meses | ~30-60s |
 | 100 strategies × 6 meses (Capa 3 paralelo) | ~5-15 min |

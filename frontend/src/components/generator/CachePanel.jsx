@@ -130,6 +130,8 @@ function CachePanel() {
   const [dateFrom, setDateFrom] = useState('2026-01-01')
   const [dateTo, setDateTo] = useState(todayUtcIso())
   const [workers, setWorkers] = useState(8)
+  const [chunkDays, setChunkDays] = useState(30)
+  const [warmupDays, setWarmupDays] = useState(14)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const pollTimer = useRef(null)
@@ -206,6 +208,8 @@ function CachePanel() {
           date_from: from, date_to: to,
           symbol: 'btcusdt', mode: 'precise',
           workers: Math.max(1, Math.min(32, parseInt(workers, 10) || 1)),
+          chunk_days: Math.max(1, Math.min(365, parseInt(chunkDays, 10) || 30)),
+          warmup_days: Math.max(0, Math.min(90, parseInt(warmupDays, 10) || 0)),
         }),
       })
       if (!r.ok) {
@@ -323,20 +327,44 @@ function CachePanel() {
           />
         </div>
         <div style={styles.formRow}>
-          <span style={{ color: '#9ca3af', fontSize: 10 }}>Workers paralelos:</span>
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Workers:</span>
           <input
-            style={{ ...styles.input, width: 60 }}
+            style={{ ...styles.input, width: 50 }}
             type="number"
             min={1}
             max={32}
             value={workers}
             onChange={(e) => setWorkers(e.target.value)}
             disabled={isActive}
-            title="Cantidad de cores en paralelo. 1=secuencial, 4-8 recomendado para rangos grandes."
+            title="Cantidad de cores en paralelo. Cada worker procesa UN chunk continuo."
           />
-          <span style={{ color: '#6b7280', fontSize: 10 }}>
-            {workers > 1 ? `~${Math.round(8 / parseInt(workers, 10))}min/dia con paralelismo` : '~8min/dia secuencial'}
-          </span>
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Chunk dias:</span>
+          <input
+            style={{ ...styles.input, width: 50 }}
+            type="number"
+            min={1}
+            max={365}
+            value={chunkDays}
+            onChange={(e) => setChunkDays(e.target.value)}
+            disabled={isActive}
+            title="Tamano de cada chunk en dias. Dentro del chunk el replay es continuo (indicators acumulan cross-day). Mas chico = mas paralelismo, mas overhead warmup."
+          />
+          <span style={{ color: '#9ca3af', fontSize: 10 }}>Warmup dias:</span>
+          <input
+            style={{ ...styles.input, width: 50 }}
+            type="number"
+            min={0}
+            max={90}
+            value={warmupDays}
+            onChange={(e) => setWarmupDays(e.target.value)}
+            disabled={isActive}
+            title="Dias previos a cada chunk que se replayan SIN escribir (warmup de indicators cross-day como volume_15m_percentile, vwap_weekly). 0 = sin warmup."
+          />
+        </div>
+        <div style={{ color: '#6b7280', fontSize: 9, marginBottom: 6, marginLeft: 2 }}>
+          Cada chunk replay {Math.max(0, parseInt(warmupDays, 10) || 0) + (parseInt(chunkDays, 10) || 30)}d
+          (warmup {parseInt(warmupDays, 10) || 0}d + save {parseInt(chunkDays, 10) || 30}d).
+          Indicators cross-day correctos desde el dia 1 del chunk guardado.
         </div>
         <div style={{ display: 'flex', gap: 6 }}>
           <button

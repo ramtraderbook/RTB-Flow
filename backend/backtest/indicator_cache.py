@@ -203,7 +203,22 @@ class DailyCacheBuilder:
         sin re-buildear nada.
     """
 
-    def __init__(self, cache_dir: str | Path, metadata_base: dict) -> None:
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        metadata_base: dict,
+        min_save_day: str | None = None,
+    ) -> None:
+        """Construye un cache multi-día con un archivo por día UTC.
+
+        Args:
+            cache_dir: directorio destino.
+            metadata_base: metadata embebida en cada archivo.
+            min_save_day: si está seteado (YYYY-MM-DD), los días anteriores se
+                computan pero NO se escriben — modo warmup. Permite que un
+                chunk del cache build calienta indicators cross-day sin
+                contaminar el output. Default: None = escribe todos los días.
+        """
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_base = {
@@ -211,9 +226,11 @@ class DailyCacheBuilder:
             "code_hash": _git_short_sha(),
             **metadata_base,
         }
+        self.min_save_day = min_save_day
         self._current_day: str | None = None
         self._events: list[dict] = []
         self._days_written: list[str] = []
+        self._days_skipped_warmup: list[str] = []
 
     def _maybe_rollover(self, ts_ms: int) -> None:
         """Detecta cambio de día y flushea el buffer actual."""
@@ -224,6 +241,17 @@ class DailyCacheBuilder:
 
     def _flush_current_day(self) -> None:
         if not self._events or self._current_day is None:
+            return
+        # Warmup skip: si min_save_day está seteado y el día actual es anterior,
+        # descartamos los events sin escribir. Indicators YA acumularon state
+        # cross-day en el registry — eso es lo único que importa.
+        if self.min_save_day is not None and self._current_day < self.min_save_day:
+            logger.info(
+                "  cache day %s: warmup (%d events descartados, no se escribe)",
+                self._current_day, len(self._events),
+            )
+            self._days_skipped_warmup.append(self._current_day)
+            self._events = []
             return
         path = self.cache_dir / f"{self._current_day}.pkl.gz"
         metadata = {**self.metadata_base, "day": self._current_day}
@@ -282,14 +310,16 @@ class DailyCacheBuilder:
         ) / (1024 * 1024)
         stats = {
             "days_written": len(self._days_written),
+            "days_skipped_warmup": len(self._days_skipped_warmup),
             "first_day": self._days_written[0] if self._days_written else None,
             "last_day": self._days_written[-1] if self._days_written else None,
             "total_size_mb": round(total_size_mb, 2),
             "dir": str(self.cache_dir),
         }
         logger.info(
-            "DailyCache built: %s — %d days, %.2f MB total",
-            self.cache_dir, len(self._days_written), total_size_mb,
+            "DailyCache built: %s — %d days written (%d warmup skipped), %.2f MB total",
+            self.cache_dir, len(self._days_written),
+            len(self._days_skipped_warmup), total_size_mb,
         )
         return stats
 
