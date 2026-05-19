@@ -422,25 +422,40 @@ class CacheReader:
 def _restore_registry_state(registry, snapshot: dict[str, dict[str, Any]], ts_ms: int) -> None:
     """Inyecta el snapshot cacheado en el registry.
 
-    Reemplaza los _indicators de cada module por IndicatorValue wrappers
-    construidos desde los valores cacheados. El signal_engine no nota la
-    diferencia — lee via registry.get(module, name) que termina en
-    module.get_value(name).
+    Mutates IndicatorValue wrappers IN-PLACE when ya existen, evitando
+    la alocación de ~41M dataclass instances en 6 meses (cProfile mostró
+    esta función como 48% del wall time del replay).
+
+    Solo se construye un IndicatorValue nuevo cuando es la primera vez
+    que se ve un (module, indicator) — luego se reusa el mismo objeto
+    cambiando value + timestamp. El signal_engine sigue leyendo via
+    registry.get() que termina en module.get_value() — observa los
+    valores actualizados igual que antes.
     """
     from backend.indicators.base import IndicatorValue
+    ts_f = float(ts_ms)
     for module_name, values in snapshot.items():
         module = registry.get_module(module_name)
         if module is None:
             continue
+        existing_map = module._indicators
         for ind_name, value in values.items():
-            module._indicators[ind_name] = IndicatorValue(
-                name=ind_name,
-                value=value,
-                module=module_name,
-                timestamp=float(ts_ms),
-                timeframe=None,
-                metadata={},
-            )
+            iv = existing_map.get(ind_name)
+            if iv is None:
+                # Primera vez — alocar el wrapper
+                existing_map[ind_name] = IndicatorValue(
+                    name=ind_name,
+                    value=value,
+                    module=module_name,
+                    timestamp=ts_f,
+                    timeframe=None,
+                    metadata={},
+                )
+            else:
+                # Mutar in-place: solo value y timestamp cambian event-por-event.
+                # name/module/timeframe/metadata son fijos para esta key.
+                iv.value = value
+                iv.timestamp = ts_f
 
 
 async def replay_strategy_from_cache(
