@@ -18,11 +18,16 @@ class RegistryAdapter:
         return self._store.get(key, None)
 
     def set_snapshot(self, tf: str, snapshot) -> None:
-        """Explode a CVDSnapshot into 7 flat keys for the given timeframe."""
+        """Explode a CVDSnapshot into 7 flat keys for the given timeframe.
+
+        Key format matches master's get_all_indicators():
+          cvd_{tf}, cvd_change_{tf}, cvd_direction_{tf}, cvd_divergence_{tf},
+          cvd_divergence_{tf}_bars_ago, cvd_divergence_{tf}_strength, cvd_history_{tf}.
+        """
         self._store[f"cvd_{tf}"] = snapshot.cvd
         self._store[f"cvd_change_{tf}"] = snapshot.cvd_change
         self._store[f"cvd_direction_{tf}"] = snapshot.cvd_direction
         self._store[f"cvd_divergence_{tf}"] = snapshot.cvd_divergence
-        self._store[f"cvd_divergence_bars_ago_{tf}"] = snapshot.cvd_divergence_bars_ago
-        self._store[f"cvd_divergence_strength_{tf}"] = snapshot.cvd_divergence_strength
+        self._store[f"cvd_divergence_{tf}_bars_ago"] = snapshot.cvd_divergence_bars_ago
+        self._store[f"cvd_divergence_{tf}_strength"] = snapshot.cvd_divergence_strength
         self._store[f"cvd_history_{tf}"] = snapshot.cvd_history
