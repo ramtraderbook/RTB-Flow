@@ -1,0 +1,271 @@
+"""OITrackerActor — NautilusTrader Actor that drives OITracker from parquet OI history.
+
+Fase 2 Lote 2: ports OI tracking from master to Nautilus Actor.
+
+Design:
+- OITracker is the single source of truth (copied verbatim from master, 1 import edit).
+- OITrackerActor is standalone (NOT BaseAccumulatorActor) — drives OI from parquet, not REST.
+- On on_start(): seeds all 3 deques from OILookup (7d of parquet data).
+- On each on_trade_tick(): computes 5m period_start, checks if new OI sample, publishes 12 keys.
+- 5m cadence matches OILookup granularity (floor snapping).
+- Parity reference: old OITracker fed with OILookup injection (NOT master backtester whose
+  _history_short is always empty in backtest).
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from nautilus_trader.common.actor import Actor
+from nautilus_trader.model.data import TradeTick, DataType
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend_nautilus.data.oi_lookup import OILookup
+from backend_nautilus.indicators.general.open_interest import (
+    OITracker,
+    LONG_HISTORY_SIZE,
+    WEEK_HISTORY_SIZE,
+    SHORT_HISTORY_SIZE,
+    LONG_SAMPLE_INTERVAL,
+)
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+logger = logging.getLogger(__name__)
+
+INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
+
+# 5-minute bucket size in ms
+_5M_MS = 300_000
+
+
+class OITrackerActor(Actor):
+    """Standalone Actor that drives OITracker from parquet OI history.
+
+    Key behavioral invariants:
+    - Seeds _history_week (336 floats), _history_long (48 dicts), _history_short (30 dicts)
+      from OILookup data covering 7 days before date_from.
+    - On each tick: computes 5m period_start_ms; if new period, pulls OI from OILookup,
+      pushes to all 3 deques, and re-computes + publishes all 12 indicators.
+    - Parity: compare against OITracker fed with OILookup injection, NOT master backtester
+      (whose _history_short is always empty in backtest = degenerate 0.0).
+    """
+
+    def __init__(
+        self,
+        registry: RegistryAdapter,
+        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        date_from_ms: int = 0,
+        symbol: str = "btcusdt",
+    ) -> None:
+        super().__init__()
+        self._registry = registry
+        self._data_dir = Path(data_dir)
+        self._date_from_ms = date_from_ms
+        self._symbol = symbol
+
+        # Initialize OITracker without REST client (backtest mode)
+        self._oi_tracker = OITracker(rest_client=None)
+
+        # OILookup built at init (needed for both seed and per-tick lookup)
+        self._oi_lookup = OILookup(data_dir=self._data_dir, symbol=self._symbol)
+
+        self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+
+        # Track current 5m period to detect new periods
+        self._current_period_ms: int = 0
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        self.subscribe_trade_ticks(self._instrument_id)
+        self._seed_from_oi_lookup()
+
+    def _seed_from_oi_lookup(self) -> None:
+        """Pre-fill OITracker deques from OILookup (7d before date_from_ms).
+
+        Replicates the concept of OITracker.seed_from_history() but uses
+        parquet data instead of REST API calls. Fills:
+        - _history_week: up to WEEK_HISTORY_SIZE (336) floats, all 5m OI values
+          sorted ascending up to date_from_ms
+        - _history_long: last LONG_HISTORY_SIZE (48) entries as dicts
+        - _history_short: last SHORT_HISTORY_SIZE (30) entries (5m granularity)
+        - _last_long_sample_ts_ms: timestamp of last _history_long entry
+        - _last_week_feed_ts_ms: same
+
+        If OILookup is empty (no parquet files), all deques remain empty.
+        """
+        if not self._oi_lookup.map:
+            logger.warning("OITrackerActor: OILookup is empty, deques will start cold.")
+            return
+
+        # Determine seed window: 7 days before date_from_ms
+        # If date_from_ms == 0, use all available data
+        if self._date_from_ms > 0:
+            seed_end_ms = self._date_from_ms
+            seed_start_ms = seed_end_ms - 7 * 86_400_000
+        else:
+            all_ts = sorted(self._oi_lookup.map.keys())
+            seed_end_ms = all_ts[-1] if all_ts else 0
+            seed_start_ms = 0
+
+        # Collect all 5m OI entries in ascending order within the seed window
+        sorted_entries = sorted(
+            [(ts, oi) for ts, oi in self._oi_lookup.map.items()
+             if seed_start_ms <= ts < seed_end_ms],
+            key=lambda x: x[0],
+        )
+
+        if not sorted_entries:
+            logger.warning(
+                "OITrackerActor: No OI entries in seed window [%d, %d).",
+                seed_start_ms, seed_end_ms,
+            )
+            return
+
+        # Feed _history_week with all values (capped by maxlen=336)
+        for ts, oi in sorted_entries:
+            self._oi_tracker._history_week.append(oi)
+
+        # Feed _history_long with last LONG_HISTORY_SIZE entries
+        # Each entry: {"oi_current": round(oi, 4), "timestamp": ts_ms}
+        long_entries = sorted_entries[-LONG_HISTORY_SIZE:]
+        for ts, oi in long_entries:
+            self._oi_tracker._history_long.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
+
+        # Feed _history_short with last SHORT_HISTORY_SIZE entries
+        short_entries = sorted_entries[-SHORT_HISTORY_SIZE:]
+        for ts, oi in short_entries:
+            self._oi_tracker._history_short.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
+
+        # Update timestamp references
+        if self._oi_tracker._history_long:
+            last_ts = self._oi_tracker._history_long[-1]["timestamp"]
+            self._oi_tracker._last_long_sample_ts_ms = last_ts
+            self._oi_tracker._last_week_feed_ts_ms = last_ts
+
+        logger.info(
+            "OITrackerActor: seeded from OILookup — week=%d, long=%d, short=%d",
+            len(self._oi_tracker._history_week),
+            len(self._oi_tracker._history_long),
+            len(self._oi_tracker._history_short),
+        )
+
+    # ------------------------------------------------------------------
+    # Trade tick handler
+    # ------------------------------------------------------------------
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        ts_ms = tick.ts_event // 1_000_000
+
+        # Compute 5m period_start_ms (floor snapping — identical to OILookup.get)
+        period_ms = (ts_ms // _5M_MS) * _5M_MS
+
+        # Only process on new 5m period boundary
+        if period_ms <= self._current_period_ms:
+            return
+
+        self._current_period_ms = period_ms
+
+        # Lookup OI for this period
+        oi_val = self._oi_lookup.get(period_ms)
+
+        # Push to history_short (always)
+        snapshot_short = {"oi_current": round(oi_val, 4), "timestamp": float(ts_ms)}
+        self._oi_tracker._history_short.append(snapshot_short)
+
+        # Push to history_long (every 30min)
+        if ts_ms - self._oi_tracker._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
+            self._oi_tracker._history_long.append({"oi_current": round(oi_val, 4), "timestamp": float(ts_ms)})
+            self._oi_tracker._last_long_sample_ts_ms = float(ts_ms)
+            # Feed history_week from long sample (every 30min)
+            self._oi_tracker._feed_history_week(oi_val, float(ts_ms))
+
+        # Compute all 12 indicators
+        indicators = self._compute_indicators(oi_val, float(ts_ms))
+
+        # Publish to registry
+        for key, value in indicators.items():
+            self._registry.set(key, value)
+
+    def _compute_indicators(self, new_oi: float, ts_ms: float) -> dict:
+        """Compute all 12 OI indicators from current deque state.
+
+        Mirrors OITracker.poll() logic exactly, using current deque state.
+        """
+        hist_short = list(self._oi_tracker._history_short)
+        hist_long = list(self._oi_tracker._history_long)
+
+        # Trend 1h
+        short_vals = [h["oi_current"] for h in hist_short]
+        oi_trend_1h = "flat"
+        if len(short_vals) >= 10:
+            oi_trend_1h = self._oi_tracker._calc_trend(
+                short_vals[-60:] if len(short_vals) > 60 else short_vals
+            )
+
+        # Trend 4h
+        long_vals = [h["oi_current"] for h in hist_long]
+        oi_trend_4h = "flat"
+        if len(long_vals) >= 4:
+            oi_trend_4h = self._oi_tracker._calc_trend(long_vals)
+
+        # % changes by timestamp
+        target_1h = ts_ms - 3_600_000
+        target_4h = ts_ms - 4 * 3_600_000
+        target_day = ts_ms - 86_400_000
+
+        entry_1h = self._oi_tracker._find_by_timestamp(hist_long, target_1h, 45 * 60 * 1000)
+        entry_4h = self._oi_tracker._find_by_timestamp(hist_long, target_4h, 90 * 60 * 1000)
+        entry_day = self._oi_tracker._find_by_timestamp(hist_long, target_day, 2 * LONG_SAMPLE_INTERVAL * 1000)
+
+        def _change_pct(ref: dict | None) -> float | None:
+            if ref is None or ref["oi_current"] == 0:
+                return None
+            return round((new_oi - ref["oi_current"]) / ref["oi_current"] * 100, 4)
+
+        oi_change_1h_pct = _change_pct(entry_1h)
+        oi_change_4h_pct = _change_pct(entry_4h)
+        oi_change_day_pct = _change_pct(entry_day)
+
+        # Stats 24h
+        oi_high_24h = max(long_vals) if long_vals else new_oi
+        oi_low_24h = min(long_vals) if long_vals else new_oi
+        oi_range_24h = oi_high_24h - oi_low_24h
+        oi_percentile_24h = (
+            round((new_oi - oi_low_24h) / oi_range_24h * 100, 1)
+            if oi_range_24h > 0 else 50.0
+        )
+
+        # Percentile week
+        week_vals = list(self._oi_tracker._history_week)
+        oi_percentile_week: float | None = None
+        if len(week_vals) >= 10:
+            week_min = min(week_vals)
+            week_max = max(week_vals)
+            week_range = week_max - week_min
+            if week_range > 0:
+                oi_percentile_week = round((new_oi - week_min) / week_range * 100, 1)
+            else:
+                oi_percentile_week = 50.0
+
+        # Divergence and flush
+        oi_divergence = self._oi_tracker._calc_divergence(oi_change_1h_pct, ts_ms)
+        oi_flush = self._oi_tracker._calc_flush(new_oi, ts_ms)
+
+        return {
+            "oi_current": round(new_oi, 4),
+            "oi_trend_1h": oi_trend_1h,
+            "oi_trend_4h": oi_trend_4h,
+            "oi_change_1h_pct": oi_change_1h_pct,
+            "oi_change_4h_pct": oi_change_4h_pct,
+            "oi_change_day_pct": oi_change_day_pct,
+            "oi_high_24h": round(oi_high_24h, 4),
+            "oi_low_24h": round(oi_low_24h, 4),
+            "oi_percentile_24h": oi_percentile_24h,
+            "oi_percentile_week": oi_percentile_week,
+            "oi_divergence": oi_divergence,
+            "oi_flush": oi_flush,
+        }
