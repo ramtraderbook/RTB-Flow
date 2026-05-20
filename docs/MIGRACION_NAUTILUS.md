@@ -4,7 +4,7 @@
 **Branch:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-20
-**Estado:** Fase 2 en curso (17 de ~21 indicadores de los Módulos 3.0/3.1 portados; Lote 4 completo)
+**Estado:** Fase 2 tick-based COMPLETA (19 indicadores portados); restan solo forward-only (Funding/NetPositions/liquidations). Próximo: Fase 3.
 
 ---
 
@@ -125,7 +125,7 @@ Todo el código Nautilus vive en `backend_nautilus/` (paralelo a `backend/`). En
 |------|-------------|--------|
 | Fase 0 | PoC instalación Nautilus + carga de parquets existentes | ✅ |
 | Fase 1 | Indicador piloto (CVD) con A/B paridad | ✅ |
-| Fase 2 | Portar Módulos 3.0 + 3.1 (~21 indicadores) en lotes | 🔄 En curso (15/~21) |
+| Fase 2 | Portar Módulos 3.0 + 3.1 (~21 indicadores) en lotes | ✅ Tick-based (19); forward-only pendiente |
 | Fase 3 | Reescribir intérprete YAML como Nautilus Strategy | ⏳ |
 | Fase 4 | Adapter frontend (PublisherActor + FastAPI) | ⏳ |
 | CUT-OVER | Backtest A/B paridad viejo vs nuevo → merge a master | ⏳ |
@@ -159,17 +159,19 @@ Estableció el patrón: copiar Calculator verbatim → envolver en un Nautilus `
 | Lote 3 | Imbalance, Absorption, Trapped, Sweep | ✅ |
 | Lote 4a | VWAP, PriceLevels, Footprint (+ helper aggregate_klines_1d) | ✅ |
 | Lote 4b | VolumeProfile, VwapMultiperiod (+ helper aggregate_klines genérico) | ✅ |
+| Lote 5 | LevelRejection (cross-read), OISignals | ✅ |
 | (Fase 1) | CVD | ✅ |
 
-Total con CVD: **17 indicadores**, suite completa (122 tests) en verde. Lote 4 completo.
+Total con CVD: **19 indicadores**, suite completa (~131 tests) en verde. Fase 2 tick-based completa.
+
+**Forward-only pendientes** (sin data histórica con overlap para parity): Funding, NetPositions, liquidations. Requieren grabación live para acumular data antes de portar con paridad.
 
 ---
 
 ## 9. Pendiente
 
-### Fase 2 — indicadores restantes (~3 tick + 2 forward)
-- **Lote 5**: level_rejection (YA desbloqueado por footprint en Lote 3, no por volume_profile — son sistemas naked-VPOC independientes), oi_signals, liquidations.
-- **Forward recording**: Funding, NetPositions (ver sección 10).
+### Fase 2 — solo forward-only restante
+- **Forward recording**: Funding, NetPositions, liquidations (ver sección 10). Sin data histórica con overlap para parity. NO bloquean Fase 3.
 
 ### Fases siguientes
 - Fase 3: intérprete YAML (convergence + market_mode + exit_manager) como Nautilus Strategy.
