@@ -1,0 +1,354 @@
+"""SweepDetector — Detecta barridas agresivas de liquidez en el orderbook."""
+from __future__ import annotations
+from collections import deque
+import time
+
+# ── Parámetros de detección ────────────────────────────────────────────────────
+SWEEP_WINDOW_MS  = 100    # ms — ventana de agrupación de trades
+SWEEP_MIN_LEVELS = 3      # niveles de precio únicos mínimos para confirmar sweep
+SWEEP_MIN_VOLUME = 0.05   # BTC — volumen mínimo para considerar el sweep significativo
+SWEEP_DEBOUNCE_MS = 1000  # ms — evita registrar el mismo sweep múltiples veces
+SWEEP_ANALYZE_INTERVAL_MS = 25  # ms — reduce costo de análisis por trade sin perder señal útil
+
+# ── Clasificación de intensidad ────────────────────────────────────────────────
+# Un sweep se clasifica por su score de intensidad = volumen × niveles × rango_usd
+# Los umbrales se aplican al score normalizado (ver _classify_intensity)
+INTENSITY_EXTREME = 90    # percentil ≥ P90 → EXTREME (top 10%)
+INTENSITY_STRONG  = 75    # percentil ≥ P75 → STRONG
+INTENSITY_NORMAL  = 50    # percentil ≥ P50 → NORMAL
+# < P50 → WEAK
+
+# ── Historial de snapshots por ventana (mismo mapa unificado) ─────────────────
+# Se guarda un snapshot al cierre de cada barra para calcular percentiles
+SWEEP_SNAPSHOT_HISTORY = {
+    "5m":  96,   # ≈ 8 horas de sesión
+    "15m": 64,   # ≈ 16 horas
+    "1h":  24,   # ≈ 1 día
+}
+
+SWEEP_ACTIVE_WINDOW_MS = 30_000  # un sweep permanece "activo" en indicadores 30 segundos
+
+
+def _percentile_rank(value: float, history: list[float]) -> float:
+    """Percentil rank-based (0-100). Robusto contra outliers."""
+    if not history:
+        return 0.0
+    count_below = sum(1 for h in history if h < value)
+    return count_below / len(history) * 100.0
+
+
+def _classify_intensity(pct: float | None) -> str:
+    """Clasifica la intensidad del sweep basado en su percentil histórico."""
+    if pct is None:
+        return "UNKNOWN"
+    if pct >= INTENSITY_EXTREME:
+        return "EXTREME"
+    if pct >= INTENSITY_STRONG:
+        return "STRONG"
+    if pct >= INTENSITY_NORMAL:
+        return "NORMAL"
+    return "WEAK"
+
+
+class SweepDetector:
+    """Detecta sweeps (barridas agresivas de liquidez) en tiempo real.
+
+    Agrupa trades agresivos en ventanas de 100ms que:
+    - Avanzan progresivamente en precio (compra → precios suben, venta → bajan)
+    - Atraviesan ≥3 niveles de precio únicos
+    - Acumulan ≥0.05 BTC de volumen
+
+    Añade análisis estadístico: percentiles de intensidad vs historial,
+    multi-ventana (5m/15m/1h), clasificación y tendencia.
+    """
+
+    def __init__(self):
+        self._buffer: deque = deque(maxlen=5_000)      # 500ms window, BTC peak ~5k trades/s
+        self._recent_sweeps: deque = deque(maxlen=20)  # últimos 20 sweeps
+        self._last_sweep: dict | None = None
+        self._last_sweep_ts: float = 0.0
+        self._last_analyze_ts_ms: float = 0.0
+
+        # Ventanas deslizantes de sweeps por duración
+        # TODO: revisar maxlen — sweeps son raros (<1/s), valores son conservadores
+        self._window_5m:  deque = deque(maxlen=1_000)   # últimos 5 min
+        self._window_15m: deque = deque(maxlen=3_000)   # últimos 15 min
+        self._window_1h:  deque = deque(maxlen=12_000)  # última hora
+
+        # Historial de snapshots para percentiles (al cierre de barra)
+        self._snap_history: dict[str, deque] = {
+            tf: deque(maxlen=bars) for tf, bars in SWEEP_SNAPSHOT_HISTORY.items()
+        }
+        self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SWEEP_SNAPSHOT_HISTORY}
+
+    # ── Detección en tiempo real ───────────────────────────────────────────────
+
+    def add_trade(self, trade: dict) -> dict | None:
+        """Procesa un trade y detecta sweep si aplica."""
+        ts_ms = trade["timestamp"]
+
+        self._buffer.append({
+            "ts":    ts_ms,
+            "price": trade["price"],
+            "qty":   trade["quantity"],
+            "side":  "BUY" if not trade["is_buyer_maker"] else "SELL",
+        })
+
+        # Mantener solo los últimos 500ms en el buffer de detección
+        cutoff_buf = ts_ms - 500
+        while self._buffer and self._buffer[0]["ts"] < cutoff_buf:
+            self._buffer.popleft()
+
+        if ts_ms - self._last_analyze_ts_ms < SWEEP_ANALYZE_INTERVAL_MS:
+            return None
+        self._last_analyze_ts_ms = ts_ms
+
+        # Limpiar ventanas deslizantes solo cuando toca analizar
+        self._clean_windows(ts_ms)
+
+        # Intentar detectar sweep en ventana de 100ms
+        window_cutoff = ts_ms - SWEEP_WINDOW_MS
+        window = [t for t in self._buffer if t["ts"] >= window_cutoff]
+        sweep = self._analyze_window(window, ts_ms)
+
+        if sweep:
+            # Debounce: no registrar el mismo sweep dos veces en < 1s
+            if ts_ms - self._last_sweep_ts >= SWEEP_DEBOUNCE_MS:
+                self._register_sweep(sweep, ts_ms)
+            return sweep
+        return None
+
+    def _register_sweep(self, sweep: dict, ts_ms: float) -> None:
+        """Registra un nuevo sweep en todas las estructuras."""
+        entry = {"ts": ts_ms, "direction": sweep["direction"], "score": sweep["score"]}
+        self._recent_sweeps.append(sweep)
+        self._window_5m.append(entry)
+        self._window_15m.append(entry)
+        self._window_1h.append(entry)
+        self._last_sweep = sweep
+        self._last_sweep_ts = ts_ms
+
+    def _clean_windows(self, ts_ms: float) -> None:
+        """Limpia entradas antiguas de las ventanas deslizantes."""
+        cutoffs = {
+            "_window_5m":  ts_ms - 300_000,    # 5 min
+            "_window_15m": ts_ms - 900_000,    # 15 min
+            "_window_1h":  ts_ms - 3_600_000,  # 1h
+        }
+        for attr, cutoff in cutoffs.items():
+            window = getattr(self, attr)
+            while window and window[0]["ts"] < cutoff:
+                window.popleft()
+
+    def _analyze_window(self, window: list, ts_ms: float) -> dict | None:
+        """Analiza la ventana de 100ms en busca de un sweep."""
+        if not window:
+            return None
+
+        buy_trades  = [t for t in window if t["side"] == "BUY"]
+        sell_trades = [t for t in window if t["side"] == "SELL"]
+
+        for trades, direction in [(buy_trades, "BUY"), (sell_trades, "SELL")]:
+            if not trades:
+                continue
+
+            total_vol = sum(t["qty"] for t in trades)
+            if total_vol < SWEEP_MIN_VOLUME:
+                continue
+
+            # Preserve chronological order — sweep detection depends on
+            # price progression direction (BUY: ascending, SELL: descending).
+            # sorted(set(...)) destroys this by always sorting ascending,
+            # making SELL sweeps impossible to detect.
+            seen = set()
+            unique_prices = []
+            for t in trades:
+                if t["price"] not in seen:
+                    seen.add(t["price"])
+                    unique_prices.append(t["price"])
+            if len(unique_prices) < SWEEP_MIN_LEVELS:
+                continue
+
+            # Progresión de precios: BUY sube, SELL baja
+            if direction == "BUY" and not all(
+                unique_prices[i] <= unique_prices[i + 1]
+                for i in range(len(unique_prices) - 1)
+            ):
+                continue
+            if direction == "SELL" and not all(
+                unique_prices[i] >= unique_prices[i + 1]
+                for i in range(len(unique_prices) - 1)
+            ):
+                continue
+
+            price_range = max(unique_prices) - min(unique_prices)
+            # Score de intensidad: combina volumen, niveles y rango de precio
+            # Normalización: volumen en BTC × niveles × rango (en USD/10 para escalar)
+            score = total_vol * len(unique_prices) * (price_range / 10.0)
+
+            return {
+                "timestamp":    ts_ms,
+                "direction":    direction,
+                "volume":       round(total_vol, 4),
+                "price_range":  round(price_range, 2),
+                "levels":       len(unique_prices),
+                "score":        round(score, 4),
+                "intensity":    None,  # se calcula post-registro con percentil histórico
+            }
+
+        return None
+
+    # ── Snapshot para percentiles ──────────────────────────────────────────────
+
+    def snapshot_window(self, window: str, now_ts_s: float | None = None) -> None:
+        """Guarda un snapshot de la ventana al cierre de barra para percentiles.
+
+        Debe llamarse desde on_period_close del módulo:
+          "5m"  → al cierre de cada vela 5m
+          "15m" → al cierre de cada vela 15m
+          "1h"  → al cierre de cada vela 1h
+        """
+        if window not in SWEEP_SNAPSHOT_HISTORY:
+            return
+
+        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts - self._last_snap_ts[window] < 10:
+            return  # evitar duplicados
+
+        now_ms = now_ts * 1000
+        window_attrs = {"5m": "_window_5m", "15m": "_window_15m", "1h": "_window_1h"}
+        win = list(getattr(self, window_attrs[window]))
+
+        buy_sweeps  = [s for s in win if s["direction"] == "BUY"]
+        sell_sweeps = [s for s in win if s["direction"] == "SELL"]
+        scores      = [s.get("score", 0) for s in win]
+
+        self._snap_history[window].append({
+            "ts":         now_ts,
+            "count":      len(win),
+            "buy_count":  len(buy_sweeps),
+            "sell_count": len(sell_sweeps),
+            "max_score":  max(scores) if scores else 0.0,
+            "avg_score":  sum(scores) / len(scores) if scores else 0.0,
+        })
+        self._last_snap_ts[window] = now_ts
+
+    # ── Análisis por ventana ───────────────────────────────────────────────────
+
+    def _get_window_stats(self, window_attr: str, now_ms: float, seconds: int) -> dict:
+        """Stats de una ventana deslizante."""
+        win = list(getattr(self, window_attr))
+        buy_sweeps  = [s for s in win if s["direction"] == "BUY"]
+        sell_sweeps = [s for s in win if s["direction"] == "SELL"]
+        total = len(win)
+
+        if total == 0:
+            dominant = "BALANCED"
+        elif len(buy_sweeps) > len(sell_sweeps) * 1.5:
+            dominant = "BUY"
+        elif len(sell_sweeps) > len(buy_sweeps) * 1.5:
+            dominant = "SELL"
+        else:
+            dominant = "BALANCED"
+
+        return {
+            "count":       total,
+            "buy_count":   len(buy_sweeps),
+            "sell_count":  len(sell_sweeps),
+            "dominant":    dominant,
+        }
+
+    def _get_percentile_stats(self, window: str) -> dict:
+        """Percentiles de la actividad actual vs historial de snapshots."""
+        hist = list(self._snap_history[window])
+        if len(hist) < 5:
+            return {
+                "count_pct":     None,
+                "score_pct":     None,
+                "intensity":     None,
+                "bars_history":  len(hist),
+            }
+
+        window_attrs = {"5m": "_window_5m", "15m": "_window_15m", "1h": "_window_1h"}
+        win = list(getattr(self, window_attrs[window]))
+        scores = [s.get("score", 0) for s in win]
+
+        hist_counts     = [b["count"]     for b in hist]
+        hist_max_scores = [b["max_score"] for b in hist]
+
+        current_count = len(win)
+        current_score = max(scores) if scores else 0.0
+
+        count_pct = _percentile_rank(current_count, hist_counts)
+        score_pct = _percentile_rank(current_score, hist_max_scores)
+
+        # Intensidad se basa en el percentil del score (más discriminativo)
+        intensity = _classify_intensity(score_pct)
+
+        return {
+            "count_pct":    round(count_pct, 1),
+            "score_pct":    round(score_pct, 1),
+            "intensity":    intensity,
+            "bars_history": len(hist),
+        }
+
+    # ── Indicadores públicos ───────────────────────────────────────────────────
+
+    def get_all_indicators(self, now_ts_ms: float | None = None) -> dict:
+        now_ms = now_ts_ms if now_ts_ms is not None else time.time() * 1000
+        last   = self._last_sweep
+        active = last is not None and (now_ms - self._last_sweep_ts) < SWEEP_ACTIVE_WINDOW_MS
+
+        # Intensidad del último sweep basada en percentil del score en 5m
+        last_intensity = None
+        if active and last:
+            hist_5m = list(self._snap_history["5m"])
+            if len(hist_5m) >= 5:
+                hist_scores = [b["max_score"] for b in hist_5m]
+                score_pct   = _percentile_rank(last.get("score", 0), hist_scores)
+                last_intensity = _classify_intensity(score_pct)
+
+        # Stats por ventana
+        stats_5m  = self._get_window_stats("_window_5m",  now_ms, 300)
+        stats_15m = self._get_window_stats("_window_15m", now_ms, 900)
+        stats_1h  = self._get_window_stats("_window_1h",  now_ms, 3600)
+
+        # Percentiles por ventana
+        pct_5m  = self._get_percentile_stats("5m")
+        pct_15m = self._get_percentile_stats("15m")
+        pct_1h  = self._get_percentile_stats("1h")
+
+        return {
+            # Estado del último sweep (activo 30s)
+            "sweep_detected":    active,
+            "sweep_direction":   last["direction"]   if active else None,
+            "sweep_volume":      last["volume"]       if active else 0.0,
+            "sweep_price_range": last["price_range"]  if active else 0.0,
+            "sweep_levels":      last["levels"]       if active else 0,
+            "sweep_score":       last["score"]        if active else 0.0,
+            "sweep_intensity":   last_intensity,
+
+            # Lista reciente (siempre disponible)
+            "sweep_recent_list": list(self._recent_sweeps),
+
+            # Stats por ventana
+            "sweep_count_5m":    stats_5m["count"],
+            "sweep_buy_5m":      stats_5m["buy_count"],
+            "sweep_sell_5m":     stats_5m["sell_count"],
+            "sweep_dominant_5m": stats_5m["dominant"],
+
+            "sweep_count_15m":    stats_15m["count"],
+            "sweep_buy_15m":      stats_15m["buy_count"],
+            "sweep_sell_15m":     stats_15m["sell_count"],
+            "sweep_dominant_15m": stats_15m["dominant"],
+
+            "sweep_count_1h":    stats_1h["count"],
+            "sweep_buy_1h":      stats_1h["buy_count"],
+            "sweep_sell_1h":     stats_1h["sell_count"],
+            "sweep_dominant_1h": stats_1h["dominant"],
+
+            # Percentiles por ventana
+            "sweep_percentile_5m":  pct_5m,
+            "sweep_percentile_15m": pct_15m,
+            "sweep_percentile_1h":  pct_1h,
+        }

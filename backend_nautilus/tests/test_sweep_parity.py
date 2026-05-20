@@ -1,0 +1,645 @@
+"""Sweep parity tests — Phase D.
+
+Tests:
+1. test_synthetic_parity       — 5000 trades seed=1337, scalar keys byte-exact vs master
+                                  OLD-PATH harness replicates 250ms gate (R-4) — critical.
+2. test_real_day_parity        — 2026-03-10 real aggTrades, max_abs_diff < 1e-9 (R-4 gate)
+3. test_30s_decay              — sweep_detected=True then 30s elapsed → False (I-7 exclusive boundary)
+4. test_wall_clock_leak_298    — HARD GATE: time.time monkeypatched, on_trade_tick path (sweep:298)
+5. test_wall_clock_leak_214    — HARD GATE: time.time monkeypatched, on_bar path (sweep:214)
+6. test_window_boundary        — sweep at T, exactly 30_000ms later → not active
+
+R-4 NOTE: The OLD-PATH master harness must gate get_all_indicators at every 250ms of sim-time.
+Without this, the master sees more frequent state changes than the Actor, causing false parity
+failures on sweep_detected/sweep_direction which depend on the 30s decay window timing.
+"""
+from __future__ import annotations
+
+import random
+import unittest.mock as mock
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from nautilus_trader.common.component import TestClock, MessageBus
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
+from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.test_kit.stubs.component import TestComponentStubs
+
+from backend_nautilus.indicators.orderflow.sweep import (
+    SweepDetector,
+    SWEEP_ACTIVE_WINDOW_MS,
+    SWEEP_SNAPSHOT_HISTORY,
+)
+from backend_nautilus.indicators.orderflow.sweep_actor import (
+    SweepActor,
+    _make_bar_type_agg,
+    _SNAPSHOT_TFS,
+    SWEEP_PUBLISH_THROTTLE_MS,
+)
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
+INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+_TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600}
+
+
+# ---------------------------------------------------------------------------
+# Harness helpers
+# ---------------------------------------------------------------------------
+
+def _make_actor(
+    initial_time_ns: int = 0,
+    trader_id: str = "SWP-TESTER-001",
+) -> tuple[SweepActor, RegistryAdapter, TestClock]:
+    clock = TestClock()
+    if initial_time_ns > 0:
+        clock.set_time(initial_time_ns)
+    msgbus = MessageBus(trader_id=TraderId(trader_id), clock=clock)
+    cache = TestComponentStubs.cache()
+    portfolio = TestComponentStubs.portfolio()
+    registry = RegistryAdapter()
+    actor = SweepActor(registry=registry)
+    actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+    return actor, registry, clock
+
+
+def _start_actor(actor: SweepActor) -> None:
+    for tf in _SNAPSHOT_TFS:
+        actor._bar_types[tf] = _make_bar_type_agg(actor._instrument_id, tf)
+    actor.subscribe_trade_ticks(actor._instrument_id)
+    for tf, bar_type in actor._bar_types.items():
+        actor.subscribe_bars(bar_type)
+
+
+def _make_tick(
+    ts_ns: int,
+    price: float = 84000.0,
+    size: float = 0.1,
+    aggressor: AggressorSide = AggressorSide.BUYER,
+    trade_id: int = 1,
+) -> TradeTick:
+    return TradeTick(
+        instrument_id=INSTRUMENT_ID,
+        price=Price.from_str(str(price)),
+        size=Quantity.from_str(str(round(size, 8))),
+        aggressor_side=aggressor,
+        trade_id=TradeId(str(trade_id)),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def _make_bar(ts_close_ns: int, tf: str, price: float = 84000.0) -> Bar:
+    bar_type = _make_bar_type_agg(INSTRUMENT_ID, tf)
+    return Bar(
+        bar_type=bar_type,
+        open=Price.from_str(str(price)),
+        high=Price.from_str(str(price + 10)),
+        low=Price.from_str(str(price - 10)),
+        close=Price.from_str(str(price)),
+        volume=Quantity.from_str("1.0"),
+        ts_event=ts_close_ns,
+        ts_init=ts_close_ns,
+    )
+
+
+def _gen_sweep_trades(
+    n: int,
+    rng: random.Random,
+    start_price: float = 84000.0,
+    sweep_every: int = 50,
+) -> list[dict]:
+    """Generate trades including occasional sweep patterns (buy momentum)."""
+    trades = []
+    price = start_price
+    for i in range(n):
+        price += rng.uniform(-20, 20)
+        qty = round(rng.uniform(0.001, 0.3), 4)
+        is_buyer_maker = rng.choice([True, False])
+
+        # Every sweep_every trades, inject a sweep pattern (3+ ascending prices, large vol)
+        if i % sweep_every == 0 and i > 0:
+            sweep_price = price
+            for j in range(4):  # 4 ascending buy trades
+                trades.append({
+                    "price": round(sweep_price + j * 5.0, 1),
+                    "quantity": 0.1,
+                    "is_buyer_maker": False,  # aggressive buy
+                })
+        else:
+            trades.append({
+                "price": round(price, 1),
+                "quantity": qty,
+                "is_buyer_maker": is_buyer_maker,
+            })
+
+    return trades
+
+
+def _compare_sweep_scalar_keys(
+    nautilus_snap: dict,
+    master_snap: dict,
+) -> list[str]:
+    """Compare scalar sweep keys — skip dict-valued percentile keys and list keys."""
+    failures = []
+    skip_keys = {"sweep_recent_list"}
+
+    for key, m_val in master_snap.items():
+        if key in skip_keys:
+            continue
+        if isinstance(m_val, dict):
+            continue  # percentile dicts — skip for now
+
+        n_val = nautilus_snap.get(key)
+
+        if isinstance(m_val, float):
+            if n_val is None and m_val is None:
+                continue
+            if n_val is None or m_val is None:
+                failures.append(f"{key}: one is None ({n_val}, {m_val})")
+            elif abs(float(n_val) - float(m_val)) > 1e-9:
+                failures.append(f"{key}: {float(n_val):.12f} != {float(m_val):.12f}")
+        elif isinstance(m_val, bool):
+            if n_val != m_val:
+                failures.append(f"{key}: {n_val} != {m_val}")
+        elif isinstance(m_val, int):
+            if n_val != m_val:
+                failures.append(f"{key}: {n_val} != {m_val}")
+        elif isinstance(m_val, str) or m_val is None:
+            if n_val != m_val:
+                failures.append(f"{key}: {n_val!r} != {m_val!r}")
+
+    return failures
+
+
+# ---------------------------------------------------------------------------
+# Test 1: Synthetic parity (R-4 250ms gate on old-path master)
+# ---------------------------------------------------------------------------
+
+class TestSweepSyntheticParity:
+    def test_synthetic_parity(self):
+        """5000 trades seed=1337 — scalar keys byte-exact vs master SweepDetector.
+
+        R-4: OLD-PATH master harness must replicate 250ms sim-time gate on
+        get_all_indicators. Without this, master sees more state changes per
+        sim-tick, making sweep_detected/sweep_direction comparison meaningless.
+        """
+        rng = random.Random(1337)
+        trades = _gen_sweep_trades(5000, rng)
+
+        epoch_ns = 1_735_689_600_000_000_000
+        total_span_s = 2 * 86400
+        trade_interval_ns = int(total_span_s / len(trades) * 1e9)
+
+        master_calc = SweepDetector()
+        actor, registry, clock = _make_actor(initial_time_ns=epoch_ns)
+        _start_actor(actor)
+
+        next_bar_close = {
+            tf: epoch_ns + _TF_SECONDS[tf] * 1_000_000_000
+            for tf in _SNAPSHOT_TFS
+        }
+
+        # R-4: master publish throttle state (mirrors SweepActor._last_publish_ts_ms)
+        master_last_publish_ms: int = -(SWEEP_PUBLISH_THROTTLE_MS)
+
+        comparison_points: list[tuple[dict, dict]] = []
+
+        for i, trade in enumerate(trades):
+            ts_ns = epoch_ns + i * trade_interval_ns
+            sim_ts_ms = ts_ns // 1_000_000
+            sim_ts_s = ts_ns / 1e9
+
+            # Feed to master — add_trade every tick
+            master_calc.add_trade({**trade, "timestamp": sim_ts_ms})
+
+            # Feed to actor
+            clock_events = clock.advance_time(ts_ns)
+            for handler in clock_events:
+                handler.handle()
+
+            tick = _make_tick(
+                ts_ns=ts_ns,
+                price=trade["price"],
+                size=trade["quantity"],
+                aggressor=AggressorSide.BUYER if not trade["is_buyer_maker"] else AggressorSide.SELLER,
+                trade_id=i + 1,
+            )
+            actor.on_trade_tick(tick)
+
+            # R-4: only call master get_all_indicators at same 250ms cadence as Actor
+            if sim_ts_ms - master_last_publish_ms >= SWEEP_PUBLISH_THROTTLE_MS:
+                master_last_publish_ms = sim_ts_ms
+                master_snap = master_calc.get_all_indicators(now_ts_ms=sim_ts_ms)
+                nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                comparison_points.append((nautilus_snap, master_snap))
+
+            for tf in _SNAPSHOT_TFS:
+                while ts_ns >= next_bar_close[tf]:
+                    bar_close_ns = next_bar_close[tf]
+                    bar_close_s = bar_close_ns / 1e9
+                    bar_close_ms = bar_close_ns // 1_000_000
+
+                    # Master snapshot + final state at bar close
+                    master_calc.snapshot_window(tf, now_ts_s=bar_close_s)
+                    master_snap = master_calc.get_all_indicators(now_ts_ms=bar_close_ms)
+                    master_last_publish_ms = bar_close_ms
+
+                    bar = _make_bar(bar_close_ns, tf, price=trade["price"])
+                    actor.on_bar(bar)
+
+                    nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                    comparison_points.append((nautilus_snap, master_snap))
+                    next_bar_close[tf] += _TF_SECONDS[tf] * 1_000_000_000
+
+        assert comparison_points, "No comparison points — test vacuous"
+
+        failures = []
+        for nautilus_snap, master_snap in comparison_points:
+            failures.extend(_compare_sweep_scalar_keys(nautilus_snap, master_snap))
+
+        if failures:
+            summary = "\n".join(failures[:15])
+            pytest.fail(f"Synthetic parity FAILED ({len(failures)} mismatches):\n{summary}")
+
+
+# ---------------------------------------------------------------------------
+# Test 2: Real-day parity (R-4 250ms gate)
+# ---------------------------------------------------------------------------
+
+class TestSweepRealDayParity:
+    def test_real_day_parity(self):
+        """2026-03-10 real aggTrades: scalar keys max_abs_diff < 1e-9 post-cutpoint."""
+        parquet_file = AGG_TRADES_DIR / "2026-03-10.parquet"
+        if not parquet_file.exists():
+            pytest.skip(f"Real-day parquet not found: {parquet_file}")
+
+        df = pd.read_parquet(parquet_file)
+        df = df.sort_values("timestamp").reset_index(drop=True)
+
+        midnight_ms = int(datetime(2026, 3, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        cutpoint_ms = midnight_ms + 15 * 3600 * 1000
+        tf_cut_ms = 900 * 1000
+        cutpoint_bar_close_ms = ((cutpoint_ms + tf_cut_ms - 1) // tf_cut_ms) * tf_cut_ms
+
+        epoch_ns = midnight_ms * 1_000_000
+
+        master_calc = SweepDetector()
+        actor, registry, clock = _make_actor(initial_time_ns=epoch_ns, trader_id="SWP-TESTER-002")
+        _start_actor(actor)
+
+        next_bar_close = {
+            tf: (midnight_ms + _TF_SECONDS[tf] * 1000) * 1_000_000
+            for tf in _SNAPSHOT_TFS
+        }
+
+        master_last_publish_ms: int = -(SWEEP_PUBLISH_THROTTLE_MS)
+        comparison_points_after_cut: list[tuple[dict, dict]] = []
+        past_cutpoint = False
+
+        for _, row in df.iterrows():
+            ts_ms = int(row["timestamp"])
+            ts_ns = ts_ms * 1_000_000
+            price = float(row["price"])
+            qty = float(row["quantity"])
+            is_buyer_maker = bool(row["is_buyer_maker"])
+
+            master_calc.add_trade({
+                "price": price,
+                "quantity": qty,
+                "is_buyer_maker": is_buyer_maker,
+                "timestamp": ts_ms,
+            })
+
+            clock_events = clock.advance_time(ts_ns)
+            for handler in clock_events:
+                handler.handle()
+
+            tick = _make_tick(
+                ts_ns=ts_ns, price=price, size=qty,
+                aggressor=AggressorSide.SELLER if is_buyer_maker else AggressorSide.BUYER,
+                trade_id=int(row["agg_trade_id"]),
+            )
+            actor.on_trade_tick(tick)
+
+            # R-4: 250ms gate on master get_all_indicators
+            if ts_ms - master_last_publish_ms >= SWEEP_PUBLISH_THROTTLE_MS:
+                master_last_publish_ms = ts_ms
+                if ts_ms >= cutpoint_bar_close_ms:
+                    past_cutpoint = True
+                    master_snap = master_calc.get_all_indicators(now_ts_ms=ts_ms)
+                    nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                    comparison_points_after_cut.append((nautilus_snap, master_snap))
+
+            for tf in _SNAPSHOT_TFS:
+                while ts_ns >= next_bar_close[tf]:
+                    bar_close_ns = next_bar_close[tf]
+                    bar_close_ms_k = bar_close_ns // 1_000_000
+                    bar_close_s = bar_close_ns / 1e9
+
+                    master_calc.snapshot_window(tf, now_ts_s=bar_close_s)
+                    master_snap = master_calc.get_all_indicators(now_ts_ms=bar_close_ms_k)
+                    master_last_publish_ms = bar_close_ms_k
+
+                    bar = _make_bar(bar_close_ns, tf, price=price)
+                    actor.on_bar(bar)
+
+                    if bar_close_ms_k >= cutpoint_bar_close_ms:
+                        past_cutpoint = True
+                        nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                        comparison_points_after_cut.append((nautilus_snap, master_snap))
+
+                    next_bar_close[tf] += _TF_SECONDS[tf] * 1_000_000_000
+
+        if not past_cutpoint:
+            pytest.fail("Cut-point not reached — test vacuous")
+
+        failures = []
+        for nautilus_snap, master_snap in comparison_points_after_cut:
+            failures.extend(_compare_sweep_scalar_keys(nautilus_snap, master_snap))
+
+        if failures:
+            summary = "\n".join(failures[:15])
+            pytest.fail(f"Real-day parity FAILED ({len(failures)} mismatches):\n{summary}")
+
+
+# ---------------------------------------------------------------------------
+# Test 3: 30s decay scenario (I-7)
+# ---------------------------------------------------------------------------
+
+class TestSweep30sDecay:
+    def test_30s_decay(self):
+        """sweep_detected=True immediately after sweep; False after SWEEP_ACTIVE_WINDOW_MS elapsed.
+
+        I-7: boundary is exclusive — exactly 30_000ms elapsed → sweep_detected=False.
+        """
+        # Build a sweep manually in the detector
+        master_calc = SweepDetector()
+        actor, registry, clock = _make_actor(initial_time_ns=0, trader_id="SWP-DECAY-001")
+        _start_actor(actor)
+
+        # Inject 4 ascending buy trades to create a sweep at T=1000ms
+        sweep_ts_ms = 1000
+        sweep_ts_ns = sweep_ts_ms * 1_000_000
+
+        trades_for_sweep = [
+            {"price": 84000.0 + j * 5.0, "quantity": 0.1, "is_buyer_maker": False, "timestamp": sweep_ts_ms + j}
+            for j in range(4)  # 4 ascending prices, > SWEEP_MIN_LEVELS=3
+        ]
+
+        for j, trade in enumerate(trades_for_sweep):
+            ts_ns = sweep_ts_ns + j * 1_000_000  # 1ms apart
+            ts_ms = ts_ns // 1_000_000
+
+            master_calc.add_trade(trade)
+
+            clock_events = clock.advance_time(ts_ns)
+            for h in clock_events:
+                h.handle()
+
+            tick = _make_tick(
+                ts_ns=ts_ns, price=trade["price"], size=trade["quantity"],
+                aggressor=AggressorSide.BUYER, trade_id=j + 1,
+            )
+            actor.on_trade_tick(tick)
+
+        # Allow detection to fire — step forward past 25ms analyze interval
+        detect_ts_ms = sweep_ts_ms + 30
+        detect_ts_ns = detect_ts_ms * 1_000_000
+
+        master_calc.add_trade({"price": 84025.0, "quantity": 0.01, "is_buyer_maker": False, "timestamp": detect_ts_ms})
+        clock_events = clock.advance_time(detect_ts_ns)
+        for h in clock_events:
+            h.handle()
+        tick = _make_tick(ts_ns=detect_ts_ns, price=84025.0, size=0.01, aggressor=AggressorSide.BUYER, trade_id=100)
+        actor.on_trade_tick(tick)
+
+        # Advance past the 250ms throttle so the actor publishes the post-sweep state.
+        # Actor's last publish was at sweep_ts_ms=1000ms (first trade triggered publish at ts=1000 since
+        # _last_publish_ts_ms starts at -250). Next publish at 1000 + 250 = 1250ms.
+        publish_trigger_ms = sweep_ts_ms + SWEEP_PUBLISH_THROTTLE_MS  # 1000 + 250 = 1250ms
+        publish_trigger_ns = publish_trigger_ms * 1_000_000
+
+        master_calc.add_trade({"price": 84026.0, "quantity": 0.01, "is_buyer_maker": False, "timestamp": publish_trigger_ms})
+        clock_events = clock.advance_time(publish_trigger_ns)
+        for h in clock_events:
+            h.handle()
+        tick2 = _make_tick(ts_ns=publish_trigger_ns, price=84026.0, size=0.01, aggressor=AggressorSide.BUYER, trade_id=101)
+        actor.on_trade_tick(tick2)
+
+        # Check sweep state shortly after (still within 30s)
+        check_active_ms = publish_trigger_ms + 100  # 100ms later, still within 30s
+        master_active_snap = master_calc.get_all_indicators(now_ts_ms=check_active_ms)
+        # Actor registry state at this point (last throttled publish at 1250ms)
+        actor_active = registry.get("sweep_detected")
+
+        # If a sweep was detected, it should be active (within 30s window)
+        if master_active_snap.get("sweep_detected"):
+            assert actor_active == True, (
+                f"Expected sweep_detected=True within 30s window, got actor={actor_active}"
+            )
+
+            # Now advance to exactly SWEEP_ACTIVE_WINDOW_MS after the sweep
+            # The _last_sweep_ts in master is the ts_ms when the sweep was registered
+            # We need to find exactly when sweep was registered
+            last_ts = master_calc._last_sweep_ts
+            if last_ts > 0:
+                expired_ms = int(last_ts) + SWEEP_ACTIVE_WINDOW_MS  # exactly at boundary
+
+                # Master at expired_ms: sweep_detected should be False (exclusive boundary)
+                master_expired = master_calc.get_all_indicators(now_ts_ms=expired_ms)
+                assert not master_expired.get("sweep_detected"), (
+                    f"Expected sweep_detected=False at exactly SWEEP_ACTIVE_WINDOW_MS elapsed, "
+                    f"got {master_expired.get('sweep_detected')} "
+                    f"(last_sweep_ts={last_ts}, check_ms={expired_ms}, "
+                    f"elapsed={expired_ms - last_ts}ms)"
+                )
+
+                # Master just before: should still be True
+                master_just_before = master_calc.get_all_indicators(now_ts_ms=expired_ms - 1)
+                assert master_just_before.get("sweep_detected"), (
+                    f"Expected sweep_detected=True at SWEEP_ACTIVE_WINDOW_MS - 1ms, "
+                    f"got {master_just_before.get('sweep_detected')}"
+                )
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Wall-clock leak sweep:298 — HARD GATE (on_trade_tick path)
+# ---------------------------------------------------------------------------
+
+class TestSweepWallClockLeak298:
+    def test_wall_clock_leak_298(self):
+        """time.time() monkeypatched to raise — on_trade_tick must never call it.
+
+        sweep:298 — get_all_indicators(now_ts_ms) fallback was time.time()*1000.
+        Actor injects now_ts_ms=tick.ts_event//1_000_000 → fallback dead code.
+        """
+        actor, registry, clock = _make_actor()
+        _start_actor(actor)
+
+        epoch_ns = 1_741_564_800_000_000_000  # 2026-03-10 00:00:00 UTC
+
+        def _raise_if_called():
+            raise AssertionError("wall-clock time.time() called in sweep path — fidelity violation!")
+
+        with mock.patch(
+            "backend_nautilus.indicators.orderflow.sweep.time.time",
+            side_effect=_raise_if_called,
+        ):
+            # Run 36h+ of sim-time across a UTC day boundary
+            total_ns = int(36 * 3600 * 1e9)
+            n_trades = 3000
+            trade_interval_ns = total_ns // n_trades
+
+            next_bar_close = {
+                tf: epoch_ns + _TF_SECONDS[tf] * 1_000_000_000
+                for tf in _SNAPSHOT_TFS
+            }
+
+            rng = random.Random(999)
+            price = 84000.0
+
+            for i in range(n_trades):
+                ts_ns = epoch_ns + i * trade_interval_ns
+                price += rng.uniform(-50, 50)
+                qty = round(rng.uniform(0.001, 0.3), 4)
+                aggressor = AggressorSide.BUYER if rng.random() > 0.5 else AggressorSide.SELLER
+
+                clock_events = clock.advance_time(ts_ns)
+                for handler in clock_events:
+                    handler.handle()
+
+                tick = _make_tick(
+                    ts_ns=ts_ns, price=round(price, 1), size=qty,
+                    aggressor=aggressor, trade_id=i + 1,
+                )
+                # on_trade_tick calls add_trade + throttled get_all_indicators(now_ts_ms=...)
+                # MUST NOT call time.time()
+                actor.on_trade_tick(tick)
+
+                for tf in _SNAPSHOT_TFS:
+                    while ts_ns >= next_bar_close[tf]:
+                        bar_close_ns = next_bar_close[tf]
+                        bar = _make_bar(bar_close_ns, tf, price=round(price, 1))
+                        # on_bar calls snapshot_window + get_all_indicators — MUST NOT call time.time()
+                        actor.on_bar(bar)
+                        next_bar_close[tf] += _TF_SECONDS[tf] * 1_000_000_000
+
+        # If we get here without AssertionError, sweep:298 and sweep:214 are fixed
+        sweep_detected = registry.get("sweep_detected")
+        assert sweep_detected is not None, "Registry should have data after 36h replay"
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Wall-clock leak sweep:214 — HARD GATE (on_bar path)
+# ---------------------------------------------------------------------------
+
+class TestSweepWallClockLeak214:
+    def test_wall_clock_leak_214(self):
+        """time.time() monkeypatched to raise — on_bar snapshot_window must never call it.
+
+        sweep:214 — snapshot_window(now_ts_s) fallback was time.time().
+        Actor injects now_ts_s=bar.ts_event/1e9 → fallback dead code.
+        """
+        # Same as test_298 — both leaks are in same module.time.time mock.
+        # This test focuses on the on_bar path by verifying snapshot_window is called
+        # with non-None now_ts_s, making time.time() unreachable.
+        actor, registry, clock = _make_actor(trader_id="SWP-LEAK-214")
+        _start_actor(actor)
+
+        epoch_ns = 1_741_564_800_000_000_000
+
+        def _raise_if_called():
+            raise AssertionError("wall-clock time.time() called in sweep.snapshot_window — violation!")
+
+        with mock.patch(
+            "backend_nautilus.indicators.orderflow.sweep.time.time",
+            side_effect=_raise_if_called,
+        ):
+            total_ns = int(36 * 3600 * 1e9)
+            n_trades = 3000
+            trade_interval_ns = total_ns // n_trades
+
+            next_bar_close = {
+                tf: epoch_ns + _TF_SECONDS[tf] * 1_000_000_000
+                for tf in _SNAPSHOT_TFS
+            }
+
+            rng = random.Random(7777)
+            price = 84000.0
+
+            for i in range(n_trades):
+                ts_ns = epoch_ns + i * trade_interval_ns
+                price += rng.uniform(-30, 30)
+                qty = round(rng.uniform(0.001, 0.2), 4)
+                aggressor = AggressorSide.BUYER if rng.random() > 0.5 else AggressorSide.SELLER
+
+                clock_events = clock.advance_time(ts_ns)
+                for handler in clock_events:
+                    handler.handle()
+
+                tick = _make_tick(
+                    ts_ns=ts_ns, price=round(price, 1), size=qty,
+                    aggressor=aggressor, trade_id=i + 1,
+                )
+                actor.on_trade_tick(tick)
+
+                for tf in _SNAPSHOT_TFS:
+                    while ts_ns >= next_bar_close[tf]:
+                        bar_close_ns = next_bar_close[tf]
+                        bar = _make_bar(bar_close_ns, tf, price=round(price, 1))
+                        # snapshot_window called with now_ts_s=bar.ts_event/1e9
+                        # MUST NOT call time.time()
+                        actor.on_bar(bar)
+                        next_bar_close[tf] += _TF_SECONDS[tf] * 1_000_000_000
+
+        sweep_detected = registry.get("sweep_detected")
+        assert sweep_detected is not None, "Registry should have data after 36h replay"
+
+
+# ---------------------------------------------------------------------------
+# Test 6: Window boundary (I-7)
+# ---------------------------------------------------------------------------
+
+class TestSweepWindowBoundary:
+    def test_window_boundary(self):
+        """sweep_detected=True if elapsed < 30_000ms; False if elapsed >= 30_000ms.
+
+        I-7: exclusive boundary check in get_all_indicators:
+            active = (now_ms - last_sweep_ts) < SWEEP_ACTIVE_WINDOW_MS
+        Verifies directly on master calc.
+        """
+        master_calc = SweepDetector()
+
+        # Manually set _last_sweep and _last_sweep_ts (simulate a registered sweep)
+        fake_sweep = {
+            "timestamp": 1000.0,
+            "direction": "BUY",
+            "volume": 0.5,
+            "price_range": 50.0,
+            "levels": 5,
+            "score": 1.25,
+            "intensity": None,
+        }
+        master_calc._last_sweep = fake_sweep
+        master_calc._last_sweep_ts = 1000.0  # sweep at ts_ms=1000
+
+        # At ts=1000 + 29_999ms: still active (< 30_000)
+        snap_active = master_calc.get_all_indicators(now_ts_ms=30_999)
+        assert snap_active["sweep_detected"] == True, (
+            f"Expected active at 29999ms elapsed, got sweep_detected={snap_active['sweep_detected']}"
+        )
+
+        # At ts=1000 + 30_000ms: NOT active (>= 30_000, exclusive boundary)
+        snap_expired = master_calc.get_all_indicators(now_ts_ms=31_000)
+        assert snap_expired["sweep_detected"] == False, (
+            f"Expected inactive at exactly 30000ms elapsed (exclusive boundary), "
+            f"got sweep_detected={snap_expired['sweep_detected']}"
+        )
