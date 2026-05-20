@@ -1,0 +1,169 @@
+"""ImbalanceActor — NautilusTrader Actor for ImbalanceCalculator (NO wall-clock, fidelity critical).
+
+Wall-clock discipline:
+- ImbalanceCalculator has NO time.time() calls — no wall-clock leak risk.
+- close_period() is called on_bar with bar.ts_event (sim-time) for reset.
+- All 80 keys (16 per TF × 5 TFs) published on_bar.
+
+Subscriptions:
+- TradeTick: for add_trade
+- BarType 5m, 15m, 1h, 4h, 1D: for close_period + publish
+
+Published keys (80 flat, all _{tf} suffixed):
+- imbalance_buy_count_{tf}, imbalance_sell_count_{tf}
+- imbalance_buy_percentile_{tf}, imbalance_sell_percentile_{tf}
+- imbalance_buy_zones_{tf}, imbalance_sell_zones_{tf}
+- imbalance_stacked_buy_{tf}, imbalance_stacked_sell_{tf}
+- imbalance_stacked_buy_count_{tf}, imbalance_stacked_sell_count_{tf}
+- imbalance_stacked_buy_zone_{tf}, imbalance_stacked_sell_zone_{tf}
+- imbalance_dominant_{tf}, imbalance_diagonal_buy_{tf}, imbalance_diagonal_sell_{tf}
+- imbalance_trend_{tf}
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from nautilus_trader.common.actor import Actor
+from nautilus_trader.core.data import Data as NautilusData
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick, DataType
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId, TraderId
+
+from backend_nautilus.indicators.orderflow.imbalance import ImbalanceCalculator
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+logger = logging.getLogger(__name__)
+
+INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
+
+_ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
+
+_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
+    "5m":  (5,  BarAggregation.MINUTE),
+    "15m": (15, BarAggregation.MINUTE),
+    "1h":  (1,  BarAggregation.HOUR),
+    "4h":  (4,  BarAggregation.HOUR),
+    "1D":  (1,  BarAggregation.DAY),
+}
+
+
+def _make_bar_type_agg(instrument_id: InstrumentId, tf: str) -> BarType:
+    step, agg = _BAR_SPEC[tf]
+    spec = BarSpecification(step, agg, PriceType.LAST)
+    return BarType(instrument_id, spec)
+
+
+def _bar_type_to_tf(bar_type: BarType) -> str | None:
+    spec = bar_type.spec
+    for tf, (step, agg) in _BAR_SPEC.items():
+        if spec.step == step and spec.aggregation == agg:
+            return tf
+    return None
+
+
+# ---------------------------------------------------------------------------
+# ImbalanceSnapshot
+# ---------------------------------------------------------------------------
+
+class ImbalanceSnapshot(NautilusData):
+    """Snapshot of ImbalanceCalculator state at bar close."""
+
+    def __new__(
+        cls,
+        instrument_id: str,
+        ts_event: int,
+        ts_init: int,
+        indicators: dict,
+        tf: str,
+    ) -> "ImbalanceSnapshot":
+        instance = super().__new__(cls, ts_event=ts_event, ts_init=ts_init)
+        instance.instrument_id = instrument_id
+        instance.indicators = indicators
+        instance.tf = tf
+        return instance
+
+    def __repr__(self) -> str:
+        return f"ImbalanceSnapshot(tf={self.tf}, ts_event={self.ts_event})"
+
+
+# ---------------------------------------------------------------------------
+# ImbalanceActor
+# ---------------------------------------------------------------------------
+
+class ImbalanceActor(Actor):
+    """Thin glue between NautilusTrader and ImbalanceCalculator.
+
+    Inherits directly from Actor (NOT BaseAccumulatorActor) — no warmup,
+    no daily reset. close_period() on bar close. No wall-clock calls.
+
+    Wall-clock discipline: ImbalanceCalculator has no time.time() — safe.
+    """
+
+    def __init__(
+        self,
+        registry: RegistryAdapter,
+        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+    ) -> None:
+        super().__init__()
+        self._registry = registry
+        self._data_dir = Path(data_dir)
+
+        self._calc = ImbalanceCalculator()
+        self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+        self._bar_types: dict[str, BarType] = {}
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        for tf in _ALL_TFS:
+            self._bar_types[tf] = _make_bar_type_agg(self._instrument_id, tf)
+
+        self.subscribe_trade_ticks(self._instrument_id)
+
+        for tf, bar_type in self._bar_types.items():
+            self.subscribe_bars(bar_type)
+
+    # ------------------------------------------------------------------
+    # Trade tick handler
+    # ------------------------------------------------------------------
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        is_buyer_maker = (tick.aggressor_side == AggressorSide.SELLER)
+        trade_dict = {
+            "price": float(tick.price),
+            "quantity": float(tick.size),
+            "is_buyer_maker": is_buyer_maker,
+        }
+        self._calc.add_trade(trade_dict)
+
+    # ------------------------------------------------------------------
+    # Bar handler
+    # ------------------------------------------------------------------
+
+    def on_bar(self, bar: Bar) -> None:
+        tf = _bar_type_to_tf(bar.bar_type)
+        if tf is None:
+            return
+
+        # Close period and get all indicators (no time needed — no wall-clock)
+        self._calc.close_period(tf)
+        all_ind = self._calc.get_all_indicators(tf)
+
+        # Publish flat keys to registry
+        for key, val in all_ind.items():
+            self._registry.set(key, val)
+
+        snapshot = ImbalanceSnapshot(
+            instrument_id=INSTRUMENT_ID_STR,
+            ts_event=bar.ts_event,
+            ts_init=bar.ts_init,
+            indicators=all_ind,
+            tf=tf,
+        )
+
+        data_type = DataType(ImbalanceSnapshot, metadata={"tf": tf})
+        self.publish_data(data_type, snapshot)
