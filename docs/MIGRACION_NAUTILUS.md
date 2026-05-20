@@ -4,7 +4,7 @@
 **Branch:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-20
-**Estado:** Fase 2 en curso (15 de ~21 indicadores de los Módulos 3.0/3.1 portados)
+**Estado:** Fase 2 en curso (17 de ~21 indicadores de los Módulos 3.0/3.1 portados; Lote 4 completo)
 
 ---
 
@@ -158,17 +158,17 @@ Estableció el patrón: copiar Calculator verbatim → envolver en un Nautilus `
 | Lote 2 | OHLCV, BarStats, OpenInterest (+ helper OILookup) | ✅ |
 | Lote 3 | Imbalance, Absorption, Trapped, Sweep | ✅ |
 | Lote 4a | VWAP, PriceLevels, Footprint (+ helper aggregate_klines_1d) | ✅ |
+| Lote 4b | VolumeProfile, VwapMultiperiod (+ helper aggregate_klines genérico) | ✅ |
 | (Fase 1) | CVD | ✅ |
 
-Total con CVD: **15 indicadores**, 16 archivos de test, suite completa en verde en cada lote.
+Total con CVD: **17 indicadores**, suite completa (122 tests) en verde. Lote 4 completo.
 
 ---
 
 ## 9. Pendiente
 
-### Fase 2 — indicadores restantes (~6)
-- **Lote 4b** (en curso): volume_profile (981L), vwap_multiperiod (568L) — los 2 más pesados. volume_profile provee `naked_vpoc`.
-- **Lote 5**: level_rejection (desbloqueado tras 4b), oi_signals, liquidations.
+### Fase 2 — indicadores restantes (~3 tick + 2 forward)
+- **Lote 5**: level_rejection (YA desbloqueado por footprint en Lote 3, no por volume_profile — son sistemas naked-VPOC independientes), oi_signals, liquidations.
 - **Forward recording**: Funding, NetPositions (ver sección 10).
 
 ### Fases siguientes
