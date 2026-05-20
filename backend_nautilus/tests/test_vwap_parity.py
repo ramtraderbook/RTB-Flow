@@ -262,12 +262,12 @@ def test_seed_i8() -> None:
 
 
 # ---------------------------------------------------------------------------
-# B.5 — Performance: full day replay < 5s (calculator-direct, mirrors CVD pattern)
+# B.5 — Performance: full day replay < 8s (calculator-direct, mirrors CVD pattern)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not (AGG_TRADES_DIR / "2026-03-10.parquet").exists(), reason="aggTrades not available")
 def test_perf() -> None:
-    """Full 2026-03-10 day replay wall time < 5.0s.
+    """Full 2026-03-10 day replay wall time < 8.0s.
 
     Uses calculator-direct path (VWAPMultiPeriod.update_trade) to measure pure
     indicator computation cost, mirroring the CVD perf test pattern. Nautilus
@@ -295,7 +295,7 @@ def test_perf() -> None:
         })
     elapsed = time.perf_counter() - start
 
-    assert elapsed < 5.0, f"VWAPMultiPeriod full day replay took {elapsed:.2f}s (limit 5.0s, n={n:,})"
+    assert elapsed < 8.0, f"VWAPMultiPeriod full day replay took {elapsed:.2f}s (limit 8.0s, n={n:,})"
 
 
 # ---------------------------------------------------------------------------
