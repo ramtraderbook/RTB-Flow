@@ -1,0 +1,144 @@
+"""OHLCVActor — NautilusTrader Actor that wraps OHLCVCalculator.
+
+Fase 2 Lote 2: ports OHLCV bars from master to Nautilus Actor.
+
+Design:
+- OHLCVCalculator is the single source of truth (copied verbatim from master, 1 import edit).
+- OHLCVActor is a thin glue: subscribe TradeTick, convert tick, call calculator, publish.
+- Publishes 30 keys (6 per TF × 5 TFs) to RegistryAdapter after every tick.
+- No warmup (pure tick, no kline seed required).
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from nautilus_trader.core.data import Data as NautilusData
+from nautilus_trader.model.data import TradeTick, DataType
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend_nautilus.indicators.base_accumulator_actor import (
+    BaseAccumulatorActor,
+    TIMEFRAMES,
+    INSTRUMENT_ID_STR,
+)
+from backend_nautilus.indicators.general.ohlcv import OHLCVCalculator
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+logger = logging.getLogger(__name__)
+
+
+class OHLCVSnapshot(NautilusData):
+    """Snapshot of OHLCV state for one timeframe at bar close."""
+
+    def __new__(
+        cls,
+        instrument_id: str,
+        timeframe: str,
+        ts_event: int,
+        ts_init: int,
+        bar_dict: dict,
+    ) -> "OHLCVSnapshot":
+        instance = super().__new__(cls, ts_event=ts_event, ts_init=ts_init)
+        instance.instrument_id = instrument_id
+        instance.timeframe = timeframe
+        instance.bar_dict = bar_dict
+        return instance
+
+    def __repr__(self) -> str:
+        return f"OHLCVSnapshot(tf={self.timeframe}, ts_event={self.ts_event})"
+
+
+class OHLCVActor(BaseAccumulatorActor):
+    """Thin glue between NautilusTrader and OHLCVCalculator.
+
+    Lifecycle:
+    - on_start: subscribe TradeTick + 5 BarTypes.
+    - on_trade_tick: convert tick, feed calculator, publish 30 registry keys.
+    - on_bar: detect bar close, publish OHLCVSnapshot.
+    - _seed_all: no-op (pure tick, no warmup needed).
+    """
+
+    def __init__(
+        self,
+        registry: RegistryAdapter,
+        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        strict_warmup: bool = False,
+    ) -> None:
+        super().__init__(
+            registry=registry,
+            data_dir=data_dir,
+            strict_warmup=strict_warmup,
+            tfs=list(TIMEFRAMES.keys()),
+            enable_daily_reset=False,
+        )
+        self._ohlcv_calc = OHLCVCalculator()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        self._setup_bar_types()
+        self._subscribe_all()
+        self._seed_all()
+
+    def _seed_all(self) -> None:
+        """No-op: OHLCV is pure tick, no kline warmup needed."""
+        for tf in self._tfs:
+            self._is_warmed_up[tf] = True
+
+    # ------------------------------------------------------------------
+    # Trade tick handler
+    # ------------------------------------------------------------------
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        ts_ms = tick.ts_event // 1_000_000
+        trade = {
+            "timestamp": ts_ms,
+            "price": float(tick.price),
+            "quantity": float(tick.size),
+        }
+        result = self._ohlcv_calc.update(trade)
+
+        # Publish all 30 keys to registry (6 per TF)
+        for tf, indicators in result.items():
+            for key, value in indicators.items():
+                self._registry.set(key, value)
+
+    # ------------------------------------------------------------------
+    # Bar handler — detect bar close, publish snapshot
+    # ------------------------------------------------------------------
+
+    def on_bar(self, bar) -> None:
+        from backend_nautilus.indicators.base_accumulator_actor import _bar_type_to_tf
+        tf = _bar_type_to_tf(bar.bar_type)
+        if tf is None:
+            return
+
+        closed = self._ohlcv_calc.on_period_close(tf)
+        if closed is None:
+            return
+
+        snapshot = OHLCVSnapshot(
+            instrument_id=INSTRUMENT_ID_STR,
+            timeframe=tf,
+            ts_event=bar.ts_event,
+            ts_init=bar.ts_init,
+            bar_dict=closed,
+        )
+        data_type = DataType(OHLCVSnapshot, metadata={"tf": tf})
+        self.publish_data(data_type, snapshot)
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def get_history(self, tf: str) -> list[dict]:
+        """Return closed bar history for the given timeframe."""
+        return self._ohlcv_calc.get_history(tf)
+
+    def on_period_close(self, tf: str) -> dict | None:
+        """Return the last closed bar for the given timeframe."""
+        return self._ohlcv_calc.on_period_close(tf)
