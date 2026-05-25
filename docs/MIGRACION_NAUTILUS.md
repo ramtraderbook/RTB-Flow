@@ -126,7 +126,7 @@ Todo el código Nautilus vive en `backend_nautilus/` (paralelo a `backend/`). En
 | Fase 0 | PoC instalación Nautilus + carga de parquets existentes | ✅ |
 | Fase 1 | Indicador piloto (CVD) con A/B paridad | ✅ |
 | Fase 2 | Portar Módulos 3.0 + 3.1 (~21 indicadores) en lotes | ✅ Tick-based (19); forward-only pendiente |
-| Fase 3 | Reescribir intérprete YAML como Nautilus Strategy | 🔄 3a (señales) ✅ paridad 0%; falta 3b (trades) + 3c (matching) |
+| Fase 3 | Reescribir intérprete YAML como Nautilus Strategy | 🔄 3a (señales) ✅ + 3b (trades) ✅ paridad probada; falta 3c (matching real = mejora) |
 | Fase 4 | Adapter frontend (PublisherActor + FastAPI) | ⏳ |
 | CUT-OVER | Backtest A/B paridad viejo vs nuevo → merge a master | ⏳ |
 | Fase 5 | Portar Módulo 3.2 (Depth) + BookTracker | ⏳ |
