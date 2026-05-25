@@ -1,0 +1,742 @@
+"""exit_manager.py — Modelos de posición abierta, señales de salida y gestor de salidas.
+
+Extiende los modelos existentes en models.py sin duplicarlos:
+  - ``OpenPosition`` reemplaza los primitivos ``position_open`` / ``position_strategy``
+    de engine.py, agregando entry_price, SL activo, TP1/TP2, trailing state, etc.
+  - ``ExitSignal`` describe una señal de cierre (razón, precio, % a cerrar).
+  - ``ExitConfig`` agrupa la configuración NUEVA de salidas (trailing, partial, contexto,
+    time-based). NO duplica StopLossConfig ni TakeProfitConfig — los niveles SL/TP
+    se leen del ``Signal`` emitido por el motor.
+  - ``ExitManager`` evalúa 6 mecanismos de salida en orden de prioridad y retorna
+    un ``ExitSignal`` o None (mantener posición).
+
+Dependencias de models.py:
+  - ``Signal`` (para ``from_signal``)
+  - ``SignalType`` (para interpretar la dirección)
+
+Nota sobre exit_conditions del YAML:
+  El ExitManager NO reemplaza _check_exit_conditions() de engine.py. Los mecanismos
+  son complementarios: engine llama a ExitManager primero (SL/TP/trailing/contexto),
+  y si no hay ExitSignal, evalúa las exit_conditions del YAML como hasta ahora.
+
+Ported from backend/signals/exit_manager.py:
+  - Dropped FreshnessTracker import (always None in backtest).
+  - Import paths: backend. → backend_nautilus.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
+
+from backend_nautilus.signals.models import ExitConfig
+from backend_nautilus.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from backend_nautilus.signals.models import Signal
+    from backend_nautilus.signals.context_state import ContextState
+    from backend_nautilus.registry.bridge import RegistryBridge
+
+logger = get_logger("signals.exit_manager")
+
+
+# ── Señal de cierre ────────────────────────────────────────────────────────────
+
+@dataclass
+class ExitSignal:
+    """Describe una señal de cierre de posición generada por el ExitManager.
+
+    Diferente de ``Signal`` de models.py (que describe apertura): esta clase
+    sólo se usa internamente para comunicar la decisión de salida.
+    """
+
+    reason: str
+    # Razones disponibles:
+    #   "stop_loss"             → precio tocó el SL actual (fijo o trailing)
+    #   "trailing_stop"         → precio tocó el trailing stop activado
+    #   "take_profit_1"         → precio alcanzó TP1 (puede ser cierre parcial)
+    #   "take_profit_2"         → precio alcanzó TP2 (cierre del remanente)
+    #   "context_invalidation"  → contexto 4H se invalidó mientras posición abierta
+    #   "max_hold_time"         → se superó max_hold_seconds
+    #   "tape_exhaustion"       → agotamiento detectado por Módulo 3.2
+    #   "exit_condition"        → condición del YAML de exit_conditions se cumplió
+
+    exit_price: float
+    # Precio al que se ejecutaría la salida (puede ser el SL, TP, o precio actual).
+
+    close_pct: float = 100.0
+    # Porcentaje de la posición a cerrar:
+    #   100.0 = cierre total
+    #   50.0  = cierre parcial (ej: tp1_close_pct)
+
+    details: str = ""
+    # Descripción legible de la razón (para logs y UI).
+
+    pnl_pct: float = 0.0
+    # PnL estimado en % sobre el capital usado en esta posición.
+    # Calculado como indicativo — el valor definitivo lo calcula el simulador/ejecutor.
+
+
+# ── Estado de posición abierta ─────────────────────────────────────────────────
+
+@dataclass
+class OpenPosition:
+    """Estado completo de una posición abierta.
+
+    Reemplaza los primitivos ``position_open: str`` y ``position_strategy: str``
+    de engine.py. Contiene todo lo necesario para monitorear SL/TP, trailing
+    y partial exits durante el ciclo de vida de la posición.
+    """
+
+    strategy_name: str
+    direction: str
+    # "LONG" | "SHORT"
+
+    entry_price: float
+    entry_time_ms: float
+
+    initial_sl: float
+    # SL original al abrir. No cambia durante la posición — sirve para calcular R.
+    current_sl: float
+    # SL activo. Puede moverse si el trailing está activado.
+
+    tp1_price: float
+    # Precio objetivo de TP1. Al alcanzarlo se cierra tp1_close_pct de la posición.
+    tp2_price: Optional[float] = None
+    # Precio objetivo de TP2. Si es None, no hay segundo objetivo.
+
+    position_size_pct: float = 100.0
+    # Porcentaje del capital asignado a esta posición (viene de Signal.position_size_pct).
+
+    convergence_score: int = 0
+
+    # ── Trailing state ────────────────────────────────────────────────────────
+    trailing_activated: bool = False
+    # True cuando el precio ha superado trailing_activation_rr × R.
+    highest_price: float = 0.0
+    # Para LONG: precio máximo alcanzado desde la apertura (referencia trailing).
+    lowest_price: float = field(default_factory=lambda: float("inf"))
+    # Para SHORT: precio mínimo alcanzado desde la apertura (referencia trailing).
+
+    # ── Partial close tracking ────────────────────────────────────────────────
+    tp1_hit: bool = False
+    # True cuando TP1 ya fue alcanzado y se ejecutó el cierre parcial.
+    remaining_pct: float = 100.0
+    # Porcentaje de la posición original que sigue abierta.
+    # Empieza en 100.0. Después de un cierre parcial en TP1 pasa a (100 - tp1_close_pct).
+
+    # ── Config ────────────────────────────────────────────────────────────────
+    exit_config: Optional[ExitConfig] = None
+    # Configuración de salidas para esta posición. Si None, solo se usan SL/TP fijos
+    # y las exit_conditions del YAML.
+
+    # ── Propiedades derivadas ─────────────────────────────────────────────────
+
+    @property
+    def risk_r(self) -> float:
+        """Tamaño del riesgo inicial (R) en valor absoluto del precio."""
+        return abs(self.entry_price - self.initial_sl)
+
+    @property
+    def current_rr(self, current_price: float = 0.0) -> float:
+        """R:R actual calculado sobre el precio pasado como argumento.
+
+        No se puede usar como propiedad con precio externo — llamar directamente
+        con ``position.calc_rr(price)`` en su lugar.
+        """
+        return 0.0
+
+    def calc_rr(self, current_price: float) -> float:
+        """Calcula el R:R actual respecto al SL original."""
+        if self.risk_r == 0:
+            return 0.0
+        if self.direction == "LONG":
+            return (current_price - self.entry_price) / self.risk_r
+        return (self.entry_price - current_price) / self.risk_r
+
+    def calc_pnl_pct(self, current_price: float) -> float:
+        """Calcula el PnL estimado en % sobre el capital asignado."""
+        if self.entry_price == 0:
+            return 0.0
+        if self.direction == "LONG":
+            return (current_price - self.entry_price) / self.entry_price * 100
+        return (self.entry_price - current_price) / self.entry_price * 100
+
+    def update_extremes(self, price: float) -> None:
+        """Actualiza highest_price / lowest_price con el precio actual.
+
+        Llamar en cada tick de precio para mantener el estado de trailing.
+        """
+        if price > self.highest_price:
+            self.highest_price = price
+        if price < self.lowest_price:
+            self.lowest_price = price
+
+    # ── Constructor desde Signal ───────────────────────────────────────────────
+
+    @classmethod
+    def from_signal(
+        cls,
+        signal: "Signal",
+        exit_config: Optional[ExitConfig] = None,
+    ) -> "OpenPosition":
+        """Crea un OpenPosition a partir de un Signal emitido por el motor.
+
+        Notas sobre campos de Signal (definidos en models.py):
+          - ``signal.type``            → SignalType enum; usar ``.value`` para str
+          - ``signal.entry_price``     → Optional[float]; fallback a signal.price
+          - ``signal.stop_loss``       → Optional[float]; 0.0 si no hay SL configurado
+          - ``signal.take_profit``     → Optional[float]; 0.0 si no hay TP
+          - ``signal.take_profit_2``   → Optional[float]; puede ser None
+          - ``signal.position_size_pct`` → Optional[float]; fallback a 100.0
+        """
+        direction = signal.type.value  # "LONG" | "SHORT"
+        entry = signal.entry_price if signal.entry_price is not None else signal.price
+        sl = signal.stop_loss if signal.stop_loss is not None else 0.0
+        tp1 = signal.take_profit if signal.take_profit is not None else 0.0
+        size_pct = signal.position_size_pct if signal.position_size_pct is not None else 100.0
+
+        pos = cls(
+            strategy_name=signal.strategy_name,
+            direction=direction,
+            entry_price=entry,
+            entry_time_ms=signal.timestamp,
+            initial_sl=sl,
+            current_sl=sl,
+            tp1_price=tp1,
+            tp2_price=signal.take_profit_2,
+            position_size_pct=size_pct,
+            convergence_score=signal.convergence_score,
+            exit_config=exit_config,
+        )
+
+        # Inicializar extremes con el precio de entrada
+        pos.highest_price = entry
+        pos.lowest_price = entry
+
+        return pos
+
+
+# ── Gestor de salidas ──────────────────────────────────────────────────────────
+
+class ExitManager:
+    """Evalúa 6 mecanismos de salida en orden de prioridad.
+
+    Stateless: todo el estado mutable vive en ``OpenPosition``.
+    El ExitManager solo lee el registry para indicadores de confluencia
+    (exhaustion, VPOC para structure trailing).
+
+    Orden de evaluación:
+      1. Stop Loss fijo / trailing ya activado  (protección de capital — máxima prioridad)
+      2. Take Profit 1  (cierre parcial si tp1_close_pct < 100)
+      3. Take Profit 2  (cierra el remanente tras TP1)
+      4. Trailing stop  (actualiza el SL y verifica si fue golpeado)
+      5. Invalidación de contexto 4H
+      6. Max hold time
+      7. Tape exhaustion (solo si en profit)
+    """
+
+    def __init__(
+        self,
+        registry: "RegistryBridge",
+        freshness_tracker=None,
+    ) -> None:
+        self.registry = registry
+        # None en backtest — todos los checks de frescura se omiten.
+        self._freshness_tracker = freshness_tracker
+        self._backtest_mode: bool = False
+
+    def _info(self, msg: str, *args) -> None:
+        (logger.debug if self._backtest_mode else logger.info)(msg, *args)
+
+    def _warning(self, msg: str, *args) -> None:
+        (logger.debug if self._backtest_mode else logger.warning)(msg, *args)
+
+    # ── Método principal ───────────────────────────────────────────────────────
+
+    def check_exit(
+        self,
+        position: OpenPosition,
+        current_price: float,
+        context: "ContextState",
+        now_ms: float,
+    ) -> Optional[ExitSignal]:
+        """Evalúa todas las condiciones de salida y retorna la primera que dispara.
+
+        Retorna ``None`` si ninguna condición se cumple (mantener posición).
+        La llamada es idempotente — no muta ``position`` excepto en
+        ``_update_trailing()`` donde actualiza el SL móvil y los watermarks.
+        """
+        config = position.exit_config or ExitConfig()
+        _ft = self._freshness_tracker  # alias local para brevedad
+
+        # ── 0. FRESHNESS GATE — precio fresco es la base de SL/TP/trailing ────
+        # Si aggTrade está stale no podemos confiar en current_price para comparar
+        # contra niveles de SL/TP → solo permitimos context_invalidation (que
+        # depende del ContextState, ya calculado al cierre de vela 4H).
+        _price_fresh = _ft is None or _ft.is_fresh("aggTrade", now_ms)
+        if not _price_fresh:
+            self._warning(
+                "[%s] aggTrade stale — precio no confiable. Solo context invalidation.",
+                position.strategy_name,
+            )
+            if config.exit_on_context_invalidation:
+                return self._check_context_invalidation(
+                    position, current_price, context, config
+                )
+            return None
+
+        # ── 1. STOP LOSS — prioridad máxima, protección de capital ────────────
+        # FIX CRÍTICO: engine.py nunca comparaba precio vs SL en live.
+        # Este es el primer chequeo en cada evaluación de 5s.
+        if position.current_sl and self._is_sl_hit(position, current_price):
+            pnl = self._calc_pnl_pct(position, position.current_sl)
+            self._info(
+                "[%s] SL hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
+                position.strategy_name, position.direction,
+                current_price, position.current_sl, pnl,
+            )
+            return ExitSignal(
+                reason="stop_loss",
+                exit_price=position.current_sl,
+                close_pct=100.0,
+                pnl_pct=pnl,
+                details=f"SL hit at {position.current_sl:.2f}",
+            )
+
+        # ── 2. TAKE PROFIT 1 ──────────────────────────────────────────────────
+        if not position.tp1_hit and position.tp1_price:
+            if self._is_tp_hit(position, current_price, position.tp1_price):
+                close_pct = config.tp1_close_pct
+                pnl = self._calc_pnl_pct(position, position.tp1_price)
+                self._info(
+                    "[%s] TP1 hit — dir=%s price=%.2f tp1=%.2f close=%.0f%% pnl=%.2f%%",
+                    position.strategy_name, position.direction,
+                    current_price, position.tp1_price, close_pct, pnl,
+                )
+                return ExitSignal(
+                    reason="take_profit_1",
+                    exit_price=position.tp1_price,
+                    close_pct=close_pct,
+                    pnl_pct=pnl,
+                    details=f"TP1 at {position.tp1_price:.2f} ({close_pct:.0f}% close)",
+                )
+
+        # ── 3. TAKE PROFIT 2 — solo si TP1 ya fue ejecutado ──────────────────
+        if position.tp1_hit and position.tp2_price:
+            if self._is_tp_hit(position, current_price, position.tp2_price):
+                pnl = self._calc_pnl_pct(position, position.tp2_price)
+                self._info(
+                    "[%s] TP2 hit — dir=%s price=%.2f tp2=%.2f pnl=%.2f%%",
+                    position.strategy_name, position.direction,
+                    current_price, position.tp2_price, pnl,
+                )
+                return ExitSignal(
+                    reason="take_profit_2",
+                    exit_price=position.tp2_price,
+                    close_pct=100.0,
+                    pnl_pct=pnl,
+                    details=f"TP2 at {position.tp2_price:.2f} (cierre total del remanente)",
+                )
+
+        # ── 4. TRAILING STOP — actualizar watermarks, desplazar SL, verificar ─
+        if config.trailing_enabled:
+            # Regla conservadora: sin depth fresco no avanzamos el SL
+            # (el structure trailing lee VPOC y VWAP que dependen de datos frescos).
+            # aggTrade ya está garantizado fresco por el gate del paso 0.
+            _depth_fresh = _ft is None or _ft.is_fresh("depth", now_ms)
+            if _depth_fresh:
+                self._update_trailing(position, current_price, config, now_ms)
+            else:
+                logger.debug(
+                    "[%s] Trailing omitido — source 'depth' stale (SL queda en %.2f)",
+                    position.strategy_name, position.current_sl,
+                )
+            # Re-chequear SL contra el nivel actual (puede estar activado de ticks
+            # anteriores aunque no se haya movido este ciclo)
+            if position.trailing_activated and self._is_sl_hit(position, current_price):
+                pnl = self._calc_pnl_pct(position, position.current_sl)
+                self._info(
+                    "[%s] Trailing SL hit — dir=%s price=%.2f trailing_sl=%.2f pnl=%.2f%%",
+                    position.strategy_name, position.direction,
+                    current_price, position.current_sl, pnl,
+                )
+                return ExitSignal(
+                    reason="trailing_stop",
+                    exit_price=position.current_sl,
+                    close_pct=100.0,
+                    pnl_pct=pnl,
+                    details=f"Trailing SL hit at {position.current_sl:.2f}",
+                )
+
+        # ── 5. INVALIDACIÓN DE CONTEXTO ───────────────────────────────────────
+        if config.exit_on_context_invalidation:
+            ctx_exit = self._check_context_invalidation(
+                position, current_price, context, config
+            )
+            if ctx_exit:
+                return ctx_exit
+
+        # ── 6. MAX HOLD TIME ──────────────────────────────────────────────────
+        if config.max_hold_seconds > 0:
+            hold_s = (now_ms - position.entry_time_ms) / 1000
+            if hold_s >= config.max_hold_seconds:
+                pnl = self._calc_pnl_pct(position, current_price)
+                self._info(
+                    "[%s] Max hold time — held %.0fs (max %ds) pnl=%.2f%%",
+                    position.strategy_name, hold_s, config.max_hold_seconds, pnl,
+                )
+                return ExitSignal(
+                    reason="max_hold_time",
+                    exit_price=current_price,
+                    close_pct=100.0,
+                    pnl_pct=pnl,
+                    details=f"Held {hold_s:.0f}s (max: {config.max_hold_seconds}s)",
+                )
+
+        # ── 7. TAPE EXHAUSTION — solo si estamos en profit y depth es fresco ───
+        if config.exit_on_exhaustion:
+            _depth_fresh_ex = _ft is None or _ft.is_fresh("depth", now_ms)
+            if not _depth_fresh_ex:
+                logger.debug(
+                    "[%s] Tape exhaustion omitida — source 'depth' stale",
+                    position.strategy_name,
+                )
+            elif self._check_tape_exhaustion(position, current_price):
+                pnl = self._calc_pnl_pct(position, current_price)
+                self._info(
+                    "[%s] Tape exhaustion — dir=%s price=%.2f pnl=%.2f%%",
+                    position.strategy_name, position.direction, current_price, pnl,
+                )
+                return ExitSignal(
+                    reason="tape_exhaustion",
+                    exit_price=current_price,
+                    close_pct=100.0,
+                    pnl_pct=pnl,
+                    details="Exhaustion detectado por Módulo 3.2 (en profit)",
+                )
+
+        return None  # Mantener posición
+
+    # ── Helpers de comparación precio/nivel ───────────────────────────────────
+
+    def _is_sl_hit(self, position: OpenPosition, price: float) -> bool:
+        """Retorna True si el precio cruzó el SL actual."""
+        if position.direction == "LONG":
+            return price <= position.current_sl
+        return price >= position.current_sl
+
+    def _is_tp_hit(
+        self, position: OpenPosition, price: float, tp_level: float
+    ) -> bool:
+        """Retorna True si el precio alcanzó el nivel de TP dado."""
+        if position.direction == "LONG":
+            return price >= tp_level
+        return price <= tp_level
+
+    def _calc_pnl_pct(self, position: OpenPosition, exit_price: float) -> float:
+        """Calcula el PnL estimado en % sobre el precio de entrada."""
+        if position.entry_price == 0:
+            return 0.0
+        if position.direction == "LONG":
+            return (exit_price - position.entry_price) / position.entry_price * 100
+        return (position.entry_price - exit_price) / position.entry_price * 100
+
+    def _current_rr(
+        self, position: OpenPosition, price: float, risk: float
+    ) -> float:
+        """Calcula el R:R actual respecto al riesgo inicial."""
+        if risk == 0:
+            return 0.0
+        if position.direction == "LONG":
+            return (price - position.entry_price) / risk
+        return (position.entry_price - price) / risk
+
+    # ── Invalidación de contexto ──────────────────────────────────────────────
+
+    def _check_context_invalidation(
+        self,
+        position: OpenPosition,
+        current_price: float,
+        context: "ContextState",
+        config: ExitConfig,
+    ) -> Optional[ExitSignal]:
+        """Salir si el contexto macro ya no respalda la dirección de la posición.
+
+        Se usa el permiso de dirección del contexto (basado solo en market mode).
+        """
+        mode_allows = context.allows_direction(position.direction)
+        pnl = self._calc_pnl_pct(position, current_price)
+
+        if not mode_allows:
+            reason = f"Modo mercado={context.market_mode} no permite {position.direction}"
+            self._info(
+                "[%s] Context invalidation — %s pnl=%.2f%%",
+                position.strategy_name, reason, pnl,
+            )
+            return ExitSignal(
+                reason="context_invalidation",
+                exit_price=current_price,
+                close_pct=100.0,
+                pnl_pct=pnl,
+                details=reason,
+            )
+
+        return None
+
+    # ── Tape exhaustion ───────────────────────────────────────────────────────
+
+    def _check_tape_exhaustion(
+        self, position: OpenPosition, current_price: float
+    ) -> bool:
+        """Retorna True si hay agotamiento del tape en la dirección del trade y estamos en profit.
+
+        ``exhaustion_signal`` (Módulo 3.2) retorna: "ABOVE" | "BELOW" | "BOTH" | "NONE".
+          LONG → salir si exhaustion in {"ABOVE", "BOTH"} (agotamiento en movimiento alcista)
+          SHORT → salir si exhaustion in {"BELOW", "BOTH"} (agotamiento en movimiento bajista)
+
+        Solo se activa si la posición está en profit — si estamos en pérdida,
+        el SL fijo es quien protege.
+        """
+        exhaustion = self.registry.get("depth", "exhaustion_signal")
+        if not exhaustion or exhaustion == "NONE":
+            return False
+
+        in_profit = (
+            current_price > position.entry_price
+            if position.direction == "LONG"
+            else current_price < position.entry_price
+        )
+        if not in_profit:
+            return False
+
+        if position.direction == "LONG":
+            return exhaustion in ("ABOVE", "BOTH")
+        return exhaustion in ("BELOW", "BOTH")
+
+    # ── Trailing stop ─────────────────────────────────────────────────────────
+
+    def _update_trailing(
+        self,
+        position: OpenPosition,
+        current_price: float,
+        config: ExitConfig,
+        now_ms: float,
+    ) -> None:
+        """Actualiza watermarks de precio y desplaza el SL si el trailing está activo.
+
+        Invariante: ``position.current_sl`` NUNCA retrocede.
+          LONG  → current_sl solo puede subir (o mantenerse)
+          SHORT → current_sl solo puede bajar (o mantenerse)
+        """
+        # Actualizar high/low watermark
+        if position.direction == "LONG":
+            if current_price > position.highest_price:
+                position.highest_price = current_price
+        else:
+            if current_price < position.lowest_price:
+                position.lowest_price = current_price
+
+        # ¿Activar trailing? — verificar si alcanzamos trailing_activation_rr × R
+        risk = abs(position.entry_price - position.initial_sl)
+        if risk == 0:
+            return
+
+        current_rr = self._current_rr(position, current_price, risk)
+        if current_rr < config.trailing_activation_rr:
+            # No hemos alcanzado el umbral de activación todavía
+            logger.debug(
+                "[%s] Trailing no activado — RR actual %.2f (requiere %.2f)",
+                position.strategy_name, current_rr, config.trailing_activation_rr,
+            )
+            return
+
+        if not position.trailing_activated:
+            position.trailing_activated = True
+            self._info(
+                "[%s] Trailing activado — RR=%.2f tipo=%s",
+                position.strategy_name, current_rr, config.trailing_type,
+            )
+
+        # Delegar al sub-método según tipo
+        if config.trailing_type == "breakeven":
+            self._trail_breakeven(position)
+        elif config.trailing_type == "percentage":
+            self._trail_percentage(position, current_price, config)
+        elif config.trailing_type == "structure":
+            self._trail_structure(position, current_price, config)
+
+    def _trail_breakeven(self, position: OpenPosition) -> None:
+        """Mueve el SL al precio de entrada (break-even).
+
+        Solo aplica si el SL actual está aún por debajo del entry (LONG)
+        o por encima (SHORT) — garantiza que no retrocede.
+        """
+        old_sl = position.current_sl
+        entry = position.entry_price
+        if position.direction == "LONG":
+            new_sl = max(entry, position.current_sl)
+        else:
+            new_sl = min(entry, position.current_sl)
+
+        if new_sl != position.current_sl:
+            logger.debug(
+                "[%s] Break-even SL: %.2f → %.2f",
+                position.strategy_name, position.current_sl, new_sl,
+            )
+            position.current_sl = new_sl
+
+        # Invariante: SL nunca retrocede
+        if position.direction == "LONG":
+            assert position.current_sl >= old_sl, (
+                f"[{position.strategy_name}] _trail_breakeven: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )
+        else:
+            assert position.current_sl <= old_sl, (
+                f"[{position.strategy_name}] _trail_breakeven: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )
+
+    def _trail_percentage(
+        self, position: OpenPosition, current_price: float, config: ExitConfig
+    ) -> None:
+        """Mueve el SL a un % fijo por debajo del watermark (LONG) o por encima (SHORT).
+
+        El SL se calcula sobre el máximo/mínimo alcanzado, no sobre el precio actual.
+        Esto evita mover el SL hacia atrás en correcciones pequeñas.
+        """
+        old_sl = position.current_sl
+        pct = config.trailing_pct / 100
+
+        if position.direction == "LONG":
+            new_sl = position.highest_price * (1 - pct)
+            # Invariante: no puede bajar
+            new_sl = max(new_sl, position.current_sl)
+        else:
+            new_sl = position.lowest_price * (1 + pct)
+            # Invariante: no puede subir
+            new_sl = min(new_sl, position.current_sl)
+
+        if new_sl != position.current_sl:
+            logger.debug(
+                "[%s] Trailing %% SL: %.2f → %.2f (watermark=%.2f pct=%.2f%%)",
+                position.strategy_name, position.current_sl, new_sl,
+                position.highest_price if position.direction == "LONG" else position.lowest_price,
+                config.trailing_pct,
+            )
+            position.current_sl = new_sl
+
+        # Invariante: SL nunca retrocede
+        if position.direction == "LONG":
+            assert position.current_sl >= old_sl, (
+                f"[{position.strategy_name}] _trail_percentage: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )
+        else:
+            assert position.current_sl <= old_sl, (
+                f"[{position.strategy_name}] _trail_percentage: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )
+
+    def _trail_structure(
+        self, position: OpenPosition, current_price: float, config: ExitConfig
+    ) -> None:
+        """Trailing basado en niveles de estructura del mercado (VPOC footprint, VWAP).
+
+        Algoritmo:
+        1. Recopila candidatos: footprint_vpoc_5m, footprint_vpoc_15m, vwap_session.
+        2. Aplica offset de seguridad por candidato.
+        3. Filtra: solo niveles que MEJOREN el SL actual y estén entre entry y current_price.
+        4. Elige el más conservador (max para LONG, min para SHORT).
+        5. Si no hay candidatos válidos → fallback a _trail_percentage.
+
+        Nota: swing detection no implementada — bar_stats_5m_history no existe en el
+        registry (solo bar_stats_4h_history). Solo VPOC/VWAP disponibles (Opción A).
+        """
+        old_sl = position.current_sl
+
+        # ── 1. Recopilar candidatos ──────────────────────────────────────────────
+        candidates: list[tuple[str, float]] = []  # (nombre, precio_raw)
+
+        if config.trailing_use_vpoc:
+            for tf_key in ("5m", "15m"):
+                vpoc = self.registry.get("orderflow", f"footprint_vpoc_{tf_key}")
+                if vpoc is not None:
+                    try:
+                        candidates.append((f"VPOC_{tf_key}", float(vpoc)))
+                    except (TypeError, ValueError):
+                        pass
+
+        vwap = self.registry.get("general", "vwap_session")
+        if vwap is not None:
+            try:
+                candidates.append(("VWAP_session", float(vwap)))
+            except (TypeError, ValueError):
+                pass
+
+        if not candidates:
+            logger.debug(
+                "[%s] Structure trailing: sin candidatos disponibles — fallback a %%",
+                position.strategy_name,
+            )
+            self._trail_percentage(position, current_price, config)
+            return
+
+        # ── 2+3. Aplicar offset y filtrar candidatos válidos ─────────────────────
+        # El offset se calcula como % del entry_price para ser consistente
+        offset_amount = (config.trailing_offset_pct / 100) * position.entry_price
+
+        valid: list[tuple[str, float, float]] = []  # (nombre, raw, ajustado)
+        for name, raw_level in candidates:
+            if position.direction == "LONG":
+                adjusted = raw_level - offset_amount
+                # Debe mejorar el SL actual Y estar entre entry y current_price
+                if (adjusted > position.current_sl
+                        and adjusted > position.entry_price
+                        and adjusted < current_price):
+                    valid.append((name, raw_level, adjusted))
+            else:  # SHORT
+                adjusted = raw_level + offset_amount
+                # Debe mejorar el SL actual Y estar entre current_price y entry
+                if (adjusted < position.current_sl
+                        and adjusted < position.entry_price
+                        and adjusted > current_price):
+                    valid.append((name, raw_level, adjusted))
+
+        if not valid:
+            logger.debug(
+                "[%s] Structure trailing: ningún candidato pasa filtros — fallback a %%"
+                " (candidatos: %s)",
+                position.strategy_name,
+                [(n, f"{r:.2f}") for n, r in candidates],
+            )
+            self._trail_percentage(position, current_price, config)
+            # _trail_percentage ya valida su propia invariante
+            return
+
+        # ── 4. Elegir el más conservador ─────────────────────────────────────────
+        if position.direction == "LONG":
+            best_name, best_raw, best_level = max(valid, key=lambda x: x[2])
+        else:
+            best_name, best_raw, best_level = min(valid, key=lambda x: x[2])
+
+        # ── 5. Actualizar SL ─────────────────────────────────────────────────────
+        if best_level != position.current_sl:
+            self._info(
+                "[%s] Structure SL (%s): %.2f → %.2f (raw=%.2f offset=%.2f)",
+                position.strategy_name, best_name,
+                old_sl, best_level, best_raw, offset_amount,
+            )
+            position.current_sl = best_level
+
+        # Invariante: SL nunca retrocede
+        if position.direction == "LONG":
+            assert position.current_sl >= old_sl, (
+                f"[{position.strategy_name}] _trail_structure: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )
+        else:
+            assert position.current_sl <= old_sl, (
+                f"[{position.strategy_name}] _trail_structure: SL retrocedió! "
+                f"{old_sl:.2f} → {position.current_sl:.2f}"
+            )

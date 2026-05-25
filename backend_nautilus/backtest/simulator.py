@@ -1,0 +1,620 @@
+"""TradeSimulator — Simulador de ejecución para backtesting RTB-Flow v1.0.
+
+REFACTORED (2026-03-21): El simulador es ahora un tracker puro de ejecución.
+NO chequea SL/TP — esa responsabilidad es del ExitManager.
+
+Responsabilidades del simulador:
+  - Abrir posiciones con slippage y fee de entrada
+  - Cerrar posiciones (total o parcial) con slippage y fee de salida
+  - Trackear MAE/MFE en cada tick de precio
+  - Mantener equity curve, drawdown, historial de trades
+
+Responsabilidades delegadas al ExitManager:
+  - Chequeo de SL (fijo y trailing)
+  - Chequeo de TP1 (parcial) y TP2 (total)
+  - Context invalidation, max hold time, tape exhaustion, contrary STRONG
+
+Flujo en backtest:
+  1. replay.py llama sim.on_price_update() → actualiza MAE/MFE (sin cerrar)
+  2. replay.py llama ExitManager.check_exit() → retorna ExitSignal o None
+  3. Si hay ExitSignal → replay.py llama sim.on_exit_signal() → cierra total o parcial
+  4. replay.py llama engine._process_exit() → limpia estado del engine
+
+Flujo en live:
+  1. engine.evaluate() llama ExitManager.check_exit() cada 5s
+  2. Si hay ExitSignal → engine._process_exit() emite Signal CLOSE_*
+  3. El executor (Paso 8) traduce CLOSE_* a orden de mercado
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Optional, List, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.exit_manager import ExitSignal
+
+
+@dataclass
+class SimulatedTrade:
+    """Una operación simulada completa (o parcial).
+
+    Para cierres parciales (TP1), se genera un SimulatedTrade con el notional
+    de la porción cerrada. La posición sigue abierta con el remanente.
+    """
+
+    id: int
+    strategy_name: str
+    direction: str             # "LONG" o "SHORT"
+    entry_time: float          # timestamp ms
+    entry_price: float         # con slippage
+    entry_price_raw: float     # sin slippage
+    entry_fee: float           # en USDT (proporcional si es cierre parcial)
+    exit_time: Optional[float] = None
+    exit_price: Optional[float] = None
+    exit_price_raw: Optional[float] = None
+    exit_fee: Optional[float] = None
+    exit_reason: Optional[str] = None
+    # Razones posibles:
+    #   "stop_loss"            — SL fijo o trailing (ExitManager)
+    #   "trailing_stop"        — trailing SL activado (ExitManager)
+    #   "take_profit_1"        — TP1 parcial (ExitManager)
+    #   "take_profit_2"        — TP2 cierre total del remanente (ExitManager)
+    #   "context_invalidation" — contexto 4H invalidado (ExitManager)
+    #   "max_hold_time"        — se superó max_hold_seconds (ExitManager)
+    #   "tape_exhaustion"      — agotamiento detectado (ExitManager)
+    #   "exit_condition"       — condición del YAML (engine)
+    #   "END_OF_DATA"          — fin del backtest (force_close_all)
+    pnl_gross: Optional[float] = None  # sin fees
+    pnl_net: Optional[float] = None    # con fees
+    pnl_pct: Optional[float] = None    # % del capital en ese momento
+    duration_seconds: Optional[float] = None
+    max_favorable: Optional[float] = None   # MFE en USDT
+    max_adverse: Optional[float] = None     # MAE en USDT (negativo)
+    convergence_score: int = 0
+    market_mode: str = ""
+    position_size_usdt: float = 0.0   # notional de ESTA porción
+    leverage: int = 1
+    capital_at_entry: float = 0.0     # capital cuando se abrió la posición original
+    is_partial: bool = False          # True si es un cierre parcial (TP1)
+
+    @property
+    def is_winner(self) -> bool:
+        return self.pnl_net is not None and self.pnl_net > 0
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "strategy_name": self.strategy_name,
+            "direction": self.direction,
+            "entry_time": self.entry_time,
+            "entry_price": self.entry_price,
+            "exit_time": self.exit_time,
+            "exit_price": self.exit_price,
+            "exit_reason": self.exit_reason,
+            "pnl_gross": self.pnl_gross,
+            "pnl_net": self.pnl_net,
+            "pnl_pct": self.pnl_pct,
+            "duration_seconds": self.duration_seconds,
+            "max_favorable": self.max_favorable,
+            "max_adverse": self.max_adverse,
+            "convergence_score": self.convergence_score,
+            "market_mode": self.market_mode,
+            "position_size_usdt": self.position_size_usdt,
+            "leverage": self.leverage,
+            "entry_fee": self.entry_fee,
+            "exit_fee": self.exit_fee,
+            "is_partial": self.is_partial,
+        }
+
+
+class TradeSimulator:
+    """Simula ejecución de trades: apertura, cierre, slippage, fees, equity.
+
+    NO chequea SL/TP. Esa responsabilidad es del ExitManager (llamado desde
+    replay.py en backtest, o desde engine.evaluate() en live).
+    """
+
+    def __init__(self, config: "BacktestConfig"):
+        self.config = config
+        self.capital = config.initial_capital
+        self.initial_capital = config.initial_capital
+        self.current_trade: Optional[SimulatedTrade] = None
+        self.trade_history: List[SimulatedTrade] = []
+        self.equity_curve: List[dict] = []
+        self.trade_counter = 0
+        self.peak_equity = config.initial_capital
+        self.current_drawdown_pct = 0.0
+        self.position_open = False
+        self.current_price: float = 0.0
+
+        # Notional remanente — se reduce con cierres parciales.
+        # Inicializado en _open_position(), reducido en _partial_close().
+        self._remaining_notional: float = 0.0
+        # Entry fee proporcional restante (se reduce con cierres parciales)
+        self._remaining_entry_fee: float = 0.0
+
+        self.logger = logging.getLogger("backtest.simulator")
+
+    # ── Señales de entrada ─────────────────────────────────────────────────
+
+    def on_signal(
+        self, signal, current_price: float, timestamp: float
+    ) -> Optional[SimulatedTrade]:
+        """Procesa una señal de ENTRADA del motor.
+
+        - LONG/SHORT sin posición abierta → abrir
+        - CLOSE_LONG/CLOSE_SHORT con posición → cerrar (cierre por signal, no por ExitManager)
+        - LONG/SHORT con posición contraria → cerrar primero, luego abrir
+
+        Nota: los cierres normales los maneja on_exit_signal(). Este método
+        solo procesa CLOSE_* como fallback para exit_conditions del YAML.
+
+        Retorna el trade abierto (si hubo apertura), o None.
+        """
+        signal_type = (
+            signal.type.value if hasattr(signal.type, "value") else str(signal.type)
+        )
+
+        if signal_type in ("LONG", "SHORT"):
+            direction = signal_type
+
+            # Si hay posición contraria, cerrarla primero
+            if self.position_open and self.current_trade:
+                current_dir = self.current_trade.direction
+                if current_dir != direction:
+                    self._close_position(current_price, timestamp, "exit_condition")
+
+            # Abrir nueva posición si no hay ninguna (o se cerró la anterior)
+            if not self.position_open:
+                return self._open_position(signal, direction, current_price, timestamp)
+
+        elif signal_type in ("CLOSE_LONG", "CLOSE_SHORT"):
+            if self.position_open:
+                self._close_position(current_price, timestamp, "exit_condition")
+
+        return None
+
+    # ── Actualización de precio (solo MAE/MFE) ────────────────────────────
+
+    def on_price_update(self, price: float, timestamp: float) -> None:
+        """Actualiza precio y MAE/MFE. NO chequea SL/TP.
+
+        El chequeo de SL/TP es responsabilidad del ExitManager, llamado
+        desde replay.py después de cada on_price_update().
+        """
+        self.current_price = price
+
+        if not self.position_open or self.current_trade is None:
+            return
+
+        trade = self.current_trade
+
+        # Actualizar MAE/MFE sobre el notional REMANENTE
+        if trade.direction == "LONG":
+            unrealized = (
+                (price - trade.entry_price) / trade.entry_price
+                * self._remaining_notional
+            )
+        else:
+            unrealized = (
+                (trade.entry_price - price) / trade.entry_price
+                * self._remaining_notional
+            )
+
+        if trade.max_favorable is None or unrealized > trade.max_favorable:
+            trade.max_favorable = unrealized
+        if trade.max_adverse is None or unrealized < trade.max_adverse:
+            trade.max_adverse = unrealized
+
+    # ── Cierre por ExitManager ─────────────────────────────────────────────
+
+    def on_exit_signal(
+        self,
+        exit_signal: "ExitSignal",
+        current_price: float,
+        timestamp: float,
+    ) -> Optional[SimulatedTrade]:
+        """Procesa una señal de cierre del ExitManager.
+
+        Maneja cierres totales (SL, TP2, context, max_hold, exhaustion)
+        y parciales (TP1 con close_pct < 100).
+
+        Args:
+            exit_signal: ExitSignal del ExitManager con reason, exit_price, close_pct.
+            current_price: Precio actual del mercado (para logging).
+            timestamp: Timestamp en ms.
+
+        Returns:
+            SimulatedTrade generado (parcial o total), o None si no hay posición.
+        """
+        if not self.position_open or self.current_trade is None:
+            return None
+
+        if exit_signal.close_pct >= 100.0:
+            return self._close_position(
+                exit_signal.exit_price, timestamp, exit_signal.reason
+            )
+        else:
+            return self._partial_close(
+                exit_signal.exit_price,
+                timestamp,
+                exit_signal.reason,
+                exit_signal.close_pct,
+            )
+
+    # ── Cierre forzado (fin de backtest) ───────────────────────────────────
+
+    def force_close_all(
+        self, price: float, timestamp: float
+    ) -> Optional[SimulatedTrade]:
+        """Cierra posición abierta al final del backtest."""
+        if self.position_open:
+            return self._close_position(price, timestamp, "END_OF_DATA")
+        return None
+
+    # ── Internals: apertura ────────────────────────────────────────────────
+
+    def _open_position(
+        self, signal, direction: str, price: float, timestamp: float
+    ) -> SimulatedTrade:
+        """Abre una posición con slippage y fee."""
+        # Slippage: comprar más caro, vender más barato
+        slippage = self.config.slippage_pct / 100
+        if direction == "LONG":
+            entry_price = price * (1 + slippage)
+        else:
+            entry_price = price * (1 - slippage)
+
+        # Position size — soporta modo convergencia (% capital) y fixed_usd (monto fijo)
+        # El config puede hacer override del sizing definido en el YAML de la estrategia
+        config_override = getattr(self.config, "sizing_mode_override", "strategy")
+        if config_override == "fixed_usd":
+            # Override desde BacktestConfig (lanzado desde UI)
+            fixed_usd = float(getattr(self.config, "fixed_usd_amount_override", 100.0))
+            capital_used = min(fixed_usd, self.capital)
+            notional = capital_used * self.config.leverage
+            size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0
+        elif config_override == "convergence":
+            # Override: forzar modo convergencia aunque el YAML diga fixed_usd
+            size_pct = getattr(signal, "position_size_pct", 1.0) or 1.0
+            if size_pct < 0:
+                size_pct = 1.0
+            size_pct = min(size_pct, self.config.max_position_size_pct)
+            capital_used = self.capital * (size_pct / 100)
+            notional = capital_used * self.config.leverage
+        else:
+            # "strategy" — usa el modo definido en el YAML/Signal
+            sizing_mode = getattr(signal, "sizing_mode", "convergence")
+            if sizing_mode == "fixed_usd":
+                fixed_usd = getattr(signal, "fixed_usd_amount", None) or 100.0
+                # fixed_usd es el capital comprometido; el notional es fixed_usd × leverage
+                capital_used = min(float(fixed_usd), self.capital)
+                notional = capital_used * self.config.leverage
+                # Calculamos el size_pct equivalente solo para registro
+                size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0
+            else:
+                size_pct = getattr(signal, "position_size_pct", 100.0) or 100.0
+                # -1.0 es señal especial de fixed_usd que no llegó correctamente → usar 1%
+                if size_pct < 0:
+                    size_pct = 1.0
+                size_pct = min(size_pct, self.config.max_position_size_pct)
+                capital_used = self.capital * (size_pct / 100)
+                notional = capital_used * self.config.leverage
+
+        # Fee de entrada
+        fee_rate = (
+            self.config.taker_fee
+            if self.config.entry_fee_type == "taker"
+            else self.config.maker_fee
+        )
+        entry_fee = notional * fee_rate
+
+        self.trade_counter += 1
+        trade = SimulatedTrade(
+            id=self.trade_counter,
+            strategy_name=getattr(signal, "strategy_name", "unknown"),
+            direction=direction,
+            entry_time=timestamp,
+            entry_price=entry_price,
+            entry_price_raw=price,
+            entry_fee=entry_fee,
+            convergence_score=getattr(signal, "convergence_score", 0),
+            market_mode=getattr(signal, "market_mode", ""),
+            position_size_usdt=notional,
+            leverage=self.config.leverage,
+            capital_at_entry=self.capital,
+        )
+
+        self.current_trade = trade
+        self.position_open = True
+        self._remaining_notional = notional
+        self._remaining_entry_fee = entry_fee
+
+        if self.config.verbose:
+            self.logger.info(
+                "OPEN %s @ %.2f (raw %.2f) | Notional: $%.2f | CS: %d",
+                direction,
+                entry_price,
+                price,
+                notional,
+                trade.convergence_score,
+            )
+
+        return trade
+
+    # ── Internals: cierre total ────────────────────────────────────────────
+
+    def _close_position(
+        self, price: float, timestamp: float, reason: str
+    ) -> SimulatedTrade:
+        """Cierra el remanente completo de la posición con slippage y fee.
+
+        Si hubo un cierre parcial previo (TP1), solo cierra lo que queda.
+        """
+        trade = self.current_trade
+        assert trade is not None
+
+        notional = self._remaining_notional
+        entry_fee_remaining = self._remaining_entry_fee
+
+        # Slippage en salida
+        slippage = self.config.slippage_pct / 100
+        if trade.direction == "LONG":
+            exit_price = price * (1 - slippage)
+        else:
+            exit_price = price * (1 + slippage)
+
+        # Fee de salida sobre el notional remanente
+        fee_rate = (
+            self.config.taker_fee
+            if self.config.exit_fee_type == "taker"
+            else self.config.maker_fee
+        )
+        exit_fee = notional * fee_rate
+
+        # PnL bruto del remanente
+        if trade.direction == "LONG":
+            pnl_gross = (
+                (exit_price - trade.entry_price) / trade.entry_price * notional
+            )
+        else:
+            pnl_gross = (
+                (trade.entry_price - exit_price) / trade.entry_price * notional
+            )
+
+        pnl_net = pnl_gross - entry_fee_remaining - exit_fee
+        pnl_pct = pnl_net / trade.capital_at_entry * 100
+        duration = (timestamp - trade.entry_time) / 1000
+
+        # Si hubo cierre parcial previo, generar trade separado para el remanente.
+        # Si no hubo parcial, actualizar el trade original (backward compat).
+        had_partial = trade.position_size_usdt != self._remaining_notional
+
+        if had_partial:
+            # Generar trade nuevo para el remanente
+            self.trade_counter += 1
+            close_trade = SimulatedTrade(
+                id=self.trade_counter,
+                strategy_name=trade.strategy_name,
+                direction=trade.direction,
+                entry_time=trade.entry_time,
+                entry_price=trade.entry_price,
+                entry_price_raw=trade.entry_price_raw,
+                entry_fee=entry_fee_remaining,
+                exit_time=timestamp,
+                exit_price=exit_price,
+                exit_price_raw=price,
+                exit_fee=exit_fee,
+                exit_reason=reason,
+                pnl_gross=pnl_gross,
+                pnl_net=pnl_net,
+                pnl_pct=pnl_pct,
+                duration_seconds=duration,
+                max_favorable=trade.max_favorable,
+                max_adverse=trade.max_adverse,
+                convergence_score=trade.convergence_score,
+                market_mode=trade.market_mode,
+                position_size_usdt=notional,
+                leverage=trade.leverage,
+                capital_at_entry=trade.capital_at_entry,
+                is_partial=False,
+            )
+        else:
+            # Sin parcial previo: actualizar trade original (comportamiento clásico)
+            trade.exit_time = timestamp
+            trade.exit_price = exit_price
+            trade.exit_price_raw = price
+            trade.exit_fee = exit_fee
+            trade.exit_reason = reason
+            trade.pnl_gross = pnl_gross
+            trade.pnl_net = pnl_net
+            trade.pnl_pct = pnl_pct
+            trade.duration_seconds = duration
+            close_trade = trade
+
+        # Actualizar capital
+        self.capital += pnl_net
+        self._update_equity(close_trade.id, timestamp, pnl_net)
+
+        # Guardar en historial (solo si es trade nuevo; si es el original ya está
+        # referenciado pero no en el historial aún)
+        if had_partial:
+            self.trade_history.append(close_trade)
+        else:
+            self.trade_history.append(trade)
+
+        # Limpiar estado
+        self.current_trade = None
+        self.position_open = False
+        self._remaining_notional = 0.0
+        self._remaining_entry_fee = 0.0
+
+        if self.config.verbose:
+            sign = "+" if pnl_net >= 0 else ""
+            self.logger.info(
+                "CLOSE %s @ %.2f | PnL: %s$%.2f (%.2f%%) | Reason: %s | Capital: $%.2f%s",
+                trade.direction,
+                exit_price,
+                sign,
+                pnl_net,
+                pnl_pct,
+                reason,
+                self.capital,
+                " [remanente]" if had_partial else "",
+            )
+
+        return close_trade
+
+    # ── Internals: cierre parcial ──────────────────────────────────────────
+
+    def _partial_close(
+        self,
+        price: float,
+        timestamp: float,
+        reason: str,
+        close_pct: float,
+    ) -> SimulatedTrade:
+        """Cierra un porcentaje de la posición y genera un trade parcial.
+
+        El trade principal sigue abierto con el notional remanente.
+        Usado para TP1 (close_pct=50 típicamente).
+
+        Args:
+            price: Precio de salida (antes de slippage).
+            timestamp: Timestamp en ms.
+            reason: Razón de cierre (ej: "take_profit_1").
+            close_pct: Porcentaje de la posición a cerrar (0-100).
+
+        Returns:
+            SimulatedTrade del cierre parcial.
+        """
+        trade = self.current_trade
+        assert trade is not None
+        assert 0 < close_pct < 100, f"close_pct debe ser 0-100, got {close_pct}"
+
+        fraction = close_pct / 100.0
+        partial_notional = self._remaining_notional * fraction
+        partial_entry_fee = self._remaining_entry_fee * fraction
+
+        # Slippage en salida
+        slippage = self.config.slippage_pct / 100
+        if trade.direction == "LONG":
+            exit_price = price * (1 - slippage)
+        else:
+            exit_price = price * (1 + slippage)
+
+        # Fee de salida sobre la porción cerrada
+        fee_rate = (
+            self.config.taker_fee
+            if self.config.exit_fee_type == "taker"
+            else self.config.maker_fee
+        )
+        exit_fee = partial_notional * fee_rate
+
+        # PnL de la porción cerrada
+        if trade.direction == "LONG":
+            pnl_gross = (
+                (exit_price - trade.entry_price) / trade.entry_price
+                * partial_notional
+            )
+        else:
+            pnl_gross = (
+                (trade.entry_price - exit_price) / trade.entry_price
+                * partial_notional
+            )
+
+        pnl_net = pnl_gross - partial_entry_fee - exit_fee
+        pnl_pct = pnl_net / trade.capital_at_entry * 100
+        duration = (timestamp - trade.entry_time) / 1000
+
+        # Crear trade parcial para el historial
+        self.trade_counter += 1
+        partial_trade = SimulatedTrade(
+            id=self.trade_counter,
+            strategy_name=trade.strategy_name,
+            direction=trade.direction,
+            entry_time=trade.entry_time,
+            entry_price=trade.entry_price,
+            entry_price_raw=trade.entry_price_raw,
+            entry_fee=partial_entry_fee,
+            exit_time=timestamp,
+            exit_price=exit_price,
+            exit_price_raw=price,
+            exit_fee=exit_fee,
+            exit_reason=reason,
+            pnl_gross=pnl_gross,
+            pnl_net=pnl_net,
+            pnl_pct=pnl_pct,
+            duration_seconds=duration,
+            max_favorable=trade.max_favorable,
+            max_adverse=trade.max_adverse,
+            convergence_score=trade.convergence_score,
+            market_mode=trade.market_mode,
+            position_size_usdt=partial_notional,
+            leverage=trade.leverage,
+            capital_at_entry=trade.capital_at_entry,
+            is_partial=True,
+        )
+
+        # Reducir remanente de la posición principal
+        self._remaining_notional -= partial_notional
+        self._remaining_entry_fee -= partial_entry_fee
+
+        # Actualizar capital y equity curve
+        self.capital += pnl_net
+        self._update_equity(partial_trade.id, timestamp, pnl_net)
+
+        # Guardar en historial — posición sigue abierta
+        self.trade_history.append(partial_trade)
+
+        if self.config.verbose:
+            sign = "+" if pnl_net >= 0 else ""
+            self.logger.info(
+                "PARTIAL CLOSE %s @ %.2f | %.0f%% cerrado | PnL: %s$%.2f (%.2f%%) | "
+                "Reason: %s | Remanente: $%.2f | Capital: $%.2f",
+                trade.direction,
+                exit_price,
+                close_pct,
+                sign,
+                pnl_net,
+                pnl_pct,
+                reason,
+                self._remaining_notional,
+                self.capital,
+            )
+
+        return partial_trade
+
+    # ── Helpers ────────────────────────────────────────────────────────────
+
+    def _update_equity(
+        self, trade_id: int, timestamp: float, pnl_net: float
+    ) -> None:
+        """Actualiza peak equity, drawdown, y agrega punto a la equity curve."""
+        if self.capital > self.peak_equity:
+            self.peak_equity = self.capital
+        self.current_drawdown_pct = (
+            (self.capital - self.peak_equity) / self.peak_equity * 100
+        )
+        self.equity_curve.append(
+            {
+                "trade_id": trade_id,
+                "timestamp": timestamp,
+                "equity": self.capital,
+                "peak": self.peak_equity,
+                "drawdown_pct": self.current_drawdown_pct,
+                "pnl_net": pnl_net,
+            }
+        )
+
+    def get_summary(self) -> dict:
+        """Resumen rápido del estado actual."""
+        return {
+            "capital": self.capital,
+            "trades": len(self.trade_history),
+            "position_open": self.position_open,
+            "current_drawdown_pct": self.current_drawdown_pct,
+            "remaining_notional": self._remaining_notional,
+        }

@@ -1,0 +1,58 @@
+"""Configuración de un backtest RTB-Flow v1.0."""
+
+from dataclasses import dataclass, field
+from typing import Optional, List
+
+
+@dataclass
+class BacktestConfig:
+    """Configuración de un backtest."""
+
+    # Estrategia
+    strategy_file: str               # path al archivo YAML
+    strategy_name: Optional[str] = None  # override del nombre
+    force_enabled: bool = False      # ignora `enabled: false` en los YAMLs
+
+    # Periodo
+    date_from: str = "2025-01-01"    # YYYY-MM-DD
+    date_to: str = "2025-03-01"      # YYYY-MM-DD
+
+    # Modo de datos
+    mode: str = "fast"               # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)
+
+    # Capital y costos
+    initial_capital: float = 500.0   # USDT
+    maker_fee: float = 0.0002        # 0.02%
+    taker_fee: float = 0.00055       # 0.055%
+    entry_fee_type: str = "taker"    # "maker" o "taker" para entrada
+    exit_fee_type: str = "taker"     # "maker" o "taker" para salida
+
+    # Slippage
+    slippage_pct: float = 0.01       # 0.01% de slippage
+
+    # Ejecución
+    max_position_size_pct: float = 100.0
+    allow_shorts: bool = True
+
+    # Position sizing override (opcional — "strategy" usa el modo del YAML)
+    sizing_mode_override: str = "strategy"  # "strategy" | "convergence" | "fixed_usd"
+    fixed_usd_amount_override: float = 100.0  # Solo cuando sizing_mode_override="fixed_usd"
+
+    # Apalancamiento
+    leverage: int = 5
+    max_leverage: int = 10
+
+    # Timeframes a calcular
+    timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h", "4h", "1D"])
+
+    # Output
+    output_dir: str = "results"
+    save_trades: bool = True
+    save_equity_curve: bool = True
+    verbose: bool = True
+
+    # Performance
+    indicator_update_interval: int = 5  # segundos entre evaluaciones
+    max_trades: int = 0              # 0 = sin límite
+    symbol: str = "btcusdt"
+    data_dir: str = "data"
