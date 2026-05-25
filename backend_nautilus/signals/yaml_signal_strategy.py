@@ -42,14 +42,18 @@ from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.simulator import TradeSimulator
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
     EvaluationResult,
+    ExitConfig,
     Signal,
     SignalType,
     Strategy as SignalStrategy,
@@ -79,13 +83,16 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 class YAMLSignalStrategyConfig:
     """Configuration for YAMLSignalStrategy.
 
-    strategies_dir: absolute path to the YAML strategies directory.
-    registry:       shared RegistryAdapter (populated by Actors before this runs).
-    backtest_mode:  "precise" | "full" (controls active modules in RegistryBridge).
+    strategies_dir:  absolute path to the YAML strategies directory.
+    registry:        shared RegistryAdapter (populated by Actors before this runs).
+    backtest_mode:   "precise" | "full" (controls active modules in RegistryBridge).
+    backtest_config: BacktestConfig for TradeSimulator (fees, slippage, leverage).
+                     If None, a default config is created (strategy_file="").
     """
     strategies_dir: str
     registry: RegistryAdapter
     backtest_mode: str = "precise"
+    backtest_config: Optional[BacktestConfig] = None
 
 
 class YAMLSignalStrategy(Strategy):
@@ -115,6 +122,15 @@ class YAMLSignalStrategy(Strategy):
 
         # Context state
         self._context: ContextState = ContextState()
+
+        # Position tracking (FR-POS-1/2/3)
+        self._current_position: Optional[OpenPosition] = None
+
+        # Trade simulator — wired in on_start (FR-SIM-1)
+        self._sim: Optional[TradeSimulator] = None
+
+        # ExitManager — wired in on_start (FR-EXIT-2)
+        self._exit_manager: Optional[ExitManager] = None
 
         # Built on on_start (needs Nautilus kernel context)
         self._bridge: Optional[RegistryBridge] = None
@@ -170,11 +186,30 @@ class YAMLSignalStrategy(Strategy):
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
 
+        # Wire TradeSimulator (FR-SIM-1)
+        bt_config = cfg.backtest_config or BacktestConfig(strategy_file="")
+        bt_config.verbose = False  # suppress per-trade logging in harness
+        self._sim = TradeSimulator(bt_config)
+
+        # Wire ExitManager (FR-EXIT-2) — freshness_tracker=None in backtest
+        self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
+        self._exit_manager._backtest_mode = True
+
         logger.info("YAMLSignalStrategy started — mode=%s", cfg.backtest_mode)
 
     def on_stop(self) -> None:
+        """Force-close any open position at end of replay (FR-SIM-1)."""
+        if self._sim is not None and self._sim.position_open:
+            close_price = self._sim.current_price
+            self._sim.force_close_all(close_price, self._last_eval_ms)
+            self._current_position = None
+            logger.debug(
+                "YAMLSignalStrategy on_stop: force_close_all @ %.2f", close_price
+            )
         logger.info(
-            "YAMLSignalStrategy stopped — %d signals emitted", len(self.signals)
+            "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
+            len(self.signals),
+            len(self._sim.trade_history) if self._sim else 0,
         )
 
     # ── Data handlers ─────────────────────────────────────────────────────────
@@ -212,6 +247,31 @@ class YAMLSignalStrategy(Strategy):
                 # but guard defensively — mirrors master's startup behavior).
                 return
             self._last_eval_ms = now_ms
+
+            # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
+            # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
+            # so SL beats TP on the same bar — mirrors replay.py:843-852).
+            # Prices from registry ohlcv_5m_* (tick-exact, FR-PRICE-1).
+            if self._current_position is not None and self._sim is not None:
+                seg_low   = self._config.registry.get("ohlcv_5m_low")
+                seg_high  = self._config.registry.get("ohlcv_5m_high")
+                seg_close = self._config.registry.get("ohlcv_5m_close")
+                ts_last   = now_ms  # ts_last = bar close timestamp
+
+                if all(v is not None for v in (seg_low, seg_high, seg_close)):
+                    for check_price, check_ts in [
+                        (float(seg_low),   ts_last),
+                        (float(seg_high),  ts_last),
+                        (float(seg_close), ts_last),
+                    ]:
+                        self._sim.on_price_update(check_price, check_ts)
+                        if self._current_position is not None:
+                            fully_closed = self._check_exit_at_price(
+                                check_price, check_ts
+                            )
+                            if fully_closed:
+                                break
+
             self._evaluate(now_ms)
 
         elif bar.bar_type == self._bar_type_4h:
@@ -225,6 +285,10 @@ class YAMLSignalStrategy(Strategy):
         Price is read from the registry (ohlcv_close → ohlcv_4h_close fallback),
         NOT from tick.price (master engine.py:774-780).
         """
+        # FR-POS-1: position gate — no new signals while position is open
+        if self._current_position is not None:
+            return
+
         # Price from registry (FR — PRICE SOURCE rule)
         price = self._get_current_price()
         if not price or price <= 0:
@@ -239,6 +303,9 @@ class YAMLSignalStrategy(Strategy):
 
         # CAPA 2: per-strategy triggers
         for name, strategy in self._strategies.items():
+            # FR-POS-2: in-loop break if position opened by a previous strategy
+            if self._current_position is not None:
+                break
             if not strategy.enabled:
                 continue
             if not self._check_cooldown(name, strategy.cooldown_seconds, now_ms):
@@ -263,11 +330,67 @@ class YAMLSignalStrategy(Strategy):
                     "[%s] signal=%s price=%.2f ts=%d",
                     name, evaluation.signal, price, now_ms,
                 )
+                # FR-POS-3 (entry): open position + feed simulator
+                if sig.type in (SignalType.LONG, SignalType.SHORT) and self._sim is not None:
+                    exit_config = self._load_exit_config(strategy)
+                    self._current_position = OpenPosition.from_signal(sig, exit_config)
+                    self._sim.on_signal(sig, price, now_ms)
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
         next_4h = ContextEvaluator.next_4h_close_ms(now_ms)
         self._context = self._context_evaluator.evaluate(now_ms, next_4h)
+
+    # ── Exit helpers (FR-EXIT-2, FR-POS-3, FR-SIM-1) ─────────────────────────
+
+    def _check_exit_at_price(self, price: float, timestamp: float) -> bool:
+        """Check ExitManager and process close if signal fires.
+
+        Mirrors replay.py::_check_exit_at_price (synchronous, no DB/callbacks).
+        Called after sim.on_price_update() with the same price.
+
+        Returns True if position was FULLY closed (stop iterating prices in this bar).
+        Returns False if position is still open or partially closed (TP1).
+        """
+        pos = self._current_position
+        if pos is None:
+            return False
+
+        pos.update_extremes(price)
+        exit_sig = self._exit_manager.check_exit(
+            position=pos,
+            current_price=price,
+            context=self._context,
+            now_ms=float(timestamp),
+        )
+        if exit_sig is None:
+            return False
+
+        self._sim.on_exit_signal(exit_sig, price, timestamp)
+        self._process_exit_inline(exit_sig)
+        return exit_sig.close_pct >= 100.0
+
+    def _process_exit_inline(self, exit_signal: ExitSignal) -> None:
+        """Update position state after an exit (FR-POS-3, sync, no DB/callbacks).
+
+        Mirrors engine.py::_process_exit logic:
+          - Full close (close_pct >= 100): _current_position = None
+          - Partial (TP1): remaining_pct reduced, tp1_hit = True
+        """
+        pos = self._current_position
+        if pos is None:
+            return
+
+        if exit_signal.close_pct >= 100.0:
+            self._current_position = None
+        else:
+            pos.remaining_pct = max(0.0, pos.remaining_pct - exit_signal.close_pct)
+            if exit_signal.reason == "take_profit_1":
+                pos.tp1_hit = True
+
+    def _load_exit_config(self, strategy: SignalStrategy) -> ExitConfig:
+        """Return ExitConfig for strategy, or defaults if not set (engine.py:768-770)."""
+        return strategy.exit_config if strategy.exit_config is not None else ExitConfig()
 
     # ── Daily reset ───────────────────────────────────────────────────────────
 
