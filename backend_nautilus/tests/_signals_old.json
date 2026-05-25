@@ -1,0 +1,62 @@
+[
+  {
+    "strategy": "05142026_test_generator_manual_vah_position_only",
+    "direction": "LONG",
+    "timestamp_ms": 1773101399672
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773105599952
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773106799926
+  },
+  {
+    "strategy": "05142026_test_generator_manual_vah_position_only",
+    "direction": "LONG",
+    "timestamp_ms": 1773107699659
+  },
+  {
+    "strategy": "05142026_test_generator_manual_vah_position_only",
+    "direction": "LONG",
+    "timestamp_ms": 1773109799921
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773116399743
+  },
+  {
+    "strategy": "05142026_test_generator_manual_vah_position_only",
+    "direction": "LONG",
+    "timestamp_ms": 1773130199997
+  },
+  {
+    "strategy": "05142026_test_generator_manual_vah_position_only",
+    "direction": "LONG",
+    "timestamp_ms": 1773134099340
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773150599931
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773153599996
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773166499938
+  },
+  {
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+    "direction": "LONG",
+    "timestamp_ms": 1773167099978
+  }
+]
