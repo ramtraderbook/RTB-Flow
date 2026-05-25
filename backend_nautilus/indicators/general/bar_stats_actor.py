@@ -133,6 +133,13 @@ class BarStatsActor(BaseAccumulatorActor):
             for key, value in indicators.items():
                 self._registry.set(key, value)
 
+        # Publish bar_stats_4h_history (FIDELITY: master publishes this per-trade in
+        # process_trade_sync:493 AND at bar close in on_period_close_sync:611).
+        self._registry.set(
+            "bar_stats_4h_history",
+            self._bar_stats_calc.get_history("4h"),
+        )
+
     # ------------------------------------------------------------------
     # Bar handler — not used for BarStats (pure tick-driven), but registered
     # for compatibility with BaseAccumulatorActor's _subscribe_all()
