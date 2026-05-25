@@ -4,11 +4,24 @@ Fase 3a: Signal production only (no trade execution, no orders).
 Fase 3b will add order submission.
 
 Design contract (see design.md):
-  - on_trade_tick: now_ms=tick.ts_event//1_000_000, daily reset, 5s throttle → _evaluate.
-  - on_bar: filter 4H → _update_context(now_ms).
+  - on_trade_tick: now_ms=tick.ts_event//1_000_000, daily reset only. No eval.
+  - on_bar(5min): _evaluate(now_ms) — fires after all Actors processed the segment,
+      before any tick of the next segment. Exactly matches master ts_last state.
+  - on_bar(4H): _update_context(now_ms).
   - _evaluate: price from adapter ohlcv_close→ohlcv_4h_close (NOT tick.price).
   - signals[]: the only output; no orders, no positions.
   - Wall-clock NEVER used in decision path.
+
+Cadence fix (residual of Fase 3a):
+  Previous grid-on-tick approach evaluated at slot_start of the NEW slot using
+  the tick that just crossed the boundary. That tick was already processed by
+  Actors (registered first), so the registry included one extra tick vs master.
+  That extra tick could renew check_tap → 2 spurious signals/day at boundaries.
+
+  on_bar(5min) fires in Nautilus AFTER all ticks of the period are processed by
+  Actors (Actors registered first, so they ran on_bar before strategy) and BEFORE
+  any tick of the next period. The registry state at this point is identical to
+  master's state at ts_last of the completed segment. No off-by-one-tick residual.
 
 Active modules in precise (the only supported mode in 3a): {general, orderflow}.
 Depth strategies raise BacktestInvalidStrategyError immediately (error parity with master).
@@ -47,22 +60,17 @@ from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.yaml_signal_strategy")
 
-# Throttle for _evaluate calls.
-# Master (BacktestReplay._replay_precise) processes trades in 5-min segments
-# (BASE_MS = 300_000 ms) and calls signal_engine.evaluate() once at ts_last of
-# each segment. With indicator_update_interval=5s, every segment end triggers
-# evaluate (300s >> 5s), making the EFFECTIVE cadence one eval per 5-min segment.
-# Using 5s here would make the NEW evaluate 60x more often than master, catching
-# transient tap states (vwap_session_tap, 180s cooldown) that master never sees.
-# FR-SS-CADENCE: evaluation cadence matches master's segment-boundary cadence.
-# We use grid-based evaluation (evaluate once per 5-min UTC grid slot) to align
-# eval timestamps with master's segment boundaries as closely as possible.
-_EVAL_THROTTLE_MS: float = 5_000.0  # kept for compatibility; grid logic below overrides
-_SEGMENT_MS: int = 300_000  # 5-minute grid slot, matching master BASE_MS
+# Kept for backward compatibility with tests/harness that import this name.
+# Not used for throttling anymore — evaluation cadence is driven by on_bar(5min).
+_EVAL_THROTTLE_MS: float = 5_000.0
 
 # 4H bar step
 _4H_STEP = 4
 _4H_AGG = BarAggregation.HOUR
+
+# 5min bar step (evaluation cadence — matches master BASE_MS=300_000ms)
+_5M_STEP = 5
+_5M_AGG = BarAggregation.MINUTE
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
@@ -105,26 +113,6 @@ class YAMLSignalStrategy(Strategy):
         self._last_eval_ms: float = 0.0
         self._last_day: int = -1  # UTC day index for daily reset
 
-        # Startup gate: block evaluation until ohlcv_close is available.
-        # In master's precise replay, signal_engine.evaluate() is called only at
-        # the END of each 5-min segment AFTER all trades in that segment have been
-        # processed (including on_period_close_sync which sets ohlcv_close).
-        # Result: master never evaluates until the FIRST 5-min bar closes (~t+300s),
-        # which means intra-session conditions like vwap_session_tap that fire at t=0
-        # and expire within 180s are NEVER seen by master's evaluate().
-        # This gate replicates that invariant: no evaluation until ohlcv_close != None.
-        # (FR-SS-GATE: Startup gate — replicate master segment-boundary evaluation cadence)
-        self._ohlcv_close_seen: bool = False
-
-        # Grid-based evaluation: evaluate once per 5-min UTC grid slot (matching
-        # master's segment-boundary cadence). Tracks the last segment slot evaluated.
-        # slot = ts_ms // _SEGMENT_MS. Evaluate when slot changes.
-        # We use the slot BOUNDARY (slot * _SEGMENT_MS) as the eval timestamp to
-        # match master's ts_last (end of segment ≈ slot_end - epsilon).
-        # (FR-SS-CADENCE)
-        self._last_eval_slot: int = -1
-        self._prev_tick_ms: float = 0.0  # last tick timestamp before current tick
-
         # Context state
         self._context: ContextState = ContextState()
 
@@ -136,6 +124,7 @@ class YAMLSignalStrategy(Strategy):
         self._strategies: Dict[str, SignalStrategy] = {}
         self._instrument_id: Optional[InstrumentId] = None
         self._bar_type_4h: Optional[BarType] = None
+        self._bar_type_5m: Optional[BarType] = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -164,13 +153,21 @@ class YAMLSignalStrategy(Strategy):
             len(self._strategies), cfg.strategies_dir,
         )
 
-        # Subscribe to 4H bars for context refresh
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+
+        # Subscribe to 4H bars for context refresh
         spec_4h = BarSpecification(_4H_STEP, _4H_AGG, PriceType.LAST)
         self._bar_type_4h = BarType(self._instrument_id, spec_4h)
         self.subscribe_bars(self._bar_type_4h)
 
-        # Subscribe to trade ticks
+        # Subscribe to 5min bars for evaluation cadence (FR-SS-CADENCE).
+        # on_bar(5min) fires after Actors processed all ticks in the segment and
+        # before any tick of the next segment — exact match to master ts_last state.
+        spec_5m = BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST)
+        self._bar_type_5m = BarType(self._instrument_id, spec_5m)
+        self.subscribe_bars(self._bar_type_5m)
+
+        # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
 
         logger.info("YAMLSignalStrategy started — mode=%s", cfg.backtest_mode)
@@ -183,61 +180,42 @@ class YAMLSignalStrategy(Strategy):
     # ── Data handlers ─────────────────────────────────────────────────────────
 
     def on_trade_tick(self, tick: TradeTick) -> None:
-        """Process each aggTrade tick.
+        """Process each aggTrade tick — daily reset only.
 
         now_ms = tick.ts_event // 1_000_000 (nanoseconds → milliseconds).
+        Evaluation happens in on_bar(5min), not here.
         Wall-clock absolutely prohibited (FR-SS-1, NFR wall-clock rule).
         """
         now_ms: float = tick.ts_event // 1_000_000
-
-        # Daily reset check (FR-SS-4)
         self._maybe_daily_reset(now_ms)
 
-        # Startup gate (FR-SS-GATE): block evaluation until ohlcv_close is set.
-        # Replicates master's segment-boundary cadence — master only evaluates after
-        # processing a complete 5-min segment (which triggers on_period_close_sync
-        # and sets ohlcv_close). Without this gate the new system evaluates at t+0.1s
-        # and catches transient conditions (like vwap_session_tap firing at session
-        # start before VWAP accumulates) that master never sees.
-        if not self._ohlcv_close_seen:
-            ohlcv_close = self._config.registry.get("ohlcv_close")
-            if ohlcv_close is not None and isinstance(ohlcv_close, (int, float)) and ohlcv_close > 0:
-                self._ohlcv_close_seen = True
-                logger.debug(
-                    "Startup gate cleared at t=%d ms (ohlcv_close=%.2f)", now_ms, ohlcv_close
-                )
-            else:
-                return  # still waiting for first bar close
-
-        # Grid-based evaluation (FR-SS-CADENCE): evaluate once per 5-min UTC grid slot.
-        # Matches master's segment-boundary cadence — master processes trades in
-        # BASE_MS=300_000ms segments and calls evaluate once at each segment's ts_last.
-        # When a slot boundary crosses (current_slot > last_slot), we evaluate at the
-        # SLOT BOUNDARY timestamp (slot_start * _SEGMENT_MS) rather than the current
-        # tick — this matches master which evaluates at ts_last of the COMPLETED slot
-        # (very close to slot_end / next slot_start). This prevents evaluating with
-        # trades that crossed the boundary (which master never includes in that eval).
-        now_ms_int: int = int(now_ms)
-        current_slot: int = now_ms_int // _SEGMENT_MS
-        if current_slot <= self._last_eval_slot:
-            self._prev_tick_ms = now_ms
-            return  # same slot, skip
-
-        # Slot crossed: evaluate at the boundary (end of the completed slot)
-        eval_ms = float(current_slot * _SEGMENT_MS)  # exact slot start = prev slot end
-        self._last_eval_slot = current_slot
-        self._last_eval_ms = eval_ms
-        self._evaluate(eval_ms)
-        self._prev_tick_ms = now_ms
-
     def on_bar(self, bar: Bar) -> None:
-        """Refresh context on 4H bar close (FR-SS-2)."""
-        if bar.bar_type != self._bar_type_4h:
-            return
+        """Handle bar closes.
 
-        # now_ms from bar.ts_event (close timestamp in nanoseconds)
+        5min bar → _evaluate() (FR-SS-CADENCE).
+        4H bar   → _update_context() (FR-SS-2).
+
+        In Nautilus (and in the harness), Actors registered BEFORE this strategy
+        receive on_bar first. By the time this fires, all Actors have processed
+        the bar close for this period. The registry state here is identical to
+        master's state at ts_last of the completed 5-min segment.
+        """
         now_ms: float = bar.ts_event // 1_000_000
-        self._update_context(now_ms)
+
+        if bar.bar_type == self._bar_type_5m:
+            # Evaluate at the close of each 5-min segment.
+            # Guards: ohlcv_close must be set (Actors fire on_bar before strategy →
+            # OHLCVActor has already published ohlcv_close for this bar).
+            price = self._config.registry.get("ohlcv_close")
+            if price is None or not isinstance(price, (int, float)) or price <= 0:
+                # ohlcv_close not yet available (should not happen after first bar,
+                # but guard defensively — mirrors master's startup behavior).
+                return
+            self._last_eval_ms = now_ms
+            self._evaluate(now_ms)
+
+        elif bar.bar_type == self._bar_type_4h:
+            self._update_context(now_ms)
 
     # ── Core evaluation ───────────────────────────────────────────────────────
 

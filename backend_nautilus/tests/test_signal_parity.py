@@ -2,8 +2,8 @@
 
 Tests:
   1. test_wall_clock_not_used          — time.time raises → no crash (FR-SS-1)
-  2. test_throttle_suppresses_within_5s — second tick within <5s → _evaluate not called
-  3. test_throttle_fires_at_boundary    — tick exactly at 5s boundary → _evaluate fires
+  2. test_5m_bar_triggers_evaluate     — on_bar(5min) calls _evaluate (FR-SS-CADENCE)
+  3. test_tick_does_not_trigger_evaluate — on_trade_tick does NOT call _evaluate
   4. test_daily_reset_at_utc_midnight   — crossing midnight resets _daily_count (FR-SS-4)
   5. test_depth_strategy_raises_in_precise — depth module → BacktestInvalidStrategyError (FR-TE-1)
   6. test_4h_bar_triggers_context_refresh — on_bar 4H calls _update_context (FR-SS-2)
@@ -41,6 +41,10 @@ from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
     YAMLSignalStrategyConfig,
     _EVAL_THROTTLE_MS,
+    _5M_STEP,
+    _5M_AGG,
+    _4H_STEP,
+    _4H_AGG,
 )
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -54,6 +58,9 @@ def _make_wired_strategy(
     extra_strategies: Optional[dict] = None,
 ) -> YAMLSignalStrategy:
     """Build a YAMLSignalStrategy with sub-components wired manually (no Nautilus kernel)."""
+    from nautilus_trader.model.data import BarType, BarSpecification
+    from nautilus_trader.model.identifiers import InstrumentId
+
     adapter = RegistryAdapter()
     config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
@@ -86,7 +93,34 @@ def _make_wired_strategy(
     if extra_strategies:
         strat._strategies.update(extra_strategies)
 
+    # Wire bar types (normally set in on_start)
+    from nautilus_trader.model.enums import BarAggregation, PriceType
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    strat._bar_type_5m = BarType(instrument_id, BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST))
+    strat._bar_type_4h = BarType(instrument_id, BarSpecification(_4H_STEP, _4H_AGG, PriceType.LAST))
+
     return strat
+
+
+def _make_5m_bar(ts_event_ns: int, price: float = 50000.0) -> object:
+    """Create a 5-min Bar at ts_event_ns for routing to on_bar."""
+    from nautilus_trader.model.data import Bar, BarType, BarSpecification
+    from nautilus_trader.model.enums import BarAggregation, PriceType
+    from nautilus_trader.model.identifiers import InstrumentId
+    from nautilus_trader.model.objects import Price, Quantity
+
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    spec = BarSpecification(_5M_STEP, _5M_AGG, PriceType.LAST)
+    bar_type = BarType(instrument_id, spec)
+    p = Price.from_str(f"{price:.2f}")
+    q = Quantity.from_str("1.0")
+    return Bar(
+        bar_type=bar_type,
+        open=p, high=p, low=p, close=p,
+        volume=q,
+        ts_event=ts_event_ns,
+        ts_init=ts_event_ns,
+    )
 
 
 def _make_valid_context(now_ms: float) -> ContextState:
@@ -144,16 +178,14 @@ def test_wall_clock_not_used():
         strat.on_trade_tick(_make_trade_tick(now_ms))
 
 
-# ── Test 2: Throttle suppresses within 5s ────────────────────────────────────
+# ── Test 2: 5min bar triggers evaluate ───────────────────────────────────────
 
-def test_throttle_suppresses_within_5s():
-    """Spec FR-SS-1: second tick within <5s window skips _evaluate."""
+def test_5m_bar_triggers_evaluate():
+    """Spec FR-SS-CADENCE: on_bar(5min) calls _evaluate when ohlcv_close is set."""
     strat = _make_wired_strategy()
     strat._bridge._adapter.set("ohlcv_close", 50000.0)
 
-    base_ns = 1_700_000_000_000_000_000  # some reference ns timestamp
     evaluate_calls = []
-
     original_evaluate = strat._evaluate
 
     def mock_evaluate(now_ms: float) -> None:
@@ -162,42 +194,36 @@ def test_throttle_suppresses_within_5s():
 
     strat._evaluate = mock_evaluate
 
-    # Tick 1 — fires evaluate
-    strat.on_trade_tick(_make_trade_tick(base_ns))
-    # Tick 2 — 1s later (< 5s threshold) — should be suppressed
-    strat.on_trade_tick(_make_trade_tick(base_ns + 1_000_000_000))  # +1s in ns
+    # Deliver a 5min bar — should trigger _evaluate
+    bar_ns = 1_700_000_300_000_000_000  # arbitrary 5-min boundary in ns
+    strat.on_bar(_make_5m_bar(bar_ns))
 
     assert len(evaluate_calls) == 1, (
-        f"Expected 1 evaluate call, got {len(evaluate_calls)}: {evaluate_calls}"
+        f"Expected 1 evaluate call from on_bar(5min), got {len(evaluate_calls)}"
+    )
+    # now_ms passed to _evaluate must equal bar.ts_event // 1_000_000
+    assert evaluate_calls[0] == bar_ns // 1_000_000, (
+        f"Expected eval at {bar_ns // 1_000_000}, got {evaluate_calls[0]}"
     )
 
 
-# ── Test 3: Throttle fires at 5s boundary ────────────────────────────────────
+# ── Test 3: on_trade_tick does NOT trigger evaluate ───────────────────────────
 
-def test_throttle_fires_at_boundary():
-    """Spec FR-SS-1: tick at exactly 5000ms since last eval fires _evaluate."""
+def test_tick_does_not_trigger_evaluate():
+    """Spec FR-SS-CADENCE: on_trade_tick must NOT call _evaluate (eval is in on_bar)."""
     strat = _make_wired_strategy()
     strat._bridge._adapter.set("ohlcv_close", 50000.0)
 
-    base_ns = 1_700_000_000_000_000_000
     evaluate_calls = []
+    strat._evaluate = lambda now_ms: evaluate_calls.append(now_ms)
 
-    original_evaluate = strat._evaluate
+    # Send multiple ticks — none should trigger _evaluate
+    base_ns = 1_700_000_000_000_000_000
+    for offset_s in range(10):
+        strat.on_trade_tick(_make_trade_tick(base_ns + offset_s * 1_000_000_000))
 
-    def mock_evaluate(now_ms: float) -> None:
-        evaluate_calls.append(now_ms)
-        original_evaluate(now_ms)
-
-    strat._evaluate = mock_evaluate
-
-    # Tick 1
-    strat.on_trade_tick(_make_trade_tick(base_ns))
-    assert len(evaluate_calls) == 1
-
-    # Tick 2 — exactly 5000ms later (5_000_000_000 ns)
-    strat.on_trade_tick(_make_trade_tick(base_ns + 5_000_000_000))
-    assert len(evaluate_calls) == 2, (
-        f"Expected 2 evaluate calls at boundary, got {len(evaluate_calls)}"
+    assert len(evaluate_calls) == 0, (
+        f"on_trade_tick must NOT call _evaluate; got {len(evaluate_calls)} call(s)"
     )
 
 
@@ -300,39 +326,20 @@ def test_4h_bar_triggers_context_refresh():
     )
 
 
-def test_non_4h_bar_skips_context_refresh():
-    """Spec FR-SS-2: non-4H bar does NOT refresh context."""
-    from nautilus_trader.model.data import Bar, BarType, BarSpecification
-    from nautilus_trader.model.enums import BarAggregation, PriceType
-    from nautilus_trader.model.identifiers import InstrumentId
-    from nautilus_trader.model.objects import Price, Quantity
-
+def test_5m_bar_without_ohlcv_close_skips_evaluate():
+    """Spec FR-SS-CADENCE: on_bar(5min) skips _evaluate if ohlcv_close is not set (startup guard)."""
     strat = _make_wired_strategy()
+    # ohlcv_close NOT set in registry
 
-    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
-    spec_4h = BarSpecification(4, BarAggregation.HOUR, PriceType.LAST)
-    strat._bar_type_4h = BarType(instrument_id, spec_4h)
+    evaluate_calls = []
+    strat._evaluate = lambda now_ms: evaluate_calls.append(now_ms)
 
-    context_updates = []
-    strat._update_context = lambda now_ms: context_updates.append(now_ms)
+    bar_ns = 1_700_000_300_000_000_000
+    strat.on_bar(_make_5m_bar(bar_ns))
 
-    # Build a 5m bar (NOT 4H)
-    spec_5m = BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST)
-    bar_type_5m = BarType(instrument_id, spec_5m)
-    bar = Bar(
-        bar_type=bar_type_5m,
-        open=Price.from_str("50000.0"),
-        high=Price.from_str("51000.0"),
-        low=Price.from_str("49000.0"),
-        close=Price.from_str("50500.0"),
-        volume=Quantity.from_str("100.0"),
-        ts_event=1_700_000_000_000_000_000,
-        ts_init=1_700_000_000_000_000_000,
+    assert len(evaluate_calls) == 0, (
+        "on_bar(5min) must not call _evaluate when ohlcv_close is absent"
     )
-
-    strat.on_bar(bar)
-
-    assert len(context_updates) == 0, "5m bar must NOT trigger context refresh"
 
 
 # ── Trade tick helper ─────────────────────────────────────────────────────────

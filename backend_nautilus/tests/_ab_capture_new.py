@@ -201,6 +201,7 @@ def main() -> None:
     from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
     from backend_nautilus.signals.yaml_signal_strategy import (
         YAMLSignalStrategy, YAMLSignalStrategyConfig, _EVAL_THROTTLE_MS,
+        _5M_STEP, _5M_AGG,
     )
 
     # ── Actor imports ─────────────────────────────────────────────────────────
@@ -449,11 +450,27 @@ def main() -> None:
     strat._strategies = load_strategies(STRAT_DIR)
     print(f"[NEW] Strategies loaded: {len(strat._strategies)} total", flush=True)
 
-    # ── All actors list for on_bar routing ────────────────────────────────────
-    # Actors that implement meaningful on_bar (bar close logic)
+    # Wire bar_type_5m so on_bar routing works in the harness.
+    from nautilus_trader.model.data import BarType as _BarType, BarSpecification as _BarSpec
+    from nautilus_trader.model.enums import BarAggregation as _BarAgg, PriceType as _PriceType
+    strat._bar_type_5m = _BarType(
+        INSTRUMENT_ID,
+        _BarSpec(_5M_STEP, _5M_AGG, _PriceType.LAST),
+    )
+    # Wire bar_type_4h (ensure consistency with strategy routing)
+    from backend_nautilus.signals.yaml_signal_strategy import _4H_STEP, _4H_AGG
+    strat._bar_type_4h = _BarType(
+        INSTRUMENT_ID,
+        _BarSpec(_4H_STEP, _4H_AGG, _PriceType.LAST),
+    )
+
+    # ── All actors/objects list for on_bar routing ─────────────────────────────
+    # Order matters: indicator Actors FIRST, strategy LAST.
+    # This mirrors real Nautilus registration order: Actors process on_bar before
+    # the strategy, so when strategy.on_bar(5min) fires the registry is fully updated.
     actors_with_bar = [
         vwap_actor,         # 1D bar close
-        ohlcv_actor,        # all TFs
+        ohlcv_actor,        # all TFs (publishes ohlcv_close — must fire before strategy)
         bar_stats_actor,    # all TFs (bar_stats_4h_history critical for market mode)
         gen_accum_actor,    # all TFs (volume/trade)
         cvd_actor,          # all TFs (cvd_divergence_4h for market mode)
@@ -466,9 +483,10 @@ def main() -> None:
         level_rej_actor,    # all TFs
         oi_signals_actor,   # all TFs
         footprint_actor,    # all TFs
-        vol_profile_actor,  # no explicit on_bar, but VolumeProfileActor handles boundary internally
-        vwap_mp_actor,      # no on_bar (VwapMultiperiodActor may not need bar events)
+        vol_profile_actor,  # no explicit on_bar, handles boundary internally
+        vwap_mp_actor,      # no on_bar (VwapMultiperiodActor handles boundary internally)
         price_levels_actor, # 5m/15m/1h bar events
+        strat,              # LAST: evaluates after all Actors updated the registry
     ]
 
     # ── Load aggTrades parquet ────────────────────────────────────────────────
@@ -518,12 +536,17 @@ def main() -> None:
             boundary.initialize(ts_ms)
             initialized = True
 
-        # ── Check boundary BEFORE feeding actors (matches master: bar close before new tick) ──
+        # ── Check boundary BEFORE feeding actors ─────────────────────────────
+        # Matches master's per-segment model: bar close is processed before the
+        # first tick of the next segment. boundary.emit_bars sends on_bar() to
+        # all objects in actors_with_bar (indicator Actors + strategy, in order).
+        # Strategy.on_bar(5min) fires AFTER all Actor.on_bar() calls → registry
+        # state is fully updated before _evaluate runs.
         closed_tfs = boundary.feed(ts_ms)
         if closed_tfs:
             boundary.emit_bars(closed_tfs, ts_ms)
 
-        # ── Feed all 18 indicator actors ─────────────────────────────────────
+        # ── Feed all 18 indicator actors with current tick ────────────────────
         # 1. VWAPActor
         vwap_actor.on_trade_tick(tick)
 
@@ -578,30 +601,8 @@ def main() -> None:
         # 18. FootprintActor
         footprint_actor.on_trade_tick(tick)
 
-        # ── YAMLSignalStrategy evaluation ────────────────────────────────────
-        now_ms = float(ts_ms)
-        strat._maybe_daily_reset(now_ms)
-
-        # Startup gate (FR-SS-GATE): skip evaluation until ohlcv_close is set.
-        if not strat._ohlcv_close_seen:
-            ohlcv_close_val = registry.get("ohlcv_close")
-            if ohlcv_close_val and isinstance(ohlcv_close_val, (int, float)) and ohlcv_close_val > 0:
-                strat._ohlcv_close_seen = True
-            else:
-                continue  # still waiting for first bar close
-
-        # Grid-based evaluation (FR-SS-CADENCE): once per 5-min UTC grid slot.
-        # Evaluate at slot boundary (matches master's ts_last ≈ slot end).
-        from backend_nautilus.signals.yaml_signal_strategy import _SEGMENT_MS
-        current_slot = ts_ms // _SEGMENT_MS
-        if current_slot <= strat._last_eval_slot:
-            continue  # same slot
-
-        # Slot crossed: evaluate at boundary (end of completed slot)
-        eval_ms = float(current_slot * _SEGMENT_MS)
-        strat._last_eval_slot = current_slot
-        strat._last_eval_ms = eval_ms
-        strat._evaluate(eval_ms)
+        # 19. YAMLSignalStrategy — daily reset only (evaluation is in on_bar(5min))
+        strat.on_trade_tick(tick)
 
         # ── Progress reporting ────────────────────────────────────────────────
         if i % 500_000 == 0 and i > 0:
