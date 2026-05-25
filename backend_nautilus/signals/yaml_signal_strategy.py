@@ -47,8 +47,18 @@ from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.yaml_signal_strategy")
 
-# Throttle for _evaluate calls: 5s sim-time (matches master SignalEngine cadence).
-_EVAL_THROTTLE_MS: float = 5_000.0
+# Throttle for _evaluate calls.
+# Master (BacktestReplay._replay_precise) processes trades in 5-min segments
+# (BASE_MS = 300_000 ms) and calls signal_engine.evaluate() once at ts_last of
+# each segment. With indicator_update_interval=5s, every segment end triggers
+# evaluate (300s >> 5s), making the EFFECTIVE cadence one eval per 5-min segment.
+# Using 5s here would make the NEW evaluate 60x more often than master, catching
+# transient tap states (vwap_session_tap, 180s cooldown) that master never sees.
+# FR-SS-CADENCE: evaluation cadence matches master's segment-boundary cadence.
+# We use grid-based evaluation (evaluate once per 5-min UTC grid slot) to align
+# eval timestamps with master's segment boundaries as closely as possible.
+_EVAL_THROTTLE_MS: float = 5_000.0  # kept for compatibility; grid logic below overrides
+_SEGMENT_MS: int = 300_000  # 5-minute grid slot, matching master BASE_MS
 
 # 4H bar step
 _4H_STEP = 4
@@ -94,6 +104,26 @@ class YAMLSignalStrategy(Strategy):
         self._daily_count: Dict[str, int] = {}
         self._last_eval_ms: float = 0.0
         self._last_day: int = -1  # UTC day index for daily reset
+
+        # Startup gate: block evaluation until ohlcv_close is available.
+        # In master's precise replay, signal_engine.evaluate() is called only at
+        # the END of each 5-min segment AFTER all trades in that segment have been
+        # processed (including on_period_close_sync which sets ohlcv_close).
+        # Result: master never evaluates until the FIRST 5-min bar closes (~t+300s),
+        # which means intra-session conditions like vwap_session_tap that fire at t=0
+        # and expire within 180s are NEVER seen by master's evaluate().
+        # This gate replicates that invariant: no evaluation until ohlcv_close != None.
+        # (FR-SS-GATE: Startup gate — replicate master segment-boundary evaluation cadence)
+        self._ohlcv_close_seen: bool = False
+
+        # Grid-based evaluation: evaluate once per 5-min UTC grid slot (matching
+        # master's segment-boundary cadence). Tracks the last segment slot evaluated.
+        # slot = ts_ms // _SEGMENT_MS. Evaluate when slot changes.
+        # We use the slot BOUNDARY (slot * _SEGMENT_MS) as the eval timestamp to
+        # match master's ts_last (end of segment ≈ slot_end - epsilon).
+        # (FR-SS-CADENCE)
+        self._last_eval_slot: int = -1
+        self._prev_tick_ms: float = 0.0  # last tick timestamp before current tick
 
         # Context state
         self._context: ContextState = ContextState()
@@ -163,12 +193,42 @@ class YAMLSignalStrategy(Strategy):
         # Daily reset check (FR-SS-4)
         self._maybe_daily_reset(now_ms)
 
-        # 5s throttle (FR-SS-1)
-        if (now_ms - self._last_eval_ms) < _EVAL_THROTTLE_MS:
-            return
+        # Startup gate (FR-SS-GATE): block evaluation until ohlcv_close is set.
+        # Replicates master's segment-boundary cadence — master only evaluates after
+        # processing a complete 5-min segment (which triggers on_period_close_sync
+        # and sets ohlcv_close). Without this gate the new system evaluates at t+0.1s
+        # and catches transient conditions (like vwap_session_tap firing at session
+        # start before VWAP accumulates) that master never sees.
+        if not self._ohlcv_close_seen:
+            ohlcv_close = self._config.registry.get("ohlcv_close")
+            if ohlcv_close is not None and isinstance(ohlcv_close, (int, float)) and ohlcv_close > 0:
+                self._ohlcv_close_seen = True
+                logger.debug(
+                    "Startup gate cleared at t=%d ms (ohlcv_close=%.2f)", now_ms, ohlcv_close
+                )
+            else:
+                return  # still waiting for first bar close
 
-        self._last_eval_ms = now_ms
-        self._evaluate(now_ms)
+        # Grid-based evaluation (FR-SS-CADENCE): evaluate once per 5-min UTC grid slot.
+        # Matches master's segment-boundary cadence — master processes trades in
+        # BASE_MS=300_000ms segments and calls evaluate once at each segment's ts_last.
+        # When a slot boundary crosses (current_slot > last_slot), we evaluate at the
+        # SLOT BOUNDARY timestamp (slot_start * _SEGMENT_MS) rather than the current
+        # tick — this matches master which evaluates at ts_last of the COMPLETED slot
+        # (very close to slot_end / next slot_start). This prevents evaluating with
+        # trades that crossed the boundary (which master never includes in that eval).
+        now_ms_int: int = int(now_ms)
+        current_slot: int = now_ms_int // _SEGMENT_MS
+        if current_slot <= self._last_eval_slot:
+            self._prev_tick_ms = now_ms
+            return  # same slot, skip
+
+        # Slot crossed: evaluate at the boundary (end of the completed slot)
+        eval_ms = float(current_slot * _SEGMENT_MS)  # exact slot start = prev slot end
+        self._last_eval_slot = current_slot
+        self._last_eval_ms = eval_ms
+        self._evaluate(eval_ms)
+        self._prev_tick_ms = now_ms
 
     def on_bar(self, bar: Bar) -> None:
         """Refresh context on 4H bar close (FR-SS-2)."""
