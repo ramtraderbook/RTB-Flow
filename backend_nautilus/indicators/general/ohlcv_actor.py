@@ -74,6 +74,8 @@ class OHLCVActor(BaseAccumulatorActor):
             enable_daily_reset=False,
         )
         self._ohlcv_calc = OHLCVCalculator()
+        # Track history length per TF to detect bar closes inside on_trade_tick
+        self._history_len: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -106,6 +108,23 @@ class OHLCVActor(BaseAccumulatorActor):
         for tf, indicators in result.items():
             for key, value in indicators.items():
                 self._registry.set(key, value)
+
+        # Detect bar closes: if history grew, a bar was closed by this tick.
+        # Publish ohlcv_close from the just-closed bar (FIDELITY: master sets
+        # ohlcv_close in on_period_close_sync when a period closes; in the Nautilus
+        # harness on_bar fires BEFORE on_trade_tick so we must publish here instead).
+        for tf in TIMEFRAMES:
+            hist = self._ohlcv_calc._history.get(tf)
+            if hist is None:
+                continue
+            new_len = len(hist)
+            if new_len > self._history_len[tf]:
+                # A new bar was just closed — publish its close as ohlcv_close
+                closed_bar = hist[-1]
+                close_val = closed_bar.get("close")
+                if close_val is not None and close_val > 0:
+                    self._registry.set("ohlcv_close", close_val)
+                self._history_len[tf] = new_len
 
     # ------------------------------------------------------------------
     # Bar handler — detect bar close, publish snapshot
