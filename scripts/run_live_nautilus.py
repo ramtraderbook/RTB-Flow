@@ -211,6 +211,200 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
         logging.getLogger(__name__).warning("Could not save state to %s: %s", state_file, exc)
 
 
+# ── Publisher thread (live snapshot for FastAPI/frontend) ─────────────────────
+
+class _PublisherThread(threading.Thread):
+    """Background daemon that writes live_state_snapshot.json every 500ms.
+
+    Reads from strategy + registry (read-only). Atomic write via tmp-file rename
+    so FastAPI never reads a partial file. Maintains its own equity_history buffer
+    (TradeSimulator has no persistent equity curve).
+    """
+
+    _SNAPSHOT_FILE_TMP = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json.tmp")
+    _SNAPSHOT_FILE = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
+    _MAX_EQUITY_POINTS = 500
+    _MAX_RECENT_TRADES = 10
+    _INTERVAL_S = 0.5
+
+    # Keys published to the indicators section of the snapshot.
+    _INDICATOR_KEYS = [
+        "ohlcv_close", "ohlcv_open", "ohlcv_high", "ohlcv_low",
+        "vwap_session", "vwap_session_tap",
+        "cvd_5m", "cvd_15m", "cvd_4h",
+        "delta_net_5m", "delta_net_15m",
+        "rsi_5m", "rsi_4h",
+        "atr_5m", "atr_4h",
+        "vah_4h", "val_4h", "vpoc_4h",
+        "footprint_vpoc_4h",
+        "oi_current", "oi_trend_4h",
+        "vwap_weekly",
+        "trapped_longs_active_4h", "trapped_shorts_active_4h",
+    ]
+
+    def __init__(
+        self,
+        strategy: Any,
+        registry: Any,
+        args: argparse.Namespace,
+        start_ts: float,
+        initial_capital: float,
+    ) -> None:
+        super().__init__(daemon=True, name="LivePublisher")
+        self._strategy = strategy
+        self._registry = registry
+        self._args = args
+        self._start_ts = start_ts
+        self._initial_capital = initial_capital
+        self._stop_event = threading.Event()
+        self._log = logging.getLogger("live.publisher")
+        self._equity_history: list[list] = []  # [[ts_ms, capital], ...]
+
+    def _build_snapshot(self) -> dict:
+        """Build the live state snapshot dict from current strategy/registry state."""
+        now_ms = int(time.time() * 1000)
+        uptime_s = int(time.time() - self._start_ts)
+
+        try:
+            sim = self._strategy._sim
+            capital = float(sim.capital) if sim else self._initial_capital
+            trade_history = list(sim.trade_history) if sim else []
+        except Exception:
+            capital = self._initial_capital
+            trade_history = []
+
+        # Maintain equity history buffer
+        self._equity_history.append([now_ms, round(capital, 4)])
+        if len(self._equity_history) > self._MAX_EQUITY_POINTS:
+            self._equity_history = self._equity_history[-self._MAX_EQUITY_POINTS:]
+
+        pnl_total = round(capital - self._initial_capital, 4)
+        pnl_pct = round((pnl_total / self._initial_capital) * 100, 4) if self._initial_capital else 0.0
+
+        # Position
+        position_data = None
+        try:
+            pos = getattr(self._strategy, "_current_position", None)
+            if pos is not None:
+                side = str(getattr(pos, "side", "LONG"))
+                entry_price = float(getattr(pos, "entry_price", 0.0))
+                size_usdt = float(getattr(pos, "size_usdt", 0.0))
+                entry_time_ms = float(getattr(pos, "entry_time_ms", 0.0))
+                # Estimate unrealized PnL
+                try:
+                    price_now = float(self._registry.get("ohlcv_close") or 0.0)
+                    if price_now and entry_price:
+                        direction = 1.0 if side.upper() == "LONG" else -1.0
+                        qty = size_usdt / entry_price
+                        unrealized_pnl = round(qty * (price_now - entry_price) * direction, 4)
+                    else:
+                        unrealized_pnl = 0.0
+                except Exception:
+                    unrealized_pnl = 0.0
+                position_data = {
+                    "side": side,
+                    "entry_price": entry_price,
+                    "size_usdt": size_usdt,
+                    "entry_time_ms": entry_time_ms,
+                    "unrealized_pnl": unrealized_pnl,
+                }
+        except Exception:
+            position_data = None
+
+        # Recent trades (last N)
+        recent_trades = []
+        try:
+            for t in trade_history[-self._MAX_RECENT_TRADES:]:
+                recent_trades.append({
+                    "side": str(getattr(t, "side", "")),
+                    "entry_price": float(getattr(t, "entry_price", 0.0)),
+                    "exit_price": float(getattr(t, "exit_price", 0.0)),
+                    "size_usdt": float(getattr(t, "size_usdt", 0.0)),
+                    "pnl_usdt": float(getattr(t, "pnl_usdt", 0.0)),
+                    "pnl_pct": float(getattr(t, "pnl_pct", 0.0)),
+                    "entry_time_ms": float(getattr(t, "entry_time_ms", 0.0)),
+                    "exit_time_ms": float(getattr(t, "exit_time_ms", 0.0)),
+                    "exit_reason": str(getattr(t, "exit_reason", "")),
+                })
+        except Exception:
+            recent_trades = []
+
+        # Indicators — read specific keys (thread-safe individual dict reads)
+        indicators: dict = {}
+        try:
+            for key in self._INDICATOR_KEYS:
+                val = self._registry.get(key)
+                if val is not None:
+                    try:
+                        indicators[key] = float(val) if isinstance(val, (int, float)) else str(val)
+                    except Exception:
+                        indicators[key] = None
+        except Exception:
+            indicators = {}
+
+        # Last signal
+        last_signal = None
+        try:
+            sigs = self._strategy.signals
+            if sigs:
+                s = sigs[-1]
+                last_signal = {
+                    "type": str(getattr(s, "type", getattr(s, "signal_type", ""))),
+                    "strategy": str(getattr(s, "strategy_name", "")),
+                    "ts": float(getattr(s, "timestamp", 0.0)),
+                    "price": float(getattr(s, "price", 0.0)),
+                }
+        except Exception:
+            last_signal = None
+
+        return {
+            "status": "running",
+            "strategy": self._args.strategy,
+            "symbol": "BTCUSDT-PERP",
+            "mode": "testnet" if self._args.testnet else "mainnet",
+            "capital": round(capital, 4),
+            "initial_capital": round(self._initial_capital, 4),
+            "pnl_total": pnl_total,
+            "pnl_pct": pnl_pct,
+            "position": position_data,
+            "equity_history": [list(p) for p in self._equity_history],
+            "recent_trades": recent_trades,
+            "indicators": indicators,
+            "signals_today": len(trade_history),
+            "last_signal": last_signal,
+            "heartbeat_ts": now_ms,
+            "uptime_s": uptime_s,
+        }
+
+    def run(self) -> None:
+        os.makedirs(os.path.dirname(self._SNAPSHOT_FILE), exist_ok=True)
+        while not self._stop_event.wait(self._INTERVAL_S):
+            try:
+                snapshot = self._build_snapshot()
+                payload = json.dumps(snapshot, default=str)
+                with open(self._SNAPSHOT_FILE_TMP, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(self._SNAPSHOT_FILE_TMP, self._SNAPSHOT_FILE)
+            except Exception as exc:
+                self._log.debug("Publisher error: %s", exc)
+
+    def stop(self) -> None:
+        """Signal stop and write offline status."""
+        self._stop_event.set()
+        try:
+            offline = json.dumps({
+                "status": "offline",
+                "strategy": self._args.strategy,
+                "heartbeat_ts": int(time.time() * 1000),
+                "uptime_s": int(time.time() - self._start_ts),
+            })
+            with open(self._SNAPSHOT_FILE_TMP, "w", encoding="utf-8") as f:
+                f.write(offline)
+            os.replace(self._SNAPSHOT_FILE_TMP, self._SNAPSHOT_FILE)
+        except Exception:
+            pass
+
+
 # ── Heartbeat thread ───────────────────────────────────────────────────────────
 
 class _HeartbeatThread(threading.Thread):
@@ -443,6 +637,11 @@ def main() -> None:
         heartbeat = _HeartbeatThread(strategy_inst, registry, args.heartbeat)
         heartbeat.start()
 
+    # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
+    _start_ts = time.time()
+    publisher = _PublisherThread(strategy_inst, registry, args, _start_ts, initial_capital)
+    publisher.start()
+
     # ── Signal handler for graceful shutdown ───────────────────────────────────
     _shutdown_requested = threading.Event()
 
@@ -471,6 +670,7 @@ def main() -> None:
         # ── Graceful shutdown ──────────────────────────────────────────────────
         if heartbeat is not None:
             heartbeat.stop()
+        publisher.stop()
 
         # Save paper state
         try:

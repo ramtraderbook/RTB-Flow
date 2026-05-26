@@ -50,6 +50,15 @@ except ImportError:
     _NAUTILUS_API_AVAILABLE = False
     nautilus_backtest_router = None
 
+# Nautilus live monitor API — REST + WebSocket for frontend live panel (Fase 6.1b).
+# Optional: if backend_nautilus is unavailable, FastAPI starts without live routes.
+try:
+    from backend_nautilus.api.live_routes import router as nautilus_live_router
+    _NAUTILUS_LIVE_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_LIVE_AVAILABLE = False
+    nautilus_live_router = None
+
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1507,6 +1516,8 @@ app.include_router(generator_router)
 app.include_router(cache_router)
 if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
     app.include_router(nautilus_backtest_router)
+if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
+    app.include_router(nautilus_live_router)
 
 
 if __name__ == "__main__":
