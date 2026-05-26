@@ -1,10 +1,11 @@
 # Migración a NautilusTrader — Documento Maestro
 
 **Proyecto:** RTB-Flow v1.0 (RamTraderBook Flow)
-**Branch:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
+**Branch original:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
-**Última actualización:** 2026-05-20
-**Estado:** Fase 2 tick-based COMPLETA (19 indicadores portados); restan solo forward-only (Funding/NetPositions/liquidations). Próximo: Fase 3.
+**Última actualización:** 2026-05-26
+**Estado:** **SOFT CUT-OVER COMPLETADO** — `backend_nautilus/` en master. CLI Nautilus usable.
+Próximo: Fase 4 (frontend adapter) diferida; Fase 5 (Módulo 3.2 depth).
 
 ---
 
@@ -99,23 +100,29 @@ Adapter para Spot, USD-M Futures (perps), Coin-M. WS futures 0ms para depth. Rec
 
 ---
 
-## 6. Estrategia git (INVIOLABLE)
+## 6. Estado del cut-over (actualizado 2026-05-26)
 
-- **NO repo nuevo.** Branch larga `migrate/nautilus` + git worktree separado en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`.
-- **Master sigue corriendo** el supervisor 24/7 (recolecta depth + AI module) sin interferencia, en paralelo, en su propio worktree.
-- Commits de migración van SOLO a `migrate/nautilus`, nunca directo a master.
-- `data/`, `results/`, `logs/` son gitignored y compartidos vía path absoluto entre ambos worktrees.
+### Soft cut-over completado
 
-### Regla de cut-over (CRÍTICA)
-El merge de `migrate/nautilus` a master SOLO sucede cuando:
-1. Fase 4 esté completa (frontend reconectado vía adapter), Y
-2. Se corra un backtest A/B sobre los mismos datos en ambos sistemas, Y
-3. La paridad numérica sea OK.
+El merge de `migrate/nautilus` a master se realizó con `backend_nautilus/` coexistiendo
+junto a `backend/`. Ambos módulos están en master. El viejo backtester (`backend/`) sigue
+funcionando; el nuevo (`backend_nautilus/`) está disponible vía CLI separado.
 
-Si la paridad falla → master queda intacto, se sigue trabajando el branch. **Master NUNCA se rompe durante la migración.**
+**No se hizo el swap final (renombrar `backend_nautilus/` → `backend/`)** porque:
+1. Fase 4 (frontend adapter vía PublisherActor + FastAPI) está diferida.
+2. El supervisor 24/7 y el AI Module dependen de `backend/` — un swap requiere
+   prueba en paper trading antes de hacerlo en producción.
 
-### Disciplina de código nuevo
-Todo el código Nautilus vive en `backend_nautilus/` (paralelo a `backend/`). En el cut-over, el swap es trivial (renombrar). En toda la cadena se verifica `git diff master -- backend/` vacío.
+### Decisión: Fase 4 diferida
+
+El usuario decidió mantener el estado "dos motores coexistiendo" como estado operativo
+estable. Fase 4 se retoma cuando sea necesario reconectar el frontend al motor nuevo.
+
+### Estrategia git (INVIOLABLE)
+- `backend/` — motor viejo, NO modificar (congelado como referencia A/B).
+- `backend_nautilus/` — motor nuevo, se extiende con nuevas fases.
+- Nuevos archivos bajo `scripts/`, `docs/`, `backend_nautilus/` — sí se agregan a master.
+- `data/`, `results/`, `logs/` — gitignored y compartidos entre worktrees.
 
 ---
 
@@ -125,17 +132,51 @@ Todo el código Nautilus vive en `backend_nautilus/` (paralelo a `backend/`). En
 |------|-------------|--------|
 | Fase 0 | PoC instalación Nautilus + carga de parquets existentes | ✅ |
 | Fase 1 | Indicador piloto (CVD) con A/B paridad | ✅ |
-| Fase 2 | Portar Módulos 3.0 + 3.1 (~21 indicadores) en lotes | ✅ Tick-based (19); forward-only pendiente |
-| Fase 3 | Reescribir intérprete YAML como Nautilus Strategy | 🔄 3a (señales) ✅ + 3b (trades) ✅ paridad probada; falta 3c (matching real = mejora) |
-| Fase 4 | Adapter frontend (PublisherActor + FastAPI) | ⏳ |
-| CUT-OVER | Backtest A/B paridad viejo vs nuevo → merge a master | ⏳ |
+| Fase 2 | Portar Módulos 3.0 + 3.1 (~21 indicadores) en lotes | ✅ Tick-based (19); forward-only diferido |
+| Fase 3a | Reescribir intérprete YAML como Nautilus Strategy — señales | ✅ 0% mismatch |
+| Fase 3b | Trades + exits (position gate + ExitManager) | ✅ per-strategy probado |
+| Fase 3c | Matching engine real (LOB, partial fills, latency) | ⏳ Mejora diferida |
+| **CLI Nautilus** | `scripts/run_backtest_nautilus.py` — single-strategy precise | ✅ Construido |
+| SOFT CUT-OVER | `backend_nautilus/` mergeado a master — dos motores coexisten | ✅ |
+| Fase 4 | Adapter frontend (PublisherActor + FastAPI) | ⏳ Diferida |
 | Fase 5 | Portar Módulo 3.2 (Depth) + BookTracker | ⏳ |
 | Fase 6 | Paper trading + Live con Nautilus | ⏳ |
 | Módulo 3.3 | Indicadores técnicos nativos de Nautilus | ⏳ |
 
-**Estimación total:** ~3 meses de trabajo enfocado.
+### Cómo usar el backtester Nautilus ahora
 
-### Metodología
+Para un backtest preciso de una estrategia concreta, usar el CLI:
+
+```bash
+# Desde el root del proyecto, con el venv correcto
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity \
+    --from 2026-03-10 --to 2026-03-10
+
+# Con detalles
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy momentum_long \
+    --from 2026-02-01 --to 2026-03-31 \
+    --capital 1000 --leverage 5 --verbose
+```
+
+Ver referencia completa: [`docs/NAUTILUS_BACKTESTER_USAGE.md`](NAUTILUS_BACKTESTER_USAGE.md)
+
+### Limitaciones actuales
+
+1. **Solo modo `precise`** — aggTrades tick-by-tick. fast (klines) y full (depth) no soportados.
+2. **Single-strategy** — no hay `--strategy all`. Multi-strategy concurrent es deuda técnica
+   (divergencia en arranque de sesión documentada; el caso de uso real es per-strategy isolated).
+3. **Slippage fijo** — como el viejo backtester. Matching engine real (Fase 3c) diferido.
+4. **Sin indicator cache** — el viejo backtester tiene `build_cache_incremental.py` para
+   evaluar miles de strategies. El Nautilus engine no lo tiene aún. Para batch evaluation
+   masiva, usar el viejo.
+5. **Fase 4 diferida** — el frontend sigue conectado a `backend/` (viejo motor). El supervisor
+   y el AI module no usan `backend_nautilus/`.
+
+### Metodología SDD
 Cada lote/fase corre un ciclo SDD completo (explore → propose → spec → design → tasks → apply → verify → archive) con sub-agentes especializados. El orquestador (Opus) coordina; sub-agentes (Sonnet/Haiku) ejecutan. Artefactos en `openspec/` + engram (modo hybrid).
 
 ---
@@ -150,36 +191,54 @@ Estableció el patrón: copiar Calculator verbatim → envolver en un Nautilus `
 
 ### Fase 2 — Lotes (en curso)
 
-**15 indicadores portados** con paridad byte-exact y master intacto:
+**19 indicadores portados** con paridad byte-exact:
 
 | Lote | Indicadores | Estado |
 |------|-------------|--------|
+| Fase 1 | CVD | ✅ |
 | Lote 1 | Delta, Aggressive, VolumeAnalyzer, TradeActivity | ✅ |
 | Lote 2 | OHLCV, BarStats, OpenInterest (+ helper OILookup) | ✅ |
 | Lote 3 | Imbalance, Absorption, Trapped, Sweep | ✅ |
 | Lote 4a | VWAP, PriceLevels, Footprint (+ helper aggregate_klines_1d) | ✅ |
 | Lote 4b | VolumeProfile, VwapMultiperiod (+ helper aggregate_klines genérico) | ✅ |
 | Lote 5 | LevelRejection (cross-read), OISignals | ✅ |
-| (Fase 1) | CVD | ✅ |
 
-Total con CVD: **19 indicadores**, suite completa (~131 tests) en verde. Fase 2 tick-based completa.
+Total: **19 indicadores**, suite ~131 tests en verde. Fase 2 tick-based completa.
 
-**Forward-only pendientes** (sin data histórica con overlap para parity): Funding, NetPositions, liquidations. Requieren grabación live para acumular data antes de portar con paridad.
+**Forward-only diferidos:** Funding, NetPositions, liquidations (sin data histórica con overlap).
+
+### Fase 3 — completa
+
+| Sub-fase | Estado |
+|---|---|
+| Fase 3a — YAMLSignalStrategy (señales solamente) | ✅ 0% mismatch vs master |
+| Fase 3b — TradeSimulator + ExitManager + position gate | ✅ per-strategy probado |
+| Fase 3c — matching engine real (LOB, latency, partial fills) | ⏳ mejora diferida |
+
+### CLI Nautilus — construido
+
+- `scripts/run_backtest_nautilus.py` — single-strategy, modo precise.
+- `backend_nautilus/backtest/engine_runner.py` — wireup compartido (CLI + harnesses A/B).
+- `backend_nautilus/tests/test_run_backtest_nautilus.py` — smoke + end-to-end tests.
+- `docs/NAUTILUS_BACKTESTER_USAGE.md` — referencia de uso completa.
+
+**Forward-only diferidos:** Funding, NetPositions, liquidations (sin data histórica con overlap).
 
 ---
 
 ## 9. Pendiente
 
-### Fase 2 — solo forward-only restante
-- **Forward recording**: Funding, NetPositions, liquidations (ver sección 10). Sin data histórica con overlap para parity. NO bloquean Fase 3.
+### Siguiente prioridad
+- **Usar el CLI** para hunting de edge — `scripts/run_backtest_nautilus.py`.
+- **Fase 4** (frontend adapter) — cuando se decida reconectar el frontend al motor nuevo.
+- **Fase 5** (Módulo 3.2 depth) — cuando se necesite depth en backtests.
+- **Fase 6** (paper + live) — requiere Fases 4+5 completadas.
+- **Fase 3c** (matching engine real) — mejora incremental, puede ir en cualquier momento.
 
-### Fases siguientes
-- Fase 3: intérprete YAML (convergence + market_mode + exit_manager) como Nautilus Strategy.
-- Fase 4: adapter frontend.
-- CUT-OVER: A/B paridad → merge.
-- Fase 5: Módulo 3.2 (Depth) + BookTracker.
-- Fase 6: paper + live.
-- Módulo 3.3: indicadores técnicos nativos.
+### Deuda técnica
+- **Multi-strategy concurrent** — divergencia en arranque de sesión documentada. Revisitar si se necesita portfolio simulation.
+- **Indicator cache para Nautilus** — el viejo tiene `build_cache_incremental.py`. El nuevo no. Necesario para batch evaluation a escala.
+- **Forward-only indicators** — Funding, NetPositions, liquidations.
 
 ---
 
@@ -223,8 +282,25 @@ Ambos diferidos a grabación forward.
 
 ---
 
-## Apéndice — Indicadores portados (15)
+## Apéndice — Indicadores portados (19)
 
-CVD · Delta · Aggressive · VolumeAnalyzer · TradeActivity · OHLCV · BarStats · OpenInterest · Imbalance · Absorption · Trapped · Sweep · VWAP · PriceLevels · Footprint
+CVD · Delta · Aggressive · VolumeAnalyzer · TradeActivity · OHLCV · BarStats · OpenInterest ·
+Imbalance · Absorption · Trapped · Sweep · VWAP · PriceLevels · Footprint · VolumeProfile ·
+VwapMultiperiod · LevelRejection · OISignals
 
-**Restantes (~6):** volume_profile · vwap_multiperiod · level_rejection · oi_signals · liquidations · (Funding/NetPositions forward)
+**Diferidos (forward-only):** Funding · NetPositions · liquidations
+
+## Apéndice — Archivos clave del motor Nautilus
+
+| Archivo | Descripción |
+|---|---|
+| `backend_nautilus/backtest/engine_runner.py` | Wireup compartido de 19 Actors + YAMLSignalStrategy |
+| `backend_nautilus/backtest/config.py` | BacktestConfig dataclass |
+| `backend_nautilus/backtest/metrics.py` | BacktestMetrics.calculate() |
+| `backend_nautilus/backtest/simulator.py` | TradeSimulator (positions, PnL, equity) |
+| `backend_nautilus/backtest/report.py` | ReportGenerator |
+| `backend_nautilus/signals/yaml_signal_strategy.py` | Strategy YAML interpreter con exits |
+| `backend_nautilus/tests/_ab_capture_new.py` | Harness A/B (referencia completa del wireup) |
+| `backend_nautilus/tests/test_trade_parity.py` | Parity test trades Fase 3b |
+| `scripts/run_backtest_nautilus.py` | **CLI — punto de entrada para el usuario** |
+| `docs/NAUTILUS_BACKTESTER_USAGE.md` | Referencia completa de uso del CLI |

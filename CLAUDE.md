@@ -324,10 +324,23 @@ cd frontend && npm install && npm run dev
 python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode fast
 python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode precise
 
-# Backtest
+# Backtest (motor viejo — todas las estrategias, modes fast/precise/full, indicator cache)
 python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
 python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-03-01 --mode fast
 python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2025-03-20 --mode full
+
+# Backtest Nautilus (motor nuevo — single-strategy, solo modo precise, máxima fidelity)
+# REQUIERE .venv-nautilus (nautilus_trader instalado)
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity \
+    --from 2026-03-10 --to 2026-03-10
+# Con más opciones
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy momentum_long --from 2026-03-01 --to 2026-03-31 \
+    --capital 1000 --leverage 5 --verbose
+# Ver referencia completa: docs/NAUTILUS_BACKTESTER_USAGE.md
 
 # Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
 # Build incremental — idempotente, solo construye días faltantes
