@@ -1,0 +1,157 @@
+"""BarStatsActor — NautilusTrader Actor that wraps BarStatsCalculator.
+
+Fase 2 Lote 2: ports BarStats from master to Nautilus Actor.
+
+Design:
+- BarStatsCalculator is the single source of truth (copied verbatim from master, 1 import edit).
+- BarStatsActor injects OI from OILookup before bar close (FIDELITY CRITICAL).
+- OI injection ordering: update_oi() BEFORE update_trade() at bar boundary
+  (replicates module.py:606-610 — update_oi FIRST, push_period_bar AFTER).
+- No warmup (pure tick + OILookup; kline seed not required).
+- No time.time() or datetime.now() (I-7).
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from nautilus_trader.core.data import Data as NautilusData
+from nautilus_trader.model.data import TradeTick, DataType
+from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend_nautilus.data.oi_lookup import OILookup
+from backend_nautilus.indicators.base_accumulator_actor import (
+    BaseAccumulatorActor,
+    TIMEFRAMES,
+    INSTRUMENT_ID_STR,
+)
+from backend_nautilus.indicators.general.bar_stats import BarStatsCalculator, _period_start_ms
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+logger = logging.getLogger(__name__)
+
+
+class BarStatsActor(BaseAccumulatorActor):
+    """Thin glue between NautilusTrader and BarStatsCalculator.
+
+    OI Injection Ordering (FIDELITY CRITICAL):
+    When a tick crosses a 5m (or longer) bar boundary, we must inject OI for the
+    NEW period BEFORE update_trade() — because update_trade() uses _last_oi to compute
+    oi_change for the CLOSING bar. This mirrors master module.py:606-610 where
+    update_oi() is called before push_period_bar().
+
+    Concretely: detect period boundary, call update_oi(OILookup.get(new_ps_ms)) for
+    the SMALLEST TF that crossed (which injects OI for all TFs simultaneously via
+    update_oi() setting _last_oi), then call update_trade().
+    """
+
+    def __init__(
+        self,
+        registry: RegistryAdapter,
+        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        strict_warmup: bool = False,
+        symbol: str = "btcusdt",
+    ) -> None:
+        super().__init__(
+            registry=registry,
+            data_dir=data_dir,
+            strict_warmup=strict_warmup,
+            tfs=list(TIMEFRAMES.keys()),
+            enable_daily_reset=False,
+        )
+        self._bar_stats_calc = BarStatsCalculator()
+        self._oi_lookup = OILookup(data_dir=self._data_dir, symbol=symbol)
+
+        # Track period_start_ms per TF to detect bar boundary before calling update_trade
+        self._last_ps_ms: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        self._setup_bar_types()
+        self._subscribe_all()
+        self._seed_all()
+
+    def _seed_all(self) -> None:
+        """No-op: BarStats is pure tick + OILookup, no kline warmup needed."""
+        for tf in self._tfs:
+            self._is_warmed_up[tf] = True
+
+    # ------------------------------------------------------------------
+    # Trade tick handler
+    # ------------------------------------------------------------------
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        ts_ms = tick.ts_event // 1_000_000
+
+        # Build trade dict
+        is_buyer_maker = (tick.aggressor_side == AggressorSide.SELLER)
+        trade = {
+            "timestamp": ts_ms,
+            "price": float(tick.price),
+            "quantity": float(tick.size),
+            "is_buyer_maker": is_buyer_maker,
+        }
+
+        # OI injection ordering (FIDELITY CRITICAL):
+        # Detect if any TF crosses a new bar boundary. If so, inject OI for the
+        # smallest-duration TF that crossed (all TFs share the same _last_oi
+        # in BarStatsCalculator, so one injection suffices — update_oi() sets
+        # _last_oi and marks _oi_updated for all TFs).
+        #
+        # We use the SMALLEST TF's new period_start_ms for OI injection because:
+        # - Smallest TF has the tightest bar alignment to the OI parquet timestamps
+        # - The 5m OI granularity matches the 5m bar exactly
+        # - For longer TFs, the same OI value is injected (correct per design)
+        smallest_crossing_ps_ms: int | None = None
+        for tf, duration in sorted(TIMEFRAMES.items(), key=lambda x: x[1]):
+            ps = _period_start_ms(ts_ms, duration)
+            if ps > self._last_ps_ms[tf]:
+                if smallest_crossing_ps_ms is None:
+                    smallest_crossing_ps_ms = ps
+                # Don't break — we want to track all TFs below
+
+        if smallest_crossing_ps_ms is not None:
+            # Inject OI before bar close (mirrors module.py:606-607)
+            oi_val = self._oi_lookup.get(smallest_crossing_ps_ms)
+            self._bar_stats_calc.update_oi(oi_val)
+
+        # Update last_ps_ms tracking BEFORE update_trade (so we don't double-inject)
+        for tf, duration in TIMEFRAMES.items():
+            ps = _period_start_ms(ts_ms, duration)
+            if ps > self._last_ps_ms[tf]:
+                self._last_ps_ms[tf] = ps
+
+        # Now call update_trade — uses _last_oi that was just updated (if any crossing)
+        result = self._bar_stats_calc.update_trade(trade)
+
+        # Publish all 45 keys to registry
+        for tf, indicators in result.items():
+            for key, value in indicators.items():
+                self._registry.set(key, value)
+
+        # Publish bar_stats_4h_history (FIDELITY: master publishes this per-trade in
+        # process_trade_sync:493 AND at bar close in on_period_close_sync:611).
+        self._registry.set(
+            "bar_stats_4h_history",
+            self._bar_stats_calc.get_history("4h"),
+        )
+
+    # ------------------------------------------------------------------
+    # Bar handler — not used for BarStats (pure tick-driven), but registered
+    # for compatibility with BaseAccumulatorActor's _subscribe_all()
+    # ------------------------------------------------------------------
+
+    def on_bar(self, bar) -> None:
+        pass  # BarStats is tick-driven; bar events not used
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def get_history(self, tf: str, bars: int = 24) -> list[dict]:
+        """Return closed bar history for the given timeframe."""
+        return self._bar_stats_calc.get_history(tf, bars)

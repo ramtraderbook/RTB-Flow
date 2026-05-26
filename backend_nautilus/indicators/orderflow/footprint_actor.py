@@ -1,0 +1,281 @@
+"""FootprintActor — NautilusTrader Actor for FootprintCalculator (NO wall-clock, fidelity critical).
+
+Wall-clock discipline:
+- FootprintCalculator uses sim-time from trade timestamps and bar timestamps only.
+- NakedVPOCTracker.check_price has datetime.now() fallback when now_ts_ms=None.
+  Actor always passes now_ts_ms=trade_ts_ms in add_trade call (add_trade → check_price).
+- NakedVPOCTracker.add_vpoc uses datetime.fromtimestamp with sim-time (from close_period).
+  Actor passes period_start from bar.ts_event → sim-time correct.
+
+Period lifecycle (I-B: open_period BEFORE add_trade):
+- on_start(): open_period for all 5 TFs at replay_start_ms-aligned boundaries.
+- on_trade_tick(): add_trade only (period already open).
+- on_bar(): close_period THEN open_period(next) for the bar's TF, then publish indicators.
+  All 5 TFs get close+open on their respective bar events.
+
+Klines seed (I-D, I-8):
+- seed_live_bar_from_klines(tf, klines_1m) called in on_start after open_period.
+- klines_1m: 1m bars within the ACTIVE period of each TF (period_start..replay_start_ms).
+- Key mapping: parquet has 'taker_buy_volume', footprint.py expects 'taker_buy_base_vol'.
+  Actor maps the key in seed dict.
+- Idempotent: if already seeded, no-op.
+
+Published keys (closed — 8 per TF × 5 TFs = 40 flat keys):
+- footprint_vpoc_{tf}, footprint_vah_{tf}, footprint_val_{tf}
+- footprint_profile_{tf}: list[dict] stored natively in RegistryAdapter
+- footprint_single_prints_{tf}
+- footprint_poc_delta_{tf}
+- footprint_high_vol_nodes_{tf}
+- footprint_low_vol_nodes_{tf}
+
+Subscriptions:
+- TradeTick: for add_trade
+- BarType 5m, 15m, 1h, 4h, 1D: for close_period + publish
+"""
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+
+import pandas as pd
+
+from nautilus_trader.common.actor import Actor
+from nautilus_trader.core.data import Data as NautilusData
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick, DataType
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator, TIMEFRAMES
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+logger = logging.getLogger(__name__)
+
+INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
+
+_ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
+
+_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
+    "5m":  (5,  BarAggregation.MINUTE),
+    "15m": (15, BarAggregation.MINUTE),
+    "1h":  (1,  BarAggregation.HOUR),
+    "4h":  (4,  BarAggregation.HOUR),
+    "1D":  (1,  BarAggregation.DAY),
+}
+
+
+def _make_bar_type_agg(instrument_id: InstrumentId, tf: str) -> BarType:
+    step, agg = _BAR_SPEC[tf]
+    spec = BarSpecification(step, agg, PriceType.LAST)
+    return BarType(instrument_id, spec)
+
+
+def _bar_type_to_tf(bar_type: BarType) -> str | None:
+    spec = bar_type.spec
+    for tf, (step, agg) in _BAR_SPEC.items():
+        if spec.step == step and spec.aggregation == agg:
+            return tf
+    return None
+
+
+def _period_start_ms(ts_ms: int, tf: str) -> int:
+    """UTC-aligned period start in ms for the given TF."""
+    duration_ms = TIMEFRAMES[tf] * 1000
+    return (ts_ms // duration_ms) * duration_ms
+
+
+# ---------------------------------------------------------------------------
+# FootprintSnapshot
+# ---------------------------------------------------------------------------
+
+class FootprintSnapshot(NautilusData):
+    """Snapshot of FootprintCalculator state at bar close."""
+
+    def __new__(
+        cls,
+        instrument_id: str,
+        ts_event: int,
+        ts_init: int,
+        indicators: dict,
+        tf: str,
+    ) -> "FootprintSnapshot":
+        instance = super().__new__(cls, ts_event=ts_event, ts_init=ts_init)
+        instance.instrument_id = instrument_id
+        instance.indicators = indicators
+        instance.tf = tf
+        return instance
+
+    def __repr__(self) -> str:
+        return f"FootprintSnapshot(tf={self.tf}, ts_event={self.ts_event})"
+
+
+# ---------------------------------------------------------------------------
+# FootprintActor
+# ---------------------------------------------------------------------------
+
+class FootprintActor(Actor):
+    """Thin glue between NautilusTrader and FootprintCalculator.
+
+    Period lifecycle (I-B):
+    1. on_start(): open_period for all TFs at replay_start_ms-aligned boundaries.
+    2. on_start(): seed_live_bar_from_klines for all TFs.
+    3. on_trade_tick(): add_trade (period always open).
+    4. on_bar(tf): close_period(tf) THEN open_period(tf, next_start).
+
+    Klines seed:
+    - Loads 1m klines from parquet for the active period of each TF.
+    - Maps 'taker_buy_volume' → 'taker_buy_base_vol' (footprint.py API).
+    - Only klines with open_time within [period_start_ms, replay_start_ms) are used.
+    """
+
+    def __init__(
+        self,
+        registry: RegistryAdapter,
+        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        replay_start_ms: int = 0,
+        symbol: str = "btcusdt",
+    ) -> None:
+        super().__init__()
+        self._registry = registry
+        self._data_dir = Path(data_dir)
+        self._replay_start_ms = replay_start_ms
+        self._symbol = symbol.lower()
+
+        self._calc = FootprintCalculator()
+        self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+        self._bar_types: dict[str, BarType] = {}
+
+    # ------------------------------------------------------------------
+    # Seed helpers
+    # ------------------------------------------------------------------
+
+    def _load_klines_1m_in_range(self, start_ms: int, end_ms: int) -> list[dict]:
+        """Load 1m klines with open_time in [start_ms, end_ms) from parquet files.
+
+        Maps 'taker_buy_volume' → 'taker_buy_base_vol' for FootprintCalculator.
+        """
+        klines_dir = self._data_dir / self._symbol / "klines_1m"
+        if not klines_dir.is_dir():
+            return []
+
+        frames = []
+        for fpath in sorted(klines_dir.glob("*.parquet")):
+            try:
+                df = pd.read_parquet(fpath)
+                df["open_time"] = df["open_time"].astype("int64")
+                # Quick filter: keep rows in [start_ms, end_ms)
+                mask = (df["open_time"] >= start_ms) & (df["open_time"] < end_ms)
+                subset = df[mask]
+                if not subset.empty:
+                    frames.append(subset)
+            except Exception:
+                continue
+
+        if not frames:
+            return []
+
+        combined = pd.concat(frames, ignore_index=True).sort_values("open_time")
+
+        result = []
+        for row in combined.itertuples(index=False):
+            result.append({
+                "low": float(row.low),
+                "high": float(row.high),
+                "volume": float(row.volume),
+                "taker_buy_base_vol": float(row.taker_buy_volume),  # key mapping
+            })
+        return result
+
+    def _open_all_periods(self, ts_ms: int) -> None:
+        """Open all 5 TF periods aligned to ts_ms."""
+        for tf in _ALL_TFS:
+            ps = _period_start_ms(ts_ms, tf)
+            self._calc.open_period(tf, ps)
+
+    def _seed_live_bars(self) -> None:
+        """Seed live bars from 1m klines within the active period of each TF (I-8, I-D)."""
+        if self._replay_start_ms <= 0:
+            return
+        ts_ms = self._replay_start_ms
+        for tf in _ALL_TFS:
+            period_start = _period_start_ms(ts_ms, tf)
+            if period_start >= ts_ms:
+                continue  # no 1m bars within period yet
+            klines_1m = self._load_klines_1m_in_range(period_start, ts_ms)
+            if klines_1m:
+                applied = self._calc.seed_live_bar_from_klines(tf, klines_1m)
+                logger.info("FootprintActor: seeded %d 1m klines into %s live bar", applied, tf)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_start(self) -> None:
+        for tf in _ALL_TFS:
+            self._bar_types[tf] = _make_bar_type_agg(self._instrument_id, tf)
+
+        # I-B: open_period BEFORE any add_trade
+        ts_ms = self._replay_start_ms if self._replay_start_ms > 0 else 0
+        self._open_all_periods(ts_ms)
+
+        # Seed live bars from 1m klines
+        self._seed_live_bars()
+
+        self.subscribe_trade_ticks(self._instrument_id)
+        for tf, bar_type in self._bar_types.items():
+            self.subscribe_bars(bar_type)
+
+    # ------------------------------------------------------------------
+    # Trade tick handler
+    # ------------------------------------------------------------------
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        sim_ts_ms = tick.ts_event // 1_000_000   # ns → ms
+
+        is_buyer_maker = (tick.aggressor_side == AggressorSide.SELLER)
+        trade_dict = {
+            "timestamp": sim_ts_ms,
+            "price": float(tick.price),
+            "quantity": float(tick.size),
+            "is_buyer_maker": is_buyer_maker,
+        }
+        self._calc.add_trade(trade_dict)
+
+    # ------------------------------------------------------------------
+    # Bar handler
+    # ------------------------------------------------------------------
+
+    def on_bar(self, bar: Bar) -> None:
+        tf = _bar_type_to_tf(bar.bar_type)
+        if tf is None:
+            return
+
+        sim_ts_ms = bar.ts_event // 1_000_000   # ns → ms (bar close time)
+
+        # Compute period_start from bar close time: the period that just CLOSED
+        # bar.ts_event is the bar CLOSE time in Nautilus; period_start = ts_ms - duration
+        duration_ms = TIMEFRAMES[tf] * 1000
+        period_start_ms = sim_ts_ms - duration_ms
+
+        # close_period closes the just-completed bar and publishes its profile
+        closed = self._calc.close_period(tf, float(period_start_ms))
+
+        # Publish 8 closed keys to registry
+        if closed:
+            all_ind = self._calc.get_all_indicators(tf)
+            for key, val in all_ind.items():
+                self._registry.set(key, val)
+
+            snapshot = FootprintSnapshot(
+                instrument_id=INSTRUMENT_ID_STR,
+                ts_event=bar.ts_event,
+                ts_init=bar.ts_init,
+                indicators=all_ind,
+                tf=tf,
+            )
+            data_type = DataType(FootprintSnapshot, metadata={"tf": tf})
+            self.publish_data(data_type, snapshot)
+
+        # I-B: open next period immediately after close
+        next_period_start_ms = sim_ts_ms  # next period starts at bar close time
+        self._calc.open_period(tf, next_period_start_ms)

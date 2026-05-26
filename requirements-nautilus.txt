@@ -1,0 +1,4 @@
+nautilus_trader==1.227.0
+pytest>=8.0
+pyarrow>=15.0
+pandas>=2.0

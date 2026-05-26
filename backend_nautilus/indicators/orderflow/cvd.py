@@ -1,0 +1,151 @@
+# Copied from master @ a804bf5. Only change: removed backend.config import.
+"""CVD Calculator — Cumulative Volume Delta + divergencia vs precio."""
+from __future__ import annotations
+from collections import deque
+
+# Copied from backend.config (removed import to decouple from master package)
+TIMEFRAMES = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}
+
+# Horizonte de acumulación por timeframe — UNIFICADO con DELTA_ACCUM_BARS_BY_TF
+# Mismo horizonte para Delta y CVD: el contexto de un TF debe ser consistente
+CVD_HISTORY_BARS = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
+
+
+class CVDCalculator:
+    """CVD por timeframe + detección de divergencia CVD vs Precio."""
+
+    def __init__(self):
+        # CVD running por timeframe (acumula continuamente)
+        self._cvd: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        # CVD al cierre de cada barra: {tf: deque de {timestamp, cvd_value, price}}
+        self._history: dict[str, deque] = {tf: deque(maxlen=CVD_HISTORY_BARS[tf]) for tf in TIMEFRAMES}
+        self._current_price: float = 0.0
+
+    def add_trade(self, trade: dict) -> None:
+        qty = trade["quantity"]
+        delta = qty if not trade["is_buyer_maker"] else -qty
+        self._current_price = trade["price"]
+        for tf in TIMEFRAMES:
+            self._cvd[tf] += delta
+
+    def close_period(self, timeframe: str, period_start: float) -> None:
+        self._history[timeframe].append({
+            "timestamp": period_start,
+            "cvd_value": self._cvd[timeframe],
+            "price": self._current_price,
+        })
+
+    def check_divergence(self, timeframe: str) -> dict:
+        """Detecta divergencia CVD vs precio en las últimas 10 barras.
+
+        Requiere al menos 10 barras para evitar señales falsas durante el
+        warmup post-reinicio o post-reset diario.
+        """
+        bars = list(self._history[timeframe])
+        if len(bars) < 10:
+            return {"divergence": None, "bars_ago": 0, "strength": None}
+
+        last_10 = bars[-10:]
+        prices = [b["price"] for b in last_10]
+        cvds = [b["cvd_value"] for b in last_10]
+
+        # Buscar 2 mínimos locales
+        min_indices = [i for i in range(1, len(prices)-1)
+                       if prices[i] < prices[i-1] and prices[i] < prices[i+1]]
+        # Buscar 2 máximos locales
+        max_indices = [i for i in range(1, len(prices)-1)
+                       if prices[i] > prices[i-1] and prices[i] > prices[i+1]]
+
+        divergence = None
+        bars_ago = 0
+
+        # Divergencia alcista: precio LL pero CVD HL
+        if len(min_indices) >= 2:
+            i1, i2 = min_indices[-2], min_indices[-1]
+            if prices[i2] < prices[i1] and cvds[i2] > cvds[i1]:
+                divergence = "BULLISH"
+                bars_ago = len(last_10) - 1 - i2
+
+        # Divergencia bajista: precio HH pero CVD LH
+        if len(max_indices) >= 2 and divergence is None:
+            i1, i2 = max_indices[-2], max_indices[-1]
+            if prices[i2] > prices[i1] and cvds[i2] < cvds[i1]:
+                divergence = "BEARISH"
+                bars_ago = len(last_10) - 1 - i2
+
+        strength = None
+        if divergence:
+            strength = "STRONG" if bars_ago <= 2 else "WEAK"
+
+        return {"divergence": divergence, "bars_ago": bars_ago, "strength": strength}
+
+    def get_direction(self, timeframe: str) -> str:
+        bars = list(self._history[timeframe])[-3:]
+        if len(bars) < 2:
+            return "FLAT"
+        if bars[-1]["cvd_value"] > bars[0]["cvd_value"] * 1.001:
+            return "RISING"
+        elif bars[-1]["cvd_value"] < bars[0]["cvd_value"] * 0.999:
+            return "FALLING"
+        return "FLAT"
+
+    def reset_daily(self) -> None:
+        """Resetea CVD de timeframes de ciclo diario (5m, 15m)."""
+        for tf in ['5m', '15m']:
+            self._cvd[tf] = 0.0
+
+    def reset_weekly(self) -> None:
+        """Resetea CVD de timeframes de ciclo semanal (1h). Llamar los lunes 00:00 UTC."""
+        self._cvd['1h'] = 0.0
+
+    def reset_quarterly(self) -> None:
+        """Resetea CVD de timeframes de ciclo largo (4h, 1D). Llamar cada trimestre."""
+        for tf in ['4h', '1D']:
+            self._cvd[tf] = 0.0
+
+    def seed_from_klines(self, timeframe: str, klines: list[dict]) -> None:
+        """Pre-carga CVD e historial desde klines REST de Binance.
+
+        Klines format esperado:
+            - "taker_buy_base_vol": volumen comprador (taker buy, base asset BTC)
+            - "volume": volumen total de la barra
+            - "close": precio de cierre
+            - "timestamp": tiempo de la barra
+
+        Cada kline representa una barra cerrada. Se acumula el delta de cada barra
+        al CVD y se guarda en el historial (para divergencia y dirección).
+        """
+        for k in klines:
+            try:
+                vol_total = float(k.get("volume", 0.0))
+                buy_vol = float(k.get("taker_buy_base_vol", 0.0))
+                sell_vol = max(0.0, vol_total - buy_vol)
+                delta = buy_vol - sell_vol
+
+                # Acumular al CVD running
+                self._cvd[timeframe] += delta
+
+                # Agregar al historial (mismo formato que close_period)
+                self._history[timeframe].append({
+                    "timestamp": float(k.get("timestamp", 0.0)),
+                    "cvd_value": self._cvd[timeframe],
+                    "price": float(k.get("close", 0.0)),
+                })
+            except (ValueError, TypeError):
+                continue
+
+    def get_all_indicators(self, timeframe: str) -> dict:
+        hist = list(self._history[timeframe])
+        div = self.check_divergence(timeframe)
+        change = 0.0
+        if len(hist) >= 2:
+            change = hist[-1]["cvd_value"] - hist[-2]["cvd_value"]
+        return {
+            f"cvd_{timeframe}": self._cvd[timeframe],
+            f"cvd_change_{timeframe}": change,
+            f"cvd_direction_{timeframe}": self.get_direction(timeframe),
+            f"cvd_divergence_{timeframe}": div["divergence"],
+            f"cvd_divergence_{timeframe}_bars_ago": div["bars_ago"],
+            f"cvd_divergence_{timeframe}_strength": div["strength"],
+            f"cvd_history_{timeframe}": hist[-50:],
+        }
