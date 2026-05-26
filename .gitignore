@@ -66,3 +66,7 @@ token-usage-output.txt
 /iterations.json
 /verify-report.md
 /_tmp_repro/
+
+# Nautilus live runtime state files (no version control)
+logs/live_state_snapshot.json
+logs/live_paper_state.json
