@@ -252,10 +252,15 @@ class FootprintActor(Actor):
 
         sim_ts_ms = bar.ts_event // 1_000_000   # ns → ms (bar close time)
 
-        # Compute period_start from bar close time: the period that just CLOSED
-        # bar.ts_event is the bar CLOSE time in Nautilus; period_start = ts_ms - duration
+        # Compute period_start from bar close time: the period that just CLOSED.
+        # bar.ts_event in Nautilus live is the timestamp of the LAST TICK in the bar,
+        # which can be 1ms before the actual bar boundary (e.g. ts_event = boundary - 1ms).
+        # We align using ceiling to the next boundary, then subtract duration to get period_start.
+        # Examples for 5m (duration_ms=300000):
+        #   ts_event=1779803999999 → ceil(1779803999999/300000)=5932680 → period_start=1779803700000 ✓
+        #   ts_event=1779804000000 → ceil(1779804000000/300000)=5932680 → period_start=1779803700000 ✓
         duration_ms = TIMEFRAMES[tf] * 1000
-        period_start_ms = sim_ts_ms - duration_ms
+        period_start_ms = math.ceil(sim_ts_ms / duration_ms) * duration_ms - duration_ms
 
         # close_period closes the just-completed bar and publishes its profile
         closed = self._calc.close_period(tf, float(period_start_ms))
@@ -276,6 +281,7 @@ class FootprintActor(Actor):
             data_type = DataType(FootprintSnapshot, metadata={"tf": tf})
             self.publish_data(data_type, snapshot)
 
-        # I-B: open next period immediately after close
-        next_period_start_ms = sim_ts_ms  # next period starts at bar close time
+        # I-B: open next period immediately after close.
+        # next_period_start = period_start + duration (canonical boundary).
+        next_period_start_ms = period_start_ms + duration_ms
         self._calc.open_period(tf, next_period_start_ms)

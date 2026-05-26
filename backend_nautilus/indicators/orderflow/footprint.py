@@ -363,7 +363,7 @@ class FootprintCalculator:
             return
 
         trade_ts_ms = int(trade_ts_s * 1000)
-        if not (bar.period_start_ms <= trade_ts_ms < bar.period_end_ms):
+        if not (bar.period_start_ms <= trade_ts_ms <= bar.period_end_ms):
             logger.error(
                 "Trade ts %d fuera del periodo activo [%s] (%d-%d)",
                 trade_ts_ms,
@@ -392,7 +392,10 @@ class FootprintCalculator:
             if bar is None:
                 logger.error("Trade recibido sin periodo abierto [%s] ts=%d", tf, trade_ts_ms)
                 continue
-            if not (bar.period_start_ms <= trade_ts_ms < bar.period_end_ms):
+            # Tolerancia de 1ms en el boundary superior: Nautilus live puede entregar
+            # ticks con timestamp == period_end_ms (boundary exacto). En ese caso
+            # el tick pertenece conceptualmente a esta barra (último trade antes del cierre).
+            if not (bar.period_start_ms <= trade_ts_ms <= bar.period_end_ms):
                 logger.error(
                     "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
                     trade_ts_ms,
