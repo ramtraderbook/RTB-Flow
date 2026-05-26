@@ -161,6 +161,23 @@ export default function Header() {
           >
             GEN
           </NavLink>
+          <NavLink
+            to="/nautilus"
+            style={({ isActive }) => ({
+              color: isActive ? '#818cf8' : '#6b7280',
+              fontWeight: isActive ? '700' : '400',
+              textDecoration: 'none',
+              fontSize: '11px',
+              letterSpacing: '0.08em',
+              padding: '3px 8px',
+              borderRadius: '4px',
+              background: isActive ? 'rgba(129,140,248,0.08)' : 'transparent',
+              border: isActive ? '1px solid rgba(129,140,248,0.2)' : '1px solid transparent',
+              fontFamily: 'monospace',
+            })}
+          >
+            NAUTILUS
+          </NavLink>
         </div>
       </div>
 

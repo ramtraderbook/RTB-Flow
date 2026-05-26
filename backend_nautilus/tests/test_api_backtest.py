@@ -1,0 +1,220 @@
+"""Tests for backend_nautilus/api/backtest_routes.py.
+
+Smoke tests using FastAPI TestClient (httpx under the hood).
+These tests run without the Nautilus venv — they validate routing,
+validation, and in-memory state management, not actual backtest execution.
+
+Run:
+    pytest backend_nautilus/tests/test_api_backtest.py -v
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+# ── Build a minimal FastAPI test app ──────────────────────────────────────────
+
+def _make_test_app():
+    from fastapi import FastAPI
+    from backend_nautilus.api.backtest_routes import router
+    app = FastAPI()
+    app.include_router(router)
+    return app
+
+
+@pytest.fixture
+def client():
+    """FastAPI TestClient for the Nautilus backtest router."""
+    from fastapi.testclient import TestClient
+    app = _make_test_app()
+    with TestClient(app) as c:
+        yield c
+
+
+# ── Strategy listing ──────────────────────────────────────────────────────────
+
+_BASE = "/api/nautilus/backtest"
+
+
+def test_list_strategies_returns_list(client):
+    """GET /strategies should return a dict with a 'strategies' list."""
+    resp = client.get(f"{_BASE}/strategies")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "strategies" in data
+    assert isinstance(data["strategies"], list)
+
+
+# ── Validation: invalid strategy ─────────────────────────────────────────────
+
+def test_run_unknown_strategy_returns_400(client):
+    """POST /run with nonexistent strategy returns 400."""
+    body = {
+        "strategy": "this_strategy_does_not_exist_zzzz",
+        "date_from": "2026-03-10",
+        "date_to": "2026-03-10",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 400
+    assert "not found" in resp.json()["detail"].lower()
+
+
+# ── Validation: bad dates ────────────────────────────────────────────────────
+
+def test_run_invalid_date_format_returns_400(client):
+    """POST /run with malformed date returns 400."""
+    body = {
+        "strategy": "momentum_long",
+        "date_from": "10/03/2026",
+        "date_to": "2026-03-10",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 400
+
+
+def test_run_date_range_inverted_returns_400(client):
+    """POST /run with date_from > date_to returns 400."""
+    body = {
+        "strategy": "momentum_long",
+        "date_from": "2026-03-15",
+        "date_to": "2026-03-10",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 400
+    assert "date_from" in resp.json()["detail"].lower()
+
+
+# ── Status / result 404 on missing run ───────────────────────────────────────
+
+def test_status_missing_run_returns_404(client):
+    """GET /runs/nonexistent/status returns 404."""
+    resp = client.get(f"{_BASE}/runs/nonexistent_id_xyz/status")
+    assert resp.status_code == 404
+
+
+def test_result_missing_run_returns_404(client):
+    """GET /runs/nonexistent/result returns 404."""
+    resp = client.get(f"{_BASE}/runs/nonexistent_id_xyz/result")
+    assert resp.status_code == 404
+
+
+def test_delete_missing_run_returns_404(client):
+    """DELETE /runs/nonexistent returns 404."""
+    resp = client.delete(f"{_BASE}/runs/nonexistent_id_xyz")
+    assert resp.status_code == 404
+
+
+# ── List runs (empty at start) ────────────────────────────────────────────────
+
+def test_list_runs_returns_list(client):
+    """GET /runs returns a list (may be empty)."""
+    resp = client.get(f"{_BASE}/runs")
+    assert resp.status_code == 200
+    assert isinstance(resp.json(), list)
+
+
+# ── Smoke: launch run with mocked subprocess + data check ────────────────────
+
+def test_run_no_data_returns_400(client, tmp_path):
+    """POST /run when no aggTrades data exists returns 400."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    # Patch _strategy_exists to return True and _check_data_available to return []
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=[]),
+    ):
+        body = {
+            "strategy": "momentum_long",
+            "date_from": "2026-03-10",
+            "date_to": "2026-03-10",
+        }
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 400
+        assert "no aggtrades" in resp.json()["detail"].lower()
+
+
+def test_run_launches_subprocess_and_returns_run_id(client, tmp_path):
+    """POST /run with valid params returns run_id and status=running."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+    import subprocess as _sp
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 12345
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {
+            "strategy": "momentum_long",
+            "date_from": "2026-03-10",
+            "date_to": "2026-03-10",
+            "capital": 500,
+            "leverage": 5,
+        }
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "run_id" in data
+        assert data["run_id"].startswith("naut_")
+        assert data["status"] == "running"
+        assert data["strategy"] == "momentum_long"
+
+
+def test_status_after_launch(client, tmp_path):
+    """GET /runs/{run_id}/status returns status dict for a running run."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 12346
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"strategy": "momentum_long", "date_from": "2026-03-10", "date_to": "2026-03-10"}
+        run_resp = client.post(f"{_BASE}/run", json=body)
+        run_id = run_resp.json()["run_id"]
+
+    status_resp = client.get(f"{_BASE}/runs/{run_id}/status")
+    assert status_resp.status_code == 200
+    data = status_resp.json()
+    assert data["run_id"] == run_id
+    assert "status" in data
+    assert "progress_pct" in data
+
+
+def test_result_409_while_running(client, tmp_path):
+    """GET /runs/{run_id}/result returns 409 while run is still running."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 12347
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"strategy": "momentum_long", "date_from": "2026-03-10", "date_to": "2026-03-10"}
+        run_resp = client.post(f"{_BASE}/run", json=body)
+        run_id = run_resp.json()["run_id"]
+
+    result_resp = client.get(f"{_BASE}/runs/{run_id}/result")
+    assert result_resp.status_code == 409

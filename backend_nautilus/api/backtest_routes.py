@@ -1,0 +1,502 @@
+"""API endpoints for Nautilus backtester.
+
+Routes:
+- POST /api/nautilus/backtest/run
+      body: {strategy, date_from, date_to, capital, leverage, slippage_pct, fees_pct}
+      Launches backtest as subprocess, returns {run_id, status: "running"}.
+
+- GET  /api/nautilus/backtest/runs/{run_id}/status
+      {status: running|done|error, progress_pct, started_at, finished_at, error_msg}
+
+- GET  /api/nautilus/backtest/runs/{run_id}/result
+      trades, metrics, equity_curve, report_text. 404 if not ready.
+
+- GET  /api/nautilus/backtest/runs
+      List of recent runs with summary.
+
+- DELETE /api/nautilus/backtest/runs/{run_id}
+      Clean up a finished run.
+
+Implementation notes:
+- Subprocess wraps scripts/run_backtest_nautilus.py using the Nautilus venv Python.
+- In-memory job store + result files in results/nautilus_<run_id>/.
+- No auth (local tool).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/nautilus/backtest")
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+
+# Nautilus venv Python — must have nautilus_trader installed.
+# Fallback: current Python (will fail at import time with a clear message).
+_NAUTILUS_VENV_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+_NAUTILUS_PYTHON_WIN = f"{_NAUTILUS_VENV_ROOT}/.venv-nautilus/Scripts/python.exe"
+_NAUTILUS_PYTHON_UNIX = f"{_NAUTILUS_VENV_ROOT}/.venv-nautilus/bin/python"
+
+_PROJECT_ROOT = Path(__file__).parent.parent.parent  # RTB-Flow-v1.0/
+
+_STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
+_DATA_DIR = _PROJECT_ROOT / "data"
+_RESULTS_DIR = _PROJECT_ROOT / "results"
+_LOGS_DIR = _PROJECT_ROOT / "logs"
+_CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
+
+_RUNS_MAX_KEEP = 30
+
+
+def _resolve_nautilus_python() -> str:
+    """Return path to Nautilus venv Python, fallback to current interpreter."""
+    if os.path.exists(_NAUTILUS_PYTHON_WIN):
+        return _NAUTILUS_PYTHON_WIN
+    if os.path.exists(_NAUTILUS_PYTHON_UNIX):
+        return _NAUTILUS_PYTHON_UNIX
+    return sys.executable
+
+
+# ── In-memory run store ────────────────────────────────────────────────────────
+
+class _BacktestRun:
+    """Lifecycle: queued → running → done | error | cancelled."""
+
+    def __init__(
+        self,
+        run_id: str,
+        strategy: str,
+        date_from: str,
+        date_to: str,
+        capital: float,
+        leverage: int,
+        slippage_pct: float,
+        fees_pct: float,
+    ):
+        self.run_id = run_id
+        self.strategy = strategy
+        self.date_from = date_from
+        self.date_to = date_to
+        self.capital = capital
+        self.leverage = leverage
+        self.slippage_pct = slippage_pct
+        self.fees_pct = fees_pct
+
+        self.status = "queued"
+        self.progress_pct: float = 0.0
+        self.started_at: float = 0.0
+        self.finished_at: float = 0.0
+        self.error_msg: Optional[str] = None
+        self.out_dir: Optional[Path] = None
+        self.log_path: Optional[Path] = None
+        self.proc: Optional[subprocess.Popen] = None
+
+    def to_status_dict(self) -> dict:
+        elapsed = None
+        if self.started_at > 0:
+            end = self.finished_at if self.finished_at > 0 else time.time()
+            elapsed = round(end - self.started_at, 1)
+        return {
+            "run_id": self.run_id,
+            "strategy": self.strategy,
+            "date_from": self.date_from,
+            "date_to": self.date_to,
+            "capital": self.capital,
+            "leverage": self.leverage,
+            "slippage_pct": self.slippage_pct,
+            "fees_pct": self.fees_pct,
+            "status": self.status,
+            "progress_pct": self.progress_pct,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_seconds": elapsed,
+            "error_msg": self.error_msg,
+            "out_dir": str(self.out_dir) if self.out_dir else None,
+        }
+
+
+_RUNS: dict[str, _BacktestRun] = {}
+
+
+def _prune_runs() -> None:
+    if len(_RUNS) <= _RUNS_MAX_KEEP:
+        return
+    terminal = [r for r in _RUNS.values() if r.status in ("done", "error", "cancelled")]
+    terminal.sort(key=lambda r: r.started_at)
+    excess = len(_RUNS) - _RUNS_MAX_KEEP
+    for r in terminal[:excess]:
+        _RUNS.pop(r.run_id, None)
+
+
+# ── Validation helpers ────────────────────────────────────────────────────────
+
+def _list_strategies() -> list[str]:
+    """Return sorted list of strategy names (without extension)."""
+    if not _STRATEGIES_DIR.is_dir():
+        return []
+    return sorted(
+        f.name.replace(".yaml", "").replace(".yml", "")
+        for f in _STRATEGIES_DIR.iterdir()
+        if f.suffix in (".yaml", ".yml")
+    )
+
+
+def _strategy_exists(name: str) -> bool:
+    for ext in (".yaml", ".yml"):
+        if (_STRATEGIES_DIR / f"{name}{ext}").exists():
+            return True
+    return False
+
+
+def _parse_date(s: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _check_data_available(date_from: str, date_to: str) -> list[str]:
+    """Return list of days in range that have aggTrades parquet available."""
+    agg_dir = _DATA_DIR / "btcusdt" / "aggTrades"
+    if not agg_dir.is_dir():
+        return []
+    dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    dt_end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    available = []
+    while dt <= dt_end:
+        day_str = dt.strftime("%Y-%m-%d")
+        if (agg_dir / f"{day_str}.parquet").exists():
+            available.append(day_str)
+        dt += timedelta(days=1)
+    return available
+
+
+# ── Result loading helpers ─────────────────────────────────────────────────────
+
+def _load_result(run: _BacktestRun) -> dict:
+    """Load trades.json, metrics.json, equity.json, report.txt from out_dir."""
+    if run.out_dir is None or not run.out_dir.is_dir():
+        raise FileNotFoundError("Output directory not found")
+
+    result: dict = {}
+
+    trades_path = run.out_dir / "trades.json"
+    if trades_path.exists():
+        with open(trades_path, "r", encoding="utf-8") as fh:
+            result["trades"] = json.load(fh)
+    else:
+        result["trades"] = []
+
+    metrics_path = run.out_dir / "metrics.json"
+    if metrics_path.exists():
+        with open(metrics_path, "r", encoding="utf-8") as fh:
+            result["metrics"] = json.load(fh)
+    else:
+        result["metrics"] = {}
+
+    equity_path = run.out_dir / "equity.json"
+    if equity_path.exists():
+        with open(equity_path, "r", encoding="utf-8") as fh:
+            result["equity_curve"] = json.load(fh)
+    else:
+        result["equity_curve"] = []
+
+    report_path = run.out_dir / "report.txt"
+    if report_path.exists():
+        with open(report_path, "r", encoding="utf-8") as fh:
+            result["report_text"] = fh.read()
+    else:
+        result["report_text"] = ""
+
+    return result
+
+
+# ── Progress parser ────────────────────────────────────────────────────────────
+
+def _parse_progress_from_log(log_path: Path, total_days: int) -> float:
+    """Estimate progress_pct by counting 'Day X/Y' lines in the log."""
+    if not log_path or not log_path.exists() or total_days == 0:
+        return 0.0
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        # Count "[Nautilus] Day N/M" occurrences
+        import re
+        matches = re.findall(r"\[Nautilus\] Day (\d+)/\d+", content)
+        if not matches:
+            return 5.0  # started but no day progress yet
+        completed = int(matches[-1])
+        return min(99.0, round(completed / total_days * 100.0, 1))
+    except Exception:
+        return 0.0
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
+class RunBody(BaseModel):
+    strategy: str
+    date_from: str
+    date_to: str
+    capital: float = 500.0
+    leverage: int = 5
+    slippage_pct: float = 0.01
+    fees_pct: float = 0.055
+
+
+@router.post("/run")
+async def run_backtest(body: RunBody) -> dict:
+    """Launch a Nautilus backtest as a subprocess.
+
+    Validates strategy and dates before launching. Returns immediately with
+    run_id and status=running. Poll /runs/{run_id}/status for progress.
+    """
+    # Validate dates
+    dt_from = _parse_date(body.date_from)
+    dt_to = _parse_date(body.date_to)
+    if dt_from is None or dt_to is None:
+        raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD")
+    if dt_from > dt_to:
+        raise HTTPException(status_code=400, detail="date_from must be <= date_to")
+
+    # Validate strategy
+    if not _strategy_exists(body.strategy):
+        available = _list_strategies()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Strategy '{body.strategy}' not found. Available: {available}",
+        )
+
+    # Check data availability (warn, don't block — same as CLI behavior)
+    available_days = _check_data_available(body.date_from, body.date_to)
+    if not available_days:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"No aggTrades data available for range [{body.date_from}, {body.date_to}]. "
+                "Download data first with scripts/download_history.py."
+            ),
+        )
+
+    # Validate numeric params
+    if body.capital <= 0:
+        raise HTTPException(status_code=400, detail="capital must be > 0")
+    if body.leverage < 1 or body.leverage > 125:
+        raise HTTPException(status_code=400, detail="leverage must be between 1 and 125")
+    if body.slippage_pct < 0 or body.slippage_pct > 1:
+        raise HTTPException(status_code=400, detail="slippage_pct must be between 0 and 1")
+    if body.fees_pct < 0 or body.fees_pct > 1:
+        raise HTTPException(status_code=400, detail="fees_pct must be between 0 and 1")
+
+    # Create run
+    run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    run = _BacktestRun(
+        run_id=run_id,
+        strategy=body.strategy,
+        date_from=body.date_from,
+        date_to=body.date_to,
+        capital=body.capital,
+        leverage=body.leverage,
+        slippage_pct=body.slippage_pct,
+        fees_pct=body.fees_pct,
+    )
+    _RUNS[run_id] = run
+    _prune_runs()
+
+    # Output dir
+    safe_strat = body.strategy.replace(" ", "_").lower()
+    run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
+    run.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Log file
+    _LOGS_DIR.mkdir(exist_ok=True)
+    run.log_path = _LOGS_DIR / f"nautilus_{run_id}.log"
+
+    # Build subprocess command
+    nautilus_python = _resolve_nautilus_python()
+    cmd = [
+        nautilus_python,
+        str(_CLI_SCRIPT),
+        "--strategy", body.strategy,
+        "--from", body.date_from,
+        "--to", body.date_to,
+        "--capital", str(body.capital),
+        "--leverage", str(body.leverage),
+        "--slippage-pct", str(body.slippage_pct),
+        "--fees-pct", str(body.fees_pct),
+        "--output", str(run.out_dir),
+        "--verbose",
+    ]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+    try:
+        fh = open(run.log_path, "w", encoding="utf-8", buffering=1)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_PROJECT_ROOT),
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+    except Exception as exc:
+        run.status = "error"
+        run.error_msg = f"Failed to launch subprocess: {exc}"
+        run.finished_at = time.time()
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    run.proc = proc
+    run.started_at = time.time()
+    run.status = "running"
+
+    total_days = len(available_days)
+
+    # Async watcher
+    async def _watch() -> None:
+        try:
+            rc = await asyncio.to_thread(proc.wait)
+            run.finished_at = time.time()
+            if run.status == "cancelled":
+                pass
+            elif rc == 0:
+                run.status = "done"
+                run.progress_pct = 100.0
+            else:
+                run.status = "error"
+                # Try to surface the last error line from log
+                if run.log_path and run.log_path.exists():
+                    try:
+                        with open(run.log_path, "r", encoding="utf-8", errors="replace") as lfh:
+                            lines = [l.rstrip() for l in lfh.readlines() if l.strip()]
+                        last_lines = "\n".join(lines[-5:])
+                        run.error_msg = f"Exit code {rc}. Last log:\n{last_lines}"
+                    except Exception:
+                        run.error_msg = f"Subprocess exited with code {rc}"
+                else:
+                    run.error_msg = f"Subprocess exited with code {rc}"
+        except Exception as exc:
+            run.status = "error"
+            run.error_msg = str(exc)
+            run.finished_at = time.time()
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    asyncio.create_task(_watch(), name=f"nautilus-watch-{run_id}")
+
+    logger.info(
+        "Nautilus backtest run %s started: strategy=%s %s→%s pid=%s",
+        run_id, body.strategy, body.date_from, body.date_to, proc.pid,
+    )
+
+    status_dict = run.to_status_dict()
+    status_dict["available_days"] = available_days
+    return status_dict
+
+
+@router.get("/runs/{run_id}/status")
+async def get_run_status(run_id: str) -> dict:
+    """Poll status for a run. Includes log_tail for progress display."""
+    run = _RUNS.get(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
+    # Update progress estimate while running
+    if run.status == "running" and run.log_path:
+        dt_from = _parse_date(run.date_from)
+        dt_to = _parse_date(run.date_to)
+        total = (dt_to - dt_from).days + 1 if dt_from and dt_to else 1
+        run.progress_pct = _parse_progress_from_log(run.log_path, total)
+
+    out = run.to_status_dict()
+
+    # Attach log tail
+    if run.log_path and run.log_path.exists():
+        try:
+            with open(run.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            out["log_tail"] = "".join(lines[-30:])
+        except Exception as exc:
+            out["log_tail"] = f"[error reading log: {exc}]"
+    else:
+        out["log_tail"] = ""
+
+    return out
+
+
+@router.get("/runs/{run_id}/result")
+async def get_run_result(run_id: str) -> dict:
+    """Return full result (trades, metrics, equity_curve, report_text).
+
+    404 if not found. 409 if run is not yet done.
+    """
+    run = _RUNS.get(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    if run.status != "done":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Run is not yet done (status={run.status}). Poll /status first.",
+        )
+    try:
+        result = _load_result(run)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load result: {exc}")
+
+    return {
+        "run_id": run_id,
+        "strategy": run.strategy,
+        "date_from": run.date_from,
+        "date_to": run.date_to,
+        **result,
+    }
+
+
+@router.get("/runs")
+async def list_runs() -> list[dict]:
+    """List all runs (active + recent), newest first."""
+    runs = sorted(_RUNS.values(), key=lambda r: r.started_at or 0, reverse=True)
+    return [r.to_status_dict() for r in runs]
+
+
+@router.delete("/runs/{run_id}")
+async def delete_run(run_id: str) -> dict:
+    """Cancel if running, then remove from in-memory store.
+
+    Output files in results/ are NOT deleted (caller can clean up manually).
+    """
+    run = _RUNS.get(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+
+    if run.proc and run.status == "running":
+        try:
+            run.proc.terminate()
+            run.status = "cancelled"
+            run.finished_at = time.time()
+            logger.info("Nautilus run %s cancelled (SIGTERM)", run_id)
+        except Exception as exc:
+            logger.warning("Error cancelling run %s: %s", run_id, exc)
+
+    _RUNS.pop(run_id, None)
+    return {"deleted": run_id}
+
+
+@router.get("/strategies")
+async def list_strategies() -> dict:
+    """List available strategies for the dropdown."""
+    return {"strategies": _list_strategies()}

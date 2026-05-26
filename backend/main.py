@@ -39,6 +39,17 @@ from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import router as generator_router, set_generator_components
 from backend.api.cache_routes import router as cache_router
+# Nautilus backtester API — registered here so the frontend can reach it at the
+# same origin/port as the rest of the backend. This is the only modification to
+# backend/ for the Nautilus frontend integration (Fase 4a exception, documented
+# in docs/MIGRACION_NAUTILUS.md).
+try:
+    from backend_nautilus.api.backtest_routes import router as nautilus_backtest_router
+    _NAUTILUS_API_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_API_AVAILABLE = False
+    nautilus_backtest_router = None
+
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1494,6 +1505,8 @@ app.include_router(routes.router)
 app.include_router(analysis_router)
 app.include_router(generator_router)
 app.include_router(cache_router)
+if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
+    app.include_router(nautilus_backtest_router)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 **Engine:** `backend_nautilus/` (NautilusTrader 1.227.0)
 **CLI:** `scripts/run_backtest_nautilus.py`
+**Frontend:** `/nautilus` panel in the web UI (Fase 4a)
 **Status:** Usable for single-strategy precise-mode backtests. See limitations.
 
 ---
@@ -237,3 +238,59 @@ The CLI is backed by three modules:
 The `engine_runner` module is the canonical wire-up. The A/B test harnesses in
 `backend_nautilus/tests/_ab_capture_new.py` and `test_trade_parity.py` also use
 this module to avoid duplication.
+
+---
+
+## Using from the Frontend (Fase 4a)
+
+The backend registers a FastAPI router at `/api/nautilus/backtest/*` so the
+existing frontend can launch and monitor runs without touching the terminal.
+
+### How it works
+
+1. The backend (`backend/main.py`) imports `backend_nautilus.api.backtest_routes`
+   and registers it via `app.include_router(nautilus_backtest_router)` — this is
+   the only modification to `backend/` for Fase 4a.
+2. The router spawns `scripts/run_backtest_nautilus.py` as a subprocess using the
+   Nautilus venv Python (auto-detected from a fixed path), so the Nautilus import
+   chain (nautilus_trader C extensions) never runs inside the FastAPI event loop.
+3. Output files are written to `results/nautilus_<run_id>_<strategy>/`.
+4. The frontend polls `GET /api/nautilus/backtest/runs/{run_id}/status` every 2s
+   and fetches the result once status is `done`.
+
+### Frontend flow
+
+1. Navigate to `/nautilus` in the web UI (NAUTILUS link in the header nav).
+2. Select a strategy from the dropdown (loaded from `GET /strategies`).
+3. Pick a date range, adjust capital/leverage/fees as needed.
+4. Click **RUN BACKTEST**.
+5. Progress bar and log tail update every 2 seconds while the run is active.
+6. When done: metrics table (PnL, win rate, Sharpe, etc.) and equity curve appear.
+7. Full trades/report are available at `GET /runs/{run_id}/result`.
+
+### API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/nautilus/backtest/run` | Launch a run |
+| GET | `/api/nautilus/backtest/runs/{id}/status` | Poll status + log tail |
+| GET | `/api/nautilus/backtest/runs/{id}/result` | Full result (trades, metrics, equity) |
+| GET | `/api/nautilus/backtest/runs` | List all runs |
+| DELETE | `/api/nautilus/backtest/runs/{id}` | Cancel + remove from store |
+| GET | `/api/nautilus/backtest/strategies` | List available strategies |
+
+### backend/main.py modification note
+
+This is a deliberate exception to the "don't modify backend/" rule. The router
+registration is wrapped in a try/except so if `backend_nautilus` is not importable
+(e.g., wrong Python env), the main backend starts normally without the Nautilus
+endpoints. See `docs/MIGRACION_NAUTILUS.md` for the rationale.
+
+### Tests
+
+```bash
+pytest backend_nautilus/tests/test_api_backtest.py -v
+```
+
+11 smoke tests covering routing, validation (bad dates, bad strategy, no data),
+status/result/delete on missing runs, and subprocess launch with mocked Popen.

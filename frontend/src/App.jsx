@@ -8,6 +8,7 @@ import TradingPage from './pages/TradingPage'
 import BacktestPage from './pages/BacktestPage'
 import AnalysisPage from './pages/AnalysisPage'
 import GeneratorPage from './pages/GeneratorPage'
+import NautilusPage from './pages/NautilusPage'
 
 export default function App() {
   useWebSocket()
@@ -40,6 +41,7 @@ export default function App() {
           <Route path="/backtest" element={<BacktestPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/generator" element={<GeneratorPage />} />
+          <Route path="/nautilus" element={<NautilusPage />} />
         </Routes>
       </main>
 
