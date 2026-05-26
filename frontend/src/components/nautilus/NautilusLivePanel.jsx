@@ -1,16 +1,24 @@
 /**
- * NautilusLivePanel — Main live engine monitoring panel.
+ * NautilusLivePanel — Main live engine monitoring panel (MVP-Pro).
  *
- * Sub-components:
- *   StatusBar        — LIVE/OFFLINE badge + metadata
- *   PositionCard     — current position or FLAT
- *   EquityCard       — equity curve (reuses EquityCurveChart)
- *   IndicatorsGrid   — key registry values
- *   RecentTradesTable — last 10 closed trades
+ * Layout (3 zones):
+ *   TOP    — StatusBar + RollingMetricsBar
+ *   MIDDLE — OHLCChart (full width) | PositionCard + EquityCard | IndicatorsGrid
+ *   BOTTOM — Tabs: Trades (TradesDetailTable) / Signals (SignalLog)
+ *
+ * Sub-components preserved from MVP:
+ *   StatusBar, PositionCard, EquityCard, IndicatorsGrid
+ *
+ * New sub-components (Fase 6.1c):
+ *   RollingMetricsBar, TradesDetailTable, SignalLog, OHLCChart
  */
-import { useMemo } from 'react'
+import { useMemo, useState, useEffect, useRef } from 'react'
 import useNautilusLive from '../../hooks/useNautilusLive'
 import EquityCurveChart from '../generator/EquityCurveChart'
+import RollingMetricsBar from './RollingMetricsBar'
+import TradesDetailTable from './TradesDetailTable'
+import SignalLog from './SignalLog'
+import OHLCChart from './OHLCChart'
 import { formatNumber, formatUSD, formatPercent2 } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
@@ -52,7 +60,7 @@ function pnlColor(val) {
 function StatusBar({ state, isConnected }) {
   if (!isConnected) {
     return (
-      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
         <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#475569' }} />
         <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em' }}>
           CONNECTING...
@@ -63,7 +71,7 @@ function StatusBar({ state, isConnected }) {
 
   if (!state || state.status === 'offline') {
     return (
-      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, borderColor: '#374151' }}>
+      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, borderColor: '#374151' }}>
         <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#ef4444' }} />
         <span style={{ color: '#ef4444', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
           ENGINE OFFLINE
@@ -79,7 +87,7 @@ function StatusBar({ state, isConnected }) {
   const modeColor = state.mode === 'testnet' ? '#f59e0b' : '#22c55e'
 
   return (
-    <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12, flexWrap: 'wrap' }}>
+    <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 8, flexWrap: 'wrap' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <div style={{
           width: 10, height: 10, borderRadius: '50%', background: '#22c55e',
@@ -99,6 +107,11 @@ function StatusBar({ state, isConnected }) {
       <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11 }}>
         last hb: <span style={{ color: '#94a3b8' }}>{fmtTs(state.heartbeat_ts)}</span>
       </span>
+      <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
+        trades: <span style={{ color: '#a78bfa', fontWeight: 600 }}>{(state.trade_history ?? state.recent_trades ?? []).length}</span>
+        {' · '}
+        signals: <span style={{ color: '#93c5fd', fontWeight: 600 }}>{(state.signal_log ?? []).length}</span>
+      </span>
     </div>
   )
 }
@@ -110,7 +123,7 @@ function PositionCard({ state }) {
 
   if (!pos) {
     return (
-      <div style={{ ...CARD, marginBottom: 12 }}>
+      <div style={{ ...CARD, marginBottom: 8 }}>
         <div style={{ ...LABEL, marginBottom: 6 }}>POSITION</div>
         <div style={{ color: '#64748b', fontFamily: 'monospace', fontSize: 16, fontWeight: 700, letterSpacing: '0.1em' }}>
           FLAT
@@ -122,7 +135,7 @@ function PositionCard({ state }) {
   const sideColor = pos.side?.toUpperCase() === 'LONG' ? '#22c55e' : '#f43f5e'
 
   return (
-    <div style={{ ...CARD, marginBottom: 12 }}>
+    <div style={{ ...CARD, marginBottom: 8 }}>
       <div style={{ ...LABEL, marginBottom: 8 }}>POSITION</div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 24px', alignItems: 'flex-start' }}>
         <div>
@@ -160,14 +173,20 @@ function EquityCard({ state }) {
   const curve = useMemo(() => state?.equity_history ?? [], [state])
   const capital = state?.capital ?? null
   const pnlPct = state?.pnl_pct ?? null
+  const pnlTotal = state?.pnl_total ?? null
 
   return (
-    <div style={{ ...CARD, marginBottom: 12 }}>
+    <div style={{ ...CARD, marginBottom: 8 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
         <div style={LABEL}>EQUITY</div>
         <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
           {capital !== null && (
             <span style={{ ...VALUE, fontSize: 15 }}>{formatUSD(capital)}</span>
+          )}
+          {pnlTotal !== null && (
+            <span style={{ fontFamily: 'monospace', fontSize: 12, color: pnlColor(pnlTotal) }}>
+              {pnlTotal >= 0 ? '+' : ''}{formatNumber(pnlTotal, 2)}
+            </span>
           )}
           {pnlPct !== null && (
             <span style={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 600, color: pnlColor(pnlPct) }}>
@@ -208,7 +227,6 @@ const INDICATOR_LABELS = {
 
 function fmtIndicator(key, val) {
   if (val === null || val === undefined) return '—'
-  // String values (trends, etc.)
   if (typeof val === 'string') return val
   const n = parseFloat(val)
   if (isNaN(n)) return String(val)
@@ -238,7 +256,7 @@ function IndicatorsGrid({ state }) {
   const keys = Object.keys(INDICATOR_LABELS)
 
   return (
-    <div style={{ ...CARD, marginBottom: 12 }}>
+    <div style={{ ...CARD, marginBottom: 8 }}>
       <div style={{ ...LABEL, marginBottom: 10 }}>INDICATORS</div>
       <div style={{
         display: 'grid',
@@ -261,59 +279,76 @@ function IndicatorsGrid({ state }) {
   )
 }
 
-// ── RecentTradesTable ──────────────────────────────────────────────────────────
+// ── Flash banner hook (new trade or signal) ────────────────────────────────────
 
-function RecentTradesTable({ state }) {
-  const trades = useMemo(() => {
-    const raw = state?.recent_trades ?? []
-    return [...raw].reverse()  // show newest first
-  }, [state])
+function useFlash(value) {
+  const [flash, setFlash] = useState(false)
+  const prevRef = useRef(value)
+  useEffect(() => {
+    if (value !== prevRef.current && value > prevRef.current) {
+      prevRef.current = value
+      setFlash(true)
+      const t = setTimeout(() => setFlash(false), 800)
+      return () => clearTimeout(t)
+    }
+    prevRef.current = value
+  }, [value])
+  return flash
+}
+
+// ── Bottom tab panel ───────────────────────────────────────────────────────────
+
+function BottomTabs({ state }) {
+  const [activeTab, setActiveTab] = useState('trades')
+
+  const trades = state?.trade_history ?? state?.recent_trades ?? []
+  const signals = state?.signal_log ?? []
+
+  const tradeFlash = useFlash(trades.length)
+  const signalFlash = useFlash(signals.length)
+
+  const tabStyle = (active, flash) => ({
+    padding: '7px 16px',
+    fontFamily: 'monospace',
+    fontSize: 11,
+    fontWeight: active ? 700 : 400,
+    color: active ? '#e2e8f0' : '#64748b',
+    background: active ? '#1e293b' : 'transparent',
+    border: 'none',
+    borderRadius: '4px 4px 0 0',
+    cursor: 'pointer',
+    outline: 'none',
+    transition: flash ? 'background 0.1s' : undefined,
+    boxShadow: flash ? '0 0 0 2px #f59e0b44' : undefined,
+  })
 
   return (
-    <div style={CARD}>
-      <div style={{ ...LABEL, marginBottom: 10 }}>RECENT TRADES ({trades.length})</div>
-      {trades.length === 0 ? (
-        <div style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11 }}>No trades yet</div>
-      ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontFamily: 'monospace', fontSize: 11 }}>
-            <thead>
-              <tr style={{ borderBottom: '1px solid #1e293b' }}>
-                {['SIDE', 'ENTRY', 'EXIT', 'SIZE', 'PnL (USDT)', 'PnL%', 'REASON', 'CLOSE'].map((h) => (
-                  <th key={h} style={{ ...LABEL, fontSize: 10, padding: '2px 6px', textAlign: 'left', fontWeight: 400 }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {trades.map((t, i) => {
-                const side = t.side?.toUpperCase() ?? '—'
-                const sideColor = side === 'LONG' ? '#22c55e' : '#f43f5e'
-                const pnl = t.pnl_usdt ?? 0
-                return (
-                  <tr key={i} style={{ borderBottom: '1px solid #0f172a' }}>
-                    <td style={{ padding: '4px 6px', color: sideColor, fontWeight: 700 }}>{side}</td>
-                    <td style={{ padding: '4px 6px', color: '#94a3b8' }}>{formatNumber(t.entry_price, 2)}</td>
-                    <td style={{ padding: '4px 6px', color: '#94a3b8' }}>{formatNumber(t.exit_price, 2)}</td>
-                    <td style={{ padding: '4px 6px', color: '#94a3b8' }}>{formatNumber(t.size_usdt, 2)}</td>
-                    <td style={{ padding: '4px 6px', color: pnlColor(pnl), fontWeight: 600 }}>
-                      {pnl >= 0 ? '+' : ''}{formatNumber(pnl, 2)}
-                    </td>
-                    <td style={{ padding: '4px 6px', color: pnlColor(t.pnl_pct) }}>
-                      {formatPercent2(t.pnl_pct)}
-                    </td>
-                    <td style={{ padding: '4px 6px', color: '#64748b', fontSize: 10 }}>
-                      {t.exit_reason ?? '—'}
-                    </td>
-                    <td style={{ padding: '4px 6px', color: '#475569', fontSize: 10 }}>
-                      {fmtTs(t.exit_time_ms)}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+    <div style={{ ...CARD, padding: 0 }}>
+      {/* Tab bar */}
+      <div style={{
+        display: 'flex',
+        borderBottom: '1px solid #1e293b',
+        padding: '0 12px',
+        gap: 4,
+        background: '#0a0f1a',
+        borderRadius: '6px 6px 0 0',
+      }}>
+        <button style={tabStyle(activeTab === 'trades', tradeFlash)} onClick={() => setActiveTab('trades')}>
+          TRADES ({trades.length})
+        </button>
+        <button style={tabStyle(activeTab === 'signals', signalFlash)} onClick={() => setActiveTab('signals')}>
+          SIGNALS ({signals.length})
+        </button>
+      </div>
+
+      {/* Tab content */}
+      <div style={{ padding: '12px 14px' }}>
+        {activeTab === 'trades' ? (
+          <TradesDetailTable trades={trades} />
+        ) : (
+          <SignalLog signals={signals} />
+        )}
+      </div>
     </div>
   )
 }
@@ -325,19 +360,34 @@ export default function NautilusLivePanel() {
   const isRunning = isConnected && state && state.status === 'running'
 
   return (
-    <div style={{ padding: '12px 16px', maxWidth: 1200, margin: '0 auto' }}>
+    <div style={{ padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }}>
+      {/* TOP ZONE: StatusBar + RollingMetricsBar */}
       <StatusBar state={state} isConnected={isConnected} />
 
       {isRunning ? (
         <>
-          <PositionCard state={state} />
+          <RollingMetricsBar
+            metrics={state.rolling_metrics}
+            tradeCount={(state.trade_history ?? state.recent_trades ?? []).length}
+          />
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
-            <EquityCard state={state} />
+          {/* MIDDLE ZONE: Price chart full width */}
+          <div style={{ ...CARD, marginBottom: 8 }}>
+            <div style={{ ...LABEL, marginBottom: 8 }}>PRICE (5m) — OHLC</div>
+            <OHLCChart bars={state.ohlc_5m ?? []} indicators={state.indicators} />
+          </div>
+
+          {/* MIDDLE ZONE: Position + Equity side by side, then Indicators */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 }}>
+            <div>
+              <PositionCard state={state} />
+              <EquityCard state={state} />
+            </div>
             <IndicatorsGrid state={state} />
           </div>
 
-          <RecentTradesTable state={state} />
+          {/* BOTTOM ZONE: Tabs Trades / Signals */}
+          <BottomTabs state={state} />
         </>
       ) : (
         <div style={{

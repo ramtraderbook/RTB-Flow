@@ -218,13 +218,15 @@ class _PublisherThread(threading.Thread):
 
     Reads from strategy + registry (read-only). Atomic write via tmp-file rename
     so FastAPI never reads a partial file. Maintains its own equity_history buffer
-    (TradeSimulator has no persistent equity curve).
+    (TradeSimulator has no persistent equity curve) and an OHLC ring buffer (5m bars).
     """
 
     _SNAPSHOT_FILE_TMP = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json.tmp")
     _SNAPSHOT_FILE = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
     _MAX_EQUITY_POINTS = 500
-    _MAX_RECENT_TRADES = 10
+    _MAX_TRADE_HISTORY = 2000   # safety cap — all trades up to this limit
+    _MAX_SIGNAL_LOG = 200       # last N signals with full evaluation
+    _MAX_OHLC_BARS = 200        # last 200 5m bars (~16h of data)
     _INTERVAL_S = 0.5
 
     # Keys published to the indicators section of the snapshot.
@@ -258,7 +260,83 @@ class _PublisherThread(threading.Thread):
         self._initial_capital = initial_capital
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.publisher")
-        self._equity_history: list[list] = []  # [[ts_ms, capital], ...]
+        self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
+        self._ohlc_5m_buffer: list[dict] = []   # ring buffer of 5m OHLC bars
+        self._last_ohlc_close: Optional[float] = None  # track close changes for bar detection
+
+    @staticmethod
+    def _rolling_metrics(trade_history: list) -> dict:
+        """Calculate rolling performance metrics from full trade history."""
+        if not trade_history:
+            return {
+                "drawdown_max_pct": 0.0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "avg_duration_s": 0.0,
+            }
+        try:
+            pnl_nets = [float(getattr(t, "pnl_net", 0.0) or 0.0) for t in trade_history]
+            durations = [float(getattr(t, "duration_seconds", 0.0) or 0.0) for t in trade_history]
+            winners = [p for p in pnl_nets if p > 0]
+            losers = [p for p in pnl_nets if p < 0]
+            win_rate = round(len(winners) / len(pnl_nets) * 100, 2)
+            gross_profit = sum(winners)
+            gross_loss = abs(sum(losers))
+            profit_factor = round(gross_profit / gross_loss, 3) if gross_loss > 0 else 0.0
+            avg_duration = round(sum(durations) / len(durations), 1) if durations else 0.0
+
+            # Max drawdown from equity curve
+            running = 0.0
+            peak = 0.0
+            max_dd = 0.0
+            for pnl in pnl_nets:
+                running += pnl
+                if running > peak:
+                    peak = running
+                dd = (peak - running) / max(abs(peak), 1.0) * 100 if peak > 0 else 0.0
+                if dd > max_dd:
+                    max_dd = dd
+            return {
+                "drawdown_max_pct": round(max_dd, 2),
+                "win_rate": win_rate,
+                "profit_factor": profit_factor,
+                "avg_duration_s": avg_duration,
+            }
+        except Exception:
+            return {
+                "drawdown_max_pct": 0.0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "avg_duration_s": 0.0,
+            }
+
+    def _update_ohlc_buffer(self) -> None:
+        """Read current 5m OHLC from registry and append a new bar if close changed."""
+        try:
+            close = self._registry.get("ohlcv_close")
+            if close is None:
+                return
+            close = float(close)
+            # Only append a new bar when the close value changes (new bar published)
+            if close == self._last_ohlc_close:
+                return
+            self._last_ohlc_close = close
+            bar = {
+                "ts_ms": int(time.time() * 1000),
+                "open": float(self._registry.get("ohlcv_open") or close),
+                "high": float(self._registry.get("ohlcv_high") or close),
+                "low": float(self._registry.get("ohlcv_low") or close),
+                "close": close,
+                "vwap": float(self._registry.get("vwap_session") or 0.0),
+                "vpoc_4h": float(self._registry.get("vpoc_4h") or 0.0),
+                "vah_4h": float(self._registry.get("vah_4h") or 0.0),
+                "val_4h": float(self._registry.get("val_4h") or 0.0),
+            }
+            self._ohlc_5m_buffer.append(bar)
+            if len(self._ohlc_5m_buffer) > self._MAX_OHLC_BARS:
+                self._ohlc_5m_buffer = self._ohlc_5m_buffer[-self._MAX_OHLC_BARS:]
+        except Exception:
+            pass
 
     def _build_snapshot(self) -> dict:
         """Build the live state snapshot dict from current strategy/registry state."""
@@ -278,6 +356,9 @@ class _PublisherThread(threading.Thread):
         if len(self._equity_history) > self._MAX_EQUITY_POINTS:
             self._equity_history = self._equity_history[-self._MAX_EQUITY_POINTS:]
 
+        # Update OHLC ring buffer
+        self._update_ohlc_buffer()
+
         pnl_total = round(capital - self._initial_capital, 4)
         pnl_pct = round((pnl_total / self._initial_capital) * 100, 4) if self._initial_capital else 0.0
 
@@ -290,7 +371,6 @@ class _PublisherThread(threading.Thread):
                 entry_price = float(getattr(pos, "entry_price", 0.0))
                 size_usdt = float(getattr(pos, "size_usdt", 0.0))
                 entry_time_ms = float(getattr(pos, "entry_time_ms", 0.0))
-                # Estimate unrealized PnL
                 try:
                     price_now = float(self._registry.get("ohlcv_close") or 0.0)
                     if price_now and entry_price:
@@ -311,23 +391,78 @@ class _PublisherThread(threading.Thread):
         except Exception:
             position_data = None
 
-        # Recent trades (last N)
-        recent_trades = []
+        # Full trade history (capped at _MAX_TRADE_HISTORY most recent) — all SimulatedTrade fields
+        all_trades = []
         try:
-            for t in trade_history[-self._MAX_RECENT_TRADES:]:
-                recent_trades.append({
-                    "side": str(getattr(t, "side", "")),
+            for t in trade_history[-self._MAX_TRADE_HISTORY:]:
+                all_trades.append({
+                    "id": int(getattr(t, "id", 0)),
+                    "strategy_name": str(getattr(t, "strategy_name", "")),
+                    "direction": str(getattr(t, "direction", getattr(t, "side", ""))),
+                    "entry_time": float(getattr(t, "entry_time", getattr(t, "entry_time_ms", 0.0))),
+                    "exit_time": float(getattr(t, "exit_time", getattr(t, "exit_time_ms", 0.0)) or 0.0),
                     "entry_price": float(getattr(t, "entry_price", 0.0)),
-                    "exit_price": float(getattr(t, "exit_price", 0.0)),
-                    "size_usdt": float(getattr(t, "size_usdt", 0.0)),
-                    "pnl_usdt": float(getattr(t, "pnl_usdt", 0.0)),
-                    "pnl_pct": float(getattr(t, "pnl_pct", 0.0)),
-                    "entry_time_ms": float(getattr(t, "entry_time_ms", 0.0)),
-                    "exit_time_ms": float(getattr(t, "exit_time_ms", 0.0)),
-                    "exit_reason": str(getattr(t, "exit_reason", "")),
+                    "entry_price_raw": float(getattr(t, "entry_price_raw", getattr(t, "entry_price", 0.0))),
+                    "exit_price": float(getattr(t, "exit_price", 0.0) or 0.0),
+                    "exit_price_raw": float(getattr(t, "exit_price_raw", getattr(t, "exit_price", 0.0)) or 0.0),
+                    "entry_fee": float(getattr(t, "entry_fee", 0.0)),
+                    "exit_fee": float(getattr(t, "exit_fee", 0.0) or 0.0),
+                    "exit_reason": str(getattr(t, "exit_reason", "") or ""),
+                    "pnl_gross": float(getattr(t, "pnl_gross", 0.0) or 0.0),
+                    "pnl_net": float(getattr(t, "pnl_net", getattr(t, "pnl_usdt", 0.0)) or 0.0),
+                    "pnl_pct": float(getattr(t, "pnl_pct", 0.0) or 0.0),
+                    "duration_seconds": float(getattr(t, "duration_seconds", 0.0) or 0.0),
+                    "max_favorable": float(getattr(t, "max_favorable", 0.0) or 0.0),
+                    "max_adverse": float(getattr(t, "max_adverse", 0.0) or 0.0),
+                    "convergence_score": int(getattr(t, "convergence_score", 0)),
+                    "market_mode": str(getattr(t, "market_mode", "")),
+                    "position_size_usdt": float(getattr(t, "position_size_usdt", getattr(t, "size_usdt", 0.0))),
+                    "leverage": int(getattr(t, "leverage", 1)),
+                    "capital_at_entry": float(getattr(t, "capital_at_entry", 0.0)),
+                    "is_partial": bool(getattr(t, "is_partial", False)),
                 })
         except Exception:
-            recent_trades = []
+            all_trades = []
+
+        # Signal log — last _MAX_SIGNAL_LOG signals with full evaluation
+        signal_log = []
+        try:
+            sigs = list(self._strategy.signals)
+            for s in sigs[-self._MAX_SIGNAL_LOG:]:
+                sig_type = getattr(s, "type", None)
+                sig_entry = {
+                    "type": str(sig_type.value if hasattr(sig_type, "value") else sig_type),
+                    "strategy": str(getattr(s, "strategy_name", "")),
+                    "ts": float(getattr(s, "timestamp", 0.0)),
+                    "price": float(getattr(s, "price", 0.0)),
+                    "convergence_score": int(getattr(s, "convergence_score", 0)),
+                    "market_mode": str(getattr(s, "market_mode", "")),
+                    "stop_loss": float(getattr(s, "stop_loss", 0.0) or 0.0),
+                    "take_profit": float(getattr(s, "take_profit", 0.0) or 0.0),
+                    "position_size_pct": float(getattr(s, "position_size_pct", 0.0) or 0.0),
+                    "risk_reward": float(getattr(s, "risk_reward", 0.0) or 0.0),
+                    "evaluation": None,
+                }
+                # Serialize EvaluationResult if present
+                ev = getattr(s, "evaluation", None)
+                if ev is not None:
+                    try:
+                        sig_entry["evaluation"] = {
+                            "required_met": dict(getattr(ev, "required_met", {})),
+                            "optional_met": dict(getattr(ev, "optional_met", {})),
+                            "optional_passed": int(getattr(ev, "optional_passed", 0)),
+                            "convergence_score": int(getattr(ev, "convergence_score", 0)),
+                            "signal": str(getattr(ev, "signal", "HOLD")),
+                            "reason": str(getattr(ev, "reason", "")),
+                        }
+                    except Exception:
+                        sig_entry["evaluation"] = None
+                signal_log.append(sig_entry)
+        except Exception:
+            signal_log = []
+
+        # Last signal (backwards compat)
+        last_signal = signal_log[-1] if signal_log else None
 
         # Indicators — read specific keys (thread-safe individual dict reads)
         indicators: dict = {}
@@ -342,20 +477,8 @@ class _PublisherThread(threading.Thread):
         except Exception:
             indicators = {}
 
-        # Last signal
-        last_signal = None
-        try:
-            sigs = self._strategy.signals
-            if sigs:
-                s = sigs[-1]
-                last_signal = {
-                    "type": str(getattr(s, "type", getattr(s, "signal_type", ""))),
-                    "strategy": str(getattr(s, "strategy_name", "")),
-                    "ts": float(getattr(s, "timestamp", 0.0)),
-                    "price": float(getattr(s, "price", 0.0)),
-                }
-        except Exception:
-            last_signal = None
+        # Rolling metrics computed from trade history
+        rolling_metrics = self._rolling_metrics(trade_history)
 
         return {
             "status": "running",
@@ -368,8 +491,12 @@ class _PublisherThread(threading.Thread):
             "pnl_pct": pnl_pct,
             "position": position_data,
             "equity_history": [list(p) for p in self._equity_history],
-            "recent_trades": recent_trades,
+            "trade_history": all_trades,
+            "recent_trades": all_trades[-10:],  # backwards compat: last 10
+            "signal_log": signal_log,
+            "ohlc_5m": list(self._ohlc_5m_buffer),
             "indicators": indicators,
+            "rolling_metrics": rolling_metrics,
             "signals_today": len(trade_history),
             "last_signal": last_signal,
             "heartbeat_ts": now_ms,
