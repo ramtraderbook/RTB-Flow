@@ -5,6 +5,7 @@
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-26
 **Estado:** **SOFT CUT-OVER COMPLETADO** — `backend_nautilus/` en master. CLI Nautilus usable.
+**Módulo 3.3 completado** — 115 indicadores técnicos built-in (ATR, RSI, BB, MACD, EMA, SMA, WMA, Stoch, Donchian, Keltner, ROC, DMI) en 5 TFs.
 Próximo: Fase 4 (frontend adapter) diferida; Fase 5 (Módulo 3.2 depth).
 
 ---
@@ -141,7 +142,7 @@ estable. Fase 4 se retoma cuando sea necesario reconectar el frontend al motor n
 | Fase 4 | Adapter frontend (PublisherActor + FastAPI) | ⏳ Diferida |
 | Fase 5 | Portar Módulo 3.2 (Depth) + BookTracker | ⏳ |
 | Fase 6 | Paper trading + Live con Nautilus | ⏳ |
-| Módulo 3.3 | Indicadores técnicos nativos de Nautilus | ⏳ |
+| Módulo 3.3 | Indicadores técnicos nativos de Nautilus (115 keys: ATR, RSI, BB, MACD, EMA/SMA/WMA, Stoch, Donchian, Keltner, ROC, DMI) | ✅ |
 
 ### Cómo usar el backtester Nautilus ahora
 

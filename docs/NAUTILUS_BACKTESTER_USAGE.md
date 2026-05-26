@@ -110,6 +110,7 @@ After a run, the output directory contains:
 | Fidelity backtest↔live | Verified, convention | Identical engine in both modes |
 | Database persistence | Yes (SQLite) | No (JSON files only) |
 | Indicator cache | Yes (`--build-cache-dir`) | Not implemented |
+| Módulo 3.3 (technical) | No | Yes — ATR, RSI, BB, EMA, SMA, WMA, MACD, Stoch, Donchian, Keltner, ROC, DMI in 5 TFs (115 keys) |
 
 ### When to use which
 

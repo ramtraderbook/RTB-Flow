@@ -175,6 +175,7 @@ def build_registry_and_actors(
         (registry, actors_with_bar, actors_tick)
 
         actors_with_bar: ordered list for bar-close routing (indicator Actors first).
+                         Includes TechnicalIndicatorsActor (Módulo 3.3, Actor #19).
         actors_tick:     ordered list for on_trade_tick routing (includes strategy slot
                          — filled by build_strategy() after calling this).
     """
@@ -198,6 +199,9 @@ def build_registry_and_actors(
     from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
     from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
     from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+
+    # Technical Indicators Actor (Módulo 3.3)
+    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
 
     # OrderFlow Actors
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
@@ -398,6 +402,19 @@ def build_registry_and_actors(
     for tf in _ALL_TFS:
         footprint_actor._bar_types[tf] = _fp_bar(instrument_id, tf)
 
+    # ── 19. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
+    if verbose:
+        print("[RUNNER] Wiring TechnicalIndicatorsActor (Módulo 3.3)...", flush=True)
+    technical_actor = reg(TechnicalIndicatorsActor(registry=registry, data_dir=data_dir))
+    # Pre-build bar_type_map without calling on_start() (no msgbus available here)
+    from backend_nautilus.indicators.technical.technical_actor import _TF_TO_BAR_SPEC
+    for tf_key, (step, agg) in _TF_TO_BAR_SPEC.items():
+        from nautilus_trader.model.data import BarSpecification, BarType
+        from nautilus_trader.model.enums import PriceType
+        spec = BarSpecification(step, agg, PriceType.LAST)
+        bt = BarType(instrument_id, spec)
+        technical_actor._bar_type_map[str(bt)] = tf_key
+
     # ── Actor lists ───────────────────────────────────────────────────────────
     # Order: indicator Actors FIRST; strategy appended by build_strategy().
     actors_with_bar = [
@@ -418,6 +435,7 @@ def build_registry_and_actors(
         vol_profile_actor,  # internal boundary detection
         vwap_mp_actor,      # internal boundary detection
         price_levels_actor,
+        technical_actor,    # Módulo 3.3 — bar-based technical indicators (fire before strategy)
         # strategy appended last by build_strategy()
     ]
 
@@ -440,6 +458,7 @@ def build_registry_and_actors(
         level_rej_actor,
         oi_signals_actor,
         footprint_actor,
+        # technical_actor is bar-based only — NOT in actors_tick (no on_trade_tick needed)
         # strategy appended last by build_strategy()
     ]
 
