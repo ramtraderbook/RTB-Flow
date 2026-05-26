@@ -49,6 +49,7 @@ from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
 from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.exit_manager import ExitManager, ExitSignal, OpenPosition
+from backend_nautilus.signals.freshness import FreshnessTracker
 from backend_nautilus.signals.market_mode import MarketModeClassifier
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
@@ -166,7 +167,14 @@ class YAMLSignalStrategy(Strategy):
         self._context_evaluator = ContextEvaluator(self._bridge, self._market_mode)
         self._context_evaluator._backtest_mode = _bt_flag
 
-        self._trigger_evaluator = TriggerEvaluator(self._bridge, freshness_tracker=None)
+        # In live mode, wire a real FreshnessTracker to detect stale WS data.
+        # In backtest, always None (no freshness tracking needed — data is deterministic).
+        self._freshness_tracker: Optional[FreshnessTracker] = (
+            FreshnessTracker() if cfg.live_mode else None
+        )
+        self._trigger_evaluator = TriggerEvaluator(
+            self._bridge, freshness_tracker=self._freshness_tracker
+        )
         self._trigger_evaluator._backtest_mode = _bt_flag
         self._trigger_evaluator._backtest_mode_str = cfg.backtest_mode
 
@@ -199,7 +207,8 @@ class YAMLSignalStrategy(Strategy):
         bt_config.verbose = cfg.live_mode  # live mode: log open/close trades
         self._sim = TradeSimulator(bt_config)
 
-        # Wire ExitManager — freshness_tracker=None for Fase 6.1a (deuda: 6.1c)
+        # Wire ExitManager — freshness_tracker always None (ExitManager does not
+        # use freshness for stale-check; that check lives in TriggerEvaluator above).
         self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
         self._exit_manager._backtest_mode = _bt_flag
 
@@ -226,13 +235,19 @@ class YAMLSignalStrategy(Strategy):
     # ── Data handlers ─────────────────────────────────────────────────────────
 
     def on_trade_tick(self, tick: TradeTick) -> None:
-        """Process each aggTrade tick — daily reset only.
+        """Process each aggTrade tick — daily reset + freshness touch.
 
         now_ms = tick.ts_event // 1_000_000 (nanoseconds → milliseconds).
         Evaluation happens in on_bar(5min), not here.
         Wall-clock absolutely prohibited (FR-SS-1, NFR wall-clock rule).
+
+        In live mode, touches FreshnessTracker("aggTrade") so TriggerEvaluator
+        knows the stream is alive. If no tick arrives for >30s, next _evaluate()
+        call will degrade to HOLD until ticks resume.
         """
         now_ms: float = tick.ts_event // 1_000_000
+        if self._freshness_tracker is not None:
+            self._freshness_tracker.touch("aggTrade", now_ms)
         self._maybe_daily_reset(now_ms)
 
     def on_bar(self, bar: Bar) -> None:

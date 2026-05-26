@@ -57,11 +57,11 @@ class TriggerEvaluator:
     def __init__(
         self,
         registry: "RegistryBridge",
-        freshness_tracker: None = None,  # Always None in backtest
+        freshness_tracker=None,  # FreshnessTracker | None; None in backtest
     ) -> None:
         self.registry = registry
-        # Always None in Nautilus backtest (no live freshness tracking).
-        self._freshness_tracker = None
+        # None in backtest (no freshness tracking). FreshnessTracker in live mode.
+        self._freshness_tracker = freshness_tracker
         # In backtest: missing module → BacktestInvalidStrategyError (FR-TE-1).
         self._backtest_mode: bool = True
         # Mode string for error messages.
@@ -107,8 +107,17 @@ class TriggerEvaluator:
             )
             return self._make_hold(strategy, context, now_ms, "context_not_allowed")
 
-        # ── 3. Freshness — omitido (None en backtest) ──────────────────
-        # self._freshness_tracker is always None here → skip entirely.
+        # ── 3. Freshness check (live mode only) ───────────────────────
+        # In backtest _freshness_tracker is None → skip entirely.
+        # In live mode, if a critical source (aggTrade) is stale → HOLD immediately.
+        if self._freshness_tracker is not None:
+            has_stale, stale_sources = self._freshness_tracker.has_critical_stale(now_ms)
+            if has_stale:
+                logger.warning(
+                    "[%s] Critical stale sources: %s — degrading to HOLD.",
+                    strategy.name, stale_sources,
+                )
+                return self._make_hold(strategy, context, now_ms, "critical_stale")
 
         # ── 4. Evaluar required_conditions (ALL must be True) ──────────
         required_conds = strategy.required_conditions
