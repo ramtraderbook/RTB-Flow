@@ -273,19 +273,25 @@ def main() -> None:
 
     # ── API keys ──────────────────────────────────────────────────────────────
     if args.testnet:
-        api_key = os.getenv("BINANCE_TESTNET_API_KEY") or os.getenv("BINANCE_API_KEY")
-        api_secret = os.getenv("BINANCE_TESTNET_API_SECRET") or os.getenv("BINANCE_API_SECRET")
+        # Testnet requires SEPARATE testnet keys (demo-fapi.binance.com).
+        # NEVER fall back to production keys — they have different IP whitelists
+        # and different auth domains. Without testnet-specific keys, run anonymous
+        # (market data only via public endpoints).
+        api_key = os.getenv("BINANCE_TESTNET_API_KEY") or None
+        api_secret = os.getenv("BINANCE_TESTNET_API_SECRET") or None
         environment_str = "TESTNET"
     else:
-        api_key = os.getenv("BINANCE_API_KEY")
-        api_secret = os.getenv("BINANCE_API_SECRET")
+        api_key = os.getenv("BINANCE_API_KEY") or None
+        api_secret = os.getenv("BINANCE_API_SECRET") or None
         environment_str = "LIVE"
 
     if not api_key or not api_secret:
         log.warning(
             "No Binance API key/secret found — connecting for market data only "
-            "(lower rate limits). Set BINANCE_API_KEY / BINANCE_API_SECRET in .env "
-            "for better performance."
+            "(lower rate limits). Set BINANCE_%sAPI_KEY / BINANCE_%sAPI_SECRET in .env "
+            "for better performance.",
+            "TESTNET_" if args.testnet else "",
+            "TESTNET_" if args.testnet else "",
         )
 
     # ── Paper state ────────────────────────────────────────────────────────────
