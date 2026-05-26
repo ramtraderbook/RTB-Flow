@@ -345,15 +345,15 @@ VwapMultiperiod · LevelRejection · OISignals
 
 ---
 
-## 11. Deuda técnica y decommission plan
+## 13. Decommission plan + Fase 3c
 
-### 11.1 Fase 3c — Matching engine real (DIFERIDO)
+### 13.1 Fase 3c — Matching engine real (DIFERIDO)
 
 **Estado:** Diferido a Fase 6.1d+.
 
-**Problema:** El actual  usa slippage fijo — no simula fills contra el
+**Problema:** El actual `TradeSimulator` usa slippage fijo — no simula fills contra el
 order book real (partial fills, profundidad nivel por nivel, latencia de cola maker/taker).
-Una estrategia que rinde en backtest con  puede ser breakeven o negativa
+Una estrategia que rinde en backtest con `slippage_pct=0.02` puede ser breakeven o negativa
 en real, y no hay forma de saberlo.
 
 **Solución prevista:**
@@ -372,23 +372,23 @@ no tiene profundidad para trabajar. Fuera del scope de esta sesión.
 
 ---
 
-### 11.2 Strategy de decommission —  (LEGACY)
+### 13.2 Strategy de decommission — `backend/` (LEGACY)
 
-> **NOTA:**  es el sistema LEGACY.  es el canónico de aquí en adelante.
+> **NOTA:** `backend/` es el sistema LEGACY. `backend_nautilus/` es el canónico de aquí en adelante.
 
 **Estado actual:**
 -  permanece intacto — es el fallback de emergencia y el supervisor live actual.
--  es el motor activo para backtesting y live paper trading.
+- `backend_nautilus/` es el motor activo para backtesting y live paper trading.
 
 **Plan de eliminación física (NO ejecutar hasta cumplir todos los criterios):**
 
 | Criterio | Estado |
 |---|---|
-| Paper trading N semanas sin issues críticos en  | ⏳ |
+| Paper trading N semanas sin issues críticos en `backend_nautilus/` | ⏳ |
 | FreshnessTracker funcionando correctamente en live (>1000 evaluaciones sin false positives) | ✅ wired |
 | OI REST polling estable >24h sin errores | ✅ wired |
 | Frontend live feed funcional (Fase 6.1b publicada) | ⏳ |
-| LLM Generator migrado a  o desacoplado de  | ⏳ |
+| LLM Generator migrado a `backend_nautilus/` o desacoplado de `backend/` | ⏳ |
 | Tests de parity master vs nautilus en verde sobre 30 días de datos | ✅ (real day test) |
 
 **Timeline orientativo:** Eliminar  físicamente recién después de **N ≥ 4 semanas**
