@@ -88,11 +88,15 @@ class YAMLSignalStrategyConfig:
     backtest_mode:   "precise" | "full" (controls active modules in RegistryBridge).
     backtest_config: BacktestConfig for TradeSimulator (fees, slippage, leverage).
                      If None, a default config is created (strategy_file="").
+    live_mode:       If True, sub-components use INFO logging (not suppressed to DEBUG).
+                     Also sets _backtest_mode=False on all signal sub-components.
+                     Default: False (backtest behavior, quieter logs).
     """
     strategies_dir: str
     registry: RegistryAdapter
     backtest_mode: str = "precise"
     backtest_config: Optional[BacktestConfig] = None
+    live_mode: bool = False
 
 
 class YAMLSignalStrategy(Strategy):
@@ -148,18 +152,22 @@ class YAMLSignalStrategy(Strategy):
         """Initialize all sub-components and subscribe to data."""
         cfg = self._config
 
+        # In live_mode, sub-components emit INFO logs (not suppressed to DEBUG).
+        # In backtest, they are silenced to DEBUG to reduce noise.
+        _bt_flag = not cfg.live_mode  # True = backtest/quiet, False = live/verbose
+
         # Build RegistryBridge over the shared adapter
         self._bridge = RegistryBridge(cfg.registry, mode=cfg.backtest_mode)
 
         # Build signal sub-components
         self._market_mode = MarketModeClassifier(self._bridge)
-        self._market_mode._backtest_mode = True
+        self._market_mode._backtest_mode = _bt_flag
 
         self._context_evaluator = ContextEvaluator(self._bridge, self._market_mode)
-        self._context_evaluator._backtest_mode = True
+        self._context_evaluator._backtest_mode = _bt_flag
 
         self._trigger_evaluator = TriggerEvaluator(self._bridge, freshness_tracker=None)
-        self._trigger_evaluator._backtest_mode = True
+        self._trigger_evaluator._backtest_mode = _bt_flag
         self._trigger_evaluator._backtest_mode_str = cfg.backtest_mode
 
         # Load YAML strategies
@@ -188,14 +196,17 @@ class YAMLSignalStrategy(Strategy):
 
         # Wire TradeSimulator (FR-SIM-1)
         bt_config = cfg.backtest_config or BacktestConfig(strategy_file="")
-        bt_config.verbose = False  # suppress per-trade logging in harness
+        bt_config.verbose = cfg.live_mode  # live mode: log open/close trades
         self._sim = TradeSimulator(bt_config)
 
-        # Wire ExitManager (FR-EXIT-2) — freshness_tracker=None in backtest
+        # Wire ExitManager — freshness_tracker=None for Fase 6.1a (deuda: 6.1c)
         self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
-        self._exit_manager._backtest_mode = True
+        self._exit_manager._backtest_mode = _bt_flag
 
-        logger.info("YAMLSignalStrategy started — mode=%s", cfg.backtest_mode)
+        logger.info(
+            "YAMLSignalStrategy started — mode=%s live=%s",
+            cfg.backtest_mode, cfg.live_mode,
+        )
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""

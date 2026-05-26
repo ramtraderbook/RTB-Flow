@@ -4,9 +4,9 @@
 **Branch original:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-26
-**Estado:** **FASE 4a COMPLETADA** — backtester Nautilus usable desde el frontend (panel dedicado NAUTILUS + API REST).
+**Estado:** **FASE 6.1a COMPLETADA** — TradingNode live + 19 Actors + paper fills corriendo continuamente contra Binance Futures.
 **Módulo 3.3 completado** — 115 indicadores técnicos built-in en 5 TFs.
-Próximo: Fase 4b (adapter live via PublisherActor), Fase 5 (Módulo 3.2 depth).
+Próximo: Fase 6.1b (PublisherActor → frontend live feed), Fase 6.1c (OI REST polling live).
 
 ---
 
@@ -140,10 +140,45 @@ estable. Fase 4 se retoma cuando sea necesario reconectar el frontend al motor n
 | **CLI Nautilus** | `scripts/run_backtest_nautilus.py` — single-strategy precise | ✅ Construido |
 | SOFT CUT-OVER | `backend_nautilus/` mergeado a master — dos motores coexisten | ✅ |
 | **Fase 4a** | **Backtester Nautilus desde el frontend (panel + API)** | **✅ Construido** |
-| Fase 4b | Adapter live (PublisherActor → frontend WS) | ⏳ Diferida |
+| Fase 4b | Adapter live (PublisherActor → frontend WS) | ⏳ Diferida (6.1b) |
 | Fase 5 | Portar Módulo 3.2 (Depth) + BookTracker | ⏳ |
-| Fase 6 | Paper trading + Live con Nautilus | ⏳ |
+| **Fase 6.1a** | **TradingNode live — 19 Actors + paper fills continuo** | **✅ Construido** |
+| Fase 6.1b | PublisherActor → frontend live feed (WS/REST) | ⏳ |
+| Fase 6.1c | OI REST polling live (deuda técnica) | ⏳ |
+| Fase 6.2 | Órdenes reales (BinanceLiveExecClient) | ⏳ |
 | Módulo 3.3 | Indicadores técnicos nativos de Nautilus (115 keys: ATR, RSI, BB, MACD, EMA/SMA/WMA, Stoch, Donchian, Keltner, ROC, DMI) | ✅ |
+
+### Cómo usar el live paper trading (Fase 6.1a)
+
+`scripts/run_live_nautilus.py` arranca un TradingNode de Nautilus con 19 Actors y la
+YAMLSignalStrategy corriendo continuamente sobre data live de Binance Futures.
+Los fills son simulados por TradeSimulator (paper). Sin órdenes reales.
+
+```bash
+# Live mainnet — solo market data (sin API key, funciona igual para datos)
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_live_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity
+
+# Con testnet (requiere keys en BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET)
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_live_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity \
+    --testnet
+
+# Capital y leverage custom
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_live_nautilus.py \
+    --strategy momentum_long \
+    --capital 1000 --leverage 10
+```
+
+Stop con Ctrl+C. El paper state (capital, posición) se guarda en `logs/live_paper_state.json`.
+
+**Limitaciones de Fase 6.1a:**
+- OI indicators: seed-only desde parquet. No hay polling REST en vivo (deuda 6.1c).
+- FreshnessTracker: None (sin invalidación por freshness de stream). Deuda 6.1c.
+- Sin frontend live feed: los indicadores no se publican al frontend en tiempo real. Deuda 6.1b.
 
 ### Cómo usar el backtester Nautilus ahora
 
