@@ -1,8 +1,13 @@
 """API endpoints for Nautilus backtester.
 
 Routes:
+- POST /api/nautilus/backtest/validate-yaml
+      body: {yaml_content: string}
+      Returns {valid, errors, warnings, strategy_name}.
+
 - POST /api/nautilus/backtest/run
-      body: {strategy, date_from, date_to, capital, leverage, slippage_pct, fees_pct}
+      body: {strategy?, yaml_content?, date_from, date_to, capital, leverage, slippage_pct, fees_pct}
+      Accepts either strategy name (dropdown mode) or yaml_content (paste mode).
       Launches backtest as subprocess, returns {run_id, status: "running"}.
 
 - GET  /api/nautilus/backtest/runs/{run_id}/status
@@ -36,6 +41,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
+import yaml as _yaml
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -60,6 +67,9 @@ _LOGS_DIR = _PROJECT_ROOT / "logs"
 _CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 
 _RUNS_MAX_KEEP = 30
+
+# Temp dir for inline YAML runs — created inside the run output dir.
+_YAML_INLINE_FILENAME = "_strategy_inline.yaml"
 
 
 def _resolve_nautilus_python() -> str:
@@ -86,6 +96,7 @@ class _BacktestRun:
         leverage: int,
         slippage_pct: float,
         fees_pct: float,
+        yaml_inline: bool = False,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -95,6 +106,7 @@ class _BacktestRun:
         self.leverage = leverage
         self.slippage_pct = slippage_pct
         self.fees_pct = fees_pct
+        self.yaml_inline = yaml_inline  # True when launched from paste mode
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -126,6 +138,7 @@ class _BacktestRun:
             "elapsed_seconds": elapsed,
             "error_msg": self.error_msg,
             "out_dir": str(self.out_dir) if self.out_dir else None,
+            "yaml_inline": self.yaml_inline,
         }
 
 
@@ -245,10 +258,82 @@ def _parse_progress_from_log(log_path: Path, total_days: int) -> float:
         return 0.0
 
 
+# ── YAML validation helper ─────────────────────────────────────────────────────
+
+def _validate_yaml_content_static(yaml_content: str) -> dict:
+    """Parse and structurally validate a YAML strategy string.
+
+    Uses backend.signals.strategy_validator.validate_strategy_dict — a
+    standalone function that requires NO IndicatorRegistry runtime.
+
+    Returns:
+        {valid: bool, errors: list[str], warnings: list[str], strategy_name: str | None}
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    strategy_name: Optional[str] = None
+
+    # 1. Parse YAML
+    try:
+        yaml_dict = _yaml.safe_load(yaml_content)
+    except Exception as exc:
+        return {
+            "valid": False,
+            "errors": [f"YAML parse error: {exc}"],
+            "warnings": [],
+            "strategy_name": None,
+        }
+
+    if not isinstance(yaml_dict, dict):
+        return {
+            "valid": False,
+            "errors": ["YAML root must be a mapping (dict), not a list or scalar"],
+            "warnings": [],
+            "strategy_name": None,
+        }
+
+    strategy_name = yaml_dict.get("name") if isinstance(yaml_dict.get("name"), str) else None
+
+    # 2. Structural validation (no registry needed)
+    try:
+        from backend.signals.strategy_validator import validate_strategy_dict
+        struct_errors = validate_strategy_dict(yaml_dict)
+        errors.extend(struct_errors)
+    except ImportError as exc:
+        warnings.append(f"Could not import structural validator: {exc}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "strategy_name": strategy_name,
+    }
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+class ValidateYamlBody(BaseModel):
+    yaml_content: str
+
+
+@router.post("/validate-yaml")
+async def validate_yaml(body: ValidateYamlBody) -> dict:
+    """Validate a YAML strategy string without saving it to disk.
+
+    Runs structural validation (field presence, operators, direction, sizing).
+    Does NOT validate indicator existence against the registry (that happens at
+    backtest runtime). Returns immediately — no subprocess launched.
+
+    Response: {valid, errors, warnings, strategy_name}
+    """
+    if not body.yaml_content or not body.yaml_content.strip():
+        raise HTTPException(status_code=400, detail="yaml_content must not be empty")
+    return _validate_yaml_content_static(body.yaml_content)
+
+
 class RunBody(BaseModel):
-    strategy: str
+    strategy: Optional[str] = None
+    yaml_content: Optional[str] = None
     date_from: str
     date_to: str
     capital: float = 500.0
@@ -261,9 +346,28 @@ class RunBody(BaseModel):
 async def run_backtest(body: RunBody) -> dict:
     """Launch a Nautilus backtest as a subprocess.
 
-    Validates strategy and dates before launching. Returns immediately with
+    Accepts either:
+    - body.strategy (str) — name of a saved strategy YAML in backend/signals/strategies/
+    - body.yaml_content (str) — raw YAML pasted directly (inline mode)
+
+    Validates strategy/YAML and dates before launching. Returns immediately with
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
+    # Must provide exactly one of strategy or yaml_content
+    has_strategy = bool(body.strategy and body.strategy.strip())
+    has_yaml = bool(body.yaml_content and body.yaml_content.strip())
+
+    if not has_strategy and not has_yaml:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either 'strategy' (name) or 'yaml_content' (inline YAML)",
+        )
+    if has_strategy and has_yaml:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide only one of 'strategy' or 'yaml_content', not both",
+        )
+
     # Validate dates
     dt_from = _parse_date(body.date_from)
     dt_to = _parse_date(body.date_to)
@@ -272,13 +376,40 @@ async def run_backtest(body: RunBody) -> dict:
     if dt_from > dt_to:
         raise HTTPException(status_code=400, detail="date_from must be <= date_to")
 
-    # Validate strategy
-    if not _strategy_exists(body.strategy):
-        available = _list_strategies()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Strategy '{body.strategy}' not found. Available: {available}",
-        )
+    # ── Mode A: named strategy ─────────────────────────────────────────────────
+    if has_strategy:
+        strategy_name = body.strategy.strip()
+        yaml_inline = False
+
+        if not _strategy_exists(strategy_name):
+            available = _list_strategies()
+            raise HTTPException(
+                status_code=400,
+                detail=f"Strategy '{strategy_name}' not found. Available: {available}",
+            )
+        strategies_dir_for_run = str(_STRATEGIES_DIR)
+        inline_yaml_path: Optional[Path] = None
+
+    # ── Mode B: inline yaml_content ───────────────────────────────────────────
+    else:
+        yaml_inline = True
+
+        # Validate YAML structure before launching subprocess
+        validation = _validate_yaml_content_static(body.yaml_content)
+        if not validation["valid"]:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "Invalid YAML strategy",
+                    "errors": validation["errors"],
+                    "warnings": validation["warnings"],
+                },
+            )
+
+        strategy_name = validation["strategy_name"] or "inline"
+        # strategies_dir_for_run and inline_yaml_path set after output dir is created
+        inline_yaml_path = None  # placeholder — set below
+        strategies_dir_for_run = None  # placeholder
 
     # Check data availability (warn, don't block — same as CLI behavior)
     available_days = _check_data_available(body.date_from, body.date_to)
@@ -305,21 +436,30 @@ async def run_backtest(body: RunBody) -> dict:
     run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
         run_id=run_id,
-        strategy=body.strategy,
+        strategy=strategy_name,
         date_from=body.date_from,
         date_to=body.date_to,
         capital=body.capital,
         leverage=body.leverage,
         slippage_pct=body.slippage_pct,
         fees_pct=body.fees_pct,
+        yaml_inline=yaml_inline,
     )
     _RUNS[run_id] = run
     _prune_runs()
 
     # Output dir
-    safe_strat = body.strategy.replace(" ", "_").lower()
+    safe_strat = strategy_name.replace(" ", "_").lower()
     run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
     run.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # For inline mode: write YAML to a file named after the strategy inside the output dir.
+    # The CLI _find_strategy_file() looks for {strategy_name}.yaml in strategies_dir.
+    if has_yaml:
+        safe_name = strategy_name.replace(" ", "_")
+        inline_yaml_path = run.out_dir / f"{safe_name}.yaml"
+        inline_yaml_path.write_text(body.yaml_content, encoding="utf-8")
+        strategies_dir_for_run = str(run.out_dir)
 
     # Log file
     _LOGS_DIR.mkdir(exist_ok=True)
@@ -330,7 +470,8 @@ async def run_backtest(body: RunBody) -> dict:
     cmd = [
         nautilus_python,
         str(_CLI_SCRIPT),
-        "--strategy", body.strategy,
+        "--strategy", strategy_name,
+        "--strategies-dir", strategies_dir_for_run,
         "--from", body.date_from,
         "--to", body.date_to,
         "--capital", str(body.capital),
@@ -399,8 +540,8 @@ async def run_backtest(body: RunBody) -> dict:
     asyncio.create_task(_watch(), name=f"nautilus-watch-{run_id}")
 
     logger.info(
-        "Nautilus backtest run %s started: strategy=%s %s→%s pid=%s",
-        run_id, body.strategy, body.date_from, body.date_to, proc.pid,
+        "Nautilus backtest run %s started: strategy=%s inline=%s %s→%s pid=%s",
+        run_id, strategy_name, yaml_inline, body.date_from, body.date_to, proc.pid,
     )
 
     status_dict = run.to_status_dict()

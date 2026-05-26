@@ -2,8 +2,9 @@
  * NautilusPanel — dedicated backtester panel for the Nautilus engine.
  *
  * Layout: 2-column (form left, results right).
- * - Left: strategy selector, date pickers, capital/leverage/fees, RUN button.
- * - Right: status/progress, log tail, metrics table, equity mini-chart.
+ * Tabs (left column):
+ *   - "Saved Strategy" — original dropdown mode.
+ *   - "YAML Direct"    — paste raw YAML, validate, then run.
  *
  * API calls: /api/nautilus/backtest/* (same origin as backend).
  * No state management library — local useState for simplicity.
@@ -32,6 +33,27 @@ const S = {
     alignItems: 'center',
     gap: 8,
   },
+  // Tab bar
+  tabBar: {
+    display: 'flex',
+    gap: 0,
+    marginBottom: 10,
+    borderBottom: '1px solid #1f2937',
+  },
+  tab: (active) => ({
+    padding: '5px 12px',
+    fontSize: 11,
+    fontFamily: 'monospace',
+    cursor: 'pointer',
+    border: 'none',
+    borderBottom: active ? '2px solid #818cf8' : '2px solid transparent',
+    background: 'transparent',
+    color: active ? '#818cf8' : '#6b7280',
+    fontWeight: active ? 'bold' : 'normal',
+    letterSpacing: '0.05em',
+    marginBottom: '-1px',
+    transition: 'color 0.15s',
+  }),
   section: {
     marginTop: 10,
     marginBottom: 6,
@@ -66,6 +88,64 @@ const S = {
     cursor: 'pointer',
     width: '100%',
     boxSizing: 'border-box',
+  },
+  // YAML textarea
+  yamlTextarea: (disabled) => ({
+    background: '#0a0f1a',
+    border: '1px solid #374151',
+    borderRadius: 4,
+    color: '#c8d3f5',
+    padding: '8px',
+    fontFamily: 'monospace',
+    fontSize: 11,
+    outline: 'none',
+    width: '100%',
+    boxSizing: 'border-box',
+    resize: 'vertical',
+    minHeight: 180,
+    lineHeight: 1.5,
+    opacity: disabled ? 0.5 : 1,
+  }),
+  // Small action buttons row (COPY / PASTE / CLEAR / VALIDATE)
+  yamlBtnRow: {
+    display: 'flex',
+    gap: 6,
+    marginBottom: 6,
+    flexWrap: 'wrap',
+  },
+  btnSmall: (color) => ({
+    padding: '3px 10px',
+    borderRadius: 4,
+    border: `1px solid ${color || '#374151'}`,
+    background: 'transparent',
+    color: color || '#9ca3af',
+    fontFamily: 'monospace',
+    fontSize: 11,
+    cursor: 'pointer',
+    letterSpacing: '0.05em',
+  }),
+  // Validation result badge
+  validBadge: (valid) => ({
+    display: 'inline-block',
+    padding: '2px 8px',
+    borderRadius: 4,
+    fontSize: 10,
+    fontWeight: 'bold',
+    letterSpacing: '0.08em',
+    marginLeft: 8,
+    border: `1px solid ${valid ? '#14532d' : '#7f1d1d'}`,
+    background: valid ? '#052e16' : '#450a0a',
+    color: valid ? '#4ade80' : '#f87171',
+  }),
+  validationBox: {
+    background: '#0f172a',
+    border: '1px solid #1f2937',
+    borderRadius: 4,
+    padding: '6px 8px',
+    fontSize: 10,
+    marginTop: 6,
+    maxHeight: 100,
+    overflowY: 'auto',
   },
   row: { display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' },
   col: { flex: 1, minWidth: 80 },
@@ -118,7 +198,7 @@ const S = {
       letterSpacing: '0.1em',
     }
   },
-  progressBar: (pct) => ({
+  progressBar: () => ({
     height: 4,
     borderRadius: 2,
     background: '#1f2937',
@@ -229,9 +309,19 @@ const API_BASE = '/api/nautilus/backtest'
 const POLL_INTERVAL_MS = 2000
 
 export default function NautilusPanel() {
-  // Form state
+  // ── Tab state ──────────────────────────────────────────────────────────────
+  const [activeTab, setActiveTab] = useState('saved') // 'saved' | 'yaml'
+
+  // ── Saved-strategy form state ──────────────────────────────────────────────
   const [strategies, setStrategies] = useState([])
   const [strategy, setStrategy] = useState('')
+
+  // ── YAML-direct form state ─────────────────────────────────────────────────
+  const [yamlContent, setYamlContent] = useState('')
+  const [validationResult, setValidationResult] = useState(null) // {valid, errors, warnings, strategy_name}
+  const [validating, setValidating] = useState(false)
+
+  // ── Shared date/params ─────────────────────────────────────────────────────
   const [dateFrom, setDateFrom] = useState('2026-03-10')
   const [dateTo, setDateTo] = useState('2026-03-10')
   const [capital, setCapital] = useState('500')
@@ -239,9 +329,9 @@ export default function NautilusPanel() {
   const [slippagePct, setSlippagePct] = useState('0.01')
   const [feesPct, setFeesPct] = useState('0.055')
 
-  // Run state
+  // ── Run state ──────────────────────────────────────────────────────────────
   const [runId, setRunId] = useState(null)
-  const [runStatus, setRunStatus] = useState(null) // full status dict
+  const [runStatus, setRunStatus] = useState(null)
   const [result, setResult] = useState(null)
   const [error, setError] = useState(null)
   const [launching, setLaunching] = useState(false)
@@ -278,7 +368,6 @@ export default function NautilusPanel() {
         setRunStatus(data)
         if (data.status === 'done') {
           clearInterval(pollTimer.current)
-          // Load result
           const rr = await fetch(`${API_BASE}/runs/${id}/result`)
           if (rr.ok) {
             const rd = await rr.json()
@@ -297,6 +386,49 @@ export default function NautilusPanel() {
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
   }, [])
 
+  // ── YAML helpers ───────────────────────────────────────────────────────────
+
+  const handleYamlCopy = () => {
+    if (yamlContent) navigator.clipboard.writeText(yamlContent).catch(() => {})
+  }
+
+  const handleYamlPaste = () => {
+    navigator.clipboard.readText()
+      .then((text) => {
+        setYamlContent(text)
+        setValidationResult(null)
+      })
+      .catch(() => {
+        setError('Clipboard read failed — paste manually into the textarea.')
+      })
+  }
+
+  const handleYamlClear = () => {
+    setYamlContent('')
+    setValidationResult(null)
+  }
+
+  const handleValidate = async () => {
+    if (!yamlContent.trim()) return
+    setValidating(true)
+    setValidationResult(null)
+    try {
+      const resp = await fetch(`${API_BASE}/validate-yaml`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yaml_content: yamlContent }),
+      })
+      const data = await resp.json()
+      setValidationResult(data)
+    } catch (e) {
+      setValidationResult({ valid: false, errors: [`Network error: ${e.message}`], warnings: [], strategy_name: null })
+    } finally {
+      setValidating(false)
+    }
+  }
+
+  // ── Run handler ────────────────────────────────────────────────────────────
+
   const handleRun = async () => {
     setError(null)
     setResult(null)
@@ -304,23 +436,41 @@ export default function NautilusPanel() {
     setRunId(null)
     setLaunching(true)
 
+    let body
+    if (activeTab === 'saved') {
+      body = { strategy }
+    } else {
+      body = { yaml_content: yamlContent }
+    }
+
+    body = {
+      ...body,
+      date_from: dateFrom,
+      date_to: dateTo,
+      capital: parseFloat(capital),
+      leverage: parseInt(leverage, 10),
+      slippage_pct: parseFloat(slippagePct),
+      fees_pct: parseFloat(feesPct),
+    }
+
     try {
       const resp = await fetch(`${API_BASE}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          strategy,
-          date_from: dateFrom,
-          date_to: dateTo,
-          capital: parseFloat(capital),
-          leverage: parseInt(leverage, 10),
-          slippage_pct: parseFloat(slippagePct),
-          fees_pct: parseFloat(feesPct),
-        }),
+        body: JSON.stringify(body),
       })
       const data = await resp.json()
       if (!resp.ok) {
-        setError(data.detail || 'Failed to launch run')
+        // detail may be a string or an object {message, errors, warnings}
+        const detail = data.detail
+        if (typeof detail === 'object' && detail !== null) {
+          setError(
+            `${detail.message || 'Error'}\n` +
+            (detail.errors || []).map((e) => `  • ${e}`).join('\n')
+          )
+        } else {
+          setError(detail || 'Failed to launch run')
+        }
         return
       }
       setRunId(data.run_id)
@@ -345,7 +495,11 @@ export default function NautilusPanel() {
   const isRunning = runStatus?.status === 'running' || runStatus?.status === 'queued'
   const isDone = runStatus?.status === 'done'
   const isError = runStatus?.status === 'error'
-  const runDisabled = launching || isRunning || !strategy
+
+  // Run button disabled logic depends on active tab
+  const yamlRunReady = activeTab === 'yaml' && yamlContent.trim() && validationResult?.valid
+  const savedRunReady = activeTab === 'saved' && strategy
+  const runDisabled = launching || isRunning || (!yamlRunReady && !savedRunReady)
 
   const m = result?.metrics || {}
 
@@ -363,24 +517,115 @@ export default function NautilusPanel() {
 
         {/* ── Left: Form ──────────────────────────────────────────────── */}
         <div>
-          <div style={S.section}>STRATEGY</div>
-          <div style={{ marginBottom: 8 }}>
-            <div style={S.label}>Strategy</div>
-            <select
-              style={S.select}
-              value={strategy}
-              onChange={(e) => setStrategy(e.target.value)}
-              disabled={isRunning}
-            >
-              {strategies.length === 0 && (
-                <option value="">Loading...</option>
-              )}
-              {strategies.map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
+          {/* Tab bar */}
+          <div style={S.tabBar}>
+            <button style={S.tab(activeTab === 'saved')} onClick={() => setActiveTab('saved')}>
+              Saved Strategy
+            </button>
+            <button style={S.tab(activeTab === 'yaml')} onClick={() => setActiveTab('yaml')}>
+              YAML Direct
+            </button>
           </div>
 
+          {/* ── Tab: Saved Strategy ───────────────────────── */}
+          {activeTab === 'saved' && (
+            <>
+              <div style={S.section}>STRATEGY</div>
+              <div style={{ marginBottom: 8 }}>
+                <div style={S.label}>Strategy</div>
+                <select
+                  style={S.select}
+                  value={strategy}
+                  onChange={(e) => setStrategy(e.target.value)}
+                  disabled={isRunning}
+                >
+                  {strategies.length === 0 && (
+                    <option value="">Loading...</option>
+                  )}
+                  {strategies.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </div>
+            </>
+          )}
+
+          {/* ── Tab: YAML Direct ─────────────────────────── */}
+          {activeTab === 'yaml' && (
+            <>
+              <div style={S.section}>
+                YAML STRATEGY
+                {validationResult && (
+                  <span style={S.validBadge(validationResult.valid)}>
+                    {validationResult.valid ? 'VALID' : 'INVALID'}
+                  </span>
+                )}
+              </div>
+
+              {/* Action buttons */}
+              <div style={S.yamlBtnRow}>
+                <button style={S.btnSmall('#818cf8')} onClick={handleYamlPaste} disabled={isRunning}>
+                  PASTE
+                </button>
+                <button style={S.btnSmall()} onClick={handleYamlCopy} disabled={!yamlContent}>
+                  COPY
+                </button>
+                <button style={S.btnSmall('#f87171')} onClick={handleYamlClear} disabled={isRunning || !yamlContent}>
+                  CLEAR
+                </button>
+                <button
+                  style={S.btnSmall('#fbbf24')}
+                  onClick={handleValidate}
+                  disabled={isRunning || !yamlContent.trim() || validating}
+                >
+                  {validating ? 'VALIDATING...' : 'VALIDATE YAML'}
+                </button>
+              </div>
+
+              {/* Textarea */}
+              <textarea
+                style={S.yamlTextarea(isRunning)}
+                value={yamlContent}
+                onChange={(e) => {
+                  setYamlContent(e.target.value)
+                  setValidationResult(null)
+                }}
+                placeholder={'name: my_strategy\ndirection: LONG\nrequired_conditions:\n  - module: general\n    indicator: vwap_position_5m\n    operator: "=="\n    value: "above"\n    description: Price above VWAP\nexit_config:\n  stop_loss:\n    type: pct_from_entry\n    value: 0.5\nposition_size:\n  sizing_mode: fixed_usd\n  fixed_usd_amount: 100'}
+                disabled={isRunning}
+                spellCheck={false}
+              />
+
+              {/* Validation result */}
+              {validationResult && (
+                <div style={S.validationBox}>
+                  {validationResult.valid && (
+                    <div style={{ color: '#4ade80' }}>
+                      Structure valid{validationResult.strategy_name ? ` — "${validationResult.strategy_name}"` : ''}
+                    </div>
+                  )}
+                  {validationResult.errors?.map((e, i) => (
+                    <div key={i} style={{ color: '#f87171' }}>• {e}</div>
+                  ))}
+                  {validationResult.warnings?.map((w, i) => (
+                    <div key={i} style={{ color: '#fbbf24' }}>⚠ {w}</div>
+                  ))}
+                  {!validationResult.valid && (
+                    <div style={{ color: '#6b7280', marginTop: 4, fontSize: 10 }}>
+                      Fix errors above, then validate again before running.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeTab === 'yaml' && !validationResult && yamlContent.trim() && (
+                <div style={{ color: '#6b7280', fontSize: 10, marginTop: 4 }}>
+                  Click VALIDATE YAML before running.
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Shared: Date Range ────────────────────────── */}
           <div style={S.section}>DATE RANGE</div>
           <div style={S.row}>
             <div style={S.col}>
@@ -405,6 +650,7 @@ export default function NautilusPanel() {
             </div>
           </div>
 
+          {/* ── Shared: Parameters ───────────────────────── */}
           <div style={S.section}>PARAMETERS</div>
           <div style={S.row}>
             <div style={S.col}>
@@ -459,9 +705,16 @@ export default function NautilusPanel() {
             </div>
           </div>
 
+          {/* ── Run button ────────────────────────────────── */}
           <button style={S.btnRun(runDisabled)} onClick={handleRun} disabled={runDisabled}>
             {launching ? 'LAUNCHING...' : isRunning ? 'RUNNING...' : 'RUN BACKTEST'}
           </button>
+
+          {activeTab === 'yaml' && !validationResult?.valid && yamlContent.trim() && !isRunning && (
+            <div style={{ color: '#6b7280', fontSize: 10, marginTop: 4, textAlign: 'center' }}>
+              Validate YAML to enable run
+            </div>
+          )}
 
           {isRunning && (
             <button style={S.btnCancel} onClick={handleCancel}>
@@ -470,7 +723,7 @@ export default function NautilusPanel() {
           )}
 
           {error && (
-            <div style={{ color: '#f87171', fontSize: 11, marginTop: 8, padding: '4px 6px', background: '#450a0a', borderRadius: 4 }}>
+            <div style={{ color: '#f87171', fontSize: 11, marginTop: 8, padding: '4px 6px', background: '#450a0a', borderRadius: 4, whiteSpace: 'pre-wrap' }}>
               {error}
             </div>
           )}
@@ -487,12 +740,12 @@ export default function NautilusPanel() {
                   {runStatus.status.toUpperCase()}
                 </span>
                 <span style={{ color: '#6b7280', fontSize: 10 }}>
-                  {runStatus.strategy} · {runStatus.date_from} → {runStatus.date_to}
+                  {runStatus.strategy}{runStatus.yaml_inline ? ' [inline]' : ''} · {runStatus.date_from} → {runStatus.date_to}
                 </span>
               </div>
 
               {/* Progress bar */}
-              <div style={S.progressBar(runStatus.progress_pct)}>
+              <div style={S.progressBar()}>
                 <div style={S.progressFill(runStatus.progress_pct)} />
               </div>
               <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
