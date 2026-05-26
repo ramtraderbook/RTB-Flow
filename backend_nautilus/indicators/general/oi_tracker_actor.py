@@ -190,6 +190,52 @@ class OITrackerActor(Actor):
         for key, value in indicators.items():
             self._registry.set(key, value)
 
+    # ------------------------------------------------------------------
+    # Live OI injection (REST polling — Fase 6.1b+)
+    # ------------------------------------------------------------------
+
+    def inject_oi_live(self, oi_value: float, ts_ms: float) -> None:
+        """Inject an OI value fetched via REST polling in live mode.
+
+        Called externally (e.g. from a background polling task in run_live_nautilus.py)
+        to keep OI indicators alive after startup.
+
+        This mirrors the on_trade_tick() path but accepts the value directly instead
+        of looking it up from OILookup (which only holds historical parquet data).
+
+        Thread-safety: RegistryAdapter is a plain dict (CPython GIL-protected for
+        individual key updates). The OITracker deques are also GIL-protected.
+        This is safe for a single background polling thread + the Nautilus actor thread.
+        """
+        # Compute 5m period bucket (same floor-snap as on_trade_tick)
+        period_ms = (int(ts_ms) // _5M_MS) * _5M_MS
+
+        if period_ms <= self._current_period_ms:
+            # Same period — do not push duplicate samples
+            return
+
+        self._current_period_ms = period_ms
+
+        # Push to history_short (always)
+        snapshot_short = {"oi_current": round(oi_value, 4), "timestamp": float(ts_ms)}
+        self._oi_tracker._history_short.append(snapshot_short)
+
+        # Push to history_long every 30min
+        if ts_ms - self._oi_tracker._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
+            self._oi_tracker._history_long.append({"oi_current": round(oi_value, 4), "timestamp": float(ts_ms)})
+            self._oi_tracker._last_long_sample_ts_ms = float(ts_ms)
+            self._oi_tracker._feed_history_week(oi_value, float(ts_ms))
+
+        # Recompute and publish all 12 OI indicators
+        indicators = self._compute_indicators(oi_value, float(ts_ms))
+        for key, value in indicators.items():
+            self._registry.set(key, value)
+
+        logger.debug(
+            "OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.",
+            oi_value, ts_ms,
+        )
+
     def _compute_indicators(self, new_oi: float, ts_ms: float) -> dict:
         """Compute all 12 OI indicators from current deque state.
 

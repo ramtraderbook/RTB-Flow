@@ -532,6 +532,79 @@ class _PublisherThread(threading.Thread):
             pass
 
 
+# ── OI REST polling thread ────────────────────────────────────────────────────
+
+class _OIPollerThread(threading.Thread):
+    """Background daemon that polls Binance Futures OI REST every 60s.
+
+    Keeps OITrackerActor alive in live mode: after startup seed from parquet,
+    this thread pushes fresh OI values so the 12 OI indicators keep updating.
+
+    Endpoint: GET https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT
+    Response: {"openInterest": "12345.678", "time": 1234567890000}
+
+    Retries up to 3 times with 5s backoff on transient HTTP errors.
+    Silently skips if the OI actor is not yet available.
+    """
+
+    _BINANCE_FAPI = "https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT"
+    _POLL_INTERVAL_S = 60
+    _RETRY_ATTEMPTS = 3
+    _RETRY_DELAY_S = 5
+
+    def __init__(self, oi_actor: Any, testnet: bool = False) -> None:
+        super().__init__(daemon=True, name="OIPoller")
+        self._oi_actor = oi_actor
+        self._stop_event = threading.Event()
+        self._log = logging.getLogger("live.oi_poller")
+        # Testnet uses demo-fapi — OI endpoint is still public on fapi.binance.com.
+        # We keep the same URL: OI for BTCUSDT is identical on both networks.
+        self._url = self._BINANCE_FAPI
+
+    def _fetch_oi(self) -> Optional[tuple]:
+        """Fetch (oi_value, ts_ms) from Binance REST. Returns None on failure."""
+        import urllib.request
+        import urllib.error
+        import json as json_lib
+
+        for attempt in range(1, self._RETRY_ATTEMPTS + 1):
+            try:
+                with urllib.request.urlopen(self._url, timeout=10) as resp:
+                    data = json_lib.loads(resp.read().decode())
+                oi_val = float(data["openInterest"])
+                ts_ms = float(data.get("time", time.time() * 1000))
+                return oi_val, ts_ms
+            except urllib.error.HTTPError as exc:
+                self._log.warning(
+                    "OI REST HTTP error (attempt %d/%d): %s", attempt, self._RETRY_ATTEMPTS, exc
+                )
+            except Exception as exc:
+                self._log.warning(
+                    "OI REST error (attempt %d/%d): %s", attempt, self._RETRY_ATTEMPTS, exc
+                )
+            if attempt < self._RETRY_ATTEMPTS:
+                if self._stop_event.wait(self._RETRY_DELAY_S):
+                    return None  # stop requested during retry delay
+        return None
+
+    def run(self) -> None:
+        self._log.info("OI poller started — polling every %ds", self._POLL_INTERVAL_S)
+        while not self._stop_event.wait(self._POLL_INTERVAL_S):
+            result = self._fetch_oi()
+            if result is None:
+                self._log.warning("OI fetch failed after %d retries — skipping cycle.", self._RETRY_ATTEMPTS)
+                continue
+            oi_val, ts_ms = result
+            try:
+                self._oi_actor.inject_oi_live(oi_val, ts_ms)
+                self._log.info("OI updated: oi=%.4f ts_ms=%.0f", oi_val, ts_ms)
+            except Exception as exc:
+                self._log.warning("inject_oi_live error: %s", exc)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+
 # ── Heartbeat thread ───────────────────────────────────────────────────────────
 
 class _HeartbeatThread(threading.Thread):
@@ -764,6 +837,21 @@ def main() -> None:
         heartbeat = _HeartbeatThread(strategy_inst, registry, args.heartbeat)
         heartbeat.start()
 
+    # ── OI REST poller ──────────────────────────────────────────────────────────
+    # Polls Binance Futures /fapi/v1/openInterest every 60s and injects the value
+    # into OITrackerActor so OI indicators stay live beyond the initial parquet seed.
+    oi_poller: Optional[_OIPollerThread] = None
+    # Find OITrackerActor in the actors list (index 4 by convention, but search to be safe)
+    _oi_actor_inst = next(
+        (a for a in actors_all if type(a).__name__ == "OITrackerActor"), None
+    )
+    if _oi_actor_inst is not None:
+        oi_poller = _OIPollerThread(_oi_actor_inst, testnet=args.testnet)
+        oi_poller.start()
+        log.info("OI REST poller started — OI indicators will update every 60s.")
+    else:
+        log.warning("OITrackerActor not found in actors list — OI REST polling disabled.")
+
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
     _start_ts = time.time()
     publisher = _PublisherThread(strategy_inst, registry, args, _start_ts, initial_capital)
@@ -797,6 +885,8 @@ def main() -> None:
         # ── Graceful shutdown ──────────────────────────────────────────────────
         if heartbeat is not None:
             heartbeat.stop()
+        if oi_poller is not None:
+            oi_poller.stop()
         publisher.stop()
 
         # Save paper state
@@ -899,17 +989,12 @@ def _build_actors_and_strategy(
     _info("Instantiating GeneralAccumulatorsActor...")
     gen_accum_actor = GeneralAccumulatorsActor(registry=registry, data_dir=data_dir)
 
-    _info("Instantiating OITrackerActor (seed-only in live — no REST polling)...")
+    _info("Instantiating OITrackerActor (parquet seed + live REST polling)...")
     oi_tracker_actor = OITrackerActor(
         registry=registry, data_dir=data_dir,
-        # date_from_ms=0 → seeds all available OI history (best-effort warmup)
-        # In live, OI updates only come from parquet seed (no REST polling — Fase 6.1c)
+        # date_from_ms=0 → seeds all available OI history (best-effort warmup).
+        # In live, updates come from _OIPollerThread via inject_oi_live() every 60s.
         date_from_ms=0,
-    )
-    log.warning(
-        "OITrackerActor live mode: seeded from parquet only. "
-        "No live OI REST polling in Fase 6.1a — OI indicators will not update "
-        "after startup. Add REST polling in Fase 6.1c."
     )
 
     _info("Instantiating VolumeProfileActor...")
