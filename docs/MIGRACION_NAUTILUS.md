@@ -4,9 +4,9 @@
 **Branch original:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-26
-**Estado:** **FASE 6.1a COMPLETADA** — TradingNode live + 19 Actors + paper fills corriendo continuamente contra Binance Futures.
+**Estado:** **FASE 6.1a + 6.1b LIVE COMPLETADAS** — TradingNode live + FreshnessTracker + OI REST polling corriendo.
 **Módulo 3.3 completado** — 115 indicadores técnicos built-in en 5 TFs.
-Próximo: Fase 6.1b (PublisherActor → frontend live feed), Fase 6.1c (OI REST polling live).
+Próximos: Fase 6.1b (PublisherActor → frontend live feed), Fase 6.1d (matching engine real — ver deuda técnica).
 
 ---
 
@@ -341,3 +341,60 @@ VwapMultiperiod · LevelRejection · OISignals
 | `backend_nautilus/tests/test_trade_parity.py` | Parity test trades Fase 3b |
 | `scripts/run_backtest_nautilus.py` | **CLI — punto de entrada para el usuario** |
 | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Referencia completa de uso del CLI |
+
+
+---
+
+## 11. Deuda técnica y decommission plan
+
+### 11.1 Fase 3c — Matching engine real (DIFERIDO)
+
+**Estado:** Diferido a Fase 6.1d+.
+
+**Problema:** El actual  usa slippage fijo — no simula fills contra el
+order book real (partial fills, profundidad nivel por nivel, latencia de cola maker/taker).
+Una estrategia que rinde en backtest con  puede ser breakeven o negativa
+en real, y no hay forma de saberlo.
+
+**Solución prevista:**
+- Crear  — wrapper de
+   +  L2_MBP.
+- Exponer la misma API que  para que  no necesite cambios.
+- Opt-in via flag  en 
+  (default False mantiene paridad con el backtest viejo).
+
+**Criterio de activación:** Cuando se tenga papel trading con >50 trades y quieran
+evaluar si el edge detectado en backtest sobrevive con fills realistas.
+
+**Bloqueo actual:** Requiere instrumentar un  o feed de snapshots
+para alimentar  con el book durante replay. Sin eso, el matching engine
+no tiene profundidad para trabajar. Fuera del scope de esta sesión.
+
+---
+
+### 11.2 Strategy de decommission —  (LEGACY)
+
+> **NOTA:**  es el sistema LEGACY.  es el canónico de aquí en adelante.
+
+**Estado actual:**
+-  permanece intacto — es el fallback de emergencia y el supervisor live actual.
+-  es el motor activo para backtesting y live paper trading.
+
+**Plan de eliminación física (NO ejecutar hasta cumplir todos los criterios):**
+
+| Criterio | Estado |
+|---|---|
+| Paper trading N semanas sin issues críticos en  | ⏳ |
+| FreshnessTracker funcionando correctamente en live (>1000 evaluaciones sin false positives) | ✅ wired |
+| OI REST polling estable >24h sin errores | ✅ wired |
+| Frontend live feed funcional (Fase 6.1b publicada) | ⏳ |
+| LLM Generator migrado a  o desacoplado de  | ⏳ |
+| Tests de parity master vs nautilus en verde sobre 30 días de datos | ✅ (real day test) |
+
+**Timeline orientativo:** Eliminar  físicamente recién después de **N ≥ 4 semanas**
+de paper trading sin issues en el motor nuevo. No antes.
+
+**Qué NO eliminar en la primera limpieza:**
+-  — compartidas con .
+-  — datos históricos compartidos.
+-  — referencia independiente.

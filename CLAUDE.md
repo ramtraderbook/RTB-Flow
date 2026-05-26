@@ -152,6 +152,17 @@ RTB-Flow-v1.0/
 
 ---
 
+## AVISO: Arquitectura de dos motores
+
+> **backend/** — LEGACY. Motor original Python puro. Sigue activo para el supervisor 24/7, FastAPI, AI Engine y LLM Generator. NO modificar sin necesidad. Ver `docs/DEPRECATION_BACKEND_OLD.md`.
+>
+> **backend_nautilus/** — CANÓNICO. Motor nuevo NautilusTrader. Backtest + live paper trading. Todo desarrollo nuevo va acá.
+>
+> Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
+> Ver `docs/MIGRACION_NAUTILUS.md` para el estado completo y deuda técnica.
+
+---
+
 ## Estado del Proyecto
 
 | Paso | Descripción | Estado |
@@ -165,6 +176,8 @@ RTB-Flow-v1.0/
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
+| **Nautilus backtester** | **backend_nautilus/ — 19 indicadores, YAMLSignalStrategy, TradeSimulator** | **✅** |
+| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling** | **✅** |
 | Paso 6 | Sensibilidad y Robustez | ⏳ |
 | Paso 7 | Crear y probar estrategias | ⏳ |
 | Paso 8 | Motor de Ejecución (trading real) | ⏳ |
