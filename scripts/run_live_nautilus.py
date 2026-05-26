@@ -115,7 +115,7 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--slippage-pct", type=float, default=0.01,
-        help="Simulated slippage per trade side (%%%). Default: 0.01.",
+        help="Simulated slippage per trade side (%%). Default: 0.01.",
     )
     parser.add_argument(
         "--fees-pct", type=float, default=0.055,
