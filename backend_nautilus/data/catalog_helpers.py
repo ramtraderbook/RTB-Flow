@@ -1,0 +1,126 @@
+"""Shared helpers for aggTrades parquet -> Nautilus TradeTick/Bar conversion.
+
+Used by both run_backtest_nautilus.py (live pandas path) and
+convert_aggTrades_to_catalog.py (catalog pre-build). Single source of truth
+for conversion to prevent fidelity drift.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId, TradeId, Symbol, Venue
+from nautilus_trader.model.instruments import CryptoPerpetual
+from nautilus_trader.model.objects import Money, Price, Quantity
+from nautilus_trader.model.currencies import BTC, USDT
+from nautilus_trader.test_kit.providers import TestInstrumentProvider
+
+
+# Canonical instrument — must match engine_runner.py
+def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float | Decimal | None = None):
+    """Return BTCUSDT perpetual instrument, optionally overriding fee rates.
+
+    Nautilus' TestInstrumentProvider uses Binance defaults maker=0.000200 and
+    taker=0.000180. RTB CLI/backtests often use configurable fees (e.g. 0.00055),
+    so native execution must be able to construct the same instrument with the
+    configured fee rate for PnL parity.
+    """
+    if taker_fee is None and maker_fee is None:
+        return TestInstrumentProvider.btcusdt_perp_binance()
+
+    taker = Decimal(str(taker_fee if taker_fee is not None else "0.000180"))
+    maker = Decimal(str(maker_fee if maker_fee is not None else "0.000200"))
+    return CryptoPerpetual(
+        instrument_id=InstrumentId(
+            symbol=Symbol("BTCUSDT-PERP"),
+            venue=Venue("BINANCE"),
+        ),
+        raw_symbol=Symbol("BTCUSDT"),
+        base_currency=BTC,
+        quote_currency=USDT,
+        settlement_currency=USDT,
+        is_inverse=False,
+        price_precision=1,
+        price_increment=Price.from_str("0.1"),
+        size_precision=3,
+        size_increment=Quantity.from_str("0.001"),
+        max_quantity=Quantity.from_str("1000.000"),
+        min_quantity=Quantity.from_str("0.001"),
+        max_notional=None,
+        min_notional=Money(10.00, USDT),
+        max_price=Price.from_str("809484.0"),
+        min_price=Price.from_str("261.1"),
+        margin_init=Decimal("0.0500"),
+        margin_maint=Decimal("0.0250"),
+        maker_fee=maker,
+        taker_fee=taker,
+        ts_event=1646199312128000000,
+        ts_init=1646199342953849862,
+    )
+
+
+INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+BAR_SPECS: dict[str, tuple[int, int, BarAggregation]] = {
+    "5m":  (300_000, 5, BarAggregation.MINUTE),
+    "15m": (900_000, 15, BarAggregation.MINUTE),
+    "1h":  (3_600_000, 1, BarAggregation.HOUR),
+    "4h":  (14_400_000, 4, BarAggregation.HOUR),
+    "1D":  (86_400_000, 1, BarAggregation.DAY),
+}
+
+
+def trade_ticks_from_df(df, instrument) -> list[TradeTick]:
+    ticks = []
+    for i, row in enumerate(df.itertuples(index=False)):
+        ts_ms = int(row.timestamp)
+        ts_ns = ts_ms * 1_000_000
+        aggressor = AggressorSide.SELLER if bool(row.is_buyer_maker) else AggressorSide.BUYER
+        ticks.append(
+            TradeTick(
+                instrument_id=instrument.id,
+                price=instrument.make_price(float(row.price)),
+                size=instrument.make_qty(float(row.quantity)),
+                aggressor_side=aggressor,
+                trade_id=TradeId(f"T{ts_ms}-{i}"),
+                ts_event=ts_ns,
+                ts_init=ts_ns,
+            )
+        )
+    return ticks
+
+
+def bars_from_df(df, instrument) -> list[Bar]:
+    bars = []
+    src = df[["timestamp", "price", "quantity"]].copy()
+    for _, (dur_ms, step, agg) in BAR_SPECS.items():
+        work = src.copy()
+        work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
+        grouped = work.groupby("period_start", sort=True).agg(
+            open=("price", "first"),
+            high=("price", "max"),
+            low=("price", "min"),
+            close=("price", "last"),
+            volume=("quantity", "sum"),
+        )
+        bar_type = BarType(
+            instrument.id,
+            BarSpecification(step, agg, PriceType.LAST),
+        )
+        for period_start, row in grouped.iterrows():
+            ts_ns = int(period_start + dur_ms) * 1_000_000
+            bars.append(
+                Bar(
+                    bar_type=bar_type,
+                    open=instrument.make_price(float(row.open)),
+                    high=instrument.make_price(float(row.high)),
+                    low=instrument.make_price(float(row.low)),
+                    close=instrument.make_price(float(row.close)),
+                    volume=instrument.make_qty(float(row.volume)),
+                    ts_event=ts_ns,
+                    ts_init=ts_ns,
+                )
+            )
+    return bars

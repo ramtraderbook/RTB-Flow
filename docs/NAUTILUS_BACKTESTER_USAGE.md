@@ -110,13 +110,13 @@ After a run, the output directory contains:
 | Determinism | Convention-based | Architecture-based (Rust core, single-threaded) |
 | Fidelity backtest↔live | Verified, convention | Identical engine in both modes |
 | Database persistence | Yes (SQLite) | No (JSON files only) |
-| Indicator cache | Yes (`--build-cache-dir`) | Not implemented |
+| Indicator cache | Yes (`--build-cache-dir`) | Yes (`scripts/build_cache_nautilus.py`, screening only) |
 | Módulo 3.3 (technical) | No | Yes — ATR, RSI, BB, EMA, SMA, WMA, MACD, Stoch, Donchian, Keltner, ROC, DMI in 5 TFs (115 keys) |
 
 ### When to use which
 
 - **Hunting edge on many strategies** → use legacy backtester + indicator cache
-  (`scripts/build_cache_incremental.py`). Much faster for batch evaluation.
+  (`scripts/build_cache_incremental.py`) or Nautilus cache (`scripts/build_cache_nautilus.py`) for bounded screening.
 - **Validating a specific strategy with maximum fidelity** → use Nautilus backtester.
   Same engine as future live execution, zero wall-clock risk.
 - **Debugging signal/trade parity** → use Nautilus backtester with `--verbose`.
@@ -145,6 +145,46 @@ mode.
 ---
 
 ## Troubleshooting
+
+### Cache invalidation and safe use (PR4)
+
+`backend_nautilus/backtest/cache.py` is the **canonical cache implementation** for PR4.
+
+- Cache key schema is strict:
+  `date + symbol + code_hash + actor_plan_hash + execution_mode`.
+- If any key component changes, cache entry is treated as stale and ignored.
+- On stale detection, loader logs a warning and forces fresh replay.
+
+`backend_nautilus/backtest/nautilus_cache.py` remains as compatibility/experimental path.
+It is not the canonical policy source for invalidation rules.
+
+Safe-use rules:
+
+1. Use cache only for **screening results — not verified execution**.
+2. Any candidate strategy MUST be re-run with full Nautilus backtest (orders/fills path) before claiming edge.
+3. Rebuild cache when:
+   - indicator actor code changes (`code_hash` drift),
+   - actor composition/planner changes (`actor_plan_hash` drift),
+   - execution mode changes.
+4. Incremental builds are idempotent: existing valid day-keys are skipped, missing keys are built.
+
+Parity scope note (current PR4 status):
+
+- `backend_nautilus/tests/test_cache_parity.py` includes:
+  - strict cache-layer parity checks at `1e-10` for snapshot replay wiring, and
+  - a full 3-day end-to-end gate (`2026-03-10` → `2026-03-12`) that builds Nautilus
+    cache snapshots and asserts cache-vs-fresh replay parity for signals/trades at
+    `1e-10` tolerance in compat execution mode.
+- Runtime expectation: the full 3-day gate is intentionally heavy. Recent local runs took
+  approximately **30-45 minutes** (`1 passed in 2725.76s`; full cache suite `6 passed in
+  1812.14s`). Do not place this gate in a fast pre-commit loop; use it as a fidelity gate
+  before promoting cache changes.
+
+### Catalog conversion stability (PR4)
+
+`scripts/convert_aggTrades_to_catalog.py` now writes JSON markers per day with source parquet signature
+(`size` + `mtime_ns`, plus day/symbol/schema). A day is skipped only when marker matches current source signature.
+If source parquet changes, conversion re-runs automatically for that day.
 
 ### `ImportError: No module named 'nautilus_trader'`
 

@@ -90,12 +90,12 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m py
 
 **Base branch**: `main` (stacked-to-main; after PR 3 merges)
 
-- [ ] 4.1 Stabilize Nautilus catalog conversion workflow
-- [ ] 4.2 Add cache key schema: date + symbol + code hash + actor plan hash + execution mode
-- [ ] 4.3 Add `test_cache_parity.py`: cache vs fresh replay at 1e-10 tolerance; run on 3 representative days
-- [ ] 4.4 Add cache invalidation on code hash change + warning
-- [ ] 4.5 Add `test_incremental_build.py`: idempotent re-run, only missing dates built
-- [ ] 4.6 Document cache invalidation and when safe to use
+- [x] 4.1 Stabilize Nautilus catalog conversion workflow
+- [x] 4.2 Add cache key schema: date + symbol + code hash + actor plan hash + execution mode
+- [x] 4.3 Add `test_cache_parity.py`: cache vs fresh replay at 1e-10 tolerance; run on 3 representative days
+- [x] 4.4 Add cache invalidation on code hash change + warning
+- [x] 4.5 Add `test_incremental_build.py`: idempotent re-run, only missing dates built
+- [x] 4.6 Document cache invalidation and when safe to use
 
 **Verification commands**:
 ```bash
