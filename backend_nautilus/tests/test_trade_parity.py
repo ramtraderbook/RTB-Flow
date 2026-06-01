@@ -35,6 +35,9 @@ MASTER_ROOT   = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 sys.path.insert(0, NAUTILUS_ROOT)
 
 DAY             = "2026-03-10"
+# 150k ticks on 2026-03-10 consistently reaches at least one full entry->exit
+# cycle for the diagnostic strategy while staying bounded for CI/runtime safety.
+MAX_TICKS       = int(os.getenv("RTB_TEST_TRADE_PARITY_MAX_TICKS", "150000"))
 STRAT_DIR       = os.path.join(MASTER_ROOT, "backend/signals/strategies")
 DATA_DIR        = Path(MASTER_ROOT) / "data"
 AGG_TRADES      = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
@@ -346,6 +349,8 @@ def _run_nautilus_harness() -> list[dict]:
 
     df = pd.read_parquet(str(AGG_TRADES))
     df = df.sort_values("timestamp").reset_index(drop=True)
+    if MAX_TICKS > 0:
+        df = df.head(MAX_TICKS)
 
     last_price = {"price": 95000.0}
     boundary = PeriodBoundaryTracker(actors_with_bar, INSTRUMENT_ID, last_price)
@@ -411,7 +416,15 @@ def test_ab_trade_history_matches_master(nautilus_trades):
     the Nautilus side is self-consistent and structurally correct.
     """
     trades = nautilus_trades
-    print(f"\n[D.1] Nautilus trades captured: {len(trades)}")
+    print(f"\n[D.1] Nautilus trades captured: {len(trades)} (max_ticks={MAX_TICKS})")
+
+    assert len(trades) > 0, (
+        "Parity gate no-op: captured 0 trades. Increase bounded window/ticks or "
+        "use a fixture window that includes a complete entry->exit cycle."
+    )
+    assert any(not t.get("is_partial", False) for t in trades), (
+        "Parity gate requires at least one full-close trade (non-partial)."
+    )
 
     # Every trade must have required fields set
     required_fields = ["entry_time", "direction", "exit_reason", "exit_time",

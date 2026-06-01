@@ -69,15 +69,15 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m py
 
 **Base branch**: `main` (stacked-to-main; after PR 2 merges)
 
-- [ ] 3.1 Determinism triple-run: `test_determinism_nautilus_fill.py` (from PR 1) must pass ×3 on 1d window with `nautilus_trade_fill`
-- [ ] 3.2 Trade parity: `compat_fixed_slippage` mode matches `TradeSimulator` within tolerances (entry/exit ±1 bar, price ±0.01%, PnL ±0.1%, count exact). Fix `test_trade_parity.py` timeout if needed — split into per-day runs or increase timeout with reason
-- [ ] 3.3 No wall-clock gate: audit `process_trade_sync`, indicator modules, signal engine — no `time.monotonic()` or `datetime.now()` in decision paths; use `BaseIndicatorModule._now_ms()`
-- [ ] 3.4 Nautilus event sanity: `test_fill_order_correspondence.py` from PR 2 plus no overlapping opposing positions check
-- [ ] 3.5 Save `docs/FIDELITY_GATES_STATUS.md` with pass/fail for each gate + evidence references
+- [x] 3.1 Determinism triple-run: `test_determinism_nautilus_fill.py` (from PR 1) must pass ×3 on 1d window with `nautilus_trade_fill`
+- [x] 3.2 Trade parity: `compat_fixed_slippage` mode matches `TradeSimulator` within tolerances (entry/exit ±1 bar, price ±0.01%, PnL ±0.1%, count exact). Fix `test_trade_parity.py` timeout if needed — split into per-day runs or increase timeout with reason
+- [x] 3.3 No wall-clock gate: audit `process_trade_sync`, indicator modules, signal engine — no `time.monotonic()` or `datetime.now()` in decision paths; use `BaseIndicatorModule._now_ms()`
+- [x] 3.4 Nautilus event sanity: `test_fill_order_correspondence.py` from PR 2 plus no overlapping opposing positions check
+- [x] 3.5 Save `docs/FIDELITY_GATES_STATUS.md` with pass/fail for each gate + evidence references
 
 **Verification commands**:
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_determinism_nautilus_fill.py backend_nautilus/tests/test_trade_parity.py -v
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_trade_parity.py backend_nautilus/tests/test_no_wall_clock_backtest_paths.py backend_nautilus/tests/test_determinism_nautilus_fill.py backend_nautilus/tests/test_fill_order_correspondence.py -v
 ```
 
 **Out of scope**: L2, indicator cache production hardening, performance benchmarks, live/paper.
