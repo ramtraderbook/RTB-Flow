@@ -158,8 +158,10 @@ RTB-Flow-v1.0/
 >
 > **backend_nautilus/** — CANÓNICO. Motor nuevo NautilusTrader. Backtest + live paper trading. Todo desarrollo nuevo va acá.
 >
+> **Guardrail crítico:** la migración NO se considera completa hasta que `YAMLSignalStrategy` envíe órdenes Nautilus y los fills/PnL salgan de `SimulatedExchange`/eventos Nautilus. El `TradeSimulator` actual es modo compatibilidad/paridad, no la ejecución final.
+>
 > Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
-> Ver `docs/MIGRACION_NAUTILUS.md` para el estado completo y deuda técnica.
+> Ver `docs/MIGRACION_NAUTILUS.md` y `docs/NAUTILUS_COMPLETION_PLAN.md` para el estado completo y deuda técnica.
 
 ---
 
@@ -176,8 +178,8 @@ RTB-Flow-v1.0/
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
-| **Nautilus backtester** | **backend_nautilus/ — 19 indicadores, YAMLSignalStrategy, TradeSimulator** | **✅** |
-| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling** | **✅** |
+| **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; ejecución Nautilus-native pendiente** | **⏳** |
+| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper/fills Nautilus-native pendiente** | **⏳** |
 | Paso 6 | Sensibilidad y Robustez | ⏳ |
 | Paso 7 | Crear y probar estrategias | ⏳ |
 | Paso 8 | Motor de Ejecución (trading real) | ⏳ |
