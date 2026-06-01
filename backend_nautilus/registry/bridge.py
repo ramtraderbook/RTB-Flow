@@ -6,8 +6,8 @@ two-argument call to the flat adapter call, and implements get_module() with the
 active-module sentinel logic from base.py:192.
 
 Active modules by backtest mode:
-  precise → {general, orderflow}
-  full    → {general, orderflow, depth}
+  precise → {general, orderflow, technical}
+  full    → {general, orderflow, technical, depth}
 
 get_module(name) → _MODULE_STUB (truthy) if name in active_modules, else None.
 A truthy stub (not None) passes the `is None` gate in trigger_evaluator without
@@ -37,10 +37,10 @@ _MODULE_STUB = _ModuleStub()
 
 # Active modules per backtest mode name.
 ACTIVE_MODULES: dict[str, frozenset[str]] = {
-    "precise": frozenset({"general", "orderflow"}),
-    "full": frozenset({"general", "orderflow", "depth"}),
+    "precise": frozenset({"general", "orderflow", "technical"}),
+    "full": frozenset({"general", "orderflow", "technical", "depth"}),
     # fast mode: same as precise (depth not active)
-    "fast": frozenset({"general", "orderflow"}),
+    "fast": frozenset({"general", "orderflow", "technical"}),
 }
 
 

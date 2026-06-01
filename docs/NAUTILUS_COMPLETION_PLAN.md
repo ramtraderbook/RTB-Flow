@@ -1,0 +1,160 @@
+# Nautilus Completion Plan
+
+Este documento define qué falta para que RTB-Flow use NautilusTrader de verdad como motor canónico de backtest, paper y futura ejecución real.
+
+## Respuesta corta
+
+La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilus ya aporta kernel, clock y dispatch; sin embargo, la ejecución económica sigue pasando por `TradeSimulator` en `YAMLSignalStrategy`. La meta final es que las señales YAML generen órdenes Nautilus y que los trades/PnL salgan de `SimulatedExchange` y de los eventos de fill/posición.
+
+## Estado actual
+
+| Área | Estado | Confianza |
+|---|---|---|
+| BacktestEngine / streaming | Integrado | Media-alta |
+| Indicadores 3.0/3.1 como Actors | Portados, con tests de paridad por familias | Media-alta |
+| Módulo 3.3 técnico | Integrado vía `TechnicalIndicatorsActor` | Alta para sanity, falta uso amplio en YAMLs |
+| YAMLSignalStrategy | Evalúa señales dentro de Nautilus | Media |
+| Fills/PnL | Aún usa `TradeSimulator` | No es cutover final |
+| Actor minimal VAH | Optimización específica | Experimental, no default confiable |
+| Full actor plan VAH | Canónico por ahora | Más lento y produce resultados distintos al minimal |
+| Long backtests | Mejoraron en modo minimal, pero full plan sigue lento | Insuficiente para hunt masivo |
+
+## Qué NO se acepta como solución final
+
+- Optimizar sacando actores “porque esta YAML no los usa” sin un planner genérico y pruebas de paridad.
+- Declarar fidelity completa mientras los fills salen de `TradeSimulator` y no de Nautilus.
+- Ajustar indicadores para que cuadre una estrategia concreta.
+- Usar resultados de un plan minimal experimental como prueba de edge.
+
+## Arquitectura objetivo
+
+```text
+Data histórica/live
+  -> Nautilus BacktestEngine / TradingNode
+  -> Actors RTB 3.0 + 3.1 + TechnicalIndicatorsActor 3.3
+  -> RegistryAdapter / bridge
+  -> YAMLSignalStrategy
+  -> submit_order / close_position
+  -> SimulatedExchange o LiveExecutionClient
+  -> order/fill/position events
+  -> métricas/reportes/paper state
+```
+
+## Plan por etapas
+
+### 1. Seguridad primero
+
+- Documentar estado real.
+- Detectar procesos activos antes de pruebas API/frontend.
+- Arreglar `--info` del CLI.
+- Marcar cualquier actor minimal como experimental.
+- Investigar por qué el full actor plan y el minimal VAH divergen antes de promover cualquier optimización.
+
+### 2. Planner genérico de actores
+
+Crear un planner que lea la YAML y determine actores requeridos por:
+
+- condiciones required/optional;
+- exit conditions;
+- sizing;
+- market mode/context;
+- indicadores 3.3;
+- dependencias implícitas de exits y contexto.
+
+La regla: si el planner acelera, debe producir los mismos trades que el plan completo.
+
+### 3. Ejecución Nautilus-native
+
+Agregar modos:
+
+| Modo | Uso |
+|---|---|
+| `compat_fixed_slippage` | Comparar contra resultados actuales con `TradeSimulator`. |
+| `nautilus_trade_fill` | Órdenes Nautilus + trade tick matching. Primer modo real. |
+| `nautilus_l2_fill` | Órdenes Nautilus + L2/depth cuando haya cobertura. |
+
+### 4. Gates de fidelity
+
+Antes de confiar en un backtest:
+
+- determinismo ×3;
+- no wall-clock leaks;
+- full actor plan vs dependency plan;
+- compat simulator vs resultados actuales;
+- Nautilus events sanity;
+- benchmark de performance.
+
+### 5. Performance después de fidelity
+
+Primero correctness. Después:
+
+- catalog preconvertido;
+- cache de stream de indicadores Nautilus;
+- batch eval contra snapshots;
+- finalistas siempre pasan por backtest Nautilus completo.
+
+## Avance ejecutado en la sesión 2026-05-28
+
+Se usó flujo de agentes en modo scout read-only. Los reportes quedaron en `.pi/agent-reports/`:
+
+| Agente | Archivo | Hallazgo principal |
+|---|---|---|
+| Scout A | `.pi/agent-reports/scout-A-divergence.md` | El minimal VAH no es dependency-closed: usa `OISignalsActor` sin `DeltaActor` y cambia cadence de `VolumeProfileActor`, afectando `vah_1D_position`. |
+| Scout B | `.pi/agent-reports/scout-B-actor-planner.md` | El planner debe mapear familias de indicadores a actores, incluir dependencias implícitas de contexto/exits y corregir orden `FootprintActor` → `LevelRejectionActor`, `DeltaActor` → `OISignalsActor`. |
+| Scout C | `.pi/agent-reports/scout-C-nautilus-orders.md` | El cutover final debe agregar `execution_mode`, conservar compatibilidad y migrar a `submit_order` + eventos Nautilus; además el fee del instrumento Nautilus difiere del CLI actual. |
+
+Cambios ya aplicados:
+
+- `scripts/run_backtest_nautilus.py --info` funciona sin `--strategy/--from/--to`.
+- El plan minimal VAH quedó detrás de `RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN=1` y emite warning.
+- Se creó `backend_nautilus/backtest/actor_planner.py` con manifest inicial de dependencias.
+- Se agregaron tests de planner y guardrails.
+- `RegistryBridge` ahora activa el módulo `technical` para que Módulo 3.3 pueda evaluarse desde YAML.
+
+Tests verdes relevantes:
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_actor_planner.py backend_nautilus/tests/test_registry_bridge.py -q
+# 12 passed
+```
+
+## Hallazgo nuevo: full plan vs minimal plan
+
+Después de poner el plan minimal detrás de `RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN=1`, una prueba de 1 día mostró divergencia:
+
+| Run | Tiempo aprox. | Trades | PnL |
+|---|---:|---:|---:|
+| Full actor plan default | ~109s | 2 | +0.99 |
+| Minimal VAH experimental | ~16.9s | 2 | +4.35 |
+
+Esto confirma que el plan minimal **no es parity-equivalente**. Se puede usar para profiling local, pero no para validar edge ni para tomar decisiones de estrategia.
+
+## Proceso activo detectado
+
+En esta sesión se detectaron procesos activos permanentes del proyecto:
+
+- `scripts/supervisor.py start`
+- `uvicorn backend.main:app`
+- `npm run dev` / Vite frontend
+
+No se deben matar sin aprobación explícita.
+
+También se lanzaron 3 scouts `pi -p` para investigación. Tras escribir sus reportes quedaron colgados sin modificar archivos; por aprobación del usuario se mataron sus procesos (`41792`, `11588`, `22608` y shells asociados `16664`, `44920`, `43356`).
+
+## Criterio de “migration complete”
+
+La migración se considera completa solo cuando:
+
+- la estrategia genera órdenes Nautilus;
+- los fills/PnL salen de Nautilus `SimulatedExchange` en backtest;
+- paper/live usan el mismo path de Strategy;
+- los indicadores 3.0/3.1/3.3 están seleccionados por planner o full plan con paridad probada;
+- performance permite validar rangos útiles sin romper fidelity.
+
+## Artefactos SDD
+
+Ver:
+
+- `openspec/changes/2026-05-28-complete-nautilus-execution-cutover/proposal.md`
+- `openspec/changes/2026-05-28-complete-nautilus-execution-cutover/design.md`
+- `openspec/changes/2026-05-28-complete-nautilus-execution-cutover/tasks.md`

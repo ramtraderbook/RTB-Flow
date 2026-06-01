@@ -213,6 +213,7 @@ def test_tick_does_not_trigger_evaluate():
     """Spec FR-SS-CADENCE: on_trade_tick must NOT call _evaluate (eval is in on_bar)."""
     strat = _make_wired_strategy()
     strat._bridge._adapter.set("ohlcv_close", 50000.0)
+    assert strat._freshness_tracker is None
 
     evaluate_calls = []
     strat._evaluate = lambda now_ms: evaluate_calls.append(now_ms)

@@ -1,4 +1,51 @@
+import { Component } from 'react'
 import NautilusPanel from '../components/nautilus/NautilusPanel'
+
+class NautilusErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null, errorInfo: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+
+  componentDidCatch(error, errorInfo) {
+    this.setState({ errorInfo })
+    console.error('[NautilusPage] Render crash captured', error, errorInfo)
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          style={{
+            background: '#111827',
+            border: '1px solid #7f1d1d',
+            borderRadius: 8,
+            color: '#e5e7eb',
+            fontFamily: 'monospace',
+            fontSize: 12,
+            padding: 16,
+          }}
+        >
+          <div style={{ color: '#f87171', fontWeight: 'bold', marginBottom: 8 }}>
+            Nautilus panel crashed, but the backtest process may still be running.
+          </div>
+          <div style={{ color: '#9ca3af', marginBottom: 10 }}>
+            Reload this page to reattach to the active run. Check the browser console for the captured stack trace.
+          </div>
+          <pre style={{ whiteSpace: 'pre-wrap', color: '#fca5a5', margin: 0 }}>
+            {String(this.state.error?.message || this.state.error)}
+          </pre>
+        </div>
+      )
+    }
+
+    return this.props.children
+  }
+}
 
 export default function NautilusPage() {
   return (
@@ -12,7 +59,9 @@ export default function NautilusPage() {
         gap: '8px',
       }}
     >
-      <NautilusPanel />
+      <NautilusErrorBoundary>
+        <NautilusPanel />
+      </NautilusErrorBoundary>
     </div>
   )
 }

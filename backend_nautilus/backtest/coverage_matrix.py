@@ -1,0 +1,95 @@
+"""Official indicator coverage matrix for Nautilus migration.
+
+This is the single source of truth mapping every legacy indicator family
+to its Nautilus actor and parity test. Used by the Actor Planner to gate
+backtests and by the CLI to report coverage in metrics.json.
+
+DO NOT manually edit status fields — they are derived from actor_planner.py
+mappings and test file presence. Run `test_coverage_matrix.py` to validate.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+Status = Literal["ready", "partial", "unsupported", "not_mapped"]
+
+
+@dataclass(frozen=True)
+class CoverageEntry:
+    family: str
+    module: str
+    actor: str
+    parity_test: str
+    status: Status
+    notes: str = ""
+
+
+COVERAGE_ENTRIES: list[CoverageEntry] = [
+    # ── Módulo 3.0 — General ──
+    CoverageEntry("vwap_session*, vwap_*_tap, price_vs_vwap_*", "3.0", "VWAPActor", "test_vwap_parity.py", "ready"),
+    CoverageEntry("vwap_weekly*, vwap_monthly*, vwap_semiannual*, vwap_annual*", "3.0", "VwapMultiperiodActor", "test_vwap_multiperiod_parity.py", "ready"),
+    CoverageEntry("vwap_{tf}", "3.0", "VWAPActor", "test_vwap_parity.py", "ready"),
+    CoverageEntry("ohlcv_close, ohlcv_{tf}_open/high/low/close", "3.0", "OHLCVActor", "test_ohlcv_parity.py", "ready"),
+    CoverageEntry("bar_stats_{tf}_*, bar_stats_4h_history", "3.0", "BarStatsActor", "test_bar_stats_parity.py", "ready"),
+    CoverageEntry("volume_{tf}*, trades_{tf}*", "3.0", "GeneralAccumulatorsActor", "test_general_accumulators_parity.py", "ready"),
+    CoverageEntry("oi_current, oi_trend_*, oi_change_*, oi_percentile_*, oi_divergence, oi_flush", "3.0", "OITrackerActor", "test_oi_tracker_parity.py", "ready"),
+    CoverageEntry("vpoc_{tf}, vah_{tf}, val_{tf}, naked_vpoc*", "3.0", "VolumeProfileActor", "test_volume_profile_parity.py", "ready"),
+    CoverageEntry("price_high_*, price_low_*, price_range_*, price_daily_*, price_weekly_*", "3.0", "PriceLevelsActor", "test_price_levels_parity.py", "ready"),
+    CoverageEntry("funding_*", "3.0", "unsupported", "none", "unsupported", "Diferido: sin data histórica forward-only"),
+    CoverageEntry("net_ls_ratio, net_*", "3.0", "unsupported", "none", "unsupported", "Diferido: Binance retiene topLongShortPositionRatio solo 30d"),
+
+    # ── Módulo 3.1 — Order Flow ──
+    CoverageEntry("cvd_*", "3.1", "CVDActor", "test_cvd_parity.py", "ready"),
+    CoverageEntry("delta_*", "3.1", "DeltaActor", "test_delta_parity.py", "ready"),
+    CoverageEntry("aggressive_*", "3.1", "AggressiveOrderTrackerActor", "test_aggressive_parity.py", "ready"),
+    CoverageEntry("absorption_*", "3.1", "AbsorptionActor", "test_absorption_parity.py", "ready"),
+    CoverageEntry("imbalance_*", "3.1", "ImbalanceActor", "test_imbalance_parity.py", "ready"),
+    CoverageEntry("trapped_*", "3.1", "TrappedActor", "test_trapped_parity.py", "ready"),
+    CoverageEntry("sweep_*", "3.1", "SweepActor", "test_sweep_parity.py", "ready"),
+    CoverageEntry("footprint_*", "3.1", "FootprintActor", "test_footprint_parity.py", "ready"),
+    CoverageEntry("level_rejection_*", "3.1", "LevelRejectionActor", "test_level_rejection_parity.py", "ready"),
+    CoverageEntry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*", "3.1", "OISignalsActor", "test_oi_signals_parity.py", "ready"),
+    CoverageEntry("liq_*", "3.1", "unsupported", "none", "unsupported", "Sin LiquidationActor Nautilus. Requiere forceOrder stream."),
+
+    # ── Módulo 3.2 — Depth ──
+    CoverageEntry("dom_*", "3.2", "unsupported", "none", "unsupported", "Requiere modo full con depth snapshots"),
+    CoverageEntry("ob_depth_*", "3.2", "unsupported", "none", "unsupported", "Requiere modo full con depth snapshots"),
+    CoverageEntry("pulling_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("stacking_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("walls_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("lthttf_*, channeling_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("spoofing_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("layering_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("flipping_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("exhaustion_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("sat_on_bid, sat_on_offer, passive_absorption_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("pay_movement_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("nearest_persistent_*, persistent_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+    CoverageEntry("passive_levels_*", "3.2", "unsupported", "none", "unsupported", "Requiere PassiveLevelTracker Nautilus"),
+    CoverageEntry("heatmap_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
+
+    # ── Módulo 3.3 — Technical (net-new in Nautilus) ──
+    CoverageEntry("atr_{tf}, rsi_{tf}, ema_{tf}_*, sma_{tf}_*, wma_{tf}_*, bb_{tf}_*, macd_{tf}, stoch_{tf}_*, donchian_{tf}_*, keltner_{tf}_*, dmi_*_{tf}, roc_{tf}", "3.3", "TechnicalIndicatorsActor", "test_technical_indicators.py", "ready", "Net-new Nautilus: sin legacy counterpart"),
+]
+
+
+def get_ready_families() -> list[str]:
+    return [e.family for e in COVERAGE_ENTRIES if e.status == "ready"]
+
+
+def get_unsupported_families() -> list[str]:
+    return [e.family for e in COVERAGE_ENTRIES if e.status == "unsupported"]
+
+
+def get_coverage_summary() -> dict:
+    total = len(COVERAGE_ENTRIES)
+    ready = sum(1 for e in COVERAGE_ENTRIES if e.status == "ready")
+    unsupported = sum(1 for e in COVERAGE_ENTRIES if e.status == "unsupported")
+    return {
+        "total_families": total,
+        "ready": ready,
+        "unsupported": unsupported,
+        "partial": total - ready - unsupported,
+        "coverage_pct": round(ready / total * 100, 1) if total > 0 else 0.0,
+    }

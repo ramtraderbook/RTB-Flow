@@ -21,8 +21,15 @@ from backend_nautilus.utils.logger import get_logger
 logger = get_logger("signals.strategy_loader")
 
 
-def load_strategies(strategies_dir: str) -> Dict[str, Strategy]:
-    """Carga todas las estrategias .yaml de un directorio."""
+def load_strategies(
+    strategies_dir: str,
+    strategy_name: Optional[str] = None,
+) -> Dict[str, Strategy]:
+    """Carga estrategias .yaml de un directorio.
+
+    Si strategy_name no es None, solo carga el archivo cuyo nombre de archivo
+    (sin extensión) coincida exactamente con strategy_name.
+    """
     strategies: Dict[str, Strategy] = {}
 
     if not os.path.isdir(strategies_dir):
@@ -33,6 +40,12 @@ def load_strategies(strategies_dir: str) -> Dict[str, Strategy]:
         if not filename.endswith(".yaml") and not filename.endswith(".yml"):
             continue
         filepath = os.path.join(strategies_dir, filename)
+
+        if strategy_name is not None:
+            basename = os.path.splitext(filename)[0]
+            if basename != strategy_name:
+                continue
+
         try:
             strategy = _load_from_file(filepath)
             if strategy:

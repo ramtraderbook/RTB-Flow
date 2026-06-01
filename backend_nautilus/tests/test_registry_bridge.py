@@ -47,16 +47,19 @@ def test_get_module_precise_depth_is_none():
     assert bridge.get_module("depth") is None
 
 
-def test_get_module_general_orderflow_truthy():
-    """get_module('general') and get_module('orderflow') are truthy in precise."""
+def test_get_module_general_orderflow_technical_truthy():
+    """get_module('general'), 'orderflow', and 'technical' are truthy in precise."""
     bridge, _ = make_bridge("precise")
     general = bridge.get_module("general")
     orderflow = bridge.get_module("orderflow")
+    technical = bridge.get_module("technical")
     assert general is not None, "general must be truthy (not None)"
     assert orderflow is not None, "orderflow must be truthy (not None)"
+    assert technical is not None, "technical must be truthy (not None)"
     # Explicit truthiness check
     assert bool(general)
     assert bool(orderflow)
+    assert bool(technical)
 
 
 def test_get_module_full_depth_truthy():

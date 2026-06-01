@@ -1061,6 +1061,7 @@ def _build_actors_and_strategy(
         backtest_mode="precise",   # controls active modules in RegistryBridge
         backtest_config=sim_config,
         live_mode=True,            # INFO logs, _backtest_mode=False on sub-components
+        strategy_name=getattr(sim_config, "strategy_name", None),
     )
     strategy_inst = YAMLSignalStrategy(strat_config)
 

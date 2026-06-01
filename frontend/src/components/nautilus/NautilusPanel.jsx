@@ -364,6 +364,7 @@ export default function NautilusPanel() {
     pollTimer.current = setInterval(async () => {
       try {
         const r = await fetch(`${API_BASE}/runs/${id}/status`)
+        if (!r.ok) throw new Error(`Status request failed: ${r.status}`)
         const data = await r.json()
         setRunStatus(data)
         if (data.status === 'done') {
@@ -381,6 +382,34 @@ export default function NautilusPanel() {
       }
     }, POLL_INTERVAL_MS)
   }, [])
+
+  // Reattach to an active backend run after reload or a recovered UI crash.
+  useEffect(() => {
+    let cancelled = false
+
+    async function rehydrateActiveRun() {
+      try {
+        const r = await fetch(`${API_BASE}/runs`)
+        if (!r.ok) return
+        const runs = await r.json()
+        const active = Array.isArray(runs)
+          ? runs.find((run) => run.status === 'running' || run.status === 'queued')
+          : null
+        if (!active || cancelled) return
+
+        setRunId(active.run_id)
+        setRunStatus(active)
+        setResult(null)
+        setError(null)
+        startPolling(active.run_id)
+      } catch (e) {
+        // Best-effort rehydration only; normal page usage must continue.
+      }
+    }
+
+    rehydrateActiveRun()
+    return () => { cancelled = true }
+  }, [startPolling])
 
   useEffect(() => {
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }

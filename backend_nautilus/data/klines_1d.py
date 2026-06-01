@@ -16,6 +16,7 @@ Design invariants:
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +26,7 @@ def aggregate_klines_1d(
     data_dir: str | Path,
     replay_start_ms: int,
     symbol: str = "btcusdt",
+    max_days: int | None = 365,
 ) -> list[dict]:
     """Aggregate 1m klines parquet files into daily OHLCV bars.
 
@@ -47,6 +49,24 @@ def aggregate_klines_1d(
         return []
 
     parquet_files = sorted(klines_dir.glob("*.parquet"))
+    if max_days is not None and max_days > 0:
+        # Seed consumers only use bounded trailing windows (up to 365 daily
+        # klines). Do not scan the full 1m history on every Nautilus run.
+        dated = []
+        for fpath in parquet_files:
+            try:
+                dated.append((datetime.strptime(fpath.stem, "%Y-%m-%d").replace(tzinfo=timezone.utc), fpath))
+            except ValueError:
+                dated = []
+                break
+        if dated:
+            replay_day = datetime.fromtimestamp(replay_start_ms / 1000, tz=timezone.utc)
+            latest_day = min(replay_day, max(day for day, _ in dated))
+            start_day = latest_day - timedelta(days=max_days + 1)
+            parquet_files = [
+                fpath for day, fpath in dated
+                if start_day <= day <= latest_day
+            ]
     if not parquet_files:
         return []
 
@@ -105,4 +125,6 @@ def aggregate_klines_1d(
             "timestamp": timestamp,
         })
 
+    if max_days is not None and max_days > 0:
+        return result[-max_days:]
     return result

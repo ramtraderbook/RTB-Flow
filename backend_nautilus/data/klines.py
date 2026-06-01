@@ -15,6 +15,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +26,7 @@ def aggregate_klines(
     replay_start_ms: int,
     interval_ms: int,
     symbol: str = "btcusdt",
+    max_bars: int | None = None,
 ) -> list[dict]:
     """Aggregate 1m klines parquet files into OHLCV bars of arbitrary interval.
 
@@ -48,6 +50,26 @@ def aggregate_klines(
         return []
 
     parquet_files = sorted(klines_dir.glob("*.parquet"))
+    if max_bars is not None and max_bars > 0:
+        # Actor seed paths only consume the trailing N closed bars. Avoid reading
+        # the entire 1m history for every Nautilus run; include one extra day so
+        # the first/last aggregated buckets remain complete at UTC boundaries.
+        dated = []
+        for fpath in parquet_files:
+            try:
+                dated.append((datetime.strptime(fpath.stem, "%Y-%m-%d").replace(tzinfo=timezone.utc), fpath))
+            except ValueError:
+                dated = []
+                break
+        if dated:
+            replay_day = datetime.fromtimestamp(replay_start_ms / 1000, tz=timezone.utc)
+            latest_day = min(replay_day, max(day for day, _ in dated))
+            lookback_days = (max_bars * interval_ms) // 86_400_000 + 2
+            start_day = latest_day - timedelta(days=lookback_days)
+            parquet_files = [
+                fpath for day, fpath in dated
+                if start_day <= day <= latest_day
+            ]
     if not parquet_files:
         return []
 
@@ -106,6 +128,8 @@ def aggregate_klines(
             "timestamp": timestamp,
         })
 
+    if max_bars is not None and max_bars > 0:
+        return result[-max_bars:]
     return result
 
 
@@ -113,15 +137,17 @@ def aggregate_klines_1h(
     data_dir: str | Path,
     replay_start_ms: int,
     symbol: str = "btcusdt",
+    max_bars: int | None = 720,
 ) -> list[dict]:
     """Aggregate 1m parquet files into 1h OHLCV bars (I-8 compliant)."""
-    return aggregate_klines(data_dir, replay_start_ms, 3_600_000, symbol=symbol)
+    return aggregate_klines(data_dir, replay_start_ms, 3_600_000, symbol=symbol, max_bars=max_bars)
 
 
 def aggregate_klines_5m(
     data_dir: str | Path,
     replay_start_ms: int,
     symbol: str = "btcusdt",
+    max_bars: int | None = 48,
 ) -> list[dict]:
     """Aggregate 1m parquet files into 5m OHLCV bars (I-8 compliant)."""
-    return aggregate_klines(data_dir, replay_start_ms, 300_000, symbol=symbol)
+    return aggregate_klines(data_dir, replay_start_ms, 300_000, symbol=symbol, max_bars=max_bars)

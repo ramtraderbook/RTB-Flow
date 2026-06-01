@@ -67,6 +67,8 @@ _LOGS_DIR = _PROJECT_ROOT / "logs"
 _CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 
 _RUNS_MAX_KEEP = 30
+_LOG_TAIL_BYTES = 64 * 1024
+_PROGRESS_SCAN_BYTES = 256 * 1024
 
 # Temp dir for inline YAML runs — created inside the run output dir.
 _YAML_INLINE_FILENAME = "_strategy_inline.yaml"
@@ -245,8 +247,7 @@ def _parse_progress_from_log(log_path: Path, total_days: int) -> float:
     if not log_path or not log_path.exists() or total_days == 0:
         return 0.0
     try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-            content = fh.read()
+        content = _read_log_tail(log_path, max_bytes=_PROGRESS_SCAN_BYTES)
         # Count "[Nautilus] Day N/M" occurrences
         import re
         matches = re.findall(r"\[Nautilus\] Day (\d+)/\d+", content)
@@ -256,6 +257,18 @@ def _parse_progress_from_log(log_path: Path, total_days: int) -> float:
         return min(99.0, round(completed / total_days * 100.0, 1))
     except Exception:
         return 0.0
+
+
+def _read_log_tail(log_path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
+    """Read at most max_bytes from the end of a UTF-8 log file."""
+    if not log_path or not log_path.exists():
+        return ""
+    size = log_path.stat().st_size
+    with open(log_path, "rb") as fh:
+        if size > max_bytes:
+            fh.seek(-max_bytes, os.SEEK_END)
+        data = fh.read()
+    return data.decode("utf-8", errors="replace")
 
 
 # ── YAML validation helper ─────────────────────────────────────────────────────
@@ -406,7 +419,8 @@ async def run_backtest(body: RunBody) -> dict:
                 },
             )
 
-        strategy_name = validation["strategy_name"] or "inline"
+        raw_strategy_name = validation["strategy_name"] or "inline"
+        strategy_name = raw_strategy_name.replace(" ", "_")
         # strategies_dir_for_run and inline_yaml_path set after output dir is created
         inline_yaml_path = None  # placeholder — set below
         strategies_dir_for_run = None  # placeholder
@@ -456,8 +470,7 @@ async def run_backtest(body: RunBody) -> dict:
     # For inline mode: write YAML to a file named after the strategy inside the output dir.
     # The CLI _find_strategy_file() looks for {strategy_name}.yaml in strategies_dir.
     if has_yaml:
-        safe_name = strategy_name.replace(" ", "_")
-        inline_yaml_path = run.out_dir / f"{safe_name}.yaml"
+        inline_yaml_path = run.out_dir / f"{strategy_name}.yaml"
         inline_yaml_path.write_text(body.yaml_content, encoding="utf-8")
         strategies_dir_for_run = str(run.out_dir)
 
@@ -479,7 +492,7 @@ async def run_backtest(body: RunBody) -> dict:
         "--slippage-pct", str(body.slippage_pct),
         "--fees-pct", str(body.fees_pct),
         "--output", str(run.out_dir),
-        "--verbose",
+        "--progress",
     ]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
@@ -491,6 +504,7 @@ async def run_backtest(body: RunBody) -> dict:
             stdout=fh,
             stderr=subprocess.STDOUT,
             env=env,
+            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
         )
     except Exception as exc:
         run.status = "error"
@@ -568,8 +582,7 @@ async def get_run_status(run_id: str) -> dict:
     # Attach log tail
     if run.log_path and run.log_path.exists():
         try:
-            with open(run.log_path, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
+            lines = _read_log_tail(run.log_path).splitlines(keepends=True)
             out["log_tail"] = "".join(lines[-30:])
         except Exception as exc:
             out["log_tail"] = f"[error reading log: {exc}]"
@@ -626,7 +639,15 @@ async def delete_run(run_id: str) -> dict:
 
     if run.proc and run.status == "running":
         try:
-            run.proc.terminate()
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(run.proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            else:
+                run.proc.terminate()
             run.status = "cancelled"
             run.finished_at = time.time()
             logger.info("Nautilus run %s cancelled (SIGTERM)", run_id)
