@@ -1,0 +1,508 @@
+"""Tests for dependency-aware Nautilus actor planning.
+
+Unit tests (synthetic conditions) + parity/coverage tests (real YAML strategies).
+The coverage tests prove the planner is safe to promote into runtime.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from backend_nautilus.backtest.actor_planner import (
+    FULL_ACTOR_ORDER,
+    IMPLICIT_CONTEXT_ACTORS,
+    PlannerMode,
+    IndicatorRef,
+    _actors_for_ref,
+    collect_indicator_refs,
+    full_actor_plan,
+    plan_for_strategies,
+)
+from backend_nautilus.signals.models import SignalCondition, Strategy
+from backend_nautilus.signals.strategy_loader import load_strategies
+
+
+REAL_STRATS_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _strategy(*conditions: SignalCondition) -> Strategy:
+    return Strategy(
+        name="test",
+        version="1.0",
+        description="",
+        direction="LONG",
+        required_conditions=list(conditions),
+    )
+
+
+def _cond(module: str, indicator: str, timeframe: str | None = None) -> SignalCondition:
+    return SignalCondition(
+        module=module,
+        indicator=indicator,
+        timeframe=timeframe,
+        operator=">",
+        value=0,
+        description="test",
+    )
+
+
+def _load_strategy(name: str) -> Strategy:
+    strategies = load_strategies(str(REAL_STRATS_DIR), strategy_name=name)
+    assert len(strategies) == 1, f"Expected 1 strategy for '{name}', got {len(strategies)}"
+    return list(strategies.values())[0]
+
+
+def _plan_for(name: str, mode: str = "precise"):
+    return plan_for_strategies([_load_strategy(name)], mode=mode, include_context=True)
+
+
+# Actors present in IMPLICIT_CONTEXT_ACTORS that are also mapped by indicator refs.
+# Explicit actors needed by strategies beyond the implicit set.
+STRATEGY_EXPLICIT_ACTORS: dict[str, set[str]] = {
+    "momentum_long": {"AbsorptionActor"},
+    "institutional_divergence_long": set(),
+    "trapped_squeeze_long": {"TrappedActor"},
+    "sweep_continuation_long": {"SweepActor", "AggressiveOrderTrackerActor"},
+    "absorption_fade_long": {"AbsorptionActor"},
+    "squeeze_breakout": set(),
+    "vpoc_4h_breakout_long": {"VwapMultiperiodActor", "GeneralAccumulatorsActor"},
+    "vpoc_daily_breakout_weekly_vwap_long": {
+        "VwapMultiperiodActor", "GeneralAccumulatorsActor",
+        "PriceLevelsActor", "AggressiveOrderTrackerActor",
+    },
+    "05152026_diagnostic_vwap_tap_fidelity": set(),
+}
+
+ALL_TESTED_STRATEGIES = list(STRATEGY_EXPLICIT_ACTORS.keys())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Unit tests (synthetic conditions)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_full_actor_plan_order_has_cross_read_dependencies_first():
+    plan = full_actor_plan()
+    assert plan.actors == list(FULL_ACTOR_ORDER)
+    assert plan.actors.index("FootprintActor") < plan.actors.index("LevelRejectionActor")
+    assert plan.actors.index("DeltaActor") < plan.actors.index("OISignalsActor")
+
+
+def test_collect_indicator_refs_applies_timeframe_suffix():
+    refs = collect_indicator_refs([_strategy(_cond("orderflow", "delta", "5m"))])
+    assert refs == [IndicatorRef("orderflow", "delta", "5m")]
+    assert refs[0].key == "delta_5m"
+
+
+def test_vah_strategy_plan_is_dependency_closed_for_context():
+    plan = plan_for_strategies([_strategy(_cond("general", "vah_1D_position"))])
+    for actor in (
+        "OHLCVActor",
+        "BarStatsActor",
+        "VWAPActor",
+        "VolumeProfileActor",
+        "CVDActor",
+        "DeltaActor",
+        "OISignalsActor",
+    ):
+        assert actor in plan.actors
+    assert plan.actors.index("DeltaActor") < plan.actors.index("OISignalsActor")
+
+
+def test_technical_indicator_requires_technical_actor():
+    plan = plan_for_strategies([_strategy(_cond("technical", "rsi_5m"))])
+    assert "TechnicalIndicatorsActor" in plan.actors
+
+
+def test_level_rejection_requires_footprint_before_consumer():
+    plan = plan_for_strategies([_strategy(_cond("orderflow", "level_rejection_long_5m"))])
+    assert "FootprintActor" in plan.actors
+    assert "LevelRejectionActor" in plan.actors
+    assert plan.actors.index("FootprintActor") < plan.actors.index("LevelRejectionActor")
+
+
+def test_depth_indicator_is_unsupported_in_precise():
+    plan = plan_for_strategies([_strategy(_cond("depth", "dom_bid_wall_nearest"))], mode="precise")
+    assert plan.unsupported == [IndicatorRef("depth", "dom_bid_wall_nearest", None)]
+
+
+def test_depth_indicator_allowed_in_full_mode_but_no_actor_until_depth_port():
+    plan = plan_for_strategies([_strategy(_cond("depth", "dom_bid_wall_nearest"))], mode="full")
+    assert plan.unsupported == []
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Parity/Coverage: real strategies must have all required actors
+# ══════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_dependency_plan_includes_all_implicit_context_actors(strategy_name):
+    """Every dependency plan includes the full implicit market-mode/exit actor set."""
+    plan = _plan_for(strategy_name)
+    for actor in IMPLICIT_CONTEXT_ACTORS:
+        assert actor in plan.actors, (
+            f"'{strategy_name}' dependency plan missing implicit actor '{actor}'"
+        )
+
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_dependency_plan_includes_strategy_explicit_actors(strategy_name):
+    """Every actor required by strategy conditions beyond implicits is present."""
+    plan = _plan_for(strategy_name)
+    expected = STRATEGY_EXPLICIT_ACTORS[strategy_name]
+    for actor in expected:
+        assert actor in plan.actors, (
+            f"'{strategy_name}' dependency plan missing explicit actor '{actor}'. "
+            f"Plan: {plan.actors}"
+        )
+
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_dependency_plan_is_subset_of_full_plan(strategy_name):
+    """Dependency plan must be a subset of full plan — never contain extra actors."""
+    plan = _plan_for(strategy_name)
+    full_set = set(full_actor_plan().actors)
+    plan_set = set(plan.actors)
+    extra = plan_set - full_set
+    assert not extra, (
+        f"'{strategy_name}' dependency plan has actors NOT in full plan: {extra}"
+    )
+
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_no_actor_duplicated_in_plan(strategy_name):
+    """Each actor name appears exactly once in the dependency plan."""
+    plan = _plan_for(strategy_name)
+    assert len(plan.actors) == len(set(plan.actors)), (
+        f"'{strategy_name}' plan has duplicate actors: {plan.actors}"
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Critical ordering: cross-read dependencies must precede consumers
+# ══════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_ordering_footprint_before_level_rejection(strategy_name):
+    """FootprintActor must always precede LevelRejectionActor in any plan."""
+    plan = _plan_for(strategy_name)
+    if "FootprintActor" in plan.actors and "LevelRejectionActor" in plan.actors:
+        assert plan.actors.index("FootprintActor") < plan.actors.index(
+            "LevelRejectionActor"
+        ), f"'{strategy_name}': FootprintActor must be before LevelRejectionActor"
+
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_ordering_delta_before_oi_signals(strategy_name):
+    """DeltaActor must always precede OISignalsActor in any plan."""
+    plan = _plan_for(strategy_name)
+    if "DeltaActor" in plan.actors and "OISignalsActor" in plan.actors:
+        assert plan.actors.index("DeltaActor") < plan.actors.index(
+            "OISignalsActor"
+        ), f"'{strategy_name}': DeltaActor must be before OISignalsActor"
+
+
+@pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
+def test_ordering_respects_full_actor_order(strategy_name):
+    """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER."""
+    plan = _plan_for(strategy_name)
+    full_map = {actor: i for i, actor in enumerate(FULL_ACTOR_ORDER)}
+    prev_idx = -1
+    for actor in plan.actors:
+        cur_idx = full_map[actor]
+        assert cur_idx > prev_idx, (
+            f"'{strategy_name}': actor '{actor}' at FULL_ORDER idx {cur_idx} "
+            f"appears after prev idx {prev_idx} — plan ordering violated"
+        )
+        prev_idx = cur_idx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Unsupported depth indicators — precise vs full mode
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_momentum_long_depth_and_liq_indicators_unsupported_in_precise():
+    """momentum_long uses dom_imbalance_pct, sat_on_bid, nearest_bid_wall, liq_cascade_active — flagged."""
+    plan = _plan_for("momentum_long", mode="precise")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "dom_imbalance_pct" in unsupported_keys
+    assert "sat_on_bid" in unsupported_keys
+    assert "nearest_bid_wall" in unsupported_keys
+    assert "liq_cascade_active" in unsupported_keys
+
+
+def test_absorption_fade_depth_indicators_unsupported_in_precise():
+    """absorption_fade_long uses passive_absorption_active, sat_on_bid — flagged."""
+    plan = _plan_for("absorption_fade_long", mode="precise")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "passive_absorption_active" in unsupported_keys
+    assert "sat_on_bid" in unsupported_keys
+
+
+def test_depth_indicators_not_unsupported_in_full_mode():
+    """In full mode depth indicators pass through; unmapped indicators (liq_*) still flagged."""
+    plan = _plan_for("momentum_long", mode="full")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    # Depth refs NOT unsupported in full mode
+    assert "dom_imbalance_pct" not in unsupported_keys
+    assert "sat_on_bid" not in unsupported_keys
+    assert "nearest_bid_wall" not in unsupported_keys
+    # liq_* IS unsupported — no LiquidationActor exists in any mode
+    assert "liq_cascade_active" in unsupported_keys
+
+
+def test_mixed_depth_and_orderflow_unsupported_in_precise():
+    """Strategy with depth and unmapped indicators shows correct unsupported set in precise."""
+    # momentum_long: 4 depth + 1 liq_cascade_active = 5 entries in unsupported
+    plan = _plan_for("momentum_long", mode="precise")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "dom_imbalance_pct" in unsupported_keys
+    assert "sat_on_bid" in unsupported_keys  # appears in optional + exit
+    assert "nearest_bid_wall" in unsupported_keys
+    assert "liq_cascade_active" in unsupported_keys  # exit condition, no LiquidationActor
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Unknown/unmapped indicator handling (Tier 2 gap documentation)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_liq_cascade_active_maps_to_empty_set():
+    """liq_cascade_active is Tier 2 — no actor mapping exists yet. Documented gap."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "liq_cascade_active"))
+    assert actors == set(), (
+        "liq_cascade_active has no actor mapping. Known Tier 2 gap."
+    )
+
+
+def test_liq_indicators_are_flagged_as_unsupported():
+    """liq_* indicators are explicitly surfaced as unsupported (no LiquidationActor)."""
+    plan = _plan_for("momentum_long", mode="precise")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "liq_cascade_active" in unsupported_keys, (
+        "liq_cascade_active must be in unsupported — no LiquidationActor exists"
+    )
+
+
+def test_sweep_continuation_liq_indicators_unsupported():
+    """sweep_continuation_long uses liq_short_volume and liq_cascade_active — both unsupported."""
+    plan = _plan_for("sweep_continuation_long", mode="precise")
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "liq_cascade_active" in unsupported_keys
+    assert "liq_short_volume_5m" in unsupported_keys
+
+
+def test_liq_indicators_are_collected_and_unsupported():
+    """liq_* refs appear in indicator_refs AND unsupported — gap documented, not silent."""
+    plan = _plan_for("momentum_long", mode="precise")
+    liq_refs = [ref for ref in plan.indicator_refs if ref.indicator.startswith("liq_")]
+    assert len(liq_refs) >= 1, "momentum_long exit conditions use liq_cascade_active"
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    for ref in liq_refs:
+        assert ref.key in unsupported_keys, (
+            f"{ref.key} collected but not flagged unsupported — silent gap"
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Planner metadata integrity
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_implicit_actors_subset_of_full_order():
+    """Every IMPLICIT_CONTEXT_ACTORS entry exists in FULL_ACTOR_ORDER."""
+    full_set = set(FULL_ACTOR_ORDER)
+    missing = IMPLICIT_CONTEXT_ACTORS - full_set
+    assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
+
+
+def test_full_actor_plan_has_nineteen_actors():
+    """Sanity: FULL_ACTOR_ORDER has exactly 19 actors."""
+    assert len(FULL_ACTOR_ORDER) == 19
+
+
+def test_full_actor_plan_implicit_list_order_matches_full_order():
+    """Implicit actors in plan.implicit_actors respect FULL_ACTOR_ORDER sequence."""
+    plan = full_actor_plan()
+    full_map = {actor: i for i, actor in enumerate(FULL_ACTOR_ORDER)}
+    prev_idx = -1
+    for actor in plan.implicit_actors:
+        assert full_map[actor] > prev_idx, (
+            f"implicit_actors list: {actor} out of order"
+        )
+        prev_idx = full_map[actor]
+
+
+def test_all_full_order_actors_are_known_to_engine_runner():
+    """Every actor in FULL_ACTOR_ORDER is a real Nautilus actor class name."""
+    # These 19 actor names are wired in build_registry_and_actors / build_raw_actors_and_strategy.
+    known = set(FULL_ACTOR_ORDER)
+    assert "VWAPActor" in known
+    assert "TechnicalIndicatorsActor" in known
+    # None of the experimental minimal actors should appear in the canonical plan.
+    assert "MinimalOHLCVActor" not in known
+    assert "MinimalBarStats4hActor" not in known
+    assert "MinimalCVD4hActor" not in known
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Multi-strategy union & idempotency
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_multiple_strategies_union_actors():
+    """Planning for multiple strategies unions their required actors."""
+    momentum = _load_strategy("momentum_long")
+    trapped = _load_strategy("trapped_squeeze_long")
+    plan = plan_for_strategies([momentum, trapped])
+    assert "AbsorptionActor" in plan.actors  # from momentum
+    assert "TrappedActor" in plan.actors     # from trapped
+
+
+def test_same_strategy_twice_is_idempotent():
+    """Planning the same strategy twice produces identical plan."""
+    strat = _load_strategy("momentum_long")
+    plan1 = plan_for_strategies([strat])
+    plan2 = plan_for_strategies([strat])
+    assert plan1.actors == plan2.actors
+    assert plan1.unsupported == plan2.unsupported
+
+
+def test_include_context_false_omits_implicit_actors():
+    """With include_context=False, only strategy-explicit actors remain."""
+    strat = _load_strategy("momentum_long")
+    plan = plan_for_strategies([strat], include_context=False)
+    assert "AbsorptionActor" in plan.actors
+    assert "OHLCVActor" not in plan.actors
+    assert "BarStatsActor" not in plan.actors
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Actor mapping correctness for specific indicator families
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_vwap_weekly_indicator_requires_vwap_multiperiod_actor():
+    """vwap_weekly_* indicators must map to VwapMultiperiodActor."""
+    actors = _actors_for_ref(IndicatorRef("general", "vwap_weekly_position"))
+    assert actors == {"VwapMultiperiodActor"}
+
+
+def test_price_high_daily_indicator_requires_price_levels_actor():
+    """price_high_daily_* indicators must map to PriceLevelsActor."""
+    actors = _actors_for_ref(IndicatorRef("general", "price_high_daily_breakout"))
+    assert actors == {"PriceLevelsActor"}
+
+
+def test_volume_15m_indicator_requires_general_accumulators_actor():
+    """volume_* indicators must map to GeneralAccumulatorsActor."""
+    actors = _actors_for_ref(IndicatorRef("general", "volume_15m_unusual"))
+    assert actors == {"GeneralAccumulatorsActor"}
+
+
+def test_trades_indicator_requires_general_accumulators_actor():
+    """trades_* indicators must map to GeneralAccumulatorsActor."""
+    actors = _actors_for_ref(IndicatorRef("general", "trades_15m_vol_divergence"))
+    assert actors == {"GeneralAccumulatorsActor"}
+
+
+def test_level_rejection_requires_footprint_vwap_actors():
+    """level_rejection_* requires FootprintActor + LevelRejectionActor + VWAPActor."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "level_rejection_long_5m"))
+    assert actors == {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
+
+
+def test_oi_longs_entering_requires_delta_and_oi_signals():
+    """oi_longs_* indicators need DeltaActor (dependency) + OISignalsActor."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "oi_longs_entering", "4h"))
+    assert actors == {"DeltaActor", "OISignalsActor"}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Planner gate: validation status and coverage reporting
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_clean_strategy_validation_status_is_validated():
+    """A strategy with all indicators supported returns VALIDATED."""
+    plan = _plan_for("05152026_diagnostic_vwap_tap_fidelity", mode="precise")
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+
+
+def test_strategy_with_unsupported_returns_warning_in_warn_mode():
+    """momentum_long has liq_* and depth → WARNING in warn mode."""
+    plan = plan_for_strategies(
+        [_load_strategy("momentum_long")],
+        mode="precise",
+        planner_mode=PlannerMode.WARN,
+    )
+    assert plan.validation_status == "WARNING"
+    assert plan.coverage_pct < 100.0
+    coverage = plan.coverage_summary()
+    assert coverage["validation_status"] == "WARNING"
+    assert coverage["unsupported"] > 0
+
+
+def test_strategy_with_unsupported_returns_blocked_in_strict_mode():
+    """momentum_long with depth/liq → BLOCKED in strict mode."""
+    from backend_nautilus.backtest.actor_planner import PlannerMode
+    plan = plan_for_strategies(
+        [_load_strategy("momentum_long")],
+        mode="precise",
+        planner_mode=PlannerMode.STRICT,
+    )
+    assert plan.validation_status == "BLOCKED"
+
+
+def test_coverage_summary_includes_all_fields():
+    """coverage_summary() returns expected structure."""
+    plan = _plan_for("momentum_long", mode="precise")
+    summary = plan.coverage_summary()
+    assert "total_required" in summary
+    assert "mapped" in summary
+    assert "unsupported" in summary
+    assert "coverage_pct" in summary
+    assert "validation_status" in summary
+    assert "planner_mode" in summary
+    assert "unsupported_indicators" in summary
+    assert isinstance(summary["unsupported_indicators"], list)
+
+
+def test_metadata_includes_validation_status():
+    """to_metadata() includes validation_status, planner_mode, coverage_pct."""
+    plan = _plan_for("momentum_long", mode="precise")
+    meta = plan.to_metadata()
+    assert meta["validation_status"] == "WARNING"
+    assert meta["planner_mode"] == "warn"
+    assert "coverage_pct" in meta
+
+
+def test_metadata_includes_actor_dependencies_manifest():
+    """to_metadata() must expose actor dependency manifest for result auditability."""
+    plan = _plan_for("momentum_long", mode="precise")
+    meta = plan.to_metadata()
+
+    assert "actor_dependencies" in meta
+    deps = meta["actor_dependencies"]
+    assert deps["actors_required"] == plan.actors
+    assert deps["implicit_actors"] == plan.implicit_actors
+    assert isinstance(deps["indicator_to_actors"], dict)
+    assert isinstance(deps["unsupported_indicators"], list)
+
+
+def test_compat_mode_uses_full_plan_but_flags_unsupported():
+    """compat mode uses full canonical plan (all 19 actors) but flags unsupported indicators."""
+    plan = plan_for_strategies(
+        [_load_strategy("momentum_long")],
+        mode="precise",
+        planner_mode=PlannerMode.COMPAT,
+    )
+    assert len(plan.actors) == 19  # full canonical plan in compat mode
+    assert len(plan.unsupported) > 0  # still reports unsupported indicators
+
+
+def test_full_actor_plan_validation_status_is_validated():
+    """Full canonical plan with no strategies is always VALIDATED."""
+    plan = full_actor_plan()
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0

@@ -1,0 +1,310 @@
+"""Dependency-aware actor planning for Nautilus backtests.
+
+This module is intentionally side-effect free: it does not instantiate Nautilus
+actors. It maps YAML strategy indicator usage plus implicit runtime dependencies
+to actor names. `engine_runner` can then use the plan to instantiate actors in a
+safe order.
+
+The planner exists to prevent strategy-specific shortcuts from becoming hidden
+fidelity bugs. Any dependency plan must prove parity against the canonical full
+actor plan before it can be used as a default.
+
+Planner gate modes:
+  - strict: Backtest BLOCKED if any indicator is unsupported.
+  - warn:    Allows running but marks result as not-validable.
+  - compat:  Full canonical plan, advises if unsupported indicators exist.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Iterable, Literal, Sequence
+
+from backend_nautilus.signals.models import SignalCondition, Strategy
+
+
+class PlannerMode(str, Enum):
+    STRICT = "strict"
+    WARN = "warn"
+    COMPAT = "compat"
+
+
+ValidationStatus = Literal["VALIDATED", "WARNING", "BLOCKED", "EXPERIMENTAL"]
+
+
+# Canonical actor order. Cross-read dependencies are ordered before consumers.
+# In particular, FootprintActor must precede LevelRejectionActor, and DeltaActor
+# must precede OISignalsActor.
+FULL_ACTOR_ORDER: tuple[str, ...] = (
+    "VWAPActor",
+    "OHLCVActor",
+    "BarStatsActor",
+    "GeneralAccumulatorsActor",
+    "OITrackerActor",
+    "VolumeProfileActor",
+    "VwapMultiperiodActor",
+    "PriceLevelsActor",
+    "CVDActor",
+    "DeltaActor",
+    "AggressiveOrderTrackerActor",
+    "AbsorptionActor",
+    "ImbalanceActor",
+    "TrappedActor",
+    "SweepActor",
+    "FootprintActor",
+    "LevelRejectionActor",
+    "OISignalsActor",
+    "TechnicalIndicatorsActor",
+)
+
+# Actors required even when the YAML does not reference their keys directly.
+IMPLICIT_CONTEXT_ACTORS: frozenset[str] = frozenset({
+    "OHLCVActor",          # current price + 5m exit segment keys
+    "BarStatsActor",       # bar_stats_4h_history for MarketModeClassifier
+    "VWAPActor",           # vwap_session for MarketModeClassifier
+    "VolumeProfileActor",  # vah_4h/val_4h for RANGE context + VAH/VPOC families
+    "CVDActor",            # cvd_divergence_4h for TRANSITION context
+    "DeltaActor",          # dependency of OISignalsActor
+    "OISignalsActor",      # oi_squeeze_4h for TRANSITION context
+})
+
+DEPTH_MODULE = "depth"
+TECHNICAL_MODULE = "technical"
+
+
+@dataclass(frozen=True)
+class IndicatorRef:
+    """Resolved indicator reference from a YAML condition/config."""
+
+    module: str
+    indicator: str
+    timeframe: str | None = None
+
+    @property
+    def key(self) -> str:
+        base = self.indicator.split(".", 1)[0]
+        if self.timeframe:
+            return f"{base}_{self.timeframe}"
+        return base
+
+
+@dataclass
+class ActorPlan:
+    """Actor plan plus diagnostics for result metadata and tests."""
+
+    actors: list[str]
+    indicator_refs: list[IndicatorRef] = field(default_factory=list)
+    implicit_actors: list[str] = field(default_factory=list)
+    unsupported: list[IndicatorRef] = field(default_factory=list)
+    planner_mode: PlannerMode = PlannerMode.WARN
+
+    @property
+    def validation_status(self) -> ValidationStatus:
+        if self.unsupported:
+            if self.planner_mode == PlannerMode.STRICT:
+                return "BLOCKED"
+            return "WARNING"
+        return "VALIDATED"
+
+    @property
+    def coverage_pct(self) -> float:
+        total = len(self.indicator_refs) + len(self.unsupported)
+        if total == 0:
+            return 100.0
+        return round((len(self.indicator_refs) - len(self.unsupported)) / total * 100, 1)
+
+    def coverage_summary(self) -> dict:
+        return {
+            "total_required": len(self.indicator_refs),
+            "mapped": len(self.indicator_refs) - len(self.unsupported),
+            "unsupported": len(self.unsupported),
+            "coverage_pct": self.coverage_pct,
+            "validation_status": self.validation_status,
+            "planner_mode": self.planner_mode.value,
+            "unsupported_indicators": [
+                ref.key for ref in self.unsupported
+            ],
+        }
+
+    def to_metadata(self) -> dict:
+        return {
+            "actors": self.actors,
+            "implicit_actors": self.implicit_actors,
+            "indicator_refs": [ref.__dict__ | {"key": ref.key} for ref in self.indicator_refs],
+            "unsupported": [ref.__dict__ | {"key": ref.key} for ref in self.unsupported],
+            "actor_dependencies": self.actor_dependencies(),
+            "validation_status": self.validation_status,
+            "planner_mode": self.planner_mode.value,
+            "coverage_pct": self.coverage_pct,
+        }
+
+    def actor_dependencies(self) -> dict:
+        """Return JSON-serializable dependency manifest for result metadata."""
+        indicator_to_actors: dict[str, list[str]] = {}
+        for ref in self.indicator_refs:
+            actors = sorted(_actors_for_ref(ref))
+            indicator_to_actors[ref.key] = actors
+
+        return {
+            "actors_required": self.actors,
+            "implicit_actors": self.implicit_actors,
+            "required_indicators": [ref.key for ref in self.indicator_refs],
+            "unsupported_indicators": [ref.key for ref in self.unsupported],
+            "indicator_to_actors": indicator_to_actors,
+        }
+
+
+def collect_indicator_refs(strategies: Iterable[Strategy]) -> list[IndicatorRef]:
+    """Collect condition/config indicator refs used by loaded strategies."""
+    refs: list[IndicatorRef] = []
+    for strategy in strategies:
+        conditions: list[SignalCondition] = []
+        conditions.extend(strategy.required_conditions)
+        if strategy.optional_conditions:
+            conditions.extend(strategy.optional_conditions.conditions)
+        # Parsed today but not executed by YAMLSignalStrategy; included so the
+        # planner is future-proof and dependency reports are complete.
+        conditions.extend(strategy.exit_conditions)  # type: ignore[arg-type]
+        refs.extend(
+            IndicatorRef(c.module, c.indicator, c.timeframe)
+            for c in conditions
+        )
+
+        for config in (strategy.stop_loss, strategy.take_profit, strategy.take_profit_2):
+            if config and config.indicator and config.module:
+                refs.append(IndicatorRef(config.module, config.indicator, None))
+
+    return refs
+
+
+def plan_for_strategies(
+    strategies: Iterable[Strategy],
+    *,
+    mode: str = "precise",
+    include_context: bool = True,
+    planner_mode: PlannerMode = PlannerMode.WARN,
+) -> ActorPlan:
+    """Return a dependency-aware actor plan for selected strategies.
+
+    The plan is conservative by design. It includes implicit market-mode and exit
+    actors unless explicitly disabled by tests/tools.
+
+    planner_mode controls the gate:
+      - strict: dependency plan, unsupported indicators BLOCK the backtest.
+      - warn:    dependency plan, unsupported indicators allow but mark WARNING.
+      - compat:  full canonical plan (all 19 actors), warns if unsupported exist.
+    """
+    refs = collect_indicator_refs(strategies)
+    unsupported: list[IndicatorRef] = []
+
+    for ref in refs:
+        if ref.module == DEPTH_MODULE and mode != "full":
+            unsupported.append(ref)
+            continue
+        actors = _actors_for_ref(ref)
+        if not actors:
+            if ref.module != DEPTH_MODULE:
+                unsupported.append(ref)
+            continue
+
+    if planner_mode == PlannerMode.COMPAT:
+        return ActorPlan(
+            actors=list(FULL_ACTOR_ORDER),
+            indicator_refs=refs,
+            implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
+            unsupported=unsupported,
+            planner_mode=planner_mode,
+        )
+
+    actor_set: set[str] = set(IMPLICIT_CONTEXT_ACTORS if include_context else ())
+    for ref in refs:
+        if ref.module == DEPTH_MODULE and mode != "full":
+            continue
+        actors = _actors_for_ref(ref)
+        if not actors:
+            continue
+        actor_set.update(actors)
+
+    return ActorPlan(
+        actors=[actor for actor in FULL_ACTOR_ORDER if actor in actor_set],
+        indicator_refs=refs,
+        implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
+        unsupported=unsupported,
+        planner_mode=planner_mode,
+    )
+
+
+def full_actor_plan() -> ActorPlan:
+    """Return the canonical full actor plan."""
+    return ActorPlan(actors=list(FULL_ACTOR_ORDER))
+
+
+def _actors_for_ref(ref: IndicatorRef) -> set[str]:
+    """Map a resolved indicator ref to required actors."""
+    key = ref.key
+
+    if ref.module == TECHNICAL_MODULE or _has_any_prefix(key, _TECHNICAL_PREFIXES):
+        return {"TechnicalIndicatorsActor"}
+
+    if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
+        return set()
+
+    if _has_any_prefix(key, ("ohlcv_",)):
+        return {"OHLCVActor"}
+    if _has_any_prefix(key, ("bar_stats_",)):
+        return {"BarStatsActor"}
+    if _has_any_prefix(key, ("vwap_session", "price_above_vwap_session", "price_vs_vwap_session")):
+        return {"VWAPActor"}
+    if _has_any_prefix(key, ("vwap_weekly", "vwap_monthly", "vwap_semiannual", "vwap_annual")):
+        return {"VwapMultiperiodActor"}
+    if _has_any_prefix(key, ("vpoc_", "vah_", "val_", "naked_vpoc")):
+        return {"VolumeProfileActor"}
+    if _has_any_prefix(key, ("price_high_", "price_low_", "price_range_", "price_daily_", "price_weekly_")):
+        return {"PriceLevelsActor"}
+    if _has_any_prefix(key, ("volume_", "trades_")):
+        return {"GeneralAccumulatorsActor"}
+    if _has_any_prefix(key, ("oi_current", "oi_trend_", "oi_change_", "oi_percentile_", "oi_divergence", "oi_flush")):
+        return {"OITrackerActor"}
+    if _has_any_prefix(key, ("cvd_",)):
+        return {"CVDActor"}
+    if _has_any_prefix(key, ("delta_",)):
+        return {"DeltaActor"}
+    if _has_any_prefix(key, ("aggressive_",)):
+        return {"AggressiveOrderTrackerActor"}
+    if _has_any_prefix(key, ("absorption_",)):
+        return {"AbsorptionActor"}
+    if _has_any_prefix(key, ("imbalance_",)):
+        return {"ImbalanceActor"}
+    if _has_any_prefix(key, ("trapped_",)):
+        return {"TrappedActor"}
+    if _has_any_prefix(key, ("sweep_",)):
+        return {"SweepActor"}
+    if _has_any_prefix(key, ("footprint_",)):
+        return {"FootprintActor"}
+    if _has_any_prefix(key, ("level_rejection_",)):
+        return {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
+    if _has_any_prefix(key, ("oi_squeeze_", "oi_alignment_", "oi_longs_", "oi_shorts_")):
+        return {"DeltaActor", "OISignalsActor"}
+    if _has_any_prefix(key, ("liq_",)):
+        # No LiquidationActor exists. liq_* are trade-only and require the
+        # forceOrder live stream or LiquidationRecorder data (backtest with
+        # has_liquidation_data=True). When a LiquidationActor is added, map
+        # it here. For now, plan_for_strategies flags these as unsupported.
+        return set()
+
+    return set()
+
+
+def _has_any_prefix(key: str, prefixes: Sequence[str]) -> bool:
+    return any(key.startswith(prefix) for prefix in prefixes)
+
+
+_TECHNICAL_PREFIXES = (
+    "atr_", "rsi_", "ema_", "sma_", "wma_", "bb_", "macd_",
+    "stoch_", "donchian_", "keltner_", "dmi_",
+)
+
+_DEPTH_PREFIXES = (
+    "dom_", "sat_", "nearest_", "pulling_", "stacking_", "walls_",
+    "lthttf_", "spoofing_", "layering_", "flipping_", "exhaustion_signal",
+)
