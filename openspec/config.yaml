@@ -1,0 +1,65 @@
+# openspec/config.yaml — SDD Configuration for RTB-Flow-v1.0
+schema: spec-driven
+
+context: |
+  RTB-Flow-v1.0 (RamTraderBook Flow) — Sistema de trading algorítmico basado en Order
+  Flow y Nivel 2 para BTCUSDT Perpetual Futures de Binance.
+
+  Stack:
+    Backend (LEGACY — no modificar): Python 3.11+, FastAPI, websockets nativas, httpx,
+      pandas, numpy, pyarrow, aiosqlite, anthropic. 174 archivos .py.
+    Backend (CANÓNICO — todo nuevo va acá): Python 3.11+, NautilusTrader 1.227.0,
+      arquitectura de actores para backtest/paper/live con 41 tests de paridad.
+    Frontend: React 18, Vite 7, TailwindCSS 4, Zustand 5, Recharts, React Router 7,
+      Vitest 4 con Testing Library.
+    CI: GitHub Actions (auto-version en master con conventional commits).
+    Datos: aggTrades Parquet (69 días, 155M trades), DepthHF 1s/Parquet, Depth 30s/SQLite,
+      klines 1m, OI histórico (26 días).
+
+  Arquitectura de dos motores — LEGACY (backend/) y CANÓNICO (backend_nautilus/).
+  Migración activa: YAMLSignalStrategy hacia órdenes/fills Nautilus nativos.
+  Cambio activo: openspec/changes/2026-05-28-complete-nautilus-execution-cutover/
+
+  Prohibido: build, kill daemons, Co-Authored-By en commits.
+  Fidelity inviolable: sin wall-clock leaks en pipeline de backtest.
+  Proyecto personal de Ramiro (@ramTraderBook) ~9 años de experiencia en trading.
+
+rules:
+  proposal:
+    - Incluir plan de rollback para cambios riesgosos
+    - Declarar si el cambio afecta LEGACY (backend/) o CANÓNICO (backend_nautilus/)
+    - Especificar impacto en fidelity (determinismo, paridad, wall-clock)
+  specs:
+    - Usar Given/When/Then para escenarios
+    - Usar RFC 2119 (MUST, SHALL, SHOULD, MAY)
+    - Incluir métricas de fidelity cuando aplique
+  design:
+    - Incluir diagramas de secuencia para flujos complejos
+    - Documentar decisiones de arquitectura con rationale
+    - Precisar integración con Nautilus (actores, instrumentos, exchange)
+  tasks:
+    - Agrupar por fase (proposal → spec → design → apply → verify → archive)
+    - Usar numeración jerárquica (1., 1.1, 1.1.1)
+    - Tareas completables en una sesión
+  apply:
+    - Seguir patrones de código existentes
+    - Preservar determinismo en backtests — NO wall-clock leaks
+    - NO modificar backend/ (LEGACY) sin necesidad documentada
+    tdd: true           # Strict TDD activo por default
+    test_command: "pytest"
+  verify:
+    test_command: "pytest backend/tests"
+    build_command: ""    # No build
+    coverage_threshold: 0
+  archive:
+    - Advertir antes de mergear deltas destructivos
+    - Verificar que delta specs se mergearon a openspec/specs/
+
+testing:
+  strict_tdd: true
+  detected: "2026-06-01"
+  test_commands:
+    backend_legacy: "pytest"
+    backend_nautilus: "C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest"
+    frontend: "cd frontend && npm test"
+    llm_generator: "pytest tests"
