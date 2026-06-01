@@ -1,0 +1,199 @@
+"""Determinism tests for the Nautilus backtester.
+
+Same config + same data → bit-exact same trades and metrics.
+This is the iron law of RTB-Flow fidelity (ported from backend/tests/test_backtest_determinism.py).
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+NAUTILUS_ROOT = Path(
+    os.environ.get("RTB_NAUTILUS_ROOT", str(PROJECT_ROOT.parent / "RTB-Flow-nautilus"))
+)
+DATA_DIR = PROJECT_ROOT / "data"
+STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
+
+DIAGNOSTIC_STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
+
+
+def _run_backtest(
+    strategy: str,
+    date: str,
+    *,
+    max_ticks: int = 0,
+    execution_mode: str = "compat_fixed_slippage",
+    extra_args: list[str] | None = None,
+) -> dict:
+    """Run a single backtest and return parsed metrics.json."""
+    args = [
+        "--strategy", strategy,
+        "--from", date,
+        "--to", date,
+        "--planner-mode", "warn",
+    ]
+    if max_ticks > 0:
+        args.extend(["--max-ticks", str(max_ticks)])
+    if execution_mode != "compat_fixed_slippage":
+        args.extend(["--execution-mode", execution_mode])
+        if execution_mode == "nautilus_trade_fill":
+            args.append("--allow-native-experimental")
+    if extra_args:
+        args.extend(extra_args)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        args.extend(["--output", tmpdir])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join([str(NAUTILUS_ROOT), str(PROJECT_ROOT)])
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py")] + args,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+            cwd=str(PROJECT_ROOT),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Backtest failed with exit code {result.returncode}\n"
+                f"STDERR: {result.stderr[:2000]}"
+            )
+
+        metrics_path = Path(tmpdir) / "metrics.json"
+        if not metrics_path.exists():
+            raise RuntimeError(f"metrics.json not found in {tmpdir}. STDOUT: {result.stdout[:2000]}")
+        return json.loads(metrics_path.read_text())
+
+
+def _deterministic_keys(metrics: dict) -> dict:
+    """Extract trade-determining keys from metrics dict."""
+    return {
+        "total_trades": metrics["total_trades"],
+        "total_pnl": round(metrics["total_pnl"], 6),
+        "total_pnl_pct": round(metrics["total_pnl_pct"], 6),
+        "winners": metrics["winners"],
+        "losers": metrics["losers"],
+        "win_rate": round(metrics["win_rate"], 6),
+        "final_capital": round(metrics["final_capital"], 6),
+        "total_fees": round(metrics.get("total_fees", 0), 6),
+    }
+
+
+class TestBacktestDeterminism:
+    """End-to-end determinism gates for the Nautilus backtester."""
+
+    @pytest.mark.slow
+    def test_smoke_determinism_x3(self):
+        """3 identical runs on bounded data produce identical trade metrics."""
+        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+
+        keys1 = _deterministic_keys(run1)
+        keys2 = _deterministic_keys(run2)
+        keys3 = _deterministic_keys(run3)
+
+        assert keys1 == keys2, (
+            f"Determinism violation: run1 != run2\n"
+            f"Run1: {keys1}\nRun2: {keys2}"
+        )
+        assert keys2 == keys3, (
+            f"Determinism violation: run2 != run3\n"
+            f"Run2: {keys2}\nRun3: {keys3}"
+        )
+        assert run1["validation_status"] == "VALIDATED"
+
+    @pytest.mark.slow
+    def test_full_day_determinism_x3(self):
+        """3 identical full-day runs produce identical trade metrics."""
+        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
+        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
+        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
+
+        keys1 = _deterministic_keys(run1)
+        keys2 = _deterministic_keys(run2)
+        keys3 = _deterministic_keys(run3)
+
+        assert keys1 == keys2, f"Determinism violation: run1 != run2"
+        assert keys2 == keys3, f"Determinism violation: run2 != run3"
+
+    @pytest.mark.slow
+    def test_coverage_is_validated_for_clean_strategy(self):
+        """Diagnostic strategy has all indicators covered → VALIDATED."""
+        metrics = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        assert metrics["validation_status"] == "VALIDATED"
+        coverage = metrics["indicator_coverage"]
+        assert coverage["coverage_pct"] == 100.0
+
+    @pytest.mark.slow
+    def test_vah_strategy_coverage_is_validated(self):
+        """VAH strategy has all indicators covered → VALIDATED."""
+        metrics = _run_backtest(
+            "05142026_test_generator_manual_vah_position_only",
+            "2026-01-01",
+            max_ticks=50000,
+        )
+        assert metrics["validation_status"] == "VALIDATED"
+        coverage = metrics["indicator_coverage"]
+        assert coverage["coverage_pct"] == 100.0
+
+    @pytest.mark.slow
+    def test_native_smoke_determinism_x3(self):
+        """3 identical bounded native runs produce identical trade metrics."""
+        extra = ["--fees-pct", "0.055"]
+
+        run1 = _run_backtest(
+            DIAGNOSTIC_STRATEGY, "2026-03-10",
+            max_ticks=50000,
+            execution_mode="nautilus_trade_fill",
+            extra_args=extra,
+        )
+        run2 = _run_backtest(
+            DIAGNOSTIC_STRATEGY, "2026-03-10",
+            max_ticks=50000,
+            execution_mode="nautilus_trade_fill",
+            extra_args=extra,
+        )
+        run3 = _run_backtest(
+            DIAGNOSTIC_STRATEGY, "2026-03-10",
+            max_ticks=50000,
+            execution_mode="nautilus_trade_fill",
+            extra_args=extra,
+        )
+
+        keys1 = _deterministic_keys(run1)
+        keys2 = _deterministic_keys(run2)
+        keys3 = _deterministic_keys(run3)
+
+        assert keys1 == keys2, f"Native determinism violation: run1 != run2"
+        assert keys2 == keys3, f"Native determinism violation: run2 != run3"
+
+    @pytest.mark.slow
+    def test_native_event_lifecycle(self):
+        """Native mode records at least 1 trade with entry_fill_delta field."""
+        metrics = _run_backtest(
+            DIAGNOSTIC_STRATEGY, "2026-03-10",
+            max_ticks=50000,
+            execution_mode="nautilus_trade_fill",
+            extra_args=["--fees-pct", "0.055"],
+        )
+        assert metrics["total_trades"] >= 1
+        assert metrics["execution_mode"] == "nautilus_trade_fill"
+
+    @pytest.mark.slow
+    def test_metrics_exports_actor_plan_and_coverage(self):
+        """Every run exports actor_plan and indicator_coverage."""
+        metrics = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        assert "actor_plan" in metrics
+        assert "indicator_coverage" in metrics
+        assert "validation_status" in metrics

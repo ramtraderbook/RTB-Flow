@@ -142,11 +142,16 @@ class _VPCalculator:
         else:
             self._profile[key]["buy"] += qty
 
-    def compute(self) -> dict:
+    def compute(self, include_profile: bool = True) -> dict:
         """Calcula VPOC, VAH, VAL del perfil actual.
 
         El algoritmo de Value Area expande desde el VPOC
         hacia arriba y abajo hasta acumular 70% del volumen total.
+
+        Args:
+            include_profile: incluye el perfil completo por bucket. Es costoso y
+                solo hace falta para snapshots/debug; los indicadores publicados
+                usan únicamente niveles escalares.
         """
         if not self._profile:
             return {}
@@ -189,23 +194,23 @@ class _VPCalculator:
         vah = max(included)
         val = min(included)
 
-        profile_list = [
-            {
-                "price": p,
-                "volume": round(v["vol"], 4),
-                "buy_vol": round(v["buy"], 4),
-                "sell_vol": round(v["sell"], 4),
-            }
-            for p, v in sorted_levels
-        ]
-
-        return {
+        result = {
             "vpoc": vpoc_price,
             "vah": vah,
             "val": val,
             "total_volume": round(total_vol, 4),
-            "profile": profile_list,
         }
+        if include_profile:
+            result["profile"] = [
+                {
+                    "price": p,
+                    "volume": round(v["vol"], 4),
+                    "buy_vol": round(v["buy"], 4),
+                    "sell_vol": round(v["sell"], 4),
+                }
+                for p, v in sorted_levels
+            ]
+        return result
 
     def seed_from_klines(self, klines: list[dict]) -> None:
         """Pre-carga el perfil desde klines históricos.
@@ -822,7 +827,7 @@ class VolumeProfileCalculator:
         # ── Trade-based timeframes (4h, 1D, 1W) ───────────────────────────────
         for tf in ("4h", "1D", "1W"):
             calc = self._trade_calcs[tf]
-            vp = calc.compute()
+            vp = calc.compute(include_profile=False)
             if vp:
                 result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
                 result[f"vah_{tf}"] = round(vp["vah"], 2)
@@ -943,7 +948,7 @@ class VolumeProfileCalculator:
             None si está dentro del value area.
         """
         if tf in self._trade_calcs:
-            vp = self._trade_calcs[tf].compute()
+            vp = self._trade_calcs[tf].compute(include_profile=False)
         elif tf in self._kline_calcs:
             vp = self._kline_calcs[tf].get_current()
         else:
@@ -964,7 +969,7 @@ class VolumeProfileCalculator:
         Útil para el Signal Engine como referencia de entrada/salida.
         """
         if tf in self._trade_calcs:
-            vp = self._trade_calcs[tf].compute()
+            vp = self._trade_calcs[tf].compute(include_profile=False)
         elif tf in self._kline_calcs:
             vp = self._kline_calcs[tf].get_current()
         else:

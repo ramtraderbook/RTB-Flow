@@ -62,6 +62,31 @@ def test_cli_help():
     )
 
 
+def test_cli_info_without_strategy_or_dates():
+    """--info must not require --strategy/--from/--to."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT), "--info"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"--info exited {result.returncode}:\nstdout={result.stdout[:300]}\nstderr={result.stderr[:300]}"
+    )
+    combined = (result.stdout + result.stderr).lower()
+    assert "aggtrades" in combined or "no aggtrades" in combined
+
+
+def test_cli_missing_required_without_info():
+    """Without --info, strategy and date args are still required."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2
+    combined = (result.stdout + result.stderr).lower()
+    assert "missing required" in combined
+    assert "--strategy" in combined
+
+
 def test_cli_invalid_strategy():
     """Non-existent strategy should exit non-zero with a clear error."""
     result = subprocess.run(
@@ -118,6 +143,7 @@ def cli_run_result(tmp_output):
     return result, tmp_output
 
 
+@pytest.mark.slow
 def test_cli_exits_zero(cli_run_result):
     """Full run must exit with code 0."""
     result, _ = cli_run_result
@@ -160,6 +186,23 @@ def test_metrics_structure(cli_run_result):
     )
     assert m["final_capital"] > 0, "final_capital should be positive"
     assert m["max_drawdown_pct"] >= 0, f"max_drawdown_pct should be >= 0: {m['max_drawdown_pct']}"
+
+    # Actor plan metadata (migration slice: auditability only)
+    assert "actor_plan" in m, "metrics.json missing actor_plan metadata"
+    actor_plan = m["actor_plan"]
+    assert isinstance(actor_plan, dict), "actor_plan must be an object"
+    assert actor_plan.get("plan_source") == "actor_planner.full_actor_plan"
+    assert "runtime_plan" in actor_plan
+    assert "is_experimental" in actor_plan
+    assert "plan" in actor_plan and isinstance(actor_plan["plan"], dict)
+    assert isinstance(actor_plan["plan"].get("actors"), list)
+
+    # Execution mode metadata
+    assert "execution_mode" in m, "metrics.json missing execution_mode"
+    assert m["execution_mode"] == "compat_fixed_slippage", (
+        f"execution_mode must be compat_fixed_slippage when default is used. "
+        f"Got: {m['execution_mode']}"
+    )
 
 
 def test_trades_structure(cli_run_result):
@@ -209,3 +252,1521 @@ def test_report_txt_content(cli_run_result):
     assert DIAG_STRATEGY in content, f"report.txt should mention strategy name"
     assert "Win Rate" in content, "report.txt should include Win Rate"
     assert "PnL" in content, "report.txt should include PnL"
+    assert "ACTOR PLAN" in content, "report.txt should include actor plan section"
+    assert "Runtime plan" in content, "report.txt should include runtime plan metadata"
+    assert "Execution:" in content, "report.txt should include Execution line"
+    assert "compat_fixed_slippage" in content, "report.txt should show execution mode as compat_fixed_slippage"
+    assert "NATIVE EXPERIMENTAL" not in content, "compat report must not include native block"
+
+
+def test_annotate_native_execution_metrics_summarizes_fill_deltas():
+    """Native metrics must expose fill model, parity status, and average deltas."""
+    from scripts.run_backtest_nautilus import _annotate_native_execution_metrics
+
+    metrics = {}
+    trades = [
+        {"status": "CLOSED", "entry_fill_delta": 10.0, "exit_fill_delta": -2.0},
+        {"status": "CLOSED", "entry_fill_delta": 20.0, "exit_fill_delta": 4.0},
+        {"status": "OPEN", "entry_fill_delta": 30.0},
+    ]
+
+    _annotate_native_execution_metrics(
+        metrics=metrics,
+        all_trades=trades,
+        closed_trades_for_metrics=2,
+    )
+
+    assert metrics["native_experimental"] is True
+    assert metrics["native_fill_model"] == "nautilus_market_matching"
+    assert metrics["native_fee_model"] == "instrument_fee_from_cli_config"
+    assert metrics["native_parity_status"] == "experimental_not_parity_approved"
+    assert metrics["native_avg_entry_fill_delta"] == pytest.approx(20.0)
+    assert metrics["native_avg_exit_fill_delta"] == pytest.approx(1.0)
+    assert metrics["native_total_trades_exported"] == 3
+    assert metrics["native_closed_trades_for_metrics"] == 2
+    assert metrics["native_open_trades"] == 1
+
+
+def test_annotate_native_execution_metrics_uses_none_when_no_fill_delta_data():
+    """Zero-trade native reports must not imply zero measured slippage."""
+    from scripts.run_backtest_nautilus import _annotate_native_execution_metrics
+
+    metrics = {}
+
+    _annotate_native_execution_metrics(
+        metrics=metrics,
+        all_trades=[],
+        closed_trades_for_metrics=0,
+    )
+
+    assert metrics["native_avg_entry_fill_delta"] is None
+    assert metrics["native_avg_exit_fill_delta"] is None
+    assert metrics["native_total_trades_exported"] == 0
+    assert metrics["native_closed_trades_for_metrics"] == 0
+    assert metrics["native_open_trades"] == 0
+
+
+def test_report_text_includes_native_experimental_fill_block():
+    """Native report must make experimental fill model and parity status explicit."""
+    from scripts.run_backtest_nautilus import _build_report_text
+
+    report = _build_report_text(
+        strategy_name="native_smoke",
+        date_from=TEST_DAY,
+        date_to=TEST_DAY,
+        capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="nautilus_trade_fill",
+        metrics={
+            "total_trades": 1,
+            "win_rate": 100.0,
+            "total_pnl": 2.91,
+            "total_pnl_pct": 0.58,
+            "max_drawdown_pct": 0.0,
+            "profit_factor": 999.0,
+            "sharpe_ratio": 0.0,
+            "avg_trade": 2.91,
+            "best_trade": 2.91,
+            "worst_trade": 2.91,
+            "avg_duration_seconds": 600.0,
+            "by_exit_reason": {},
+            "by_market_mode": {},
+            "native_experimental": True,
+            "native_fill_model": "nautilus_market_matching",
+            "native_fee_model": "instrument_fee_from_cli_config",
+            "native_parity_status": "experimental_not_parity_approved",
+            "native_avg_entry_fill_delta": 31.6,
+            "native_avg_exit_fill_delta": -2.6,
+            "native_warning": "native is experimental",
+        },
+        trades=[],
+    )
+
+    assert "NATIVE EXPERIMENTAL" in report
+    assert "nautilus_market_matching" in report
+    assert "instrument_fee_from_cli_config" in report
+    assert "Slippage: N/A (native market matching)" in report
+    assert "PnL Total:      $+2.91  (+0.58%)" in report
+    assert "experimental_not_parity_approved" in report
+    assert "Entry Δ avg:  +31.60" in report
+    assert "Exit Δ avg:   -2.60" in report
+    assert "WARNING: native is experimental" in report
+
+
+def test_report_text_shows_na_for_native_fill_deltas_without_data():
+    """Native report must show N/A instead of +0.00 when no deltas exist."""
+    from scripts.run_backtest_nautilus import _build_report_text
+
+    report = _build_report_text(
+        strategy_name="native_no_trades",
+        date_from=TEST_DAY,
+        date_to=TEST_DAY,
+        capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="nautilus_trade_fill",
+        metrics={
+            "native_experimental": True,
+            "native_fill_model": "nautilus_market_matching",
+            "native_fee_model": "instrument_fee_from_cli_config",
+            "native_parity_status": "experimental_not_parity_approved",
+            "native_avg_entry_fill_delta": None,
+            "native_avg_exit_fill_delta": None,
+        },
+        trades=[],
+    )
+
+    assert "Entry Δ avg:  N/A" in report
+    assert "Exit Δ avg:   N/A" in report
+
+
+def test_report_text_omits_native_block_for_compat_mode():
+    """Compat report must not leak native experimental diagnostics."""
+    from scripts.run_backtest_nautilus import _build_report_text
+
+    report = _build_report_text(
+        strategy_name="compat_smoke",
+        date_from=TEST_DAY,
+        date_to=TEST_DAY,
+        capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="compat_fixed_slippage",
+        metrics={
+            "total_pnl": 2.83,
+            "total_pnl_pct": 0.56,
+            "native_experimental": False,
+        },
+        trades=[],
+    )
+
+    assert "Slippage: 0.010%" in report
+    assert "NATIVE EXPERIMENTAL" not in report
+
+
+def test_synthetic_close_aggressor_side_matches_long_close_direction():
+    """Bounded native smoke close tick should sell into LONG close."""
+    from nautilus_trader.model.enums import AggressorSide
+    from scripts.run_backtest_nautilus import _synthetic_close_aggressor_side
+
+    assert _synthetic_close_aggressor_side(
+        {"entry_side": "BUY"}, AggressorSide
+    ) == AggressorSide.SELLER
+
+
+def test_synthetic_close_aggressor_side_matches_short_close_direction():
+    """Bounded native smoke close tick should buy into SHORT close."""
+    from nautilus_trader.model.enums import AggressorSide
+    from scripts.run_backtest_nautilus import _synthetic_close_aggressor_side
+
+    assert _synthetic_close_aggressor_side(
+        {"entry_side": "SELL"}, AggressorSide
+    ) == AggressorSide.BUYER
+
+
+def test_actor_plan_experimental_warning_metadata(monkeypatch):
+    """If experimental env gate is enabled, metadata must carry loud warning."""
+    import backend_nautilus.backtest.engine_runner as engine_runner
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    monkeypatch.setenv("RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN", "1")
+    monkeypatch.setattr(engine_runner, "_is_vah_minimal_candidate", lambda _indicators: True)
+    metadata = _resolve_actor_plan_metadata(
+        strategies_dir=str(STRAT_DIR),
+        strategy_name=DIAG_STRATEGY,
+    )
+
+    assert metadata["is_experimental"] is True
+    assert metadata["runtime_plan"] == "vah_minimal_experimental"
+    warning = metadata.get("warning") or ""
+    assert "EXPERIMENTAL" in warning.upper()
+    assert "NOT PARITY-APPROVED" in warning.upper()
+
+
+def test_actor_plan_includes_advisory_dependency_plan():
+    """_resolve_actor_plan_metadata must include advisory dependency plan metadata."""
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    metadata = _resolve_actor_plan_metadata(
+        strategies_dir=str(STRAT_DIR),
+        strategy_name=DIAG_STRATEGY,
+    )
+
+    assert "advisory_plan" in metadata, "metadata must include advisory_plan key"
+    advisory_plan = metadata["advisory_plan"]
+    assert isinstance(advisory_plan, dict), "advisory_plan must be a dict"
+    assert "actors" in advisory_plan, "advisory_plan must include actors list"
+    assert isinstance(advisory_plan["actors"], list)
+    assert "unsupported" in advisory_plan, "advisory_plan must include unsupported list"
+    assert "advisory_unsupported_count" in metadata
+    assert metadata["advisory_unsupported_count"] == len(advisory_plan["unsupported"])
+    assert "advisory_unsupported_indicators" in metadata
+
+
+def test_momentum_long_advisory_unsupported_includes_liq_indicators():
+    """momentum_long advisory plan must surface liq_* as unsupported."""
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    metadata = _resolve_actor_plan_metadata(
+        strategies_dir=str(STRAT_DIR),
+        strategy_name="momentum_long",
+    )
+
+    unsupported_indicators = metadata.get("advisory_unsupported_indicators") or []
+    assert len(unsupported_indicators) > 0, (
+        "momentum_long references liq_cascade_active + depth indicators — "
+        "advisory plan must have unsupported entries"
+    )
+    liq_entries = [ind for ind in unsupported_indicators if ind.startswith("liq_")]
+    assert len(liq_entries) >= 1, (
+        f"liq_* indicators must appear in advisory_unsupported_indicators. "
+        f"Got: {unsupported_indicators}"
+    )
+    assert "liq_cascade_active" in unsupported_indicators, (
+        "liq_cascade_active must be surfaced as unsupported in advisory metadata"
+    )
+
+    warning = metadata.get("warning") or ""
+    assert "UNSUPPORTED" in warning.upper(), (
+        "Warning must flag unsupported indicators"
+    )
+    assert "full canonical" in warning.lower(), (
+        "Warning must clarify execution still uses full canonical plan"
+    )
+
+    advisory_plan = metadata.get("advisory_plan")
+    assert isinstance(advisory_plan, dict)
+    advisory_unsupported = advisory_plan.get("unsupported") or []
+    liq_in_plan = [u for u in advisory_unsupported if isinstance(u, dict) and u.get("key", "").startswith("liq_")]
+    assert len(liq_in_plan) >= 1, "liq_* must appear in advisory_plan.unsupported"
+
+
+def test_advisory_plan_is_subset_of_runtime_plan():
+    """Advisory dependency plan actors must be a subset of the runtime full plan."""
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    for strat_name in ["momentum_long", DIAG_STRATEGY]:
+        metadata = _resolve_actor_plan_metadata(
+            strategies_dir=str(STRAT_DIR),
+            strategy_name=strat_name,
+        )
+
+        runtime_actors = set(metadata["plan"].get("actors", []))
+        advisory_actors = set(metadata["advisory_plan"].get("actors", []))
+        extra = advisory_actors - runtime_actors
+        assert not extra, (
+            f"'{strat_name}': advisory plan has actors NOT in runtime plan: {extra}"
+        )
+
+
+def test_runtime_plan_always_full_canonical():
+    """Without experimental opt-in, runtime_plan is always full_canonical."""
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    for strat_name in ["momentum_long", DIAG_STRATEGY]:
+        metadata = _resolve_actor_plan_metadata(
+            strategies_dir=str(STRAT_DIR),
+            strategy_name=strat_name,
+        )
+        assert metadata["runtime_plan"] == "full_canonical", (
+            f"'{strat_name}': runtime_plan must be full_canonical — "
+            "advisory plan does NOT affect runtime"
+        )
+        assert metadata["is_experimental"] is False
+
+
+# ── Execution mode tests ─────────────────────────────────────────────────────
+
+def test_backtest_config_execution_mode_default():
+    """BacktestConfig default execution_mode must be compat_fixed_slippage."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    config = BacktestConfig(strategy_file="/nonexistent/yaml")
+    assert config.execution_mode == "compat_fixed_slippage"
+    assert config.execution_mode != "nautilus_trade_fill"
+
+
+def test_backtest_config_accepts_explicit_execution_mode():
+    """BacktestConfig must accept explicit valid execution_mode values."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    for mode in ("compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"):
+        config = BacktestConfig(
+            strategy_file="/nonexistent/yaml",
+            execution_mode=mode,
+        )
+        assert config.execution_mode == mode
+
+
+_EXEC_FAIL_MSG = "not implemented"
+
+
+def test_cli_execution_mode_nautilus_trade_fill_fails():
+    """--execution-mode nautilus_trade_fill must fail without explicit experimental opt-in."""
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from",     TEST_DAY,
+         "--to",       TEST_DAY,
+         "--execution-mode", "nautilus_trade_fill"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0, (
+        f"nautilus_trade_fill must exit non-zero, got {result.returncode}\n"
+        f"stdout: {result.stdout[:500]}"
+    )
+    combined = (result.stdout + result.stderr).lower()
+    assert "experimental" in combined, (
+        f"Error must mention experimental opt-in. Got:\n"
+        f"stdout: {result.stdout[:500]}\nstderr: {result.stderr[:500]}"
+    )
+    assert "nautilus_trade_fill" in combined
+    assert "allow-native-experimental" in combined
+
+
+def test_cli_execution_mode_nautilus_l2_fill_fails():
+    """--execution-mode nautilus_l2_fill must fail with clear error."""
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from",     TEST_DAY,
+         "--to",       TEST_DAY,
+         "--execution-mode", "nautilus_l2_fill"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0, (
+        f"nautilus_l2_fill must exit non-zero, got {result.returncode}\n"
+        f"stdout: {result.stdout[:500]}"
+    )
+    combined = (result.stdout + result.stderr).lower()
+    assert _EXEC_FAIL_MSG in combined
+    assert "nautilus_l2_fill" in combined
+
+
+def test_cli_execution_mode_invalid_rejected_by_argparse():
+    """Invalid execution mode must be rejected by argparse before any run."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from",     TEST_DAY,
+         "--to",       TEST_DAY,
+         "--execution-mode", "invalid_mode_xyz"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0, f"Invalid mode must exit non-zero, got {result.returncode}"
+    combined = (result.stdout + result.stderr).lower()
+    assert "invalid choice" in combined, (
+        f"argparse must reject invalid mode. Got:\n{result.stdout[:500]}\n{result.stderr[:500]}"
+    )
+
+
+def test_cli_help_shows_execution_mode():
+    """--help must document --execution-mode."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT), "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, f"--help exited {result.returncode}:\n{result.stderr}"
+    assert "--execution-mode" in result.stdout, (
+        f"--help missing --execution-mode:\n{result.stdout[:500]}"
+    )
+
+
+def test_cli_execution_mode_compat_runs_normally(tmp_path):
+    """--execution-mode compat_fixed_slippage must succeed like the default."""
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
+    out = str(tmp_path / "compat_test")
+    os.makedirs(out, exist_ok=True)
+
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from",     TEST_DAY,
+         "--to",       TEST_DAY,
+         "--execution-mode", "compat_fixed_slippage",
+         "--output",   out],
+        capture_output=True, text=True, timeout=600,
+        cwd=str(NAUTILUS_ROOT),
+    )
+    assert result.returncode == 0, (
+        f"compat_fixed_slippage must exit 0. Got {result.returncode}\n"
+        f"STDOUT:\n{result.stdout[-500:]}\nSTDERR:\n{result.stderr[-500:]}"
+    )
+
+    # Verify metrics.json includes execution_mode
+    metrics_path = os.path.join(out, "metrics.json")
+    assert os.path.exists(metrics_path)
+    with open(metrics_path, encoding="utf-8") as f:
+        m = json.load(f)
+    assert m.get("execution_mode") == "compat_fixed_slippage"
+
+    # Verify report.txt includes execution mode line
+    report_path = os.path.join(out, "report.txt")
+    assert os.path.exists(report_path)
+    with open(report_path, encoding="utf-8") as f:
+        content = f.read()
+    assert "Execution:" in content
+    assert "compat_fixed_slippage" in content
+
+
+def test_cli_execution_mode_does_not_silently_fallback():
+    """nautilus_trade_fill must NOT run compat silently claiming native."""
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from",     TEST_DAY,
+         "--to",       TEST_DAY,
+         "--execution-mode", "nautilus_trade_fill"],
+        capture_output=True, text=True, timeout=30,
+    )
+    # Must not succeed
+    assert result.returncode != 0
+    # Must not contain any indication of a completed backtest
+    combined = (result.stdout + result.stderr).lower()
+    assert "final capital" not in combined
+    assert "win rate" not in combined
+    assert "trades:" not in combined
+    assert "experimental" in combined
+    assert "allow-native-experimental" in combined
+
+
+def test_cli_help_shows_allow_native_experimental():
+    """--help must document explicit native experimental opt-in."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT), "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0
+    assert "--allow-native-experimental" in result.stdout
+
+
+def test_cli_help_shows_max_ticks():
+    """--help must document bounded smoke tick limit."""
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT), "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0
+    assert "--max-ticks" in result.stdout
+
+
+# ── Internal strategy guard tests (second safety layer) ──────────────────────
+
+from unittest.mock import MagicMock, patch
+
+
+def _make_strat_config(execution_mode: str) -> object:
+    """Build a YAMLSignalStrategyConfig with given execution_mode and defaults."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    return YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=RegistryAdapter(),
+        backtest_mode="precise",
+        execution_mode=execution_mode,
+    )
+
+
+def test_yaml_strategy_config_default_execution_mode():
+    """YAMLSignalStrategyConfig default is compat_fixed_slippage."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    config = YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=RegistryAdapter(),
+    )
+    assert config.execution_mode == "compat_fixed_slippage"
+
+
+def test_yaml_strategy_config_accepts_explicit_execution_mode():
+    """YAMLSignalStrategyConfig must accept explicit valid execution_mode values."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    for mode in ("compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"):
+        config = YAMLSignalStrategyConfig(
+            strategies_dir=str(STRAT_DIR),
+            registry=RegistryAdapter(),
+            execution_mode=mode,
+        )
+        assert config.execution_mode == mode
+
+
+def test_on_start_compat_mode_creates_trade_simulator():
+    """compat_fixed_slippage on_start() creates TradeSimulator (current behavior)."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    config = _make_strat_config("compat_fixed_slippage")
+    strat = YAMLSignalStrategy(config)
+
+    # Mock subscriptions so on_start() doesn't require a Nautilus kernel.
+    with patch.object(strat, "subscribe_bars"), \
+         patch.object(strat, "subscribe_trade_ticks"), \
+         patch("backend_nautilus.signals.yaml_signal_strategy.load_strategies") as mock_load:
+        mock_load.return_value = {}
+        strat.on_start()
+
+    assert strat._sim is not None, (
+        "compat mode must create TradeSimulator in on_start()"
+    )
+
+
+def test_on_start_nautilus_trade_fill_no_simulator():
+    """nautilus_trade_fill on_start() succeeds without creating TradeSimulator."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    config = _make_strat_config("nautilus_trade_fill")
+    strat = YAMLSignalStrategy(config)
+
+    with patch.object(strat, "subscribe_bars"), \
+         patch.object(strat, "subscribe_trade_ticks"), \
+         patch("backend_nautilus.signals.yaml_signal_strategy.load_strategies") as mock_load:
+        mock_load.return_value = {}
+        strat.on_start()
+
+    assert strat._sim is None, (
+        "nautilus_trade_fill must NOT create TradeSimulator"
+    )
+    assert strat._exit_manager is not None, (
+        "nautilus_trade_fill must create ExitManager for native SL/TP decisions"
+    )
+    assert strat._bridge is not None, (
+        "nautilus_trade_fill must still wire signal evaluation sub-components"
+    )
+    assert strat._trigger_evaluator is not None, (
+        "nautilus_trade_fill must still wire TriggerEvaluator"
+    )
+
+
+def test_on_start_nautilus_l2_fill_raises_not_implemented():
+    """nautilus_l2_fill on_start() raises NotImplementedError BEFORE creating sim."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    config = _make_strat_config("nautilus_l2_fill")
+    strat = YAMLSignalStrategy(config)
+
+    with patch.object(strat, "subscribe_bars"), \
+         patch.object(strat, "subscribe_trade_ticks"), \
+         patch("backend_nautilus.signals.yaml_signal_strategy.load_strategies") as mock_load:
+        mock_load.return_value = {}
+        with pytest.raises(NotImplementedError) as exc_info:
+            strat.on_start()
+
+    assert "not implemented" in str(exc_info.value).lower()
+    assert "nautilus_l2_fill" in str(exc_info.value)
+    assert strat._sim is None, (
+        "native mode must NOT create TradeSimulator"
+    )
+
+
+def test_native_mode_on_start_does_not_silently_fallback():
+    """Native mode on_start() must NOT instantiate TradeSimulator at all."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from backend_nautilus.backtest.simulator import TradeSimulator
+
+    config = _make_strat_config("nautilus_trade_fill")
+    strat = YAMLSignalStrategy(config)
+
+    # Patch TradeSimulator at the module level so we can detect if it's
+    # ever instantiated during on_start().
+    orig_sim_path = "backend_nautilus.signals.yaml_signal_strategy.TradeSimulator"
+    with patch.object(strat, "subscribe_bars"), \
+         patch.object(strat, "subscribe_trade_ticks"), \
+         patch("backend_nautilus.signals.yaml_signal_strategy.load_strategies") as mock_load, \
+         patch(orig_sim_path, wraps=TradeSimulator) as mock_sim:
+        mock_load.return_value = {}
+        strat.on_start()
+
+    # TradeSimulator() must NEVER have been called.
+    assert mock_sim.call_count == 0, (
+        "Native mode must not instantiate TradeSimulator — "
+        "silent fallback would violate fidelity"
+    )
+    assert strat._sim is None, (
+        "Native mode must leave _sim as None — no TradeSimulator"
+    )
+
+
+# ── Native entry submission tests (nautilus_trade_fill first slice) ──────────
+
+from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.models import (
+    EvaluationResult,
+    Signal,
+    SignalCondition,
+    SignalType,
+    Strategy as SignalStrategy,
+    PositionSizeConfig,
+    ExitConfig,
+)
+from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+
+def _make_wired_native_strategy() -> YAMLSignalStrategy:
+    """Build a YAMLSignalStrategy with nautilus_trade_fill execution_mode
+    and sub-components wired manually (no Nautilus kernel).
+    """
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.registry.bridge import RegistryBridge
+    from backend_nautilus.signals.context_evaluator import ContextEvaluator
+    from backend_nautilus.signals.market_mode import MarketModeClassifier
+    from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+
+    adapter = RegistryAdapter()
+    config = YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=adapter,
+        backtest_mode="precise",
+        execution_mode="nautilus_trade_fill",
+    )
+    strat = YAMLSignalStrategy(config)
+
+    strat._bridge = RegistryBridge(adapter, mode="precise")
+    mm = MarketModeClassifier(strat._bridge)
+    mm._backtest_mode = True
+    strat._market_mode = mm
+
+    ce = ContextEvaluator(strat._bridge, mm)
+    ce._backtest_mode = True
+    strat._context_evaluator = ce
+
+    te = TriggerEvaluator(strat._bridge, freshness_tracker=None)
+    te._backtest_mode = True
+    te._backtest_mode_str = "precise"
+    strat._trigger_evaluator = te
+    strat._freshness_tracker = None
+
+    return strat
+
+
+def _make_wired_compat_strategy() -> YAMLSignalStrategy:
+    """Build a YAMLSignalStrategy with compat_fixed_slippage execution_mode
+    and sub-components and TradeSimulator wired manually (no Nautilus kernel).
+    """
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.registry.bridge import RegistryBridge
+    from backend_nautilus.signals.context_evaluator import ContextEvaluator
+    from backend_nautilus.signals.market_mode import MarketModeClassifier
+    from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+    from backend_nautilus.signals.exit_manager import ExitManager
+    from backend_nautilus.backtest.simulator import TradeSimulator
+    from backend_nautilus.backtest.config import BacktestConfig
+
+    adapter = RegistryAdapter()
+    config = YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=adapter,
+        backtest_mode="precise",
+        execution_mode="compat_fixed_slippage",
+    )
+    strat = YAMLSignalStrategy(config)
+
+    strat._bridge = RegistryBridge(adapter, mode="precise")
+    mm = MarketModeClassifier(strat._bridge)
+    mm._backtest_mode = True
+    strat._market_mode = mm
+
+    ce = ContextEvaluator(strat._bridge, mm)
+    ce._backtest_mode = True
+    strat._context_evaluator = ce
+
+    te = TriggerEvaluator(strat._bridge, freshness_tracker=None)
+    te._backtest_mode = True
+    te._backtest_mode_str = "precise"
+    strat._trigger_evaluator = te
+    strat._freshness_tracker = None
+
+    bt_config = BacktestConfig(strategy_file="")
+    strat._sim = TradeSimulator(bt_config)
+    strat._exit_manager = ExitManager(registry=strat._bridge, freshness_tracker=None)
+    strat._exit_manager._backtest_mode = True
+
+    return strat
+
+
+def _make_minimal_long_strategy() -> SignalStrategy:
+    """Return a minimal strategy that always triggers LONG.
+
+    Uses one required condition (price > 0) that is always true in test setups.
+    """
+    return SignalStrategy(
+        name="test_native_long",
+        version="1.0",
+        description="native entry test",
+        direction="LONG",
+        enabled=True,
+        required_conditions=[
+            SignalCondition(
+                module="general",
+                indicator="ohlcv_close",
+                operator=">",
+                value=0,
+                description="price always > 0 in test",
+            )
+        ],
+        optional_conditions=None,
+        position_size=PositionSizeConfig(base_pct=5.0, max_pct=10.0),
+        allowed_market_modes=["RANGE", "TRENDING_BULLISH", "TRENDING_BEARISH", "TRANSITION"],
+        cooldown_seconds=0,
+        max_daily_trades=100,
+        exit_config=ExitConfig(),
+    )
+
+
+def _make_minimal_short_strategy() -> SignalStrategy:
+    """Return a minimal strategy that always triggers SHORT.
+
+    Uses one required condition (price > 0) that is always true in test setups.
+    """
+    return SignalStrategy(
+        name="test_native_short",
+        version="1.0",
+        description="native entry test",
+        direction="SHORT",
+        enabled=True,
+        required_conditions=[
+            SignalCondition(
+                module="general",
+                indicator="ohlcv_close",
+                operator=">",
+                value=0,
+                description="price always > 0 in test",
+            )
+        ],
+        optional_conditions=None,
+        position_size=PositionSizeConfig(base_pct=5.0, max_pct=10.0),
+        allowed_market_modes=["RANGE", "TRENDING_BULLISH", "TRENDING_BEARISH", "TRANSITION"],
+        cooldown_seconds=0,
+        max_daily_trades=100,
+        exit_config=ExitConfig(),
+    )
+
+
+def _make_valid_context(now_ms: float) -> ContextState:
+    """Return a valid ContextState for now_ms."""
+    ctx = ContextState()
+    ctx.evaluated_at = now_ms
+    ctx.valid_until = now_ms + 4 * 3600 * 1000
+    ctx.market_mode = "RANGE"
+    ctx.long_context_allowed = True
+    ctx.short_context_allowed = True
+    return ctx
+
+
+def test_native_mode_long_signal_submits_entry():
+    """A LONG signal in native mode must call _submit_native_entry."""
+    strat = _make_wired_native_strategy()
+    strat._strategies = {"test_native_long": _make_minimal_long_strategy()}
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+
+    now_ms: float = 1_000_000.0
+    strat._context = _make_valid_context(now_ms)
+
+    submit_calls = []
+    with patch.object(strat, "_submit_native_entry") as mock_submit:
+        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append((sig.type, price, ts))
+        strat._evaluate(now_ms)
+
+    assert len(submit_calls) == 1, (
+        f"Expected 1 _submit_native_entry call for LONG signal, got {len(submit_calls)}"
+    )
+    sig_type, price, ts = submit_calls[0]
+    assert sig_type == SignalType.LONG, f"Expected LONG signal, got {sig_type}"
+    assert price == 50000.0, f"Expected price 50000.0, got {price}"
+    assert strat._current_position is not None, (
+        "Native entry must set _current_position for position gate"
+    )
+    assert len(strat.signals) == 1, "Expected 1 signal emitted"
+
+
+def test_native_mode_short_signal_submits_entry():
+    """A SHORT signal in native mode must call _submit_native_entry."""
+    strat = _make_wired_native_strategy()
+    strat._strategies = {"test_native_short": _make_minimal_short_strategy()}
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+
+    now_ms: float = 1_000_000.0
+    strat._context = _make_valid_context(now_ms)
+
+    submit_calls = []
+    with patch.object(strat, "_submit_native_entry") as mock_submit:
+        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append((sig.type, price, ts))
+        strat._evaluate(now_ms)
+
+    assert len(submit_calls) == 1, (
+        f"Expected 1 _submit_native_entry call for SHORT signal, got {len(submit_calls)}"
+    )
+    sig_type, price, ts = submit_calls[0]
+    assert sig_type == SignalType.SHORT, f"Expected SHORT signal, got {sig_type}"
+
+
+def test_native_mode_position_gate_blocks_second_entry():
+    """Once a native entry opens a position, subsequent signals must be blocked (FR-POS-1)."""
+    strat = _make_wired_native_strategy()
+    strat._strategies = {"test_native_long": _make_minimal_long_strategy()}
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+
+    now_ms: float = 1_000_000.0
+    strat._context = _make_valid_context(now_ms)
+
+    submit_calls = []
+    with patch.object(strat, "_submit_native_entry") as mock_submit:
+        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append(1)
+
+        # First evaluation — should submit one entry
+        strat._evaluate(now_ms)
+        assert len(submit_calls) == 1
+
+        # Second evaluation — position gate must block
+        strat._evaluate(now_ms + 300_000)  # +5 min later
+        assert len(submit_calls) == 1, (
+            "Position gate must block second entry while _current_position is open"
+        )
+
+
+def test_compat_mode_uses_simulator_path():
+    """Compat mode must still call _sim.on_signal() for entries."""
+    strat = _make_wired_compat_strategy()
+    strat._strategies = {"test_native_long": _make_minimal_long_strategy()}
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+
+    now_ms: float = 1_000_000.0
+    strat._context = _make_valid_context(now_ms)
+
+    with patch.object(strat._sim, "on_signal") as mock_on_signal:
+        strat._evaluate(now_ms)
+        assert mock_on_signal.called, (
+            "Compat mode MUST call TradeSimulator.on_signal()"
+        )
+        assert len(strat.signals) == 1, "Expected 1 signal emitted"
+
+
+def test_native_mode_does_not_use_simulator_path():
+    """Native mode must NOT call _sim.on_signal() — uses _submit_native_entry instead."""
+    strat = _make_wired_native_strategy()
+    strat._strategies = {"test_native_long": _make_minimal_long_strategy()}
+    strat._bridge._adapter.set("ohlcv_close", 50000.0)
+
+    now_ms: float = 1_000_000.0
+    strat._context = _make_valid_context(now_ms)
+
+    with patch.object(strat, "_submit_native_entry") as mock_submit:
+        strat._evaluate(now_ms)
+        assert mock_submit.called, (
+            "Native mode must call _submit_native_entry instead of TradeSimulator"
+        )
+        assert len(strat.signals) == 1, "Expected 1 signal emitted"
+
+
+def test_nautilus_l2_fill_on_start_still_raises():
+    """nautilus_l2_fill on_start() must still raise NotImplementedError."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    config = _make_strat_config("nautilus_l2_fill")
+    strat = YAMLSignalStrategy(config)
+
+    with patch.object(strat, "subscribe_bars"), \
+         patch.object(strat, "subscribe_trade_ticks"), \
+         patch("backend_nautilus.signals.yaml_signal_strategy.load_strategies") as mock_load:
+        mock_load.return_value = {}
+        with pytest.raises(NotImplementedError) as exc_info:
+            strat.on_start()
+
+    assert "not implemented" in str(exc_info.value).lower()
+    assert "nautilus_l2_fill" in str(exc_info.value)
+    assert strat._sim is None, "l2 mode must NOT create TradeSimulator"
+
+
+# ── Native event ledger tests (nautilus_trade_fill second slice) ─────────────
+
+def test_native_order_filled_records_ledger_without_simulator():
+    """OrderFilled event must create native ledger rows without TradeSimulator."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    assert strat._sim is None
+
+    event = SimpleNamespace(
+        ts_event=1_700_000_000_000_000_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_000.0,
+        last_qty=0.001,
+        commission=0.01,
+        instrument_id="BTCUSDT-PERP.BINANCE",
+    )
+
+    strat.on_order_filled(event)
+
+    assert len(strat.native_order_events) == 1
+    assert strat.native_order_events[0]["event_type"] == "order_filled"
+    assert strat.native_order_events[0]["price"] == 50_000.0
+    assert strat.native_order_events[0]["quantity"] == 0.001
+    assert len(strat.native_trade_history) == 1
+    assert strat.native_trade_history[0]["status"] == "OPEN"
+    assert strat.native_trade_history[0]["entry_price"] == 50_000.0
+    assert strat._native_open_trade is strat.native_trade_history[0]
+
+
+def test_native_position_events_update_and_close_ledger():
+    """PositionOpened/Closed events must update and close the native ledger row."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_000.0,
+        last_qty=0.001,
+    ))
+
+    strat.on_position_opened(SimpleNamespace(
+        ts_event=1_100,
+        position_id="P-1",
+        avg_px_open=50_000.0,
+    ))
+    assert len(strat.native_position_events) == 1
+    assert strat.native_trade_history[0]["position_id"] == "P-1"
+    assert strat.native_trade_history[0]["status"] == "OPEN"
+
+    strat.on_position_changed(SimpleNamespace(
+        ts_event=1_500,
+        position_id="P-1",
+        signed_qty=0.0005,
+    ))
+    assert len(strat.native_position_events) == 2
+    assert strat.native_position_events[-1]["event_type"] == "position_changed"
+
+    strat.on_position_closed(SimpleNamespace(
+        ts_event=2_000,
+        position_id="P-1",
+        avg_px_close=50_100.0,
+        realized_pnl=0.10,
+    ))
+
+    assert len(strat.native_position_events) == 3
+    trade = strat.native_trade_history[0]
+    assert trade["status"] == "CLOSED"
+    assert trade["exit_time"] == 2_000
+    assert trade["exit_price"] == 50_100.0
+    assert trade["realized_pnl"] == 0.10
+    assert strat._native_open_trade is None
+
+
+def test_native_event_ledger_is_separate_from_compat_trade_history():
+    """Native event ledger must not populate or require TradeSimulator state."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    assert strat._sim is None
+
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        side="SELL",
+        price=49_900.0,
+        quantity=0.002,
+    ))
+
+    assert len(strat.native_trade_history) == 1
+    assert strat.native_trade_history[0]["entry_side"] == "SELL"
+    assert not hasattr(strat, "trade_history"), (
+        "Native ledger must stay explicit; do not masquerade as compat simulator history"
+    )
+
+
+def test_native_trade_fill_kernel_emits_fill_events_to_yaml_ledger():
+    """BacktestEngine must deliver native OrderFilled/Position events to YAML ledger.
+
+    This is the first kernel-backed proof for nautilus_trade_fill. It does NOT
+    enable CLI native metrics yet; it only proves Strategy.submit_order →
+    SimulatedExchange → callbacks reaches YAMLSignalStrategy's native ledger.
+    """
+    from decimal import Decimal
+
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.models import Signal, SignalType
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+
+    instrument = make_instrument()
+
+    class OneShotNativeEntryStrategy(YAMLSignalStrategy):
+        """Submit one native LONG on the first tick; inherited callbacks record fills."""
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.submitted = False
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            if self.submitted:
+                return
+            self.submitted = True
+            self._submit_native_entry(
+                Signal(
+                    type=SignalType.LONG,
+                    strategy_name="kernel_native_smoke",
+                    timestamp=tick.ts_event // 1_000_000,
+                    price=float(tick.price),
+                ),
+                price=float(tick.price),
+                now_ms=tick.ts_event // 1_000_000,
+            )
+
+    strategy = OneShotNativeEntryStrategy(
+        YAMLSignalStrategyConfig(
+            strategies_dir=str(STRAT_DIR),
+            registry=RegistryAdapter(),
+            execution_mode="nautilus_trade_fill",
+            strategy_name=DIAG_STRATEGY,
+        )
+    )
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            trader_id=TraderId("RTB-NATIVE-LEDGER-TEST"),
+            logging=LoggingConfig(log_level="ERROR"),
+        )
+    )
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(500, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_strategy(strategy)
+
+    ticks = [
+        TradeTick(
+            instrument_id=instrument.id,
+            price=instrument.make_price(50_000.0),
+            size=instrument.make_qty(0.01),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId("KERNEL-T1"),
+            ts_event=1_700_000_000_000_000_000,
+            ts_init=1_700_000_000_000_000_000,
+        ),
+        TradeTick(
+            instrument_id=instrument.id,
+            price=instrument.make_price(50_001.0),
+            size=instrument.make_qty(0.01),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId("KERNEL-T2"),
+            ts_event=1_700_000_001_000_000_000,
+            ts_init=1_700_000_001_000_000_000,
+        ),
+    ]
+
+    engine.add_data(ticks)
+    engine.run()
+    engine.end()
+
+    assert strategy.submitted is True
+    assert strategy._sim is None, "Native kernel path must not create TradeSimulator"
+    assert len(strategy.native_order_events) >= 1, (
+        "Expected Nautilus OrderFilled callback to populate native_order_events"
+    )
+    assert len(strategy.native_position_events) >= 1, (
+        "Expected Nautilus position callback to populate native_position_events"
+    )
+    assert len(strategy.native_trade_history) >= 1
+    assert strategy.native_trade_history[0]["entry_price"] is not None
+    assert strategy.native_trade_history[0]["source"] == "nautilus_order_filled"
+
+
+def test_native_trade_fill_kernel_can_close_position_into_ledger():
+    """Kernel-backed native path must record CLOSED trade after close_all_positions."""
+    from decimal import Decimal
+
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+    from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.models import Signal, SignalType
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+
+    instrument = make_instrument()
+
+    class OpenThenCloseNativeStrategy(YAMLSignalStrategy):
+        """Open on first tick, request close after native ledger sees open fill."""
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.submitted = False
+            self.close_requested = False
+
+        def on_trade_tick(self, tick):
+            super().on_trade_tick(tick)
+            if not self.submitted:
+                self.submitted = True
+                self._submit_native_entry(
+                    Signal(
+                        type=SignalType.LONG,
+                        strategy_name="kernel_native_close_smoke",
+                        timestamp=tick.ts_event // 1_000_000,
+                        price=float(tick.price),
+                    ),
+                    price=float(tick.price),
+                    now_ms=tick.ts_event // 1_000_000,
+                )
+                return
+
+            if self.native_trade_history and not self.close_requested:
+                self.close_requested = True
+                self.close_all_positions(self._instrument_id)
+
+    strategy = OpenThenCloseNativeStrategy(
+        YAMLSignalStrategyConfig(
+            strategies_dir=str(STRAT_DIR),
+            registry=RegistryAdapter(),
+            execution_mode="nautilus_trade_fill",
+            strategy_name=DIAG_STRATEGY,
+        )
+    )
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            trader_id=TraderId("RTB-NATIVE-CLOSE-TEST"),
+            logging=LoggingConfig(log_level="ERROR"),
+        )
+    )
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(500, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    engine.add_strategy(strategy)
+
+    ticks = []
+    base_ns = 1_700_000_100_000_000_000
+    for i, price in enumerate([50_000.0, 50_050.0, 50_100.0, 50_150.0]):
+        ts_ns = base_ns + i * 1_000_000_000
+        ticks.append(
+            TradeTick(
+                instrument_id=instrument.id,
+                price=instrument.make_price(price),
+                size=instrument.make_qty(0.01),
+                aggressor_side=AggressorSide.BUYER,
+                trade_id=TradeId(f"KERNEL-CLOSE-{i}"),
+                ts_event=ts_ns,
+                ts_init=ts_ns,
+            )
+        )
+
+    engine.add_data(ticks)
+    engine.run()
+    engine.end()
+
+    assert strategy.submitted is True
+    assert strategy.close_requested is True
+    assert strategy._sim is None
+    assert len(strategy.native_order_events) >= 2, (
+        "Expected entry and exit OrderFilled events in native_order_events"
+    )
+    assert len(strategy.native_position_events) >= 2
+    assert len(strategy.native_trade_history) >= 1
+    trade = strategy.native_trade_history[0]
+    assert trade["status"] == "CLOSED"
+    assert trade["exit_time"] is not None
+    assert trade["exit_source"] == "nautilus_position_closed"
+    assert "realized_pnl" in trade
+
+
+def test_native_trades_for_metrics_exports_closed_trade_shape():
+    """native_trades_for_metrics returns report-friendly closed trade dicts."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000_000_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_000.0,
+        last_qty=0.002,
+    ))
+    strat.on_position_closed(SimpleNamespace(
+        ts_event=4_000_000_000,
+        position_id="P-1",
+        avg_px_close=50_100.0,
+        realized_pnl=0.20,
+    ))
+
+    trades = strat.native_trades_for_metrics()
+
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["direction"] == "LONG"
+    assert trade["entry_time"] == 1_000_000_000
+    assert trade["entry_price"] == 50_000.0
+    assert trade["exit_time"] == 4_000_000_000
+    assert trade["exit_price"] == 50_100.0
+    assert trade["pnl_net"] == 0.20
+    assert trade["duration_seconds"] == pytest.approx(3.0)
+    assert trade["position_size_usdt"] == pytest.approx(100.0)
+    assert trade["status"] == "CLOSED"
+
+
+def test_native_trades_for_metrics_prefers_logical_exit_reason():
+    """Native export should preserve ExitManager's logical exit reason."""
+    from types import SimpleNamespace
+    from backend_nautilus.signals.exit_manager import ExitSignal
+
+    strat = _make_wired_native_strategy()
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000_000_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_000.0,
+        last_qty=0.002,
+    ))
+
+    with patch.object(strat, "close_all_positions") as mock_close:
+        strat._submit_native_exit(
+            ExitSignal(reason="take_profit_1", exit_price=50_100.0, close_pct=100.0),
+            price=50_100.0,
+            now_ms=4_000,
+        )
+        assert mock_close.called
+
+    strat.on_position_closed(SimpleNamespace(
+        ts_event=4_000_000_000,
+        position_id="P-1",
+        avg_px_close=50_100.0,
+        realized_pnl=0.20,
+    ))
+
+    trades = strat.native_trades_for_metrics()
+    assert trades[0]["exit_reason"] == "take_profit_1"
+
+
+def test_native_trades_for_metrics_exports_entry_and_exit_fees():
+    """Native export should include commissions from entry/exit OrderFilled events."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000_000_000,
+        client_order_id="C-ENTRY",
+        order_id="O-ENTRY",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_000.0,
+        last_qty=0.002,
+        commission="0.055 USDT",
+    ))
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=4_000_000_000,
+        client_order_id="C-EXIT",
+        order_id="O-EXIT",
+        position_id="P-1",
+        order_side="SELL",
+        last_px=50_100.0,
+        last_qty=0.002,
+        commission="0.056 USDT",
+    ))
+    strat.on_position_closed(SimpleNamespace(
+        ts_event=4_000_000_000,
+        position_id="P-1",
+        avg_px_close=50_100.0,
+        realized_pnl=0.20,
+    ))
+
+    trade = strat.native_trades_for_metrics()[0]
+    assert trade["entry_fee"] == "0.055 USDT"
+    assert trade["exit_fee"] == "0.056 USDT"
+
+
+def test_native_trades_for_metrics_exports_intended_prices_and_fill_deltas():
+    """Native export should include intended prices to diagnose fill/slippage deltas."""
+    from types import SimpleNamespace
+    from backend_nautilus.signals.exit_manager import ExitSignal
+    from backend_nautilus.signals.models import Signal, SignalType
+
+    strat = _make_wired_native_strategy()
+    strat._pending_native_entry = {
+        "strategy_name": "native_delta_test",
+        "intended_price": 50_000.0,
+        "intended_time": 1_000,
+        "convergence_score": 2,
+        "market_mode": "RANGE",
+    }
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000_000_000,
+        client_order_id="C-ENTRY",
+        order_id="O-ENTRY",
+        position_id="P-1",
+        order_side="BUY",
+        last_px=50_010.0,
+        last_qty=0.002,
+    ))
+
+    with patch.object(strat, "close_all_positions"):
+        strat._submit_native_exit(
+            ExitSignal(reason="take_profit_1", exit_price=50_100.0, close_pct=100.0),
+            price=50_095.0,
+            now_ms=4_000,
+        )
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=4_000_000_000,
+        client_order_id="C-EXIT",
+        order_id="O-EXIT",
+        position_id="P-1",
+        order_side="SELL",
+        last_px=50_090.0,
+        last_qty=0.002,
+    ))
+    strat.on_position_closed(SimpleNamespace(
+        ts_event=4_000_000_000,
+        position_id="P-1",
+        avg_px_close=50_090.0,
+        realized_pnl=0.10,
+    ))
+
+    trade = strat.native_trades_for_metrics()[0]
+    assert trade["entry_intended_price"] == 50_000.0
+    assert trade["entry_fill_delta"] == pytest.approx(10.0)
+    assert trade["exit_intended_price"] == 50_095.0
+    assert trade["exit_fill_delta"] == pytest.approx(-5.0)
+
+
+def test_native_trades_for_metrics_exports_open_trade_without_fake_pnl():
+    """Open native trades must export without fake exit/PnL values."""
+    from types import SimpleNamespace
+
+    strat = _make_wired_native_strategy()
+    strat.on_order_filled(SimpleNamespace(
+        ts_event=1_000_000_000,
+        client_order_id="C-1",
+        order_id="O-1",
+        position_id="P-1",
+        order_side="SELL",
+        last_px=49_000.0,
+        last_qty=0.001,
+    ))
+
+    trades = strat.native_trades_for_metrics()
+
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["direction"] == "SHORT"
+    assert trade["exit_time"] is None
+    assert trade["exit_price"] is None
+    assert trade["pnl_net"] is None
+    assert trade["duration_seconds"] is None
+    assert trade["position_size_usdt"] == pytest.approx(49.0)
+    assert trade["status"] == "OPEN"
+
+
+def test_native_direction_from_side_handles_nautilus_enum_values():
+    """Direction parser must handle enum strings and numeric OrderSide values."""
+    from nautilus_trader.model.enums import OrderSide
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    assert YAMLSignalStrategy._native_direction_from_side("BUY") == "LONG"
+    assert YAMLSignalStrategy._native_direction_from_side("OrderSide.BUY") == "LONG"
+    assert YAMLSignalStrategy._native_direction_from_side(OrderSide.BUY) == "LONG"
+    assert YAMLSignalStrategy._native_direction_from_side(1) == "LONG"
+
+    assert YAMLSignalStrategy._native_direction_from_side("SELL") == "SHORT"
+    assert YAMLSignalStrategy._native_direction_from_side("OrderSide.SELL") == "SHORT"
+    assert YAMLSignalStrategy._native_direction_from_side(OrderSide.SELL) == "SHORT"
+    assert YAMLSignalStrategy._native_direction_from_side(2) == "SHORT"
+
+
+def test_native_entry_quantity_uses_signal_percent_sizing():
+    """Native quantity mirrors compat percent sizing: capital * pct * leverage / price."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.models import Signal, SignalType
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig, YAMLSignalStrategy
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=5, max_position_size_pct=50.0)
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=RegistryAdapter(),
+        backtest_config=cfg,
+        execution_mode="nautilus_trade_fill",
+    ))
+    sig = Signal(
+        type=SignalType.LONG,
+        strategy_name="sizing_pct",
+        timestamp=0,
+        price=50_000.0,
+        position_size_pct=10.0,
+        sizing_mode="convergence",
+    )
+
+    assert strat._native_entry_quantity(sig, 50_000.0) == pytest.approx(0.01)
+
+
+def test_native_entry_quantity_uses_fixed_usd_signal_sizing():
+    """Native quantity mirrors compat fixed_usd signal sizing."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.models import Signal, SignalType
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig, YAMLSignalStrategy
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=3)
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=RegistryAdapter(),
+        backtest_config=cfg,
+        execution_mode="nautilus_trade_fill",
+    ))
+    sig = Signal(
+        type=SignalType.LONG,
+        strategy_name="sizing_fixed",
+        timestamp=0,
+        price=30_000.0,
+        sizing_mode="fixed_usd",
+        fixed_usd_amount=200.0,
+    )
+
+    assert strat._native_entry_quantity(sig, 30_000.0) == pytest.approx(0.02)
+
+
+def test_native_entry_quantity_honors_config_fixed_usd_override():
+    """Native quantity mirrors compat config fixed_usd override."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.models import Signal, SignalType
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategyConfig, YAMLSignalStrategy
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    cfg = BacktestConfig(
+        strategy_file="",
+        initial_capital=500.0,
+        leverage=4,
+        sizing_mode_override="fixed_usd",
+        fixed_usd_amount_override=100.0,
+    )
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(
+        strategies_dir=str(STRAT_DIR),
+        registry=RegistryAdapter(),
+        backtest_config=cfg,
+        execution_mode="nautilus_trade_fill",
+    ))
+    sig = Signal(
+        type=SignalType.LONG,
+        strategy_name="sizing_override",
+        timestamp=0,
+        price=40_000.0,
+        position_size_pct=99.0,
+    )
+
+    assert strat._native_entry_quantity(sig, 40_000.0) == pytest.approx(0.01)

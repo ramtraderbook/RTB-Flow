@@ -84,6 +84,7 @@ class VolumeProfileActor(Actor):
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
         replay_start_ms: int = 0,
+        publish_interval_ms: int = VP_PUBLISH_THROTTLE_MS,
     ) -> None:
         super().__init__()
         self._registry = registry
@@ -95,6 +96,7 @@ class VolumeProfileActor(Actor):
 
         # Throttle: last sim-time ms when we published to registry
         self._last_publish_ts_ms: int = -VP_PUBLISH_THROTTLE_MS
+        self._publish_interval_ms = publish_interval_ms
 
     # ------------------------------------------------------------------
     # 5-source seed — exact recipe from explore #1058
@@ -175,7 +177,7 @@ class VolumeProfileActor(Actor):
         self._calc.update_trade(trade)
 
         # Throttled publish at 250ms sim-time
-        if sim_ts_ms - self._last_publish_ts_ms >= VP_PUBLISH_THROTTLE_MS:
+        if sim_ts_ms - self._last_publish_ts_ms >= self._publish_interval_ms:
             self._last_publish_ts_ms = sim_ts_ms
             # _current_ts_ms > 0 → get_nearest uses sim-time → datetime.now() fallback dead
             all_ind = self._calc.get_indicators()

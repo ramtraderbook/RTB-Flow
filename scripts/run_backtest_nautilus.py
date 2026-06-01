@@ -26,7 +26,8 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from decimal import Decimal
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -80,16 +81,16 @@ NOTE: Must be run with .venv-nautilus Python:
 
     parser.add_argument(
         "--strategy",
-        required=True,
-        help="Strategy YAML name (without extension). Required.",
+        required=False,
+        help="Strategy YAML name (without extension). Required unless --info is used.",
     )
     parser.add_argument(
-        "--from", dest="date_from", required=True,
-        help="Start date YYYY-MM-DD (inclusive).",
+        "--from", dest="date_from", required=False,
+        help="Start date YYYY-MM-DD (inclusive). Required unless --info is used.",
     )
     parser.add_argument(
-        "--to", dest="date_to", required=True,
-        help="End date YYYY-MM-DD (inclusive).",
+        "--to", dest="date_to", required=False,
+        help="End date YYYY-MM-DD (inclusive). Required unless --info is used.",
     )
     parser.add_argument(
         "--mode", choices=["precise"], default="precise",
@@ -133,8 +134,56 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Enable detailed logging and progress output.",
     )
     parser.add_argument(
+        "--progress", action="store_true",
+        help="Print compact progress lines without enabling DEBUG logging.",
+    )
+    parser.add_argument(
+        "--execution-mode",
+        default="compat_fixed_slippage",
+        choices=["compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"],
+        help="Execution mode. compat_fixed_slippage uses current TradeSimulator. "
+             "nautilus_trade_fill is experimental and requires --allow-native-experimental. "
+             "nautilus_l2_fill is not implemented. Default: compat_fixed_slippage.",
+    )
+    parser.add_argument(
+        "--allow-native-experimental",
+        action="store_true",
+        help="Allow experimental nautilus_trade_fill runs. Outputs are not parity-approved.",
+    )
+    parser.add_argument(
+        "--max-ticks",
+        type=int,
+        default=0,
+        help="Limit trade ticks per day for smoke tests. Default 0 = no limit.",
+    )
+    parser.add_argument(
         "--info", action="store_true",
         help="Show available aggTrades data and exit.",
+    )
+    parser.add_argument(
+        "--use-catalog", action="store_true",
+        help="Load pre-converted TradeTicks + Bars from ParquetDataCatalog instead of pandas.",
+    )
+    parser.add_argument(
+        "--use-nautilus-cache", action="store_true",
+        help="Use Nautilus-native indicator cache (500x speedup, Nautilus fidelity).",
+    )
+    parser.add_argument(
+        "--use-indicator-cache", action="store_true",
+        help="Use legacy indicator cache bridge. Prefer --use-nautilus-cache.",
+    )
+    parser.add_argument(
+        "--catalog-dir",
+        default=os.path.join(PROJECT_ROOT, "data", "nautilus_catalog", "btcusdt"),
+        help="Catalog directory for --use-catalog. Default: data/nautilus_catalog/btcusdt/.",
+    )
+    parser.add_argument(
+        "--planner-mode",
+        default="warn",
+        choices=["strict", "warn", "compat"],
+        help="Actor planner gate mode. strict: block if unsupported indicators exist. "
+             "warn (default): allow but mark result WARNING. "
+             "compat: full canonical plan with advisory warnings.",
     )
 
     return parser.parse_args()
@@ -239,6 +288,7 @@ def _save_outputs(
     leverage: int,
     slippage_pct: float,
     fees_pct: float,
+    execution_mode: str,
     trades: list,
     metrics: dict,
     equity_curve: list,
@@ -249,7 +299,8 @@ def _save_outputs(
     with open(os.path.join(out_dir, "trades.json"), "w", encoding="utf-8") as f:
         json.dump(trades, f, indent=2, default=str)
 
-    # metrics.json
+    # metrics.json — include execution_mode for auditability
+    metrics["execution_mode"] = execution_mode
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, default=str)
 
@@ -266,6 +317,7 @@ def _save_outputs(
         leverage=leverage,
         slippage_pct=slippage_pct,
         fees_pct=fees_pct,
+        execution_mode=execution_mode,
         metrics=metrics,
         trades=trades,
     )
@@ -281,6 +333,7 @@ def _build_report_text(
     leverage: int,
     slippage_pct: float,
     fees_pct: float,
+    execution_mode: str,
     metrics: dict,
     trades: list,
 ) -> str:
@@ -299,7 +352,17 @@ def _build_report_text(
             return "inf"
         return f"{v:.2f}"
 
+    def fmt_signed_number_or_na(value) -> str:
+        if value is None:
+            return "N/A"
+        return f"{value:+.2f}"
+
     m = metrics
+    slippage_label = (
+        f"{slippage_pct:.3f}%"
+        if execution_mode == "compat_fixed_slippage"
+        else "N/A (native market matching)"
+    )
     lines = [
         "=" * 60,
         "RTB-Flow v1.0 -- Nautilus Backtester Report",
@@ -308,8 +371,9 @@ def _build_report_text(
         f"Period:     {date_from} -> {date_to}",
         f"Mode:       PRECISE (aggTrades tick-by-tick)",
         f"Engine:     backend_nautilus (NautilusTrader)",
+        f"Execution:  {execution_mode}",
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
-        f"Fees:       Taker {fees_pct:.3f}% | Slippage: {slippage_pct:.3f}%",
+        f"Fees:       Taker {fees_pct:.3f}% | Slippage: {slippage_label}",
         "-" * 30 + " RESULT " + "-" * 22,
         f"Final capital:  ${m.get('final_capital', capital):,.2f}",
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
@@ -355,8 +419,209 @@ def _build_report_text(
                 f"WR {data['win_rate']:.0f}% | PnL ${data['total_pnl']:+,.2f}"
             )
 
+    actor_plan = m.get("actor_plan")
+    if isinstance(actor_plan, dict):
+        lines.append("-" * 26 + " ACTOR PLAN " + "-" * 22)
+        lines.append(f"  Runtime plan:  {actor_plan.get('runtime_plan', 'unknown')}")
+        lines.append(f"  Plan source:   {actor_plan.get('plan_source', 'unknown')}")
+        lines.append(f"  Experimental:  {str(actor_plan.get('is_experimental', False)).upper()}")
+
+        warning = actor_plan.get("warning")
+        if warning:
+            lines.append(f"  WARNING: {warning}")
+
+        plan_meta = actor_plan.get("plan")
+        if isinstance(plan_meta, dict):
+            actor_names = plan_meta.get("actors") or []
+            lines.append(f"  Actors ({len(actor_names)}): {', '.join(actor_names)}")
+
+        # ── Advisory dependency plan ─────────────────────────────────────────
+        advisory_plan = actor_plan.get("advisory_plan")
+        if isinstance(advisory_plan, dict):
+            lines.append("-" * 26 + " ADVISORY PLAN " + "-" * 19)
+            advisory_actors = advisory_plan.get("actors") or []
+            lines.append(f"  Advisory actors ({len(advisory_actors)}): {', '.join(advisory_actors) if advisory_actors else '(none)'}")
+            lines.append(f"  Implicit actors: {len(advisory_plan.get('implicit_actors', []))}")
+
+            unsupported_count = actor_plan.get("advisory_unsupported_count", 0)
+            unsupported_indicators = actor_plan.get("advisory_unsupported_indicators") or []
+            if unsupported_count > 0:
+                lines.append(f"  UNSUPPORTED ({unsupported_count}): {', '.join(unsupported_indicators)}")
+                lines.append(
+                    "  DEPENDENCY-PLAN PROMOTION BLOCKED: advisory plan has "
+                    "unmapped indicators. Full canonical plan still executes — "
+                    "no runtime impact."
+                )
+
+        advisory_unsupported = actor_plan.get("advisory_unsupported_indicators") or []
+        if advisory_unsupported:
+            lines.append("")
+            lines.append("  ╔══════════════════════════════════════════════╗")
+            lines.append("  ║  ADVISORY WARNING — UNSUPPORTED INDICATORS   ║")
+            lines.append("  ╠══════════════════════════════════════════════╣")
+            lines.append(
+                f"  ║  Strategy references {len(advisory_unsupported)} indicator(s) with no       ║"
+            )
+            lines.append("  ║  Nautilus actor mapping (e.g. liq_*).        ║")
+            lines.append("  ║  Execution uses FULL canonical plan —         ║")
+            lines.append("  ║  no runtime impact. Dependency-plan           ║")
+            lines.append("  ║  promotion blocked until all indicators       ║")
+            lines.append("  ║  are mapped to Nautilus actors.               ║")
+            for indicator in advisory_unsupported[:5]:
+                pad = indicator.ljust(35)
+                lines.append(f"  ║  ─ {pad} ║")
+            if len(advisory_unsupported) > 5:
+                lines.append(f"  ║  ─ ... and {len(advisory_unsupported) - 5} more {'':25} ║")
+            lines.append("  ╚══════════════════════════════════════════════╝")
+
+    if m.get("native_experimental"):
+        lines.append("-" * 24 + " NATIVE EXPERIMENTAL " + "-" * 15)
+        lines.append(f"  Fill model:   {m.get('native_fill_model', 'unknown')}")
+        lines.append(f"  Fee model:    {m.get('native_fee_model', 'unknown')}")
+        lines.append(f"  Parity:       {m.get('native_parity_status', 'not_parity_approved')}")
+        lines.append(f"  Entry Δ avg:  {fmt_signed_number_or_na(m.get('native_avg_entry_fill_delta'))}")
+        lines.append(f"  Exit Δ avg:   {fmt_signed_number_or_na(m.get('native_avg_exit_fill_delta'))}")
+        warning = m.get("native_warning")
+        if warning:
+            lines.append(f"  WARNING: {warning}")
+
     lines.append("=" * 60)
     return "\n".join(lines)
+
+
+def _safe_float(value) -> float:
+    """Convert numeric-ish values (including Nautilus Money strings) to float."""
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        try:
+            return float(str(value).split()[0])
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+
+
+def _avg_existing(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _annotate_native_execution_metrics(
+    metrics: dict,
+    all_trades: list[dict],
+    closed_trades_for_metrics: int,
+) -> None:
+    """Add explicit experimental native execution diagnostics to metrics."""
+    entry_deltas = [
+        _safe_float(t.get("entry_fill_delta"))
+        for t in all_trades
+        if t.get("entry_fill_delta") is not None
+    ]
+    exit_deltas = [
+        _safe_float(t.get("exit_fill_delta"))
+        for t in all_trades
+        if t.get("exit_fill_delta") is not None
+    ]
+    metrics["native_experimental"] = True
+    metrics["native_warning"] = (
+        "nautilus_trade_fill is experimental: native orders/fills are used, "
+        "but exits, fees, and parity-approved metrics are not complete."
+    )
+    metrics["native_fill_model"] = "nautilus_market_matching"
+    metrics["native_fee_model"] = "instrument_fee_from_cli_config"
+    metrics["native_parity_status"] = "experimental_not_parity_approved"
+    metrics["native_avg_entry_fill_delta"] = _avg_existing(entry_deltas)
+    metrics["native_avg_exit_fill_delta"] = _avg_existing(exit_deltas)
+    metrics["native_total_trades_exported"] = len(all_trades)
+    metrics["native_closed_trades_for_metrics"] = closed_trades_for_metrics
+    metrics["native_open_trades"] = len(all_trades) - closed_trades_for_metrics
+
+
+def _synthetic_close_aggressor_side(open_trade: dict, aggressor_side_enum):
+    """Choose aggressor side for the bounded-smoke synthetic close tick.
+
+    The synthetic tick exists only to let Nautilus match an already-submitted
+    market close in short bounded smoke runs. Use the close direction instead of
+    hardcoding BUYER so LONG and SHORT smoke closes are directionally coherent.
+    """
+    side = str(open_trade.get("entry_side") or open_trade.get("direction") or "").upper()
+    is_long = side in {"1", "BUY", "LONG"} or side.endswith(".BUY") or "BUY" in side
+    is_short = side in {"2", "SELL", "SHORT"} or side.endswith(".SELL") or "SELL" in side
+    if is_long:
+        return aggressor_side_enum.SELLER
+    if is_short:
+        return aggressor_side_enum.BUYER
+    return aggressor_side_enum.BUYER
+
+
+def _resolve_actor_plan_metadata(strategies_dir: str, strategy_name: str) -> dict:
+    """Return auditable actor-plan metadata without changing execution behavior.
+
+    Includes BOTH:
+      - Runtime/canonical plan: what is actually executed (full_actor_plan).
+      - Advisory dependency plan: what plan_for_strategies would propose,
+        including unsupported/unmapped indicators.
+
+    Runtime today is canonical full actors by default. If the experimental
+    minimal-plan env gate is enabled for a VAH diagnostic candidate, annotate the
+    metadata loudly so outputs are not mistaken for parity-approved runs.
+    """
+    from backend_nautilus.backtest.actor_planner import full_actor_plan, plan_for_strategies
+    from backend_nautilus.backtest.engine_runner import (
+        _experimental_minimal_plan_enabled,
+        _is_vah_minimal_candidate,
+    )
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    loaded = load_strategies(strategies_dir, strategy_name=strategy_name)
+    condition_indicators = {
+        cond.indicator
+        for strat in loaded.values()
+        for group in (
+            strat.required_conditions,
+            strat.exit_conditions,
+            (strat.optional_conditions.conditions if strat.optional_conditions else []),
+        )
+        for cond in group
+    }
+
+    minimal_candidate = _is_vah_minimal_candidate(condition_indicators)
+    minimal_enabled = _experimental_minimal_plan_enabled()
+    is_experimental = minimal_enabled and minimal_candidate
+
+    advisory_dep_plan = plan_for_strategies(list(loaded.values()), mode="precise", include_context=True)
+    advisory_unsupported = advisory_dep_plan.unsupported
+    advisory_unsupported_indicators = [ref.key for ref in advisory_unsupported]
+
+    warning = None
+    runtime_plan = "full_canonical"
+    if is_experimental:
+        runtime_plan = "vah_minimal_experimental"
+        warning = (
+            "EXPERIMENTAL actor plan active (RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN). "
+            "Not parity-approved for final edge validation."
+        )
+    elif advisory_unsupported:
+        warning = (
+            "ADVISORY UNSUPPORTED INDICATORS: The strategy references indicators "
+            "that have no Nautilus actor mapping (e.g. liq_*). Execution still uses "
+            "the full canonical actor plan — this is a dependency-plan advisory gap, "
+            "not a runtime error. Dependency-plan promotion blocked until all "
+            "strategy indicators are mapped."
+        )
+
+    return {
+        "runtime_plan": runtime_plan,
+        "plan_source": "actor_planner.full_actor_plan",
+        "is_experimental": is_experimental,
+        "experimental_env_enabled": minimal_enabled,
+        "experimental_candidate": minimal_candidate,
+        "warning": warning,
+        "plan": full_actor_plan().to_metadata(),
+        "advisory_plan": advisory_dep_plan.to_metadata(),
+        "advisory_unsupported_count": len(advisory_unsupported),
+        "advisory_unsupported_indicators": advisory_unsupported_indicators,
+    }
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -369,6 +634,22 @@ def main() -> None:
         _show_info(args.data_dir, args.symbol)
         sys.exit(0)
 
+    missing_required = [
+        name for name, value in (
+            ("--strategy", args.strategy),
+            ("--from", args.date_from),
+            ("--to", args.date_to),
+        )
+        if not value
+    ]
+    if missing_required:
+        print(
+            "Error: missing required argument(s): "
+            + ", ".join(missing_required)
+            + ". Use --info without strategy/date args to inspect available data."
+        )
+        sys.exit(2)
+
     # ── Logging ───────────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.WARNING
     logging.basicConfig(
@@ -379,6 +660,51 @@ def main() -> None:
 
     # ── Validate strategy ─────────────────────────────────────────────────────
     _find_strategy_file(args.strategies_dir, args.strategy)  # exits if not found
+
+    # ── Actor Planner Gate ────────────────────────────────────────────────────
+    from backend_nautilus.backtest.actor_planner import (
+        PlannerMode,
+        plan_for_strategies,
+    )
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    strategies_for_plan = load_strategies(args.strategies_dir, strategy_name=args.strategy)
+    planner_mode = PlannerMode(args.planner_mode)
+    plan = plan_for_strategies(
+        strategies_for_plan.values(),
+        mode=args.mode,
+        planner_mode=planner_mode,
+    )
+    coverage = plan.coverage_summary()
+
+    if plan.validation_status == "BLOCKED":
+        unsupported_keys = [ref.key for ref in plan.unsupported]
+        print(f"\n{'='*60}")
+        print("BACKTEST BLOCKED — unsupported indicators detected")
+        print(f"{'='*60}")
+        print(f"  Planner mode:  {planner_mode.value}")
+        print(f"  Unsupported:   {len(plan.unsupported)} indicator(s)")
+        for key in unsupported_keys:
+            print(f"    - {key}")
+        print(f"\n  This strategy cannot run in Nautilus because required")
+        print(f"  indicators have not been ported yet:")
+        print(f"    • Módulo 3.2 (depth): requires full backtest mode + BookTracker actor")
+        print(f"    • liq_* indicators: requires LiquidationActor (not yet ported)")
+        print(f"    • funding_* / net_*: forward-only data, not yet ported")
+        print(f"\n  Options:")
+        print(f"    1. Use --planner-mode warn to run but accept non-validable results")
+        print(f"    2. Use --planner-mode compat to run with full canonical plan (advisory)")
+        print(f"    3. Remove unsupported indicators from the YAML strategy")
+        print(f"{'='*60}\n")
+        sys.exit(1)
+
+    if plan.unsupported and show_progress:
+        print(f"\n[Nautilus] ⚠ Actor Plan Gate: {plan.validation_status}")
+        print(f"  Coverage:  {coverage['coverage_pct']}% ({coverage['mapped']}/{coverage['total_required']} mapped)")
+        for ref in plan.unsupported:
+            print(f"  ⚠ Unsupported: {ref.key} (module={ref.module})")
+        print(f"  Mode: {planner_mode.value} — results will be marked as {plan.validation_status}")
+        print()
 
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
@@ -403,15 +729,18 @@ def main() -> None:
 
     # ── Nautilus imports ───────────────────────────────────────────────────────
     try:
-        import pandas as pd
-        from nautilus_trader.model.identifiers import InstrumentId
+        from nautilus_trader.backtest.config import BacktestEngineConfig
+        from nautilus_trader.backtest.engine import BacktestEngine
+        from nautilus_trader.common.config import LoggingConfig
+        from nautilus_trader.model.currencies import USDT
+        from nautilus_trader.model.enums import AccountType, OmsType
+        from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
+        from nautilus_trader.model.objects import Money
+        from nautilus_trader.test_kit.providers import TestInstrumentProvider
         from backend_nautilus.backtest.config import BacktestConfig
-        from backend_nautilus.backtest.engine_runner import (
-            build_registry_and_actors,
-            build_strategy,
-            run_replay_loop,
-        )
+        from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
         from backend_nautilus.backtest.metrics import BacktestMetrics
+        from backend_nautilus.registry.adapter import RegistryAdapter
     except ImportError as exc:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
@@ -431,6 +760,7 @@ def main() -> None:
         date_from=args.date_from,
         date_to=args.date_to,
         mode=args.mode,
+        execution_mode=args.execution_mode,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
@@ -439,104 +769,427 @@ def main() -> None:
         verbose=args.verbose,
     )
 
-    if args.verbose:
+    # ── Fail-fast: native modes are guarded unless explicitly experimental ───
+    if config.execution_mode == "nautilus_l2_fill":
+        print(
+            f"\nError: execution_mode '{config.execution_mode}' is not implemented yet.\n"
+            f"L2 native fills require depth/L2 fill modeling which has not been built.\n"
+            f"\nThis is intentional — silent fallback to compat would violate fidelity.\n"
+            f"Use --execution-mode compat_fixed_slippage to run with the current simulator.\n"
+        )
+        sys.exit(1)
+
+    if config.execution_mode == "nautilus_trade_fill" and not args.allow_native_experimental:
+        print(
+            f"\nError: execution_mode 'nautilus_trade_fill' is experimental and not parity-approved.\n"
+            f"It uses Nautilus-native orders/fills but final metrics/exits are still incomplete.\n"
+            f"\nThis is intentional — silent fallback to compat would violate fidelity.\n"
+            f"Use --allow-native-experimental only for smoke testing the native event path.\n"
+        )
+        sys.exit(1)
+
+    show_progress = args.verbose or args.progress
+
+    if show_progress:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
         print(f"[Nautilus] Period:    {args.date_from} -> {args.date_to} ({len(days)} day(s))")
         print(f"[Nautilus] Capital:   ${args.capital:,.2f} | Leverage: {args.leverage}x")
         print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker | Slippage: {args.slippage_pct:.3f}%")
+        print(f"[Nautilus] Execution: {config.execution_mode}")
+        if plan.unsupported:
+            print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
         print()
 
-    # ── Day-by-day replay ─────────────────────────────────────────────────────
-    # We re-initialize actors per day to maintain clean state boundaries.
-    # Cross-day warmup state (kline seeds) is re-applied each time — this is
-    # consistent with how the master backtester handles daily chunks.
-    #
-    # Known limitation (documented): multi-day runs accumulate capital across
-    # days correctly, but indicator warm-up starts fresh per-day. For longer
-    # ranges (multiple weeks), the first ~4H of each day has partial warm-up
-    # for some indicators (same as master precise mode behavior).
+    # ═══════════════════════════════════════════════════════════════════════════
+    # FAST PATH: Nautilus-native indicator cache
+    # ═══════════════════════════════════════════════════════════════════════════
+    if args.use_nautilus_cache:
+        from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
 
-    all_trades = []
-    all_equity = []
-    final_capital = args.capital
-    running_capital = args.capital  # track across days
+        print(f"\n[Nautilus] Cache mode: NAUTILUS-NATIVE (indicators from Nautilus actors)")
+        print(f"[Nautilus] Fidelity: same registry values as full engine replay")
 
-    for day_idx, (day_str, replay_start_ms) in enumerate(days):
-        agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
+        import time as _t
+        t_start = _t.monotonic()
 
-        if args.verbose:
-            print(f"[Nautilus] Day {day_idx+1}/{len(days)}: {day_str}", flush=True)
-
-        df = pd.read_parquet(str(agg_path))
-        df = df.sort_values("timestamp").reset_index(drop=True)
-
-        if args.verbose:
-            print(f"[Nautilus]   Loaded {len(df):,} trades", flush=True)
-
-        # Per-day config with current capital
-        day_config = BacktestConfig(
-            strategy_file=args.strategies_dir,
+        all_trades, metrics, strategy = evaluate_from_nautilus_cache(
             strategy_name=args.strategy,
-            date_from=day_str,
-            date_to=day_str,
-            mode=args.mode,
-            initial_capital=running_capital,
+            date_from=args.date_from,
+            date_to=args.date_to,
+            initial_capital=args.capital,
             leverage=args.leverage,
+            fees_pct=args.fees_pct,
             slippage_pct=args.slippage_pct,
-            taker_fee=args.fees_pct / 100.0,
-            data_dir=str(DATA_DIR),
-            verbose=args.verbose,
+            strategies_dir=args.strategies_dir,
+            verbose=show_progress,
         )
 
-        try:
-            registry, actors_with_bar, actors_tick = build_registry_and_actors(
-                data_dir=DATA_DIR,
-                replay_start_ms=replay_start_ms,
-                instrument_id=INSTRUMENT_ID,
-                trader_id=f"CLI-{day_str}",
-                verbose=args.verbose,
-            )
+        elapsed = _t.monotonic() - t_start
+        all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
-            build_strategy(
-                registry=registry,
-                instrument_id=INSTRUMENT_ID,
-                strategies_dir=args.strategies_dir,
-                backtest_config=day_config,
-                actors_with_bar=actors_with_bar,
-                actors_tick=actors_tick,
-            )
+        metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+        metrics["indicator_coverage"] = coverage
+        metrics["validation_status"] = plan.validation_status
+        metrics["execution_mode"] = config.execution_mode
+        metrics["cache_stats"] = {
+            "cache_mode": "nautilus_native",
+            "elapsed_s": round(elapsed, 1),
+            "fidelity": "nautilus_actors",
+        }
 
-            strat = actors_with_bar[-1]  # strategy is last
+        out_dir = _make_output_dir(args.output, args.strategy)
+        _save_outputs(out_dir=out_dir, strategy_name=args.strategy,
+                      date_from=args.date_from, date_to=args.date_to,
+                      capital=args.capital, leverage=args.leverage,
+                      slippage_pct=args.slippage_pct, fees_pct=args.fees_pct,
+                      execution_mode=config.execution_mode,
+                      trades=all_trades, metrics=metrics, equity_curve=all_equity)
 
-            result = run_replay_loop(
-                df_trades=df,
-                actors_with_bar=actors_with_bar,
-                actors_tick=actors_tick,
-                instrument_id=INSTRUMENT_ID,
-                strategy=strat,
-                verbose=args.verbose,
-            )
+        m = metrics
+        days_n = len(days)
+        print(f"\n{'='*60}")
+        print(f"RTB-Flow Nautilus Backtester — Result (NAUTILUS CACHE)")
+        print(f"{'='*60}")
+        print(f"  Strategy:      {args.strategy}")
+        print(f"  Period:        {args.date_from} -> {args.date_to}")
+        print(f"  Execution:     {config.execution_mode}")
+        print(f"  Speed:         {days_n} days in {elapsed:.1f}s ({elapsed/days_n:.1f}s/day)")
+        print(f"  Trades:        {m.get('total_trades', 0)}")
+        print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
+        print(f"  PnL Net:       ${m.get('total_pnl', 0):+,.2f}  ({m.get('total_pnl_pct', 0):+.1f}%)")
+        validation = m.get("validation_status", plan.validation_status)
+        if validation != "VALIDATED":
+            print(f"  Validation:    {validation}")
+        print(f"\n  Output:        {out_dir}")
+        print(f"{'='*60}\n")
+        return
+    if args.use_indicator_cache:
+        from backend_nautilus.backtest.legacy_cache_bridge import (
+            LegacyCacheBridge,
+            run_cached_backtest,
+        )
 
-        except Exception as exc:
-            print(f"[Nautilus] ERROR on day {day_str}: {exc}")
-            if args.verbose:
-                import traceback
-                traceback.print_exc()
+        cache_dir = Path(args.data_dir) / "indicator_cache" / f"{args.symbol}_precise"
+        bridge = LegacyCacheBridge(cache_dir)
+        available = bridge.available_dates()
+        if not available:
+            print(f"Error: No legacy indicator cache found at {cache_dir}")
+            print(f"Build it first: python scripts/build_cache_incremental.py --from YYYY-MM-DD --to YYYY-MM-DD")
             sys.exit(1)
 
-        all_trades.extend(result.trade_history)
-        all_equity.extend(result.equity_curve)
-        running_capital = result.final_capital
-        final_capital = running_capital
+        # Filter days to those available in cache
+        cache_set = set(available)
+        cached_days = [(d, ms) for d, ms in days if d in cache_set]
+        missing = [(d, ms) for d, ms in days if d not in cache_set]
 
-        if args.verbose:
-            day_trades = result.trade_history
-            day_pnl = sum(t.get("pnl_net", 0) for t in day_trades)
-            print(
-                f"[Nautilus]   {day_str}: {len(day_trades)} trades | "
-                f"PnL ${day_pnl:+,.2f} | Capital ${running_capital:,.2f}",
-                flush=True,
-            )
+        if missing:
+            missing_str = ", ".join(d for d, _ in missing[:5])
+            if len(missing) > 5:
+                missing_str += f" +{len(missing)-5} more"
+            print(f"Warning: {len(missing)} day(s) not in cache: {missing_str}")
+            if not cached_days:
+                print("Error: no cached days available for the requested range.")
+                sys.exit(1)
+
+        if show_progress:
+            print(f"[Nautilus] Cache mode: {len(cached_days)} day(s) from legacy indicator cache")
+            print()
+
+        import time as _time
+        t_start = _time.monotonic()
+
+        all_trades, metrics, strategy = run_cached_backtest(
+            strategy_name=args.strategy,
+            date_from=cached_days[0][0],
+            date_to=cached_days[-1][0],
+            initial_capital=args.capital,
+            leverage=args.leverage,
+            fees_pct=args.fees_pct,
+            slippage_pct=args.slippage_pct,
+            strategies_dir=args.strategies_dir,
+            cache_dir=str(cache_dir),
+            verbose=show_progress,
+        )
+
+        elapsed = _time.monotonic() - t_start
+        all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
+
+        metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+        metrics["indicator_coverage"] = coverage
+        metrics["validation_status"] = plan.validation_status
+        metrics["execution_mode"] = config.execution_mode
+        metrics["cache_stats"] = {
+            "cache_mode": "legacy_indicator_cache",
+            "days_cached": len(cached_days),
+            "days_total": len(days),
+            "elapsed_s": round(elapsed, 1),
+        }
+
+        # ── Output ──
+        out_dir = _make_output_dir(args.output, args.strategy)
+        _save_outputs(
+            out_dir=out_dir, strategy_name=args.strategy,
+            date_from=args.date_from, date_to=args.date_to,
+            capital=args.capital, leverage=args.leverage,
+            slippage_pct=args.slippage_pct, fees_pct=args.fees_pct,
+            execution_mode=config.execution_mode,
+            trades=all_trades, metrics=metrics, equity_curve=all_equity,
+        )
+
+        # ── Summary ──
+        m = metrics
+        print(f"\n{'='*60}")
+        print(f"RTB-Flow Nautilus Backtester — Result (CACHE)")
+        print(f"{'='*60}")
+        print(f"  Strategy:      {args.strategy}")
+        print(f"  Period:        {cached_days[0][0]} -> {cached_days[-1][0]}")
+        print(f"  Execution:     {config.execution_mode}")
+        print(f"  Speed:         {len(cached_days)} days in {elapsed:.1f}s ({elapsed/len(cached_days):.1f}s/day)")
+        print(f"  Trades:        {m.get('total_trades', 0)}")
+        print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
+        print(f"  Profit Factor: {m.get('profit_factor', 0):.2f}")
+        pnl = m.get("total_pnl", 0)
+        pnl_pct = m.get("total_pnl_pct", 0)
+        print(f"  PnL Net:       ${pnl:+,.2f}  ({pnl_pct:+.1f}%)")
+        print(f"  Max Drawdown:  {m.get('max_drawdown_pct', 0):.1f}%")
+        validation = m.get("validation_status", plan.validation_status)
+        if validation != "VALIDATED":
+            print(f"  Validation:    {validation}")
+        print(f"\n  Output:        {out_dir}")
+        print(f"{'='*60}\n")
+        return
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    # FULL PATH: Nautilus BacktestEngine streaming replay
+    # ═══════════════════════════════════════════════════════════════════════════
+    # Use Nautilus' real backtest kernel for event dispatch and lifecycle. Daily
+    # parquet files are fed as streaming batches to avoid loading the full range
+    # into memory while preserving one continuous engine timeline.
+    first_replay_start_ms = days[0][1]
+
+    from backend_nautilus.data.catalog_helpers import (
+        BAR_SPECS,
+        make_instrument,
+        trade_ticks_from_df,
+        bars_from_df,
+    )
+    instrument = make_instrument(
+        taker_fee=args.fees_pct / 100.0,
+        maker_fee=args.fees_pct / 100.0,
+    )
+    registry = RegistryAdapter()
+    actors, strat = build_raw_actors_and_strategy(
+        registry=registry,
+        data_dir=DATA_DIR,
+        instrument_id=INSTRUMENT_ID,
+        replay_start_ms=first_replay_start_ms,
+        strategies_dir=args.strategies_dir,
+        backtest_config=config,
+        live_mode=False,
+        verbose=args.verbose,
+        actor_plan=plan if planner_mode != PlannerMode.COMPAT else None,
+    )
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            trader_id=TraderId("RTB-BACKTEST-001"),
+            logging=LoggingConfig(log_level="DEBUG" if args.verbose else "ERROR"),
+        )
+    )
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(args.capital, USDT)],
+        default_leverage=Decimal(str(args.leverage)),
+    )
+    engine.add_instrument(instrument)
+
+    for actor in actors:
+        engine.add_actor(actor)
+    engine.add_strategy(strat)
+
+    use_catalog = args.use_catalog
+    last_tick_price: float | None = None
+    last_tick_ts_ns: int | None = None
+
+    if use_catalog:
+        try:
+            from nautilus_trader.persistence.catalog import ParquetDataCatalog
+        except ImportError as exc:
+            print(f"Error: --use-catalog requires nautilus_trader.persistence: {exc}")
+            sys.exit(1)
+
+        catalog_dir = Path(args.catalog_dir)
+        if not catalog_dir.exists():
+            print(f"Error: catalog directory not found: {catalog_dir}")
+            print("Run: python scripts/convert_aggTrades_to_catalog.py --from <date> --to <date>")
+            sys.exit(1)
+
+        catalog = ParquetDataCatalog(str(catalog_dir))
+
+        for day_idx, (day_str, _replay_start_ms) in enumerate(days):
+            if show_progress:
+                print(f"[Nautilus] Day {day_idx+1}/{len(days)}: {day_str}  [catalog]", flush=True)
+
+            dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            dt_next = dt + timedelta(days=1)
+            start_ns = int(dt.timestamp()) * 1_000_000_000
+            end_ns = int(dt_next.timestamp()) * 1_000_000_000
+
+            try:
+                ticks = catalog.trade_ticks(
+                    instrument_ids=[INSTRUMENT_ID.value],
+                    start=start_ns,
+                    end=end_ns,
+                )
+                bars = catalog.bars(
+                    instrument_ids=[INSTRUMENT_ID.value],
+                    start=start_ns,
+                    end=end_ns,
+                )
+            except Exception as exc:
+                print(f"  [{day_str}] Error querying catalog: {exc}")
+                sys.exit(1)
+
+            if not ticks and not bars:
+                print(f"  [{day_str}] No data in catalog. Run:")
+                print(f"    python scripts/convert_aggTrades_to_catalog.py --from {day_str} --to {day_str}")
+                sys.exit(1)
+
+            if args.max_ticks and args.max_ticks > 0:
+                ticks = ticks[:args.max_ticks]
+                # Keep bars disabled in bounded smoke mode: partial-day bar sets
+                # can trigger misleading late evaluations. Tick-only is enough
+                # for native order/fill path smoke tests.
+                bars = []
+
+            if args.verbose:
+                print(f"[Nautilus]   Loaded {len(ticks):,} ticks, {len(bars):,} bars", flush=True)
+
+            if ticks:
+                last_tick_price = float(ticks[-1].price)
+                last_tick_ts_ns = int(ticks[-1].ts_event)
+
+            try:
+                trades_before = len(strat._sim.trade_history) if strat._sim is not None else len(strat.native_trade_history)
+                if ticks:
+                    engine.add_data(ticks, sort=False)
+                if bars:
+                    engine.add_data(bars, sort=False)
+                engine.sort_data()
+                engine.run(streaming=True)
+                engine.clear_data()
+
+            except Exception as exc:
+                print(f"[Nautilus] ERROR on day {day_str}: {exc}")
+                if args.verbose:
+                    import traceback
+                    traceback.print_exc()
+                sys.exit(1)
+
+            if show_progress:
+                all_trade_dicts = [t.to_dict() for t in strat._sim.trade_history] if strat._sim is not None else strat.native_trades_for_metrics()
+                day_trades = all_trade_dicts[trades_before:]
+                day_pnl = sum(_safe_float(t.get("pnl_net")) for t in day_trades)
+                capital_now = strat._sim.capital if strat._sim is not None else args.capital + sum(_safe_float(t.get("pnl_net")) for t in all_trade_dicts)
+                print(
+                    f"[Nautilus]   {day_str}: {len(day_trades)} trades | "
+                    f"PnL ${day_pnl:+,.2f} | Capital ${capital_now:,.2f}",
+                    flush=True,
+                )
+    else:
+        import pandas as pd
+
+        for day_idx, (day_str, replay_start_ms) in enumerate(days):
+            agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
+
+            if show_progress:
+                print(f"[Nautilus] Day {day_idx+1}/{len(days)}: {day_str}", flush=True)
+
+            df = pd.read_parquet(str(agg_path))
+            df = df.sort_values("timestamp").reset_index(drop=True)
+            if args.max_ticks and args.max_ticks > 0:
+                df = df.head(args.max_ticks).copy()
+
+            if args.verbose:
+                print(f"[Nautilus]   Loaded {len(df):,} trades", flush=True)
+
+            try:
+                trades_before = len(strat._sim.trade_history) if strat._sim is not None else len(strat.native_trade_history)
+                ticks = trade_ticks_from_df(df, instrument)
+                bars = bars_from_df(df, instrument)
+                if ticks:
+                    last_tick_price = float(ticks[-1].price)
+                    last_tick_ts_ns = int(ticks[-1].ts_event)
+                engine.add_data(ticks, sort=False)
+                engine.add_data(bars, sort=False)
+                engine.sort_data()
+                engine.run(streaming=True)
+                engine.clear_data()
+
+            except Exception as exc:
+                print(f"[Nautilus] ERROR on day {day_str}: {exc}")
+                if args.verbose:
+                    import traceback
+                    traceback.print_exc()
+                sys.exit(1)
+
+            if show_progress:
+                all_trade_dicts = [t.to_dict() for t in strat._sim.trade_history] if strat._sim is not None else strat.native_trades_for_metrics()
+                day_trades = all_trade_dicts[trades_before:]
+                day_pnl = sum(_safe_float(t.get("pnl_net")) for t in day_trades)
+                capital_now = strat._sim.capital if strat._sim is not None else args.capital + sum(_safe_float(t.get("pnl_net")) for t in all_trade_dicts)
+                print(
+                    f"[Nautilus]   {day_str}: {len(day_trades)} trades | "
+                    f"PnL ${day_pnl:+,.2f} | Capital ${capital_now:,.2f}",
+                    flush=True,
+                )
+
+    # Native experimental: if a smoke run ends with an open native position,
+    # request a reduce-only close and feed one final tick so Nautilus can match it.
+    # This keeps bounded smoke outputs useful without changing compat behavior.
+    open_native_trade = getattr(strat, "_native_open_trade", None)
+    if strat._sim is None and open_native_trade is not None:
+        from nautilus_trader.model.data import TradeTick
+        from nautilus_trader.model.enums import AggressorSide
+        from nautilus_trader.model.identifiers import TradeId
+
+        if last_tick_price is not None and last_tick_ts_ns is not None:
+            strat.close_all_positions(INSTRUMENT_ID)
+            close_ts_ns = last_tick_ts_ns + 1_000_000
+            close_aggressor = _synthetic_close_aggressor_side(open_native_trade, AggressorSide)
+            engine.add_data([
+                TradeTick(
+                    instrument_id=instrument.id,
+                    price=instrument.make_price(last_tick_price),
+                    size=instrument.make_qty(0.01),
+                    aggressor_side=close_aggressor,
+                    trade_id=TradeId(f"NATIVE-CLOSE-{close_ts_ns}"),
+                    ts_event=close_ts_ns,
+                    ts_init=close_ts_ns,
+                )
+            ], sort=False)
+            engine.sort_data()
+            engine.run(streaming=True)
+            engine.clear_data()
+
+    # Finalize the Nautilus engine exactly once after all streaming batches.
+    engine.end()
+    if strat._sim is not None:
+        all_trades = [t.to_dict() for t in strat._sim.trade_history]
+        all_equity = strat._sim.equity_curve
+        final_capital = strat._sim.capital
+    else:
+        all_trades = strat.native_trades_for_metrics()
+        final_capital = args.capital + sum(_safe_float(t.get("pnl_net")) for t in all_trades)
+        all_equity = [{
+            "timestamp": all_trades[-1].get("exit_time") if all_trades else None,
+            "equity": final_capital,
+            "drawdown_pct": 0.0,
+            "drawdown_abs": 0.0,
+        }]
 
     # ── Metrics ───────────────────────────────────────────────────────────────
     # BacktestMetrics.calculate() expects SimulatedTrade objects with .is_winner,
@@ -550,22 +1203,32 @@ def main() -> None:
         )
 
         def __init__(self, d: dict):
-            self.pnl_net = d.get("pnl_net", 0.0) or 0.0
+            self.pnl_net = _safe_float(d.get("pnl_net"))
             self.is_winner = self.pnl_net > 0
-            self.entry_fee = d.get("entry_fee") or 0.0
-            self.exit_fee = d.get("exit_fee") or 0.0
+            self.entry_fee = _safe_float(d.get("entry_fee"))
+            self.exit_fee = _safe_float(d.get("exit_fee"))
             self.convergence_score = d.get("convergence_score", 0) or 0
             self.market_mode = d.get("market_mode") or ""
             self.exit_reason = d.get("exit_reason") or ""
             self.duration_seconds = d.get("duration_seconds")
 
-    proxies = [_TProxy(t) for t in all_trades]
+    metrics_input_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+    proxies = [_TProxy(t) for t in metrics_input_trades]
     metrics = BacktestMetrics.calculate(
         trades=proxies,
         initial_capital=args.capital,
         equity_curve=all_equity,
     )
     metrics["final_capital"] = final_capital
+    if config.execution_mode == "nautilus_trade_fill":
+        _annotate_native_execution_metrics(
+            metrics=metrics,
+            all_trades=all_trades,
+            closed_trades_for_metrics=len(metrics_input_trades),
+        )
+    metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+    metrics["indicator_coverage"] = coverage
+    metrics["validation_status"] = plan.validation_status
 
     # ── Output ────────────────────────────────────────────────────────────────
     out_dir = _make_output_dir(args.output, args.strategy)
@@ -578,6 +1241,7 @@ def main() -> None:
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
         fees_pct=args.fees_pct,
+        execution_mode=config.execution_mode,
         trades=all_trades,
         metrics=metrics,
         equity_curve=all_equity,
@@ -590,14 +1254,23 @@ def main() -> None:
     print(f"{'='*60}")
     print(f"  Strategy:      {args.strategy}")
     print(f"  Period:        {args.date_from} -> {args.date_to}")
+    print(f"  Execution:     {config.execution_mode}")
     print(f"  Trades:        {m.get('total_trades', 0)}")
     print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
     print(f"  Profit Factor: {m.get('profit_factor', 0):.2f}")
     pnl = m.get("total_pnl", 0)
     pnl_pct = m.get("total_pnl_pct", 0)
     print(f"  PnL Net:       ${pnl:+,.2f}  ({pnl_pct:+.1f}%)")
-    print(f"  Max Drawdown:  {m.get('max_drawdown_pct', 0):.1f}%")
-    print(f"  Sharpe:        {m.get('sharpe_ratio', 0):.2f}")
+    max_dd = m.get("max_drawdown_pct", 0)
+    sharpe = m.get("sharpe_ratio", 0)
+    print(f"  Max Drawdown:  {max_dd:.1f}%")
+    print(f"  Sharpe:        {sharpe:.2f}")
+    validation = m.get("validation_status", plan.validation_status)
+    if validation != "VALIDATED":
+        print(f"  Validation:    ⚠ {validation}")
+    coverage_data = m.get("indicator_coverage", {})
+    if coverage_data.get("unsupported_indicators"):
+        print(f"  Unsupported:   {', '.join(coverage_data['unsupported_indicators'])}")
     print(f"\n  Output:        {out_dir}")
     print(f"{'='*60}\n")
 

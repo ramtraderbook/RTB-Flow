@@ -45,11 +45,206 @@ Usage:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from nautilus_trader.common.actor import Actor
+
 logger = logging.getLogger(__name__)
+
+
+def _experimental_minimal_plan_enabled() -> bool:
+    """Return True only when experimental strategy-specific actor plans are allowed."""
+    return os.environ.get("RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN", "").lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _is_vah_minimal_candidate(condition_indicators: set[str]) -> bool:
+    """Detect the narrow VAH diagnostic candidate set.
+
+    This is intentionally not enough to enable the minimal plan. The caller must
+    also opt in through RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN because the
+    canonical path must use full/generic actors unless parity gates prove a
+    dependency-aware plan is safe.
+    """
+    return bool(condition_indicators) and condition_indicators.issubset({
+        "vah_1D_position",
+        "trades_15m_vol_divergence",
+    })
+
+
+class MinimalOHLCVActor(Actor):
+    """Tick-driven OHLCV keys consumed by YAMLSignalStrategy for VAH plan.
+
+    Mirrors OHLCVActor's boundary behavior for the keys the strategy consumes,
+    without calculating/publishing all timeframes and registry keys per tick.
+    """
+
+    def __init__(self, registry: Any, instrument_id: Any) -> None:
+        Actor.__init__(self)
+        self._registry = registry
+        self._instrument_id = instrument_id
+        self._period_start_5m: int = 0
+        self._period_start_4h: int = 0
+        self._open_5m = 0.0
+        self._high_5m = 0.0
+        self._low_5m = float("inf")
+        self._close_5m = 0.0
+        self._close_4h = 0.0
+
+    def on_start(self) -> None:
+        self.subscribe_trade_ticks(self._instrument_id)
+
+    def on_trade_tick(self, tick: Any) -> None:
+        ts_ms = tick.ts_event // 1_000_000
+        price = float(tick.price)
+        ps_5m = (ts_ms // 1000 // 300) * 300 * 1000
+        ps_4h = (ts_ms // 1000 // 14_400) * 14_400 * 1000
+
+        if self._period_start_5m == 0:
+            self._period_start_5m = ps_5m
+        elif ps_5m > self._period_start_5m:
+            if self._close_5m > 0:
+                self._registry.set("ohlcv_close", self._close_5m)
+            self._period_start_5m = ps_5m
+            self._open_5m = 0.0
+            self._high_5m = 0.0
+            self._low_5m = float("inf")
+            self._close_5m = 0.0
+
+        if self._open_5m == 0:
+            self._open_5m = price
+        if price > self._high_5m:
+            self._high_5m = price
+        if price < self._low_5m:
+            self._low_5m = price
+        self._close_5m = price
+        self._registry.set("ohlcv_5m_high", self._high_5m)
+        self._registry.set("ohlcv_5m_low", self._low_5m)
+        self._registry.set("ohlcv_5m_close", self._close_5m)
+
+        if self._period_start_4h == 0:
+            self._period_start_4h = ps_4h
+        elif ps_4h > self._period_start_4h:
+            self._period_start_4h = ps_4h
+            self._close_4h = 0.0
+        self._close_4h = price
+        self._registry.set("ohlcv_4h_close", self._close_4h)
+
+    def on_bar(self, bar: Any) -> None:
+        pass
+
+
+class MinimalBarStats4hActor(Actor):
+    """Tick-driven 4h-only BarStats history for MarketModeClassifier.
+
+    Market mode uses only high/low/close from recent 4h bars. We update those
+    from the same TradeTick stream as the full BarStatsActor, but avoid all
+    unused lower timeframes and registry keys.
+    """
+
+    def __init__(self, registry: Any, instrument_id: Any) -> None:
+        Actor.__init__(self)
+        self._registry = registry
+        self._instrument_id = instrument_id
+        self._history: list[dict] = []
+        self._period_start_ms: int = 0
+        self._open = 0.0
+        self._high = 0.0
+        self._low = float("inf")
+        self._close = 0.0
+
+    def on_start(self) -> None:
+        self.subscribe_trade_ticks(self._instrument_id)
+
+    def _close_current(self) -> None:
+        if self._period_start_ms <= 0 or self._open <= 0:
+            return
+        self._history.append({
+            "high": self._high,
+            "low": self._low if self._low != float("inf") else 0.0,
+            "close": self._close,
+            "period_start_ms": self._period_start_ms,
+        })
+        self._registry.set("bar_stats_4h_history", self._history[-10:])
+
+    def on_trade_tick(self, tick: Any) -> None:
+        ts_ms = tick.ts_event // 1_000_000
+        ps = (ts_ms // 1000 // 14_400) * 14_400 * 1000
+        price = float(tick.price)
+
+        if self._period_start_ms == 0:
+            self._period_start_ms = ps
+        elif ps > self._period_start_ms:
+            self._close_current()
+            self._period_start_ms = ps
+            self._open = 0.0
+            self._high = 0.0
+            self._low = float("inf")
+            self._close = 0.0
+
+        if self._open == 0:
+            self._open = price
+        if price > self._high:
+            self._high = price
+        if price < self._low:
+            self._low = price
+        self._close = price
+
+    def on_bar(self, bar: Any) -> None:
+        pass
+
+
+class MinimalCVD4hActor(Actor):
+    """Publish only `cvd_divergence_4h` for MarketModeClassifier."""
+
+    def __init__(self, registry: Any, instrument_id: Any, data_dir: Path, replay_start_ms: int) -> None:
+        Actor.__init__(self)
+        from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
+
+        self._registry = registry
+        self._instrument_id = instrument_id
+        self._data_dir = data_dir
+        self._replay_start_ms = replay_start_ms
+        self._cvd_calc = CVDCalculator()
+        self._current_price = 0.0
+
+    def on_start(self) -> None:
+        from nautilus_trader.model.data import BarSpecification, BarType
+        from nautilus_trader.model.enums import BarAggregation, PriceType
+        from backend_nautilus.data.klines import aggregate_klines
+
+        self.subscribe_trade_ticks(self._instrument_id)
+        self.subscribe_bars(BarType(self._instrument_id, BarSpecification(4, BarAggregation.HOUR, PriceType.LAST)))
+        for k in aggregate_klines(self._data_dir, self._replay_start_ms, 14_400_000, max_bars=42):
+            self._cvd_calc.seed_from_klines("4h", [{
+                "taker_buy_base_vol": k.get("taker_buy_volume", 0.0),
+                "volume": k.get("volume", 0.0),
+                "close": k.get("close", 0.0),
+                "timestamp": k.get("timestamp", 0.0),
+            }])
+
+    def on_trade_tick(self, tick: Any) -> None:
+        from nautilus_trader.model.enums import AggressorSide
+
+        qty = float(tick.size)
+        delta = -qty if tick.aggressor_side == AggressorSide.SELLER else qty
+        self._current_price = float(tick.price)
+        self._cvd_calc._current_price = self._current_price
+        self._cvd_calc._cvd["4h"] += delta
+
+    def on_bar(self, bar: Any) -> None:
+        from backend_nautilus.indicators.base_accumulator_actor import _bar_type_to_tf
+
+        if _bar_type_to_tf(bar.bar_type) != "4h":
+            return
+        period_start_ms = (bar.ts_event // 1_000_000) - 14_400_000
+        self._cvd_calc.close_period("4h", period_start_ms / 1000.0)
+        div = self._cvd_calc.check_divergence("4h")
+        self._registry.set("cvd_divergence_4h", div["divergence"])
 
 # ── Timeframe constants ────────────────────────────────────────────────────────
 
@@ -79,6 +274,19 @@ class NautilusRunResult:
     signals: List[Any] = field(default_factory=list)
     final_capital: float = 0.0
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ReplayState:
+    """State carried across streamed replay chunks.
+
+    Keeps period-boundary routing continuous across multiple daily parquet files,
+    avoiding per-day actor reinitialization while preserving one event timeline.
+    """
+    last_price: dict
+    boundary: PeriodBoundaryTracker
+    initialized: bool = False
+    trade_offset: int = 0
 
 
 # ── Period boundary tracker ────────────────────────────────────────────────────
@@ -499,6 +707,7 @@ def build_strategy(
         registry=registry,
         backtest_mode="precise",
         backtest_config=backtest_config,
+        strategy_name=getattr(backtest_config, "strategy_name", None),
     )
     strat = YAMLSignalStrategy(config_strat)
 
@@ -518,8 +727,12 @@ def build_strategy(
     te._backtest_mode = True
     te._backtest_mode_str = "precise"
     strat._trigger_evaluator = te
+    strat._freshness_tracker = None  # backtest replay is deterministic; freshness is live-only
 
-    strat._strategies = load_strategies(strategies_dir)
+    strat._strategies = load_strategies(
+        strategies_dir,
+        strategy_name=getattr(backtest_config, "strategy_name", None),
+    )
 
     # Bar type routing
     strat._bar_type_5m = BarType(
@@ -544,6 +757,108 @@ def build_strategy(
     return strat
 
 
+def build_raw_actors_and_strategy(
+    registry: Any,
+    data_dir: Path,
+    instrument_id: Any,
+    replay_start_ms: int,
+    strategies_dir: str,
+    backtest_config: Any,
+    live_mode: bool = False,
+    verbose: bool = False,
+    actor_plan: Any = None,
+) -> tuple[list[Any], Any]:
+    """Instantiate Actor/Strategy objects for a real Nautilus kernel.
+
+    Unlike build_registry_and_actors(), this does NOT call register_base() and
+    does NOT seed actors manually. BacktestEngine/TradingNode owns lifecycle,
+    registration, subscriptions, and on_start() dispatch.
+
+    If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
+    Otherwise, the full canonical set of 19 actors is used.
+    """
+    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
+    from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
+    from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
+    from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor
+    from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
+    from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
+    from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
+    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+    from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
+    from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
+    from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    from backend_nautilus.signals.yaml_signal_strategy import (
+        YAMLSignalStrategy,
+        YAMLSignalStrategyConfig,
+    )
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    loaded_for_plan = load_strategies(
+        strategies_dir,
+        strategy_name=getattr(backtest_config, "strategy_name", None),
+    )
+
+    # Determine which actor names are needed
+    if actor_plan is not None:
+        needed = set(actor_plan.actors)
+        if verbose:
+            logger.info("Using dependency actor plan: %d actors", len(needed))
+    else:
+        needed = None  # signal: use all actors
+
+    def _include(name: str) -> bool:
+        return needed is None or name in needed
+
+    # ── Actor factory in canonical order ──
+    actor_factories: list[tuple[str, Any]] = [
+        ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("OHLCVActor", OHLCVActor(registry=registry, data_dir=data_dir)),
+        ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
+        ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir)),
+        ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms)),
+        ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
+        ("ImbalanceActor", ImbalanceActor(registry=registry, data_dir=data_dir)),
+        ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
+        ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
+        ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
+    ]
+
+    actors = [factory for name, factory in actor_factories if _include(name)]
+
+    strat_config = YAMLSignalStrategyConfig(
+        strategies_dir=strategies_dir,
+        registry=registry,
+        backtest_mode="precise",
+        backtest_config=backtest_config,
+        live_mode=live_mode,
+        strategy_name=getattr(backtest_config, "strategy_name", None),
+        execution_mode=getattr(backtest_config, "execution_mode", "compat_fixed_slippage"),
+    )
+    strategy = YAMLSignalStrategy(strat_config)
+
+    if verbose:
+        logger.info("Built %d raw Nautilus actors + strategy", len(actors))
+    return actors, strategy
+
+
 # ── Replay loop ────────────────────────────────────────────────────────────────
 
 def run_replay_loop(
@@ -554,6 +869,8 @@ def run_replay_loop(
     strategy: Any,
     verbose: bool = False,
     progress_every: int = 500_000,
+    replay_state: Optional[ReplayState] = None,
+    finalize: bool = True,
 ) -> NautilusRunResult:
     """Execute the tick-by-tick replay loop over a pre-loaded aggTrades DataFrame.
 
@@ -576,9 +893,12 @@ def run_replay_loop(
     from nautilus_trader.model.enums import AggressorSide
 
     total = len(df_trades)
-    last_price: dict = {"price": 95000.0}
-    boundary = PeriodBoundaryTracker(actors_with_bar, instrument_id, last_price)
-    initialized = False
+    if replay_state is None:
+        last_price: dict = {"price": 95000.0}
+        replay_state = ReplayState(
+            last_price=last_price,
+            boundary=PeriodBoundaryTracker(actors_with_bar, instrument_id, last_price),
+        )
 
     for i, row in enumerate(df_trades.itertuples(index=False)):
         ts_ms = int(row.timestamp)
@@ -593,19 +913,19 @@ def run_replay_loop(
             price=Price.from_str(f"{price:.2f}"),
             size=Quantity.from_str(f"{qty:.8f}"),
             aggressor_side=aggressor,
-            trade_id=TradeId(f"T{i}"),
+            trade_id=TradeId(f"T{replay_state.trade_offset + i}"),
             ts_event=ts_ns,
             ts_init=ts_ns,
         )
-        last_price["price"] = price
+        replay_state.last_price["price"] = price
 
-        if not initialized:
-            boundary.initialize(ts_ms)
-            initialized = True
+        if not replay_state.initialized:
+            replay_state.boundary.initialize(ts_ms)
+            replay_state.initialized = True
 
-        closed_tfs = boundary.feed(ts_ms)
+        closed_tfs = replay_state.boundary.feed(ts_ms)
         if closed_tfs:
-            boundary.emit_bars(closed_tfs, ts_ms)
+            replay_state.boundary.emit_bars(closed_tfs, ts_ms)
 
         for actor in actors_tick:
             actor.on_trade_tick(tick)
@@ -619,8 +939,11 @@ def run_replay_loop(
                 flush=True,
             )
 
-    # Force-close any open position
-    strategy.on_stop()
+    replay_state.trade_offset += total
+
+    # Force-close any open position only at the end of the full replay.
+    if finalize:
+        strategy.on_stop()
 
     sim = strategy._sim
     return NautilusRunResult(
