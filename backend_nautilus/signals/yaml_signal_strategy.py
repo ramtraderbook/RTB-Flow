@@ -28,13 +28,20 @@ Depth strategies raise BacktestInvalidStrategyError immediately (error parity wi
 
 Actors must be registered BEFORE this strategy so the RegistryAdapter is populated
 when the first evaluate() fires.
+
+Execution modes:
+  - compat_fixed_slippage: TradeSimulator handles fills (default, production-ready).
+  - nautilus_trade_fill:   native Nautilus order submission for entries. First-slice
+                           plumbing (no portfolio/fill extraction yet). Requires a
+                           running Nautilus kernel context for order_factory/submit_order.
+  - nautilus_l2_fill:      NOT IMPLEMENTED (NotImplementedError).
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
@@ -92,12 +99,20 @@ class YAMLSignalStrategyConfig:
     live_mode:       If True, sub-components use INFO logging (not suppressed to DEBUG).
                      Also sets _backtest_mode=False on all signal sub-components.
                      Default: False (backtest behavior, quieter logs).
+    execution_mode:  "compat_fixed_slippage" | "nautilus_trade_fill" | "nautilus_l2_fill".
+                     Controls whether TradeSimulator is used or native Nautilus fills.
+                     Default: "compat_fixed_slippage" (current behavior).
+                     nautilus_trade_fill uses native order-entry plumbing; final
+                     metrics extraction remains blocked at the CLI until fill/PNL
+                     parity is proven. nautilus_l2_fill raises NotImplementedError.
     """
     strategies_dir: str
     registry: RegistryAdapter
     backtest_mode: str = "precise"
     backtest_config: Optional[BacktestConfig] = None
     live_mode: bool = False
+    strategy_name: Optional[str] = None
+    execution_mode: str = "compat_fixed_slippage"
 
 
 class YAMLSignalStrategy(Strategy):
@@ -142,10 +157,29 @@ class YAMLSignalStrategy(Strategy):
         self._market_mode: Optional[MarketModeClassifier] = None
         self._context_evaluator: Optional[ContextEvaluator] = None
         self._trigger_evaluator: Optional[TriggerEvaluator] = None
+        # Freshness is a live-mode guard only. Define the attribute in __init__ so
+        # custom Nautilus backtest harnesses that bypass on_start() still preserve
+        # the backtest invariant: no live freshness checks on deterministic replay.
+        self._freshness_tracker: Optional[FreshnessTracker] = None
         self._strategies: Dict[str, SignalStrategy] = {}
         self._instrument_id: Optional[InstrumentId] = None
         self._bar_type_4h: Optional[BarType] = None
         self._bar_type_5m: Optional[BarType] = None
+
+        # Native Nautilus execution ledger (nautilus_trade_fill).
+        # This is intentionally separate from TradeSimulator. It records native
+        # order/position events so future metrics extraction can be built from
+        # Nautilus events without silently falling back to compat economics.
+        self.native_order_events: List[dict] = []
+        self.native_position_events: List[dict] = []
+        self.native_trade_history: List[dict] = []
+        self._native_open_trade: Optional[dict] = None
+        self._native_trade_counter: int = 0
+        self._pending_native_exit_reason: Optional[str] = None
+        self._pending_native_entry: Optional[dict] = None
+        self._pending_native_exit: Optional[dict] = None
+        self._native_submitted_client_ids: set[str] = set()
+        self.native_orphan_fills: List[dict] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -169,9 +203,7 @@ class YAMLSignalStrategy(Strategy):
 
         # In live mode, wire a real FreshnessTracker to detect stale WS data.
         # In backtest, always None (no freshness tracking needed — data is deterministic).
-        self._freshness_tracker: Optional[FreshnessTracker] = (
-            FreshnessTracker() if cfg.live_mode else None
-        )
+        self._freshness_tracker = FreshnessTracker() if cfg.live_mode else None
         self._trigger_evaluator = TriggerEvaluator(
             self._bridge, freshness_tracker=self._freshness_tracker
         )
@@ -179,9 +211,9 @@ class YAMLSignalStrategy(Strategy):
         self._trigger_evaluator._backtest_mode_str = cfg.backtest_mode
 
         # Load YAML strategies
-        self._strategies = load_strategies(cfg.strategies_dir)
+        self._strategies = load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
         logger.info(
-            "YAMLSignalStrategy: %d estrategias cargadas desde %s",
+            "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
         )
 
@@ -202,15 +234,41 @@ class YAMLSignalStrategy(Strategy):
         # Subscribe to trade ticks (daily reset only)
         self.subscribe_trade_ticks(self._instrument_id)
 
-        # Wire TradeSimulator (FR-SIM-1)
-        bt_config = cfg.backtest_config or BacktestConfig(strategy_file="")
-        bt_config.verbose = cfg.live_mode  # live mode: log open/close trades
-        self._sim = TradeSimulator(bt_config)
+        # ── Execution mode routing ──────────────────────────────────────────
+        # compat_fixed_slippage: TradeSimulator handles fills (default, prod-ready).
+        # nautilus_trade_fill:   native Nautilus order submission entries only
+        #                        (first-slice plumbing, no portfolio/fill extraction).
+        # nautilus_l2_fill:      NOT IMPLEMENTED (NotImplementedError, blocked).
+        exec_mode = getattr(cfg, "execution_mode", "compat_fixed_slippage")
 
-        # Wire ExitManager — freshness_tracker always None (ExitManager does not
-        # use freshness for stale-check; that check lives in TriggerEvaluator above).
-        self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
-        self._exit_manager._backtest_mode = _bt_flag
+        if exec_mode == "nautilus_l2_fill":
+            raise NotImplementedError(
+                f"execution_mode '{exec_mode}' is not implemented.\n"
+                f"nautilus_l2_fill requires L2 depth actors and fill extraction "
+                f"that have not been built.\n"
+                f"This is intentional — silent fallback to compat would violate fidelity.\n"
+                f"Use execution_mode='compat_fixed_slippage' to run with the current simulator."
+            )
+
+        if exec_mode == "compat_fixed_slippage":
+            # Wire TradeSimulator (FR-SIM-1)
+            bt_config = cfg.backtest_config or BacktestConfig(strategy_file="")
+            bt_config.verbose = cfg.live_mode  # live mode: log open/close trades
+            self._sim = TradeSimulator(bt_config)
+
+            # Wire ExitManager — freshness_tracker always None (ExitManager does not
+            # use freshness for stale-check; that check lives in TriggerEvaluator above).
+            self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
+            self._exit_manager._backtest_mode = _bt_flag
+        else:
+            # nautilus_trade_fill: no TradeSimulator. Reuse ExitManager for the
+            # same SL/TP/context decisions, but translate exits to native orders.
+            # Nautilus handles entry fills (MarketOrder via submit_order) and the
+            # native event ledger records order/position callbacks. Full exit and
+            # PnL extraction are still future slices.
+            self._sim = None
+            self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
+            self._exit_manager._backtest_mode = _bt_flag
 
         logger.info(
             "YAMLSignalStrategy started — mode=%s live=%s",
@@ -226,11 +284,61 @@ class YAMLSignalStrategy(Strategy):
             logger.debug(
                 "YAMLSignalStrategy on_stop: force_close_all @ %.2f", close_price
             )
+        elif self._sim is None and self._current_position is not None and self._instrument_id is not None:
+            self._pending_native_exit_reason = "end_of_data_force_close"
+            self.close_all_positions(self._instrument_id)
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),
             len(self._sim.trade_history) if self._sim else 0,
         )
+
+    def native_trades_for_metrics(self) -> List[dict]:
+        """Return JSON-safe native trades in report/metrics-friendly shape.
+
+        This is intentionally a minimal export. Final PnL/fees must come from
+        Nautilus portfolio/events once native CLI is enabled; this helper makes
+        the ledger auditable without pretending parity is complete.
+        """
+        exported: List[dict] = []
+        for trade in self.native_trade_history:
+            entry_time = trade.get("entry_time")
+            exit_time = trade.get("exit_time")
+            duration = None
+            if entry_time is not None and exit_time is not None:
+                duration = (float(exit_time) - float(entry_time)) / 1_000_000_000
+
+            exported.append(
+                {
+                    "id": trade.get("id"),
+                    "strategy_name": trade.get("strategy_name", "native_nautilus"),
+                    "direction": self._native_direction_from_side(trade.get("entry_side")),
+                    "entry_time": entry_time,
+                    "entry_price": trade.get("entry_price"),
+                    "entry_intended_price": trade.get("entry_intended_price"),
+                    "entry_fill_delta": self._native_price_delta(
+                        trade.get("entry_price"), trade.get("entry_intended_price")
+                    ),
+                    "exit_time": exit_time,
+                    "exit_price": trade.get("exit_price"),
+                    "exit_intended_price": trade.get("exit_intended_price"),
+                    "exit_fill_delta": self._native_price_delta(
+                        trade.get("exit_price"), trade.get("exit_intended_price")
+                    ),
+                    "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
+                    "pnl_gross": trade.get("realized_pnl"),
+                    "pnl_net": trade.get("realized_pnl"),
+                    "entry_fee": trade.get("entry_fee"),
+                    "exit_fee": trade.get("exit_fee"),
+                    "duration_seconds": duration,
+                    "position_size_usdt": self._native_position_size_usdt(trade),
+                    "status": trade.get("status"),
+                    "source": trade.get("source"),
+                    "position_id": trade.get("position_id"),
+                    "client_order_id": trade.get("entry_client_order_id"),
+                }
+            )
+        return exported
 
     # ── Data handlers ─────────────────────────────────────────────────────────
 
@@ -278,7 +386,7 @@ class YAMLSignalStrategy(Strategy):
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
             # so SL beats TP on the same bar — mirrors replay.py:843-852).
             # Prices from registry ohlcv_5m_* (tick-exact, FR-PRICE-1).
-            if self._current_position is not None and self._sim is not None:
+            if self._current_position is not None:
                 seg_low   = self._config.registry.get("ohlcv_5m_low")
                 seg_high  = self._config.registry.get("ohlcv_5m_high")
                 seg_close = self._config.registry.get("ohlcv_5m_close")
@@ -290,7 +398,8 @@ class YAMLSignalStrategy(Strategy):
                         (float(seg_high),  ts_last),
                         (float(seg_close), ts_last),
                     ]:
-                        self._sim.on_price_update(check_price, check_ts)
+                        if self._sim is not None:
+                            self._sim.on_price_update(check_price, check_ts)
                         if self._current_position is not None:
                             fully_closed = self._check_exit_at_price(
                                 check_price, check_ts
@@ -356,11 +465,23 @@ class YAMLSignalStrategy(Strategy):
                     "[%s] signal=%s price=%.2f ts=%d",
                     name, evaluation.signal, price, now_ms,
                 )
-                # FR-POS-3 (entry): open position + feed simulator
-                if sig.type in (SignalType.LONG, SignalType.SHORT) and self._sim is not None:
-                    exit_config = self._load_exit_config(strategy)
-                    self._current_position = OpenPosition.from_signal(sig, exit_config)
-                    self._sim.on_signal(sig, price, now_ms)
+                # FR-POS-3 (entry): open position + feed simulator (compat) or
+                # submit native Nautilus order (nautilus_trade_fill).
+                if sig.type in (SignalType.LONG, SignalType.SHORT):
+                    if self._sim is not None:
+                        exit_config = self._load_exit_config(strategy)
+                        self._current_position = OpenPosition.from_signal(sig, exit_config)
+                        self._sim.on_signal(sig, price, now_ms)
+                    else:
+                        # nautilus_trade_fill: native Nautilus order submission.
+                        # ExitConfig() defaults — real SL/TP levels are on the
+                        # signal; exit tracking is Nautilus-native (future slice).
+                        self._current_position = OpenPosition.from_signal(sig, ExitConfig())
+                        self._submit_native_entry(sig, price, now_ms)
+                        logger.info(
+                            "[%s] native entry submitted signal=%s price=%.2f ts=%d",
+                            name, evaluation.signal, price, now_ms,
+                        )
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
@@ -392,7 +513,10 @@ class YAMLSignalStrategy(Strategy):
         if exit_sig is None:
             return False
 
-        self._sim.on_exit_signal(exit_sig, price, timestamp)
+        if self._sim is not None:
+            self._sim.on_exit_signal(exit_sig, price, timestamp)
+        else:
+            self._submit_native_exit(exit_sig, price, timestamp)
         self._process_exit_inline(exit_sig)
         return exit_sig.close_pct >= 100.0
 
@@ -413,6 +537,299 @@ class YAMLSignalStrategy(Strategy):
             pos.remaining_pct = max(0.0, pos.remaining_pct - exit_signal.close_pct)
             if exit_signal.reason == "take_profit_1":
                 pos.tp1_hit = True
+
+    # ── Native order submission (nautilus_trade_fill) ──────────────────────────
+
+    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> None:
+        """Submit a Nautilus native MarketOrder for the entry signal.
+
+        Requires a running Nautilus kernel context — self.order_factory and
+        self.submit_order are only available inside a BacktestEngine/TradingNode.
+
+        For unit testing without a kernel, mock this method on the strategy instance.
+
+        LIMITATION (first slice): quantity is a placeholder (~0.1% of a default
+        $500 capital at 5x leverage). Real sizing requires portfolio/capital
+        integration (self.portfolio) which is only available inside a kernel.
+        This will be resolved in the portfolio/fill extraction slice.
+        """
+        from nautilus_trader.model.enums import OrderSide
+        from nautilus_trader.model.objects import Quantity
+
+        side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
+        self._pending_native_entry = {
+            "strategy_name": sig.strategy_name,
+            "signal_type": sig.type.value if hasattr(sig.type, "value") else str(sig.type),
+            "intended_price": price,
+            "intended_time": now_ms,
+            "convergence_score": sig.convergence_score,
+            "market_mode": sig.market_mode,
+        }
+
+        qty_value = self._native_entry_quantity(sig, price)
+        # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
+        # Keep order quantity precision instrument-compatible until we move this
+        # through instrument.make_qty/portfolio-backed sizing in the next slice.
+        qty = Quantity.from_str(f"{qty_value:.3f}")
+
+        order = self.order_factory.market(
+            instrument_id=self._instrument_id,
+            order_side=side,
+            quantity=qty,
+        )
+        self._record_submitted_client_order_id(order)
+        self.submit_order(order)
+
+    def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> None:
+        """Submit a native reduce-only exit order for the current position."""
+        self._pending_native_exit_reason = exit_signal.reason
+        self._pending_native_exit = {
+            "reason": exit_signal.reason,
+            "intended_price": price,
+            "exit_price": exit_signal.exit_price,
+            "intended_time": now_ms,
+            "close_pct": exit_signal.close_pct,
+        }
+        close_pct = float(exit_signal.close_pct or 100.0)
+        if close_pct >= 100.0:
+            self.close_all_positions(self._instrument_id)
+            return
+
+        from nautilus_trader.model.enums import OrderSide
+        from nautilus_trader.model.objects import Quantity
+
+        pos = self._current_position
+        if pos is None:
+            return
+
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        base_qty = self._native_open_trade_quantity()
+        if base_qty <= 0:
+            # Fallback to full close if quantity basis is unavailable.
+            self.close_all_positions(self._instrument_id)
+            return
+
+        partial_qty = max(base_qty * (close_pct / 100.0), 0.0)
+        qty = Quantity.from_str(f"{partial_qty:.3f}")
+        order = self.order_factory.market(
+            instrument_id=self._instrument_id,
+            order_side=side,
+            quantity=qty,
+            reduce_only=True,
+        )
+        self._record_submitted_client_order_id(order)
+        self.submit_order(order)
+
+    def _native_entry_quantity(self, sig: Signal, price: float) -> float:
+        """Calculate native order quantity using the same sizing inputs as compat.
+
+        This mirrors TradeSimulator's entry notional calculation, but converts the
+        resulting notional to BTC quantity for Nautilus orders. It intentionally
+        uses BacktestConfig.initial_capital until portfolio-backed sizing is added.
+        """
+        cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
+        capital = float(getattr(cfg, "initial_capital", 0.0) or 0.0)
+        leverage = float(getattr(cfg, "leverage", 1) or 1)
+        max_pct = float(getattr(cfg, "max_position_size_pct", 100.0) or 100.0)
+        override = getattr(cfg, "sizing_mode_override", "strategy")
+
+        if override == "fixed_usd":
+            capital_used = min(float(getattr(cfg, "fixed_usd_amount_override", 100.0)), capital)
+        elif override == "convergence":
+            size_pct = float(getattr(sig, "position_size_pct", 1.0) or 1.0)
+            if size_pct < 0:
+                size_pct = 1.0
+            capital_used = capital * (min(size_pct, max_pct) / 100.0)
+        else:
+            if getattr(sig, "sizing_mode", "convergence") == "fixed_usd":
+                capital_used = min(float(getattr(sig, "fixed_usd_amount", None) or 100.0), capital)
+            else:
+                size_pct = float(getattr(sig, "position_size_pct", 100.0) or 100.0)
+                if size_pct < 0:
+                    size_pct = 1.0
+                capital_used = capital * (min(size_pct, max_pct) / 100.0)
+
+        if price <= 0:
+            raise ValueError("price must be positive for native sizing")
+        quantity = (capital_used * leverage) / float(price)
+        return max(quantity, 0.0)
+
+    # ── Native Nautilus event ledger (nautilus_trade_fill) ────────────────────
+
+    def on_order_filled(self, event: Any) -> None:
+        """Record Nautilus OrderFilled events for native execution.
+
+        This is the first event-sourced ledger slice. It does not produce final
+        metrics yet; it only captures fills without involving TradeSimulator.
+        """
+        fill = self._native_event_dict(event, "order_filled")
+        cid = fill.get("client_order_id")
+        if cid and str(cid) not in self._native_submitted_client_ids:
+            self.native_orphan_fills.append(fill)
+        self.native_order_events.append(fill)
+
+        if self._native_open_trade is None:
+            self._native_trade_counter += 1
+            self._native_open_trade = {
+                "id": self._native_trade_counter,
+                "strategy_name": (self._pending_native_entry or {}).get("strategy_name", "native_nautilus"),
+                "entry_time": fill.get("ts_event"),
+                "entry_price": fill.get("price"),
+                "entry_intended_price": (self._pending_native_entry or {}).get("intended_price"),
+                "entry_intended_time": (self._pending_native_entry or {}).get("intended_time"),
+                "entry_quantity": fill.get("quantity"),
+                "entry_fee": fill.get("commission"),
+                "entry_side": fill.get("order_side"),
+                "convergence_score": (self._pending_native_entry or {}).get("convergence_score", 0),
+                "market_mode": (self._pending_native_entry or {}).get("market_mode", ""),
+                "entry_client_order_id": fill.get("client_order_id"),
+                "entry_order_id": fill.get("order_id"),
+                "entry_position_id": fill.get("position_id"),
+                "status": "OPEN",
+                "source": "nautilus_order_filled",
+            }
+            self.native_trade_history.append(self._native_open_trade)
+            self._pending_native_entry = None
+        elif self._native_open_trade is not None:
+            # Exit fill for the currently open native trade. PositionClosed sets
+            # final status/PnL; keep fill details here for fee reconciliation.
+            self._native_open_trade.update(
+                {
+                    "exit_order_id": fill.get("order_id"),
+                    "exit_client_order_id": fill.get("client_order_id"),
+                    "exit_side": fill.get("order_side"),
+                    "exit_fee": fill.get("commission"),
+                    "exit_fill_price": fill.get("price"),
+                    "exit_fill_quantity": fill.get("quantity"),
+                    "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
+                    "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
+                    "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
+                }
+            )
+
+    def on_position_opened(self, event: Any) -> None:
+        """Record Nautilus PositionOpened events for native execution."""
+        position = self._native_event_dict(event, "position_opened")
+        self.native_position_events.append(position)
+        if self._native_open_trade is not None:
+            self._native_open_trade["position_id"] = position.get("position_id")
+            self._native_open_trade["status"] = "OPEN"
+
+    def on_position_changed(self, event: Any) -> None:
+        """Record Nautilus PositionChanged events for native execution."""
+        position = self._native_event_dict(event, "position_changed")
+        self.native_position_events.append(position)
+
+    def on_position_closed(self, event: Any) -> None:
+        """Record Nautilus PositionClosed events and close the native ledger row."""
+        position = self._native_event_dict(event, "position_closed")
+        self.native_position_events.append(position)
+
+        if self._native_open_trade is not None:
+            self._native_open_trade.update(
+                {
+                    "exit_time": position.get("ts_event"),
+                    "exit_price": position.get("price") or position.get("avg_px_close"),
+                    "position_id": position.get("position_id") or self._native_open_trade.get("position_id"),
+                    "realized_pnl": position.get("realized_pnl"),
+                    "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
+                    "status": "CLOSED",
+                    "exit_source": "nautilus_position_closed",
+                }
+            )
+            self._native_open_trade = None
+            self._pending_native_exit_reason = None
+            self._pending_native_exit = None
+
+    def _native_event_dict(self, event: Any, event_type: str) -> dict:
+        """Convert a Nautilus event-like object into JSON-safe ledger metadata."""
+        return {
+            "event_type": event_type,
+            "ts_event": self._event_value(event, "ts_event"),
+            "client_order_id": self._event_value(event, "client_order_id"),
+            "order_id": self._event_value(event, "order_id", "venue_order_id"),
+            "position_id": self._event_value(event, "position_id"),
+            "order_side": self._event_value(event, "order_side", "side"),
+            "price": self._event_value(event, "last_px", "price", "avg_px", "avg_px_open", "avg_px_close"),
+            "quantity": self._event_value(event, "last_qty", "quantity", "signed_qty"),
+            "commission": self._event_value(event, "commission"),
+            "realized_pnl": self._event_value(event, "realized_pnl"),
+            "instrument_id": self._event_value(event, "instrument_id"),
+        }
+
+    @staticmethod
+    def _native_direction_from_side(side: Any) -> Optional[str]:
+        side_str = str(side).upper() if side is not None else ""
+        # Nautilus enum-like values can stringify as `BUY`, `OrderSide.BUY`, or
+        # numeric enum values (`1`/`2`) depending on whether the Cython object,
+        # `.value`, or a test double reaches the ledger.
+        if side_str in {"1", "BUY"} or side_str.endswith(".BUY") or "BUY" in side_str:
+            return "LONG"
+        if side_str in {"2", "SELL"} or side_str.endswith(".SELL") or "SELL" in side_str:
+            return "SHORT"
+        return None
+
+    @staticmethod
+    def _native_position_size_usdt(trade: dict) -> Optional[float]:
+        price = trade.get("entry_price")
+        quantity = trade.get("entry_quantity")
+        if quantity is None:
+            quantity = trade.get("exit_fill_quantity")
+        if price is None or quantity is None:
+            return None
+        try:
+            return float(price) * float(quantity)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _native_price_delta(actual: Any, intended: Any) -> Optional[float]:
+        if actual is None or intended is None:
+            return None
+        try:
+            return float(actual) - float(intended)
+        except (TypeError, ValueError):
+            try:
+                return float(str(actual).split()[0]) - float(str(intended).split()[0])
+            except (TypeError, ValueError, IndexError):
+                return None
+
+    @staticmethod
+    def _event_value(event: Any, *names: str) -> Any:
+        """Read the first available event attribute and make it JSON-friendly."""
+        for name in names:
+            if hasattr(event, name):
+                value = getattr(event, name)
+                if callable(value):
+                    continue
+                if hasattr(value, "value"):
+                    return value.value
+                return str(value) if not isinstance(value, (str, int, float, bool, type(None))) else value
+        return None
+
+    def _native_open_trade_quantity(self) -> float:
+        trade = self._native_open_trade or {}
+        for key in ("entry_quantity", "exit_fill_quantity"):
+            value = trade.get(key)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    def _record_submitted_client_order_id(self, order: Any) -> None:
+        for attr in ("client_order_id", "client_order_id_str"):
+            value = getattr(order, attr, None)
+            if value is None:
+                continue
+            if hasattr(value, "value"):
+                value = value.value
+            cid = str(value)
+            if cid:
+                self._native_submitted_client_ids.add(cid)
+                return
 
     def _load_exit_config(self, strategy: SignalStrategy) -> ExitConfig:
         """Return ExitConfig for strategy, or defaults if not set (engine.py:768-770)."""

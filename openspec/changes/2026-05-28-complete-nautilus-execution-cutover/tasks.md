@@ -45,14 +45,14 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m py
 
 **Base branch**: `main` (stacked-to-main; after PR 1 merges)
 
-- [ ] 2.1 Add `execution_mode` to `BacktestConfig`: `compat_fixed_slippage` (default) | `nautilus_trade_fill` | `nautilus_l2_fill`. File: `backend_nautilus/backtest/config.py`
-- [ ] 2.2 Implement `nautilus_trade_fill` signal→order path in `YAMLSignalStrategy`: submit `MarketOrder` with deterministic qty from sizing; store signal→order ID correlation. File: `backend_nautilus/strategies/yaml_signal_strategy.py`
-- [ ] 2.3 Add `on_order_filled`, `on_position_opened`, `on_position_changed`, `on_position_closed` handlers; build trade/PnL from Nautilus events only. File: same as 2.2
-- [ ] 2.4 Convert ExitManager decisions to Nautilus closing orders in `nautilus_trade_fill` mode: TP1 partial (reduce-only), TP2/full close, SL close, trailing, max-hold, exit-condition, end-of-data force-close. Low-before-high-close ordering preserved. File: `backend_nautilus/strategies/yaml_signal_strategy.py` / `backend_nautilus/signals/exit_manager.py`
-- [ ] 2.5 Add `test_native_order_creation.py`: unit tests for sizing, order submission, client ID correlation
-- [ ] 2.6 Add `test_exit_lifecycle.py`: SL, TP1+TP2, low-first precedence, force close via Nautilus orders
-- [ ] 2.7 Add result metadata warning when `nautilus_trade_fill` mode is used (experimental label)
-- [ ] 2.8 Add `test_fill_order_correspondence.py`: every Nautilus fill references a strategy-submitted order; no orphan fills
+- [x] 2.1 Add `execution_mode` to `BacktestConfig`: `compat_fixed_slippage` (default) | `nautilus_trade_fill` | `nautilus_l2_fill`. File: `backend_nautilus/backtest/config.py`
+- [x] 2.2 Implement `nautilus_trade_fill` signal→order path in `YAMLSignalStrategy`: submit `MarketOrder` with deterministic qty from sizing; store signal→order ID correlation. File: `backend_nautilus/strategies/yaml_signal_strategy.py`
+- [x] 2.3 Add `on_order_filled`, `on_position_opened`, `on_position_changed`, `on_position_closed` handlers; build trade/PnL from Nautilus events only. File: same as 2.2
+- [x] 2.4 Convert ExitManager decisions to Nautilus closing orders in `nautilus_trade_fill` mode: TP1 partial (reduce-only), TP2/full close, SL close, trailing, max-hold, exit-condition, end-of-data force-close. Low-before-high-close ordering preserved. File: `backend_nautilus/strategies/yaml_signal_strategy.py` / `backend_nautilus/signals/exit_manager.py`
+- [x] 2.5 Add `test_native_order_creation.py`: unit tests for sizing, order submission, client ID correlation
+- [x] 2.6 Add `test_exit_lifecycle.py`: SL, TP1+TP2, low-first precedence, force close via Nautilus orders
+- [x] 2.7 Add result metadata warning when `nautilus_trade_fill` mode is used (experimental label)
+- [x] 2.8 Add `test_fill_order_correspondence.py`: every Nautilus fill references a strategy-submitted order; no orphan fills
 
 **Verification commands**:
 ```bash

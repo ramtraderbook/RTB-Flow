@@ -1,7 +1,13 @@
 """Configuración de un backtest RTB-Flow v1.0."""
 
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import Literal, Optional, List
+
+ExecutionMode = Literal[
+    "compat_fixed_slippage",
+    "nautilus_trade_fill",
+    "nautilus_l2_fill",
+]
 
 
 @dataclass
@@ -19,6 +25,9 @@ class BacktestConfig:
 
     # Modo de datos
     mode: str = "fast"               # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)
+
+    # Modo de ejecución
+    execution_mode: ExecutionMode = "compat_fixed_slippage"
 
     # Capital y costos
     initial_capital: float = 500.0   # USDT
