@@ -18,7 +18,7 @@ context: |
 
   Arquitectura de dos motores — LEGACY (backend/) y CANÓNICO (backend_nautilus/).
   Migración activa: YAMLSignalStrategy hacia órdenes/fills Nautilus nativos.
-  Cambio activo: openspec/changes/2026-05-28-complete-nautilus-execution-cutover/
+  Último archivado: openspec/archive/2026-05-28-complete-nautilus-execution-cutover/
 
   Prohibido: build, kill daemons, Co-Authored-By en commits.
   Fidelity inviolable: sin wall-clock leaks en pipeline de backtest.
