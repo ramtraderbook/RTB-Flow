@@ -218,3 +218,179 @@ def test_result_409_while_running(client, tmp_path):
 
     result_resp = client.get(f"{_BASE}/runs/{run_id}/result")
     assert result_resp.status_code == 409
+
+
+def _valid_run_body(**overrides):
+    body = {
+        "strategy": "momentum_long",
+        "date_from": "2026-03-10",
+        "date_to": "2026-03-10",
+    }
+    body.update(overrides)
+    return body
+
+
+def test_run_native_mode_without_allow_native_experimental_returns_400(client):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(execution_mode="nautilus_trade_fill"),
+        )
+
+    assert resp.status_code == 400
+    assert "allow_native_experimental" in resp.json()["detail"]
+
+
+def test_run_invalid_execution_mode_returns_400(client):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(execution_mode="invalid_mode"))
+
+    assert resp.status_code == 400
+    assert "execution_mode" in resp.json()["detail"]
+
+
+def test_run_invalid_planner_mode_returns_400(client):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(planner_mode="invalid_mode"))
+
+    assert resp.status_code == 400
+    assert "planner_mode" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("max_ticks", [0, -5])
+def test_run_invalid_max_ticks_returns_400(client, max_ticks):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(max_ticks=max_ticks))
+
+    assert resp.status_code == 400
+    assert "max_ticks" in resp.json()["detail"]
+
+
+def test_run_allow_native_experimental_false_but_compat_mode_accepted(client, tmp_path):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22345)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                execution_mode="compat_fixed_slippage",
+                allow_native_experimental=False,
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+
+
+def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22346)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                execution_mode="nautilus_trade_fill",
+                planner_mode="strict",
+                max_ticks=150000,
+                use_indicator_cache=True,
+                allow_native_experimental=True,
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--execution-mode" in cmd and "nautilus_trade_fill" in cmd
+    assert "--planner-mode" in cmd and "strict" in cmd
+    assert "--max-ticks" in cmd and "150000" in cmd
+    assert "--use-indicator-cache" in cmd
+    assert "--allow-native-experimental" in cmd
+
+
+def test_run_subprocess_cmd_max_ticks_not_appended_when_none(client, tmp_path):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22347)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body())
+
+    assert resp.status_code == 200, resp.text
+    assert "--max-ticks" not in popen.call_args.args[0]
+
+
+def test_run_result_includes_metadata_fields(client, tmp_path):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    run = routes_mod._BacktestRun(
+        run_id="done_meta",
+        strategy="momentum_long",
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        capital=500,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="nautilus_trade_fill",
+    )
+    run.status = "done"
+    run.out_dir = tmp_path
+    (tmp_path / "metrics.json").write_text(json.dumps({
+        "execution_mode": "nautilus_trade_fill",
+        "validation_status": "WARNING",
+        "actor_plan": {"warning": "advisory"},
+        "cache_stats": {"cache_mode": "nautilus_native", "elapsed_s": 1.2},
+    }), encoding="utf-8")
+
+    with patch.dict(routes_mod._RUNS, {"done_meta": run}, clear=False):
+        resp = client.get(f"{_BASE}/runs/done_meta/result")
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["execution_mode"] == "nautilus_trade_fill"
+    assert data["validation_status"] == "WARNING"
+    assert data["actor_plan"]["warning"] == "advisory"
+    assert data["cache_stats"]["cache_mode"] == "nautilus_native"

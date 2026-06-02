@@ -147,6 +147,45 @@ const S = {
     maxHeight: 100,
     overflowY: 'auto',
   },
+  banner: (kind) => {
+    const colors = {
+      danger: { bg: '#450a0a', border: '#7f1d1d', color: '#fca5a5' },
+      warn: { bg: '#422006', border: '#92400e', color: '#fbbf24' },
+      info: { bg: '#172554', border: '#1d4ed8', color: '#93c5fd' },
+    }
+    const c = colors[kind] || colors.info
+    return {
+      marginTop: 8,
+      padding: '6px 8px',
+      borderRadius: 4,
+      border: `1px solid ${c.border}`,
+      background: c.bg,
+      color: c.color,
+      fontSize: 10,
+      lineHeight: 1.4,
+      whiteSpace: 'pre-wrap',
+    }
+  },
+  tag: (kind) => {
+    const colors = {
+      ok: { bg: '#052e16', border: '#14532d', color: '#4ade80' },
+      warn: { bg: '#422006', border: '#92400e', color: '#fbbf24' },
+      danger: { bg: '#450a0a', border: '#7f1d1d', color: '#f87171' },
+      info: { bg: '#172554', border: '#1d4ed8', color: '#93c5fd' },
+    }
+    const c = colors[kind] || colors.info
+    return {
+      display: 'inline-block',
+      padding: '2px 6px',
+      borderRadius: 4,
+      border: `1px solid ${c.border}`,
+      background: c.bg,
+      color: c.color,
+      fontSize: 10,
+      fontWeight: 'bold',
+      letterSpacing: '0.05em',
+    }
+  },
   row: { display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' },
   col: { flex: 1, minWidth: 80 },
   btnRun: (disabled) => ({
@@ -328,6 +367,11 @@ export default function NautilusPanel() {
   const [leverage, setLeverage] = useState('5')
   const [slippagePct, setSlippagePct] = useState('0.01')
   const [feesPct, setFeesPct] = useState('0.055')
+  const [executionMode, setExecutionMode] = useState('compat_fixed_slippage')
+  const [plannerMode, setPlannerMode] = useState('warn')
+  const [maxTicks, setMaxTicks] = useState('')
+  const [useIndicatorCache, setUseIndicatorCache] = useState(false)
+  const [allowNativeExperimental, setAllowNativeExperimental] = useState(false)
 
   // ── Run state ──────────────────────────────────────────────────────────────
   const [runId, setRunId] = useState(null)
@@ -480,6 +524,11 @@ export default function NautilusPanel() {
       leverage: parseInt(leverage, 10),
       slippage_pct: parseFloat(slippagePct),
       fees_pct: parseFloat(feesPct),
+      execution_mode: executionMode,
+      planner_mode: plannerMode,
+      max_ticks: maxTicks ? parseInt(maxTicks, 10) : null,
+      use_indicator_cache: useIndicatorCache,
+      allow_native_experimental: allowNativeExperimental,
     }
 
     try {
@@ -531,6 +580,15 @@ export default function NautilusPanel() {
   const runDisabled = launching || isRunning || (!yamlRunReady && !savedRunReady)
 
   const m = result?.metrics || {}
+  const resultExecutionMode = result?.execution_mode || m.execution_mode || executionMode
+  const actorWarning = result?.actor_plan?.warning || m.actor_plan?.warning
+  const validationStatus = result?.validation_status || m.validation_status
+  const cacheStats = result?.cache_stats || m.cache_stats
+  const cacheBadge = cacheStats
+    ? (cacheStats.cache_mode === 'nautilus_native'
+      ? `Cache: nautilus_native (${cacheStats.elapsed_s ?? '?'}s)`
+      : `Cache: ${cacheStats.days_cached ?? '?'} / ${cacheStats.days_total ?? '?'} days`)
+    : null
 
   return (
     <div style={S.wrap}>
@@ -734,6 +792,59 @@ export default function NautilusPanel() {
             </div>
           </div>
 
+          {/* ── Advanced controls ───────────────────────── */}
+          <details style={{ marginTop: 8 }}>
+            <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>ADVANCED</summary>
+            <div style={S.row}>
+              <div style={S.col}>
+                <div style={S.label}>Execution Mode</div>
+                <select style={S.select} value={executionMode} onChange={(e) => {
+                  setExecutionMode(e.target.value)
+                  if (e.target.value === 'compat_fixed_slippage') setAllowNativeExperimental(false)
+                }} disabled={isRunning}>
+                  <option value="compat_fixed_slippage">compat_fixed_slippage</option>
+                  <option value="nautilus_trade_fill">nautilus_trade_fill</option>
+                  <option value="nautilus_l2_fill">nautilus_l2_fill</option>
+                </select>
+              </div>
+              <div style={S.col}>
+                <div style={S.label}>Planner Mode</div>
+                <select style={S.select} value={plannerMode} onChange={(e) => setPlannerMode(e.target.value)} disabled={isRunning}>
+                  <option value="warn">warn</option>
+                  <option value="strict">strict</option>
+                  <option value="compat">compat</option>
+                </select>
+              </div>
+            </div>
+            <div style={S.row}>
+              <div style={S.col}>
+                <div style={S.label}>Max Ticks</div>
+                <input type="number" style={S.input} value={maxTicks} min="1" placeholder="no limit" onChange={(e) => setMaxTicks(e.target.value)} disabled={isRunning} />
+              </div>
+              <label style={{ ...S.col, color: '#9ca3af', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, marginTop: 18 }}>
+                <input type="checkbox" checked={useIndicatorCache} onChange={(e) => setUseIndicatorCache(e.target.checked)} disabled={isRunning} />
+                use indicator cache
+              </label>
+            </div>
+            <label style={{ color: '#9ca3af', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={allowNativeExperimental}
+                onChange={(e) => setAllowNativeExperimental(e.target.checked)}
+                disabled={isRunning || executionMode === 'compat_fixed_slippage'}
+              />
+              allow native experimental
+            </label>
+            {executionMode !== 'compat_fixed_slippage' && (
+              <div style={S.banner('danger')}>
+                ⚠ Experimental — native execution is not parity-approved for edge validation.
+              </div>
+            )}
+            <div style={S.banner('warn')}>
+              ⚠ 3-day parity gate is manual/CI. See docs/NAUTILUS_BACKTESTER_USAGE.md.
+            </div>
+          </details>
+
           {/* ── Run button ────────────────────────────────── */}
           <button style={S.btnRun(runDisabled)} onClick={handleRun} disabled={runDisabled}>
             {launching ? 'LAUNCHING...' : isRunning ? 'RUNNING...' : 'RUN BACKTEST'}
@@ -802,6 +913,23 @@ export default function NautilusPanel() {
           {isDone && result && (
             <>
               <div style={S.section}>METRICS</div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                <span style={S.tag(resultExecutionMode === 'compat_fixed_slippage' ? 'ok' : 'danger')}>
+                  {resultExecutionMode}
+                </span>
+                {validationStatus && (
+                  <span style={S.tag(validationStatus === 'VALIDATED' ? 'ok' : 'warn')}>
+                    {validationStatus}
+                  </span>
+                )}
+                {cacheBadge && <span style={S.tag('info')}>{cacheBadge}</span>}
+              </div>
+              {resultExecutionMode !== 'compat_fixed_slippage' && (
+                <div style={S.banner('danger')}>
+                  ⚠ Experimental — native execution not parity-approved. Results may differ from backtesting.
+                </div>
+              )}
+              {actorWarning && <div style={S.banner('warn')}>⚠ {actorWarning}</div>}
               <div style={S.metricsGrid}>
                 <MetricItem label="PnL Net" value={m.total_pnl} signed decimals={2} suffix=" USDT" />
                 <MetricItem label="PnL %" value={m.total_pnl_pct} signed decimals={2} suffix="%" />

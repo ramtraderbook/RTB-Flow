@@ -73,6 +73,10 @@ _PROGRESS_SCAN_BYTES = 256 * 1024
 # Temp dir for inline YAML runs — created inside the run output dir.
 _YAML_INLINE_FILENAME = "_strategy_inline.yaml"
 
+_EXECUTION_MODES = {"compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"}
+_NATIVE_EXECUTION_MODES = {"nautilus_trade_fill", "nautilus_l2_fill"}
+_PLANNER_MODES = {"strict", "warn", "compat"}
+
 
 def _resolve_nautilus_python() -> str:
     """Return path to Nautilus venv Python, fallback to current interpreter."""
@@ -98,6 +102,11 @@ class _BacktestRun:
         leverage: int,
         slippage_pct: float,
         fees_pct: float,
+        execution_mode: str = "compat_fixed_slippage",
+        planner_mode: str = "warn",
+        max_ticks: Optional[int] = None,
+        use_indicator_cache: bool = False,
+        allow_native_experimental: bool = False,
         yaml_inline: bool = False,
     ):
         self.run_id = run_id
@@ -108,6 +117,11 @@ class _BacktestRun:
         self.leverage = leverage
         self.slippage_pct = slippage_pct
         self.fees_pct = fees_pct
+        self.execution_mode = execution_mode
+        self.planner_mode = planner_mode
+        self.max_ticks = max_ticks
+        self.use_indicator_cache = use_indicator_cache
+        self.allow_native_experimental = allow_native_experimental
         self.yaml_inline = yaml_inline  # True when launched from paste mode
 
         self.status = "queued"
@@ -133,6 +147,11 @@ class _BacktestRun:
             "leverage": self.leverage,
             "slippage_pct": self.slippage_pct,
             "fees_pct": self.fees_pct,
+            "execution_mode": self.execution_mode,
+            "planner_mode": self.planner_mode,
+            "max_ticks": self.max_ticks,
+            "use_indicator_cache": self.use_indicator_cache,
+            "allow_native_experimental": self.allow_native_experimental,
             "status": self.status,
             "progress_pct": self.progress_pct,
             "started_at": self.started_at,
@@ -353,6 +372,11 @@ class RunBody(BaseModel):
     leverage: int = 5
     slippage_pct: float = 0.01
     fees_pct: float = 0.055
+    execution_mode: str = "compat_fixed_slippage"
+    planner_mode: str = "warn"
+    max_ticks: Optional[int] = None
+    use_indicator_cache: bool = False
+    allow_native_experimental: bool = False
 
 
 @router.post("/run")
@@ -445,6 +469,23 @@ async def run_backtest(body: RunBody) -> dict:
         raise HTTPException(status_code=400, detail="slippage_pct must be between 0 and 1")
     if body.fees_pct < 0 or body.fees_pct > 1:
         raise HTTPException(status_code=400, detail="fees_pct must be between 0 and 1")
+    if body.execution_mode not in _EXECUTION_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"execution_mode must be one of {sorted(_EXECUTION_MODES)}",
+        )
+    if body.planner_mode not in _PLANNER_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"planner_mode must be one of {sorted(_PLANNER_MODES)}",
+        )
+    if body.max_ticks is not None and body.max_ticks < 1:
+        raise HTTPException(status_code=400, detail="max_ticks must be >= 1 when provided")
+    if body.execution_mode in _NATIVE_EXECUTION_MODES and not body.allow_native_experimental:
+        raise HTTPException(
+            status_code=400,
+            detail="allow_native_experimental=true required for native execution modes",
+        )
 
     # Create run
     run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
@@ -457,6 +498,11 @@ async def run_backtest(body: RunBody) -> dict:
         leverage=body.leverage,
         slippage_pct=body.slippage_pct,
         fees_pct=body.fees_pct,
+        execution_mode=body.execution_mode,
+        planner_mode=body.planner_mode,
+        max_ticks=body.max_ticks,
+        use_indicator_cache=body.use_indicator_cache,
+        allow_native_experimental=body.allow_native_experimental,
         yaml_inline=yaml_inline,
     )
     _RUNS[run_id] = run
@@ -491,9 +537,17 @@ async def run_backtest(body: RunBody) -> dict:
         "--leverage", str(body.leverage),
         "--slippage-pct", str(body.slippage_pct),
         "--fees-pct", str(body.fees_pct),
+        "--execution-mode", body.execution_mode,
+        "--planner-mode", body.planner_mode,
         "--output", str(run.out_dir),
         "--progress",
     ]
+    if body.max_ticks is not None:
+        cmd.extend(["--max-ticks", str(body.max_ticks)])
+    if body.use_indicator_cache:
+        cmd.append("--use-indicator-cache")
+    if body.allow_native_experimental:
+        cmd.append("--allow-native-experimental")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
@@ -611,11 +665,19 @@ async def get_run_result(run_id: str) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to load result: {exc}")
 
+    metrics = result.get("metrics") or {}
+    actor_plan = metrics.get("actor_plan")
+    cache_stats = metrics.get("cache_stats")
+
     return {
         "run_id": run_id,
         "strategy": run.strategy,
         "date_from": run.date_from,
         "date_to": run.date_to,
+        "execution_mode": metrics.get("execution_mode", run.execution_mode),
+        "validation_status": metrics.get("validation_status"),
+        "actor_plan": actor_plan,
+        "cache_stats": cache_stats,
         **result,
     }
 
