@@ -6,6 +6,7 @@ expected values — no catalog I/O, purely the helpers.
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 from nautilus_trader.model.enums import AggressorSide
 
@@ -118,3 +119,122 @@ class TestBarConversion:
         bars = bars_from_df(df, instrument)
         bars_1h = [b for b in bars if "-1-HOUR-" in str(b.bar_type)]
         assert len(bars_1h) >= 1  # at least 1h bucket
+
+
+# ---------------------------------------------------------------------------
+# Vectorized bars_from_df equivalence (Phase 4 — Task 4.4)
+# ---------------------------------------------------------------------------
+
+def _bars_from_df_reference(df, instrument) -> list:
+    """Reference implementation using iterrows() — the pre-vectorization path."""
+    from nautilus_trader.model.data import Bar, BarSpecification, BarType
+    from nautilus_trader.model.enums import PriceType
+
+    bars = []
+    src = df[["timestamp", "price", "quantity"]].copy()
+    for _, (dur_ms, step, agg) in BAR_SPECS.items():
+        work = src.copy()
+        work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
+        grouped = work.groupby("period_start", sort=True).agg(
+            open=("price", "first"),
+            high=("price", "max"),
+            low=("price", "min"),
+            close=("price", "last"),
+            volume=("quantity", "sum"),
+        )
+        bar_type = BarType(
+            instrument.id,
+            BarSpecification(step, agg, PriceType.LAST),
+        )
+        for period_start, row in grouped.iterrows():
+            ts_ns = int(period_start + dur_ms) * 1_000_000
+            bars.append(
+                Bar(
+                    bar_type=bar_type,
+                    open=instrument.make_price(float(row.open)),
+                    high=instrument.make_price(float(row.high)),
+                    low=instrument.make_price(float(row.low)),
+                    close=instrument.make_price(float(row.close)),
+                    volume=instrument.make_qty(float(row.volume)),
+                    ts_event=ts_ns,
+                    ts_init=ts_ns,
+                )
+            )
+    return bars
+
+
+def _bar_to_dict(b) -> dict:
+    """Extract field dict from a Bar for comparison."""
+    return {
+        "bar_type_str": str(b.bar_type),
+        "open": b.open.as_double(),
+        "high": b.high.as_double(),
+        "low": b.low.as_double(),
+        "close": b.close.as_double(),
+        "volume": b.volume.as_double(),
+        "ts_event": b.ts_event,
+        "ts_init": b.ts_init,
+    }
+
+
+class TestBarsFromDfEquivalence:
+    """Vectorized bars_from_df() matches iterrows reference field-by-field."""
+
+    def test_small_synthetic_matches_reference(self):
+        """Tiny synthetic DataFrame: vectorized == iterrows reference."""
+        df = _make_synthetic_df()
+        instrument = make_instrument()
+
+        new_bars = bars_from_df(df, instrument)
+        ref_bars = _bars_from_df_reference(df, instrument)
+
+        assert len(new_bars) == len(ref_bars), (
+            f"Count mismatch: {len(new_bars)} vs {len(ref_bars)}"
+        )
+
+        for i, (nb, rb) in enumerate(zip(new_bars, ref_bars)):
+            nd = _bar_to_dict(nb)
+            rd = _bar_to_dict(rb)
+            assert nd["bar_type_str"] == rd["bar_type_str"], (
+                f"Bar {i} bar_type mismatch: {nd['bar_type_str']} vs {rd['bar_type_str']}"
+            )
+            for key in ("open", "high", "low", "close", "volume", "ts_event", "ts_init"):
+                delta = abs(nd[key] - rd[key])
+                assert delta < 1e-10, (
+                    f"Bar {i} key={key}: {nd[key]} vs {rd[key]} (delta={delta})"
+                )
+
+    def test_larger_random_synthetic_matches_reference(self):
+        """100-trade random synthetic DataFrame: vectorized == iterrows reference."""
+        rng = np.random.default_rng(42)
+
+        base_ts = 1_767_225_600_000  # 2026-01-01 00:00 UTC
+        n = 100
+        data = {
+            "timestamp": (base_ts + rng.integers(0, 86_400_000, size=n)).astype("int64"),
+            "price": (90000.0 + rng.uniform(-500, 500, size=n)).round(1),
+            "quantity": rng.uniform(0.001, 1.0, size=n).round(3),
+        }
+        df = pd.DataFrame(data)
+        df = df.sort_values("timestamp").reset_index(drop=True)
+
+        instrument = make_instrument()
+
+        new_bars = bars_from_df(df, instrument)
+        ref_bars = _bars_from_df_reference(df, instrument)
+
+        assert len(new_bars) == len(ref_bars), (
+            f"Count mismatch on random data: {len(new_bars)} vs {len(ref_bars)}"
+        )
+
+        for i, (nb, rb) in enumerate(zip(new_bars, ref_bars)):
+            nd = _bar_to_dict(nb)
+            rd = _bar_to_dict(rb)
+            assert nd["bar_type_str"] == rd["bar_type_str"], (
+                f"Bar {i} bar_type mismatch"
+            )
+            for key in ("open", "high", "low", "close", "volume", "ts_event", "ts_init"):
+                delta = abs(nd[key] - rd[key])
+                assert delta < 1e-10, (
+                    f"Bar {i} key={key}: {nd[key]} vs {rd[key]} (delta={delta})"
+                )

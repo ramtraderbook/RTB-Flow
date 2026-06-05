@@ -3,18 +3,25 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+import pytest
 
-PROJECT_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
-RUNNER = "C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe"
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RUNNER = sys.executable
 STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 DAY = "2026-03-10"
 MAX_TICKS = 10000
+REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
+DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 
 
-def _run_native_once() -> tuple[dict, list[dict]]:
+def _run_native_once() -> tuple[dict, list[dict], list[dict]]:
     with tempfile.TemporaryDirectory() as tmpdir:
         cmd = [
             RUNNER,
@@ -27,10 +34,11 @@ def _run_native_once() -> tuple[dict, list[dict]]:
             "--execution-mode", "nautilus_trade_fill",
             "--allow-native-experimental",
             "--fees-pct", "0.055",
+            "--data-dir", str(DATA_DIR),
             "--output", tmpdir,
         ]
         env = os.environ.copy()
-        env["PYTHONPATH"] = f"{PROJECT_ROOT};{env.get('PYTHONPATH', '')}"
+        env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT), env.get("PYTHONPATH", "")])
         result = subprocess.run(
             cmd,
             cwd=str(PROJECT_ROOT),
@@ -46,7 +54,8 @@ def _run_native_once() -> tuple[dict, list[dict]]:
 
         metrics = json.loads((Path(tmpdir) / "metrics.json").read_text(encoding="utf-8"))
         trades = json.loads((Path(tmpdir) / "trades.json").read_text(encoding="utf-8"))
-        return metrics, trades
+        equity = json.loads((Path(tmpdir) / "equity.json").read_text(encoding="utf-8"))
+        return metrics, trades, equity
 
 
 def _stable_metrics(m: dict) -> dict:
@@ -63,10 +72,21 @@ def _stable_metrics(m: dict) -> dict:
 
 
 def test_determinism_triple_run_nautilus_trade_fill_bounded_1d():
-    m1, t1 = _run_native_once()
-    m2, t2 = _run_native_once()
-    m3, t3 = _run_native_once()
+    m1, t1, _ = _run_native_once()
+    m2, t2, _ = _run_native_once()
+    m3, t3, _ = _run_native_once()
 
     assert _stable_metrics(m1) == _stable_metrics(m2) == _stable_metrics(m3)
     assert t1 == t2 == t3
     assert m1.get("execution_mode") == "nautilus_trade_fill"
+
+
+def test_determinism_triple_run_native_equity_and_fees():
+    m1, _, e1 = _run_native_once()
+    m2, _, e2 = _run_native_once()
+    m3, _, e3 = _run_native_once()
+
+    assert e1 == e2 == e3
+    assert m1.get("total_fees") == m2.get("total_fees") == m3.get("total_fees")
+    assert m1.get("native_fills_count") == m2.get("native_fills_count") == m3.get("native_fills_count")
+    assert m1.get("commission_events_total") == m2.get("commission_events_total") == m3.get("commission_events_total")

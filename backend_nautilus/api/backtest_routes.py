@@ -43,7 +43,7 @@ from typing import Optional
 
 import yaml as _yaml
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ _YAML_INLINE_FILENAME = "_strategy_inline.yaml"
 _EXECUTION_MODES = {"compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"}
 _NATIVE_EXECUTION_MODES = {"nautilus_trade_fill", "nautilus_l2_fill"}
 _PLANNER_MODES = {"strict", "warn", "compat"}
+_NATIVE_PARITY_STATUS = "experimental_not_parity_approved"
 
 
 def _resolve_nautilus_python() -> str:
@@ -126,6 +127,7 @@ class _BacktestRun:
 
         self.status = "queued"
         self.progress_pct: float = 0.0
+        self.status_message: str = "Queued"
         self.started_at: float = 0.0
         self.finished_at: float = 0.0
         self.error_msg: Optional[str] = None
@@ -138,7 +140,7 @@ class _BacktestRun:
         if self.started_at > 0:
             end = self.finished_at if self.finished_at > 0 else time.time()
             elapsed = round(end - self.started_at, 1)
-        return {
+        out = {
             "run_id": self.run_id,
             "strategy": self.strategy,
             "date_from": self.date_from,
@@ -154,6 +156,7 @@ class _BacktestRun:
             "allow_native_experimental": self.allow_native_experimental,
             "status": self.status,
             "progress_pct": self.progress_pct,
+            "status_message": self.status_message,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_seconds": elapsed,
@@ -161,6 +164,20 @@ class _BacktestRun:
             "out_dir": str(self.out_dir) if self.out_dir else None,
             "yaml_inline": self.yaml_inline,
         }
+        if self.execution_mode in _NATIVE_EXECUTION_MODES:
+            out["native_experimental"] = True
+            out["native_parity_approved"] = False
+            out["native_parity_status"] = _NATIVE_PARITY_STATUS
+        return out
+
+
+def _set_native_parity_headers(response: Response, execution_mode: str) -> None:
+    """Expose native-mode parity status explicitly for API consumers."""
+    if execution_mode not in _NATIVE_EXECUTION_MODES:
+        return
+    response.headers["X-Native-Experimental"] = "true"
+    response.headers["X-Native-Parity-Approved"] = "false"
+    response.headers["X-Native-Parity-Status"] = _NATIVE_PARITY_STATUS
 
 
 _RUNS: dict[str, _BacktestRun] = {}
@@ -261,21 +278,58 @@ def _load_result(run: _BacktestRun) -> dict:
 
 # ── Progress parser ────────────────────────────────────────────────────────────
 
-def _parse_progress_from_log(log_path: Path, total_days: int) -> float:
-    """Estimate progress_pct by counting 'Day X/Y' lines in the log."""
+def _parse_progress_from_log(log_path: Path, total_days: int) -> tuple[float, str]:
+    """Estimate progress_pct and status message from the backtest log.
+
+    Model:
+      - No day lines yet  → 5.0%, "Starting..."
+      - "Day N/M" with no completed-day summary → small in-day pct, "Processing day N of M"
+      - "Day N/M" + C completed summaries → C/M*100 + running bonus, "C of M days completed"
+      - 100% is set ONLY by the watcher when subprocess exits with rc=0.
+    """
     if not log_path or not log_path.exists() or total_days == 0:
-        return 0.0
+        return 0.0, "Starting..."
+
     try:
-        content = _read_log_tail(log_path, max_bytes=_PROGRESS_SCAN_BYTES)
-        # Count "[Nautilus] Day N/M" occurrences
         import re
-        matches = re.findall(r"\[Nautilus\] Day (\d+)/\d+", content)
-        if not matches:
-            return 5.0  # started but no day progress yet
-        completed = int(matches[-1])
-        return min(99.0, round(completed / total_days * 100.0, 1))
+
+        content = _read_log_tail(log_path, max_bytes=_PROGRESS_SCAN_BYTES)
+
+        # Completed day summaries: "[Nautilus]   YYYY-MM-DD: N trades | ..."
+        completed_dates: set[str] = set(
+            re.findall(r"\[Nautilus\]   (\d{4}-\d{2}-\d{2}):", content)
+        )
+        completed = len(completed_dates)
+
+        # Current processing day from last "Day N/M: YYYY-MM-DD" line
+        day_matches = re.findall(
+            r"\[Nautilus\] Day (\d+)/(\d+): (\d{4}-\d{2}-\d{2})", content
+        )
+
+        if not day_matches:
+            # Subprocess started but hasn't printed any day line yet
+            return 5.0, "Starting..."
+
+        current_day = int(day_matches[-1][0])
+        current_date = day_matches[-1][2]
+
+        # Base progress from completed day summaries (ground truth)
+        base_pct = (completed / total_days) * 100.0 if completed > 0 else 0.0
+
+        # Running bonus: small fraction while processing current day
+        if current_day > completed:
+            one_day_slice = 100.0 / total_days
+            running_bonus = min(5.0, one_day_slice * 0.15)
+            progress = min(99.0, base_pct + running_bonus)
+            status = f"Processing day {current_day} of {total_days} ({current_date})"
+        else:
+            progress = min(99.0, base_pct)
+            status = f"Completed {completed} of {total_days} days"
+
+        return round(progress, 1), status
+
     except Exception:
-        return 0.0
+        return 0.0, "Starting..."
 
 
 def _read_log_tail(log_path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
@@ -380,7 +434,7 @@ class RunBody(BaseModel):
 
 
 @router.post("/run")
-async def run_backtest(body: RunBody) -> dict:
+async def run_backtest(body: RunBody, response: Response) -> dict:
     """Launch a Nautilus backtest as a subprocess.
 
     Accepts either:
@@ -481,12 +535,6 @@ async def run_backtest(body: RunBody) -> dict:
         )
     if body.max_ticks is not None and body.max_ticks < 1:
         raise HTTPException(status_code=400, detail="max_ticks must be >= 1 when provided")
-    if body.execution_mode in _NATIVE_EXECUTION_MODES and not body.allow_native_experimental:
-        raise HTTPException(
-            status_code=400,
-            detail="allow_native_experimental=true required for native execution modes",
-        )
-
     # Create run
     run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
@@ -548,6 +596,8 @@ async def run_backtest(body: RunBody) -> dict:
         cmd.append("--use-indicator-cache")
     if body.allow_native_experimental:
         cmd.append("--allow-native-experimental")
+    if body.execution_mode == "nautilus_trade_fill":
+        cmd.append("--force-native")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
@@ -562,6 +612,7 @@ async def run_backtest(body: RunBody) -> dict:
         )
     except Exception as exc:
         run.status = "error"
+        run.status_message = "Failed"
         run.error_msg = f"Failed to launch subprocess: {exc}"
         run.finished_at = time.time()
         raise HTTPException(status_code=500, detail=str(exc))
@@ -569,6 +620,7 @@ async def run_backtest(body: RunBody) -> dict:
     run.proc = proc
     run.started_at = time.time()
     run.status = "running"
+    run.status_message = "Running"
 
     total_days = len(available_days)
 
@@ -578,12 +630,14 @@ async def run_backtest(body: RunBody) -> dict:
             rc = await asyncio.to_thread(proc.wait)
             run.finished_at = time.time()
             if run.status == "cancelled":
-                pass
+                run.status_message = "Cancelled"
             elif rc == 0:
                 run.status = "done"
                 run.progress_pct = 100.0
+                run.status_message = "Completed"
             else:
                 run.status = "error"
+                run.status_message = "Failed"
                 # Try to surface the last error line from log
                 if run.log_path and run.log_path.exists():
                     try:
@@ -597,6 +651,7 @@ async def run_backtest(body: RunBody) -> dict:
                     run.error_msg = f"Subprocess exited with code {rc}"
         except Exception as exc:
             run.status = "error"
+            run.status_message = "Failed"
             run.error_msg = str(exc)
             run.finished_at = time.time()
         finally:
@@ -614,11 +669,12 @@ async def run_backtest(body: RunBody) -> dict:
 
     status_dict = run.to_status_dict()
     status_dict["available_days"] = available_days
+    _set_native_parity_headers(response, body.execution_mode)
     return status_dict
 
 
 @router.get("/runs/{run_id}/status")
-async def get_run_status(run_id: str) -> dict:
+async def get_run_status(run_id: str, response: Response) -> dict:
     """Poll status for a run. Includes log_tail for progress display."""
     run = _RUNS.get(run_id)
     if run is None:
@@ -629,9 +685,10 @@ async def get_run_status(run_id: str) -> dict:
         dt_from = _parse_date(run.date_from)
         dt_to = _parse_date(run.date_to)
         total = (dt_to - dt_from).days + 1 if dt_from and dt_to else 1
-        run.progress_pct = _parse_progress_from_log(run.log_path, total)
+        run.progress_pct, run.status_message = _parse_progress_from_log(run.log_path, total)
 
     out = run.to_status_dict()
+    _set_native_parity_headers(response, run.execution_mode)
 
     # Attach log tail
     if run.log_path and run.log_path.exists():
@@ -647,7 +704,7 @@ async def get_run_status(run_id: str) -> dict:
 
 
 @router.get("/runs/{run_id}/result")
-async def get_run_result(run_id: str) -> dict:
+async def get_run_result(run_id: str, response: Response) -> dict:
     """Return full result (trades, metrics, equity_curve, report_text).
 
     404 if not found. 409 if run is not yet done.
@@ -668,18 +725,25 @@ async def get_run_result(run_id: str) -> dict:
     metrics = result.get("metrics") or {}
     actor_plan = metrics.get("actor_plan")
     cache_stats = metrics.get("cache_stats")
+    execution_mode = metrics.get("execution_mode", run.execution_mode)
+    _set_native_parity_headers(response, execution_mode)
 
-    return {
+    out = {
         "run_id": run_id,
         "strategy": run.strategy,
         "date_from": run.date_from,
         "date_to": run.date_to,
-        "execution_mode": metrics.get("execution_mode", run.execution_mode),
+        "execution_mode": execution_mode,
         "validation_status": metrics.get("validation_status"),
         "actor_plan": actor_plan,
         "cache_stats": cache_stats,
         **result,
     }
+    if execution_mode in _NATIVE_EXECUTION_MODES:
+        out["native_experimental"] = metrics.get("native_experimental", True)
+        out["native_parity_approved"] = False
+        out["native_parity_status"] = metrics.get("native_parity_status", _NATIVE_PARITY_STATUS)
+    return out
 
 
 @router.get("/runs")

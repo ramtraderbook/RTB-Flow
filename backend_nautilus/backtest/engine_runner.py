@@ -276,6 +276,29 @@ class NautilusRunResult:
     equity_curve: List[Dict[str, Any]] = field(default_factory=list)
 
 
+def _result_from_strategy(strategy: Any, initial_capital: float = 0.0) -> NautilusRunResult:
+    """Build a run result from compat simulator or native event ledger state."""
+    sim = getattr(strategy, "_sim", None)
+    if sim is not None:
+        return NautilusRunResult(
+            trade_history=[t.to_dict() for t in sim.trade_history],
+            signals=strategy.signals,
+            final_capital=sim.capital,
+            equity_curve=sim.equity_curve,
+        )
+
+    trade_history = list(getattr(strategy, "native_trade_history", []))
+    ledger = getattr(strategy, "_native_ledger", None)
+    equity_curve = list(getattr(ledger, "equity_snapshots", [])) if ledger is not None else []
+    final_capital = equity_curve[-1]["equity"] if equity_curve else initial_capital
+    return NautilusRunResult(
+        trade_history=trade_history,
+        signals=getattr(strategy, "signals", []),
+        final_capital=final_capital,
+        equity_curve=equity_curve,
+    )
+
+
 @dataclass
 class ReplayState:
     """State carried across streamed replay chunks.
@@ -473,7 +496,7 @@ def build_registry_and_actors(
         print("[RUNNER] Seeding GeneralAccumulatorsActor...", flush=True)
     gen_accum_actor = reg(GeneralAccumulatorsActor(registry=registry, data_dir=data_dir))
     gen_accum_actor._setup_bar_types()
-    gen_accum_actor._seed_all()
+    gen_accum_actor._seed_all(replay_start_ms)
 
     # ── 5. OITrackerActor ─────────────────────────────────────────────────────
     if verbose:
@@ -526,14 +549,14 @@ def build_registry_and_actors(
         print("[RUNNER] Seeding CVDActor...", flush=True)
     cvd_actor = reg(CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False))
     cvd_actor._setup_bar_types()
-    cvd_actor._seed_all_from_parquet()
+    cvd_actor._seed_all_from_parquet(replay_start_ms)
 
     # ── 10. DeltaActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding DeltaActor...", flush=True)
     delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False))
     delta_actor._setup_bar_types()
-    delta_actor._seed_all()
+    delta_actor._seed_all(replay_start_ms)
 
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
@@ -669,6 +692,12 @@ def build_registry_and_actors(
         # technical_actor is bar-based only — NOT in actors_tick (no on_trade_tick needed)
         # strategy appended last by build_strategy()
     ]
+
+    # Clear shared klines cache after actor seeding — the raw 1m DataFrame
+    # was used for warmup and is no longer needed for the replay loop.
+    from backend_nautilus.data.klines import clear_klines_cache
+
+    clear_klines_cache()
 
     return registry, actors_with_bar, actors_tick
 
@@ -933,9 +962,14 @@ def run_replay_loop(
         if verbose and i > 0 and i % progress_every == 0:
             registry = strategy._config.registry
             price_r = registry.get("ohlcv_close") or registry.get("ohlcv_4h_close")
+            trade_count = (
+                len(strategy._sim.trade_history)
+                if strategy._sim is not None
+                else len(getattr(strategy, "native_trade_history", []))
+            )
             print(
                 f"[RUNNER] {i:,}/{total:,} | signals={len(strategy.signals)} "
-                f"| trades={len(strategy._sim.trade_history)} | price={price_r!r}",
+                f"| trades={trade_count} | price={price_r!r}",
                 flush=True,
             )
 
@@ -945,10 +979,10 @@ def run_replay_loop(
     if finalize:
         strategy.on_stop()
 
-    sim = strategy._sim
-    return NautilusRunResult(
-        trade_history=[t.to_dict() for t in sim.trade_history],
-        signals=strategy.signals,
-        final_capital=sim.capital,
-        equity_curve=sim.equity_curve,
-    )
+    # Clear shared klines cache after replay completes.
+    from backend_nautilus.data.klines import clear_klines_cache
+
+    clear_klines_cache()
+
+    initial_capital = float(strategy._config.backtest_config.initial_capital)
+    return _result_from_strategy(strategy, initial_capital=initial_capital)

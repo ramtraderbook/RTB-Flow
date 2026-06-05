@@ -1,7 +1,12 @@
 """aggregate_klines_1d — shared helper that aggregates klines_1m parquet files into 1D OHLCV.
 
-Used by VWAPActor, PriceLevelsActor, and FootprintActor seed paths.
+Used by VWAPActor, PriceLevelsActor, VolumeProfileActor, and VwapMultiperiodActor seed paths.
 Both the Actor seed path and the master-calc harness seed from this SAME output (R1).
+
+Reuses the shared `_klines_cache` via `load_klines_1m_df(force_full=True)` from
+`backend_nautilus.data.klines`.  The bucket-based I-8 filter, vectorized OHLCV
+aggregation, and `max_days` truncation are applied on a copy of the cached
+DataFrame — the cache itself is never mutated.
 
 Design invariants:
 - I-8: only days whose close_ms <= replay_start_ms are included (strictly before replay).
@@ -15,11 +20,11 @@ Design invariants:
 """
 from __future__ import annotations
 
-import os
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
+
+from backend_nautilus.data.klines import load_klines_1m_df
 
 
 def aggregate_klines_1d(
@@ -29,6 +34,10 @@ def aggregate_klines_1d(
     max_days: int | None = 365,
 ) -> list[dict]:
     """Aggregate 1m klines parquet files into daily OHLCV bars.
+
+    Reuses the shared klines 1m cache so repeated calls from multiple actors
+    (VWAPActor, PriceLevelsActor, VolumeProfileActor, VwapMultiperiodActor)
+    are near-instant after the first cache miss.
 
     Args:
         data_dir: Root data directory (e.g. .../RTB-Flow-v1.0/data).
@@ -44,86 +53,51 @@ def aggregate_klines_1d(
     Invariant I-8: included iff (day_key + 1) * 86_400_000 <= replay_start_ms
         i.e., the full day has closed before replay begins.
     """
-    klines_dir = Path(data_dir) / symbol.lower() / "klines_1m"
-    if not klines_dir.is_dir():
+    all_df = load_klines_1m_df(data_dir, replay_start_ms, symbol=symbol, force_full=True)
+    if all_df is None:
         return []
 
-    parquet_files = sorted(klines_dir.glob("*.parquet"))
-    if max_days is not None and max_days > 0:
-        # Seed consumers only use bounded trailing windows (up to 365 daily
-        # klines). Do not scan the full 1m history on every Nautilus run.
-        dated = []
-        for fpath in parquet_files:
-            try:
-                dated.append((datetime.strptime(fpath.stem, "%Y-%m-%d").replace(tzinfo=timezone.utc), fpath))
-            except ValueError:
-                dated = []
-                break
-        if dated:
-            replay_day = datetime.fromtimestamp(replay_start_ms / 1000, tz=timezone.utc)
-            latest_day = min(replay_day, max(day for day, _ in dated))
-            start_day = latest_day - timedelta(days=max_days + 1)
-            parquet_files = [
-                fpath for day, fpath in dated
-                if start_day <= day <= latest_day
-            ]
-    if not parquet_files:
-        return []
-
-    frames = []
-    for fpath in parquet_files:
-        try:
-            df = pd.read_parquet(fpath)
-            frames.append(df)
-        except Exception:
-            continue
-
-    if not frames:
-        return []
-
-    all_df = pd.concat(frames, ignore_index=True)
-
-    # Normalize column names: open_time can be int or float
-    if "open_time" not in all_df.columns:
-        return []
-
-    all_df["open_time"] = all_df["open_time"].astype("int64")
-
-    # Group by UTC day
-    all_df["day_key"] = all_df["open_time"] // 86_400_000
-
-    # Apply I-8 filter: only include days fully closed before replay_start_ms
-    # day_close_ms = (day_key + 1) * 86_400_000
-    # Included iff day_close_ms <= replay_start_ms
+    day_key = all_df["open_time"] // 86_400_000
     max_day_key = (replay_start_ms // 86_400_000) - 1
-    filtered = all_df[all_df["day_key"] <= max_day_key]
+    mask = day_key <= max_day_key
 
-    if filtered.empty:
+    if not mask.any():
         return []
+
+    filtered = all_df.loc[mask].copy()
+    filtered["day_key"] = filtered["open_time"] // 86_400_000
+    filtered = filtered.sort_values("open_time")
 
     has_taker_buy = "taker_buy_volume" in filtered.columns
 
-    # Aggregate per day
-    result: list[dict] = []
-    for day_key, group in filtered.groupby("day_key", sort=True):
-        group_sorted = group.sort_values("open_time")
-        open_price = float(group_sorted["open"].iloc[0])
-        high_price = float(group_sorted["high"].max())
-        low_price = float(group_sorted["low"].min())
-        close_price = float(group_sorted["close"].iloc[-1])
-        volume = float(group_sorted["volume"].sum())
-        taker_buy = float(group_sorted["taker_buy_volume"].sum()) if has_taker_buy else 0.0
-        timestamp = int(day_key) * 86_400_000
+    agg_dict: dict[str, tuple] = {
+        "open": ("open", "first"),
+        "high": ("high", "max"),
+        "low": ("low", "min"),
+        "close": ("close", "last"),
+        "volume": ("volume", "sum"),
+    }
+    if has_taker_buy:
+        agg_dict["taker_buy_volume"] = ("taker_buy_volume", "sum")
 
-        result.append({
-            "open": open_price,
-            "high": high_price,
-            "low": low_price,
-            "close": close_price,
-            "volume": volume,
-            "taker_buy_volume": taker_buy,
-            "timestamp": timestamp,
-        })
+    grouped = filtered.groupby("day_key", sort=True).agg(**agg_dict)
+    grouped = grouped.reset_index()
+    grouped["timestamp"] = grouped["day_key"].astype("int64") * 86_400_000
+
+    if not has_taker_buy:
+        grouped["taker_buy_volume"] = 0.0
+
+    grouped["open"] = grouped["open"].astype(float)
+    grouped["high"] = grouped["high"].astype(float)
+    grouped["low"] = grouped["low"].astype(float)
+    grouped["close"] = grouped["close"].astype(float)
+    grouped["volume"] = grouped["volume"].astype(float)
+    grouped["taker_buy_volume"] = grouped["taker_buy_volume"].astype(float)
+    grouped["timestamp"] = grouped["timestamp"].astype(int)
+
+    result: list[dict] = grouped[
+        ["open", "high", "low", "close", "volume", "taker_buy_volume", "timestamp"]
+    ].to_dict("records")
 
     if max_days is not None and max_days > 0:
         return result[-max_days:]

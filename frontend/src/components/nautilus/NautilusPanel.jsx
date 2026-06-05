@@ -892,6 +892,11 @@ export default function NautilusPanel() {
                 {runStatus.progress_pct?.toFixed(0)}%
                 {runStatus.elapsed_seconds ? ` · ${runStatus.elapsed_seconds}s elapsed` : ''}
               </div>
+              {runStatus.status_message && (
+                <div style={{ color: '#9ca3af', fontSize: 10, marginTop: 2 }}>
+                  {runStatus.status_message}
+                </div>
+              )}
 
               {/* Error message */}
               {isError && runStatus.error_msg && (

@@ -58,7 +58,7 @@ class BacktestConfig:
     output_dir: str = "results"
     save_trades: bool = True
     save_equity_curve: bool = True
-    verbose: bool = True
+    verbose: bool = False
 
     # Performance
     indicator_update_interval: int = 5  # segundos entre evaluaciones

@@ -24,6 +24,57 @@ STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
 DIAGNOSTIC_STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 
 
+def _run_backtest_with_stdout(
+    strategy: str,
+    date: str,
+    *,
+    max_ticks: int = 0,
+    execution_mode: str = "compat_fixed_slippage",
+    extra_args: list[str] | None = None,
+) -> tuple[dict, str]:
+    """Run a single backtest and return (metrics.json, stdout)."""
+    args = [
+        "--strategy", strategy,
+        "--from", date,
+        "--to", date,
+        "--planner-mode", "warn",
+    ]
+    if max_ticks > 0:
+        args.extend(["--max-ticks", str(max_ticks)])
+    if execution_mode != "compat_fixed_slippage":
+        args.extend(["--execution-mode", execution_mode])
+        if execution_mode == "nautilus_trade_fill":
+            args.append("--allow-native-experimental")
+    if extra_args:
+        args.extend(extra_args)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        args.extend(["--output", tmpdir])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join([str(NAUTILUS_ROOT), str(PROJECT_ROOT)])
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py")] + args,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+            cwd=str(PROJECT_ROOT),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Backtest failed with exit code {result.returncode}\n"
+                f"STDERR: {result.stderr[:2000]}"
+            )
+
+        metrics_path = Path(tmpdir) / "metrics.json"
+        if not metrics_path.exists():
+            raise RuntimeError(f"metrics.json not found in {tmpdir}. STDOUT: {result.stdout[:2000]}")
+        return json.loads(metrics_path.read_text()), result.stdout
+
+
 def _run_backtest(
     strategy: str,
     date: str,
@@ -197,3 +248,17 @@ class TestBacktestDeterminism:
         assert "actor_plan" in metrics
         assert "indicator_coverage" in metrics
         assert "validation_status" in metrics
+
+    @pytest.mark.slow
+    def test_no_verbose_produces_no_per_tick_output(self):
+        """Smoke run without --verbose produces no per-tick log output."""
+        metrics, stdout = _run_backtest_with_stdout(
+            DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000,
+        )
+        assert metrics is not None
+        assert "[RUNNER]" not in stdout, (
+            "Without --verbose, stdout must not contain per-tick [RUNNER] progress"
+        )
+        assert "Loaded" not in stdout, (
+            "Without --verbose, stdout must not contain 'Loaded ... trades'"
+        )

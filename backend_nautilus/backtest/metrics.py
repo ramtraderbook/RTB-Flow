@@ -1,6 +1,6 @@
 from __future__ import annotations
 import math
-from typing import List, Optional, TYPE_CHECKING
+from typing import Any, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from backend.backtest.simulator import SimulatedTrade
@@ -8,6 +8,48 @@ if TYPE_CHECKING:
 
 class BacktestMetrics:
     """Calcula métricas completas de rendimiento de un backtest."""
+
+    @staticmethod
+    def event_ledger_trade_proxy(trade: dict[str, Any]):
+        """Return a SimulatedTrade-like proxy for native event-ledger trades."""
+
+        class _EventLedgerTradeProxy:
+            __slots__ = (
+                "pnl_net",
+                "is_winner",
+                "entry_fee",
+                "exit_fee",
+                "convergence_score",
+                "market_mode",
+                "exit_reason",
+                "duration_seconds",
+            )
+
+            def __init__(self, source: dict[str, Any]) -> None:
+                self.pnl_net = BacktestMetrics._safe_float(
+                    source.get("pnl_net", source.get("realized_pnl"))
+                )
+                self.is_winner = self.pnl_net > 0
+                self.entry_fee = BacktestMetrics._safe_float(source.get("entry_fee"))
+                self.exit_fee = BacktestMetrics._safe_float(source.get("exit_fee"))
+                self.convergence_score = source.get("convergence_score", 0) or 0
+                self.market_mode = source.get("market_mode") or ""
+                self.exit_reason = source.get("exit_reason") or ""
+                self.duration_seconds = source.get("duration_seconds")
+
+        return _EventLedgerTradeProxy(trade)
+
+    @staticmethod
+    def calculate_from_event_ledger(
+        trades: List[dict[str, Any]],
+        initial_capital: float,
+        equity_curve: List[dict],
+    ) -> dict:
+        """Calculate metrics from Nautilus-native event-ledger trade dicts."""
+        proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in trades]
+        metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
+        metrics["_source"] = "event_ledger"
+        return metrics
 
     @staticmethod
     def calculate(
@@ -208,6 +250,18 @@ class BacktestMetrics:
             else:
                 current_streak = 0
         return max_streak
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        if value is None:
+            return 0.0
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            try:
+                return float(str(value).split()[0])
+            except (TypeError, ValueError, IndexError):
+                return 0.0
 
     @staticmethod
     def _empty_metrics(initial_capital: float) -> dict:

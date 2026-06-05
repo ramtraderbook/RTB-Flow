@@ -100,3 +100,24 @@ def test_on_stop_force_closes_native_open_position():
 
     strat.close_all_positions.assert_called_once_with("BTCUSDT-PERP.BINANCE")
     assert strat._pending_native_exit_reason == "end_of_data_force_close"
+
+
+def test_on_stop_compat_force_close_uses_registry_price_when_sim_price_is_zero():
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._sim = SimpleNamespace(
+        position_open=True,
+        current_price=0.0,
+        trade_history=[],
+        force_close_all=Mock(),
+    )
+    strat._config = SimpleNamespace(
+        registry=SimpleNamespace(get=lambda key: 68_419.8 if key == "ohlcv_close" else None)
+    )
+    strat._bridge = SimpleNamespace(get=lambda module, key: 68_419.8 if key == "ohlcv_close" else None)
+    strat._last_eval_ms = 1_773_101_400_000
+    strat._current_position = object()
+    strat.signals = []
+
+    YAMLSignalStrategy.on_stop(strat)
+
+    strat._sim.force_close_all.assert_called_once_with(68_419.8, 1_773_101_400_000)

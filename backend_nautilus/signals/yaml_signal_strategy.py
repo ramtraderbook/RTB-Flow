@@ -50,6 +50,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
@@ -170,11 +171,15 @@ class YAMLSignalStrategy(Strategy):
         # This is intentionally separate from TradeSimulator. It records native
         # order/position events so future metrics extraction can be built from
         # Nautilus events without silently falling back to compat economics.
-        self.native_order_events: List[dict] = []
-        self.native_position_events: List[dict] = []
-        self.native_trade_history: List[dict] = []
+        self._native_ledger = NativeEventLedger()
+        self.native_order_events: List[dict] = self._native_ledger.order_events
+        self.native_position_events: List[dict] = self._native_ledger.position_events
+        self.native_trade_history: List[dict] = self._native_ledger.native_trade_history
         self._native_open_trade: Optional[dict] = None
         self._native_trade_counter: int = 0
+        native_bt_config = config.backtest_config or BacktestConfig(strategy_file="")
+        self._native_current_equity: float = float(native_bt_config.initial_capital)
+        self._native_peak_equity: float = self._native_current_equity
         self._pending_native_exit_reason: Optional[str] = None
         self._pending_native_entry: Optional[dict] = None
         self._pending_native_exit: Optional[dict] = None
@@ -279,6 +284,8 @@ class YAMLSignalStrategy(Strategy):
         """Force-close any open position at end of replay (FR-SIM-1)."""
         if self._sim is not None and self._sim.position_open:
             close_price = self._sim.current_price
+            if not close_price or close_price <= 0:
+                close_price = self._get_current_price() or close_price
             self._sim.force_close_all(close_price, self._last_eval_ms)
             self._current_position = None
             logger.debug(
@@ -666,7 +673,9 @@ class YAMLSignalStrategy(Strategy):
         cid = fill.get("client_order_id")
         if cid and str(cid) not in self._native_submitted_client_ids:
             self.native_orphan_fills.append(fill)
-        self.native_order_events.append(fill)
+        self._native_ledger.record_order_event(fill)
+        if fill.get("commission") is not None:
+            self._native_ledger.record_commission(fill)
 
         if self._native_open_trade is None:
             self._native_trade_counter += 1
@@ -688,8 +697,10 @@ class YAMLSignalStrategy(Strategy):
                 "status": "OPEN",
                 "source": "nautilus_order_filled",
             }
-            self.native_trade_history.append(self._native_open_trade)
+            self._native_ledger.record_trade(self._native_open_trade)
             self._pending_native_entry = None
+        elif self._is_native_entry_partial_fill(fill):
+            self._aggregate_native_entry_fill(fill)
         elif self._native_open_trade is not None:
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
@@ -698,9 +709,14 @@ class YAMLSignalStrategy(Strategy):
                     "exit_order_id": fill.get("order_id"),
                     "exit_client_order_id": fill.get("client_order_id"),
                     "exit_side": fill.get("order_side"),
-                    "exit_fee": fill.get("commission"),
+                    "exit_fee": self._sum_native_values(
+                        self._native_open_trade.get("exit_fee"), fill.get("commission")
+                    ),
+                    "exit_fill_time": fill.get("ts_event"),
                     "exit_fill_price": fill.get("price"),
-                    "exit_fill_quantity": fill.get("quantity"),
+                    "exit_fill_quantity": self._sum_native_values(
+                        self._native_open_trade.get("exit_fill_quantity"), fill.get("quantity")
+                    ),
                     "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
                     "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
                     "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
@@ -710,7 +726,7 @@ class YAMLSignalStrategy(Strategy):
     def on_position_opened(self, event: Any) -> None:
         """Record Nautilus PositionOpened events for native execution."""
         position = self._native_event_dict(event, "position_opened")
-        self.native_position_events.append(position)
+        self._native_ledger.record_position_event(position)
         if self._native_open_trade is not None:
             self._native_open_trade["position_id"] = position.get("position_id")
             self._native_open_trade["status"] = "OPEN"
@@ -718,17 +734,24 @@ class YAMLSignalStrategy(Strategy):
     def on_position_changed(self, event: Any) -> None:
         """Record Nautilus PositionChanged events for native execution."""
         position = self._native_event_dict(event, "position_changed")
-        self.native_position_events.append(position)
+        self._native_ledger.record_position_event(position)
+        if self._native_open_trade is not None:
+            self._native_open_trade["position_id"] = (
+                position.get("position_id") or self._native_open_trade.get("position_id")
+            )
+            if position.get("quantity") is not None:
+                self._native_open_trade["remaining_quantity"] = position.get("quantity")
 
     def on_position_closed(self, event: Any) -> None:
         """Record Nautilus PositionClosed events and close the native ledger row."""
         position = self._native_event_dict(event, "position_closed")
-        self.native_position_events.append(position)
+        self._native_ledger.record_position_event(position)
 
         if self._native_open_trade is not None:
+            exit_time = self._native_exit_time(position)
             self._native_open_trade.update(
                 {
-                    "exit_time": position.get("ts_event"),
+                    "exit_time": exit_time,
                     "exit_price": position.get("price") or position.get("avg_px_close"),
                     "position_id": position.get("position_id") or self._native_open_trade.get("position_id"),
                     "realized_pnl": position.get("realized_pnl"),
@@ -737,12 +760,99 @@ class YAMLSignalStrategy(Strategy):
                     "exit_source": "nautilus_position_closed",
                 }
             )
+            self._record_native_equity_snapshot(position)
             self._native_open_trade = None
             self._pending_native_exit_reason = None
             self._pending_native_exit = None
 
+    def _native_exit_time(self, position: dict) -> Any:
+        candidates = [
+            position.get("ts_event"),
+            self._native_open_trade.get("exit_fill_time") if self._native_open_trade else None,
+            self._native_open_trade.get("entry_time") if self._native_open_trade else None,
+        ]
+        numeric: list[float] = []
+        for value in candidates:
+            if value is None:
+                continue
+            try:
+                numeric.append(float(value))
+            except (TypeError, ValueError):
+                continue
+        if numeric:
+            return int(max(numeric))
+        return position.get("ts_event")
+
+    def _is_native_entry_partial_fill(self, fill: dict) -> bool:
+        if self._native_open_trade is None or self._pending_native_exit is not None:
+            return False
+        if self._native_open_trade.get("exit_order_id") is not None:
+            return False
+        if fill.get("order_side") != self._native_open_trade.get("entry_side"):
+            return False
+        entry_position_id = self._native_open_trade.get(
+            "entry_position_id"
+        ) or self._native_open_trade.get("position_id")
+        fill_position_id = fill.get("position_id")
+        if entry_position_id and fill_position_id:
+            return str(entry_position_id) == str(fill_position_id)
+        return fill.get("client_order_id") == self._native_open_trade.get("entry_client_order_id")
+
+    def _aggregate_native_entry_fill(self, fill: dict) -> None:
+        if self._native_open_trade is None:
+            return
+        self._native_open_trade["entry_quantity"] = self._sum_native_values(
+            self._native_open_trade.get("entry_quantity"), fill.get("quantity")
+        )
+        self._native_open_trade["entry_fee"] = self._sum_native_values(
+            self._native_open_trade.get("entry_fee"), fill.get("commission")
+        )
+
+    def _record_native_equity_snapshot(self, position: dict) -> None:
+        realized_pnl = self._native_float(position.get("realized_pnl"))
+        self._native_current_equity += realized_pnl
+        self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
+        drawdown_pct = 0.0
+        if self._native_peak_equity > 0:
+            drawdown_pct = (
+                (self._native_peak_equity - self._native_current_equity)
+                / self._native_peak_equity
+            ) * 100.0
+        self._native_ledger.record_equity(
+            {
+                "timestamp": position.get("ts_event"),
+                "equity": self._native_current_equity,
+                "peak": self._native_peak_equity,
+                "drawdown_pct": drawdown_pct,
+            }
+        )
+
+    @staticmethod
+    def _sum_native_values(left: Any, right: Any) -> Any:
+        if left is None:
+            return right
+        if right is None:
+            return left
+        try:
+            return float(left) + float(right)
+        except (TypeError, ValueError):
+            return right
+
+    @staticmethod
+    def _native_float(value: Any) -> float:
+        if value is None:
+            return 0.0
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            try:
+                return float(str(value).split()[0])
+            except (TypeError, ValueError, IndexError):
+                return 0.0
+
     def _native_event_dict(self, event: Any, event_type: str) -> dict:
         """Convert a Nautilus event-like object into JSON-safe ledger metadata."""
+        last_px = self._event_value(event, "last_px")
         return {
             "event_type": event_type,
             "ts_event": self._event_value(event, "ts_event"),
@@ -750,10 +860,11 @@ class YAMLSignalStrategy(Strategy):
             "order_id": self._event_value(event, "order_id", "venue_order_id"),
             "position_id": self._event_value(event, "position_id"),
             "order_side": self._event_value(event, "order_side", "side"),
+            "last_px": last_px,
             "price": self._event_value(event, "last_px", "price", "avg_px", "avg_px_open", "avg_px_close"),
             "quantity": self._event_value(event, "last_qty", "quantity", "signed_qty"),
             "commission": self._event_value(event, "commission"),
-            "realized_pnl": self._event_value(event, "realized_pnl"),
+            "realized_pnl": self._event_value(event, "realized_pnl", "pnl"),
             "instrument_id": self._event_value(event, "instrument_id"),
         }
 

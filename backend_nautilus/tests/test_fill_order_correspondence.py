@@ -1,13 +1,15 @@
 from types import SimpleNamespace
 
+from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 
 
 def _bare_strategy() -> YAMLSignalStrategy:
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
-    strat.native_order_events = []
-    strat.native_position_events = []
-    strat.native_trade_history = []
+    strat._native_ledger = NativeEventLedger()
+    strat.native_order_events = strat._native_ledger.order_events
+    strat.native_position_events = strat._native_ledger.position_events
+    strat.native_trade_history = strat._native_ledger.native_trade_history
     strat.native_orphan_fills = []
     strat._native_submitted_client_ids = set()
     strat._native_open_trade = None

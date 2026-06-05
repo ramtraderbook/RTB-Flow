@@ -1,0 +1,27 @@
+name: Nautilus Fidelity Gates
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  fidelity-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest nautilus_trader==1.227.0
+          python -m pip install -r requirements.txt
+
+      - name: Run fidelity gates
+        run: python scripts/run_fidelity_gates.py

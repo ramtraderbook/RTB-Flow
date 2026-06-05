@@ -230,20 +230,35 @@ def _valid_run_body(**overrides):
     return body
 
 
-def test_run_native_mode_without_allow_native_experimental_returns_400(client):
+def test_run_native_mode_without_allow_native_experimental_is_accepted_with_warning_metadata(client, tmp_path):
     import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22344)
+    mock_proc.poll.return_value = None
 
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
     ):
         resp = client.post(
             f"{_BASE}/run",
             json=_valid_run_body(execution_mode="nautilus_trade_fill"),
         )
 
-    assert resp.status_code == 400
-    assert "allow_native_experimental" in resp.json()["detail"]
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    cmd = popen.call_args.args[0]
+    assert "--allow-native-experimental" not in cmd
+    assert "--force-native" in cmd
+    assert data["native_experimental"] is True
+    assert data["native_parity_approved"] is False
+    assert data["native_parity_status"] == "experimental_not_parity_approved"
+    assert resp.headers["X-Native-Experimental"] == "true"
+    assert resp.headers["X-Native-Parity-Approved"] == "false"
+    assert resp.headers["X-Native-Parity-Status"] == "experimental_not_parity_approved"
 
 
 def test_run_invalid_execution_mode_returns_400(client):
@@ -341,6 +356,7 @@ def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
     assert "--max-ticks" in cmd and "150000" in cmd
     assert "--use-indicator-cache" in cmd
     assert "--allow-native-experimental" in cmd
+    assert "--force-native" in cmd
 
 
 def test_run_subprocess_cmd_max_ticks_not_appended_when_none(client, tmp_path):
@@ -394,3 +410,195 @@ def test_run_result_includes_metadata_fields(client, tmp_path):
     assert data["validation_status"] == "WARNING"
     assert data["actor_plan"]["warning"] == "advisory"
     assert data["cache_stats"]["cache_mode"] == "nautilus_native"
+    assert data["native_experimental"] is True
+    assert data["native_parity_approved"] is False
+    assert data["native_parity_status"] == "experimental_not_parity_approved"
+    assert resp.headers["X-Native-Parity-Approved"] == "false"
+
+
+# ── Verbose guard ─────────────────────────────────────────────────────────────
+
+
+def test_backtest_config_verbose_defaults_false():
+    """BacktestConfig.verbose defaults to False (quiet by default)."""
+    from backend_nautilus.backtest.config import BacktestConfig
+
+    config = BacktestConfig(
+        strategy_file="dummy.yaml",
+        date_from="2026-01-01",
+        date_to="2026-01-01",
+    )
+    assert config.verbose is False
+
+
+def test_api_cmd_has_progress_not_verbose(client, tmp_path):
+    """API command construction includes --progress, never --verbose."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22349)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body())
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--progress" in cmd
+    assert "--verbose" not in cmd
+    assert "-v" not in cmd
+
+
+# ── Progress parser tests ──────────────────────────────────────────────────────
+
+
+def test_parse_progress_single_day_running(tmp_path):
+    """Day 1/1 with no summary → small in-day pct (< 99), not 99%."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text("[Nautilus] Day 1/1: 2026-03-10\n", encoding="utf-8")
+
+    pct, msg = _parse_progress_from_log(log, total_days=1)
+    assert 0 < pct < 99
+    assert "Processing" in msg
+
+
+def test_parse_progress_single_day_summary_completed(tmp_path):
+    """Day 1/1 with a completed summary → parser still never returns 100%."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text(
+        "[Nautilus] Day 1/1: 2026-03-10\n"
+        "[Nautilus]   2026-03-10: 5 trades | PnL $+12.50 | Capital $512.50\n",
+        encoding="utf-8",
+    )
+
+    pct, msg = _parse_progress_from_log(log, total_days=1)
+    assert 0 <= pct <= 99.0
+    assert "Completed" in msg or "Processing" in msg
+
+
+def test_parse_progress_multi_day_processing_day1(tmp_path):
+    """Day 1/3 only → small running pct, well below 33.3%."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text("[Nautilus] Day 1/3: 2026-03-10\n", encoding="utf-8")
+
+    pct, msg = _parse_progress_from_log(log, total_days=3)
+    assert 0 < pct < 33.3
+    assert "Processing" in msg
+
+
+def test_parse_progress_multi_day_one_completed(tmp_path):
+    """Day 2/3 with one completed summary → ~33.3% plus small running bonus."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text(
+        "[Nautilus] Day 1/3: 2026-03-10\n"
+        "[Nautilus]   2026-03-10: 3 trades | PnL $-5.20 | Capital $494.80\n"
+        "[Nautilus] Day 2/3: 2026-03-11\n",
+        encoding="utf-8",
+    )
+
+    pct, msg = _parse_progress_from_log(log, total_days=3)
+    assert 30.0 <= pct <= 40.0
+    assert "Processing" in msg
+
+
+def test_parse_progress_multi_day_two_completed(tmp_path):
+    """Day 3/3 with two completed summaries → ~66.7% plus small running bonus."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text(
+        "[Nautilus] Day 1/3: 2026-03-10\n"
+        "[Nautilus]   2026-03-10: 3 trades | PnL $-5.20 | Capital $494.80\n"
+        "[Nautilus] Day 2/3: 2026-03-11\n"
+        "[Nautilus]   2026-03-11: 7 trades | PnL $+23.10 | Capital $517.90\n"
+        "[Nautilus] Day 3/3: 2026-03-12\n",
+        encoding="utf-8",
+    )
+
+    pct, msg = _parse_progress_from_log(log, total_days=3)
+    assert 60.0 <= pct <= 75.0
+    assert "Processing" in msg
+
+
+def test_parse_progress_no_day_lines_yet(tmp_path):
+    """Existing log without day lines → baseline 5.0%."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text("[Nautilus] Strategy: momentum_long\n", encoding="utf-8")
+
+    pct, msg = _parse_progress_from_log(log, total_days=3)
+    assert pct == 5.0
+    assert "Starting" in msg
+
+
+def test_parse_progress_never_returns_100(tmp_path):
+    """Parser never returns 100% — watcher owns terminal success state."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    log = tmp_path / "test.log"
+    log.write_text(
+        "[Nautilus] Day 1/1: 2026-03-10\n"
+        "[Nautilus]   2026-03-10: 5 trades | PnL $+12.50 | Capital $512.50\n",
+        encoding="utf-8",
+    )
+
+    pct, _msg = _parse_progress_from_log(log, total_days=1)
+    assert pct < 100.0
+
+
+def test_parse_progress_missing_log_file():
+    """Missing log file → (0.0, Starting...)."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+
+    pct, msg = _parse_progress_from_log(Path("/nonexistent/log"), total_days=3)
+    assert pct == 0.0
+    assert "Starting" in msg
+
+
+def test_parse_progress_zero_total_days():
+    """Zero total days → (0.0, Starting...)."""
+    from backend_nautilus.api.backtest_routes import _parse_progress_from_log
+
+    pct, msg = _parse_progress_from_log(Path("/nonexistent/log"), total_days=0)
+    assert pct == 0.0
+    assert "Starting" in msg
+
+
+def test_status_includes_status_message_field(client, tmp_path):
+    """GET /runs/{run_id}/status includes status_message in response."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=12348)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        run_resp = client.post(f"{_BASE}/run", json=_valid_run_body())
+        run_id = run_resp.json()["run_id"]
+
+    status_resp = client.get(f"{_BASE}/runs/{run_id}/status")
+    assert status_resp.status_code == 200
+    data = status_resp.json()
+    assert "status_message" in data
+    assert isinstance(data["status_message"], str)
+    assert len(data["status_message"]) > 0

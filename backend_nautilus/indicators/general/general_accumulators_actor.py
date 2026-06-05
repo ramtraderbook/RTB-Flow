@@ -86,6 +86,14 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
     - Warmup: resample klines to each TF, seed volume history + trade count history.
     """
 
+    WARMUP_MAX_BARS_BY_TF = {
+        "5m": 912,
+        "15m": 1488,
+        "1h": 408,
+        "4h": 228,
+        "1D": 138,
+    }
+
     def __init__(
         self,
         registry: RegistryAdapter,
@@ -180,9 +188,9 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
     # Warmup from klines parquet
     # ------------------------------------------------------------------
 
-    def _seed_all(self) -> None:
+    def _seed_all(self, replay_start_ms: int | None = None) -> None:
         """Seed VolumeAnalyzer + TradeActivityAnalyzer from klines parquet."""
-        df = self._load_klines_df()
+        df = self._load_klines_df(replay_start_ms)
         if df is None:
             for tf in self._tfs:
                 self._is_warmed_up[tf] = True

@@ -19,10 +19,15 @@ build/
 # Logs y datos
 *.log
 logs/*.log
+logs/*.log.*
 logs/*.prof
+logs/profile_*.txt
 logs/ai_last_raw.txt
+logs/supervisor_state.json
 data/
 !backend_nautilus/data/
+!backend_nautilus/tests/fixtures/data/
+!backend_nautilus/tests/fixtures/data/**
 *.csv
 
 # Base de datos SQLite (generada en runtime)
@@ -32,6 +37,7 @@ data/
 
 # Resultados de backtests (output generado)
 results/
+fidelity_gates_summary.json
 
 # Claude Code (configuración local de la máquina)
 .claude/
@@ -41,6 +47,11 @@ engram/
 
 # Agent Team Lite skill registry (local, no compartir)
 .atl/
+.pi/
+.playwright-mcp/
+
+# Local visual/debug artifacts
+nautilus-black-check.png
 
 # Editor
 .vscode/

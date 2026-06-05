@@ -8,7 +8,7 @@ Nautilus-native order path for `YAMLSignalStrategy`: signals produce Nautilus or
 
 ### Requirement: Execution Mode Configuration
 
-The system SHALL expose an `execution_mode` config with three values: `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill`. Default MUST be `compat_fixed_slippage` until fidelity gates pass.
+The system SHALL expose an `execution_mode` config with three values: `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill`. Default MUST be `compat_fixed_slippage`. After fidelity gates pass, `nautilus_trade_fill` MUST be selectable without an experimental opt-in flag.
 
 #### Scenario: Default mode is compatibility
 
@@ -16,11 +16,17 @@ The system SHALL expose an `execution_mode` config with three values: `compat_fi
 - WHEN the engine initializes
 - THEN execution_mode defaults to `compat_fixed_slippage` and behavior matches current `TradeSimulator`
 
-#### Scenario: Explicit native mode before gates pass
+#### Scenario: Native mode selectable without experimental flag after gates pass
 
-- GIVEN a config with `execution_mode: nautilus_trade_fill`
-- WHEN the engine starts
-- THEN a warning MUST be logged that this mode is experimental until fidelity gates pass
+- GIVEN all fidelity gates for `nautilus_trade_fill` pass (determinism x3, trade parity, event sanity)
+- WHEN `--execution-mode nautilus_trade_fill` is used without `--allow-native-experimental`
+- THEN the backtest runs in `nautilus_trade_fill` mode without error or warning about experimental status
+
+#### Scenario: Native mode still gated before parity green
+
+- GIVEN fidelity gates for `nautilus_trade_fill` have NOT passed
+- WHEN `--execution-mode nautilus_trade_fill` is used without `--allow-native-experimental`
+- THEN the system MUST reject with a clear error message listing which gates failed
 
 ### Requirement: Nautilus Order Submission
 
@@ -40,7 +46,7 @@ In `nautilus_trade_fill` mode, `YAMLSignalStrategy` MUST convert each signal int
 
 ### Requirement: Fill and Position Lifecycle
 
-`YAMLSignalStrategy` MUST handle Nautilus events — `on_order_filled`, `on_position_opened`, `on_position_changed`, `on_position_closed` — as the sole source of trade/PnL truth in `nautilus_trade_fill` mode.
+`YAMLSignalStrategy` MUST handle Nautilus events — `on_order_filled`, `on_position_opened`, `on_position_changed`, `on_position_closed` — as the sole source of trade/PnL truth in `nautilus_trade_fill` mode. Equity curve MUST be built from cumulative fill events, not from a single-endpoint snapshot.
 
 #### Scenario: Order fills produce position lifecycle events
 
@@ -53,6 +59,34 @@ In `nautilus_trade_fill` mode, `YAMLSignalStrategy` MUST convert each signal int
 - GIVEN an open position and ExitManager produces an exit
 - WHEN strategy handles exit in `nautilus_trade_fill` mode
 - THEN a closing/reduce-only order is submitted; `on_position_closed` event provides final PnL
+
+#### Scenario: Equity curve derived from fill events
+
+- GIVEN a `nautilus_trade_fill` backtest with multiple trades
+- WHEN the backtest completes
+- THEN `all_equity` contains an entry for every fill event timestamp, with cumulative PnL computed from fill prices and fees; no single-endpoint approximation is used
+
+#### Scenario: Close path uses Nautilus position events
+
+- GIVEN an open position and SL/TP/trailing exit is triggered
+- WHEN ExitManager submits a closing order
+- THEN `on_position_closed` provides final PnL; the strategy does NOT compute PnL from indicator values or approximations
+
+### Requirement: Native-Compat Parity Reporting
+
+The system MUST report divergence between `nautilus_trade_fill` and `compat_fixed_slippage` explicitly. When native PnL, trade count, or timing diverges beyond tolerances, the metrics output MUST include a `parity_warnings` list with specific diverging fields. Divergence SHALL NOT be hidden or silently dropped.
+
+#### Scenario: Native PnL diverges from compat beyond tolerance
+
+- GIVEN a strategy run in both `nautilus_trade_fill` and `compat_fixed_slippage` modes
+- WHEN native PnL differs from compat by more than 1%
+- THEN metrics include `parity_warnings` with entry `pnl_divergence_pct: X.X%` and the native result is clearly labeled as divergent
+
+#### Scenario: Native trade count matches compat
+
+- GIVEN a strategy run in both execution modes on identical data
+- WHEN trade counts match exactly
+- THEN `parity_warnings` is empty for the trade_count field
 
 ### Requirement: ExitManager Nautilus Integration
 
@@ -88,13 +122,39 @@ In `nautilus_trade_fill` mode, ExitManager MUST convert exit decisions into Naut
 
 ### Requirement: Experimental Mode Guardrails
 
-`nautilus_trade_fill` and `nautilus_l2_fill` MUST NOT become default execution modes until all fidelity gates (see fidelity spec) pass. Results produced under experimental modes MUST carry a warning in logs and result metadata.
+Execution modes follow a three-state gate model based on fidelity gate results:
 
-#### Scenario: Promoting native mode without gates
+| Gate State | `nautilus_trade_fill` | `nautilus_l2_fill` / unsupported |
+|------------|----------------------|----------------------------------|
+| Untested / unknown | Warning + allow + reconciliation metadata | Hard-reject |
+| Tested and failed | Hard-reject | Hard-reject |
+| Tested and passed | Promotion (no warning) | N/A (no gate path yet) |
 
-- GIVEN `nautilus_trade_fill` passes its own unit tests but trade-parity gate fails
-- WHEN a user attempts to set it as default
-- THEN the system MUST reject the change; default remains `compat_fixed_slippage`
+Results produced under warning+allow MUST include a `reconciliation` metadata block listing which gates are untested or failing. `nautilus_l2_fill` and unsupported modes MUST always hard-reject regardless of gate state.
+
+#### Scenario: Native mode with untested gates — warning + allow
+
+- GIVEN `nautilus_trade_fill` is selected and fidelity gates have not been run or are unknown
+- WHEN the backtest initializes
+- THEN the system logs a warning listing untested gates; results include `reconciliation` metadata with `gate_status: untested`; the backtest proceeds
+
+#### Scenario: Native mode with failed gates — hard-reject
+
+- GIVEN `nautilus_trade_fill` is selected and at least one fidelity gate has been tested and failed
+- WHEN the backtest initializes
+- THEN the system MUST reject with an error listing which gate(s) failed; no backtest runs
+
+#### Scenario: Native mode with passed gates — promotion
+
+- GIVEN all fidelity gates for `nautilus_trade_fill` pass (determinism x3, trade parity, event sanity)
+- WHEN `--execution-mode nautilus_trade_fill` is used without `--allow-native-experimental`
+- THEN the backtest runs without warning; no experimental label in output
+
+#### Scenario: L2 fill or unsupported mode — always hard-reject
+
+- GIVEN `nautilus_l2_fill` or an unsupported execution mode is selected
+- WHEN the backtest initializes
+- THEN the system MUST hard-reject regardless of gate state with an error: "execution mode not supported for backtesting"
 
 #### Scenario: Strategy-specific minimal actor plan guardrail
 

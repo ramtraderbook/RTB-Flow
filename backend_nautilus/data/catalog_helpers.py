@@ -109,7 +109,8 @@ def bars_from_df(df, instrument) -> list[Bar]:
             instrument.id,
             BarSpecification(step, agg, PriceType.LAST),
         )
-        for period_start, row in grouped.iterrows():
+        for row in grouped.itertuples():
+            period_start = row.Index
             ts_ns = int(period_start + dur_ms) * 1_000_000
             bars.append(
                 Bar(

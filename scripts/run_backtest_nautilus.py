@@ -25,7 +25,9 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import sys
+import tempfile
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +41,7 @@ PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 # Nautilus worktree root — only needed so nautilus_trader (installed in .venv-nautilus)
 # is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+FIDELITY_GATES_SUMMARY = os.path.join(PROJECT_ROOT, "fidelity_gates_summary.json")
 
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
@@ -142,13 +145,23 @@ NOTE: Must be run with .venv-nautilus Python:
         default="compat_fixed_slippage",
         choices=["compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"],
         help="Execution mode. compat_fixed_slippage uses current TradeSimulator. "
-             "nautilus_trade_fill is experimental and requires --allow-native-experimental. "
+             "nautilus_trade_fill uses Nautilus-native fills with explicit reconciliation warnings. "
              "nautilus_l2_fill is not implemented. Default: compat_fixed_slippage.",
     )
     parser.add_argument(
         "--allow-native-experimental",
         action="store_true",
-        help="Allow experimental nautilus_trade_fill runs. Outputs are not parity-approved.",
+        help="Deprecated compatibility flag. Native mode now runs with explicit warnings.",
+    )
+    parser.add_argument(
+        "--force-native",
+        action="store_true",
+        help="Suppress the interactive native-mode warning banner for CI/automation.",
+    )
+    parser.add_argument(
+        "--parity-report",
+        action="store_true",
+        help="Add native-vs-compat parity diagnostics to metrics output when available.",
     )
     parser.add_argument(
         "--max-ticks",
@@ -187,6 +200,51 @@ NOTE: Must be run with .venv-nautilus Python:
     )
 
     return parser.parse_args()
+
+
+def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) -> dict:
+    """Return native fidelity gate state from the gate summary file.
+
+    Missing or unreadable summaries are intentionally `untested`: native mode can
+    still run with explicit reconciliation metadata, but cannot claim promotion.
+    """
+    path = Path(summary_path)
+    if not path.exists():
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": ["wall_clock", "determinism", "signal_parity"],
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": ["fidelity_gates_summary"],
+            "error": str(exc),
+        }
+    failed = list(data.get("failed_gates") or [])
+    untested = list(data.get("untested_gates") or [])
+    status = str(data.get("gate_status") or data.get("status") or "untested").lower()
+    if failed:
+        status = "failed"
+    elif status not in {"passed", "failed", "untested"}:
+        status = "untested"
+    return {
+        "gate_status": status,
+        "failed_gates": failed,
+        "untested_gates": untested,
+    }
+
+
+def _native_reconciliation_metadata(gate_status: dict) -> dict:
+    """Metrics contract for native execution gate state."""
+    return {
+        "gate_status": gate_status["gate_status"],
+        "failed_gates": gate_status.get("failed_gates", []),
+        "untested_gates": gate_status.get("untested_gates", []),
+    }
 
 
 # ── Validation helpers ─────────────────────────────────────────────────────────
@@ -510,6 +568,7 @@ def _annotate_native_execution_metrics(
     metrics: dict,
     all_trades: list[dict],
     closed_trades_for_metrics: int,
+    strategy=None,
 ) -> None:
     """Add explicit experimental native execution diagnostics to metrics."""
     entry_deltas = [
@@ -535,6 +594,99 @@ def _annotate_native_execution_metrics(
     metrics["native_total_trades_exported"] = len(all_trades)
     metrics["native_closed_trades_for_metrics"] = closed_trades_for_metrics
     metrics["native_open_trades"] = len(all_trades) - closed_trades_for_metrics
+    ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
+    metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
+    metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
+    metrics.setdefault("parity_warnings", [])
+
+
+def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool) -> None:
+    """Record explicit parity-report status without silently claiming approval."""
+    if not requested:
+        return
+    if execution_mode != "nautilus_trade_fill":
+        metrics["parity_report"] = {
+            "requested": True,
+            "status": "skipped_not_native_mode",
+        }
+        return
+    metrics["parity_report"] = {
+        "requested": True,
+        "status": "native_metrics_recorded_no_compat_rerun",
+        "fields": ["total_trades", "total_pnl", "win_rate", "total_fees"],
+        "tolerances": {
+            "trade_count": "exact",
+            "pnl_pct": 1.0,
+            "win_rate_pp": 0.5,
+            "fees_usdt_per_trade": 0.01,
+        },
+    }
+    metrics.setdefault("parity_warnings", []).append(
+        "--parity-report recorded native metrics only; compat rerun gate remains Phase 4."
+    )
+
+
+def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
+    """Compare native and compat metrics using the Phase 3 parity tolerances."""
+    native_trades = int(native_metrics.get("total_trades", 0) or 0)
+    compat_trades = int(compat_metrics.get("total_trades", 0) or 0)
+    native_pnl = _safe_float(native_metrics.get("total_pnl"))
+    compat_pnl = _safe_float(compat_metrics.get("total_pnl"))
+    native_wr = _safe_float(native_metrics.get("win_rate"))
+    compat_wr = _safe_float(compat_metrics.get("win_rate"))
+    native_fees = _safe_float(native_metrics.get("total_fees"))
+    compat_fees = _safe_float(compat_metrics.get("total_fees"))
+    trade_count_ok = native_trades == compat_trades
+    pnl_tol = max(abs(compat_pnl) * 0.01, 0.01)
+    pnl_ok = abs(native_pnl - compat_pnl) <= pnl_tol
+    win_rate_ok = abs(native_wr - compat_wr) <= 0.5
+    fee_tol = max(compat_trades, 1) * 0.01
+    fees_ok = abs(native_fees - compat_fees) <= fee_tol
+    checks = {
+        "trade_count": {"native": native_trades, "compat": compat_trades, "ok": trade_count_ok},
+        "total_pnl": {"native": native_pnl, "compat": compat_pnl, "tolerance": pnl_tol, "ok": pnl_ok},
+        "win_rate": {"native": native_wr, "compat": compat_wr, "tolerance_pp": 0.5, "ok": win_rate_ok},
+        "total_fees": {"native": native_fees, "compat": compat_fees, "tolerance": fee_tol, "ok": fees_ok},
+    }
+    passed = all(check["ok"] for check in checks.values())
+    return {"status": "pass" if passed else "warning", "checks": checks}
+
+
+def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
+    """Run the same CLI in compat mode and return its metrics.json."""
+    with tempfile.TemporaryDirectory(prefix="rtb_nautilus_parity_") as tmp_dir:
+        cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--strategy", args.strategy,
+            "--from", args.date_from,
+            "--to", args.date_to,
+            "--mode", args.mode,
+            "--capital", str(args.capital),
+            "--leverage", str(args.leverage),
+            "--slippage-pct", str(args.slippage_pct),
+            "--fees-pct", str(args.fees_pct),
+            "--symbol", args.symbol,
+            "--data-dir", args.data_dir,
+            "--strategies-dir", args.strategies_dir,
+            "--output", tmp_dir,
+            "--execution-mode", "compat_fixed_slippage",
+        ]
+        if args.max_ticks and args.max_ticks > 0:
+            cmd.extend(["--max-ticks", str(args.max_ticks)])
+        if args.use_catalog:
+            cmd.append("--use-catalog")
+            cmd.extend(["--catalog-dir", args.catalog_dir])
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        if result.returncode != 0:
+            return {
+                "_parity_baseline_error": result.returncode,
+                "stdout_tail": result.stdout[-1000:],
+                "stderr_tail": result.stderr[-1000:],
+            }
+        metrics_path = os.path.join(tmp_dir, "metrics.json")
+        with open(metrics_path, encoding="utf-8") as f:
+            return json.load(f)
 
 
 def _synthetic_close_aggressor_side(open_trade: dict, aggressor_side_enum):
@@ -628,6 +780,7 @@ def _resolve_actor_plan_metadata(strategies_dir: str, strategy_name: str) -> dic
 
 def main() -> None:
     args = parse_args()
+    show_progress = args.verbose or args.progress
 
     # ── Info mode ─────────────────────────────────────────────────────────────
     if args.info:
@@ -769,7 +922,7 @@ def main() -> None:
         verbose=args.verbose,
     )
 
-    # ── Fail-fast: native modes are guarded unless explicitly experimental ───
+    # ── Fail-fast: L2 is blocked; native trade fills use explicit gate metadata ───
     if config.execution_mode == "nautilus_l2_fill":
         print(
             f"\nError: execution_mode '{config.execution_mode}' is not implemented yet.\n"
@@ -779,16 +932,28 @@ def main() -> None:
         )
         sys.exit(1)
 
-    if config.execution_mode == "nautilus_trade_fill" and not args.allow_native_experimental:
+    native_gate_status = get_gate_status()
+    if config.execution_mode == "nautilus_trade_fill" and native_gate_status["gate_status"] == "failed":
+        failed = ", ".join(native_gate_status.get("failed_gates") or ["unknown"])
         print(
-            f"\nError: execution_mode 'nautilus_trade_fill' is experimental and not parity-approved.\n"
-            f"It uses Nautilus-native orders/fills but final metrics/exits are still incomplete.\n"
-            f"\nThis is intentional — silent fallback to compat would violate fidelity.\n"
-            f"Use --allow-native-experimental only for smoke testing the native event path.\n"
+            f"\nError: execution_mode 'nautilus_trade_fill' blocked by failed fidelity gates.\n"
+            f"Failed gates: {failed}\n"
+            f"Run scripts/run_fidelity_gates.py and fix failures before native promotion.\n"
         )
         sys.exit(1)
 
-    show_progress = args.verbose or args.progress
+    if (
+        config.execution_mode == "nautilus_trade_fill"
+        and native_gate_status["gate_status"] == "untested"
+        and not args.force_native
+    ):
+        print(
+            f"\nWarning: execution_mode 'nautilus_trade_fill' is native-event-ledger mode.\n"
+            f"It is deterministic and internally gated, but not compat-PnL equivalent.\n"
+            f"Fidelity gate status: untested.\n"
+            f"Use --parity-report to generate a compat-vs-native reconciliation report.\n"
+            f"Use --force-native to suppress this warning in CI/automation.\n"
+        )
 
     if show_progress:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
@@ -1183,13 +1348,12 @@ def main() -> None:
         final_capital = strat._sim.capital
     else:
         all_trades = strat.native_trades_for_metrics()
-        final_capital = args.capital + sum(_safe_float(t.get("pnl_net")) for t in all_trades)
-        all_equity = [{
-            "timestamp": all_trades[-1].get("exit_time") if all_trades else None,
-            "equity": final_capital,
-            "drawdown_pct": 0.0,
-            "drawdown_abs": 0.0,
-        }]
+        all_equity = list(getattr(strat._native_ledger, "equity_snapshots", []))
+        final_capital = (
+            all_equity[-1]["equity"]
+            if all_equity
+            else args.capital + sum(_safe_float(t.get("pnl_net")) for t in all_trades)
+        )
 
     # ── Metrics ───────────────────────────────────────────────────────────────
     # BacktestMetrics.calculate() expects SimulatedTrade objects with .is_winner,
@@ -1213,22 +1377,54 @@ def main() -> None:
             self.duration_seconds = d.get("duration_seconds")
 
     metrics_input_trades = [t for t in all_trades if t.get("status") != "OPEN"]
-    proxies = [_TProxy(t) for t in metrics_input_trades]
-    metrics = BacktestMetrics.calculate(
-        trades=proxies,
-        initial_capital=args.capital,
-        equity_curve=all_equity,
-    )
+    if config.execution_mode == "nautilus_trade_fill":
+        metrics = BacktestMetrics.calculate_from_event_ledger(
+            trades=metrics_input_trades,
+            initial_capital=args.capital,
+            equity_curve=all_equity,
+        )
+    else:
+        proxies = [_TProxy(t) for t in metrics_input_trades]
+        metrics = BacktestMetrics.calculate(
+            trades=proxies,
+            initial_capital=args.capital,
+            equity_curve=all_equity,
+        )
     metrics["final_capital"] = final_capital
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,
             all_trades=all_trades,
             closed_trades_for_metrics=len(metrics_input_trades),
+            strategy=strat,
         )
+    if args.parity_report and config.execution_mode == "nautilus_trade_fill":
+        compat_metrics = _run_compat_baseline_for_parity(args)
+        if "_parity_baseline_error" in compat_metrics:
+            metrics["parity_report"] = {
+                "requested": True,
+                "status": "baseline_failed",
+                "baseline_error": compat_metrics,
+            }
+            metrics.setdefault("parity_warnings", []).append(
+                "Compat baseline rerun failed; native parity not approved."
+            )
+        else:
+            report = _compare_parity_metrics(metrics, compat_metrics)
+            report["requested"] = True
+            report["baseline_execution_mode"] = "compat_fixed_slippage"
+            metrics["parity_report"] = report
+            if report["status"] != "pass":
+                metrics.setdefault("parity_warnings", []).append(
+                    "Compat-vs-native parity comparison exceeded tolerance."
+                )
+    else:
+        _annotate_parity_report(metrics, config.execution_mode, args.parity_report)
     metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
+    if config.execution_mode == "nautilus_trade_fill":
+        metrics["reconciliation"] = _native_reconciliation_metadata(native_gate_status)
 
     # ── Output ────────────────────────────────────────────────────────────────
     out_dir = _make_output_dir(args.output, args.strategy)

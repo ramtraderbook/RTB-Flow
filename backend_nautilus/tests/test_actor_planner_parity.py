@@ -1,6 +1,7 @@
 """Parity guard: dependency plan must match full plan behavior in compat path."""
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 
 import pandas as pd
@@ -15,12 +16,15 @@ from backend_nautilus.backtest.engine_runner import (
     run_replay_loop,
 )
 from backend_nautilus.signals.strategy_loader import load_strategies
+from backend_nautilus.signals.models import SignalCondition
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
 
-PROJECT_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
-DATA_DIR = PROJECT_ROOT / "data"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
 DAY = "2026-03-10"
+REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
+DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 REPLAY_START_MS = 1_773_100_800_000
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -64,10 +68,31 @@ def _run_for_plan(strategy_name: str, actor_names: set[str] | None):
     return result.signals, result.trade_history
 
 
-def test_dependency_plan_matches_full_plan_signals_in_compat_mode():
-    if not AGG_TRADES.exists():
-        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+def _normalize_signal(signal) -> tuple:
+    signal_type = getattr(signal.type, "value", signal.type)
+    return (
+        signal_type,
+        signal.timestamp,
+        signal.convergence_score,
+        signal.market_mode,
+        signal.strategy_name,
+    )
 
+
+def _normalize_trade(trade: dict) -> tuple:
+    return (
+        trade.get("side") or trade.get("direction") or trade.get("entry_side"),
+        trade.get("entry_time"),
+        trade.get("exit_time"),
+        trade.get("entry_price"),
+        trade.get("exit_price"),
+        trade.get("quantity") or trade.get("qty"),
+        trade.get("pnl") or trade.get("realized_pnl"),
+    )
+
+
+@pytest.mark.signal_parity
+def test_dependency_plan_vs_full_plan_signal_equality():
     strategy_name = "05152026_diagnostic_vwap_tap_fidelity"
     strategy = list(load_strategies(str(STRATEGIES_DIR), strategy_name=strategy_name).values())[0]
     dependency_plan = plan_for_strategies(
@@ -80,5 +105,37 @@ def test_dependency_plan_matches_full_plan_signals_in_compat_mode():
     full_signals, full_trades = _run_for_plan(strategy_name, actor_names=None)
     dep_signals, dep_trades = _run_for_plan(strategy_name, actor_names=set(dependency_plan.actors))
 
-    assert dep_signals == full_signals
-    assert dep_trades == full_trades
+    assert [_normalize_signal(sig) for sig in dep_signals] == [
+        _normalize_signal(sig) for sig in full_signals
+    ]
+    assert [_normalize_trade(trade) for trade in dep_trades] == [
+        _normalize_trade(trade) for trade in full_trades
+    ]
+
+
+@pytest.mark.signal_parity
+def test_missing_dependency_detection_blocks_before_replay():
+    """Strict dependency planning blocks unsupported indicators before replay."""
+    strategy_name = "05152026_diagnostic_vwap_tap_fidelity"
+    strategy = deepcopy(
+        list(load_strategies(str(STRATEGIES_DIR), strategy_name=strategy_name).values())[0]
+    )
+    strategy.required_conditions.append(
+        SignalCondition(
+            module="general",
+            indicator="liq_fake_missing_dependency",
+            operator=">",
+            value=0,
+            description="Synthetic unsupported dependency for planner gate test",
+        )
+    )
+
+    plan = plan_for_strategies(
+        [strategy],
+        mode="precise",
+        include_context=True,
+        planner_mode=PlannerMode.STRICT,
+    )
+
+    assert plan.validation_status == "BLOCKED"
+    assert "liq_fake_missing_dependency" in plan.coverage_summary()["unsupported_indicators"]

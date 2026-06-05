@@ -71,6 +71,14 @@ class DeltaActor(BaseAccumulatorActor):
     - Daily reset: resets _session_delta only, NOT history (I-4).
     """
 
+    WARMUP_MAX_BARS_BY_TF = {
+        "5m": 106,
+        "15m": 74,
+        "1h": 34,
+        "4h": 52,
+        "1D": 40,
+    }
+
     def __init__(
         self,
         registry: RegistryAdapter,
@@ -165,9 +173,9 @@ class DeltaActor(BaseAccumulatorActor):
     # Warmup from klines parquet
     # ------------------------------------------------------------------
 
-    def _seed_all(self) -> None:
+    def _seed_all(self, replay_start_ms: int | None = None) -> None:
         """Seed DeltaCalculator from klines parquet for all TFs."""
-        df = self._load_klines_df()
+        df = self._load_klines_df(replay_start_ms)
         if df is None:
             for tf in self._tfs:
                 self._is_warmed_up[tf] = True

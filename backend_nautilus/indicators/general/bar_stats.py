@@ -134,6 +134,11 @@ class BarStatsCalculator:
         self._c_avg_oi_change: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
         self._c_vol_std: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
         self._c_delta_std: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_avg_vol_rounded: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        self._c_avg_delta_rounded: dict[str, float] = {tf: 0.0 for tf in TIMEFRAMES}
+        self._c_avg_oi_change_rounded: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_vol_std_rounded: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
+        self._c_delta_std_rounded: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
         self._c_last_bar: dict[str, dict] = {tf: {} for tf in TIMEFRAMES}
         self._c_has_min_entries: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
 
@@ -170,6 +175,11 @@ class BarStatsCalculator:
         self._c_avg_oi_change[tf] = avg_oi_change
         self._c_vol_std[tf] = vol_std
         self._c_delta_std[tf] = delta_std
+        self._c_avg_vol_rounded[tf] = round(avg_vol, 4)
+        self._c_avg_delta_rounded[tf] = round(avg_delta, 4)
+        self._c_avg_oi_change_rounded[tf] = round(avg_oi_change, 4) if avg_oi_change is not None else None
+        self._c_vol_std_rounded[tf] = round(vol_std, 4) if vol_std is not None else None
+        self._c_delta_std_rounded[tf] = round(delta_std, 4) if delta_std is not None else None
         self._c_last_bar[tf] = hist[-1] if hist else {}
         self._c_has_min_entries[tf] = has_min
         self._cache_dirty[tf] = False
@@ -246,11 +256,11 @@ class BarStatsCalculator:
             result[tf] = {
                 f"bar_stats_{tf}_current":       acc.to_dict(),
                 f"bar_stats_{tf}_last":          self._c_last_bar[tf],
-                f"bar_stats_{tf}_avg_volume":    round(avg_vol, 4),
-                f"bar_stats_{tf}_avg_delta":     round(avg_delta, 4),
-                f"bar_stats_{tf}_avg_oi_change": round(avg_oi_change, 4) if avg_oi_change is not None else None,
-                f"bar_stats_{tf}_volume_stddev": round(vol_std, 4) if vol_std is not None else None,
-                f"bar_stats_{tf}_delta_stddev":  round(delta_std, 4) if delta_std is not None else None,
+                f"bar_stats_{tf}_avg_volume":    self._c_avg_vol_rounded[tf],
+                f"bar_stats_{tf}_avg_delta":     self._c_avg_delta_rounded[tf],
+                f"bar_stats_{tf}_avg_oi_change": self._c_avg_oi_change_rounded[tf],
+                f"bar_stats_{tf}_volume_stddev": self._c_vol_std_rounded[tf],
+                f"bar_stats_{tf}_delta_stddev":  self._c_delta_std_rounded[tf],
                 f"bar_stats_{tf}_vol_vs_avg_pct":   vol_vs_avg_pct,
                 f"bar_stats_{tf}_delta_vs_avg_pct": delta_vs_avg_pct,
             }

@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: rtb-nautilus-fidelity-gates
+        name: RTB Nautilus fidelity gates
+        entry: python scripts/run_fidelity_gates.py
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

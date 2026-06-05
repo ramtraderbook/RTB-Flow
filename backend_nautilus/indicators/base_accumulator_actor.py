@@ -71,7 +71,15 @@ class BaseAccumulatorActor(Actor):
         - Call super().__init__(registry, data_dir, strict_warmup) first.
         - Implement _seed_all() for warmup.
         - Call publish_data(snapshot) on every bar close.
+
+    Warmup bounds:
+        Subclasses that know their maximum historical bar needs SHOULD override
+        WARMUP_MAX_BARS_BY_TF.  Actors that need unbounded history (e.g. CVD
+        for absolute-value comparisons) leave it as None and receive the full
+        1m klines DataFrame.
     """
+
+    WARMUP_MAX_BARS_BY_TF: dict[str, int] | None = None
 
     def __init__(
         self,
@@ -128,23 +136,36 @@ class BaseAccumulatorActor(Actor):
     # Warmup helpers
     # ------------------------------------------------------------------
 
-    def _load_klines_df(self) -> pd.DataFrame | None:
-        """Load and sort all 1m klines parquet files from data_dir."""
-        klines_dir = self._data_dir / "btcusdt" / "klines_1m"
-        files = sorted(klines_dir.glob("*.parquet")) if klines_dir.exists() else []
-        if not files:
-            logger.warning(
-                "%s warmup: no klines_1m parquet files in %s. Starting cold.",
-                self.__class__.__name__, klines_dir,
+    def max_bars_by_tf(self) -> dict[str, int] | None:
+        """Return this actor's bounded warmup needs, or None for full history."""
+        return self.WARMUP_MAX_BARS_BY_TF
+
+    def _load_klines_bounded(
+        self, replay_start_ms: int | None = None,
+    ) -> pd.DataFrame | None:
+        """Load 1m klines via shared cache, bounded if this actor declares needs.
+
+        When replay_start_ms is known (engine_runner path), respects
+        WARMUP_MAX_BARS_BY_TF for file filtering.  When unknown (Nautilus-native
+        on_start path), falls back to full-history load.
+        """
+        from backend_nautilus.data.klines import load_klines_1m_df
+
+        if replay_start_ms is None:
+            return load_klines_1m_df(
+                self._data_dir, 9_999_999_999_999, force_full=True,
             )
-            return None
-        try:
-            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-            df = df.sort_values("open_time").reset_index(drop=True)
-            return df
-        except Exception as exc:
-            logger.warning("%s warmup: failed loading klines: %s", self.__class__.__name__, exc)
-            return None
+        return load_klines_1m_df(
+            self._data_dir,
+            replay_start_ms,
+            max_bars_by_tf=self.max_bars_by_tf(),
+        )
+
+    def _load_klines_df(
+        self, replay_start_ms: int | None = None,
+    ) -> pd.DataFrame | None:
+        """Load all 1m klines via shared cache (delegates to bounded helper)."""
+        return self._load_klines_bounded(replay_start_ms)
 
     def _resample_klines(
         self,
@@ -179,18 +200,18 @@ class BaseAccumulatorActor(Actor):
         grouped = df.groupby("tf_open_time", sort=True).agg(**agg_dict)
 
         rows = []
-        for _, row in grouped.iterrows():
-            d: dict[str, Any] = {"open_time": float(row["open_time"])}
+        for row in grouped.itertuples():
+            d: dict[str, Any] = {"open_time": float(row.open_time)}
             for col in (sum_cols or []):
                 if col in grouped.columns:
-                    d[col] = float(row[col])
+                    d[col] = float(getattr(row, col))
             for col in (last_cols or []):
                 if col in grouped.columns:
-                    d[col] = row[col]
+                    d[col] = getattr(row, col)
             rows.append(d)
         return rows
 
-    def _seed_all(self) -> None:
+    def _seed_all(self, replay_start_ms: int | None = None) -> None:
         """Template method: subclasses implement warmup logic."""
         for tf in self._tfs:
             self._is_warmed_up[tf] = True

@@ -563,30 +563,32 @@ def test_backtest_config_accepts_explicit_execution_mode():
 _EXEC_FAIL_MSG = "not implemented"
 
 
-def test_cli_execution_mode_nautilus_trade_fill_fails():
-    """--execution-mode nautilus_trade_fill must fail without explicit experimental opt-in."""
+def test_cli_execution_mode_nautilus_trade_fill_warns_and_runs(tmp_path):
+    """--execution-mode nautilus_trade_fill runs with explicit warning, no silent compat fallback."""
     if not AGG_TRADES.exists():
         pytest.skip(f"aggTrades not found: {AGG_TRADES}")
 
+    out = str(tmp_path / "native_warning_test")
     result = subprocess.run(
         [PYTHON, str(CLI_SCRIPT),
          "--strategy", DIAG_STRATEGY,
          "--from",     TEST_DAY,
          "--to",       TEST_DAY,
-         "--execution-mode", "nautilus_trade_fill"],
-        capture_output=True, text=True, timeout=30,
+         "--max-ticks", "10000",
+         "--execution-mode", "nautilus_trade_fill",
+         "--output", out],
+        capture_output=True, text=True, timeout=300,
+        cwd=str(NAUTILUS_ROOT),
     )
-    assert result.returncode != 0, (
-        f"nautilus_trade_fill must exit non-zero, got {result.returncode}\n"
-        f"stdout: {result.stdout[:500]}"
-    )
+    assert result.returncode == 0, result.stderr[-1000:]
     combined = (result.stdout + result.stderr).lower()
-    assert "experimental" in combined, (
-        f"Error must mention experimental opt-in. Got:\n"
-        f"stdout: {result.stdout[:500]}\nstderr: {result.stderr[:500]}"
-    )
+    assert "warning" in combined
     assert "nautilus_trade_fill" in combined
-    assert "allow-native-experimental" in combined
+    assert "force-native" in combined
+    with open(os.path.join(out, "metrics.json"), encoding="utf-8") as f:
+        metrics = json.load(f)
+    assert metrics["execution_mode"] == "nautilus_trade_fill"
+    assert metrics["_source"] == "event_ledger"
 
 
 def test_cli_execution_mode_nautilus_l2_fill_fails():
@@ -679,38 +681,41 @@ def test_cli_execution_mode_compat_runs_normally(tmp_path):
     assert "compat_fixed_slippage" in content
 
 
-def test_cli_execution_mode_does_not_silently_fallback():
-    """nautilus_trade_fill must NOT run compat silently claiming native."""
+def test_cli_execution_mode_does_not_silently_fallback(tmp_path):
+    """nautilus_trade_fill must run native and expose event-ledger metadata."""
     if not AGG_TRADES.exists():
         pytest.skip(f"aggTrades not found: {AGG_TRADES}")
 
+    out = str(tmp_path / "native_no_fallback_test")
     result = subprocess.run(
         [PYTHON, str(CLI_SCRIPT),
          "--strategy", DIAG_STRATEGY,
          "--from",     TEST_DAY,
          "--to",       TEST_DAY,
-         "--execution-mode", "nautilus_trade_fill"],
-        capture_output=True, text=True, timeout=30,
+         "--max-ticks", "10000",
+         "--execution-mode", "nautilus_trade_fill",
+         "--force-native",
+         "--output", out],
+        capture_output=True, text=True, timeout=300,
+        cwd=str(NAUTILUS_ROOT),
     )
-    # Must not succeed
-    assert result.returncode != 0
-    # Must not contain any indication of a completed backtest
-    combined = (result.stdout + result.stderr).lower()
-    assert "final capital" not in combined
-    assert "win rate" not in combined
-    assert "trades:" not in combined
-    assert "experimental" in combined
-    assert "allow-native-experimental" in combined
+    assert result.returncode == 0, result.stderr[-1000:]
+    with open(os.path.join(out, "metrics.json"), encoding="utf-8") as f:
+        metrics = json.load(f)
+    assert metrics["execution_mode"] == "nautilus_trade_fill"
+    assert metrics["_source"] == "event_ledger"
+    assert metrics["native_fills_count"] > 0
 
 
-def test_cli_help_shows_allow_native_experimental():
-    """--help must document explicit native experimental opt-in."""
+def test_cli_help_shows_native_warning_flags():
+    """--help must document native warning/compat flags."""
     result = subprocess.run(
         [PYTHON, str(CLI_SCRIPT), "--help"],
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0
     assert "--allow-native-experimental" in result.stdout
+    assert "--force-native" in result.stdout
 
 
 def test_cli_help_shows_max_ticks():
@@ -721,6 +726,62 @@ def test_cli_help_shows_max_ticks():
     )
     assert result.returncode == 0
     assert "--max-ticks" in result.stdout
+
+
+# ── Native fidelity gate metadata ────────────────────────────────────────────
+
+
+def test_execution_metadata_untested_gates_warning_allow(tmp_path):
+    """Missing gate summary means native is warning+allow with untested metadata."""
+    from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
+
+    status = get_gate_status(tmp_path / "missing_summary.json")
+    assert status["gate_status"] == "untested"
+    assert "wall_clock" in status["untested_gates"]
+    metadata = _native_reconciliation_metadata(status)
+    assert metadata == {
+        "gate_status": "untested",
+        "failed_gates": [],
+        "untested_gates": ["wall_clock", "determinism", "signal_parity"],
+    }
+
+
+def test_execution_metadata_failed_gates_hard_reject(tmp_path):
+    """Failed gate summary is represented as hard-reject metadata."""
+    from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
+
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text(json.dumps({
+        "gate_status": "failed",
+        "failed_gates": ["signal_parity"],
+        "untested_gates": [],
+    }), encoding="utf-8")
+
+    status = get_gate_status(summary)
+    assert status["gate_status"] == "failed"
+    assert status["failed_gates"] == ["signal_parity"]
+    assert _native_reconciliation_metadata(status)["failed_gates"] == ["signal_parity"]
+
+
+def test_execution_metadata_passed_gates_no_warning(tmp_path):
+    """Passed gate summary is promotion-ready metadata."""
+    from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
+
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text(json.dumps({
+        "gate_status": "passed",
+        "failed_gates": [],
+        "untested_gates": [],
+    }), encoding="utf-8")
+
+    status = get_gate_status(summary)
+    assert status["gate_status"] == "passed"
+    assert status["failed_gates"] == []
+    assert _native_reconciliation_metadata(status) == {
+        "gate_status": "passed",
+        "failed_gates": [],
+        "untested_gates": [],
+    }
 
 
 # ── Internal strategy guard tests (second safety layer) ──────────────────────

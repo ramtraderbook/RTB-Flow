@@ -21,8 +21,6 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import pandas as pd
-
 from nautilus_trader.core.data import Data as NautilusData
 from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick, DataType, CustomData
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
@@ -267,32 +265,24 @@ class CVDActor(BaseAccumulatorActor):
     # Warmup from Binance klines parquet
     # ------------------------------------------------------------------
 
-    def _seed_all_from_parquet(self) -> None:
+    def _seed_all_from_parquet(
+        self, replay_start_ms: int | None = None,
+    ) -> None:
         """Seed CVDCalculator from klines parquet for all TFs.
 
-        Klines parquet columns: open_time, open, high, low, close, volume,
-        close_time, quote_volume, trades, taker_buy_volume, taker_buy_quote_volume.
+        Uses the shared bounded loader via BaseAccumulatorActor helpers.
+        CVD intentionally does NOT declare WARMUP_MAX_BARS_BY_TF — absolute
+        CVD values require full history for correct cvd_direction comparisons.
 
         Graceful on missing file: log WARNING, zero-init, mark warmed_up=True.
         """
-        klines_dir = self._data_dir / "btcusdt" / "klines_1m"
-        files = sorted(klines_dir.glob("*.parquet")) if klines_dir.exists() else []
-
-        if not files:
+        df = self._load_klines_bounded(replay_start_ms)
+        if df is None:
             logger.warning(
                 "CVD warmup: no klines_1m parquet files found in %s. "
-                "Starting with zero CVD (graceful).", klines_dir
+                "Starting with zero CVD (graceful).",
+                self._data_dir / "btcusdt" / "klines_1m",
             )
-            for tf in TIMEFRAMES:
-                self._is_warmed_up[tf] = True
-            return
-
-        # Load all klines into one DataFrame
-        try:
-            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-            df = df.sort_values("open_time").reset_index(drop=True)
-        except Exception as exc:
-            logger.warning("CVD warmup: failed to load klines parquet: %s. Zero-init.", exc)
             for tf in TIMEFRAMES:
                 self._is_warmed_up[tf] = True
             return
@@ -302,33 +292,26 @@ class CVDActor(BaseAccumulatorActor):
             self._is_warmed_up[tf] = True
 
     def _seed_tf_from_df(self, tf: str, df: pd.DataFrame) -> None:
-        """Resample 1m klines to target TF and seed CVD.
+        """Resample 1m klines to target TF via base helper and seed CVD.
 
         The klines parquet uses 'taker_buy_volume' (base asset).
         Master uses 'taker_buy_base_vol' internally — same concept.
+        Column names are mapped to the format CVDCalculator.seed_from_klines expects.
         """
-        tf_seconds = TIMEFRAMES[tf]
-
-        # Group 1m bars into TF bars by aligning open_time to TF boundary
-        df = df.copy()
-        df["tf_open_time"] = (df["open_time"] // (tf_seconds * 1000)) * (tf_seconds * 1000)
-
-        grouped = df.groupby("tf_open_time", sort=True).agg(
-            volume=("volume", "sum"),
-            taker_buy_volume=("taker_buy_volume", "sum"),
-            close=("close", "last"),
-            open_time=("open_time", "first"),
+        rows = self._resample_klines(
+            df, tf,
+            sum_cols=["volume", "taker_buy_volume"],
+            last_cols=["close"],
         )
-
-        # Build klines list in the format CVDCalculator.seed_from_klines expects
-        klines = []
-        for _, row in grouped.iterrows():
-            klines.append({
-                "taker_buy_base_vol": float(row["taker_buy_volume"]),
-                "volume": float(row["volume"]),
-                "close": float(row["close"]),
-                "timestamp": float(row["open_time"]),
-            })
+        klines = [
+            {
+                "taker_buy_base_vol": r.get("taker_buy_volume", 0.0),
+                "volume": r.get("volume", 0.0),
+                "close": r.get("close", 0.0),
+                "timestamp": r.get("open_time", 0.0),
+            }
+            for r in rows
+        ]
 
         if not klines:
             logger.warning("CVD warmup: no klines for TF=%s after resampling.", tf)
@@ -337,5 +320,5 @@ class CVDActor(BaseAccumulatorActor):
         self._cvd_calc.seed_from_klines(tf, klines)
         logger.info(
             "CVD warmup TF=%s: seeded %d bars, cvd=%.4f",
-            tf, len(klines), self._cvd_calc._cvd[tf]
+            tf, len(klines), self._cvd_calc._cvd[tf],
         )

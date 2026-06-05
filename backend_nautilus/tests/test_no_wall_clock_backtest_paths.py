@@ -1,10 +1,32 @@
 from __future__ import annotations
 
 import ast
+import datetime as _dt
+import sys
+import time
 from pathlib import Path
 
+import pandas as pd
+import pytest
+from nautilus_trader.model.identifiers import InstrumentId
 
-PROJECT_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.engine_runner import (
+    build_registry_and_actors,
+    build_strategy,
+    run_replay_loop,
+)
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
+DAY = "2026-03-10"
+REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
+DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
+REPLAY_START_MS = 1_773_100_800_000
+INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 BACKTEST_PATHS = (
     PROJECT_ROOT / "backend_nautilus" / "signals",
     PROJECT_ROOT / "backend_nautilus" / "indicators",
@@ -29,6 +51,38 @@ ALLOWLIST: dict[str, str] = {
 }
 
 
+class ASTBannedCallsScanner:
+    """Find forbidden wall-clock calls in configured backtest decision paths."""
+
+    banned = {"time.time", "time.monotonic", "datetime.now", "_time.time", "_time.monotonic"}
+
+    def __init__(self, paths: tuple[Path, ...], allowlist: dict[str, str]) -> None:
+        self.paths = paths
+        self.allowlist = allowlist
+
+    def iter_files(self) -> list[Path]:
+        files: list[Path] = []
+        for base in self.paths:
+            files.extend(base.rglob("*.py"))
+        return files
+
+    def scan(self) -> list[str]:
+        violations: list[str] = []
+        for file in self.iter_files():
+            rel = file.relative_to(PROJECT_ROOT).as_posix()
+            tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                call = _call_name(node)
+                if call not in self.banned:
+                    continue
+                if rel in self.allowlist:
+                    continue
+                violations.append(f"{rel}:{getattr(node, 'lineno', '?')} -> {call}()")
+        return violations
+
+
 def _call_name(node: ast.Call) -> str | None:
     func = node.func
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
@@ -37,24 +91,95 @@ def _call_name(node: ast.Call) -> str | None:
 
 
 def test_no_wall_clock_calls_in_backtest_decision_paths_with_allowlist():
-    banned = {"time.time", "time.monotonic", "datetime.now", "_time.time", "_time.monotonic"}
-    violations: list[str] = []
-
-    for base in BACKTEST_PATHS:
-        for file in base.rglob("*.py"):
-            rel = file.relative_to(PROJECT_ROOT).as_posix()
-            tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                call = _call_name(node)
-                if call not in banned:
-                    continue
-                if rel in ALLOWLIST:
-                    continue
-                violations.append(f"{rel}:{getattr(node, 'lineno', '?')} -> {call}()")
+    violations = ASTBannedCallsScanner(BACKTEST_PATHS, ALLOWLIST).scan()
 
     assert not violations, (
         "Wall-clock calls found in non-allowlisted backtest paths:\n"
         + "\n".join(sorted(violations))
     )
+
+
+def test_ast_scan_covers_signal_paths():
+    """Unified scanner must include signal decision paths, not only indicators."""
+    scanned = {
+        file.relative_to(PROJECT_ROOT).as_posix()
+        for file in ASTBannedCallsScanner(BACKTEST_PATHS, ALLOWLIST).iter_files()
+    }
+
+    expected = {
+        "backend_nautilus/signals/yaml_signal_strategy.py",
+        "backend_nautilus/signals/market_mode.py",
+        "backend_nautilus/signals/context_evaluator.py",
+        "backend_nautilus/signals/trigger_evaluator.py",
+    }
+    assert expected.issubset(scanned)
+    assert "backend_nautilus/signals/market_mode.py" in ALLOWLIST
+
+
+class TimeLeakError(AssertionError):
+    """Raised when a replay decision path touches wall-clock time."""
+
+
+def _raise_time_leak(*_args, **_kwargs):
+    raise TimeLeakError("wall-clock access in bounded Nautilus replay")
+
+
+class _NoNowDateTime(_dt.datetime):
+    @classmethod
+    def now(cls, *_args, **_kwargs):
+        raise TimeLeakError("datetime.now() access in bounded Nautilus replay")
+
+
+def _patch_loaded_datetime_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch backend modules that imported `datetime` as the datetime class.
+
+    Static AST scanning remains the authoritative cross-tree detector. This
+    runtime patch catches loaded modules that would still route through a
+    module-level `datetime.now()` during the bounded replay.
+    """
+    for module_name, module in list(sys.modules.items()):
+        if not module_name.startswith("backend_nautilus."):
+            continue
+        if getattr(module, "datetime", None) is _dt.datetime:
+            monkeypatch.setattr(module, "datetime", _NoNowDateTime, raising=False)
+
+
+@pytest.mark.slow
+def test_wall_clock_monkeypatch_bounded_replay(monkeypatch):
+    """Bounded replay must use sim-time even when wall-clock APIs raise."""
+    registry, actors_with_bar, actors_tick = build_registry_and_actors(
+        data_dir=DATA_DIR,
+        replay_start_ms=REPLAY_START_MS,
+        instrument_id=INSTRUMENT_ID,
+        trader_id="NO-WALL-CLOCK-RUNTIME",
+        verbose=False,
+    )
+    config = BacktestConfig(
+        strategy_file=str(STRATEGIES_DIR),
+        strategy_name="05152026_diagnostic_vwap_tap_fidelity",
+        execution_mode="compat_fixed_slippage",
+    )
+    build_strategy(
+        registry=registry,
+        instrument_id=INSTRUMENT_ID,
+        strategies_dir=str(STRATEGIES_DIR),
+        backtest_config=config,
+        actors_with_bar=actors_with_bar,
+        actors_tick=actors_tick,
+    )
+    df = pd.read_parquet(AGG_TRADES).head(50_000)
+
+    monkeypatch.setattr(time, "time", _raise_time_leak)
+    monkeypatch.setattr(time, "monotonic", _raise_time_leak)
+    _patch_loaded_datetime_now(monkeypatch)
+
+    result = run_replay_loop(
+        df_trades=df,
+        actors_with_bar=actors_with_bar,
+        actors_tick=actors_tick,
+        instrument_id=INSTRUMENT_ID,
+        strategy=actors_tick[-1],
+        verbose=False,
+    )
+
+    assert result.final_capital is not None
