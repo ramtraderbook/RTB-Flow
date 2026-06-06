@@ -178,8 +178,8 @@ RTB-Flow-v1.0/
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
-| **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; ejecución Nautilus-native pendiente** | **⏳** |
-| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper/fills Nautilus-native pendiente** | **⏳** |
+| **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` funcional (--force-native); compat default; gates CI-ready** | **⏳ (migración parcial)** |
+| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper usa TradeSimulator; exec client pendiente** | **⏳** |
 | Paso 6 | Sensibilidad y Robustez | ⏳ |
 | Paso 7 | Crear y probar estrategias | ⏳ |
 | Paso 8 | Motor de Ejecución (trading real) | ⏳ |

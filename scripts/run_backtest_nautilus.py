@@ -42,6 +42,11 @@ PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 # is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
 FIDELITY_GATES_SUMMARY = os.path.join(PROJECT_ROOT, "fidelity_gates_summary.json")
+EXPECTED_FIDELITY_GATES = ["wall_clock", "determinism", "signal_parity"]
+RESULT_VALIDATED = "VALIDATED"
+RESULT_SCREENING = "SCREENING"
+RESULT_EXPERIMENTAL = "EXPERIMENTAL"
+RESULT_BLOCKED = "BLOCKED"
 
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
@@ -202,18 +207,33 @@ NOTE: Must be run with .venv-nautilus Python:
     return parser.parse_args()
 
 
+def _gate_metadata_fields(data: dict) -> dict:
+    """Keep environment metadata from fidelity gate summaries for auditability."""
+    keys = (
+        "python_executable",
+        "python_version",
+        "nautilus_trader_available",
+        "nautilus_trader_version",
+        "generated_at_utc",
+        "cwd",
+        "command",
+        "returncode",
+    )
+    return {key: data[key] for key in keys if key in data}
+
+
 def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) -> dict:
     """Return native fidelity gate state from the gate summary file.
 
-    Missing or unreadable summaries are intentionally `untested`: native mode can
-    still run with explicit reconciliation metadata, but cannot claim promotion.
+    Missing, unreadable, legacy, or wrong-environment summaries are `untested`:
+    native mode can run with explicit metadata, but cannot claim promotion.
     """
     path = Path(summary_path)
     if not path.exists():
         return {
             "gate_status": "untested",
             "failed_gates": [],
-            "untested_gates": ["wall_clock", "determinism", "signal_parity"],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
         }
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -224,6 +244,25 @@ def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) ->
             "untested_gates": ["fidelity_gates_summary"],
             "error": str(exc),
         }
+
+    env_metadata = _gate_metadata_fields(data)
+    if "nautilus_trader_available" not in data:
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+            "warning": "summary_missing_environment_metadata",
+            **env_metadata,
+        }
+    if data.get("nautilus_trader_available") is not True:
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+            "warning": "summary_generated_without_nautilus_trader",
+            **env_metadata,
+        }
+
     failed = list(data.get("failed_gates") or [])
     untested = list(data.get("untested_gates") or [])
     status = str(data.get("gate_status") or data.get("status") or "untested").lower()
@@ -235,6 +274,7 @@ def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) ->
         "gate_status": status,
         "failed_gates": failed,
         "untested_gates": untested,
+        **env_metadata,
     }
 
 
@@ -245,6 +285,36 @@ def _native_reconciliation_metadata(gate_status: dict) -> dict:
         "failed_gates": gate_status.get("failed_gates", []),
         "untested_gates": gate_status.get("untested_gates", []),
     }
+
+
+def _classify_result(*, execution_mode: str, used_cache: bool, gate_status: dict) -> str:
+    """Classify how a backtest result may be used by humans and tools."""
+    if used_cache:
+        return RESULT_SCREENING
+    if execution_mode == "nautilus_trade_fill":
+        return RESULT_VALIDATED if gate_status.get("gate_status") == "passed" else RESULT_EXPERIMENTAL
+    if execution_mode == "compat_fixed_slippage":
+        return RESULT_VALIDATED
+    return RESULT_BLOCKED
+
+
+def _annotate_result_class(
+    metrics: dict,
+    *,
+    execution_mode: str,
+    used_cache: bool,
+    cache_source: str,
+    gate_status: dict,
+) -> None:
+    """Attach result classification and source metadata before writing outputs."""
+    metrics["result_class"] = _classify_result(
+        execution_mode=execution_mode,
+        used_cache=used_cache,
+        gate_status=gate_status,
+    )
+    metrics["gate_status"] = gate_status.get("gate_status")
+    metrics["gate_metadata"] = dict(gate_status)
+    metrics["cache_source"] = cache_source
 
 
 # ── Validation helpers ─────────────────────────────────────────────────────────
@@ -998,9 +1068,17 @@ def main() -> None:
         metrics["execution_mode"] = config.execution_mode
         metrics["cache_stats"] = {
             "cache_mode": "nautilus_native",
+            "cache_source": "nautilus_native",
             "elapsed_s": round(elapsed, 1),
             "fidelity": "nautilus_actors",
         }
+        _annotate_result_class(
+            metrics,
+            execution_mode=config.execution_mode,
+            used_cache=True,
+            cache_source="nautilus_native",
+            gate_status=native_gate_status,
+        )
 
         out_dir = _make_output_dir(args.output, args.strategy)
         _save_outputs(out_dir=out_dir, strategy_name=args.strategy,
@@ -1085,10 +1163,18 @@ def main() -> None:
         metrics["execution_mode"] = config.execution_mode
         metrics["cache_stats"] = {
             "cache_mode": "legacy_indicator_cache",
+            "cache_source": "legacy_indicator_bridge",
             "days_cached": len(cached_days),
             "days_total": len(days),
             "elapsed_s": round(elapsed, 1),
         }
+        _annotate_result_class(
+            metrics,
+            execution_mode=config.execution_mode,
+            used_cache=True,
+            cache_source="legacy_indicator_bridge",
+            gate_status=native_gate_status,
+        )
 
         # ── Output ──
         out_dir = _make_output_dir(args.output, args.strategy)
@@ -1425,6 +1511,13 @@ def main() -> None:
     metrics["validation_status"] = plan.validation_status
     if config.execution_mode == "nautilus_trade_fill":
         metrics["reconciliation"] = _native_reconciliation_metadata(native_gate_status)
+    _annotate_result_class(
+        metrics,
+        execution_mode=config.execution_mode,
+        used_cache=False,
+        cache_source="none",
+        gate_status=native_gate_status,
+    )
 
     # ── Output ────────────────────────────────────────────────────────────────
     out_dir = _make_output_dir(args.output, args.strategy)

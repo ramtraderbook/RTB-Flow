@@ -14,10 +14,13 @@ La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilu
 | Indicadores 3.0/3.1 como Actors | Portados, con tests de paridad por familias | Media-alta |
 | Módulo 3.3 técnico | Integrado vía `TechnicalIndicatorsActor` | Alta para sanity, falta uso amplio en YAMLs |
 | YAMLSignalStrategy | Evalúa señales dentro de Nautilus | Media |
-| Fills/PnL | Aún usa `TradeSimulator` | No es cutover final |
+| Fills/PnL — `compat_fixed_slippage` | Usa `TradeSimulator` (regression bridge) | Alta — determinístico, parity-tested |
+| Fills/PnL — `nautilus_trade_fill` (NATIVE) | Usa `SimulatedExchange` + Nautilus event ledger | Media — functional, smoke-tested; not yet default |
 | Actor minimal VAH | Optimización específica | Experimental, no default confiable |
 | Full actor plan VAH | Canónico por ahora | Más lento y produce resultados distintos al minimal |
 | Long backtests | Mejoraron en modo minimal, pero full plan sigue lento | Insuficiente para hunt masivo |
+| Fidelity gates | Determinism x3, wall-clock leak detector, env metadata | Alta — CI-ready |
+| Result classification | `VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED` en `metrics.json` | Alta |
 
 ## Qué NO se acepta como solución final
 
@@ -63,26 +66,28 @@ Crear un planner que lea la YAML y determine actores requeridos por:
 
 La regla: si el planner acelera, debe producir los mismos trades que el plan completo.
 
-### 3. Ejecución Nautilus-native
+### 3. Ejecución Nautilus-native ✅
 
-Agregar modos:
+Modos implementados:
 
-| Modo | Uso |
-|---|---|
-| `compat_fixed_slippage` | Comparar contra resultados actuales con `TradeSimulator`. |
-| `nautilus_trade_fill` | Órdenes Nautilus + trade tick matching. Primer modo real. |
-| `nautilus_l2_fill` | Órdenes Nautilus + L2/depth cuando haya cobertura. |
+| Modo | Uso | Estado |
+|---|---|---|
+| `compat_fixed_slippage` | Comparar contra resultados actuales con `TradeSimulator`. Default. | **DONE** |
+| `nautilus_trade_fill` | Órdenes Nautilus + `SimulatedExchange` events. Primer modo real. | **DONE** — `--force-native` |
+| `nautilus_l2_fill` | Órdenes Nautilus + L2/depth cuando haya cobertura. | **PENDING** (Phase 5) |
 
-### 4. Gates de fidelity
+### 4. Gates de fidelity ✅
 
 Antes de confiar en un backtest:
 
-- determinismo ×3;
-- no wall-clock leaks;
-- full actor plan vs dependency plan;
-- compat simulator vs resultados actuales;
-- Nautilus events sanity;
-- benchmark de performance.
+- ✅ determinismo ×3;
+- ✅ no wall-clock leaks;
+- ✅ gate summary con environment metadata (wrong-env → `untested`, no bloquea);
+- ✅ result classification contract (`VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED`);
+- ⏳ full actor plan vs dependency plan (planner parity pendiente);
+- ✅ compat simulator vs resultados actuales;
+- ✅ Nautilus events sanity;
+- ⏳ benchmark de performance.
 
 ### 5. Performance después de fidelity
 

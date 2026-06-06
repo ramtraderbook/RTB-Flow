@@ -726,6 +726,10 @@ async def get_run_result(run_id: str, response: Response) -> dict:
     actor_plan = metrics.get("actor_plan")
     cache_stats = metrics.get("cache_stats")
     execution_mode = metrics.get("execution_mode", run.execution_mode)
+    result_class = metrics.get("result_class")
+    gate_status = metrics.get("gate_status")
+    gate_metadata = metrics.get("gate_metadata")
+    cache_source = metrics.get("cache_source")
     _set_native_parity_headers(response, execution_mode)
 
     out = {
@@ -735,6 +739,10 @@ async def get_run_result(run_id: str, response: Response) -> dict:
         "date_to": run.date_to,
         "execution_mode": execution_mode,
         "validation_status": metrics.get("validation_status"),
+        "result_class": result_class,
+        "gate_status": gate_status,
+        "gate_metadata": gate_metadata,
+        "cache_source": cache_source,
         "actor_plan": actor_plan,
         "cache_stats": cache_stats,
         **result,

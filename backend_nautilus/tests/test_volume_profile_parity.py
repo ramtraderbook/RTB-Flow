@@ -25,7 +25,7 @@ from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 
-from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
+from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator, _KlineVPCalculator
 from backend_nautilus.indicators.general.volume_profile_actor import (
     VolumeProfileActor,
     VP_PUBLISH_THROTTLE_MS,
@@ -522,3 +522,46 @@ def test_perf() -> None:
         f"VolumeProfileCalculator regression: {elapsed:.2f}s > 20.0s for {n} trades. "
         f"Expected ~12-13s. VP is inherently heavier than scalar indicators (documented)."
     )
+
+
+# ---------------------------------------------------------------------------
+# C.def — Defensive non-scalar OHLC guard (regression test for verify-run error)
+# ---------------------------------------------------------------------------
+
+def test_seed_from_klines_rejects_non_scalar_ohlc() -> None:
+    """Defensive guard: tuple/list OHLC contamination must raise fast, not silently compute.
+
+    The root cause of the volume_profile.py:166 TypeError observed during the
+    2026-06-05 verify run was likely transient data contamination where a kline
+    dict contained tuple-typed OHLC values instead of floats.  The arithmetic
+    path (h + l + c) / 3 in _typical_price() then produced:
+        TypeError: can only concatenate tuple (not "float") to tuple
+
+    This test ensures any future regression is caught with a clear exception
+    rather than a cryptic tuple+float TypeError.
+    """
+    calc = _KlineVPCalculator(
+        timeframe="1M",
+        kline_source="kline_1h",
+        max_klines=720,
+    )
+
+    bad_klines = [
+        {
+            "high": (84_000.0,),
+            "low": 80_000.0,
+            "close": 82_000.0,
+            "volume": 100.0,
+            "timestamp": REAL_DAY_MS,
+        },
+        {
+            "high": [84_100.0],
+            "low": 80_100.0,
+            "close": 82_100.0,
+            "volume": 100.0,
+            "timestamp": REAL_DAY_MS + 3_600_000,
+        },
+    ]
+
+    with pytest.raises((TypeError, ValueError)):
+        calc.update_from_klines_1h(bad_klines)

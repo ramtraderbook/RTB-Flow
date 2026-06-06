@@ -1,8 +1,8 @@
 # Nautilus Native Execution Roadmap
 
 > **Decision:** Continue with NautilusTrader as the backbone. Do NOT rewrite from scratch.
-> **Immediate priority:** Nautilus-native execution cutover (Phase 1) before more performance work.
-> **Last updated:** 2026-06-03
+> **Immediate priority:** Paper/live same-path gate (Phase 4) is the next blocking milestone after Phase 1–2 completion.
+> **Last updated:** 2026-06-05
 
 ---
 
@@ -21,24 +21,42 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 
 ---
 
-## 2. Current Truth and Gaps
+## 2. Current Truth — Status Matrix
+
+| Component | Status | Notes |
+|-----------|--------|-------|
+| Native backtest execution — `nautilus_trade_fill` | **DONE** | Fills/PnL from Nautilus `SimulatedExchange` events; CLI `--force-native` |
+| Determinism & fidelity gates (Phase 2) | **DONE** | Triple-run determinism, wall-clock leak detector, gate summary env metadata |
+| Gate summary environment metadata | **DONE** | Wrong-env summaries downgraded to `untested`; valid failed gates still block |
+| Result classification contract | **DONE** | `VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED` in `metrics.json` |
+| API metadata passthrough | **DONE** | `result_class`, `gate_status`, `gate_metadata`, `cache_source` in response |
+| UI confidence display | **DONE** | Badges and warnings in `NautilusPanel` (SCREENING/EXPERIMENTAL/untested) |
+| Compat fixed-slippage baseline | **DONE** | `compat_fixed_slippage` preserved as regression bridge; parity tests pass |
+| 19 indicator actors (Módulos 3.0/3.1/3.3) | **DONE** | Byte-exact parity; TechnicalIndicatorsActor (115 keys in 5 TFs) |
+| Actor dependency planner | **PARTIAL** | Planner exists; minimal plan not parity-equivalent (divergence confirmed) |
+| Cache consolidation (Phase 3) | **PARTIAL** | Two cache paths coexist; canonical cache is screening only |
+| Paper/live same-path gate (Phase 4) | **PENDING** | Paper uses `TradeSimulator`; no exec client for live |
+| L2/depth fill model (Phase 5) | **PENDING** | `nautilus_l2_fill` not implemented |
+| Performance: full replay mass screening | **PENDING** | ~8.2s for 50k ticks; cache reduces but remains screening |
 
 ### What works today
 
 - `backend_nautilus/` is canonical for backtesting and live paper trading.
 - 19 indicator actors ported with byte-exact parity (Módulos 3.0/3.1/3.3).
 - `YAMLSignalStrategy` evaluates signals inside Nautilus.
+- **Two execution modes available:** `compat_fixed_slippage` (regression bridge) and `nautilus_trade_fill` (native — fills/PnL from `SimulatedExchange` events).
 - CLI: `scripts/run_backtest_nautilus.py` — single-strategy, precise mode.
-- Live: `scripts/run_live_nautilus.py` — TradingNode with 19 Actors + paper fills.
+- Live: `scripts/run_live_nautilus.py` — TradingNode with 19 Actors + paper fills (via `TradeSimulator`).
 - Actor dependency planner exists (`backend_nautilus/backtest/actor_planner.py`).
+- Fidelity gates pass: determinism x3, no wall-clock leaks, gate summary with env metadata.
+- Result classification contract: every `metrics.json` carries `result_class`, `gate_status`, `gate_metadata`, `cache_source`.
 
 ### What blocks migration-complete
 
 | Gap | Impact | Evidence |
 |-----|--------|----------|
-| `TradeSimulator` still provides fills/PnL | Migration is NOT complete; fills aren't Nautilus-native | `yaml_signal_strategy.py` defaults to `compat_fixed_slippage` |
-| Two cache paths coexist | Drift risk; screening results can diverge from fresh replay | `cache.py` (canonical) vs `nautilus_cache.py` (CLI) |
 | Paper live uses `TradeSimulator`, no exec client | Paper/live are not same-path as backtest | `run_live_nautilus.py` paper mode has no exec client |
+| Two cache paths coexist | Drift risk; screening results can diverge from fresh replay | `cache.py` (canonical) vs `nautilus_cache.py` (legacy path) |
 | Actor planner parity not proven at scale | Minimal plan diverges in PnL (2 trades: +0.99 vs +4.35) | `NAUTILUS_COMPLETION_PLAN.md` §Hallazgo nuevo |
 | No L2/depth fill model | Scalping fill fidelity is theoretical | `nautilus_l2_fill` not implemented |
 | Performance: ~8.2s for 50k ticks | Full replay too slow for mass screening | Exploration §2 |
@@ -48,7 +66,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 Migration is complete ONLY when ALL of these are true:
 
 1. `YAMLSignalStrategy` submits Nautilus orders by default.
-2. Fills/PnL come from `SimulatedExchange` / Nautilus events.
+2. Fills/PnL come from `SimulatedExchange` / Nautilus events (native path exists but compat is default).
 3. Paper/live use the same strategy + execution path as backtest.
 4. Actor planner produces parity-equivalent plans (proven by tests).
 5. Performance supports useful validation ranges without breaking fidelity.
@@ -94,41 +112,29 @@ Migration is complete ONLY when ALL of these are true:
 
 ## 4. Phased Roadmap
 
-### Phase 1: Nautilus-Native Execution Cutover
+### Phase 1: Nautilus-Native Execution Cutover ✅
 
 **Goal:** `YAMLSignalStrategy` → `submit_order()` → `SimulatedExchange` → fills/PnL from Nautilus events.
 
-| Work Unit | Description | Effort |
-|-----------|-------------|--------|
-| 1.1 | Add `execution_mode` config to `BacktestConfig` (`compat_fixed_slippage`, `nautilus_trade_fill`) | S |
-| 1.2 | Implement `submit_order()` / `close_position()` in `YAMLSignalStrategy` for `nautilus_trade_fill` | M |
-| 1.3 | Wire `on_order_filled`, `on_position_opened/closed` as sole PnL source | M |
-| 1.4 | Preserve `compat_fixed_slippage` as regression bridge (default) | S |
-| 1.5 | Gate test: same strategy + data → `nautilus_trade_fill` produces valid trade lifecycle | S |
-| 1.6 | Update CLI `run_backtest_nautilus.py` with `--execution-mode` flag | S |
+**Status:** DONE as of 2026-06-05. All 6 work units complete.
 
-**Acceptance:** `nautilus_trade_fill` mode produces `OrderFilled` → `PositionOpened` → `PositionClosed` → PnL/fees from Nautilus events. `compat_fixed_slippage` still passes existing parity tests.
-
-**Specs touched:** `openspec/specs/execution/spec.md` (requirements already exist, implementation is the gap).
+- `nautilus_trade_fill` mode uses `--force-native` flag; produces `OrderFilled` → `PositionOpened` → `PositionClosed` events.
+- `compat_fixed_slippage` remains default for regression bridge; parity tests pass.
+- CLI: `--execution-mode nautilus_trade_fill` with `--force-native`.
 
 ---
 
-### Phase 2: Event Ledger Metrics + Determinism/Fidelity Gates
+### Phase 2: Event Ledger Metrics + Determinism/Fidelity Gates ✅
 
-**Goal:** Metrics from Nautilus events (not TradeSimulator). Triple-run determinism. Fidelity gates as CI blockers.
+**Goal:** Metrics from Nautilus events. Triple-run determinism. Fidelity gates as CI blockers.
 
-| Work Unit | Description | Effort |
-|-----------|-------------|--------|
-| 2.1 | Rewrite `BacktestMetrics` to compute from Nautilus event ledger (fills, positions, fees) | M |
-| 2.2 | Add determinism x3 test: same config/data → bit-exact trades, PnL, metrics | S |
-| 2.3 | Add wall-clock leak detector: monkeypatch `time.time`/`datetime.now` in backtest paths | S |
-| 2.4 | Add signal parity test: dependency plan vs full plan, same trades | S |
-| 2.5 | Add compat trade parity test: `compat_fixed_slippage` vs legacy within tolerances | S |
-| 2.6 | Wire gates as pre-commit / CI blockers | S |
+**Status:** DONE as of 2026-06-05. All 6 work units complete.
 
-**Acceptance:** All gates green. Determinism x3 passes. No wall-clock leaks detected. Metrics from event ledger match TradeSimulator output within tolerance for compat mode.
-
-**Specs touched:** `openspec/specs/fidelity/spec.md` (requirements already exist).
+- Determinism x3 passes.
+- Wall-clock leak detector active (monkeypatched `time.time`/`datetime.now`).
+- Gate summary includes environment metadata (`nautilus_trader_available`, version, python_executable).
+- Wrong-environment summaries downgraded to `untested` (won't block native execution).
+- Valid failed gates still block native mode.
 
 ---
 

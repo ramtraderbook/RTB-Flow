@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -57,6 +59,32 @@ def _has_pytest_skips(output: str) -> bool:
     return bool(re.search(r"\b\d+\s+skipped\b", output, flags=re.IGNORECASE))
 
 
+def _environment_metadata() -> dict:
+    """Return reporting metadata for the Python environment running gates."""
+    metadata = {
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "nautilus_trader_available": False,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "cwd": str(PROJECT_ROOT),
+    }
+    try:
+        import nautilus_trader  # type: ignore
+    except Exception:
+        return metadata
+
+    metadata["nautilus_trader_available"] = True
+    version = getattr(nautilus_trader, "__version__", None)
+    if not version:
+        try:
+            version = importlib.metadata.version("nautilus_trader")
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+    if version:
+        metadata["nautilus_trader_version"] = str(version)
+    return metadata
+
+
 def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, dict]:
     skipped = _has_pytest_skips(output)
     if returncode == 0 and not skipped:
@@ -99,6 +127,7 @@ def main() -> int:
     )
     summary = {
         **gate_result,
+        **_environment_metadata(),
         "command": cmd,
         "returncode": result.returncode,
     }

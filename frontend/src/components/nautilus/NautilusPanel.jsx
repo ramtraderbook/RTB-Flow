@@ -584,11 +584,18 @@ export default function NautilusPanel() {
   const actorWarning = result?.actor_plan?.warning || m.actor_plan?.warning
   const validationStatus = result?.validation_status || m.validation_status
   const cacheStats = result?.cache_stats || m.cache_stats
+  const cacheSource = result?.cache_source || m.cache_source
   const cacheBadge = cacheStats
     ? (cacheStats.cache_mode === 'nautilus_native'
       ? `Cache: nautilus_native (${cacheStats.elapsed_s ?? '?'}s)`
       : `Cache: ${cacheStats.days_cached ?? '?'} / ${cacheStats.days_total ?? '?'} days`)
-    : null
+    : cacheSource
+      ? `Cache: ${cacheSource}`
+      : null
+  const resultClass = result?.result_class || m.result_class
+  const gateStatus = result?.gate_status || m.gate_status
+  const gateMetadata = result?.gate_metadata || m.gate_metadata
+  const failedGates = gateMetadata?.failed_gates
 
   return (
     <div style={S.wrap}>
@@ -922,6 +929,15 @@ export default function NautilusPanel() {
                 <span style={S.tag(resultExecutionMode === 'compat_fixed_slippage' ? 'ok' : 'danger')}>
                   {resultExecutionMode}
                 </span>
+                {resultClass && (
+                  <span style={S.tag(
+                    resultClass === 'VALIDATED' ? 'ok' :
+                    resultClass === 'SCREENING' ? 'warn' :
+                    'danger'
+                  )}>
+                    {resultClass}
+                  </span>
+                )}
                 {validationStatus && (
                   <span style={S.tag(validationStatus === 'VALIDATED' ? 'ok' : 'warn')}>
                     {validationStatus}
@@ -929,6 +945,26 @@ export default function NautilusPanel() {
                 )}
                 {cacheBadge && <span style={S.tag('info')}>{cacheBadge}</span>}
               </div>
+              {resultClass === 'SCREENING' && (
+                <div style={S.banner('warn')}>
+                  ⚠ Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.
+                </div>
+              )}
+              {resultClass === 'EXPERIMENTAL' && (
+                <div style={S.banner('danger')}>
+                  ⚠ Experimental result — not fully promoted for edge validation.
+                </div>
+              )}
+              {resultClass === 'BLOCKED' && (
+                <div style={S.banner('danger')}>
+                  ⚠ Result blocked{failedGates?.length ? ` — failed gates: ${failedGates.join(', ')}` : ''}.
+                </div>
+              )}
+              {gateStatus === 'untested' && (
+                <div style={S.banner('warn')}>
+                  ⚠ Fidelity gates untested for this result.
+                </div>
+              )}
               {resultExecutionMode !== 'compat_fixed_slippage' && (
                 <div style={S.banner('danger')}>
                   ⚠ Experimental — native execution not parity-approved. Results may differ from backtesting.

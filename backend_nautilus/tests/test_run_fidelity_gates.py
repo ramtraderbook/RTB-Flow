@@ -1,4 +1,16 @@
-from scripts.run_fidelity_gates import _gate_result, _has_pytest_skips
+from scripts.run_fidelity_gates import _environment_metadata, _gate_result, _has_pytest_skips
+
+
+def test_environment_metadata_records_python_and_nautilus_availability():
+    metadata = _environment_metadata()
+
+    assert metadata["python_executable"]
+    assert metadata["python_version"]
+    assert isinstance(metadata["nautilus_trader_available"], bool)
+    assert metadata["generated_at_utc"].endswith("Z")
+    assert metadata["cwd"]
+    if metadata["nautilus_trader_available"]:
+        assert metadata.get("nautilus_trader_version")
 
 
 def test_gate_result_passes_without_skips():

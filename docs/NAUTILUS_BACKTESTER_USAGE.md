@@ -97,7 +97,111 @@ After a run, the output directory contains:
 
 ---
 
-## Differences vs Legacy Backtester (`scripts/run_backtest.py`)
+## Result Classification
+
+Every `metrics.json` produced by a Nautilus backtest run carries metadata that classifies the result:
+
+### Result classes
+
+| Class | Meaning | When |
+|---|---|---|
+| `VALIDATED` | Edge-confidence grade. Fresh replay through Nautilus event ledger. | `nautilus_trade_fill` + gates passed, or `compat_fixed_slippage` fresh baseline |
+| `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof. | Any cache path used (`nautilus_native` or `legacy_indicator_bridge`) |
+| `EXPERIMENTAL` | Native execution without gate confirmation. | `nautilus_trade_fill` with gates untested |
+| `BLOCKED` | Result prevented by gate failure or unsupported mode. | Gates `failed` or `nautilus_l2_fill` attempted |
+
+### Additional metadata fields in `metrics.json`
+
+| Field | Description |
+|---|---|
+| `result_class` | One of the four classes above |
+| `gate_status` | `passed`, `failed`, or `untested` |
+| `gate_metadata` | Full gate summary dict (env metadata, failed/untested gate names, warnings) |
+| `cache_source` | `"none"`, `"nautilus_native"`, or `"legacy_indicator_bridge"` |
+
+### Gate summary environment metadata
+
+The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
+
+- `python_executable` — which Python ran the gates
+- `python_version` — Python version string
+- `nautilus_trader_available` — `true`/`false`
+- `nautilus_trader_version` — e.g., `"1.227.0"` (if available)
+- `generated_at_utc` — ISO 8601 timestamp
+- `cwd` — working directory at gate run time
+
+**Wrong-environment protection:** If the gate summary was produced by a Python without `nautilus_trader`, the backtest CLI treats it as `untested` (with a warning) instead of `failed`. This prevents a wrong-Python gate run from blocking native execution.
+
+### Cache sources
+
+| Source | Description |
+|---|---|
+| `none` | No cache used; full fresh replay with live actor computation |
+| `nautilus_native` | Nautilus-native indicator snapshot cache (`scripts/build_cache_nautilus.py`) |
+| `legacy_indicator_bridge` | Legacy indicator cache bridged into Nautilus (`scripts/build_cache_incremental.py`) |
+
+Cache results are always `SCREENING`. Never trust cache results as final edge proof — validate candidates with fresh Nautilus replay.
+
+---
+
+## Benchmark Commands
+
+These commands provide reproducible baselines for verifying the backtester pipeline.
+
+### Fidelity gates
+
+```bash
+# Run all fidelity gates from the Nautilus venv
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_fidelity_gates.py
+```
+
+Output written to project-root `fidelity_gates_summary.json`. Expected: `GATE_PASS all` with `nautilus_trader_available=true`.
+
+### Bounded compat fresh replay (screening/validation)
+
+```bash
+# Smoke test: compat_fixed_slippage with max tick limit
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity \
+    --from 2026-03-10 --to 2026-03-10 \
+    --max-ticks 10000
+```
+
+Expected: exit 0, `result_class=VALIDATED`, `cache_source=none`, 1+ trades.
+
+### Bounded native fresh replay
+
+```bash
+# Smoke test: nautilus_trade_fill with max tick limit
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py \
+    --strategy 05152026_diagnostic_vwap_tap_fidelity \
+    --from 2026-03-10 --to 2026-03-10 \
+    --execution-mode nautilus_trade_fill --force-native \
+    --max-ticks 10000
+```
+
+Expected: exit 0, `result_class=VALIDATED`, `cache_source=none`, `native_fills_count` >= 1.
+
+### Cache build (screening infrastructure)
+
+```bash
+# Build Nautilus-native cache for a date range (idempotent, chunked)
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/build_cache_nautilus.py \
+    --from 2026-03-01 --to 2026-03-31 \
+    --chunk-days 30 --warmup-days 14
+```
+
+Cache results are `SCREENING` only. All candidate strategies must be validated with fresh Nautilus replay before claiming edge.
+
+### Notes
+
+- All benchmark commands use the Nautilus venv Python explicitly.
+- Do **not** run a build after benchmarking. Benchmarks verify existing code, not build artifacts.
+- The `--max-ticks` flag in smoke tests bounds runtime to ~15-30s per command.
 
 | Feature | Legacy (`run_backtest.py`) | Nautilus (`run_backtest_nautilus.py`) |
 |---|---|---|

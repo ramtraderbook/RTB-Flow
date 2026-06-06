@@ -397,6 +397,10 @@ def test_run_result_includes_metadata_fields(client, tmp_path):
     (tmp_path / "metrics.json").write_text(json.dumps({
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "WARNING",
+        "result_class": "SCREENING",
+        "gate_status": "untested",
+        "gate_metadata": {"gate_status": "untested", "warning": "summary_missing_environment_metadata"},
+        "cache_source": "nautilus_native",
         "actor_plan": {"warning": "advisory"},
         "cache_stats": {"cache_mode": "nautilus_native", "elapsed_s": 1.2},
     }), encoding="utf-8")
@@ -408,6 +412,10 @@ def test_run_result_includes_metadata_fields(client, tmp_path):
     data = resp.json()
     assert data["execution_mode"] == "nautilus_trade_fill"
     assert data["validation_status"] == "WARNING"
+    assert data["result_class"] == "SCREENING"
+    assert data["gate_status"] == "untested"
+    assert data["gate_metadata"]["warning"] == "summary_missing_environment_metadata"
+    assert data["cache_source"] == "nautilus_native"
     assert data["actor_plan"]["warning"] == "advisory"
     assert data["cache_stats"]["cache_mode"] == "nautilus_native"
     assert data["native_experimental"] is True

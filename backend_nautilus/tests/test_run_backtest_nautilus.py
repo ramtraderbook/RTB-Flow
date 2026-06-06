@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from contextlib import contextmanager
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 MASTER_ROOT   = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
@@ -35,6 +36,9 @@ AGG_TRADES    = DATA_DIR / "btcusdt" / "aggTrades" / f"{TEST_DAY}.parquet"
 
 # Python executable — prefer current interpreter (should be venv-nautilus)
 PYTHON = sys.executable
+
+# Gate summary path for environment-independent CLI tests
+FIDELITY_GATES_SUMMARY = MASTER_ROOT / "fidelity_gates_summary.json"
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -539,6 +543,48 @@ def test_runtime_plan_always_full_canonical():
         assert metadata["is_experimental"] is False
 
 
+# ── Gate-summary helpers ───────────────────────────────────────────────────
+
+
+def _gate_summary(status: str) -> dict:
+    """Return a fidelity-gate summary payload with the given status.
+
+    IMPORTANT: key is nautilus_trader_available (not the typo nautitus_trader_available).
+    Without this field, get_gate_status() downgrades to untested.
+    """
+    base = {
+        "gate_status": status,
+        "failed_gates": [],
+        "untested_gates": [],
+        "nautilus_trader_available": True,
+    }
+    if status == "untested":
+        base["untested_gates"] = [
+            "wall_clock",
+            "determinism",
+            "signal_parity",
+        ]
+    return base
+
+
+@contextmanager
+def _temporary_fidelity_gate_summary(summary: dict):
+    """Temporarily write project-root fidelity gate summary for subprocess CLI tests.
+
+    Saves the existing file (if any) and restores it in finally.
+    """
+    original_exists = FIDELITY_GATES_SUMMARY.exists()
+    original_bytes = FIDELITY_GATES_SUMMARY.read_bytes() if original_exists else None
+    try:
+        FIDELITY_GATES_SUMMARY.write_text(json.dumps(summary), encoding="utf-8")
+        yield
+    finally:
+        if original_exists and original_bytes is not None:
+            FIDELITY_GATES_SUMMARY.write_bytes(original_bytes)
+        else:
+            FIDELITY_GATES_SUMMARY.unlink(missing_ok=True)
+
+
 # ── Execution mode tests ─────────────────────────────────────────────────────
 
 def test_backtest_config_execution_mode_default():
@@ -564,31 +610,60 @@ _EXEC_FAIL_MSG = "not implemented"
 
 
 def test_cli_execution_mode_nautilus_trade_fill_warns_and_runs(tmp_path):
-    """--execution-mode nautilus_trade_fill runs with explicit warning, no silent compat fallback."""
+    """--execution-mode nautilus_trade_fill warns when fidelity gates are untested."""
     if not AGG_TRADES.exists():
         pytest.skip(f"aggTrades not found: {AGG_TRADES}")
 
     out = str(tmp_path / "native_warning_test")
-    result = subprocess.run(
-        [PYTHON, str(CLI_SCRIPT),
-         "--strategy", DIAG_STRATEGY,
-         "--from",     TEST_DAY,
-         "--to",       TEST_DAY,
-         "--max-ticks", "10000",
-         "--execution-mode", "nautilus_trade_fill",
-         "--output", out],
-        capture_output=True, text=True, timeout=300,
-        cwd=str(NAUTILUS_ROOT),
-    )
+    with _temporary_fidelity_gate_summary(_gate_summary("untested")):
+        result = subprocess.run(
+            [PYTHON, str(CLI_SCRIPT),
+             "--strategy", DIAG_STRATEGY,
+             "--from",     TEST_DAY,
+             "--to",       TEST_DAY,
+             "--max-ticks", "10000",
+             "--execution-mode", "nautilus_trade_fill",
+             "--output", out],
+            capture_output=True, text=True, timeout=300,
+            cwd=str(NAUTILUS_ROOT),
+        )
     assert result.returncode == 0, result.stderr[-1000:]
     combined = (result.stdout + result.stderr).lower()
     assert "warning" in combined
     assert "nautilus_trade_fill" in combined
-    assert "force-native" in combined
+    assert "--force-native" in combined
     with open(os.path.join(out, "metrics.json"), encoding="utf-8") as f:
         metrics = json.load(f)
     assert metrics["execution_mode"] == "nautilus_trade_fill"
     assert metrics["_source"] == "event_ledger"
+
+
+def test_cli_native_no_warning_when_gates_passed(tmp_path):
+    """Passed fidelity gates suppress native warning while preserving native execution."""
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
+    out = str(tmp_path / "native_passed_gates_test")
+    with _temporary_fidelity_gate_summary(_gate_summary("passed")):
+        result = subprocess.run(
+            [PYTHON, str(CLI_SCRIPT),
+             "--strategy", DIAG_STRATEGY,
+             "--from",     TEST_DAY,
+             "--to",       TEST_DAY,
+             "--max-ticks", "10000",
+             "--execution-mode", "nautilus_trade_fill",
+             "--output", out],
+            capture_output=True, text=True, timeout=300,
+            cwd=str(NAUTILUS_ROOT),
+        )
+    assert result.returncode == 0, result.stderr[-1000:]
+    combined = (result.stdout + result.stderr).lower()
+    assert "use --force-native to suppress this warning" not in combined
+    with open(os.path.join(out, "metrics.json"), encoding="utf-8") as f:
+        metrics = json.load(f)
+    assert metrics["execution_mode"] == "nautilus_trade_fill"
+    assert metrics["_source"] == "event_ledger"
+    assert metrics["gate_status"] == "passed"
 
 
 def test_cli_execution_mode_nautilus_l2_fill_fails():
@@ -746,9 +821,23 @@ def test_execution_metadata_untested_gates_warning_allow(tmp_path):
     }
 
 
-def test_execution_metadata_failed_gates_hard_reject(tmp_path):
-    """Failed gate summary is represented as hard-reject metadata."""
-    from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
+def test_execution_metadata_invalid_json_is_untested(tmp_path):
+    """Invalid gate summaries are not authoritative blockers."""
+    from scripts.run_backtest_nautilus import get_gate_status
+
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text("{not json", encoding="utf-8")
+
+    status = get_gate_status(summary)
+    assert status["gate_status"] == "untested"
+    assert status["failed_gates"] == []
+    assert status["untested_gates"] == ["fidelity_gates_summary"]
+    assert "error" in status
+
+
+def test_execution_metadata_legacy_summary_without_env_metadata_is_untested(tmp_path):
+    """Old summaries without environment metadata cannot hard-block native mode."""
+    from scripts.run_backtest_nautilus import get_gate_status
 
     summary = tmp_path / "fidelity_gates_summary.json"
     summary.write_text(json.dumps({
@@ -758,13 +847,53 @@ def test_execution_metadata_failed_gates_hard_reject(tmp_path):
     }), encoding="utf-8")
 
     status = get_gate_status(summary)
+    assert status["gate_status"] == "untested"
+    assert status["failed_gates"] == []
+    assert status["untested_gates"] == ["wall_clock", "determinism", "signal_parity"]
+    assert status["warning"] == "summary_missing_environment_metadata"
+
+
+def test_execution_metadata_wrong_env_summary_is_untested(tmp_path):
+    """Non-Nautilus Python summaries are downgraded to untested."""
+    from scripts.run_backtest_nautilus import get_gate_status
+
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text(json.dumps({
+        "gate_status": "failed",
+        "failed_gates": ["signal_parity"],
+        "untested_gates": [],
+        "nautilus_trader_available": False,
+        "python_executable": "C:/Python/python.exe",
+    }), encoding="utf-8")
+
+    status = get_gate_status(summary)
+    assert status["gate_status"] == "untested"
+    assert status["failed_gates"] == []
+    assert status["warning"] == "summary_generated_without_nautilus_trader"
+    assert status["python_executable"] == "C:/Python/python.exe"
+    assert status["nautilus_trader_available"] is False
+
+
+def test_execution_metadata_failed_gates_hard_reject(tmp_path):
+    """Failed gate summary from Nautilus-capable Python remains hard-reject metadata."""
+    from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
+
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text(json.dumps({
+        "gate_status": "failed",
+        "failed_gates": ["signal_parity"],
+        "untested_gates": [],
+        "nautilus_trader_available": True,
+    }), encoding="utf-8")
+
+    status = get_gate_status(summary)
     assert status["gate_status"] == "failed"
     assert status["failed_gates"] == ["signal_parity"]
     assert _native_reconciliation_metadata(status)["failed_gates"] == ["signal_parity"]
 
 
 def test_execution_metadata_passed_gates_no_warning(tmp_path):
-    """Passed gate summary is promotion-ready metadata."""
+    """Passed gate summary from Nautilus-capable Python is promotion-ready metadata."""
     from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
 
     summary = tmp_path / "fidelity_gates_summary.json"
@@ -772,6 +901,7 @@ def test_execution_metadata_passed_gates_no_warning(tmp_path):
         "gate_status": "passed",
         "failed_gates": [],
         "untested_gates": [],
+        "nautilus_trader_available": True,
     }), encoding="utf-8")
 
     status = get_gate_status(summary)
@@ -782,6 +912,66 @@ def test_execution_metadata_passed_gates_no_warning(tmp_path):
         "failed_gates": [],
         "untested_gates": [],
     }
+
+
+def test_classify_result_marks_cache_as_screening():
+    from scripts.run_backtest_nautilus import RESULT_SCREENING, _classify_result
+
+    assert _classify_result(
+        execution_mode="nautilus_trade_fill",
+        used_cache=True,
+        gate_status={"gate_status": "passed"},
+    ) == RESULT_SCREENING
+
+
+def test_classify_result_marks_fresh_native_passed_as_validated():
+    from scripts.run_backtest_nautilus import RESULT_VALIDATED, _classify_result
+
+    assert _classify_result(
+        execution_mode="nautilus_trade_fill",
+        used_cache=False,
+        gate_status={"gate_status": "passed"},
+    ) == RESULT_VALIDATED
+
+
+def test_classify_result_marks_fresh_native_untested_as_experimental():
+    from scripts.run_backtest_nautilus import RESULT_EXPERIMENTAL, _classify_result
+
+    assert _classify_result(
+        execution_mode="nautilus_trade_fill",
+        used_cache=False,
+        gate_status={"gate_status": "untested"},
+    ) == RESULT_EXPERIMENTAL
+
+
+def test_classify_result_marks_fresh_compat_as_validated():
+    from scripts.run_backtest_nautilus import RESULT_VALIDATED, _classify_result
+
+    assert _classify_result(
+        execution_mode="compat_fixed_slippage",
+        used_cache=False,
+        gate_status={"gate_status": "untested"},
+    ) == RESULT_VALIDATED
+
+
+def test_annotate_result_class_writes_metrics_metadata():
+    from scripts.run_backtest_nautilus import RESULT_SCREENING, _annotate_result_class
+
+    metrics = {"total_trades": 3}
+    gate_status = {"gate_status": "passed", "failed_gates": [], "untested_gates": []}
+
+    _annotate_result_class(
+        metrics,
+        execution_mode="compat_fixed_slippage",
+        used_cache=True,
+        cache_source="legacy_indicator_bridge",
+        gate_status=gate_status,
+    )
+
+    assert metrics["result_class"] == RESULT_SCREENING
+    assert metrics["gate_status"] == "passed"
+    assert metrics["gate_metadata"] == gate_status
+    assert metrics["cache_source"] == "legacy_indicator_bridge"
 
 
 # ── Internal strategy guard tests (second safety layer) ──────────────────────
