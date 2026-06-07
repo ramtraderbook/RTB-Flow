@@ -974,6 +974,51 @@ def test_annotate_result_class_writes_metrics_metadata():
     assert metrics["cache_source"] == "legacy_indicator_bridge"
 
 
+def test_parse_args_accepts_nautilus_cache_dir_override(monkeypatch):
+    """--cache-dir is explicit operator input for Nautilus-native cache mode."""
+    from scripts.run_backtest_nautilus import parse_args
+
+    cache_dir = str(Path("C:/tmp/rtb-nautilus-cache"))
+    monkeypatch.setattr(sys, "argv", [
+        "run_backtest_nautilus.py",
+        "--strategy", DIAG_STRATEGY,
+        "--from", TEST_DAY,
+        "--to", TEST_DAY,
+        "--use-nautilus-cache",
+        "--cache-dir", cache_dir,
+    ])
+
+    args = parse_args()
+
+    assert args.use_nautilus_cache is True
+    assert args.cache_dir == cache_dir
+
+
+def test_cli_rejects_native_execution_with_nautilus_cache_before_writing_outputs(tmp_path):
+    """Slice A cache screening only supports compat_fixed_slippage execution mode."""
+    out = tmp_path / "native_cache_rejected"
+    result = subprocess.run(
+        [PYTHON, str(CLI_SCRIPT),
+         "--strategy", DIAG_STRATEGY,
+         "--from", TEST_DAY,
+         "--to", TEST_DAY,
+         "--execution-mode", "nautilus_trade_fill",
+         "--force-native",
+         "--use-nautilus-cache",
+         "--cache-dir", str(tmp_path / "cache"),
+         "--output", str(out)],
+        capture_output=True, text=True, timeout=60,
+        cwd=str(NAUTILUS_ROOT),
+    )
+
+    combined = (result.stdout + result.stderr).lower()
+    assert result.returncode != 0
+    assert "nautilus cache" in combined or "nautilus-native cache" in combined
+    assert "compat_fixed_slippage" in combined
+    assert "nautilus_trade_fill" in combined
+    assert not (out / "metrics.json").exists()
+
+
 # ── Internal strategy guard tests (second safety layer) ──────────────────────
 
 from unittest.mock import MagicMock, patch

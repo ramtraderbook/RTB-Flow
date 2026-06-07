@@ -1,23 +1,16 @@
-"""Indicator Stream Cache for Nautilus backtester.
+"""Canonical Nautilus-native indicator cache contract.
 
-Captures registry snapshots at bar intervals during tick replay,
-saves them as compressed day files, and replays them for fast
-strategy evaluation without re-running actors.
-
-Architecture:
-  1. CacheWriter: Captures registry snapshots at 5m bar closes during replay.
-  2. CacheStorage: Saves/loads day files (YYYY-MM-DD.pkl.gz).
-  3. CacheReader: Loads day files, yields bar events for strategy evaluation.
-
-Cache invalidation: Snapshots include a code_hash (MD5 of indicator source files)
-so the cache warns if indicator code has changed since build time.
+The cache stores event-time registry snapshots captured from Nautilus actors and
+replays them for SCREENING-only strategy evaluation.  It is intentionally
+physically separate from the legacy indicator cache and validates the full cache
+key before any cached data is used.
 """
 from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import logging
-import os
 import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,23 +19,71 @@ from typing import Any
 _log = logging.getLogger(__name__)
 
 
-CACHE_DIR_DEFAULT = Path("data/indicator_cache/btcusdt_precise")
+CACHE_SCHEMA_VERSION = 1
+CACHE_SOURCE_NAUTILUS_NATIVE = "nautilus_native"
+CACHE_DIR_DEFAULT = Path("data/nautilus_indicator_cache/btcusdt_precise")
+SCREENING_USAGE_MARKER = "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
+DEFAULT_ACTOR_PLAN_METADATA: dict[str, Any] = {
+    "runtime_plan": "full_canonical",
+    "plan_source": "actor_planner.full_actor_plan",
+    "plan": {"actors": "all"},
+}
+
+
+def default_actor_plan_metadata() -> dict[str, Any]:
+    """Return deterministic metadata for the canonical full actor plan."""
+    try:
+        from backend_nautilus.backtest.actor_planner import full_actor_plan
+
+        return {
+            "runtime_plan": "full_canonical",
+            "plan_source": "actor_planner.full_actor_plan",
+            "plan": full_actor_plan().to_metadata(),
+        }
+    except Exception:
+        return dict(DEFAULT_ACTOR_PLAN_METADATA)
+
+
+class CacheContractError(RuntimeError):
+    """Base class for Nautilus-native cache contract failures."""
+
+
+class CacheMissError(CacheContractError):
+    """Requested Nautilus-native cache coverage is missing."""
+
+
+class CacheStaleError(CacheContractError):
+    """A cache artifact exists but its strict key/schema/source is stale."""
+
+
+class CacheInvalidSnapshotError(CacheContractError):
+    """A cache artifact cannot drive strategy evaluation boundaries."""
+
+
+@dataclass(frozen=True)
+class CacheContext:
+    """Resolved key context shared by builder and evaluator."""
+
+    symbol: str
+    code_hash: str
+    actor_plan_hash: str
+    execution_mode: str
+    actor_plan: dict[str, Any] = field(default_factory=default_actor_plan_metadata)
 
 
 def _code_hash(indicator_dirs: list[Path]) -> str:
     """Compute a stable hash of indicator source code for cache invalidation."""
     hasher = hashlib.md5()
-    for d in indicator_dirs:
-        if not d.exists():
+    for directory in indicator_dirs:
+        if not directory.exists():
             continue
-        for py_file in sorted(d.rglob("*.py")):
+        for py_file in sorted(directory.rglob("*.py")):
             hasher.update(py_file.read_bytes())
     return hasher.hexdigest()[:16]
 
 
 def _compute_hash_for_backend_nautilus() -> str:
-    """Compute code hash from all Nautilus indicator actors."""
-    from pathlib import Path
+    """Compute code hash from cache-relevant Nautilus indicator actors."""
     project_root = Path(__file__).resolve().parent.parent.parent
     return _code_hash([
         project_root / "backend_nautilus" / "indicators" / "general",
@@ -51,9 +92,39 @@ def _compute_hash_for_backend_nautilus() -> str:
     ])
 
 
-@dataclass
+def actor_plan_hash(actor_plan: dict[str, Any] | None = None) -> str:
+    """Return deterministic short hash for actor-plan metadata."""
+    payload = actor_plan if actor_plan is not None else default_actor_plan_metadata()
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def default_actor_plan_hash() -> str:
+    """Hash for the Slice A full canonical Nautilus cache actor plan."""
+    return actor_plan_hash(default_actor_plan_metadata())
+
+
+def resolve_nautilus_cache_context(
+    *,
+    symbol: str = "btcusdt",
+    execution_mode: str = "compat_fixed_slippage",
+    actor_plan: dict[str, Any] | None = None,
+    code_hash: str | None = None,
+) -> CacheContext:
+    """Resolve deterministic cache key context for builder/evaluator defaults."""
+    metadata = actor_plan if actor_plan is not None else default_actor_plan_metadata()
+    return CacheContext(
+        symbol=symbol.upper(),
+        code_hash=code_hash or _compute_hash_for_backend_nautilus(),
+        actor_plan_hash=actor_plan_hash(metadata),
+        execution_mode=execution_mode,
+        actor_plan=dict(metadata),
+    )
+
+
+@dataclass(frozen=True)
 class CacheKey:
-    """Unique cache key for one day and execution context."""
+    """Unique cache key for one UTC day and execution context."""
 
     date: str
     symbol: str
@@ -69,7 +140,8 @@ class CacheKey:
 
 @dataclass
 class RegistrySnapshot:
-    """Point-in-time snapshot of indicator values at a bar close."""
+    """Point-in-time snapshot of indicator values at a strategy boundary."""
+
     timestamp_ms: int
     values: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -78,10 +150,12 @@ class RegistrySnapshot:
 @dataclass
 class DayCache:
     """Cached indicator stream for a single trading day."""
+
     key: CacheKey
     snapshots: list[RegistrySnapshot]
     total_ticks: int = 0
     timeframes: list[str] = field(default_factory=lambda: ["5m", "15m", "1h", "4h", "1D"])
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class CacheWriter:
@@ -92,24 +166,19 @@ class CacheWriter:
         self._snapshots: list[RegistrySnapshot] = []
 
     def snapshot(self, timestamp_ms: int) -> None:
-        """Capture ALL indicator values from the registry at this timestamp."""
-        values = {}
-        # Extract all known keys from the registry adapter
-        if hasattr(self._registry, '_values'):
+        """Capture all indicator values from the registry at this timestamp."""
+        values: dict[str, Any] = {}
+        if hasattr(self._registry, "_values"):
             values = dict(self._registry._values)
-        elif hasattr(self._registry, 'get_all'):
+        elif hasattr(self._registry, "_store"):
+            values = dict(self._registry._store)
+        elif hasattr(self._registry, "get_all"):
             values = self._registry.get_all()
-        else:
-            # Fallback: try to copy known keys
-            try:
-                values = {k: self._registry.get(k) for k in dir(self._registry) if not k.startswith('_')}
-            except Exception:
-                pass
 
         self._snapshots.append(RegistrySnapshot(
             timestamp_ms=timestamp_ms,
             values=values,
-            metadata={"snapshot_time_ms": timestamp_ms},
+            metadata={"snapshot_time_ms": timestamp_ms, "boundary": "5m_bar_close"},
         ))
 
     @property
@@ -121,10 +190,10 @@ class CacheWriter:
 
 
 class CacheStorage:
-    """File-based storage for indicator cache files."""
+    """File-based storage for canonical Nautilus-native cache artifacts."""
 
     def __init__(self, cache_dir: Path = CACHE_DIR_DEFAULT):
-        self.cache_dir = cache_dir
+        self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _legacy_path_for(self, date: str) -> Path:
@@ -134,18 +203,27 @@ class CacheStorage:
         return self.cache_dir / key.file_name()
 
     def exists(self, key: CacheKey) -> bool:
-        return self._path_for(key).exists() or self._legacy_path_for(key.date).exists()
+        """Return True only for exact canonical Nautilus-native artifacts."""
+        return self._path_for(key).exists()
 
     def save(self, day_cache: DayCache) -> None:
-        """Save a day's cache to disk."""
+        """Save a day's cache to the strict canonical schema."""
+        metadata = dict(day_cache.metadata)
+        metadata.setdefault("cache_schema_version", CACHE_SCHEMA_VERSION)
+        metadata.setdefault("source", CACHE_SOURCE_NAUTILUS_NATIVE)
+        metadata.setdefault("snapshot_boundary", "5m_bar_close")
+        metadata.setdefault("actor_plan", default_actor_plan_metadata())
         data = {
+            "schema_version": CACHE_SCHEMA_VERSION,
+            "source": CACHE_SOURCE_NAUTILUS_NATIVE,
             "key": {
                 "date": day_cache.key.date,
-                "symbol": day_cache.key.symbol,
+                "symbol": day_cache.key.symbol.upper(),
                 "code_hash": day_cache.key.code_hash,
                 "actor_plan_hash": day_cache.key.actor_plan_hash,
                 "execution_mode": day_cache.key.execution_mode,
             },
+            "metadata": metadata,
             "snapshots": [(s.timestamp_ms, s.values, s.metadata) for s in day_cache.snapshots],
             "total_ticks": day_cache.total_ticks,
             "timeframes": day_cache.timeframes,
@@ -157,91 +235,158 @@ class CacheStorage:
     def save_empty(self, key: CacheKey) -> None:
         self.save(DayCache(key=key, snapshots=[], total_ticks=0))
 
-    def _warn_stale(self, requested: CacheKey, found: CacheKey) -> None:
-        _log.warning(
-            "Stale cache rejected for %s (%s). requested=[%s,%s,%s,%s] found=[%s,%s,%s,%s]",
-            requested.date,
-            requested.symbol,
-            requested.code_hash,
-            requested.actor_plan_hash,
-            requested.execution_mode,
-            requested.symbol,
-            found.code_hash,
-            found.actor_plan_hash,
-            found.execution_mode,
-            found.symbol,
-        )
+    def _candidate_paths_for_date(self, key: CacheKey) -> list[Path]:
+        date_prefix = f"{key.date}__{key.symbol.upper()}__"
+        return sorted(self.cache_dir.glob(f"{date_prefix}*.pkl.gz"))
 
-    def load(self, key: CacheKey) -> DayCache | None:
-        """Load a day's cache from disk."""
-        path = self._path_for(key)
-        if not path.exists():
-            # Date exists but with a different key schema/hash -> stale candidate.
-            date_prefix = f"{key.date}__{key.symbol.upper()}__"
-            candidates = sorted(self.cache_dir.glob(f"{date_prefix}*.pkl.gz"))
-            if candidates:
-                with gzip.open(str(candidates[0]), "rb") as f:
-                    data = pickle.load(f)
-                raw_key = data.get("key") or {
-                    "date": data.get("date", key.date),
-                    "symbol": key.symbol,
-                    "code_hash": data.get("code_hash", ""),
-                    "actor_plan_hash": data.get("actor_plan_hash", ""),
-                    "execution_mode": key.execution_mode,
-                }
-                self._warn_stale(key, CacheKey(**raw_key))
-                return None
-
-            legacy_path = self._legacy_path_for(key.date)
-            if not legacy_path.exists():
-                return None
-            path = legacy_path
-
+    def _read_raw(self, path: Path) -> dict[str, Any]:
         with gzip.open(str(path), "rb") as f:
-            data = pickle.load(f)
+            return pickle.load(f)
 
-        raw_key = data.get("key") or {
-            "date": data.get("date", key.date),
-            "symbol": key.symbol,
+    def _raw_key(self, data: dict[str, Any], fallback: CacheKey) -> CacheKey:
+        raw = data.get("key") or {
+            "date": data.get("date", fallback.date),
+            "symbol": data.get("symbol", fallback.symbol),
             "code_hash": data.get("code_hash", ""),
             "actor_plan_hash": data.get("actor_plan_hash", ""),
-            "execution_mode": key.execution_mode,
+            "execution_mode": data.get("execution_mode", fallback.execution_mode),
         }
-        stored_key = CacheKey(**raw_key)
+        return CacheKey(**raw)
 
-        if (
-            stored_key.code_hash != key.code_hash
-            or stored_key.actor_plan_hash != key.actor_plan_hash
-            or stored_key.execution_mode != key.execution_mode
-            or stored_key.symbol.upper() != key.symbol.upper()
-        ):
-            self._warn_stale(key, stored_key)
-            return None
+    def _stale_fields(self, requested: CacheKey, found: CacheKey) -> list[str]:
+        checks = {
+            "date": (requested.date, found.date),
+            "symbol": (requested.symbol.upper(), found.symbol.upper()),
+            "code_hash": (requested.code_hash, found.code_hash),
+            "actor_plan_hash": (requested.actor_plan_hash, found.actor_plan_hash),
+            "execution_mode": (requested.execution_mode, found.execution_mode),
+        }
+        return [name for name, (expected, actual) in checks.items() if expected != actual]
 
-        snapshots = [RegistrySnapshot(ts, vals, meta) for ts, vals, meta in data["snapshots"]]
+    def _stale_message(self, requested: CacheKey, found: CacheKey, fields: list[str]) -> str:
+        return (
+            "Stale cache artifact rejected for nautilus_native: "
+            f"date={requested.date} cache_dir={self.cache_dir} stale_fields={fields} "
+            f"expected={{symbol:{requested.symbol.upper()}, code_hash:{requested.code_hash}, "
+            f"actor_plan_hash:{requested.actor_plan_hash}, execution_mode:{requested.execution_mode}}} "
+            f"found={{date:{found.date}, symbol:{found.symbol.upper()}, code_hash:{found.code_hash}, "
+            f"actor_plan_hash:{found.actor_plan_hash}, execution_mode:{found.execution_mode}}}"
+        )
+
+    def _warn_stale(self, requested: CacheKey, found: CacheKey) -> None:
+        _log.warning("%s", self._stale_message(requested, found, self._stale_fields(requested, found)))
+
+    def _build_day_cache(self, data: dict[str, Any], stored_key: CacheKey) -> DayCache:
+        snapshots = [
+            RegistrySnapshot(int(ts), dict(vals or {}), dict(meta or {}))
+            for ts, vals, meta in data.get("snapshots", [])
+        ]
         return DayCache(
             key=stored_key,
             snapshots=snapshots,
-            total_ticks=data["total_ticks"],
+            total_ticks=int(data.get("total_ticks", 0) or 0),
             timeframes=data.get("timeframes", ["5m", "15m", "1h", "4h", "1D"]),
+            metadata=dict(data.get("metadata") or {}),
         )
+
+    def load(self, key: CacheKey) -> DayCache | None:
+        """Load a canonical artifact, returning None for missing/stale cache."""
+        path = self._path_for(key)
+        if not path.exists():
+            candidates = self._candidate_paths_for_date(key)
+            if candidates:
+                found = self._raw_key(self._read_raw(candidates[0]), key)
+                self._warn_stale(key, found)
+            return None
+
+        data = self._read_raw(path)
+        stored_key = self._raw_key(data, key)
+        stale = self._stale_fields(key, stored_key)
+        if stale:
+            self._warn_stale(key, stored_key)
+            return None
+        return self._build_day_cache(data, stored_key)
+
+    def load_strict(self, key: CacheKey) -> DayCache:
+        """Load and validate one day, raising named cache-contract errors."""
+        path = self._path_for(key)
+        if not path.exists():
+            candidates = self._candidate_paths_for_date(key)
+            if candidates:
+                found = self._raw_key(self._read_raw(candidates[0]), key)
+                raise CacheStaleError(self._stale_message(key, found, self._stale_fields(key, found)))
+            raise CacheMissError(
+                "Missing nautilus_native cache artifact: "
+                f"cache_dir={self.cache_dir} requested_date={key.date} "
+                f"symbol={key.symbol.upper()} execution_mode={key.execution_mode}"
+            )
+
+        data = self._read_raw(path)
+        stored_key = self._raw_key(data, key)
+        stale = self._stale_fields(key, stored_key)
+        if stale:
+            raise CacheStaleError(self._stale_message(key, stored_key, stale))
+        if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+            raise CacheStaleError(
+                f"Stale nautilus_native cache schema for {key.date}: "
+                f"cache_dir={self.cache_dir} expected_schema={CACHE_SCHEMA_VERSION} "
+                f"found_schema={data.get('schema_version')} stale_fields=['schema_version']"
+            )
+        if data.get("source") != CACHE_SOURCE_NAUTILUS_NATIVE:
+            raise CacheStaleError(
+                f"Stale cache source for {key.date}: cache_dir={self.cache_dir} "
+                f"expected_source={CACHE_SOURCE_NAUTILUS_NATIVE} found_source={data.get('source')} "
+                "stale_fields=['source']"
+            )
+
+        day = self._build_day_cache(data, stored_key)
+        self._validate_snapshots(day)
+        return day
+
+    def _validate_snapshots(self, day: DayCache) -> None:
+        if day.total_ticks > 0 and len(day.snapshots) <= 1:
+            raise CacheInvalidSnapshotError(
+                "Invalid nautilus_native cache boundary snapshots: "
+                f"date={day.key.date} cache_dir={self.cache_dir} snapshot_count={len(day.snapshots)} "
+                "expected='more than one 5m_bar_close snapshot for a normal trading day'"
+            )
+        timestamps = [snap.timestamp_ms for snap in day.snapshots]
+        if timestamps != sorted(timestamps):
+            raise CacheInvalidSnapshotError(
+                "Invalid nautilus_native cache snapshot order: "
+                f"date={day.key.date} cache_dir={self.cache_dir}"
+            )
+
+    def load_range_strict(self, keys: list[CacheKey]) -> list[DayCache]:
+        """Preflight full requested coverage, then return validated days."""
+        missing = [key.date for key in keys if not self._path_for(key).exists() and not self._candidate_paths_for_date(key)]
+        if missing:
+            raise CacheMissError(
+                "Missing nautilus_native cache day(s): "
+                f"cache_dir={self.cache_dir} missing_dates={missing} "
+                f"requested_dates={[key.date for key in keys]}"
+            )
+        return [self.load_strict(key) for key in keys]
 
     def list_available(self) -> list[str]:
         """List cached dates sorted chronologically."""
         files = sorted(self.cache_dir.glob("*.pkl.gz"))
-        return sorted({f.name.split("__", 1)[0] for f in files})
+        return sorted({f.name.split("__", 1)[0].replace(".pkl.gz", "") for f in files})
 
     def check_integrity(self, current_code_hash: str) -> tuple[list[str], list[str]]:
         """Return (valid_dates, stale_dates) based on code hash comparison."""
-        valid = []
-        stale = []
-        for date in self.list_available():
-            legacy_key = CacheKey(date=date, symbol="BTCUSDT", code_hash=current_code_hash, actor_plan_hash="", execution_mode="compat_fixed_slippage")
-            day = self.load(legacy_key)
-            if day is None:
+        valid: list[str] = []
+        stale: list[str] = []
+        for path in sorted(self.cache_dir.glob("*.pkl.gz")):
+            if "__" not in path.name:
                 continue
-            valid.append(date)
-        return valid, stale
+            try:
+                data = self._read_raw(path)
+                raw_key = self._raw_key(data, CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage"))
+            except Exception:
+                continue
+            (valid if raw_key.code_hash == current_code_hash else stale).append(raw_key.date)
+        return sorted(valid), sorted(stale)
 
 
 class CacheReader:
@@ -251,39 +396,32 @@ class CacheReader:
         self.storage = storage
 
     def load_range(self, keys: list[CacheKey]) -> list[DayCache]:
-        """Load multiple day caches in order."""
-        days = []
+        """Load multiple day caches in order, skipping missing cache for legacy callers."""
+        days: list[DayCache] = []
         for key in keys:
             day = self.storage.load(key)
             if day is None:
-                _log.warning(f"Cache miss for {key.date}, skipping")
+                _log.warning("Cache miss for %s, skipping", key.date)
                 continue
             days.append(day)
         return days
 
     def feed_to_registry(self, day: DayCache, registry: Any, strategy: Any) -> int:
-        """Replay one day's snapshots into the registry and evaluate strategy.
-
-        Returns the number of signals generated.
-        """
+        """Replay one day's snapshots into the registry and evaluate strategy."""
         signals_before = len(strategy.signals)
 
         for snap in day.snapshots:
-            # Update registry with snapshot values
             for key, value in snap.values.items():
                 if value is not None:
                     registry.set(key, value)
 
-            # Evaluate strategy at this bar close
             ts_s = snap.timestamp_ms / 1000.0
             try:
                 strategy._evaluate(ts_s)
             except Exception:
                 pass
 
-        # Process exits for the day
-        if hasattr(strategy, '_sim') and strategy._sim is not None:
-            _ = day.snapshots[-1].timestamp_ms if day.snapshots else 0
+        if hasattr(strategy, "_sim") and strategy._sim is not None:
             try:
                 strategy.on_stop()
             except Exception:

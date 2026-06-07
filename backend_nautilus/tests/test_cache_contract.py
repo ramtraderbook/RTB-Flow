@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import gzip
+import pickle
+from pathlib import Path
+
+import pytest
+
+from backend_nautilus.backtest.cache import (
+    CACHE_DIR_DEFAULT,
+    CACHE_SCHEMA_VERSION,
+    CACHE_SOURCE_NAUTILUS_NATIVE,
+    CacheInvalidSnapshotError,
+    CacheKey,
+    CacheMissError,
+    CacheStaleError,
+    CacheStorage,
+    DayCache,
+    RegistrySnapshot,
+    default_actor_plan_hash,
+    default_actor_plan_metadata,
+    resolve_nautilus_cache_context,
+)
+from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+
+
+STRATEGIES_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
+STRATEGY_NAME = "05152026_diagnostic_vwap_tap_fidelity"
+
+
+def _key(
+    *,
+    date: str = "2026-03-10",
+    symbol: str = "BTCUSDT",
+    code_hash: str = "code123",
+    actor_plan_hash: str = "plan123",
+    execution_mode: str = "compat_fixed_slippage",
+) -> CacheKey:
+    return CacheKey(
+        date=date,
+        symbol=symbol,
+        code_hash=code_hash,
+        actor_plan_hash=actor_plan_hash,
+        execution_mode=execution_mode,
+    )
+
+
+def _day_cache(key: CacheKey, *, snapshot_count: int = 2, total_ticks: int = 100) -> DayCache:
+    snapshots = [
+        RegistrySnapshot(
+            timestamp_ms=1710028800000 + idx * 300_000,
+            values={"ohlcv_close": 70_000.0 + idx, "ohlcv_5m_high": 70_001.0 + idx, "ohlcv_5m_low": 69_999.0 + idx},
+            metadata={"boundary": "5m_bar_close", "day": key.date},
+        )
+        for idx in range(snapshot_count)
+    ]
+    return DayCache(
+        key=key,
+        snapshots=snapshots,
+        total_ticks=total_ticks,
+        metadata={
+            "builder": "test",
+            "mode": "precise",
+            "snapshot_boundary": "5m_bar_close",
+            "actor_plan": {"actors": ["GeneralActor"]},
+            "warmup_days": 0,
+            "chunk_days": 1,
+        },
+    )
+
+
+def test_default_nautilus_native_cache_dir_is_physically_separate():
+    assert CACHE_DIR_DEFAULT == Path("data/nautilus_indicator_cache/btcusdt_precise")
+    assert "indicator_cache" in str(CACHE_DIR_DEFAULT)
+    assert "nautilus_indicator_cache" in str(CACHE_DIR_DEFAULT)
+
+
+def test_default_actor_plan_hash_matches_full_canonical_metadata():
+    context = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+
+    assert context.actor_plan_hash == default_actor_plan_hash()
+    assert context.actor_plan == default_actor_plan_metadata()
+    assert context.actor_plan["plan_source"] == "actor_planner.full_actor_plan"
+    assert isinstance(context.actor_plan["plan"], dict)
+
+
+def test_canonical_day_cache_roundtrip_persists_schema_source_and_metadata(tmp_path):
+    storage = CacheStorage(tmp_path)
+    expected = _day_cache(_key())
+
+    storage.save(expected)
+
+    payload_path = tmp_path / expected.key.file_name()
+    with gzip.open(str(payload_path), "rb") as fh:
+        raw = pickle.load(fh)
+    assert raw["schema_version"] == CACHE_SCHEMA_VERSION
+    assert raw["source"] == CACHE_SOURCE_NAUTILUS_NATIVE
+    assert raw["metadata"]["cache_schema_version"] == CACHE_SCHEMA_VERSION
+    assert raw["metadata"]["snapshot_boundary"] == "5m_bar_close"
+
+    loaded = storage.load_strict(expected.key)
+    assert loaded.key == expected.key
+    assert loaded.metadata["builder"] == "test"
+    assert [snap.timestamp_ms for snap in loaded.snapshots] == [
+        1710028800000,
+        1710029100000,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "requested_value", "stored_value"),
+    [
+        ("date", "2026-03-10", "2026-03-11"),
+        ("symbol", "BTCUSDT", "ETHUSDT"),
+        ("code_hash", "current-code", "old-code"),
+        ("actor_plan_hash", "current-plan", "old-plan"),
+        ("execution_mode", "compat_fixed_slippage", "nautilus_trade_fill"),
+    ],
+)
+def test_strict_load_rejects_every_stale_key_component(tmp_path, field, requested_value, stored_value):
+    storage = CacheStorage(tmp_path)
+    requested_kwargs = {
+        "date": "2026-03-10",
+        "symbol": "BTCUSDT",
+        "code_hash": "current-code",
+        "actor_plan_hash": "current-plan",
+        "execution_mode": "compat_fixed_slippage",
+    }
+    stored_kwargs = dict(requested_kwargs)
+    requested_kwargs[field] = requested_value
+    stored_kwargs[field] = stored_value
+    requested_key = _key(**requested_kwargs)
+    stored_key = _key(**stored_kwargs)
+
+    storage.save(_day_cache(stored_key))
+    if stored_key.file_name() != requested_key.file_name():
+        (tmp_path / stored_key.file_name()).replace(tmp_path / requested_key.file_name())
+
+    with pytest.raises(CacheStaleError) as excinfo:
+        storage.load_strict(requested_key)
+    message = str(excinfo.value)
+    assert "nautilus_native" in message
+    assert requested_key.date in message
+    assert field in message
+
+
+def test_strict_load_missing_day_hard_fails_with_requested_date(tmp_path):
+    storage = CacheStorage(tmp_path)
+    requested = _key(date="2026-03-12")
+
+    with pytest.raises(CacheMissError) as excinfo:
+        storage.load_range_strict([requested])
+
+    message = str(excinfo.value)
+    assert "missing" in message.lower()
+    assert "2026-03-12" in message
+    assert str(tmp_path) in message
+
+
+def test_strict_load_rejects_eod_only_snapshot_for_normal_trading_day(tmp_path):
+    storage = CacheStorage(tmp_path)
+    key = _key()
+    storage.save(_day_cache(key, snapshot_count=1, total_ticks=50_000))
+
+    with pytest.raises(CacheInvalidSnapshotError) as excinfo:
+        storage.load_strict(key)
+
+    message = str(excinfo.value)
+    assert "boundary" in message.lower() or "snapshot" in message.lower()
+    assert key.date in message
+
+
+def test_legacy_shaped_file_is_not_accepted_as_nautilus_native_cache(tmp_path):
+    storage = CacheStorage(tmp_path)
+    requested = _key(date="2026-03-10")
+    legacy_path = tmp_path / "2026-03-10.pkl.gz"
+    with gzip.open(str(legacy_path), "wb") as fh:
+        pickle.dump({"date": requested.date, "snapshots": [], "code_hash": requested.code_hash}, fh)
+
+    assert storage.exists(requested) is False
+    with pytest.raises(CacheMissError):
+        storage.load_strict(requested)
+
+
+def test_evaluator_hard_fails_missing_requested_cache_day(tmp_path):
+    context = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+    storage = CacheStorage(tmp_path)
+    storage.save(_day_cache(_key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )))
+
+    with pytest.raises(CacheMissError) as excinfo:
+        evaluate_from_nautilus_cache(
+            strategy_name=STRATEGY_NAME,
+            date_from="2026-03-10",
+            date_to="2026-03-11",
+            strategies_dir=str(STRATEGIES_DIR),
+            cache_dir=tmp_path,
+            execution_mode="compat_fixed_slippage",
+        )
+
+    assert "2026-03-11" in str(excinfo.value)
+
+
+def test_evaluator_ignores_legacy_shaped_file_when_canonical_native_cache_exists(tmp_path):
+    context = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+    key = _key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )
+    CacheStorage(tmp_path).save(_day_cache(key))
+
+    legacy_path = tmp_path / "2026-03-10.pkl.gz"
+    with gzip.open(str(legacy_path), "wb") as fh:
+        pickle.dump({"date": key.date, "snapshots": [{"ts_event_ms": 1, "values": {"fake": 1}}]}, fh)
+
+    trades, metrics, _strategy = evaluate_from_nautilus_cache(
+        strategy_name=STRATEGY_NAME,
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=tmp_path,
+        execution_mode="compat_fixed_slippage",
+    )
+
+    assert isinstance(trades, list)
+    assert metrics["cache_source"] == "nautilus_native"
+    assert metrics["cache_stats"]["validated_dates"] == ["2026-03-10"]
+
+
+def test_evaluator_returns_screening_metadata_and_is_deterministic_for_same_cache(tmp_path):
+    context = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+    key = _key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )
+    CacheStorage(tmp_path).save(_day_cache(key))
+
+    first_trades, first_metrics, first_strategy = evaluate_from_nautilus_cache(
+        strategy_name=STRATEGY_NAME,
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=tmp_path,
+        execution_mode="compat_fixed_slippage",
+    )
+    second_trades, second_metrics, second_strategy = evaluate_from_nautilus_cache(
+        strategy_name=STRATEGY_NAME,
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=tmp_path,
+        execution_mode="compat_fixed_slippage",
+    )
+
+    assert first_metrics["result_class"] == "SCREENING"
+    assert first_metrics["cache_source"] == "nautilus_native"
+    assert first_metrics["cache_stats"]["requested_dates"] == ["2026-03-10"]
+    assert first_metrics["cache_stats"]["validated_dates"] == ["2026-03-10"]
+    assert first_metrics["cache_stats"]["cache_dir"] == str(tmp_path)
+    assert first_metrics["cache_stats"]["code_hash"] == context.code_hash
+    assert first_metrics["cache_stats"]["actor_plan_hash"] == default_actor_plan_hash()
+    assert first_metrics["cache_stats"]["execution_mode"] == "compat_fixed_slippage"
+    assert first_metrics["cache_stats"]["validation_status"] == "valid"
+    assert first_metrics["cache_stats"]["result_usage"] == "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
+    assert first_trades == second_trades
+    assert first_metrics == second_metrics
+    assert first_strategy._sim.equity_curve == second_strategy._sim.equity_curve

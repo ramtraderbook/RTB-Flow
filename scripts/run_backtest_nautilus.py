@@ -184,7 +184,12 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--use-nautilus-cache", action="store_true",
-        help="Use Nautilus-native indicator cache (500x speedup, Nautilus fidelity).",
+        help="Use Nautilus-native indicator cache (SCREENING only; fresh replay required for validation).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default=os.path.join(PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"),
+        help="Nautilus-native cache directory for --use-nautilus-cache. Default: data/nautilus_indicator_cache/btcusdt_precise.",
     )
     parser.add_argument(
         "--use-indicator-cache", action="store_true",
@@ -1002,6 +1007,15 @@ def main() -> None:
         )
         sys.exit(1)
 
+    if args.use_nautilus_cache and config.execution_mode != "compat_fixed_slippage":
+        print(
+            "\nError: Nautilus-native cache screening supports only "
+            "--execution-mode compat_fixed_slippage in Slice A.\n"
+            f"Requested execution mode: {config.execution_mode}\n"
+            "Run fresh Nautilus replay without --use-nautilus-cache for native fills.\n"
+        )
+        sys.exit(1)
+
     native_gate_status = get_gate_status()
     if config.execution_mode == "nautilus_trade_fill" and native_gate_status["gate_status"] == "failed":
         failed = ", ".join(native_gate_status.get("failed_gates") or ["unknown"])
@@ -1056,6 +1070,9 @@ def main() -> None:
             fees_pct=args.fees_pct,
             slippage_pct=args.slippage_pct,
             strategies_dir=args.strategies_dir,
+            cache_dir=args.cache_dir,
+            execution_mode=config.execution_mode,
+            symbol=args.symbol,
             verbose=show_progress,
         )
 
@@ -1066,12 +1083,10 @@ def main() -> None:
         metrics["indicator_coverage"] = coverage
         metrics["validation_status"] = plan.validation_status
         metrics["execution_mode"] = config.execution_mode
-        metrics["cache_stats"] = {
-            "cache_mode": "nautilus_native",
-            "cache_source": "nautilus_native",
-            "elapsed_s": round(elapsed, 1),
-            "fidelity": "nautilus_actors",
-        }
+        cache_stats = dict(metrics.get("cache_stats") or {})
+        cache_stats["elapsed_s"] = round(elapsed, 1)
+        cache_stats["fidelity"] = "nautilus_actors"
+        metrics["cache_stats"] = cache_stats
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,

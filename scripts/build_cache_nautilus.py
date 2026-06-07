@@ -14,9 +14,9 @@ Usage:
   python scripts/build_cache_nautilus.py --from 2026-01-01 --to 2026-06-30
   python scripts/build_cache_nautilus.py --from 2026-03-01 --to 2026-03-15 --strategy momentum_long
 
-The strategy argument is optional — with it, only actors needed by that strategy
-are run (faster build, but cache is specific to that strategy's indicator set).
-Without it, all 19 actors run (full coverage, usable by any strategy).
+The strategy argument is optional metadata for operator traceability. Slice A
+always builds with the full canonical actor plan so the cache key and payload do
+not falsely validate a strategy-specific partial actor set as reusable cache.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--symbol", default="btcusdt")
     p.add_argument("--data-dir", default=os.path.join(PROJECT_ROOT, "data"))
     p.add_argument("--strategies-dir", default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"))
-    p.add_argument("--cache-dir", default=os.path.join(PROJECT_ROOT, "data", "indicator_cache", "btcusdt_precise"))
+    p.add_argument("--cache-dir", default=os.path.join(PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"))
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
     p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
     p.add_argument("--verbose", "-v", action="store_true")
@@ -105,7 +105,7 @@ def _build_chunk(
         CacheKey,
         DayCache,
         RegistrySnapshot,
-        _compute_hash_for_backend_nautilus,
+        resolve_nautilus_cache_context,
     )
     from backend_nautilus.registry.adapter import RegistryAdapter
 
@@ -121,6 +121,7 @@ def _build_chunk(
     import pandas as pd
 
     from backend_nautilus.data.catalog_helpers import make_instrument, trade_ticks_from_df, bars_from_df
+    from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
 
     DATA_DIR = Path(args.data_dir)
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -144,10 +145,6 @@ def _build_chunk(
     )
 
     storage = CacheStorage(Path(args.cache_dir))
-    code_hash = _compute_hash_for_backend_nautilus()
-    actor_plan_hash = "full_plan"
-    if args.strategy:
-        actor_plan_hash = f"strategy:{args.strategy}"
 
     save_dates: set[str] = set()
     first_save_ms = 0
@@ -158,23 +155,24 @@ def _build_chunk(
         if first_save_ms == 0 or int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) >= first_save_ms:
             save_dates.add(d)
 
-    if args.strategy:
-        from backend_nautilus.backtest.actor_planner import plan_for_strategies, PlannerMode
-        from backend_nautilus.signals.strategy_loader import load_strategies
-        strats = load_strategies(STRATEGIES_DIR, strategy_name=args.strategy)
-        plan = plan_for_strategies(strats.values(), mode="precise", planner_mode=PlannerMode.WARN)
-        actors, strat = build_raw_actors_and_strategy(
-            registry=registry, data_dir=DATA_DIR, instrument_id=INSTRUMENT_ID,
-            replay_start_ms=chunk_days[0][1], strategies_dir=STRATEGIES_DIR,
-            backtest_config=config, live_mode=False, verbose=args.verbose,
-            actor_plan=plan,
-        )
-    else:
-        actors, strat = build_raw_actors_and_strategy(
-            registry=registry, data_dir=DATA_DIR, instrument_id=INSTRUMENT_ID,
-            replay_start_ms=chunk_days[0][1], strategies_dir=STRATEGIES_DIR,
-            backtest_config=config, live_mode=False, verbose=args.verbose,
-        )
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+
+    plan = full_actor_plan()
+    cache_context = resolve_nautilus_cache_context(
+        symbol=args.symbol,
+        execution_mode="compat_fixed_slippage",
+        actor_plan={
+            "runtime_plan": "full_canonical",
+            "plan_source": "actor_planner.full_actor_plan",
+            "plan": plan.to_metadata(),
+        },
+    )
+    actors, strat = build_raw_actors_and_strategy(
+        registry=registry, data_dir=DATA_DIR, instrument_id=INSTRUMENT_ID,
+        replay_start_ms=chunk_days[0][1], strategies_dir=STRATEGIES_DIR,
+        backtest_config=config, live_mode=False, verbose=args.verbose,
+        actor_plan=plan,
+    )
 
     engine = BacktestEngine(BacktestEngineConfig(
         trader_id=TraderId("RTB-CACHE-001"),
@@ -185,9 +183,11 @@ def _build_chunk(
         base_currency=USDT, starting_balances=[Money(500.0, USDT)],
         default_leverage=Decimal("5"),
     )
+    snapper = BarSnapshotActor(registry, INSTRUMENT_ID)
     engine.add_instrument(instrument)
     for actor in actors:
         engine.add_actor(actor)
+    engine.add_actor(snapper)
     engine.add_strategy(strat)
 
     days_cached = 0
@@ -208,6 +208,7 @@ def _build_chunk(
             engine.add_data(ticks, sort=False)
             engine.add_data(bars, sort=False)
             engine.sort_data()
+            snapper.clear()
             engine.run(streaming=True)
             engine.clear_data()
 
@@ -218,39 +219,37 @@ def _build_chunk(
             continue
 
         if day_str in save_dates:
-            # Capture final snapshots for the day from the registry
-            snapshots_list: list = []
-            last_bar_ts = 0
-            current_values = {}
-
-            for key in _get_registry_keys(registry):
-                val = registry.get(key)
-                if val is not None:
-                    current_values[key] = val
-
-            # Get last timestamp from the day's data
-            day_end_ms = int((datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)).timestamp() * 1000)
-
-            # Create one snapshot at end of day with all accumulated values
-            snapshots_list.append(RegistrySnapshot(
-                timestamp_ms=day_end_ms,
-                values=current_values,
-                metadata={"day": day_str, "ticks": len(df)},
-            ))
+            snapshots_list = [
+                RegistrySnapshot(
+                    timestamp_ms=int(snap["ts_event_ms"]),
+                    values=dict(snap.get("values") or {}),
+                    metadata={"boundary": "5m_bar_close", "day": day_str, "ts_event_ns": snap.get("ts_event_ns")},
+                )
+                for snap in snapper.snapshots
+            ]
 
             key = CacheKey(
                 date=day_str,
-                symbol=args.symbol.upper(),
-                code_hash=code_hash,
-                actor_plan_hash=actor_plan_hash,
-                execution_mode="compat_fixed_slippage",
+                symbol=cache_context.symbol,
+                code_hash=cache_context.code_hash,
+                actor_plan_hash=cache_context.actor_plan_hash,
+                execution_mode=cache_context.execution_mode,
             )
 
             day_cache = DayCache(
                 key=key,
-                snapshots=[RegistrySnapshot(ts, vals, meta) for ts, vals, meta in
-                           [(s.timestamp_ms, s.values, s.metadata) for s in snapshots_list]],
+                snapshots=snapshots_list,
                 total_ticks=len(df),
+                metadata={
+                    "builder": "scripts/build_cache_nautilus.py",
+                    "mode": "precise",
+                    "snapshot_boundary": "5m_bar_close",
+                    "warmup_days": args.warmup_days,
+                    "chunk_days": args.chunk_days,
+                    "actor_plan": cache_context.actor_plan,
+                    "cache_dir": str(args.cache_dir),
+                    "target_strategy": args.strategy,
+                },
             )
 
             # Check if already cached and skip unless forced
@@ -278,17 +277,24 @@ def main() -> None:
     logging.basicConfig(level=log_level, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 
     days = _parse_dates(args.date_from, args.date_to)
+    cache_context = resolve_nautilus_cache_context(symbol=args.symbol, execution_mode="compat_fixed_slippage")
+
     print(f"\nIndicator Cache Builder — Nautilus")
     print(f"  Range:   {args.date_from} → {args.date_to} ({len(days)} days)")
     print(f"  Cache:   {args.cache_dir}")
+    print(f"  Symbol:  {cache_context.symbol}")
+    print(f"  Mode:    {cache_context.execution_mode}")
+    print(f"  Code:    {cache_context.code_hash}")
+    print(f"  Plan:    {cache_context.actor_plan_hash} (full canonical)")
     if args.strategy:
-        print(f"  Strategy: {args.strategy} (targeted actors)")
+        print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 
     chunks = _chunk_days(days, args.chunk_days, args.warmup_days)
     print(f"  Chunks:  {len(chunks)} (chunk={args.chunk_days}d, warmup={args.warmup_days}d)")
 
     if args.dry_run:
         print("\n[Dry-run] Would process:")
+        print(f"  Validation key: symbol={cache_context.symbol} execution_mode={cache_context.execution_mode} code_hash={cache_context.code_hash} actor_plan_hash={cache_context.actor_plan_hash}")
         for i, chunk in enumerate(chunks):
             save_days = chunk[args.warmup_days:] if args.warmup_days > 0 and len(chunk) > args.warmup_days else chunk
             warmup_days = chunk[:args.warmup_days] if args.warmup_days > 0 else []
@@ -320,6 +326,7 @@ def main() -> None:
     print(f"Done. {total_cached} day(s) in {elapsed:.1f}s")
     print(f"Total ticks: {total_ticks:,}")
     print(f"Cache: {args.cache_dir}")
+    print(f"Validation key: symbol={cache_context.symbol} execution_mode={cache_context.execution_mode} code_hash={cache_context.code_hash} actor_plan_hash={cache_context.actor_plan_hash}")
     print(f"{'='*60}")
 
 
