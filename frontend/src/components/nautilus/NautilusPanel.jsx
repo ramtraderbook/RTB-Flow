@@ -370,7 +370,9 @@ export default function NautilusPanel() {
   const [executionMode, setExecutionMode] = useState('compat_fixed_slippage')
   const [plannerMode, setPlannerMode] = useState('warn')
   const [maxTicks, setMaxTicks] = useState('')
-  const [useIndicatorCache, setUseIndicatorCache] = useState(false)
+  const DEFAULT_NAUTILUS_CACHE_DIR = 'data/nautilus_indicator_cache/btcusdt_precise'
+  const [cacheMode, setCacheMode] = useState('none')
+  const [cacheDir, setCacheDir] = useState(DEFAULT_NAUTILUS_CACHE_DIR)
   const [allowNativeExperimental, setAllowNativeExperimental] = useState(false)
 
   // ── Run state ──────────────────────────────────────────────────────────────
@@ -527,8 +529,12 @@ export default function NautilusPanel() {
       execution_mode: executionMode,
       planner_mode: plannerMode,
       max_ticks: maxTicks ? parseInt(maxTicks, 10) : null,
-      use_indicator_cache: useIndicatorCache,
+      cache_mode: cacheMode,
       allow_native_experimental: allowNativeExperimental,
+    }
+
+    if (cacheMode === 'nautilus_native' && cacheDir.trim()) {
+      body.cache_dir = cacheDir.trim()
     }
 
     try {
@@ -571,6 +577,8 @@ export default function NautilusPanel() {
   }
 
   const isRunning = runStatus?.status === 'running' || runStatus?.status === 'queued'
+  const cacheModeIncompatible =
+    cacheMode === 'nautilus_native' && executionMode !== 'compat_fixed_slippage'
   const isDone = runStatus?.status === 'done'
   const isError = runStatus?.status === 'error'
 
@@ -585,13 +593,38 @@ export default function NautilusPanel() {
   const validationStatus = result?.validation_status || m.validation_status
   const cacheStats = result?.cache_stats || m.cache_stats
   const cacheSource = result?.cache_source || m.cache_source
-  const cacheBadge = cacheStats
-    ? (cacheStats.cache_mode === 'nautilus_native'
-      ? `Cache: nautilus_native (${cacheStats.elapsed_s ?? '?'}s)`
-      : `Cache: ${cacheStats.days_cached ?? '?'} / ${cacheStats.days_total ?? '?'} days`)
-    : cacheSource
-      ? `Cache: ${cacheSource}`
-      : null
+  const cacheCoverage = cacheStats
+    ? (cacheStats.days_cached != null
+      ? `${cacheStats.days_cached} / ${cacheStats.days_total} days`
+      : cacheStats.validated_dates?.length != null
+        ? `${cacheStats.validated_dates.length}/${cacheStats.requested_dates?.length ?? '?'} days`
+        : null)
+    : null
+  const cacheBadge = cacheSource && cacheSource !== 'none'
+    ? cacheSource === 'nautilus_native'
+      ? `Nautilus-native (SCREENING)${cacheCoverage ? ' · ' + cacheCoverage : ''}${cacheStats?.elapsed_s != null ? ' · ' + cacheStats.elapsed_s + 's' : ''}`
+      : cacheSource === 'legacy_indicator_bridge'
+        ? `Legacy cache${cacheCoverage ? ' · ' + cacheCoverage : ''}`
+        : `Cache: ${cacheSource}`
+    : null
+  const cacheTooltip = cacheSource && cacheSource !== 'none' && cacheStats
+    ? [
+        `cache_source: ${cacheSource}`,
+        `cache_mode: ${cacheStats.cache_mode ?? 'N/A'}`,
+        cacheStats.validated_dates?.length
+          ? `validated_dates: ${cacheStats.validated_dates.join(', ')}`
+          : null,
+        cacheStats.missing_dates?.length
+          ? `missing_dates: ${cacheStats.missing_dates.join(', ')}`
+          : null,
+        cacheStats.requested_dates?.length
+          ? `requested_dates: ${cacheStats.requested_dates.join(', ')}`
+          : null,
+        cacheStats.elapsed_s != null
+          ? `elapsed_s: ${cacheStats.elapsed_s}`
+          : null,
+      ].filter(Boolean).join('\n')
+    : null
   const resultClass = result?.result_class || m.result_class
   const gateStatus = result?.gate_status || m.gate_status
   const gateMetadata = result?.gate_metadata || m.gate_metadata
@@ -828,11 +861,44 @@ export default function NautilusPanel() {
                 <div style={S.label}>Max Ticks</div>
                 <input type="number" style={S.input} value={maxTicks} min="1" placeholder="no limit" onChange={(e) => setMaxTicks(e.target.value)} disabled={isRunning} />
               </div>
-              <label style={{ ...S.col, color: '#9ca3af', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, marginTop: 18 }}>
-                <input type="checkbox" checked={useIndicatorCache} onChange={(e) => setUseIndicatorCache(e.target.checked)} disabled={isRunning} />
-                use indicator cache
-              </label>
+              <div style={S.col}>
+                <div style={S.label}>Cache Mode</div>
+                <select
+                  value={cacheMode}
+                  onChange={(e) => {
+                    setCacheMode(e.target.value)
+                    if (e.target.value !== 'nautilus_native') setCacheDir('')
+                    else setCacheDir(DEFAULT_NAUTILUS_CACHE_DIR)
+                  }}
+                  disabled={isRunning}
+                  style={S.select}
+                >
+                  <option value="none">No cache (fresh replay)</option>
+                  <option value="nautilus_native">Nautilus-native cache (SCREENING only)</option>
+                  <option value="legacy">Legacy indicator cache (bridge, deprecated)</option>
+                </select>
+              </div>
             </div>
+            {cacheMode === 'nautilus_native' && (
+              <div style={S.row}>
+                <div style={S.col}>
+                  <div style={S.label}>Cache Directory</div>
+                  <input
+                    type="text"
+                    value={cacheDir}
+                    onChange={(e) => setCacheDir(e.target.value)}
+                    disabled={isRunning}
+                    placeholder={DEFAULT_NAUTILUS_CACHE_DIR}
+                    style={S.input}
+                  />
+                </div>
+              </div>
+            )}
+            {cacheModeIncompatible && (
+              <div style={S.banner('danger')}>
+                ⚠ Nautilus-native cache requires execution_mode = compat_fixed_slippage
+              </div>
+            )}
             <label style={{ color: '#9ca3af', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
               <input
                 type="checkbox"
@@ -943,11 +1009,15 @@ export default function NautilusPanel() {
                     {validationStatus}
                   </span>
                 )}
-                {cacheBadge && <span style={S.tag('info')}>{cacheBadge}</span>}
+                {cacheBadge && <span style={S.tag('info')} title={cacheTooltip}>{cacheBadge}</span>}
               </div>
               {resultClass === 'SCREENING' && (
                 <div style={S.banner('warn')}>
-                  ⚠ Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.
+                  ⚠ {cacheSource === 'nautilus_native'
+                    ? 'Nautilus-native cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'
+                    : cacheSource === 'legacy_indicator_bridge'
+                      ? 'Legacy cache screening result (bridge, lenient validation) — rebuild with --use-nautilus-cache when possible and validate with fresh Nautilus replay before claiming edge.'
+                      : 'Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'}
                 </div>
               )}
               {resultClass === 'EXPERIMENTAL' && (

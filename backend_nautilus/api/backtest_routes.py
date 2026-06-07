@@ -39,7 +39,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import yaml as _yaml
 
@@ -109,6 +109,8 @@ class _BacktestRun:
         use_indicator_cache: bool = False,
         allow_native_experimental: bool = False,
         yaml_inline: bool = False,
+        cache_mode: str = "none",
+        cache_dir: Optional[str] = None,
     ):
         self.run_id = run_id
         self.strategy = strategy
@@ -124,6 +126,8 @@ class _BacktestRun:
         self.use_indicator_cache = use_indicator_cache
         self.allow_native_experimental = allow_native_experimental
         self.yaml_inline = yaml_inline  # True when launched from paste mode
+        self.cache_mode = cache_mode
+        self.cache_dir = cache_dir
 
         self.status = "queued"
         self.progress_pct: float = 0.0
@@ -154,6 +158,8 @@ class _BacktestRun:
             "max_ticks": self.max_ticks,
             "use_indicator_cache": self.use_indicator_cache,
             "allow_native_experimental": self.allow_native_experimental,
+            "cache_mode": self.cache_mode,
+            "cache_dir": self.cache_dir,
             "status": self.status,
             "progress_pct": self.progress_pct,
             "status_message": self.status_message,
@@ -396,6 +402,64 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     }
 
 
+# ── Cache request resolution ───────────────────────────────────────────────────
+
+_CACHE_MODES = {"none", "nautilus_native", "legacy"}
+
+
+def _resolve_cache_request(body: RunBody) -> tuple[str, Optional[str], list[str]]:
+    """Normalise and validate cache_mode / use_indicator_cache / cache_dir.
+
+    Returns:
+        (resolved_cache_mode, resolved_cache_dir, warnings)
+
+    Raises:
+        HTTPException(400) on illegal combinations.
+    """
+    resolved_mode = body.cache_mode or "none"
+    warnings: list[str] = []
+
+    # Deprecated shim
+    if body.use_indicator_cache is True:
+        warnings.append(
+            "use_indicator_cache is deprecated, set cache_mode='legacy' or 'none'"
+        )
+        if resolved_mode == "nautilus_native":
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "Conflicting cache selection",
+                    "errors": [
+                        "use_indicator_cache is deprecated and cannot be combined "
+                        "with cache_mode='nautilus_native'"
+                    ],
+                },
+            )
+        if resolved_mode in ("none", "legacy"):
+            resolved_mode = "legacy"
+
+    # Nautilus-native requires compat_fixed_slippage
+    if resolved_mode == "nautilus_native" and body.execution_mode != "compat_fixed_slippage":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Incompatible cache and execution mode",
+                "errors": [
+                    "cache_mode='nautilus_native' requires "
+                    "execution_mode='compat_fixed_slippage'"
+                ],
+            },
+        )
+
+    # Resolve cache directory
+    if resolved_mode == "nautilus_native" and body.cache_dir:
+        resolved_cache_dir = body.cache_dir.strip() or None
+    else:
+        resolved_cache_dir = None  # silently ignore stale values
+
+    return resolved_mode, resolved_cache_dir, warnings
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 class ValidateYamlBody(BaseModel):
@@ -429,7 +493,9 @@ class RunBody(BaseModel):
     execution_mode: str = "compat_fixed_slippage"
     planner_mode: str = "warn"
     max_ticks: Optional[int] = None
-    use_indicator_cache: bool = False
+    cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
+    cache_dir: Optional[str] = None
+    use_indicator_cache: bool = False  # DEPRECATED: use cache_mode='legacy' instead
     allow_native_experimental: bool = False
 
 
@@ -535,6 +601,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         )
     if body.max_ticks is not None and body.max_ticks < 1:
         raise HTTPException(status_code=400, detail="max_ticks must be >= 1 when provided")
+
+    # Resolve cache request (may raise 400 on illegal combinations)
+    resolved_cache_mode, resolved_cache_dir, cache_warnings = _resolve_cache_request(body)
+
     # Create run
     run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
@@ -552,6 +622,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         use_indicator_cache=body.use_indicator_cache,
         allow_native_experimental=body.allow_native_experimental,
         yaml_inline=yaml_inline,
+        cache_mode=resolved_cache_mode,
+        cache_dir=resolved_cache_dir,
     )
     _RUNS[run_id] = run
     _prune_runs()
@@ -592,8 +664,13 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     ]
     if body.max_ticks is not None:
         cmd.extend(["--max-ticks", str(body.max_ticks)])
-    if body.use_indicator_cache:
+    if resolved_cache_mode == "nautilus_native":
+        cmd.append("--use-nautilus-cache")
+        if resolved_cache_dir:
+            cmd.extend(["--cache-dir", resolved_cache_dir])
+    elif resolved_cache_mode == "legacy":
         cmd.append("--use-indicator-cache")
+    # none: no cache flags
     if body.allow_native_experimental:
         cmd.append("--allow-native-experimental")
     if body.execution_mode == "nautilus_trade_fill":
@@ -669,6 +746,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
 
     status_dict = run.to_status_dict()
     status_dict["available_days"] = available_days
+    if cache_warnings:
+        status_dict["warnings"] = cache_warnings
+        response.headers["Deprecation"] = "true"
     _set_native_parity_headers(response, body.execution_mode)
     return status_dict
 
@@ -730,6 +810,11 @@ async def get_run_result(run_id: str, response: Response) -> dict:
     gate_status = metrics.get("gate_status")
     gate_metadata = metrics.get("gate_metadata")
     cache_source = metrics.get("cache_source")
+
+    # Normalize cache_source: None, "", and "none" → null
+    if cache_source in (None, "", "none"):
+        cache_source = None
+
     _set_native_parity_headers(response, execution_mode)
 
     out = {
@@ -743,6 +828,8 @@ async def get_run_result(run_id: str, response: Response) -> dict:
         "gate_status": gate_status,
         "gate_metadata": gate_metadata,
         "cache_source": cache_source,
+        "cache_mode": run.cache_mode,
+        "cache_dir": run.cache_dir,
         "actor_plan": actor_plan,
         "cache_stats": cache_stats,
         **result,

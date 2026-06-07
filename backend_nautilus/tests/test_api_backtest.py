@@ -587,6 +587,320 @@ def test_parse_progress_zero_total_days():
     assert "Starting" in msg
 
 
+# ── Cache mode tests ──────────────────────────────────────────────────────────
+
+
+def test_cache_mode_default_none_sends_no_cache_flag(client, tmp_path):
+    """When cache_mode is omitted (or explicit 'none'), no cache flags appear in command."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22401)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body())
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--use-nautilus-cache" not in cmd
+    assert "--use-indicator-cache" not in cmd
+    assert "--cache-dir" not in cmd
+
+
+def test_cache_mode_nautilus_native_sends_flag(client, tmp_path):
+    """cache_mode=nautilus_native with compat mode adds --use-nautilus-cache."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22402)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                cache_mode="nautilus_native",
+                execution_mode="compat_fixed_slippage",
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--use-nautilus-cache" in cmd
+    assert "--use-indicator-cache" not in cmd
+    assert "--cache-dir" not in cmd
+
+
+def test_cache_mode_nautilus_native_with_dir_sends_both_flags(client, tmp_path):
+    """cache_mode=nautilus_native with cache_dir adds both flags."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22403)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                cache_mode="nautilus_native",
+                cache_dir="/custom/path",
+                execution_mode="compat_fixed_slippage",
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--use-nautilus-cache" in cmd
+    assert "--cache-dir" in cmd
+    # --cache-dir and /custom/path should be consecutive
+    cache_dir_idx = cmd.index("--cache-dir")
+    assert cmd[cache_dir_idx + 1] == "/custom/path"
+    assert "--use-indicator-cache" not in cmd
+
+
+def test_cache_mode_legacy_sends_indicator_flag(client, tmp_path):
+    """cache_mode=legacy adds --use-indicator-cache."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22404)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(cache_mode="legacy"),
+        )
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--use-indicator-cache" in cmd
+    assert "--use-nautilus-cache" not in cmd
+    assert "--cache-dir" not in cmd
+
+
+def test_cache_dir_ignored_for_legacy_mode(client, tmp_path):
+    """cache_dir is silently ignored when cache_mode=legacy."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22405)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(cache_mode="legacy", cache_dir="/some/path"),
+        )
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--cache-dir" not in cmd
+    assert "--use-indicator-cache" in cmd
+
+
+def test_nautilus_native_with_incompatible_execution_mode_returns_400(client):
+    """cache_mode=nautilus_native with nautilus_trade_fill returns 400 and does NOT call Popen."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch("subprocess.Popen") as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                cache_mode="nautilus_native",
+                execution_mode="nautilus_trade_fill",
+            ),
+        )
+
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+    detail = resp.json()["detail"]
+    assert "cache_mode" in str(detail).lower() or "nautilus_native" in str(detail).lower()
+    assert "execution_mode" in str(detail).lower()
+
+
+def test_use_indicator_cache_shim_coerced_to_legacy(client, tmp_path):
+    """use_indicator_cache=True with omitted cache_mode resolves to legacy with deprecation."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22407)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(use_indicator_cache=True),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Deprecation") == "true"
+    data = resp.json()
+    assert "warnings" in data
+    assert any("deprecated" in w.lower() for w in data["warnings"])
+    cmd = popen.call_args.args[0]
+    assert "--use-indicator-cache" in cmd
+    assert "--use-nautilus-cache" not in cmd
+
+
+def test_use_indicator_cache_true_with_explicit_cache_mode_conflict_returns_400(client):
+    """use_indicator_cache=True + cache_mode=nautilus_native returns 400."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch("subprocess.Popen") as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                use_indicator_cache=True,
+                cache_mode="nautilus_native",
+                execution_mode="compat_fixed_slippage",
+            ),
+        )
+
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+    detail = resp.json()["detail"]
+    assert "conflict" in str(detail).lower() or "cannot be combined" in str(detail).lower()
+
+
+def test_use_indicator_cache_true_with_cache_mode_legacy_accepted(client, tmp_path):
+    """use_indicator_cache=True + cache_mode=legacy is accepted with deprecation."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22409)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                use_indicator_cache=True,
+                cache_mode="legacy",
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("Deprecation") == "true"
+    data = resp.json()
+    assert any("deprecated" in w.lower() for w in data.get("warnings", []))
+    cmd = popen.call_args.args[0]
+    assert "--use-indicator-cache" in cmd
+
+
+def test_run_record_persists_resolved_cache_mode_and_dir(client, tmp_path):
+    """The run status payload includes the resolved cache_mode and cache_dir."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22410)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            json=_valid_run_body(
+                cache_mode="nautilus_native",
+                cache_dir="/custom/path",
+                execution_mode="compat_fixed_slippage",
+            ),
+        )
+
+    assert resp.status_code == 200, resp.text
+    run_id = resp.json()["run_id"]
+
+    status_resp = client.get(f"{_BASE}/runs/{run_id}/status")
+    assert status_resp.status_code == 200
+    data = status_resp.json()
+    assert data.get("cache_mode") == "nautilus_native"
+    assert data.get("cache_dir") == "/custom/path"
+
+
+def test_result_payload_includes_cache_mode_and_dir(client, tmp_path):
+    """GET /runs/{run_id}/result includes top-level cache_mode and cache_dir from run record."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    run = routes_mod._BacktestRun(
+        run_id="done_cache",
+        strategy="momentum_long",
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        capital=500,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="compat_fixed_slippage",
+        cache_mode="nautilus_native",
+        cache_dir="/custom/path",
+    )
+    run.status = "done"
+    run.out_dir = tmp_path
+    (tmp_path / "metrics.json").write_text(json.dumps({
+        "execution_mode": "compat_fixed_slippage",
+        "cache_source": "nautilus_native",
+    }), encoding="utf-8")
+
+    with patch.dict(routes_mod._RUNS, {"done_cache": run}, clear=False):
+        resp = client.get(f"{_BASE}/runs/done_cache/result")
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data.get("cache_mode") == "nautilus_native"
+    assert data.get("cache_dir") == "/custom/path"
+    # cache_source still passed through from metrics
+    assert data.get("cache_source") == "nautilus_native"
+
+
 def test_status_includes_status_message_field(client, tmp_path):
     """GET /runs/{run_id}/status includes status_message in response."""
     import backend_nautilus.api.backtest_routes as routes_mod
