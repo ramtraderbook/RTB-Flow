@@ -333,7 +333,11 @@ class YAMLSignalStrategy(Strategy):
                         trade.get("exit_price"), trade.get("exit_intended_price")
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
-                    "pnl_gross": trade.get("realized_pnl"),
+                    "pnl_gross": (
+                        self._native_float(trade.get("realized_pnl"))
+                        + self._native_float(trade.get("entry_fee"))
+                        + self._native_float(trade.get("exit_fee"))
+                    ),
                     "pnl_net": trade.get("realized_pnl"),
                     "entry_fee": trade.get("entry_fee"),
                     "exit_fee": trade.get("exit_fee"),
@@ -628,14 +632,15 @@ class YAMLSignalStrategy(Strategy):
         self.submit_order(order)
 
     def _native_entry_quantity(self, sig: Signal, price: float) -> float:
-        """Calculate native order quantity using the same sizing inputs as compat.
+        """Calculate native order quantity using rolling equity as capital base.
 
-        This mirrors TradeSimulator's entry notional calculation, but converts the
-        resulting notional to BTC quantity for Nautilus orders. It intentionally
-        uses BacktestConfig.initial_capital until portfolio-backed sizing is added.
+        Uses self._native_current_equity (updated on each on_position_closed) so
+        that sizing shrinks after a loss and grows after a win, matching
+        TradeSimulator rolling-capital behaviour. leverage / max_pct /
+        sizing_mode_override still come from BacktestConfig.
         """
         cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
-        capital = float(getattr(cfg, "initial_capital", 0.0) or 0.0)
+        capital = float(self._native_current_equity)
         leverage = float(getattr(cfg, "leverage", 1) or 1)
         max_pct = float(getattr(cfg, "max_position_size_pct", 100.0) or 100.0)
         override = getattr(cfg, "sizing_mode_override", "strategy")
