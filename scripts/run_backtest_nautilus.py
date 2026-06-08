@@ -42,7 +42,7 @@ PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 # is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
 FIDELITY_GATES_SUMMARY = os.path.join(PROJECT_ROOT, "fidelity_gates_summary.json")
-EXPECTED_FIDELITY_GATES = ["wall_clock", "determinism", "signal_parity"]
+EXPECTED_FIDELITY_GATES = ["wall_clock", "determinism", "signal_parity", "trade_parity"]
 RESULT_VALIDATED = "VALIDATED"
 RESULT_SCREENING = "SCREENING"
 RESULT_EXPERIMENTAL = "EXPERIMENTAL"
