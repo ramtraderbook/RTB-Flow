@@ -485,9 +485,11 @@ class YAMLSignalStrategy(Strategy):
                         self._sim.on_signal(sig, price, now_ms)
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
-                        # ExitConfig() defaults — real SL/TP levels are on the
-                        # signal; exit tracking is Nautilus-native (future slice).
-                        self._current_position = OpenPosition.from_signal(sig, ExitConfig())
+                        # Load the strategy's actual exit_config so tp1_close_pct,
+                        # exit_on_context_invalidation, and max_hold_seconds match
+                        # the YAML — same as the compat path (lines 483-484).
+                        exit_config = self._load_exit_config(strategy)
+                        self._current_position = OpenPosition.from_signal(sig, exit_config)
                         self._submit_native_entry(sig, price, now_ms)
                         logger.info(
                             "[%s] native entry submitted signal=%s price=%.2f ts=%d",
