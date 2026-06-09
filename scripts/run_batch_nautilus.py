@@ -27,7 +27,7 @@ import argparse
 import json
 import sys
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # ── Path setup ─────────────────────────────────────────────────────────────────
@@ -84,8 +84,8 @@ def _summary_row(name: str, metrics: dict) -> dict:
     return {
         "strategy": name,
         "total_trades": metrics.get("total_trades", 0),
-        "win_rate": metrics.get("win_rate", 0.0),
-        "pnl_net": metrics.get("total_pnl_net", 0.0),
+        "win_rate": metrics.get("win_rate", 0.0),  # already 0-100 scale
+        "pnl_net": metrics.get("total_pnl", 0.0),
         "final_capital": metrics.get("final_capital", 0.0),
         "result_class": metrics.get("result_class", "SCREENING"),
         "cache_source": metrics.get("cache_source", ""),
@@ -107,7 +107,7 @@ def _print_summary(rows: list[dict]) -> None:
         cols = [
             r["strategy"],
             str(r["total_trades"]),
-            f"{r['win_rate'] * 100:.1f}%" if r["total_trades"] else "—",
+            f"{r['win_rate']:.1f}%" if r["total_trades"] else "—",
             f"${r['pnl_net']:+,.2f}",
             f"${r['final_capital']:,.2f}",
             r["result_class"],
@@ -143,7 +143,7 @@ def main() -> None:
     )
 
     # Output directory
-    timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     out_dir = Path(PROJECT_ROOT) / "results" / f"batch_{timestamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
