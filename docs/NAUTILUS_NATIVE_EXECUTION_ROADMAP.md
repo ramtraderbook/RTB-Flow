@@ -2,7 +2,7 @@
 
 > **Decision:** Continue with NautilusTrader as the backbone. Do NOT rewrite from scratch.
 > **Immediate priority:** Paper/live same-path gate (Phase 4) is the next blocking milestone after Phase 1–2 completion.
-> **Last updated:** 2026-06-05
+> **Last updated:** 2026-06-06
 
 ---
 
@@ -34,10 +34,13 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 | Compat fixed-slippage baseline | **DONE** | `compat_fixed_slippage` preserved as regression bridge; parity tests pass |
 | 19 indicator actors (Módulos 3.0/3.1/3.3) | **DONE** | Byte-exact parity; TechnicalIndicatorsActor (115 keys in 5 TFs) |
 | Actor dependency planner | **PARTIAL** | Planner exists; minimal plan not parity-equivalent (divergence confirmed) |
-| Cache consolidation (Phase 3) | **PARTIAL** | Two cache paths coexist; canonical cache is screening only |
+| Strict Nautilus-native cache contract | **DONE** | Physically distinct path, strict key, `SCREENING` only |
+| API/UI cache-mode clarity | **DONE** | `cache_mode=none|nautilus_native|legacy`; UI selector maps to API |
+| Legacy cache bridge | **RETAINED / DEPRECATED** | Compatibility screening only; not native cache validation |
+| Nautilus mass batch / Generator integration | **PENDING** | Future screening workflow |
+| Stable performance targets | **PENDING** | No speed target in current playbook |
 | Paper/live same-path gate (Phase 4) | **PENDING** | Paper uses `TradeSimulator`; no exec client for live |
 | L2/depth fill model (Phase 5) | **PENDING** | `nautilus_l2_fill` not implemented |
-| Performance: full replay mass screening | **PENDING** | ~8.2s for 50k ticks; cache reduces but remains screening |
 
 ### What works today
 
@@ -56,10 +59,11 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 | Gap | Impact | Evidence |
 |-----|--------|----------|
 | Paper live uses `TradeSimulator`, no exec client | Paper/live are not same-path as backtest | `run_live_nautilus.py` paper mode has no exec client |
-| Two cache paths coexist | Drift risk; screening results can diverge from fresh replay | `cache.py` (canonical) vs `nautilus_cache.py` (legacy path) |
+| Legacy bridge retained beside native cache | Operator confusion if docs are stale; bridge is compatibility `SCREENING`, not native validation | Use `cache_mode` names and `docs/NAUTILUS_BACKTESTER_USAGE.md` |
+| Nautilus mass batch / Generator not integrated | Native cache is manual/bounded screening, not full strategy-hunt automation yet | Phase 3 pending work units |
 | Actor planner parity not proven at scale | Minimal plan diverges in PnL (2 trades: +0.99 vs +4.35) | `NAUTILUS_COMPLETION_PLAN.md` §Hallazgo nuevo |
 | No L2/depth fill model | Scalping fill fidelity is theoretical | `nautilus_l2_fill` not implemented |
-| Performance: ~8.2s for 50k ticks | Full replay too slow for mass screening | Exploration §2 |
+| Performance benchmark targets not stable | Full replay remains too slow for mass screening | Current playbook records commands/metadata only |
 
 ### Migration-complete criteria
 
@@ -85,8 +89,8 @@ Migration is complete ONLY when ALL of these are true:
 │    → Batch YAML evaluator over snapshots                        │
 │    → Result label: SCREENING (not validated)                    │
 │                                                                 │
-│  Use: evaluate 100+ strategies over 100+ days                   │
-│  Speed: target after Phase 3 cache consolidation                 │
+│  Use: evaluate candidate strategies before validation            │
+│  Status: manual/bounded screening now; mass batch pending        │
 │  Trust: screening only — candidates go to Lane B                │
 └─────────────────────────────────────────────────────────────────┘
 
@@ -101,7 +105,7 @@ Migration is complete ONLY when ALL of these are true:
 │    → Result label: VALIDATED                                    │
 │                                                                 │
 │  Use: final candidates, edge confirmation                       │
-│  Speed: slower by design; current full-plan runs are validation  │
+│  Status: validation-grade path, slower by design                 │
 │  Trust: execution-grade — this is the truth                     │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -138,22 +142,24 @@ Migration is complete ONLY when ALL of these are true:
 
 ---
 
-### Phase 3: Canonical Nautilus Cache Consolidation
+### Phase 3: Nautilus Cache Screening and Batch Work
 
-**Goal:** One cache path. Fast batch screening of 100+ strategies.
+**Goal:** Keep a strict Nautilus-native `SCREENING` lane while building future mass screening without weakening fresh replay validation.
 
-| Work Unit | Description | Effort |
+| Work Unit | Description | Status |
 |-----------|-------------|--------|
-| 3.1 | Remove `nautilus_cache.py` / `nautilus_cache_evaluator.py`; route all through `cache.py` | S |
-| 3.2 | Implement `build_cache_incremental.py` equivalent for Nautilus (chunked replay, warmup) | L |
-| 3.3 | Add cache-vs-fresh parity test: cached signals/trades match fresh replay | M |
-| 3.4 | Add cache invalidation on code hash / actor plan hash / execution mode change | S |
-| 3.5 | Wire cache into Generator pipeline (auto-detect, auto-fallback) | M |
-| 3.6 | Document cache usage in `docs/INDICATOR_CACHE.md` (update existing) | S |
+| 3.1 | Strict Nautilus-native cache key/path/invalidation contract | **DONE** |
+| 3.2 | Nautilus cache builder for manual/chunked screening | **DONE for manual screening** |
+| 3.3 | Cache-vs-fresh parity gates for strict cache | **DONE / on-demand gate** |
+| 3.4 | API/UI explicit cache mode (`none|nautilus_native|legacy`) | **DONE** |
+| 3.5 | Mass batch evaluator over Nautilus snapshots | **PENDING** |
+| 3.6 | Generator integration with Nautilus-native cache | **PENDING** |
+| 3.7 | Stable benchmark targets from reproducible measurements | **PENDING** |
+| 3.8 | Further retire/quarantine deprecated cache compatibility paths | **PENDING / follow-up** |
 
-**Acceptance:** `build_cache_incremental.py` builds Nautilus cache for 6 months. 100 strategies × 6 months evaluates in <15 min. Parity gate blocks stale cache.
+**Acceptance for future mass screening:** reproducible benchmark reports plus fresh replay promotion gates. No speed target is set by the current docs-only playbook.
 
-**Specs touched:** `openspec/specs/indicator-cache/spec.md` (requirements already exist).
+**Operator playbook:** `docs/NAUTILUS_BACKTESTER_USAGE.md` owns CLI/API/UI `cache_mode` semantics and screening benchmark commands.
 
 ---
 
@@ -238,8 +244,8 @@ If a work unit forecasts >400 lines, the SDD orchestrator will auto-slice into c
 |----------|------|---------|
 | Exploration | `openspec/changes/complete-nautilus-fast-fidelity-pipeline/exploration.md` | Architecture analysis, two-lane recommendation |
 | Nautilus Completion Plan | `docs/NAUTILUS_COMPLETION_PLAN.md` | Current state, migration criteria |
-| Migration Master Doc | `docs/MIGRACION_NAUTILUS.md` | Full migration history, phase status |
-| Backtester Usage | `docs/NAUTILUS_BACKTESTER_USAGE.md` | CLI reference |
+| Migration Master Doc | `docs/MIGRACION_NAUTILUS.md` | Historical migration context; superseded for current cache/backtester operation |
+| Backtester Usage | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Current CLI/API/UI cache-mode contract and screening benchmark playbook |
 | Execution Spec | `openspec/specs/execution/spec.md` | Requirements for native execution |
 | Fidelity Spec | `openspec/specs/fidelity/spec.md` | Requirements for determinism/parity gates |
 | Cache Spec | `openspec/specs/indicator-cache/spec.md` | Requirements for indicator cache |

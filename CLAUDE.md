@@ -161,7 +161,7 @@ RTB-Flow-v1.0/
 > **Guardrail crítico:** la migración NO se considera completa hasta que `YAMLSignalStrategy` envíe órdenes Nautilus y los fills/PnL salgan de `SimulatedExchange`/eventos Nautilus. El `TradeSimulator` actual es modo compatibilidad/paridad, no la ejecución final.
 >
 > Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
-> Ver `docs/MIGRACION_NAUTILUS.md` y `docs/NAUTILUS_COMPLETION_PLAN.md` para el estado completo y deuda técnica.
+> Ver `docs/NAUTILUS_BACKTESTER_USAGE.md` para operación actual, `docs/NAUTILUS_COMPLETION_PLAN.md` para estado/blockers, y `docs/MIGRACION_NAUTILUS.md` solo como contexto histórico.
 
 ---
 
@@ -356,6 +356,9 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
     --strategy momentum_long --from 2026-03-01 --to 2026-03-31 \
     --capital 1000 --leverage 5 --verbose
 # Ver referencia completa: docs/NAUTILUS_BACKTESTER_USAGE.md
+# Cache Nautilus / benchmark de screening: usar docs/NAUTILUS_BACKTESTER_USAGE.md
+# (sección "Screening Benchmark Playbook"). Toda corrida Nautilus con cache es
+# SCREENING; finalistas requieren fresh Nautilus replay sin flags de cache.
 
 # Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
 # Build incremental — idempotente, solo construye días faltantes

@@ -21,6 +21,10 @@ La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilu
 | Long backtests | Mejoraron en modo minimal, pero full plan sigue lento | Insuficiente para hunt masivo |
 | Fidelity gates | Determinism x3, wall-clock leak detector, env metadata | Alta — CI-ready |
 | Result classification | `VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED` en `metrics.json` | Alta |
+| Nautilus-native indicator cache | **DONE para screening manual/acotado** — key/path estrictos, separado del legacy cache; validación final sigue siendo fresh replay | Media-alta para contrato de screening |
+| API/UI cache mode clarity | **DONE** — `cache_mode=none|nautilus_native|legacy`; boolean deprecated mapea a legacy bridge | Alta |
+| Mass batch / Generator vía Nautilus cache | **PENDING** — integración de barridos masivos todavía no está lista | Pendiente |
+| Stable benchmark targets | **PENDING** — playbook documenta comandos/metadatos, no objetivos de velocidad | Pendiente |
 
 ## Qué NO se acepta como solución final
 
@@ -91,12 +95,15 @@ Antes de confiar en un backtest:
 
 ### 5. Performance después de fidelity
 
-Primero correctness. Después:
+Primero correctness. Después performance, sin cambiar la regla de fidelity:
 
-- catalog preconvertido;
-- cache de stream de indicadores Nautilus;
-- batch eval contra snapshots;
-- finalistas siempre pasan por backtest Nautilus completo.
+- cache Nautilus-native estricto existe para screening manual/acotado (`SCREENING` only);
+- legacy indicator bridge queda como compatibility screening deprecated;
+- falta integrar mass batch / Generator sobre snapshots Nautilus;
+- faltan benchmark targets estables basados en mediciones reproducibles;
+- finalistas siempre pasan por fresh Nautilus replay sin flags de cache.
+
+Para comandos actuales de cache Nautilus-native, `cache_mode` API/UI y benchmark de screening, ver `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
 ## Avance ejecutado en la sesión 2026-05-28
 
