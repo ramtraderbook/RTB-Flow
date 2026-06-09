@@ -5,8 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from scripts.run_backtest_nautilus import (
+    RESULT_BLOCKED,
+    RESULT_VALIDATED,
     _annotate_native_execution_metrics,
     _annotate_parity_report,
+    _apply_parity_report_override,
     _compare_parity_metrics,
 )
 
@@ -47,6 +50,63 @@ def test_compare_parity_metrics_passes_within_tolerances() -> None:
 
     assert report["status"] == "pass"
     assert all(check["ok"] for check in report["checks"].values())
+
+
+def test_parity_report_override_compat_mode_never_blocked() -> None:
+    """FIX A: compat runs with status 'skipped_not_native_mode' must NOT be demoted to BLOCKED.
+
+    When --parity-report is passed on a compat_fixed_slippage run, the parity
+    report status is 'skipped_not_native_mode'. The override guard must not fire
+    because execution_mode != 'nautilus_trade_fill'.
+    """
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {"status": "skipped_not_native_mode"},
+    }
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="compat_fixed_slippage",
+        parity_report_requested=True,
+    )
+    assert metrics["result_class"] == RESULT_VALIDATED, (
+        "Compat-mode run must not be demoted to BLOCKED by parity-report override"
+    )
+
+
+def test_parity_report_override_native_mode_structural_failure_is_blocked() -> None:
+    """FIX A: native runs with a non-pass structural parity status MUST become BLOCKED.
+
+    When execution_mode is 'nautilus_trade_fill' and parity_report.status is
+    something other than None / 'pass' / 'baseline_failed', the result must be
+    demoted to BLOCKED.
+    """
+    for bad_status in ("warning", "native_metrics_recorded_no_compat_rerun", "error"):
+        metrics = {
+            "result_class": RESULT_VALIDATED,
+            "parity_report": {"status": bad_status},
+        }
+        _apply_parity_report_override(
+            metrics,
+            execution_mode="nautilus_trade_fill",
+            parity_report_requested=True,
+        )
+        assert metrics["result_class"] == RESULT_BLOCKED, (
+            f"Native parity status '{bad_status}' must produce RESULT_BLOCKED"
+        )
+
+
+def test_parity_report_override_native_mode_pass_stays_validated() -> None:
+    """FIX A: native runs where parity passes must remain VALIDATED."""
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {"status": "pass"},
+    }
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="nautilus_trade_fill",
+        parity_report_requested=True,
+    )
+    assert metrics["result_class"] == RESULT_VALIDATED
 
 
 def test_compare_parity_metrics_warns_outside_tolerances() -> None:

@@ -303,6 +303,26 @@ def _classify_result(*, execution_mode: str, used_cache: bool, gate_status: dict
     return RESULT_BLOCKED
 
 
+def _apply_parity_report_override(
+    metrics: dict,
+    *,
+    execution_mode: str,
+    parity_report_requested: bool,
+) -> None:
+    """Demote result_class to BLOCKED when a native parity run detects divergence.
+
+    Scoped to nautilus_trade_fill only: compat runs set parity_report status
+    "skipped_not_native_mode" which must not trigger a demotion.
+    """
+    if not parity_report_requested:
+        return
+    if execution_mode != "nautilus_trade_fill":
+        return
+    status = metrics.get("parity_report", {}).get("status")
+    if status not in (None, "pass", "baseline_failed"):
+        metrics["result_class"] = RESULT_BLOCKED
+
+
 def _annotate_result_class(
     metrics: dict,
     *,
@@ -1578,11 +1598,11 @@ def main() -> None:
     # _annotate_result_class runs first (normal classification), then this
     # guard demotes any VALIDATED label when parity has failed — applied AFTER
     # _annotate_result_class so it is not overwritten.
-    if (
-        args.parity_report
-        and metrics.get("parity_report", {}).get("status") not in (None, "pass", "baseline_failed")
-    ):
-        metrics["result_class"] = RESULT_BLOCKED
+    _apply_parity_report_override(
+        metrics,
+        execution_mode=config.execution_mode,
+        parity_report_requested=bool(args.parity_report),
+    )
 
     # ── Output ────────────────────────────────────────────────────────────────
     out_dir = _make_output_dir(args.output, args.strategy)

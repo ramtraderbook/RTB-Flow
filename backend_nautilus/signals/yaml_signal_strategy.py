@@ -494,11 +494,11 @@ class YAMLSignalStrategy(Strategy):
                         # the YAML — same as the compat path (lines 483-484).
                         exit_config = self._load_exit_config(strategy)
                         self._current_position = OpenPosition.from_signal(sig, exit_config)
-                        self._submit_native_entry(sig, price, now_ms)
-                        logger.info(
-                            "[%s] native entry submitted signal=%s price=%.2f ts=%d",
-                            name, evaluation.signal, price, now_ms,
-                        )
+                        if self._submit_native_entry(sig, price, now_ms):
+                            logger.info(
+                                "[%s] native entry submitted signal=%s price=%.2f ts=%d",
+                                name, evaluation.signal, price, now_ms,
+                            )
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
@@ -557,7 +557,7 @@ class YAMLSignalStrategy(Strategy):
 
     # ── Native order submission (nautilus_trade_fill) ──────────────────────────
 
-    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> None:
+    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> bool:
         """Submit a Nautilus native MarketOrder for the entry signal.
 
         Requires a running Nautilus kernel context — self.order_factory and
@@ -596,7 +596,8 @@ class YAMLSignalStrategy(Strategy):
                 price,
             )
             self._current_position = None  # release FR-POS-1 lock
-            return
+            self._pending_native_entry = None  # discard stale pending metadata (FIX C)
+            return False
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
         # Keep order quantity precision instrument-compatible until we move this
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
@@ -609,6 +610,7 @@ class YAMLSignalStrategy(Strategy):
         )
         self._record_submitted_client_order_id(order)
         self.submit_order(order)
+        return True
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> None:
         """Submit a native reduce-only exit order for the current position."""
