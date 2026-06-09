@@ -165,7 +165,7 @@ def main() -> None:
         if args.verbose:
             print(
                 f"  {name}: {len(trades)} trades  "
-                f"PnL=${metrics.get('total_pnl_net', 0):+,.2f}  "
+                f"PnL=${metrics.get('total_pnl', 0):+,.2f}  "
                 f"[{metrics.get('result_class')}]"
             )
 
