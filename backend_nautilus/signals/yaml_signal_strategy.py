@@ -333,7 +333,15 @@ class YAMLSignalStrategy(Strategy):
                         trade.get("exit_price"), trade.get("exit_intended_price")
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
-                    "pnl_gross": trade.get("realized_pnl"),
+                    # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
+                    # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
+                    # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
+                    # Equity rolls on realized_pnl (net).
+                    "pnl_gross": (
+                        self._native_float(trade.get("realized_pnl"))
+                        + self._native_float(trade.get("entry_fee"))
+                        + self._native_float(trade.get("exit_fee"))
+                    ),
                     "pnl_net": trade.get("realized_pnl"),
                     "entry_fee": trade.get("entry_fee"),
                     "exit_fee": trade.get("exit_fee"),
@@ -481,14 +489,16 @@ class YAMLSignalStrategy(Strategy):
                         self._sim.on_signal(sig, price, now_ms)
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
-                        # ExitConfig() defaults — real SL/TP levels are on the
-                        # signal; exit tracking is Nautilus-native (future slice).
-                        self._current_position = OpenPosition.from_signal(sig, ExitConfig())
-                        self._submit_native_entry(sig, price, now_ms)
-                        logger.info(
-                            "[%s] native entry submitted signal=%s price=%.2f ts=%d",
-                            name, evaluation.signal, price, now_ms,
-                        )
+                        # Load the strategy's actual exit_config so tp1_close_pct,
+                        # exit_on_context_invalidation, and max_hold_seconds match
+                        # the YAML — same as the compat path (lines 483-484).
+                        exit_config = self._load_exit_config(strategy)
+                        self._current_position = OpenPosition.from_signal(sig, exit_config)
+                        if self._submit_native_entry(sig, price, now_ms):
+                            logger.info(
+                                "[%s] native entry submitted signal=%s price=%.2f ts=%d",
+                                name, evaluation.signal, price, now_ms,
+                            )
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
@@ -547,7 +557,7 @@ class YAMLSignalStrategy(Strategy):
 
     # ── Native order submission (nautilus_trade_fill) ──────────────────────────
 
-    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> None:
+    def _submit_native_entry(self, sig: Signal, price: float, now_ms: float) -> bool:
         """Submit a Nautilus native MarketOrder for the entry signal.
 
         Requires a running Nautilus kernel context — self.order_factory and
@@ -574,6 +584,20 @@ class YAMLSignalStrategy(Strategy):
         }
 
         qty_value = self._native_entry_quantity(sig, price)
+        if qty_value <= 0.0:
+            # Non-positive quantity means equity is exhausted (or zero after flooring).
+            # Submitting a 0-qty order produces undefined ledger behaviour in
+            # Nautilus. Release the position lock so future entries can proceed
+            # once equity is replenished (e.g. by a subsequent profitable trade).
+            logger.warning(
+                "[native][%s] Skipping entry: non-positive qty (equity=%.2f price=%.2f)",
+                sig.strategy_name,
+                self._native_current_equity,
+                price,
+            )
+            self._current_position = None  # release FR-POS-1 lock
+            self._pending_native_entry = None  # discard stale pending metadata (FIX C)
+            return False
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
         # Keep order quantity precision instrument-compatible until we move this
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
@@ -586,6 +610,7 @@ class YAMLSignalStrategy(Strategy):
         )
         self._record_submitted_client_order_id(order)
         self.submit_order(order)
+        return True
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> None:
         """Submit a native reduce-only exit order for the current position."""
@@ -628,14 +653,15 @@ class YAMLSignalStrategy(Strategy):
         self.submit_order(order)
 
     def _native_entry_quantity(self, sig: Signal, price: float) -> float:
-        """Calculate native order quantity using the same sizing inputs as compat.
+        """Calculate native order quantity using rolling equity as capital base.
 
-        This mirrors TradeSimulator's entry notional calculation, but converts the
-        resulting notional to BTC quantity for Nautilus orders. It intentionally
-        uses BacktestConfig.initial_capital until portfolio-backed sizing is added.
+        Uses self._native_current_equity (updated on each on_position_closed) so
+        that sizing shrinks after a loss and grows after a win, matching
+        TradeSimulator rolling-capital behaviour. leverage / max_pct /
+        sizing_mode_override still come from BacktestConfig.
         """
         cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
-        capital = float(getattr(cfg, "initial_capital", 0.0) or 0.0)
+        capital = float(self._native_current_equity)
         leverage = float(getattr(cfg, "leverage", 1) or 1)
         max_pct = float(getattr(cfg, "max_position_size_pct", 100.0) or 100.0)
         override = getattr(cfg, "sizing_mode_override", "strategy")
@@ -808,9 +834,17 @@ class YAMLSignalStrategy(Strategy):
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )
 
+    # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
+    # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
+    # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
+    # Equity rolls on realized_pnl (net).
     def _record_native_equity_snapshot(self, position: dict) -> None:
         realized_pnl = self._native_float(position.get("realized_pnl"))
         self._native_current_equity += realized_pnl
+        # Floor equity at 0: after a catastrophic loss the rolling equity must not
+        # go negative, which would cause _native_entry_quantity to return 0 or a
+        # meaningless negative quantity and corrupt the sizing ledger.
+        self._native_current_equity = max(self._native_current_equity, 0.0)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
         drawdown_pct = 0.0
         if self._native_peak_equity > 0:

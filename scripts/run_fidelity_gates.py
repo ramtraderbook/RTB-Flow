@@ -18,6 +18,7 @@ DEFAULT_ARGS = [
     "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py",
     "backend_nautilus/tests/test_actor_planner_parity.py",
     "backend_nautilus/tests/test_determinism_nautilus_fill.py",
+    "backend_nautilus/tests/test_native_parity.py",
     "-v",
     "--tb=short",
 ]
@@ -25,6 +26,7 @@ GATE_BY_PATTERN = {
     "test_no_wall_clock_backtest_paths.py": "wall_clock",
     "test_actor_planner_parity.py": "signal_parity",
     "test_determinism_nautilus_fill.py": "determinism",
+    "test_native_parity.py": "trade_parity",
 }
 
 

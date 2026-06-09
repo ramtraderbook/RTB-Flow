@@ -563,6 +563,7 @@ def _gate_summary(status: str) -> dict:
             "wall_clock",
             "determinism",
             "signal_parity",
+            "trade_parity",
         ]
     return base
 
@@ -817,7 +818,7 @@ def test_execution_metadata_untested_gates_warning_allow(tmp_path):
     assert metadata == {
         "gate_status": "untested",
         "failed_gates": [],
-        "untested_gates": ["wall_clock", "determinism", "signal_parity"],
+        "untested_gates": ["wall_clock", "determinism", "signal_parity", "trade_parity"],
     }
 
 
@@ -849,7 +850,7 @@ def test_execution_metadata_legacy_summary_without_env_metadata_is_untested(tmp_
     status = get_gate_status(summary)
     assert status["gate_status"] == "untested"
     assert status["failed_gates"] == []
-    assert status["untested_gates"] == ["wall_clock", "determinism", "signal_parity"]
+    assert status["untested_gates"] == ["wall_clock", "determinism", "signal_parity", "trade_parity"]
     assert status["warning"] == "summary_missing_environment_metadata"
 
 
