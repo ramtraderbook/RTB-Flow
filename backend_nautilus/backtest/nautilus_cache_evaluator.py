@@ -228,10 +228,19 @@ def _feed_snapshot(
     registry = ctx.registry
 
     # Inject non-None values into the per-strategy registry.
+    # Shallow-copy list/dict values so each context owns its own mutable
+    # container — the snapshot dict is shared across all N contexts, so
+    # storing it by reference would allow one context's mutation to silently
+    # corrupt sibling registries (ADR-2 isolation contract).
     for key, value in values.items():
         if value is not None:
             try:
-                registry.set(key, value)
+                safe_value = (
+                    list(value) if isinstance(value, list)
+                    else dict(value) if isinstance(value, dict)
+                    else value
+                )
+                registry.set(key, safe_value)
             except Exception:
                 pass
 
@@ -264,6 +273,12 @@ def _feed_snapshot(
 
     strategy._last_eval_ms = ts_ms
     try:
+        # Mirror on_trade_tick → on_bar(5min) ordering: daily reset fires BEFORE
+        # _evaluate so max_daily_trades resets at UTC midnight in multi-day runs.
+        # Without this, _daily_count never resets → progressive signal suppression
+        # across day boundaries (verified: on_trade_tick calls _maybe_daily_reset
+        # but cache eval skips on_trade_tick entirely).
+        strategy._maybe_daily_reset(ts_ms)
         strategy._evaluate(ts_ms)
     except Exception as ex:
         _log.debug("Cache eval error snapshot: %s", ex)
@@ -383,8 +398,10 @@ def evaluate_from_nautilus_cache(
             pnl = ctx.strategy._sim.capital - initial_capital if ctx.strategy._sim else 0
             trades = len(ctx.strategy._sim.trade_history) if ctx.strategy._sim else 0
             print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
-        # ADR-3: reset_daily branch removed — dead code, real reset is sim-time driven
-        # inside _evaluate via _maybe_daily_reset(now_ms).
+        # ADR-3: _maybe_daily_reset(ts_ms) is called inside _feed_snapshot (before
+        # _evaluate), mirroring on_trade_tick → on_bar ordering in live/replay.
+        # This ensures max_daily_trades counters reset at UTC midnight boundaries
+        # in multi-day cache runs — without it _daily_count never resets.
 
     return _finalize_strategy(
         ctx,
@@ -419,11 +436,20 @@ def batch_evaluate_from_nautilus_cache(
     Loop order (ADR-1): for day → for snapshot (decode once) → for ctx.
     This amortises the pkl.gz decode cost across all N strategy contexts.
 
+    Caller contract: strategy_names must be distinct — duplicates are a caller
+    error (they would silently collapse N evaluations into fewer contexts while
+    amortising cost over the original N, producing misleading speed numbers).
+
     Returns:
         dict mapping strategy_name → (trades, metrics, strategy).
         All metrics carry result_class="SCREENING" and
         cache_source="nautilus_native".
     """
+    seen: set[str] = set()
+    dupes: list[str] = [n for n in strategy_names if n in seen or seen.add(n)]  # type: ignore[func-returns-value]
+    if dupes:
+        raise ValueError(f"strategy_names contains duplicates: {sorted(set(dupes))}")
+
     if execution_mode != "compat_fixed_slippage":
         raise ValueError(
             "batch_evaluate_from_nautilus_cache requires execution_mode="
