@@ -4,9 +4,19 @@
 **Branch original:** `migrate/nautilus` (worktree en `C:\Users\ramir\Desktop\RTB-Flow-nautilus`)
 **Inicio:** 2026-05-19
 **Última actualización:** 2026-05-26
-**Estado:** **FASE 6.1a + 6.1b LIVE COMPLETADAS** — TradingNode live + FreshnessTracker + OI REST polling corriendo.
+**Estado histórico al 2026-05-26:** **FASE 6.1a + 6.1b LIVE COMPLETADAS** — TradingNode live + FreshnessTracker + OI REST polling corriendo.
+**Estado actual:** documento histórico/superseded para operación actual; ver fuentes actuales abajo.
 **Módulo 3.3 completado** — 115 indicadores técnicos built-in en 5 TFs.
-Próximos: Fase 6.1b (PublisherActor → frontend live feed), Fase 6.1d (matching engine real — ver deuda técnica).
+Próximos históricos: Fase 6.1b (PublisherActor → frontend live feed), Fase 6.1d (matching engine real — ver deuda técnica).
+
+> **Documento histórico / superseded (2026-06-06):** Este archivo conserva el contexto de la migración original. No es la fuente actual para operar el backtester Nautilus, cache Nautilus-native, API/UI `cache_mode` ni benchmark de screening.
+>
+> Fuentes actuales:
+> - Uso operativo, cache modes y benchmark: `docs/NAUTILUS_BACKTESTER_USAGE.md`
+> - Estado real de migración y blockers: `docs/NAUTILUS_COMPLETION_PLAN.md`
+> - Roadmap vivo: `docs/NAUTILUS_NATIVE_EXECUTION_ROADMAP.md`
+>
+> Las secciones antiguas pueden mencionar estados como “sin indicator cache” o frontend diferido; tratarlas como historia salvo que coincidan con las fuentes actuales anteriores.
 
 ---
 
@@ -207,11 +217,8 @@ Ver referencia completa: [`docs/NAUTILUS_BACKTESTER_USAGE.md`](NAUTILUS_BACKTEST
 2. **Single-strategy** — no hay `--strategy all`. Multi-strategy concurrent es deuda técnica
    (divergencia en arranque de sesión documentada; el caso de uso real es per-strategy isolated).
 3. **Slippage fijo** — como el viejo backtester. Matching engine real (Fase 3c) diferido.
-4. **Sin indicator cache** — el viejo backtester tiene `build_cache_incremental.py` para
-   evaluar miles de strategies. El Nautilus engine no lo tiene aún. Para batch evaluation
-   masiva, usar el viejo.
-5. **Fase 4 diferida** — el frontend sigue conectado a `backend/` (viejo motor). El supervisor
-   y el AI module no usan `backend_nautilus/`.
+4. **Histórico — cache Nautilus:** al 2026-05-26 este documento decía que Nautilus no tenía indicator cache. Ese estado fue superseded. Para el contrato actual de Nautilus-native cache (`SCREENING`), legacy bridge y validación fresh replay, ver `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+5. **Histórico — frontend/API:** las notas antiguas de Fase 4/frontend pueden estar superseded. Para el estado actual de API/UI `cache_mode` y blockers vivos, ver `docs/NAUTILUS_COMPLETION_PLAN.md`.
 
 ### Metodología SDD
 Cada lote/fase corre un ciclo SDD completo (explore → propose → spec → design → tasks → apply → verify → archive) con sub-agentes especializados. El orquestador (Opus) coordina; sub-agentes (Sonnet/Haiku) ejecutan. Artefactos en `openspec/` + engram (modo hybrid).
@@ -274,7 +281,7 @@ Total: **19 indicadores**, suite ~131 tests en verde. Fase 2 tick-based completa
 
 ### Deuda técnica
 - **Multi-strategy concurrent** — divergencia en arranque de sesión documentada. Revisitar si se necesita portfolio simulation.
-- **Indicator cache para Nautilus** — el viejo tiene `build_cache_incremental.py`. El nuevo no. Necesario para batch evaluation a escala.
+- **Histórico — indicator cache para Nautilus** — esta deuda fue superseded para screening manual/acotado. Sigue pendiente la integración mass batch / Generator; ver `docs/NAUTILUS_BACKTESTER_USAGE.md` y `docs/NAUTILUS_COMPLETION_PLAN.md`.
 - **Forward-only indicators** — Funding, NetPositions, liquidations.
 
 ---
