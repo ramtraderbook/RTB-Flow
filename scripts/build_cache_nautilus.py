@@ -272,6 +272,8 @@ def _get_registry_keys(registry: Any) -> list[str]:
 
 
 def main() -> None:
+    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
+
     args = parse_args()
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
