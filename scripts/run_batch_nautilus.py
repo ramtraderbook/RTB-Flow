@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Batch SCREENING runner for RTB-Flow Nautilus-native cache evaluator.
+
+Evaluates N strategies over a shared DayCache range (single load per day).
+All results are labeled SCREENING — finalists require fresh Nautilus replay.
+
+Usage:
+    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+        scripts/run_batch_nautilus.py \\
+        --strategy-list momentum_long absorption_fade_long \\
+        --from 2026-01-01 --to 2026-01-07
+
+    # Verbose output with custom capital
+    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+        scripts/run_batch_nautilus.py \\
+        --strategy-list momentum_long absorption_fade_long institutional_divergence_long \\
+        --from 2026-01-01 --to 2026-01-31 \\
+        --capital 1000 --leverage 5 --verbose
+
+Notes:
+  - Requires the .venv-nautilus environment (nautilus_trader must be importable).
+  - Results are SCREENING only; finalists must be re-run with run_backtest_nautilus.py.
+  - Output goes to results/batch_{timestamp}/ (per-strategy metrics.json + summary).
+"""
+
+import argparse
+import json
+import sys
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ── Path setup ─────────────────────────────────────────────────────────────────
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+
+for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
+    if _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, NAUTILUS_ROOT)
+sys.path.insert(0, PROJECT_ROOT)
+
+# ── Venv guard ─────────────────────────────────────────────────────────────────
+try:
+    import nautilus_trader  # noqa: F401
+except ImportError:
+    print(
+        "ERROR: nautilus_trader not importable.\n"
+        "Run with the .venv-nautilus interpreter:\n"
+        "  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe "
+        "scripts/run_batch_nautilus.py ...",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Batch SCREENING backtest via Nautilus-native cache.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--strategy-list",
+        nargs="+",
+        required=True,
+        metavar="STRATEGY",
+        help="One or more strategy names (YAML base names, no .yaml extension).",
+    )
+    p.add_argument("--from", dest="date_from", required=True, metavar="YYYY-MM-DD")
+    p.add_argument("--to", dest="date_to", required=True, metavar="YYYY-MM-DD")
+    p.add_argument("--capital", type=float, default=500.0, metavar="USDT")
+    p.add_argument("--leverage", type=int, default=5)
+    p.add_argument("--fees-pct", type=float, default=0.055, dest="fees_pct",
+                   help="Taker fee as percentage (default: 0.055 = 0.055%%)")
+    p.add_argument("--slippage-pct", type=float, default=0.01, dest="slippage_pct")
+    p.add_argument("--cache-dir", default="", dest="cache_dir")
+    p.add_argument("--strategies-dir", default="", dest="strategies_dir")
+    p.add_argument("--verbose", action="store_true")
+    return p.parse_args()
+
+
+def _summary_row(name: str, metrics: dict) -> dict:
+    return {
+        "strategy": name,
+        "total_trades": metrics.get("total_trades", 0),
+        "win_rate": metrics.get("win_rate", 0.0),  # already 0-100 scale
+        "pnl_net": metrics.get("total_pnl", 0.0),
+        "final_capital": metrics.get("final_capital", 0.0),
+        "result_class": metrics.get("result_class", "SCREENING"),
+        "cache_source": metrics.get("cache_source", ""),
+    }
+
+
+def _print_summary(rows: list[dict]) -> None:
+    headers = ["Strategy", "Trades", "Win%", "PnL", "Final $", "Class"]
+    widths = [max(len(h), 35) for h in headers]
+    widths[0] = max(widths[0], max(len(r["strategy"]) for r in rows) + 2)
+
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    hdr = "|" + "|".join(f" {h:<{w}} " for h, w in zip(headers, widths)) + "|"
+
+    print(sep)
+    print(hdr)
+    print(sep)
+    for r in rows:
+        cols = [
+            r["strategy"],
+            str(r["total_trades"]),
+            f"{r['win_rate']:.1f}%" if r["total_trades"] else "—",
+            f"${r['pnl_net']:+,.2f}",
+            f"${r['final_capital']:,.2f}",
+            r["result_class"],
+        ]
+        print("|" + "|".join(f" {c:<{w}} " for c, w in zip(cols, widths)) + "|")
+    print(sep)
+
+
+def main() -> None:
+    args = _parse_args()
+
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        batch_evaluate_from_nautilus_cache,
+    )
+
+    print(
+        f"\nRTB-Flow Batch SCREENING  |  {len(args.strategy_list)} strategies"
+        f"  |  {args.date_from} -> {args.date_to}"
+    )
+    print("  All results are SCREENING. Finalists require fresh Nautilus replay.\n")
+
+    batch_result = batch_evaluate_from_nautilus_cache(
+        strategy_names=args.strategy_list,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        initial_capital=args.capital,
+        leverage=args.leverage,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+        strategies_dir=args.strategies_dir,
+        cache_dir=args.cache_dir,
+        verbose=args.verbose,
+    )
+
+    # Output directory
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    out_dir = Path(PROJECT_ROOT) / "results" / f"batch_{timestamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_rows: list[dict] = []
+    for name, (trades, metrics, _strategy) in batch_result.items():
+        assert metrics.get("result_class") == "SCREENING", (
+            f"BUG: {name} emitted {metrics.get('result_class')} — must be SCREENING"
+        )
+        assert metrics.get("cache_source") == "nautilus_native", (
+            f"BUG: {name} cache_source={metrics.get('cache_source')!r}"
+        )
+
+        metrics_path = out_dir / f"{name}.json"
+        with open(metrics_path, "w") as fh:
+            json.dump(metrics, fh, indent=2, default=str)
+
+        summary_rows.append(_summary_row(name, metrics))
+
+        if args.verbose:
+            print(
+                f"  {name}: {len(trades)} trades  "
+                f"PnL=${metrics.get('total_pnl', 0):+,.2f}  "
+                f"[{metrics.get('result_class')}]"
+            )
+
+    # Summary table
+    print("\nBatch summary:")
+    _print_summary(summary_rows)
+
+    # Combined summary JSON
+    summary_path = out_dir / "batch_summary.json"
+    with open(summary_path, "w") as fh:
+        json.dump(
+            {
+                "batch_ts": timestamp,
+                "date_from": args.date_from,
+                "date_to": args.date_to,
+                "strategies": len(args.strategy_list),
+                "result_class": "SCREENING",
+                "cache_source": "nautilus_native",
+                "note": (
+                    "All results are SCREENING-only. "
+                    "Candidates passing threshold require fresh Nautilus replay "
+                    "(run_backtest_nautilus.py) before being treated as validated."
+                ),
+                "rows": summary_rows,
+            },
+            fh,
+            indent=2,
+            default=str,
+        )
+
+    print(f"\nResults written to: {out_dir}")
+    print(
+        "  REMINDER: SCREENING results only. "
+        "Run run_backtest_nautilus.py for finalists.\n"
+    )
+
+
+if __name__ == "__main__":
+    main()
