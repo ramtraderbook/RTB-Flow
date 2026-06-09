@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
-import re
 import shlex
 import subprocess
 import sys
@@ -56,9 +55,32 @@ def _selected_gates(pytest_args: list[str]) -> list[str]:
     return sorted(gates or set(GATE_BY_PATTERN.values()))
 
 
-def _has_pytest_skips(output: str) -> bool:
-    """Return True when pytest reports skipped tests in its terminal summary."""
-    return bool(re.search(r"\b\d+\s+skipped\b", output, flags=re.IGNORECASE))
+def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
+    """Classify each selected gate as 'passed', 'skipped', or 'failed'.
+
+    Parses per-file test result lines from ``pytest -v`` output (lines containing
+    the gate's filename pattern).  The conservative rule: if *any* test in a
+    gate's file was SKIPPED, the gate is 'skipped' (untested), not 'passed'.
+    This ensures a partially-run gate is never promoted to VALIDATED.
+    """
+    result: dict[str, str] = {}
+    for pattern, gate in GATE_BY_PATTERN.items():
+        if gate not in gates:
+            continue
+        lines = [line for line in output.splitlines() if pattern in line]
+        if any(" FAILED" in line or " ERROR" in line for line in lines):
+            result[gate] = "failed"
+        elif any(" PASSED" in line for line in lines) and not any(
+            " SKIPPED" in line for line in lines
+        ):
+            result[gate] = "passed"
+        elif any(" SKIPPED" in line for line in lines):
+            # Any skip present (even alongside passes) → gate partially untested
+            result[gate] = "skipped"
+        else:
+            # No output lines for this gate — not collected, treat as untested
+            result[gate] = "skipped"
+    return result
 
 
 def _environment_metadata() -> dict:
@@ -88,21 +110,51 @@ def _environment_metadata() -> dict:
 
 
 def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, dict]:
-    skipped = _has_pytest_skips(output)
-    if returncode == 0 and not skipped:
-        exit_code = 0
-        status = "passed"
-        failed_gates: list[str] = []
-        untested_gates: list[str] = []
-    else:
-        exit_code = returncode or 1
-        status = "failed"
-        failed_gates = [] if skipped and returncode == 0 else gates
-        untested_gates = gates if skipped else []
-    return exit_code, {
-        "gate_status": status,
-        "failed_gates": failed_gates,
-        "untested_gates": untested_gates,
+    """Classify gate run as passed / skipped / failed.
+
+    Exit-code contract:
+      - 0  when all gates passed OR some gates were skipped but none failed.
+           Skipped gates are NOT treated as failures — CI stays green on a
+           data-free runner.
+      - 1+ when any gate actually failed (pytest returned non-zero).
+
+    Skipped-gate contract:
+      - Skipped gates are listed in ``untested_gates``, NEVER in passed gates.
+      - ``gate_status`` is set to ``"skipped"`` (not ``"passed"``) so that
+        ``get_gate_status()`` in run_backtest_nautilus.py maps it to
+        ``"untested"``, preventing a VALIDATED classification.
+    """
+    per_gate = _per_gate_status(output, gates)
+
+    failed_gates = sorted(g for g in gates if per_gate.get(g) == "failed")
+    untested_gates = sorted(g for g in gates if per_gate.get(g) == "skipped")
+
+    # Honour the actual pytest exit code: non-zero means real failures.
+    if returncode != 0:
+        return returncode, {
+            "gate_status": "failed",
+            # Fallback to all gates if parsing couldn't identify which ones failed.
+            "failed_gates": failed_gates or list(gates),
+            "untested_gates": untested_gates,
+        }
+    if failed_gates:
+        # Parsed failures even though returncode==0 (shouldn't happen with stock pytest).
+        return 1, {
+            "gate_status": "failed",
+            "failed_gates": failed_gates,
+            "untested_gates": untested_gates,
+        }
+    if untested_gates:
+        # Data-absent skip: gates are untested, NOT passed — do NOT claim VALIDATED.
+        return 0, {
+            "gate_status": "skipped",
+            "failed_gates": [],
+            "untested_gates": untested_gates,
+        }
+    return 0, {
+        "gate_status": "passed",
+        "failed_gates": [],
+        "untested_gates": [],
     }
 
 
@@ -136,7 +188,11 @@ def main() -> int:
     Path(args.summary).write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     if exit_code == 0:
-        print("GATE_PASS: all")
+        if summary.get("untested_gates"):
+            skipped = ",".join(summary["untested_gates"])
+            print(f"GATE_SKIP: {skipped}  (data-free runner; wall_clock AST scan still ran)")
+        else:
+            print("GATE_PASS: all")
     else:
         failed = summary["failed_gates"] or summary["untested_gates"]
         print(f"GATE_FAIL: {','.join(failed)}")

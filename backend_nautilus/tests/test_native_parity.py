@@ -41,7 +41,13 @@ STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 DAY = "2026-03-10"
 # NO MAX_TICKS -- full-day replay required for re-entry logic.
 REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
-DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+# Guard: resolve_data_dir raises only when both local data/ and committed fixture are absent.
+try:
+    DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+    _DATA_AVAILABLE = True
+except FileNotFoundError:
+    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 
 # Subprocess timeout per run. Each full-day replay takes ~3-4 min.
@@ -195,6 +201,10 @@ def test_parity_gate_allows_pnl_divergence():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    not _DATA_AVAILABLE,
+    reason="aggTrades fixture data absent — full-day parity needs replay data (data-free runner)",
+)
 def test_compat_vs_native_parity_full_day():
     """Full-day parity contract: trade_count PRIMARY, then timing, reasons, status.
 
