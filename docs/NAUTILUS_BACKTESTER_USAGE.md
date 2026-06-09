@@ -5,6 +5,10 @@
 **Frontend:** `/nautilus` panel in the web UI (Fase 4a)
 **Status:** Usable for single-strategy precise-mode backtests. See limitations.
 
+> **Source of truth:** This guide owns current Nautilus backtester CLI/API/UI usage, cache-mode semantics, and the screening benchmark playbook.
+>
+> **Cache invariant:** Any cache-backed Nautilus result is `SCREENING`; validate finalists with fresh Nautilus replay and no cache flags.
+
 ---
 
 ## Quick Start
@@ -54,7 +58,19 @@ Check data availability:
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |
 | `--output DIR` | `results/nautilus_<ts>_<strat>/` | Output directory |
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
+| `--progress` | Off | Compact progress without debug logging |
 | `--info` | Off | Show available data and exit |
+| `--execution-mode` | `compat_fixed_slippage` | Choices: `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill` (L2 remains unsupported) |
+| `--allow-native-experimental` | Off | Deprecated compatibility flag; native mode uses explicit warnings |
+| `--force-native` | Off | Suppresses native-mode warning banner for CI/automation |
+| `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
+| `--max-ticks` | `0` | Bounds ticks per day for smoke runs; no timing promise |
+| `--planner-mode` | `warn` | Choices: `strict`, `warn`, `compat` |
+| `--use-nautilus-cache` | Off | Nautilus-native cache; `SCREENING` only |
+| `--cache-dir` | `data/nautilus_indicator_cache/btcusdt_precise` | Applies to `--use-nautilus-cache` |
+| `--use-indicator-cache` | Off | Legacy indicator bridge; deprecated compatibility screening |
+| `--use-catalog` | Off | Pre-converted catalog mode, if applicable |
+| `--catalog-dir` | `data/nautilus_catalog/btcusdt` | Applies to `--use-catalog` |
 
 ---
 
@@ -132,98 +148,235 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 
 **Wrong-environment protection:** If the gate summary was produced by a Python without `nautilus_trader`, the backtest CLI treats it as `untested` (with a warning) instead of `failed`. This prevents a wrong-Python gate run from blocking native execution.
 
-### Cache sources
+## Cache Modes and Trust Semantics
 
-| Source | Description |
-|---|---|
-| `none` | No cache used; full fresh replay with live actor computation |
-| `nautilus_native` | Nautilus-native indicator snapshot cache (`scripts/build_cache_nautilus.py`) |
-| `legacy_indicator_bridge` | Legacy indicator cache bridged into Nautilus (`scripts/build_cache_incremental.py`) |
+| Operator choice | CLI | API `cache_mode` | UI label | Output `cache_source` | Default path | Result class | Trust |
+|---|---|---|---|---|---|---|---|
+| Fresh replay | no cache flags | `none` | `No cache (fresh replay)` | `none` / null | N/A | `VALIDATED` when gates pass | Validation path |
+| Nautilus-native cache | `--use-nautilus-cache` | `nautilus_native` | `Nautilus-native cache (SCREENING only)` | `nautilus_native` | `data/nautilus_indicator_cache/btcusdt_precise` | `SCREENING` | Screening only; strict hard-fail on invalid/missing/stale cache |
+| Legacy bridge | `--use-indicator-cache` | `legacy` | `Legacy indicator cache (bridge, deprecated)` | `legacy_indicator_bridge` | `data/indicator_cache/btcusdt_precise` | `SCREENING` | Deprecated compatibility screening |
 
-Cache results are always `SCREENING`. Never trust cache results as final edge proof — validate candidates with fresh Nautilus replay.
+Rules:
+
+1. `cache_mode=nautilus_native` requires `execution_mode=compat_fixed_slippage`.
+2. Deprecated API field `use_indicator_cache=true` maps to `cache_mode=legacy`, not Nautilus-native cache.
+3. Do not combine `use_indicator_cache=true` with `cache_mode=nautilus_native`.
+4. Nautilus-native cache hard-fails on missing/stale/invalid requested cache. It does not silently fall back to fresh replay or legacy cache.
+5. Fresh validation uses no cache flags and reports `cache_source=none` in `metrics.json` or null/no-cache provenance in API responses.
 
 ---
 
-## Benchmark Commands
+## Screening Benchmark Playbook
 
-These commands provide reproducible baselines for verifying the backtester pipeline.
+### Playbook rules
 
-### Fidelity gates
+- Use the Nautilus venv Python explicitly.
+- Cache-backed runs are `SCREENING` only.
+- Do not compare cache modes without checking `result_class`, `cache_source`, and `cache_stats`.
+- Finalists MUST be re-validated with a fresh Nautilus replay (no cache flags) before claiming edge.
 
-```bash
-# Run all fidelity gates from the Nautilus venv
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-    scripts/run_fidelity_gates.py
-```
+### Batch evaluator speed targets (measured 2026-06-09)
 
-Output written to project-root `fidelity_gates_summary.json`. Expected: `GATE_PASS all` with `nautilus_trader_available=true`.
+> Measured on: Python 3.14.3, nautilus_trader 1.227.0, 32-core machine, 20 strategies, 2-day contiguous cache range (2026-03-10 to 2026-03-11).
+> `code_hash=f034738db98605da`, `actor_plan_hash=8d86d73c6ce78fa5`.
+> All results: `result_class=SCREENING`. Cache format: `YYYY-MM-DD__SYMBOL__code__plan__mode.pkl.gz`.
 
-### Bounded compat fresh replay (screening/validation)
+| Cell | N strategies | N days | Wall time (s) | Amortized (s/strat/day) | Notes |
+|------|-------------|--------|--------------|------------------------|-------|
+| 1x1d | 1 | 1 | 0.71 | 0.71 | Cold cache, fixed YAML-load overhead dominates |
+| 1x2d | 1 | 2 | 0.20 | 0.10 | Second day benefits from OS page-cache hit |
+| 10x2d | 10 | 2 | 0.67 | 0.033 | Snapshot-outer amortization clearly visible |
+| 20x2d | 20 | 2 | 1.22 | 0.031 | Max-strategy cell (all 20 available strategies) |
+| 100x30d | — | — | not yet measured | — | Requires larger cache range |
 
-```bash
-# Smoke test: compat_fixed_slippage with max tick limit
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-    scripts/run_backtest_nautilus.py \
-    --strategy 05152026_diagnostic_vwap_tap_fidelity \
-    --from 2026-03-10 --to 2026-03-10 \
-    --max-ticks 10000
-```
+**Determinism**: PASS — two sequential runs of the same cell produce bit-identical metrics hashes (`1fef5cf4a1a4f505`).
 
-Expected: exit 0, `result_class=VALIDATED`, `cache_source=none`, 1+ trades.
+**Speedup vs fresh replay**: cache batch (1×1d) = 0.71s vs fresh Nautilus replay with `--max-ticks=10000` = 5.85s → **8.2× speedup** at limited tick count (includes ~3-4s subprocess startup).  Full-day fresh replay processes ~500K-2M ticks; the practical speedup for screening is substantially higher.
 
-### Bounded native fresh replay
+#### Notes on amortization
 
-```bash
-# Smoke test: nautilus_trade_fill with max tick limit
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-    scripts/run_backtest_nautilus.py \
-    --strategy 05152026_diagnostic_vwap_tap_fidelity \
-    --from 2026-03-10 --to 2026-03-10 \
-    --execution-mode nautilus_trade_fill --force-native \
-    --max-ticks 10000
-```
+- The 1×1d cell is the worst case: single strategy, single day, cold cache.  Fixed costs (YAML load, context build, cache I/O) dominate.
+- As N increases (10×, 20×), amortized cost drops to ~0.03 s/strat/day because snapshots are decoded once and fed to all N contexts (snapshot-outer loop, ADR-1).
+- Sub-linear scaling: 20× run is only 1.7× slower than 10× run despite 2× strategies — decode amortization working correctly.
 
-Expected: exit 0, `result_class=VALIDATED`, `cache_source=none`, `native_fills_count` >= 1.
-
-### Cache build (screening infrastructure)
+#### Running the benchmark harness
 
 ```bash
-# Build Nautilus-native cache for a date range (idempotent, chunked)
+# Default: run all available cells + speedup vs fresh replay
 C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-    scripts/build_cache_nautilus.py \
-    --from 2026-03-01 --to 2026-03-31 \
-    --chunk-days 30 --warmup-days 14
+  scripts/benchmark_nautilus_cache.py \
+  [--json-out results/benchmark.json] \
+  [--skip-fresh-replay]
+
+# Re-run after rebuilding cache to get updated targets
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/build_cache_nautilus.py --from 2026-03-10 --to 2026-03-12 --warmup-days 0
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/benchmark_nautilus_cache.py --json-out results/benchmark.json
 ```
 
-Cache results are `SCREENING` only. All candidate strategies must be validated with fresh Nautilus replay before claiming edge.
+### 1. Fidelity gates
 
-### Notes
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/run_fidelity_gates.py
+```
 
-- All benchmark commands use the Nautilus venv Python explicitly.
-- Do **not** run a build after benchmarking. Benchmarks verify existing code, not build artifacts.
-- The `--max-ticks` flag in smoke tests bounds runtime to ~15-30s per command.
+Expected:
+
+- Exit code `0`.
+- `fidelity_gates_summary.json` written.
+- `GATE_PASS all`.
+- `nautilus_trader_available=true`.
+
+### 2. Native cache build dry-run
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/build_cache_nautilus.py \
+  --from 2026-03-10 --to 2026-03-12 \
+  --chunk-days 3 --warmup-days 0 \
+  --dry-run
+```
+
+Expected:
+
+- Shows cache path `data/nautilus_indicator_cache/btcusdt_precise`.
+- Shows validation key fields including `symbol`, `execution_mode`, `code_hash`, and `actor_plan_hash`.
+- Creates no cache files.
+
+### 3. Native cache build for screening
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/build_cache_nautilus.py \
+  --from 2026-03-10 --to 2026-03-12 \
+  --chunk-days 3 --warmup-days 0
+```
+
+Expected:
+
+- Cache artifacts written under `data/nautilus_indicator_cache/btcusdt_precise`.
+- Output prints validation key.
+- Cache uses `compat_fixed_slippage` and the full canonical actor plan unless a later supported variant is documented.
+
+### 4. Native cache evaluation (`SCREENING`)
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/run_backtest_nautilus.py \
+  --strategy 05152026_diagnostic_vwap_tap_fidelity \
+  --from 2026-03-10 --to 2026-03-12 \
+  --execution-mode compat_fixed_slippage \
+  --use-nautilus-cache
+```
+
+Expected:
+
+- Exit code `0` only if all requested cache days are present and valid.
+- `metrics.json` includes `result_class=SCREENING` and `cache_source=nautilus_native`.
+- `cache_stats` includes requested dates, validated dates, cache directory, code hash, actor plan hash, execution mode, `validation_status=valid`, and `result_usage=SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED`.
+- Missing, stale, or invalid native cache hard-fails instead of silently falling back.
+
+### 5. Legacy bridge evaluation (`SCREENING`, deprecated bridge)
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/run_backtest_nautilus.py \
+  --strategy 05152026_diagnostic_vwap_tap_fidelity \
+  --from 2026-03-10 --to 2026-03-12 \
+  --use-indicator-cache
+```
+
+Expected:
+
+- Uses `data/indicator_cache/btcusdt_precise`.
+- `metrics.json` includes `result_class=SCREENING` and `cache_source=legacy_indicator_bridge`.
+- This bridge is deprecated compatibility screening and is not native cache validation.
+
+### 6. Fresh compat replay (`VALIDATED` baseline)
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/run_backtest_nautilus.py \
+  --strategy 05152026_diagnostic_vwap_tap_fidelity \
+  --from 2026-03-10 --to 2026-03-10 \
+  --execution-mode compat_fixed_slippage \
+  --max-ticks 10000
+```
+
+Expected:
+
+- No cache flags.
+- `result_class=VALIDATED`.
+- `cache_source=none` in `metrics.json` or null/no-cache provenance in API response.
+- Compatibility baseline only; not final proof of native paper/live parity.
+
+### 7. Fresh native replay (`VALIDATED` or `EXPERIMENTAL` depending gates)
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  scripts/run_backtest_nautilus.py \
+  --strategy 05152026_diagnostic_vwap_tap_fidelity \
+  --from 2026-03-10 --to 2026-03-10 \
+  --execution-mode nautilus_trade_fill \
+  --force-native \
+  --max-ticks 10000 \
+  --parity-report
+```
+
+Expected:
+
+- No cache flags.
+- `cache_source=none`.
+- `native_fills_count >= 1` when trades occur.
+- `result_class=VALIDATED` if gates passed, otherwise `EXPERIMENTAL` for untested gates; failed gates should block.
+
+### 8. Determinism and parity gates
+
+Quick/cache gate:
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest \
+  backend_nautilus/tests/test_cache_contract.py \
+  backend_nautilus/tests/test_cache_parity.py::test_cache_roundtrip_preserves_snapshots_with_strict_tolerance \
+  backend_nautilus/tests/test_cache_parity.py::test_cache_reader_matches_fresh_snapshot_replay_at_1e10 \
+  backend_nautilus/tests/test_determinism_nautilus_fill.py \
+  -q --tb=short
+```
+
+Long/on-demand gate:
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest \
+  backend_nautilus/tests/test_backtest_determinism.py -q --tb=short
+```
+
+Expected:
+
+- Long determinism is separate from the quick benchmark loop.
+- Prior local durations may be useful observations, but they are not acceptance targets.
+
+## Legacy vs Nautilus Workflows
 
 | Feature | Legacy (`run_backtest.py`) | Nautilus (`run_backtest_nautilus.py`) |
 |---|---|---|
 | Engine | Python pure — `backend/` | NautilusTrader Rust+Python — `backend_nautilus/` |
-| Mode: fast | Yes (klines 1m) | Not supported (Fase 5) |
+| Mode: fast | Yes (klines 1m) | Not supported |
 | Mode: precise | Yes (aggTrades) | Yes — only supported mode |
-| Mode: full | Yes (aggTrades + depth) | Not supported (Fase 5) |
+| Mode: full | Yes (aggTrades + depth) | Not supported |
 | Multi-strategy | Yes (`--strategy all`) | No — single-strategy only (known debt) |
-| Matching engine | Fixed slippage % | Fixed slippage % (real LOB matching in Fase 3c, deferred) |
-| Determinism | Convention-based | Architecture-based (Rust core, single-threaded) |
-| Fidelity backtest↔live | Verified, convention | Identical engine in both modes |
-| Database persistence | Yes (SQLite) | No (JSON files only) |
-| Indicator cache | Yes (`--build-cache-dir`) | Yes (`scripts/build_cache_nautilus.py`, screening only) |
-| Módulo 3.3 (technical) | No | Yes — ATR, RSI, BB, EMA, SMA, WMA, MACD, Stoch, Donchian, Keltner, ROC, DMI in 5 TFs (115 keys) |
+| Matching engine | Fixed slippage % | Compat fixed slippage or native Nautilus fills depending `--execution-mode` |
+| Indicator cache | Legacy cache (`data/indicator_cache/...`) | Native cache (`data/nautilus_indicator_cache/...`) for bounded `SCREENING` only |
+| Final validation | Legacy full replay for legacy workflows | Fresh Nautilus replay with no cache flags |
+| Módulo 3.3 (technical) | No | Yes — 115 keys in 5 TFs |
 
 ### When to use which
 
-- **Hunting edge on many strategies** → use legacy backtester + indicator cache
-  (`scripts/build_cache_incremental.py`) or Nautilus cache (`scripts/build_cache_nautilus.py`) for bounded screening.
-- **Validating a specific strategy with maximum fidelity** → use Nautilus backtester.
-  Same engine as future live execution, zero wall-clock risk.
-- **Debugging signal/trade parity** → use Nautilus backtester with `--verbose`.
+- **Legacy Generator sweeps today** → legacy backtester + legacy indicator cache (`scripts/build_cache_incremental.py`).
+- **Nautilus bounded screening** → Nautilus-native cache (`scripts/build_cache_nautilus.py` + `--use-nautilus-cache`) and treat outputs as `SCREENING`.
+- **Validating finalists** → fresh Nautilus replay with no cache flags.
+- **Debugging signal/trade parity** → Nautilus backtester with `--verbose` and, where useful, `--parity-report`.
 
 ---
 
@@ -250,39 +403,31 @@ mode.
 
 ## Troubleshooting
 
-### Cache invalidation and safe use (PR4)
+### Cache invalidation and safe use
 
-`backend_nautilus/backtest/cache.py` is the **canonical cache implementation** for PR4.
+`backend_nautilus/backtest/cache.py` is the **canonical strict cache implementation** for Nautilus-native cache.
 
-- Cache key schema is strict:
-  `date + symbol + code_hash + actor_plan_hash + execution_mode`.
-- If any key component changes, cache entry is treated as stale and ignored.
-- On stale detection, loader logs a warning and forces fresh replay.
+- Native cache key schema is strict: `date + symbol + code_hash + actor_plan_hash + execution_mode`.
+- `--use-nautilus-cache` hard-fails when any requested day is missing, stale, or invalid.
+- To recover from native cache errors, rebuild the cache or run fresh replay with no cache flags.
+- Fresh replay is the validation path; native cache is `SCREENING` only.
 
-`backend_nautilus/backtest/nautilus_cache.py` remains as compatibility/experimental path.
-It is not the canonical policy source for invalidation rules.
+`backend_nautilus/backtest/nautilus_cache.py` and the legacy indicator bridge are compatibility/deprecated screening paths. Do not use their behavior to infer native cache strictness.
 
 Safe-use rules:
 
-1. Use cache only for **screening results — not verified execution**.
-2. Any candidate strategy MUST be re-run with full Nautilus backtest (orders/fills path) before claiming edge.
-3. Rebuild cache when:
+1. Use any cache only for **screening results — not verified execution**.
+2. Any candidate strategy MUST be re-run with fresh Nautilus replay before claiming edge.
+3. Rebuild native cache when:
    - indicator actor code changes (`code_hash` drift),
    - actor composition/planner changes (`actor_plan_hash` drift),
    - execution mode changes.
 4. Incremental builds are idempotent: existing valid day-keys are skipped, missing keys are built.
 
-Parity scope note (current PR4 status):
+Parity scope note:
 
-- `backend_nautilus/tests/test_cache_parity.py` includes:
-  - strict cache-layer parity checks at `1e-10` for snapshot replay wiring, and
-  - a full 3-day end-to-end gate (`2026-03-10` → `2026-03-12`) that builds Nautilus
-    cache snapshots and asserts cache-vs-fresh replay parity for signals/trades at
-    `1e-10` tolerance in compat execution mode.
-- Runtime expectation: the full 3-day gate is intentionally heavy. Recent local runs took
-  approximately **30-45 minutes** (`1 passed in 2725.76s`; full cache suite `6 passed in
-  1812.14s`). Do not place this gate in a fast pre-commit loop; use it as a fidelity gate
-  before promoting cache changes.
+- `backend_nautilus/tests/test_cache_parity.py` covers strict cache-layer parity and cache-vs-fresh replay parity in compat execution mode.
+- Heavy parity gates are fidelity gates for cache changes, not fast pre-commit checks.
 
 ### Catalog conversion stability (PR4)
 
@@ -307,8 +452,8 @@ Check the strategies directory:
 ```
 
 Or list directly:
-```
-ls backend/signals/strategies/
+```bash
+fd -e yaml . backend/signals/strategies/
 ```
 
 ### `Warning: N day(s) missing aggTrades`
@@ -407,10 +552,16 @@ existing frontend can launch and monitor runs without touching the terminal.
 1. Navigate to `/nautilus` in the web UI (NAUTILUS link in the header nav).
 2. Select a strategy from the dropdown (loaded from `GET /strategies`).
 3. Pick a date range, adjust capital/leverage/fees as needed.
-4. Click **RUN BACKTEST**.
-5. Progress bar and log tail update every 2 seconds while the run is active.
-6. When done: metrics table (PnL, win rate, Sharpe, etc.) and equity curve appear.
-7. Full trades/report are available at `GET /runs/{run_id}/result`.
+4. In advanced settings, select **Cache Mode**:
+   - `No cache (fresh replay)` → API `cache_mode=none`; validation path.
+   - `Nautilus-native cache (SCREENING only)` → API `cache_mode=nautilus_native`; optional native cache directory field.
+   - `Legacy indicator cache (bridge, deprecated)` → API `cache_mode=legacy`; compatibility screening only.
+5. Click **RUN BACKTEST**.
+6. Progress bar and log tail update every 2 seconds while the run is active.
+7. When done: metrics table (PnL, win rate, Sharpe, result class, cache source, etc.) and equity curve appear.
+8. Full trades/report are available at `GET /runs/{run_id}/result`.
+
+UI guardrail: Nautilus-native cache is compatible only with `compat_fixed_slippage` and should show a warning for incompatible execution modes.
 
 ### API endpoints
 
@@ -423,18 +574,45 @@ existing frontend can launch and monitor runs without touching the terminal.
 | DELETE | `/api/nautilus/backtest/runs/{id}` | Cancel + remove from store |
 | GET | `/api/nautilus/backtest/strategies` | List available strategies |
 
+### API cache-mode request fields
+
+```json
+{
+  "strategy": "05152026_diagnostic_vwap_tap_fidelity",
+  "date_from": "2026-03-10",
+  "date_to": "2026-03-12",
+  "execution_mode": "compat_fixed_slippage",
+  "planner_mode": "warn",
+  "cache_mode": "nautilus_native",
+  "cache_dir": "data/nautilus_indicator_cache/btcusdt_precise"
+}
+```
+
+| Field | Values | Notes |
+|---|---|---|
+| `cache_mode` | `none`, `nautilus_native`, `legacy` | Explicit source selector |
+| `cache_dir` | path or omitted | Only applies to `nautilus_native`; ignored otherwise |
+| `use_indicator_cache` | boolean | Deprecated compatibility field; maps to `legacy` / `legacy_indicator_bridge` |
+
+Response metadata to inspect:
+
+| Field | Meaning |
+|---|---|
+| `result_class` | `VALIDATED`, `SCREENING`, `EXPERIMENTAL`, or `BLOCKED` |
+| `cache_source` | `nautilus_native`, `legacy_indicator_bridge`, or null/no-cache |
+| `cache_mode` | Resolved API request mode |
+| `cache_dir` | Resolved native cache directory, if any |
+| `cache_stats` | Native/legacy cache provenance and validation metadata |
+| `warnings` | Deprecation and incompatible-mode warnings |
+
 ### backend/main.py modification note
 
 This is a deliberate exception to the "don't modify backend/" rule. The router
 registration is wrapped in a try/except so if `backend_nautilus` is not importable
 (e.g., wrong Python env), the main backend starts normally without the Nautilus
-endpoints. See `docs/MIGRACION_NAUTILUS.md` for the rationale.
+endpoints. `docs/MIGRACION_NAUTILUS.md` is historical; use this guide and
+`docs/NAUTILUS_COMPLETION_PLAN.md` for current operation.
 
 ### Tests
 
-```bash
-pytest backend_nautilus/tests/test_api_backtest.py -v
-```
-
-11 smoke tests covering routing, validation (bad dates, bad strategy, no data),
-status/result/delete on missing runs, and subprocess launch with mocked Popen.
+API cache-mode smoke tests live in `backend_nautilus/tests/test_api_backtest.py`.

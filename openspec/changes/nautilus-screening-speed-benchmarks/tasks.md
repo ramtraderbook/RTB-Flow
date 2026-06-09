@@ -65,17 +65,17 @@ Spec req: Screening Classification · Full Canonical Actor Plan · Nautilus Venv
 
 Spec req: Benchmark Matrix Coverage · Reproducible Report with Machine Metadata · Single-Process Sequential · Finalists Require Fresh Replay
 
-- [ ] 5.1 **RED** Write `test_benchmark_minimal_cell` — imports `benchmark_nautilus_cache`, calls single 1×1d cell, asserts JSON report written without error. Expected: ImportError.
-- [ ] 5.2 **GREEN** **CREATE** `scripts/benchmark_nautilus_cache.py`: matrix runner (1×1d, 1×30d, 10×30d, 100×range); `time.monotonic` wall-time; speedup-vs-fresh-replay; machine metadata (`platform`, `sys.version`, `nautilus_trader.__version__`, `code_hash`, `actor_plan_hash`); JSON + markdown output; single-process, no `multiprocessing.Pool`; clean skip when data absent; determinism re-run assertion.
-- [ ] 5.3 **MEASURE** Execute benchmark with available cache data; capture real per-cell wall-time and speedup numbers (these feed 5.4 — do not invent values).
-- [ ] 5.4 **UPDATE** `docs/NAUTILUS_BACKTESTER_USAGE.md`: add "Screening Benchmark Playbook" section with measured wall-time targets, SCREENING classification explanation, fresh-replay requirement for finalists, and `.venv-nautilus` invocation reference.
+- [x] 5.1 **RED** Write `test_benchmark_minimal_cell` — imports `benchmark_nautilus_cache`, calls single 1×1d cell, asserts JSON report written without error. Expected: ImportError. (4 tests in test_benchmark_nautilus_cache.py, all GREEN)
+- [x] 5.2 **GREEN** **CREATE** `scripts/benchmark_nautilus_cache.py`: matrix runner (1×1d, 1×Nd, 10×Nd, 20×Nd); `time.perf_counter` wall-time; speedup-vs-fresh-replay via subprocess; machine metadata (`platform`, `sys.version`, `nautilus_trader.__version__`, `code_hash`, `actor_plan_hash`); JSON + markdown output; single-process; clean fallback when data absent; determinism re-run assertion.
+- [x] 5.3 **MEASURE** Executed on 2026-06-09 with 2-day cache (2026-03-10 to 2026-03-11, 20 strategies). Results: 1×1d=0.71s, 10×2d=0.67s (0.033s/strat/day), 20×2d=1.22s (0.031s/strat/day). Speedup vs fresh replay (--max-ticks=10000): 8.2×. Determinism: PASS. Cache range: 2 days (3rd day still building at commit time). 100×30d: not yet measured (requires larger cache range).
+- [x] 5.4 **UPDATE** `docs/NAUTILUS_BACKTESTER_USAGE.md`: "Screening Benchmark Playbook" section updated with measured wall-time targets table, amortization notes, speedup ratio, benchmark harness invocation, and fresh-replay finalist requirement.
 
 ---
 
 ## Test command (all phases)
 
 ```
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_batch_evaluator.py -v
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_batch_evaluator.py backend_nautilus/tests/test_benchmark_nautilus_cache.py -v
 ```
 
 Default system python lacks `nautilus_trader` and will silently collect 0 tests.
