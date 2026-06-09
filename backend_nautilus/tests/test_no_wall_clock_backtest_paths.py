@@ -23,7 +23,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
 DAY = "2026-03-10"
 REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
-DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+# Guard: resolve_data_dir raises FileNotFoundError only when BOTH local data/ and the
+# committed fixture lack the required file (e.g. fixture not present on clean runner).
+# On a normal CI checkout the committed fixture under tests/fixtures/data/ is found
+# automatically, so _DATA_AVAILABLE stays True and all tests run.
+try:
+    DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+    _DATA_AVAILABLE = True
+except FileNotFoundError:
+    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 REPLAY_START_MS = 1_773_100_800_000
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -145,6 +154,7 @@ def _patch_loaded_datetime_now(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(not _DATA_AVAILABLE, reason="aggTrades fixture data absent — skip runtime wall-clock check")
 def test_wall_clock_monkeypatch_bounded_replay(monkeypatch):
     """Bounded replay must use sim-time even when wall-clock APIs raise."""
     registry, actors_with_bar, actors_tick = build_registry_and_actors(
