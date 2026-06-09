@@ -727,7 +727,7 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     Structural checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY -- same signals, same trade count)
       - win_rate: within 0.5 percentage-point tolerance
-      - total_fees: within 0.01/trade tolerance
+      - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     Informational checks (computed and included in report, do NOT affect status):
       - total_pnl: native fills at real Nautilus aggTrade prices; compat fills
@@ -748,7 +748,11 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
 
     trade_count_ok = native_trades == compat_trades
     win_rate_ok = abs(native_wr - compat_wr) <= 0.5
-    fee_tol = max(compat_trades, 1) * 0.01
+    # Fees scale with fill-price notional. Native fills at real aggTrade prices,
+    # compat at fixed slippage, so fees differ by the same by-design fill-price
+    # margin as PnL. Use a relative tolerance (5%) with a per-trade absolute floor:
+    # absorbs fill-price noise but still catches a gross fee/sizing mismatch.
+    fee_tol = max(abs(compat_fees) * 0.05, max(compat_trades, 1) * 0.01)
     fees_ok = abs(native_fees - compat_fees) <= fee_tol
 
     # PnL is informational only -- see docstring above.

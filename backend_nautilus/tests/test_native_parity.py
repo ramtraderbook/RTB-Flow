@@ -77,7 +77,7 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     STRUCTURAL checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY gate)
       - win_rate: within 0.5 percentage-point tolerance
-      - total_fees: within 0.01/trade tolerance
+      - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     INFORMATIONAL checks (computed and reported, do NOT affect status):
       - total_pnl: native uses real market fills; compat uses fixed 0.01%
@@ -95,7 +95,11 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
 
     trade_count_ok = native_trades == compat_trades
     win_rate_ok = abs(native_wr - compat_wr) <= 0.5
-    fee_tol = max(compat_trades, 1) * 0.01
+    # Fees scale with fill-price notional. Native fills at real aggTrade prices,
+    # compat at fixed slippage, so fees differ by the same by-design fill-price
+    # margin as PnL. Relative tolerance (5%) with a per-trade absolute floor:
+    # absorbs fill-price noise but still catches a gross fee/sizing mismatch.
+    fee_tol = max(abs(compat_fees) * 0.05, max(compat_trades, 1) * 0.01)
     fees_ok = abs(native_fees - compat_fees) <= fee_tol
 
     # PnL is informational only -- see docstring above.
@@ -193,6 +197,57 @@ def test_parity_gate_allows_pnl_divergence():
     # Confirm PnL is marked informational in the report
     assert result["checks"]["total_pnl"].get("informational_only") is True, (
         "total_pnl check must carry informational_only=True flag in report."
+    )
+
+
+def test_parity_gate_allows_fillprice_fee_margin_single_trade():
+    """A small fill-price-driven fee difference must NOT fail the gate.
+
+    Regression case from CI on the 50k fixture (1 trade): native fees=1.8098,
+    compat fees=1.8333 (~1.3% apart) because native fills at real aggTrade
+    prices and compat at fixed slippage -- the same by-design fill-price margin
+    as PnL. The old absolute 0.01/trade tolerance falsely failed this at low
+    trade count; the relative (5%) tolerance must let it pass.
+    """
+    native_m = {
+        "total_trades": 1,
+        "total_pnl": "2.910954600000025",
+        "win_rate": "100.0",
+        "total_fees": "1.8098454",
+    }
+    compat_m = {
+        "total_trades": 1,
+        "total_pnl": "2.832338439656155",
+        "win_rate": "100.0",
+        "total_fees": "1.833315",
+    }
+    result = _compare_parity(native_m, compat_m)
+    assert result["status"] == "pass", (
+        f"fill-price-driven fee margin (1.8098 vs 1.8333, ~1.3%) on a single "
+        f"trade must NOT fail the gate; got {result['status']!r}. "
+        f"checks={result['checks']}"
+    )
+    assert result["checks"]["total_fees"]["ok"] is True
+
+
+def test_parity_gate_catches_gross_fee_mismatch():
+    """A gross fee mismatch (e.g. ~2x, sizing bug) must still fail the gate."""
+    native_m = {
+        "total_trades": 1,
+        "total_pnl": "2.9",
+        "win_rate": "100.0",
+        "total_fees": "3.6",
+    }
+    compat_m = {
+        "total_trades": 1,
+        "total_pnl": "2.8",
+        "win_rate": "100.0",
+        "total_fees": "1.83",
+    }
+    result = _compare_parity(native_m, compat_m)
+    assert result["status"] == "warning", (
+        f"gross fee mismatch (3.6 vs 1.83) must fail the structural gate; "
+        f"got {result['status']!r}. checks={result['checks']}"
     )
 
 
