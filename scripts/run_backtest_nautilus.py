@@ -1574,6 +1574,15 @@ def main() -> None:
         cache_source="none",
         gate_status=native_gate_status,
     )
+    # Structural parity divergence overrides the classification to BLOCKED.
+    # _annotate_result_class runs first (normal classification), then this
+    # guard demotes any VALIDATED label when parity has failed — applied AFTER
+    # _annotate_result_class so it is not overwritten.
+    if (
+        args.parity_report
+        and metrics.get("parity_report", {}).get("status") not in (None, "pass", "baseline_failed")
+    ):
+        metrics["result_class"] = RESULT_BLOCKED
 
     # ── Output ────────────────────────────────────────────────────────────────
     out_dir = _make_output_dir(args.output, args.strategy)

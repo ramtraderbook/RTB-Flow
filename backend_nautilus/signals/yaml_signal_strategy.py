@@ -333,6 +333,10 @@ class YAMLSignalStrategy(Strategy):
                         trade.get("exit_price"), trade.get("exit_intended_price")
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
+                    # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
+                    # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
+                    # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
+                    # Equity rolls on realized_pnl (net).
                     "pnl_gross": (
                         self._native_float(trade.get("realized_pnl"))
                         + self._native_float(trade.get("entry_fee"))
@@ -580,6 +584,19 @@ class YAMLSignalStrategy(Strategy):
         }
 
         qty_value = self._native_entry_quantity(sig, price)
+        if qty_value <= 0.0:
+            # Non-positive quantity means equity is exhausted (or zero after flooring).
+            # Submitting a 0-qty order produces undefined ledger behaviour in
+            # Nautilus. Release the position lock so future entries can proceed
+            # once equity is replenished (e.g. by a subsequent profitable trade).
+            logger.warning(
+                "[native][%s] Skipping entry: non-positive qty (equity=%.2f price=%.2f)",
+                sig.strategy_name,
+                self._native_current_equity,
+                price,
+            )
+            self._current_position = None  # release FR-POS-1 lock
+            return
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
         # Keep order quantity precision instrument-compatible until we move this
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
@@ -815,9 +832,17 @@ class YAMLSignalStrategy(Strategy):
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )
 
+    # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
+    # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
+    # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
+    # Equity rolls on realized_pnl (net).
     def _record_native_equity_snapshot(self, position: dict) -> None:
         realized_pnl = self._native_float(position.get("realized_pnl"))
         self._native_current_equity += realized_pnl
+        # Floor equity at 0: after a catastrophic loss the rolling equity must not
+        # go negative, which would cause _native_entry_quantity to return 0 or a
+        # meaningless negative quantity and corrupt the sizing ledger.
+        self._native_current_equity = max(self._native_current_equity, 0.0)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
         drawdown_pct = 0.0
         if self._native_peak_equity > 0:

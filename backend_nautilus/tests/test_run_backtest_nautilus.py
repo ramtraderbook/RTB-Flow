@@ -563,6 +563,7 @@ def _gate_summary(status: str) -> dict:
             "wall_clock",
             "determinism",
             "signal_parity",
+            "trade_parity",
         ]
     return base
 

@@ -141,3 +141,94 @@ def test_pnl_gross_includes_fees() -> None:
     assert result[0]["pnl_net"] == 10.0
     # None fees must not produce a different gross value
     assert result[1]["pnl_gross"] == pytest.approx(result[1]["pnl_net"])
+
+
+# ── FIX 1: zero/negative equity guard ───────────────────────────────────────
+
+
+def test_zero_equity_skips_submit_and_releases_position_lock() -> None:
+    """After equity is driven to 0 by losses, _submit_native_entry must NOT submit
+    an order and must reset _current_position to None so future entries can proceed.
+
+    Kernel-free: order_factory is patched at the class level via PropertyMock
+    (mirrors the pattern in test_native_order_creation.py).
+    """
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock, patch
+
+    from backend_nautilus.signals.exit_manager import OpenPosition
+
+    strat = _build_strategy(initial_capital=500.0, leverage=5)
+    strat.submit_order = Mock()
+    sig = Signal(
+        type=SignalType.LONG,
+        strategy_name="s",
+        timestamp=0,
+        price=50_000.0,
+        position_size_pct=100.0,
+    )
+
+    # Drive equity to exactly 0 via a loss equal to initial capital.
+    strat._record_native_equity_snapshot({"realized_pnl": -500.0, "ts_event": 1})
+    assert strat._native_current_equity == pytest.approx(0.0)
+
+    # Simulate the pre-assignment that happens in on_trade_signal (lines ~491-492):
+    # _current_position is set BEFORE _submit_native_entry is called.
+    strat._current_position = OpenPosition.from_signal(sig, exit_config=None)
+    assert strat._current_position is not None  # lock is set
+
+    factory_mock = Mock()
+    with patch.object(
+        YAMLSignalStrategy, "order_factory", new_callable=PropertyMock
+    ) as of_mock:
+        of_mock.return_value = factory_mock
+        strat._submit_native_entry(sig, price=50_000.0, now_ms=0)
+
+    factory_mock.market.assert_not_called()
+    strat.submit_order.assert_not_called()
+    # Lock must be released so next entry is not blocked.
+    assert strat._current_position is None
+
+
+def test_positive_equity_after_zero_allows_next_entry() -> None:
+    """After equity recovers above 0, _native_entry_quantity returns a positive
+    value and _submit_native_entry proceeds to build an order (kernel-free mock).
+    """
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock, patch
+
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    strat = _build_strategy(initial_capital=1_000.0, leverage=5)
+    sig = Signal(
+        type=SignalType.LONG,
+        strategy_name="s",
+        timestamp=0,
+        price=50_000.0,
+        position_size_pct=100.0,
+    )
+
+    # Drive equity to 0, then let a profitable trade bring it back.
+    strat._record_native_equity_snapshot({"realized_pnl": -1_000.0, "ts_event": 1})
+    assert strat._native_current_equity == pytest.approx(0.0)
+    strat._record_native_equity_snapshot({"realized_pnl": 200.0, "ts_event": 2})
+    assert strat._native_current_equity == pytest.approx(200.0)
+
+    qty = strat._native_entry_quantity(sig, 50_000.0)
+    assert qty > 0.0
+
+    # _submit_native_entry should call order_factory.market and submit_order.
+    fake_order = SimpleNamespace(client_order_id="CID-RECOVERY")
+    factory_mock = Mock()
+    factory_mock.market.return_value = fake_order
+    strat.submit_order = Mock()
+    strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+    with patch.object(
+        YAMLSignalStrategy, "order_factory", new_callable=PropertyMock
+    ) as of_mock:
+        of_mock.return_value = factory_mock
+        strat._submit_native_entry(sig, price=50_000.0, now_ms=0)
+
+    factory_mock.market.assert_called_once()
+    strat.submit_order.assert_called_once_with(fake_order)
