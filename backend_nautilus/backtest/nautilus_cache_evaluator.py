@@ -6,6 +6,7 @@ validated before strategy evaluation starts.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,48 @@ from backend_nautilus.backtest.cache import (
 
 _log = logging.getLogger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# Shared data structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StrategyContext:
+    """Isolated per-strategy evaluation context returned by _build_strategy_context."""
+
+    registry: Any   # RegistryAdapter
+    bridge: Any     # RegistryBridge
+    strategy: Any   # YAMLSignalStrategy
+
+
+class _TProxy:
+    """Lightweight proxy for BacktestMetrics.calculate()."""
+
+    __slots__ = (
+        "pnl_net",
+        "is_winner",
+        "entry_fee",
+        "exit_fee",
+        "convergence_score",
+        "market_mode",
+        "exit_reason",
+        "duration_seconds",
+    )
+
+    def __init__(self, data: dict) -> None:
+        self.pnl_net = float(data.get("pnl_net", 0))
+        self.is_winner = self.pnl_net > 0
+        self.entry_fee = float(data.get("entry_fee", 0))
+        self.exit_fee = float(data.get("exit_fee", 0))
+        self.convergence_score = data.get("convergence_score", 0) or 0
+        self.market_mode = data.get("market_mode") or ""
+        self.exit_reason = data.get("exit_reason") or ""
+        self.duration_seconds = data.get("duration_seconds")
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
 
 def _requested_dates(date_from: str, date_to: str) -> list[str]:
     dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -83,24 +126,24 @@ def _iter_snapshots(day: DayCache) -> list[RegistrySnapshot]:
     return sorted(day.snapshots, key=lambda snap: snap.timestamp_ms)
 
 
-def evaluate_from_nautilus_cache(
+def _build_strategy_context(
     strategy_name: str,
+    *,
+    strategies_dir: str = "",
     date_from: str,
     date_to: str,
-    *,
     initial_capital: float = 500.0,
     leverage: int = 5,
-    fees_pct: float = 0.055,
     slippage_pct: float = 0.01,
-    strategies_dir: str = "",
-    cache_dir: str | Path = "",
+    taker_fee: float = 0.00055,
     execution_mode: str = "compat_fixed_slippage",
-    symbol: str = "btcusdt",
-    verbose: bool = False,
-) -> tuple[list[dict], dict, Any]:
-    """Run a SCREENING backtest from strict Nautilus-native cache artifacts."""
+) -> StrategyContext:
+    """Build an isolated (RegistryAdapter, RegistryBridge, YAMLSignalStrategy) tuple.
+
+    Each call returns fully independent objects — no shared mutable state across
+    contexts.  This is the ADR-2 isolation contract.
+    """
     from backend_nautilus.backtest.config import BacktestConfig
-    from backend_nautilus.backtest.metrics import BacktestMetrics
     from backend_nautilus.backtest.simulator import TradeSimulator
     from backend_nautilus.registry.adapter import RegistryAdapter
     from backend_nautilus.registry.bridge import RegistryBridge
@@ -111,33 +154,9 @@ def evaluate_from_nautilus_cache(
     from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
 
-    if execution_mode != "compat_fixed_slippage":
-        raise ValueError(
-            "Nautilus-native cache screening supports execution_mode="
-            "compat_fixed_slippage only in Slice A; got "
-            f"{execution_mode!r}. Run fresh Nautilus replay for native fills."
-        )
-
     if not strategies_dir:
         root = Path(__file__).resolve().parent.parent.parent
         strategies_dir = str(root / "backend" / "signals" / "strategies")
-
-    cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
-    context = resolve_nautilus_cache_context(symbol=symbol, execution_mode=execution_mode)
-    requested_dates = _requested_dates(date_from, date_to)
-    keys = [
-        CacheKey(
-            date=day,
-            symbol=context.symbol,
-            code_hash=context.code_hash,
-            actor_plan_hash=context.actor_plan_hash,
-            execution_mode=context.execution_mode,
-        )
-        for day in requested_dates
-    ]
-    storage = CacheStorage(cache_path)
-    day_caches = storage.load_range_strict(keys)
-    validated_dates = [day.key.date for day in day_caches]
 
     config = BacktestConfig(
         strategy_file=strategies_dir,
@@ -149,7 +168,7 @@ def evaluate_from_nautilus_cache(
         initial_capital=initial_capital,
         leverage=leverage,
         slippage_pct=slippage_pct,
-        taker_fee=fees_pct / 100.0,
+        taker_fee=taker_fee,
     )
 
     registry = RegistryAdapter()
@@ -187,89 +206,95 @@ def evaluate_from_nautilus_cache(
     strategy._last_day = -1
     strategy._strategies = load_strategies(strategies_dir, strategy_name=strategy_name)
 
-    days_eval = 0
-    for day_cache in sorted(day_caches, key=lambda day: day.key.date):
-        day_dt = datetime.strptime(day_cache.key.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        for snap in _iter_snapshots(day_cache):
-            values = _snapshot_values(snap)
-            for key, value in values.items():
-                if value is not None:
-                    try:
-                        registry.set(key, value)
-                    except Exception:
-                        pass
+    return StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
 
-            ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
-            seg_close = values.get(
-                "ohlcv_close",
-                values.get(
-                    "ohlcv_5m_close",
-                    values.get("bar_stats_5m_current", {}).get("close", 0)
-                    if isinstance(values.get("bar_stats_5m_current"), dict)
-                    else 0,
-                ),
-            )
-            seg_high = values.get("ohlcv_5m_high", seg_close)
-            seg_low = values.get("ohlcv_5m_low", seg_close)
 
-            if not registry.get("ohlcv_close"):
-                registry.set("ohlcv_close", seg_close)
+def _feed_snapshot(
+    ctx: StrategyContext,
+    values: dict[str, Any],
+    ts_event_ms: int,
+) -> None:
+    """Apply one decoded registry snapshot to an isolated strategy context.
 
-            ts_ms = float(ts_event_ms)
-            if strategy._current_position is not None:
-                for current_price in (seg_low, seg_high, seg_close):
-                    if strategy._sim is not None:
-                        strategy._sim.on_price_update(current_price, ts_ms)
-                    if strategy._current_position is not None and strategy._check_exit_at_price(current_price, ts_ms):
-                        break
+    Extracted from the per-snapshot body of evaluate_from_nautilus_cache (ADR-1).
+    Byte-identical behaviour to the original inline code — no logic changes.
 
-            price = registry.get("ohlcv_close")
-            if price is None or not isinstance(price, (int, float)) or price <= 0:
-                continue
+    Args:
+        ctx:          Isolated strategy context.
+        values:       Decoded snapshot dict (from _snapshot_values).
+        ts_event_ms:  Event timestamp in milliseconds (from _snapshot_timestamp_ms).
+    """
+    strategy = ctx.strategy
+    registry = ctx.registry
 
-            strategy._last_eval_ms = ts_ms
+    # Inject non-None values into the per-strategy registry.
+    for key, value in values.items():
+        if value is not None:
             try:
-                strategy._evaluate(ts_ms)
-            except Exception as ex:
-                _log.debug("Cache eval error %s: %s", day_cache.key.date, ex)
-
-        days_eval += 1
-        if verbose and days_eval % 10 == 0:
-            pnl = strategy._sim.capital - initial_capital if strategy._sim else 0
-            trades = len(strategy._sim.trade_history) if strategy._sim else 0
-            print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
-
-        if hasattr(strategy, "reset_daily"):
-            try:
-                strategy.reset_daily()
+                registry.set(key, value)
             except Exception:
                 pass
 
+    seg_close = values.get(
+        "ohlcv_close",
+        values.get(
+            "ohlcv_5m_close",
+            values.get("bar_stats_5m_current", {}).get("close", 0)
+            if isinstance(values.get("bar_stats_5m_current"), dict)
+            else 0,
+        ),
+    )
+    seg_high = values.get("ohlcv_5m_high", seg_close)
+    seg_low = values.get("ohlcv_5m_low", seg_close)
+
+    if not registry.get("ohlcv_close"):
+        registry.set("ohlcv_close", seg_close)
+
+    ts_ms = float(ts_event_ms)
+    if strategy._current_position is not None:
+        for current_price in (seg_low, seg_high, seg_close):
+            if strategy._sim is not None:
+                strategy._sim.on_price_update(current_price, ts_ms)
+            if strategy._current_position is not None and strategy._check_exit_at_price(current_price, ts_ms):
+                break
+
+    price = registry.get("ohlcv_close")
+    if price is None or not isinstance(price, (int, float)) or price <= 0:
+        return
+
+    strategy._last_eval_ms = ts_ms
     try:
-        strategy.on_stop()
+        strategy._evaluate(ts_ms)
+    except Exception as ex:
+        _log.debug("Cache eval error snapshot: %s", ex)
+
+
+def _finalize_strategy(
+    ctx: StrategyContext,
+    *,
+    initial_capital: float,
+    cache_path: Path,
+    requested_dates: list[str],
+    validated_dates: list[str],
+    cache_context: Any,
+) -> tuple[list[dict], dict, Any]:
+    """Collect trades and compute metrics for a finished strategy context."""
+    from backend_nautilus.backtest.metrics import BacktestMetrics
+
+    try:
+        ctx.strategy.on_stop()
     except Exception:
         pass
 
-    sim = strategy._sim
+    sim = ctx.strategy._sim
     all_trades = [trade.to_dict() for trade in sim.trade_history] if sim else []
     all_equity = sim.equity_curve if sim else []
 
-    class _TProxy:
-        __slots__ = ("pnl_net", "is_winner", "entry_fee", "exit_fee", "convergence_score", "market_mode", "exit_reason", "duration_seconds")
-
-        def __init__(self, data: dict):
-            self.pnl_net = float(data.get("pnl_net", 0))
-            self.is_winner = self.pnl_net > 0
-            self.entry_fee = float(data.get("entry_fee", 0))
-            self.exit_fee = float(data.get("exit_fee", 0))
-            self.convergence_score = data.get("convergence_score", 0) or 0
-            self.market_mode = data.get("market_mode") or ""
-            self.exit_reason = data.get("exit_reason") or ""
-            self.duration_seconds = data.get("duration_seconds")
-
     closed = [trade for trade in all_trades if trade.get("status") != "OPEN"]
     proxies = [_TProxy(trade) for trade in closed]
-    metrics = BacktestMetrics.calculate(trades=proxies, initial_capital=initial_capital, equity_curve=all_equity)
+    metrics = BacktestMetrics.calculate(
+        trades=proxies, initial_capital=initial_capital, equity_curve=all_equity
+    )
     metrics["final_capital"] = sim.capital if sim else initial_capital
     metrics["result_class"] = "SCREENING"
     metrics["cache_source"] = CACHE_SOURCE_NAUTILUS_NATIVE
@@ -277,9 +302,199 @@ def evaluate_from_nautilus_cache(
         cache_dir=cache_path,
         requested_dates=requested_dates,
         validated_dates=validated_dates,
-        code_hash=context.code_hash,
-        actor_plan_hash=context.actor_plan_hash,
-        execution_mode=context.execution_mode,
+        code_hash=cache_context.code_hash,
+        actor_plan_hash=cache_context.actor_plan_hash,
+        execution_mode=cache_context.execution_mode,
     )
 
-    return all_trades, metrics, strategy
+    return all_trades, metrics, ctx.strategy
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def evaluate_from_nautilus_cache(
+    strategy_name: str,
+    date_from: str,
+    date_to: str,
+    *,
+    initial_capital: float = 500.0,
+    leverage: int = 5,
+    fees_pct: float = 0.055,
+    slippage_pct: float = 0.01,
+    strategies_dir: str = "",
+    cache_dir: str | Path = "",
+    execution_mode: str = "compat_fixed_slippage",
+    symbol: str = "btcusdt",
+    verbose: bool = False,
+) -> tuple[list[dict], dict, Any]:
+    """Run a SCREENING backtest from strict Nautilus-native cache artifacts."""
+    if execution_mode != "compat_fixed_slippage":
+        raise ValueError(
+            "Nautilus-native cache screening supports execution_mode="
+            "compat_fixed_slippage only in Slice A; got "
+            f"{execution_mode!r}. Run fresh Nautilus replay for native fills."
+        )
+
+    if not strategies_dir:
+        root = Path(__file__).resolve().parent.parent.parent
+        strategies_dir = str(root / "backend" / "signals" / "strategies")
+
+    cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
+    cache_ctx = resolve_nautilus_cache_context(symbol=symbol, execution_mode=execution_mode)
+    requested_dates = _requested_dates(date_from, date_to)
+    keys = [
+        CacheKey(
+            date=day,
+            symbol=cache_ctx.symbol,
+            code_hash=cache_ctx.code_hash,
+            actor_plan_hash=cache_ctx.actor_plan_hash,
+            execution_mode=cache_ctx.execution_mode,
+        )
+        for day in requested_dates
+    ]
+    storage = CacheStorage(cache_path)
+    day_caches = storage.load_range_strict(keys)
+    validated_dates = [day.key.date for day in day_caches]
+
+    ctx = _build_strategy_context(
+        strategy_name,
+        strategies_dir=strategies_dir,
+        date_from=date_from,
+        date_to=date_to,
+        initial_capital=initial_capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        taker_fee=fees_pct / 100.0,
+        execution_mode=execution_mode,
+    )
+
+    days_eval = 0
+    for day_cache in sorted(day_caches, key=lambda day: day.key.date):
+        day_dt = datetime.strptime(day_cache.key.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        for snap in _iter_snapshots(day_cache):
+            values = _snapshot_values(snap)
+            ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
+            _feed_snapshot(ctx, values, ts_event_ms)
+
+        days_eval += 1
+        if verbose and days_eval % 10 == 0:
+            pnl = ctx.strategy._sim.capital - initial_capital if ctx.strategy._sim else 0
+            trades = len(ctx.strategy._sim.trade_history) if ctx.strategy._sim else 0
+            print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
+        # ADR-3: reset_daily branch removed — dead code, real reset is sim-time driven
+        # inside _evaluate via _maybe_daily_reset(now_ms).
+
+    return _finalize_strategy(
+        ctx,
+        initial_capital=initial_capital,
+        cache_path=cache_path,
+        requested_dates=requested_dates,
+        validated_dates=validated_dates,
+        cache_context=cache_ctx,
+    )
+
+
+def batch_evaluate_from_nautilus_cache(
+    strategy_names: list[str],
+    date_from: str,
+    date_to: str,
+    *,
+    initial_capital: float = 500.0,
+    leverage: int = 5,
+    fees_pct: float = 0.055,
+    slippage_pct: float = 0.01,
+    strategies_dir: str = "",
+    cache_dir: str | Path = "",
+    execution_mode: str = "compat_fixed_slippage",
+    symbol: str = "btcusdt",
+    verbose: bool = False,
+) -> dict[str, tuple[list[dict], dict, Any]]:
+    """Run SCREENING backtests for N strategies sharing one DayCache load.
+
+    Each strategy gets its own isolated (RegistryAdapter, RegistryBridge,
+    YAMLSignalStrategy, TradeSimulator) tuple — no shared mutable state.
+
+    Loop order (ADR-1): for day → for snapshot (decode once) → for ctx.
+    This amortises the pkl.gz decode cost across all N strategy contexts.
+
+    Returns:
+        dict mapping strategy_name → (trades, metrics, strategy).
+        All metrics carry result_class="SCREENING" and
+        cache_source="nautilus_native".
+    """
+    if execution_mode != "compat_fixed_slippage":
+        raise ValueError(
+            "batch_evaluate_from_nautilus_cache requires execution_mode="
+            "compat_fixed_slippage; got "
+            f"{execution_mode!r}."
+        )
+
+    if not strategies_dir:
+        root = Path(__file__).resolve().parent.parent.parent
+        strategies_dir = str(root / "backend" / "signals" / "strategies")
+
+    cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
+    cache_ctx = resolve_nautilus_cache_context(symbol=symbol, execution_mode=execution_mode)
+    requested_dates = _requested_dates(date_from, date_to)
+    keys = [
+        CacheKey(
+            date=day,
+            symbol=cache_ctx.symbol,
+            code_hash=cache_ctx.code_hash,
+            actor_plan_hash=cache_ctx.actor_plan_hash,
+            execution_mode=cache_ctx.execution_mode,
+        )
+        for day in requested_dates
+    ]
+
+    # Single load — DayCache Single-Load contract.
+    storage = CacheStorage(cache_path)
+    day_caches = storage.load_range_strict(keys)
+    validated_dates = [day.key.date for day in day_caches]
+
+    taker_fee = fees_pct / 100.0
+    ctx_map: dict[str, StrategyContext] = {
+        name: _build_strategy_context(
+            name,
+            strategies_dir=strategies_dir,
+            date_from=date_from,
+            date_to=date_to,
+            initial_capital=initial_capital,
+            leverage=leverage,
+            slippage_pct=slippage_pct,
+            taker_fee=taker_fee,
+            execution_mode=execution_mode,
+        )
+        for name in strategy_names
+    }
+
+    # Snapshot-outer loop: decode each snapshot once, fan out to all N contexts.
+    days_eval = 0
+    for day_cache in sorted(day_caches, key=lambda day: day.key.date):
+        day_dt = datetime.strptime(day_cache.key.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        for snap in _iter_snapshots(day_cache):
+            values = _snapshot_values(snap)
+            ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
+            for ctx in ctx_map.values():
+                _feed_snapshot(ctx, values, ts_event_ms)
+
+        days_eval += 1
+        if verbose and days_eval % 5 == 0:
+            print(f"  [batch] {day_cache.key.date} done ({days_eval}/{len(day_caches)} days)")
+
+    # Finalize all strategies and collect results.
+    results: dict[str, tuple[list[dict], dict, Any]] = {}
+    for name, ctx in ctx_map.items():
+        trades, metrics, strategy = _finalize_strategy(
+            ctx,
+            initial_capital=initial_capital,
+            cache_path=cache_path,
+            requested_dates=requested_dates,
+            validated_dates=validated_dates,
+            cache_context=cache_ctx,
+        )
+        results[name] = (trades, metrics, strategy)
+
+    return results

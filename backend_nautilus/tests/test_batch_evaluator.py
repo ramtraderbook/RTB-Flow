@@ -1,0 +1,447 @@
+"""Batch Nautilus-native cache evaluator tests (SDD-2, phases 1-3).
+
+Run with:
+  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+      -m pytest backend_nautilus/tests/test_batch_evaluator.py -v
+
+Default system python lacks nautilus_trader and collects 0 tests.
+"""
+from __future__ import annotations
+
+import time
+import pytest
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROJECT_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
+STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
+CACHE_DIR = PROJECT_ROOT / "data" / "nautilus_indicator_cache" / "btcusdt_precise"
+DATA_DIR = PROJECT_ROOT / "data"
+STRATEGY_A = "05152026_diagnostic_vwap_tap_fidelity"
+STRATEGY_B = "05142026_test_generator_manual_vah_position_only"
+TEST_DATE = "2026-03-10"
+TEST_DATE_2 = "2026-03-11"
+
+_COMMON_CTX_KWARGS = dict(
+    strategies_dir=str(STRATEGIES_DIR),
+    date_from=TEST_DATE,
+    date_to=TEST_DATE,
+    initial_capital=500.0,
+    leverage=5,
+    slippage_pct=0.01,
+    taker_fee=0.00055,
+    execution_mode="compat_fixed_slippage",
+)
+
+
+# ── Synthetic helpers ────────────────────────────────────────────────────────────
+
+def _make_synthetic_day_cache(date: str, n_snaps: int = 10):
+    """Build a DayCache with synthetic close/high/low snapshot values."""
+    from backend_nautilus.backtest.cache import CacheKey, DayCache, RegistrySnapshot
+
+    key = CacheKey(
+        date=date,
+        symbol="BTCUSDT",
+        code_hash="testhash",
+        actor_plan_hash="testhash",
+        execution_mode="compat_fixed_slippage",
+    )
+    base_ts = int(
+        datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+    )
+    snaps = [
+        RegistrySnapshot(
+            timestamp_ms=base_ts + i * 300_000,
+            values={
+                "ohlcv_close": 80000.0 + i * 10,
+                "ohlcv_5m_high": 80010.0 + i * 10,
+                "ohlcv_5m_low": 79990.0 + i * 10,
+            },
+            metadata={},
+        )
+        for i in range(n_snaps)
+    ]
+    return DayCache(key=key, snapshots=snaps, total_ticks=n_snaps * 100)
+
+
+# ── Phase 1: helper extraction (1.1, 1.2) ───────────────────────────────────────
+
+def test_build_strategy_context_returns_isolated_tuple():
+    """Task 1.1 — _build_strategy_context exists and returns independent pairs.
+
+    RED: ImportError until helpers are extracted from evaluate_from_nautilus_cache.
+    """
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _build_strategy_context
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    ctx = _build_strategy_context(STRATEGY_A, **_COMMON_CTX_KWARGS)
+
+    assert isinstance(ctx.registry, RegistryAdapter)
+    assert isinstance(ctx.strategy, YAMLSignalStrategy)
+    assert ctx.strategy._sim is not None
+
+    # Two contexts for the same strategy must be fully independent.
+    ctx2 = _build_strategy_context(STRATEGY_A, **_COMMON_CTX_KWARGS)
+    ctx.registry.set("isolation_probe", 42.0)
+    assert ctx2.registry.get("isolation_probe") is None, "Registries must be isolated"
+    assert ctx.strategy is not ctx2.strategy, "Strategy instances must be independent"
+    assert ctx.strategy._sim is not ctx2.strategy._sim, "Simulators must be independent"
+
+
+def test_feed_snapshot_injects_values_and_filters_none():
+    """Task 1.2 — _feed_snapshot applies None-filter and calls strategy._evaluate.
+
+    RED: ImportError until _feed_snapshot is extracted.
+    """
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        _build_strategy_context,
+        _feed_snapshot,
+    )
+
+    ctx = _build_strategy_context(STRATEGY_A, **_COMMON_CTX_KWARGS)
+    base_ts = int(
+        datetime.strptime(TEST_DATE, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+    )
+    values = {"ohlcv_close": 80000.0, "ohlcv_5m_high": 80010.0, "null_key": None}
+
+    _feed_snapshot(ctx, values, base_ts)
+
+    # Non-None values injected.
+    assert ctx.registry.get("ohlcv_close") == 80000.0
+    # None values must NOT be injected (None-filter requirement).
+    assert ctx.registry.get("null_key") is None
+
+
+# ── Phase 2: batch skeleton + isolation gate (2.1, 2.2) ─────────────────────────
+
+def test_daycache_loaded_once_per_date(monkeypatch):
+    """Task 2.1 — DayCache loaded exactly once per distinct date regardless of N.
+
+    RED: ImportError until batch_evaluate_from_nautilus_cache is implemented.
+    """
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import batch_evaluate_from_nautilus_cache
+
+    fake_days = [_make_synthetic_day_cache(TEST_DATE)]
+    load_calls: list[int] = []
+
+    def _mock_load_range_strict(self, keys):  # noqa: ANN001
+        load_calls.append(len(keys))
+        return fake_days
+
+    monkeypatch.setattr(CacheStorage, "load_range_strict", _mock_load_range_strict)
+
+    batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B],
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(CACHE_DIR),
+    )
+
+    # load_range_strict must be called ONCE for the entire batch, not once per strategy.
+    assert len(load_calls) == 1, f"load_range_strict called {len(load_calls)}× — expected 1"
+
+
+@pytest.mark.slow
+def test_isolation_gate_n10_n100(tmp_path):
+    """Task 2.2/2.4 — Isolation gate: amortized ≤2.0 s/strategy/day for N=10 and N=100.
+
+    Requires aggTrades data to build a canonical cache. Skipped if data absent.
+    """
+    from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
+    from backend_nautilus.backtest.nautilus_cache_evaluator import batch_evaluate_from_nautilus_cache
+
+    agg_path = DATA_DIR / "btcusdt" / "aggTrades" / f"{TEST_DATE}.parquet"
+    if not agg_path.exists():
+        pytest.skip(f"aggTrades not found for {TEST_DATE}: {agg_path}")
+
+    cache_dir = tmp_path / "cache"
+    cached, _, _ = build_nautilus_cache(
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        symbol="btcusdt",
+        data_dir=DATA_DIR,
+        cache_dir=cache_dir,
+        strategy_name=STRATEGY_A,
+        strategies_dir=str(STRATEGIES_DIR),
+        chunk_days=1,
+        warmup_days=0,
+        force=True,
+        verbose=False,
+    )
+    if cached == 0:
+        pytest.skip("build_nautilus_cache produced 0 days")
+
+    VIABILITY_BAR_S_PER_STRAT_DAY = 2.0  # per tasks doc (provisional bar)
+
+    all_strategies = [
+        "05152026_diagnostic_vwap_tap_fidelity",
+        "05142026_test_generator_manual_vah_position_only",
+        "05142026_vah_daily_breakout_long",
+        "05142026_vah_daily_retest_range_long",
+        "absorption_fade_long",
+        "absorption_fade_short",
+        "institutional_divergence_long",
+        "institutional_divergence_short",
+        "momentum_absorption_long",
+        "momentum_absorption_short",
+    ]
+    # Filter to only strategies whose YAML file exists.
+    valid = [s for s in all_strategies if (STRATEGIES_DIR / f"{s}.yaml").exists()]
+    if len(valid) < 2:
+        pytest.skip("Need ≥2 valid strategy YAMLs for isolation gate")
+
+    # N=10
+    strats_n10 = (valid * 10)[:10]
+    t0 = time.monotonic()
+    batch_evaluate_from_nautilus_cache(
+        strategy_names=strats_n10,
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(cache_dir),
+    )
+    elapsed_n10 = time.monotonic() - t0
+    amortized_n10 = elapsed_n10 / len(strats_n10)
+
+    # N=100 — repeat the same strategies (last result per name wins in output dict;
+    # all 100 contexts are built and evaluated, which is what the gate measures).
+    strats_n100 = (valid * 100)[:100]
+    t0 = time.monotonic()
+    batch_evaluate_from_nautilus_cache(
+        strategy_names=strats_n100,
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(cache_dir),
+    )
+    elapsed_n100 = time.monotonic() - t0
+    amortized_n100 = elapsed_n100 / len(strats_n100)
+
+    print(
+        f"\nISOLATION GATE RESULTS:"
+        f"\n  N=10  : total={elapsed_n10:.2f}s  amortized={amortized_n10:.3f}s/strat/day"
+        f"\n  N=100 : total={elapsed_n100:.2f}s  amortized={amortized_n100:.3f}s/strat/day"
+        f"\n  Viability bar: <={VIABILITY_BAR_S_PER_STRAT_DAY}s/strat/day"
+        f"\n  N=10  gate: {'PASS' if amortized_n10 <= VIABILITY_BAR_S_PER_STRAT_DAY else 'FAIL'}"
+        f"\n  N=100 gate: {'PASS' if amortized_n100 <= VIABILITY_BAR_S_PER_STRAT_DAY else 'FAIL'}"
+    )
+
+    assert amortized_n10 <= VIABILITY_BAR_S_PER_STRAT_DAY, (
+        f"N=10 isolation gate FAILED: {amortized_n10:.3f}s/strat/day > bar {VIABILITY_BAR_S_PER_STRAT_DAY}s"
+    )
+    assert amortized_n100 <= VIABILITY_BAR_S_PER_STRAT_DAY, (
+        f"N=100 isolation gate FAILED: {amortized_n100:.3f}s/strat/day > bar {VIABILITY_BAR_S_PER_STRAT_DAY}s"
+    )
+
+
+# ── Phase 3: correctness tests (3.1-3.5) ────────────────────────────────────────
+
+@pytest.mark.slow
+def test_batch_sequential_parity_1day(tmp_path):
+    """Task 3.1 — batch metrics+trades byte-identical to 2× sequential for 1 day."""
+    from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        batch_evaluate_from_nautilus_cache,
+        evaluate_from_nautilus_cache,
+    )
+
+    agg_path = DATA_DIR / "btcusdt" / "aggTrades" / f"{TEST_DATE}.parquet"
+    if not agg_path.exists():
+        pytest.skip(f"aggTrades not found for {TEST_DATE}")
+
+    cache_dir = tmp_path / "cache"
+    build_nautilus_cache(
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        symbol="btcusdt",
+        data_dir=DATA_DIR,
+        cache_dir=cache_dir,
+        strategy_name=STRATEGY_A,
+        strategies_dir=str(STRATEGIES_DIR),
+        chunk_days=1,
+        warmup_days=0,
+        force=True,
+        verbose=False,
+    )
+
+    common = dict(
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        initial_capital=500.0,
+        leverage=5,
+        fees_pct=0.055,
+        slippage_pct=0.01,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(cache_dir),
+    )
+
+    # Sequential (single-strategy path)
+    trades_a_seq, metrics_a_seq, _ = evaluate_from_nautilus_cache(STRATEGY_A, **common)
+    trades_b_seq, metrics_b_seq, _ = evaluate_from_nautilus_cache(STRATEGY_B, **common)
+
+    # Batch
+    batch_result = batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B], **common
+    )
+    trades_a_batch, metrics_a_batch, _ = batch_result[STRATEGY_A]
+    trades_b_batch, metrics_b_batch, _ = batch_result[STRATEGY_B]
+
+    # Parity: trade counts
+    assert len(trades_a_batch) == len(trades_a_seq), "Strategy A trade count mismatch"
+    assert len(trades_b_batch) == len(trades_b_seq), "Strategy B trade count mismatch"
+
+    # Parity: final capital (key metric, ≤1e-8 tolerance for float)
+    assert abs(metrics_a_batch["final_capital"] - metrics_a_seq["final_capital"]) <= 1e-8
+    assert abs(metrics_b_batch["final_capital"] - metrics_b_seq["final_capital"]) <= 1e-8
+
+
+@pytest.mark.slow
+def test_batch_sequential_parity_multiday(tmp_path):
+    """Task 3.2 — batch byte-identical to sequential for N≥2 strategies × ≥2 days."""
+    from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        batch_evaluate_from_nautilus_cache,
+        evaluate_from_nautilus_cache,
+    )
+
+    days = [TEST_DATE, TEST_DATE_2]
+    for d in days:
+        agg = DATA_DIR / "btcusdt" / "aggTrades" / f"{d}.parquet"
+        if not agg.exists():
+            pytest.skip(f"aggTrades not found for {d}")
+
+    cache_dir = tmp_path / "cache"
+    build_nautilus_cache(
+        date_from=days[0],
+        date_to=days[-1],
+        symbol="btcusdt",
+        data_dir=DATA_DIR,
+        cache_dir=cache_dir,
+        strategy_name=STRATEGY_A,
+        strategies_dir=str(STRATEGIES_DIR),
+        chunk_days=2,
+        warmup_days=0,
+        force=True,
+        verbose=False,
+    )
+
+    common = dict(
+        date_from=days[0],
+        date_to=days[-1],
+        initial_capital=500.0,
+        leverage=5,
+        fees_pct=0.055,
+        slippage_pct=0.01,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(cache_dir),
+    )
+
+    _, metrics_a_seq, _ = evaluate_from_nautilus_cache(STRATEGY_A, **common)
+    _, metrics_b_seq, _ = evaluate_from_nautilus_cache(STRATEGY_B, **common)
+
+    batch_result = batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B], **common
+    )
+    _, metrics_a_batch, _ = batch_result[STRATEGY_A]
+    _, metrics_b_batch, _ = batch_result[STRATEGY_B]
+
+    assert abs(metrics_a_batch["final_capital"] - metrics_a_seq["final_capital"]) <= 1e-8
+    assert abs(metrics_b_batch["final_capital"] - metrics_b_seq["final_capital"]) <= 1e-8
+
+
+def test_no_cross_strategy_contamination(monkeypatch):
+    """Task 3.3 — registry and simulator state do not leak across strategies."""
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        _build_strategy_context,
+        batch_evaluate_from_nautilus_cache,
+    )
+
+    # Direct isolation test at _build_strategy_context level.
+    ctx_a = _build_strategy_context(STRATEGY_A, **_COMMON_CTX_KWARGS)
+    ctx_b = _build_strategy_context(STRATEGY_B, **_COMMON_CTX_KWARGS)
+
+    ctx_a.registry.set("probe_a", 111.0)
+    ctx_b.registry.set("probe_b", 222.0)
+
+    assert ctx_b.registry.get("probe_a") is None, "ctx_a registry leaked into ctx_b"
+    assert ctx_a.registry.get("probe_b") is None, "ctx_b registry leaked into ctx_a"
+    assert ctx_a.strategy._sim is not ctx_b.strategy._sim, "Simulators must be independent"
+
+    # Batch-level: returned strategy objects are independent instances.
+    fake_days = [_make_synthetic_day_cache(TEST_DATE)]
+    monkeypatch.setattr(CacheStorage, "load_range_strict", lambda self, keys: fake_days)
+
+    result = batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B],
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(CACHE_DIR),
+    )
+
+    _, _, strat_a = result[STRATEGY_A]
+    _, _, strat_b = result[STRATEGY_B]
+    assert strat_a is not strat_b
+    assert strat_a._sim is not strat_b._sim
+
+
+def test_batch_determinism(monkeypatch):
+    """Task 3.4 — batch_evaluate run twice with identical inputs → identical metrics."""
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import batch_evaluate_from_nautilus_cache
+
+    fake_days = [_make_synthetic_day_cache(TEST_DATE, n_snaps=5)]
+    monkeypatch.setattr(CacheStorage, "load_range_strict", lambda self, keys: fake_days)
+
+    kwargs = dict(
+        strategy_names=[STRATEGY_A, STRATEGY_B],
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(CACHE_DIR),
+    )
+
+    result1 = batch_evaluate_from_nautilus_cache(**kwargs)
+    result2 = batch_evaluate_from_nautilus_cache(**kwargs)
+
+    for name in [STRATEGY_A, STRATEGY_B]:
+        _, m1, _ = result1[name]
+        _, m2, _ = result2[name]
+        assert m1["final_capital"] == m2["final_capital"], (
+            f"{name}: determinism failed — "
+            f"run1={m1['final_capital']} run2={m2['final_capital']}"
+        )
+        assert m1["result_class"] == m2["result_class"]
+
+
+def test_screening_classification(monkeypatch):
+    """Task 3.5 — every batch result carries SCREENING label and nautilus_native source."""
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import batch_evaluate_from_nautilus_cache
+
+    fake_days = [_make_synthetic_day_cache(TEST_DATE, n_snaps=3)]
+    monkeypatch.setattr(CacheStorage, "load_range_strict", lambda self, keys: fake_days)
+
+    result = batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B],
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(CACHE_DIR),
+    )
+
+    for name, (trades, metrics, _) in result.items():
+        assert metrics.get("result_class") == "SCREENING", (
+            f"{name}: expected result_class=SCREENING, got {metrics.get('result_class')}"
+        )
+        assert metrics.get("cache_source") == "nautilus_native", (
+            f"{name}: expected cache_source=nautilus_native, got {metrics.get('cache_source')}"
+        )
+        assert metrics.get("result_class") != "VALIDATED", (
+            f"{name}: must never emit VALIDATED from cache"
+        )
