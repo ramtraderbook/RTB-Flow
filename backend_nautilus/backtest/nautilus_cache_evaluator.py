@@ -260,6 +260,14 @@ def _feed_snapshot(
         registry.set("ohlcv_close", seg_close)
 
     ts_ms = float(ts_event_ms)
+
+    # Mirror on_trade_tick: daily reset fires UNCONDITIONALLY on every snapshot,
+    # before exit checks and the price guard. This way max_daily_trades resets at
+    # the UTC-midnight boundary in multi-day runs even if a boundary snapshot lacks
+    # a valid price. Without it, _daily_count never resets → progressive signal
+    # suppression across day boundaries (cache eval skips on_trade_tick entirely).
+    strategy._maybe_daily_reset(ts_ms)
+
     if strategy._current_position is not None:
         for current_price in (seg_low, seg_high, seg_close):
             if strategy._sim is not None:
@@ -273,12 +281,6 @@ def _feed_snapshot(
 
     strategy._last_eval_ms = ts_ms
     try:
-        # Mirror on_trade_tick → on_bar(5min) ordering: daily reset fires BEFORE
-        # _evaluate so max_daily_trades resets at UTC midnight in multi-day runs.
-        # Without this, _daily_count never resets → progressive signal suppression
-        # across day boundaries (verified: on_trade_tick calls _maybe_daily_reset
-        # but cache eval skips on_trade_tick entirely).
-        strategy._maybe_daily_reset(ts_ms)
         strategy._evaluate(ts_ms)
     except Exception as ex:
         _log.debug("Cache eval error snapshot: %s", ex)

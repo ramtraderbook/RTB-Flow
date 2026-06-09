@@ -555,6 +555,44 @@ def test_feed_snapshot_list_value_isolated_across_contexts():
     )
 
 
+def test_feed_snapshot_dict_value_isolated_across_contexts():
+    """FIX 3 — dict-typed registry values must be independent across contexts.
+
+    Parallel to the list test: covers the isinstance(value, dict) branch of the
+    shallow-copy isolation in _feed_snapshot (ADR-2 isolation contract).
+    """
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        _build_strategy_context,
+        _feed_snapshot,
+    )
+
+    ctx_a = _build_strategy_context(STRATEGY_A, **_COMMON_CTX_KWARGS)
+    ctx_b = _build_strategy_context(STRATEGY_B, **_COMMON_CTX_KWARGS)
+
+    base_ts = int(
+        datetime.strptime(TEST_DATE, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+    )
+    shared_dict = {"close": 80000.0, "high": 80100.0}
+    values = {"bar_stats_5m_current": shared_dict, "ohlcv_close": 80000.0}
+
+    _feed_snapshot(ctx_a, values, base_ts)
+    _feed_snapshot(ctx_b, values, base_ts)
+
+    dict_a = ctx_a.registry.get("bar_stats_5m_current")
+    dict_b = ctx_b.registry.get("bar_stats_5m_current")
+
+    assert dict_a is not None and dict_b is not None, "Dict value must be injected"
+    assert dict_a is not dict_b, "Each context must own an independent dict copy"
+    assert dict_a is not shared_dict, "ctx_a must not hold a reference to the source dict"
+    assert dict_b is not shared_dict, "ctx_b must not hold a reference to the source dict"
+
+    # Mutate ctx_a's copy — ctx_b must be unaffected.
+    dict_a["close"] = 1.0
+    assert ctx_b.registry.get("bar_stats_5m_current") == {"close": 80000.0, "high": 80100.0}, (
+        "Mutating ctx_a dict leaked into ctx_b — isolation contract violated"
+    )
+
+
 # ── FIX 4: daily reset fires in cache evaluation ─────────────────────────────
 
 def test_daily_reset_fires_across_day_boundary_in_cache_eval():
