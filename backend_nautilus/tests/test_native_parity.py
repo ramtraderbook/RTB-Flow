@@ -19,8 +19,20 @@ STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 DAY = "2026-03-10"
 MAX_TICKS = 10_000
 REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
-DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+# Guard: resolve_data_dir raises only when both local data/ and committed fixture are absent.
+try:
+    DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+    _DATA_AVAILABLE = True
+except FileNotFoundError:
+    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
+
+# All trade parity tests require replay data — skip cleanly when absent.
+pytestmark = pytest.mark.skipif(
+    not _DATA_AVAILABLE,
+    reason="aggTrades fixture data absent — skip trade parity checks (data-free runner)",
+)
 
 
 def test_compat_vs_native_reconciliation_report_single_day():

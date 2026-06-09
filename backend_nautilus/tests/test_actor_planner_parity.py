@@ -24,7 +24,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
 DAY = "2026-03-10"
 REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{DAY}.parquet",)
-DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+# Guard: resolve_data_dir raises only when both local data/ and committed fixture are absent.
+# On a standard CI checkout the committed fixture satisfies this automatically.
+try:
+    DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+    _DATA_AVAILABLE = True
+except FileNotFoundError:
+    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 REPLAY_START_MS = 1_773_100_800_000
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -92,6 +99,7 @@ def _normalize_trade(trade: dict) -> tuple:
 
 
 @pytest.mark.signal_parity
+@pytest.mark.skipif(not _DATA_AVAILABLE, reason="aggTrades fixture data absent — skip replay-based signal parity check")
 def test_dependency_plan_vs_full_plan_signal_equality():
     strategy_name = "05152026_diagnostic_vwap_tap_fidelity"
     strategy = list(load_strategies(str(STRATEGIES_DIR), strategy_name=strategy_name).values())[0]
