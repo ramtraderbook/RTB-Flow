@@ -236,76 +236,80 @@ class TestMoneyStringRegression:
         )
         assert result == pytest.approx(94.445, rel=1e-6)
 
-    def test_money_string_pnl_fields_do_not_zero_trade_history(self) -> None:
-        """trade_history must be non-empty even when pnl/fee fields arrive as Money-strings.
+    def test_native_trades_for_metrics_converts_money_strings(self) -> None:
+        """native_trades_for_metrics() must convert Money-string pnl/fee fields via _native_float().
 
-        Simulates the pre-FIX-1b shape: native_trades_for_metrics() returns dicts where
-        pnl_net / entry_fee / exit_fee are still Money-strings (as _event_value() stored
-        them before FIX 1a).  After FIX 1b these fields are wrapped with _native_float(),
-        converting "94.445 USDT" → 94.445 before the snapshot layer.
+        This test calls the REAL YAMLSignalStrategy.native_trades_for_metrics() (not a
+        local copy) with native_trade_history entries whose realized_pnl/entry_fee/exit_fee
+        are Money-strings (e.g. "94.445 USDT").
 
-        This test would FAIL before FIX 1b: float("94.445 USDT") in
-        _native_trade_to_snapshot() raised ValueError → all_trades was silently set to [].
+        It FAILS if the _native_float() wrapping at yaml_signal_strategy.py:345-347 is
+        removed: without it, pnl_net stays as the raw string "94.445 USDT", which causes
+        float("94.445 USDT") in _native_trade_to_snapshot() to raise ValueError → the
+        try/except at the publisher level catches it and silently sets all_trades = [].
         """
-        # Replicate _native_float logic (instance method) as a local helper for the mock.
-        def _nf(val, default=0.0):
-            if val is None:
-                return default
-            try:
-                return float(val)
-            except (TypeError, ValueError):
-                try:
-                    return float(str(val).split()[0])
-                except Exception:
-                    return default
+        from types import SimpleNamespace as _NS
 
-        raw_trade = {
-            "id": 2,
-            "strategy_name": "test_paper",
-            "direction": "LONG",
-            "entry_time": 1_700_000_000_000_000_000,
-            "exit_time": 1_700_000_100_000_000_000,
-            "entry_price": 50_000.0,
-            "entry_intended_price": 50_000.0,
-            "exit_price": 51_000.0,
-            "exit_intended_price": 51_000.0,
-            # Money-string shape — exactly what _event_value() produced before FIX 1a:
-            "entry_fee": "0.0275 USDT",
-            "exit_fee": "0.028050 USDT",
-            "realized_pnl": "94.445 USDT",
-            "exit_reason": "tp1",
-            "pnl_gross": 100.0,
-            "pnl_pct": 0.944,
-            "duration_seconds": 100.0,
-            "max_favorable": 80.0,
-            "max_adverse": -20.0,
-            "convergence_score": 3,
-            "market_mode": "TRENDING_BULLISH",
-            "position_size_usdt": 250.0,
-            "leverage": 5,
-            "capital_at_entry": 10_000.0,
-            "is_partial": False,
-        }
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 
-        # FIX 1b: native_trades_for_metrics() wraps these three fields with _native_float.
-        converted = {
-            **raw_trade,
-            "pnl_net": _nf(raw_trade["realized_pnl"]),
-            "entry_fee": _nf(raw_trade["entry_fee"]),
-            "exit_fee": _nf(raw_trade["exit_fee"]),
-        }
-
-        strategy = _make_mock_strategy(trades=[converted], native_equity=10_094.445)
-        publisher = self._make_publisher(strategy, initial_capital=10_000.0)
-
-        snapshot = publisher._build_snapshot()
-
-        assert len(snapshot["trade_history"]) == 1, (
-            "trade_history must not be empty — Money-string conversion failed"
+        # Build a minimal fake "self" for native_trades_for_metrics().
+        # All helpers called inside the method are @staticmethod on YAMLSignalStrategy —
+        # attach them directly so the unbound call resolves them correctly.
+        fake_self = _NS(
+            native_trade_history=[
+                {
+                    "id": 2,
+                    "strategy_name": "test_paper",
+                    "entry_side": "BUY",
+                    "entry_time": 1_700_000_000_000_000_000,
+                    "exit_time": 1_700_000_100_000_000_000,
+                    "entry_price": 50_000.0,
+                    "entry_intended_price": 50_000.0,
+                    "exit_price": 51_000.0,
+                    "exit_intended_price": 51_000.0,
+                    # Money-string shape — exactly what _event_value() produced before FIX 1a:
+                    "realized_pnl": "94.445 USDT",
+                    "entry_fee": "0.0275 USDT",
+                    "exit_fee": "0.028050 USDT",
+                    "exit_reason": "tp1",
+                    "status": "closed",
+                    "source": "native",
+                    "position_id": "P-1",
+                    "entry_client_order_id": "C-1",
+                }
+            ],
+            _native_float=YAMLSignalStrategy._native_float,
+            _native_direction_from_side=YAMLSignalStrategy._native_direction_from_side,
+            _native_price_delta=YAMLSignalStrategy._native_price_delta,
+            _native_position_size_usdt=YAMLSignalStrategy._native_position_size_usdt,
         )
-        trade = snapshot["trade_history"][0]
+
+        # Call the REAL method — this exercises lines 345-347 in yaml_signal_strategy.py.
+        trades = YAMLSignalStrategy.native_trades_for_metrics(fake_self)
+
+        assert len(trades) == 1, f"Expected 1 trade from native_trades_for_metrics(), got {len(trades)}"
+        trade = trades[0]
+
+        # pnl_net / entry_fee / exit_fee must be float, not the raw Money-string.
+        assert isinstance(trade["pnl_net"], float), (
+            f"pnl_net must be float; got {type(trade['pnl_net'])!r}: {trade['pnl_net']!r} "
+            f"— FIX 1b _native_float() wrapping may have been reverted"
+        )
         assert trade["pnl_net"] == pytest.approx(94.445, rel=1e-4), (
-            f"pnl_net mismatch: expected ~94.445, got {trade['pnl_net']}"
+            f"pnl_net: expected ~94.445, got {trade['pnl_net']}"
         )
         assert trade["entry_fee"] == pytest.approx(0.0275, rel=1e-4)
         assert trade["exit_fee"] == pytest.approx(0.028050, rel=1e-4)
+
+        # Feed through the publisher snapshot pipeline to verify the full chain:
+        # numeric trades from native_trades_for_metrics() must survive
+        # _native_trade_to_snapshot() without triggering the ValueError guard.
+        strategy = _make_mock_strategy(trades=trades, native_equity=10_094.445)
+        publisher = self._make_publisher(strategy, initial_capital=10_000.0)
+        snapshot = publisher._build_snapshot()
+
+        assert len(snapshot["trade_history"]) == 1, (
+            "trade_history must not be empty — publisher rejected the numeric trades from "
+            "native_trades_for_metrics()"
+        )
+        assert snapshot["trade_history"][0]["pnl_net"] == pytest.approx(94.445, rel=1e-4)

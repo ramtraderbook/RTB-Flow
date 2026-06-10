@@ -294,6 +294,7 @@ class YAMLSignalStrategy(Strategy):
         elif self._sim is None and self._current_position is not None and self._instrument_id is not None:
             self._pending_native_exit_reason = "end_of_data_force_close"
             self.close_all_positions(self._instrument_id)
+            self._current_position = None  # reflect flat state in saved session snapshot
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),

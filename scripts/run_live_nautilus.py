@@ -1004,11 +1004,13 @@ def main() -> None:
         # on_stop(); no freshness-degradation or disconnect path force-closes positions.
         try:
             node.stop()
-            node.dispose()
         except Exception:
             pass
 
-        # Save paper state AFTER node.stop() — ADR-004 (SDD-3): on_stop() may call
+        # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
+        # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
+        # event-loop bug, commit d6c4056), which would prevent _save_state() from
+        # running if placed after dispose.  ADR-004 (SDD-3): on_stop() may call
         # close_all_positions() (native path) or force_close_all() (compat path),
         # updating _native_current_equity / _sim.capital before we read them.
         try:
@@ -1034,6 +1036,14 @@ def main() -> None:
             position_data = None
 
         _save_state(args.state_file, args.strategy, final_capital, position_data)
+
+        # Dispose AFTER save — on Windows node.dispose() can hang (asyncio event-loop
+        # bug, commit d6c4056).  State is already persisted above; a hang here cannot
+        # prevent the save from completing.
+        try:
+            node.dispose()
+        except Exception:
+            pass
 
         # Trade count: native path uses native_trade_history, compat uses _sim
         _trade_count = (
