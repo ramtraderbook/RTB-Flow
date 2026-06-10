@@ -162,6 +162,7 @@ RTB-Flow-v1.0/
 >
 > Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
 > Ver `docs/NAUTILUS_BACKTESTER_USAGE.md` para operación actual, `docs/NAUTILUS_COMPLETION_PLAN.md` para estado/blockers, y `docs/MIGRACION_NAUTILUS.md` solo como contexto histórico.
+> Ver `docs/STRATEGY_PROMOTION_WORKFLOW.md` para el ladder de promoción backtest → screening → paper → testnet → real (gates y blockers en cada paso).
 
 ---
 

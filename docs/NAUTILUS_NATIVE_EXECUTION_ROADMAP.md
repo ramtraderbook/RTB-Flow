@@ -246,6 +246,7 @@ If a work unit forecasts >400 lines, the SDD orchestrator will auto-slice into c
 | Nautilus Completion Plan | `docs/NAUTILUS_COMPLETION_PLAN.md` | Current state, migration criteria |
 | Migration Master Doc | `docs/MIGRACION_NAUTILUS.md` | Historical migration context; superseded for current cache/backtester operation |
 | Backtester Usage | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Current CLI/API/UI cache-mode contract and screening benchmark playbook |
+| Strategy Promotion Workflow | `docs/STRATEGY_PROMOTION_WORKFLOW.md` | Ladder: backtest → screening → paper → testnet → real; gates and blockers at each step |
 | Execution Spec | `openspec/specs/execution/spec.md` | Requirements for native execution |
 | Fidelity Spec | `openspec/specs/fidelity/spec.md` | Requirements for determinism/parity gates |
 | Cache Spec | `openspec/specs/indicator-cache/spec.md` | Requirements for indicator cache |
