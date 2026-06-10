@@ -48,6 +48,12 @@ for _p in [str(NAUTILUS_ROOT), str(PROJECT_ROOT)]:
 sys.path.insert(0, str(NAUTILUS_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT))
 
+# ── Bar-window tolerance (shared — FIX 3) ─────────────────────────────────────
+# Single source of truth used by the production gate AND the ±1/±2 guard tests.
+# Changing this constant to 2 WILL make test_bar_window_plus_two_fails go RED,
+# which is the intended guard against accidental tolerance widening.
+BAR_WINDOW_TOLERANCE = 1
+
 # ── Fixture paths ──────────────────────────────────────────────────────────────
 FIXTURE_ROOT = _THIS_FILE.parent / "fixtures"
 LIVE_CAPTURE_DIR = FIXTURE_ROOT / "live_capture"
@@ -153,14 +159,14 @@ def test_paper_replay_parity():
             f"exit_reason mismatch at trade[{i}]: actual={a['exit_reason']} expected={e['exit_reason']}"
         )
 
-        # bar-window: ±1 (absorbs last-tick-of-bar boundary jitter ONLY)
+        # bar-window: ±BAR_WINDOW_TOLERANCE (absorbs last-tick-of-bar boundary jitter ONLY)
         bar_a = _bar_index(a["entry_time"])
         bar_e = _bar_index(e["entry_time"])
-        assert abs(bar_a - bar_e) <= 1, (
+        assert abs(bar_a - bar_e) <= BAR_WINDOW_TOLERANCE, (
             f"bar-window mismatch at trade[{i}]: "
             f"actual_bar={bar_a} (entry_ms={a['entry_time']}) "
             f"expected_bar={bar_e} (entry_ms={e['entry_time']}). "
-            f"Tolerance: ±1. Widening is NOT allowed."
+            f"Tolerance: ±{BAR_WINDOW_TOLERANCE}. Widening BAR_WINDOW_TOLERANCE is NOT allowed."
         )
 
         # PnL and tick-level timestamps are intentionally NOT asserted.
@@ -202,8 +208,8 @@ def test_bar_window_plus_one_passes():
     bar_a = _bar_index(shifted_entry_ms)
     bar_e = _bar_index(int(expected[0]["entry_time"]))
 
-    assert abs(bar_a - bar_e) <= 1, (
-        f"±1 bar tolerance FAILED for one-bar shift: "
+    assert abs(bar_a - bar_e) <= BAR_WINDOW_TOLERANCE, (
+        f"±{BAR_WINDOW_TOLERANCE} bar tolerance FAILED for one-bar shift: "
         f"bar_a={bar_a} bar_e={bar_e} diff={abs(bar_a - bar_e)}"
     )
 
@@ -211,10 +217,12 @@ def test_bar_window_plus_one_passes():
 # ── ±2-bar rejection guard: two-bar shift must be REJECTED ───────────────────
 
 def test_bar_window_plus_two_fails():
-    """A trade entering two bars later than expected is REJECTED by the ±1 bar gate.
+    """A trade entering two bars later than expected is REJECTED by the bar gate.
 
-    Guards against future tolerance widening: if someone changes ``<= 1`` to
-    ``<= 2``, this test turns RED immediately.
+    Guards against future tolerance widening: if someone changes
+    ``BAR_WINDOW_TOLERANCE`` from 1 to 2, this test turns RED immediately
+    because ``abs(bar_a - bar_e) <= BAR_WINDOW_TOLERANCE`` would become
+    ``2 <= 2`` (passes), so ``pytest.raises(AssertionError)`` would fail.
 
     A 600_000 ms shift always produces bar-diff == 2 regardless of where the
     entry_time falls within a bar (proof: for any T = k*300_000 + r with
@@ -237,10 +245,12 @@ def test_bar_window_plus_two_fails():
         f"got diff={abs(bar_a - bar_e)} (bar_a={bar_a}, bar_e={bar_e})"
     )
 
-    # Gate must REJECT a 2-bar shift — AssertionError required
+    # Gate must REJECT a 2-bar shift — AssertionError required.
+    # Uses the shared BAR_WINDOW_TOLERANCE: if it were widened to 2 this
+    # assertion would PASS (no error raised) and pytest.raises would FAIL.
     with pytest.raises(AssertionError):
-        assert abs(bar_a - bar_e) <= 1, (
+        assert abs(bar_a - bar_e) <= BAR_WINDOW_TOLERANCE, (
             f"bar-window mismatch at trade[0]: "
             f"actual_bar={bar_a} expected_bar={bar_e} diff={abs(bar_a - bar_e)}. "
-            f"Tolerance: ±1. A 2-bar shift MUST be rejected."
+            f"Tolerance: ±{BAR_WINDOW_TOLERANCE}. A 2-bar shift MUST be rejected."
         )
