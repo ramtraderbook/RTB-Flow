@@ -111,8 +111,7 @@ function MiniBar({ longValue, shortValue }) {
 }
 
 export default function LiquidationsEnhanced() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const cascadeActive = of['liq_cascade_active']
   const cascadeDirection = of['liq_cascade_direction']

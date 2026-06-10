@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
@@ -52,7 +53,7 @@ function clusterBadge(buyCluster, sellCluster, strength) {
       text: 'P1 BULL',
       color: '#22c55e',
       bg: 'rgba(34,197,94,0.15)',
-      strength: strength ? `${strength.toFixed(1)}σ` : '',
+      strength: strength ? `${formatNumber(strength, 1)}σ` : '',
     }
   }
   if (sellCluster) {
@@ -60,15 +61,14 @@ function clusterBadge(buyCluster, sellCluster, strength) {
       text: 'P1 BEAR',
       color: '#ef4444',
       bg: 'rgba(239,68,68,0.15)',
-      strength: strength ? `${strength.toFixed(1)}σ` : '',
+      strength: strength ? `${formatNumber(strength, 1)}σ` : '',
     }
   }
   return null
 }
 
 export default function AbsorptionTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const absorptionActive = TIMEFRAMES.some((tf) => of[`absorption_active_${tf}`])
 

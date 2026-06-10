@@ -1,5 +1,6 @@
 import { useMemo, useRef, useEffect, useState, useCallback } from 'react'
 import useStore from '../hooks/useStore'
+import { formatPriceLevel, formatNumber } from '../utils/format'
 
 // ── Presets de agrupación ──────────────────────────────────────────
 const GROUP_PRESETS = [10, 25, 50, 100, 250, 500, 1000]
@@ -9,10 +10,10 @@ const DOM_RENDER_THROTTLE_MS = 750
 // ── Helpers ────────────────────────────────────────────────────────
 function formatQty(val) {
   if (!val || val === 0) return ''
-  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`
-  if (val >= 100) return Math.round(val).toString()
-  if (val >= 10) return val.toFixed(1)
-  return val.toFixed(2)
+  if (val >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  if (val >= 100) return formatNumber(val, 0)
+  if (val >= 10) return formatNumber(val, 1)
+  return formatNumber(val, 2)
 }
 
 function formatElapsed(footprintStart, now) {
@@ -29,10 +30,6 @@ function volBarBg(volume, maxVol) {
   if (!volume || !maxVol || volume === 0) return 'transparent'
   const intensity = Math.min(volume / maxVol, 1) * 0.35
   return `rgba(148, 163, 184, ${intensity})`  // gray-400 con opacidad
-}
-
-function formatPrice(price) {
-  return price.toLocaleString('en-US', { maximumFractionDigits: 0 })
 }
 
 /**
@@ -445,7 +442,7 @@ export default function DomTable() {
 
               {/* PRICE */}
               <div className="text-center text-xs" style={{ color: '#475569', fontWeight: 500 }}>
-                {formatPrice(level.price)}
+                {formatPriceLevel(level.price)}
               </div>
 
               {/* SELLS */}
@@ -534,7 +531,7 @@ export default function DomTable() {
           <div className="text-right pr-1" style={{ color: '#64748b', fontSize: '9px' }}>BID</div>
           <div />
           <div className="text-center" style={{ color: '#f59e0b', fontSize: '12px' }}>
-            {currentPrice ? currentPrice.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) : '—'}
+            {currentPrice ? formatNumber(currentPrice, 2) : '—'}
           </div>
           <div />
           <div className="text-left pl-1" style={{ color: '#64748b', fontSize: '9px' }}>ASK</div>
@@ -589,7 +586,7 @@ export default function DomTable() {
 
               {/* PRICE */}
               <div className="text-center text-xs" style={{ color: '#475569', fontWeight: 500 }}>
-                {formatPrice(level.price)}
+                {formatPriceLevel(level.price)}
               </div>
 
               {/* SELLS */}
@@ -658,7 +655,7 @@ export default function DomTable() {
       >
         <span style={{ color: '#3b82f6' }}>Bid: {formatQty(dom.bid_total)}</span>
         <span style={{ color: '#475569' }}>
-          Ratio: {dom.ratio?.toFixed(2) ?? '—'}
+          Ratio: {dom.ratio != null ? formatNumber(dom.ratio, 2) : '—'}
           {dom.footprint_start && (
             <span style={{ marginLeft: 8, color: '#334155' }}>
               · {formatElapsed(dom.footprint_start, now)}

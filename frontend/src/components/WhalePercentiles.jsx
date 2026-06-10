@@ -1,6 +1,7 @@
 import { useState, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
+import { formatNumber } from '../utils/format'
 
 const WINDOWS = ['5m', '15m', '1h']
 const TF_LABELS = { '5m': '5m', '15m': '15m', '1h': '1h' }
@@ -264,15 +265,14 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function WhalePercentiles() {
-  const indicators = useStore((s) => s.indicators)
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const pctStats = useMemo(() => {
-    const of = indicators?.orderflow || {}
     return WINDOWS.reduce((acc, tf) => {
       acc[tf] = of[`aggressive_percentile_${tf}`] || null
       return acc
     }, {})
-  }, [indicators?.orderflow])
+  }, [of])
 
   const hasData = WINDOWS.some((tf) => pctStats[tf]?.total_whale_pct != null)
 
@@ -396,9 +396,9 @@ export default function WhalePercentiles() {
                       style={{ fontSize: '10px', color: '#475569', borderBottom: '1px solid #0d1520' }}
                     >
                       <span style={{ color: '#334155' }}>{tf} →</span>{' '}
-                      <span style={{ color: '#22c55e' }}>🐳{wB} ({vB.toFixed(1)} BTC)</span>
+                      <span style={{ color: '#22c55e' }}>🐳{wB} ({formatNumber(vB, 1)} BTC)</span>
                       {' '}
-                      <span style={{ color: '#ef4444' }}>🐳{wS} ({vS.toFixed(1)} BTC)</span>
+                      <span style={{ color: '#ef4444' }}>🐳{wS} ({formatNumber(vS, 1)} BTC)</span>
                     </div>
                   )
                 })()}

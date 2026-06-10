@@ -1,19 +1,20 @@
 import useStore from '../hooks/useStore'
+import { formatNumber } from '../utils/format'
 
 function fmtBTC(val) {
   if (val == null) return null
   const n = Number(val)
   if (isNaN(n) || n === 0) return null
-  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1)}K BTC`
-  return `${n.toFixed(2)} BTC`
+  if (Math.abs(n) >= 1000) return `${formatNumber(n / 1000, 1)}K BTC`
+  return `${formatNumber(n, 2)} BTC`
 }
 
 function fmtUSD(val) {
   if (val == null) return null
   const n = Number(val)
   if (isNaN(n) || n === 0) return null
-  if (n >= 1000) return `$${(n / 1000).toFixed(1)}K`
-  return `$${n.toFixed(0)}`
+  if (n >= 1000) return `$${formatNumber(n / 1000, 1)}K`
+  return `$${formatNumber(n, 0)}`
 }
 
 function dirColor(dir) {

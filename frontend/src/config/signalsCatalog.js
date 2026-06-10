@@ -26,6 +26,15 @@ const PERIODS_FALSE_BREAKOUT = ['daily', 'weekly', 'monthly']
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** European-formatted number (. thousands, , decimals) */
+function fmtNum(value, decimals = 2) {
+  if (value === null || value === undefined || isNaN(value)) return '?'
+  return Number(value).toLocaleString('es-ES', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })
+}
+
 /** Lee un indicador anidado del snapshot: snapshot.indicators[module][key] */
 function ind(snap, module, key) {
   return snap?.indicators?.[module]?.[key]
@@ -76,7 +85,7 @@ export const signalsCatalog = [
       if (!wasActive && isActive && (intensity === 'STRONG' || intensity === 'EXTREME')) {
         const dir = ind(curr, 'orderflow', 'sweep_direction') || '—'
         const vol = ind(curr, 'orderflow', 'sweep_volume')
-        return { detail: `Dir: ${dir} | Intensidad: ${intensity}${vol != null ? ` | ${vol.toFixed(2)} BTC` : ''}` }
+        return { detail: `Dir: ${dir} | Intensidad: ${intensity}${vol != null ? ` | ${fmtNum(vol)} BTC` : ''}` }
       }
       return null
     },
@@ -97,7 +106,7 @@ export const signalsCatalog = [
       if (!currFlush?.detected) return null
       if (prevFlush?.detected && prevFlush?.direction === currFlush?.direction) return null
       if (currFlush.direction !== 'LONG_LIQUIDATION') return null
-      return { detail: `Caída: -${currFlush.magnitude_pct?.toFixed(2) ?? '?'}% en ${currFlush.window_minutes ?? '?'}min` }
+      return { detail: `Caída: -${fmtNum(currFlush.magnitude_pct)}% en ${currFlush.window_minutes ?? '?'}min` }
     },
   },
 
@@ -116,7 +125,7 @@ export const signalsCatalog = [
       if (!currFlush?.detected) return null
       if (prevFlush?.detected && prevFlush?.direction === currFlush?.direction) return null
       if (currFlush.direction !== 'SHORT_LIQUIDATION') return null
-      return { detail: `Caída: -${currFlush.magnitude_pct?.toFixed(2) ?? '?'}% en ${currFlush.window_minutes ?? '?'}min` }
+      return { detail: `Caída: -${fmtNum(currFlush.magnitude_pct)}% en ${currFlush.window_minutes ?? '?'}min` }
     },
   },
 
@@ -136,7 +145,7 @@ export const signalsCatalog = [
         const dir = ind(curr, 'orderflow', 'liq_cascade_direction') || '—'
         const count = ind(curr, 'orderflow', 'liq_cascade_count') ?? '?'
         const vol = ind(curr, 'orderflow', 'liq_cascade_volume')
-        return { detail: `Dir: ${dir} | ${count} eventos${vol != null ? ` | ${vol.toFixed(2)} BTC` : ''}` }
+        return { detail: `Dir: ${dir} | ${count} eventos${vol != null ? ` | ${fmtNum(vol)} BTC` : ''}` }
       }
       return null
     },
@@ -174,7 +183,7 @@ export const signalsCatalog = [
       const isBreak = ind(curr, 'general', `price_high_${period}_breakout`)
       if (!wasBreak && isBreak) {
         const prevHigh = ind(curr, 'general', `price_prev_high_${period}`)
-        return { detail: `Sobre prev high${prevHigh != null ? `: $${prevHigh.toLocaleString()}` : ''}` }
+        return { detail: `Sobre prev high${prevHigh != null ? `: $${fmtNum(prevHigh, 0)}` : ''}` }
       }
       return null
     },
@@ -194,7 +203,7 @@ export const signalsCatalog = [
       const isBreak = ind(curr, 'general', `price_low_${period}_breakout`)
       if (!wasBreak && isBreak) {
         const prevLow = ind(curr, 'general', `price_prev_low_${period}`)
-        return { detail: `Bajo prev low${prevLow != null ? `: $${prevLow.toLocaleString()}` : ''}` }
+        return { detail: `Bajo prev low${prevLow != null ? `: $${fmtNum(prevLow, 0)}` : ''}` }
       }
       return null
     },
@@ -216,7 +225,7 @@ export const signalsCatalog = [
       if (currDiv !== 'BULLISH' || currStr !== 'STRONG') return null
       if (prevDiv === 'BULLISH') return null // no re-emitir si ya era BULLISH
       const barsAgo = ind(curr, 'orderflow', `cvd_divergence_${tf}_bars_ago`)
-      return { detail: `Hace ${barsAgo ?? '?'} barras | CVD=${ind(curr, 'orderflow', `cvd_${tf}`)?.toFixed(2) ?? '?'}` }
+      return { detail: `Hace ${barsAgo ?? '?'} barras | CVD=${fmtNum(ind(curr, 'orderflow', `cvd_${tf}`))}` }
     },
   })),
 
@@ -236,7 +245,7 @@ export const signalsCatalog = [
       if (currDiv !== 'BEARISH' || currStr !== 'STRONG') return null
       if (prevDiv === 'BEARISH') return null
       const barsAgo = ind(curr, 'orderflow', `cvd_divergence_${tf}_bars_ago`)
-      return { detail: `Hace ${barsAgo ?? '?'} barras | CVD=${ind(curr, 'orderflow', `cvd_${tf}`)?.toFixed(2) ?? '?'}` }
+      return { detail: `Hace ${barsAgo ?? '?'} barras | CVD=${fmtNum(ind(curr, 'orderflow', `cvd_${tf}`))}` }
     },
   })),
 
@@ -254,7 +263,7 @@ export const signalsCatalog = [
       const currSig = oiField(curr, 'divergence')?.signal
       if (currSig !== 'SHORT_SQUEEZE_RISK' || prevSig === currSig) return null
       const d = oiField(curr, 'divergence')
-      return { detail: `OI: ${d?.oi_change_pct?.toFixed(2) ?? '?'}% | Precio: ${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `OI: ${fmtNum(d?.oi_change_pct)}% | Precio: ${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -272,7 +281,7 @@ export const signalsCatalog = [
       const currSig = oiField(curr, 'divergence')?.signal
       if (currSig !== 'CAPITULATION' || prevSig === currSig) return null
       const d = oiField(curr, 'divergence')
-      return { detail: `OI: ${d?.oi_change_pct?.toFixed(2) ?? '?'}% | Precio: ${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `OI: ${fmtNum(d?.oi_change_pct)}% | Precio: ${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -308,7 +317,7 @@ export const signalsCatalog = [
       const currReg = ind(curr, 'general', `volume_${tf}_regime`)
       if (prevReg === currReg || currReg !== 'EXPLOSIVE') return null
       const vol = ind(curr, 'general', `volume_${tf}`)
-      const volStr = vol != null ? `${vol.toFixed(2)} BTC` : '?'
+      const volStr = vol != null ? `${fmtNum(vol)} BTC` : '?'
       return { detail: `Vol: ${volStr}${hasValue(prevReg) ? ` (antes: ${prevReg})` : ''}` }
     },
   })),
@@ -451,7 +460,7 @@ export const signalsCatalog = [
       const currSig = oiField(curr, 'divergence')?.signal
       if (currSig !== 'TREND_CONFIRM' || prevSig === currSig) return null
       const d = oiField(curr, 'divergence')
-      return { detail: `OI: +${d?.oi_change_pct?.toFixed(2) ?? '?'}% | Precio: +${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `OI: +${fmtNum(d?.oi_change_pct)}% | Precio: +${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -469,7 +478,7 @@ export const signalsCatalog = [
       const currSig = oiField(curr, 'divergence')?.signal
       if (currSig !== 'SHORT_COVERING' || prevSig === currSig) return null
       const d = oiField(curr, 'divergence')
-      return { detail: `OI: ${d?.oi_change_pct?.toFixed(2) ?? '?'}% | Precio: +${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `OI: ${fmtNum(d?.oi_change_pct)}% | Precio: +${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -559,7 +568,7 @@ export const signalsCatalog = [
       const currSig = ind(curr, 'general', 'net_divergence')?.signal
       if (currSig !== 'WHALES_BUYING_DIP' || prevSig === currSig) return null
       const d = ind(curr, 'general', 'net_divergence')
-      return { detail: `Ratio: ${d?.ratio_change?.toFixed(3) ?? '?'} | Precio: ${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `Ratio: ${fmtNum(d?.ratio_change, 3)} | Precio: ${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -577,7 +586,7 @@ export const signalsCatalog = [
       const currSig = ind(curr, 'general', 'net_divergence')?.signal
       if (currSig !== 'WHALES_SELLING_PUMP' || prevSig === currSig) return null
       const d = ind(curr, 'general', 'net_divergence')
-      return { detail: `Ratio: ${d?.ratio_change?.toFixed(3) ?? '?'} | Precio: ${d?.price_change_pct?.toFixed(2) ?? '?'}%` }
+      return { detail: `Ratio: ${fmtNum(d?.ratio_change, 3)} | Precio: ${fmtNum(d?.price_change_pct)}%` }
     },
   },
 
@@ -632,7 +641,7 @@ export const signalsCatalog = [
       if (!wasUnusual && isUnusual) {
         const zscore = ind(curr, 'general', `volume_${tf}_zscore`)
         const pct = ind(curr, 'general', `volume_${tf}_percentile`)
-        return { detail: `Z: ${zscore?.toFixed(1) ?? '?'}σ | P${pct ?? '?'}` }
+        return { detail: `Z: ${fmtNum(zscore, 1)}σ | P${pct ?? '?'}` }
       }
       return null
     },
@@ -653,7 +662,7 @@ export const signalsCatalog = [
       if (!wasUnusual && isUnusual) {
         const zscore = ind(curr, 'general', `trades_${tf}_zscore`)
         const pct = ind(curr, 'general', `trades_${tf}_percentile`)
-        return { detail: `Z: ${zscore?.toFixed(1) ?? '?'}σ | P${pct ?? '?'}` }
+        return { detail: `Z: ${fmtNum(zscore, 1)}σ | P${pct ?? '?'}` }
       }
       return null
     },
@@ -725,7 +734,7 @@ export const signalsCatalog = [
       const isTap = ind(curr, 'general', `price_high_${period}_tap`)
       if (!wasTap && isTap) {
         const level = ind(curr, 'general', `price_prev_high_${period}`)
-        return { detail: `Nivel: ${level != null ? `$${level.toLocaleString()}` : '?'}` }
+        return { detail: `Nivel: ${level != null ? `$${fmtNum(level, 0)}` : '?'}` }
       }
       return null
     },
@@ -745,7 +754,7 @@ export const signalsCatalog = [
       const isTap = ind(curr, 'general', `price_low_${period}_tap`)
       if (!wasTap && isTap) {
         const level = ind(curr, 'general', `price_prev_low_${period}`)
-        return { detail: `Nivel: ${level != null ? `$${level.toLocaleString()}` : '?'}` }
+        return { detail: `Nivel: ${level != null ? `$${fmtNum(level, 0)}` : '?'}` }
       }
       return null
     },
@@ -804,7 +813,7 @@ export const signalsCatalog = [
       if (!wasLong && isLong) {
         const type = ind(curr, 'orderflow', 'level_rejection_type') || '—'
         const level = ind(curr, 'orderflow', 'level_rejection_level')
-        return { detail: `Tipo: ${type}${level != null ? ` @ $${level.toLocaleString()}` : ''}` }
+        return { detail: `Tipo: ${type}${level != null ? ` @ $${fmtNum(level, 0)}` : ''}` }
       }
       return null
     },
@@ -825,7 +834,7 @@ export const signalsCatalog = [
       if (!wasShort && isShort) {
         const type = ind(curr, 'orderflow', 'level_rejection_type') || '—'
         const level = ind(curr, 'orderflow', 'level_rejection_level')
-        return { detail: `Tipo: ${type}${level != null ? ` @ $${level.toLocaleString()}` : ''}` }
+        return { detail: `Tipo: ${type}${level != null ? ` @ $${fmtNum(level, 0)}` : ''}` }
       }
       return null
     },
@@ -1102,7 +1111,7 @@ export const signalsCatalog = [
       const isTap = ind(curr, 'general', 'price_high_daily_tap')
       if (!wasTap && isTap) {
         const level = ind(curr, 'general', 'price_prev_high_daily')
-        return { detail: `Nivel: ${level != null ? `$${level.toLocaleString()}` : '?'}` }
+        return { detail: `Nivel: ${level != null ? `$${fmtNum(level, 0)}` : '?'}` }
       }
       return null
     },
@@ -1122,7 +1131,7 @@ export const signalsCatalog = [
       const isTap = ind(curr, 'general', 'price_low_daily_tap')
       if (!wasTap && isTap) {
         const level = ind(curr, 'general', 'price_prev_low_daily')
-        return { detail: `Nivel: ${level != null ? `$${level.toLocaleString()}` : '?'}` }
+        return { detail: `Nivel: ${level != null ? `$${fmtNum(level, 0)}` : '?'}` }
       }
       return null
     },

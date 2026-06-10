@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const DEPTHS = [
   { key: '1pct', label: '1%' },
@@ -31,8 +32,8 @@ function fmtBTC(val) {
   if (val == null || val === '') return '—'
   const n = Number(val)
   if (isNaN(n)) return '—'
-  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1)}K BTC`
-  return `${n.toFixed(2)} BTC`
+  if (Math.abs(n) >= 1000) return `${formatNumber(n / 1000, 1)}K BTC`
+  return `${formatNumber(n, 2)} BTC`
 }
 
 function fmtRatio(val) {
@@ -42,7 +43,7 @@ function fmtRatio(val) {
   let color = '#64748b'
   if (n > 1.2) color = '#22c55e'
   else if (n < 0.8) color = '#ef4444'
-  return { text: n.toFixed(2), color }
+  return { text: formatNumber(n, 2), color }
 }
 
 function fmtPressure(val) {
@@ -157,13 +158,13 @@ export default function OBDepthTable() {
         <span>
           Spread:{' '}
           <span style={{ color: '#94a3b8' }}>
-            {depth['dom_spread'] != null ? `$${Number(depth['dom_spread']).toFixed(1)}` : '—'}
+            {depth['dom_spread'] != null ? `$${formatNumber(depth['dom_spread'], 1)}` : '—'}
           </span>
         </span>
         <span>
           Mid:{' '}
           <span style={{ color: '#94a3b8' }}>
-            {depth['dom_mid_price'] != null ? `$${Number(depth['dom_mid_price']).toLocaleString('en-US', { minimumFractionDigits: 1 })}` : '—'}
+            {depth['dom_mid_price'] != null ? `$${formatNumber(depth['dom_mid_price'], 1)}` : '—'}
           </span>
         </span>
         <span>
@@ -179,7 +180,7 @@ export default function OBDepthTable() {
                 : '#475569',
             }}
           >
-            {depth['dom_ratio'] != null ? Number(depth['dom_ratio']).toFixed(2) : '—'}
+            {depth['dom_ratio'] != null ? formatNumber(depth['dom_ratio'], 2) : '—'}
           </span>
         </span>
       </div>

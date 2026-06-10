@@ -1,6 +1,7 @@
 import useStore from '../hooks/useStore'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -40,9 +41,9 @@ const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1
 function fmtBTC(val) {
   if (val === null || val === undefined) return '—'
   const abs = Math.abs(val)
-  if (abs >= 1000) return `${(val / 1000).toFixed(1)}K`
-  if (abs >= 100)  return val.toFixed(1)
-  return val.toFixed(2)
+  if (abs >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  if (abs >= 100)  return formatNumber(val, 1)
+  return formatNumber(val, 2)
 }
 
 function fmtDelta(val) {
@@ -53,12 +54,12 @@ function fmtDelta(val) {
 
 function fmtPct(val) {
   if (val === null || val === undefined) return '—'
-  return `${(val * 100).toFixed(1)}%`
+  return `${formatNumber(val * 100, 1)}%`
 }
 
 function fmtStrength(val) {
   if (val === null || val === undefined) return '—'
-  return `${val.toFixed(1)}%`
+  return `${formatNumber(val, 1)}%`
 }
 
 function deltaColor(val) {
@@ -98,8 +99,7 @@ function nBarsColor(n, window) {
 }
 
 export default function DeltaEnhancedTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
   const PANEL_MIN_WIDTH = '600px'
 
   const rows = TIMEFRAMES.map((tf) => {

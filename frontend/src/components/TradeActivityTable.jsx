@@ -2,6 +2,7 @@ import { useState, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import { formatNumber } from '../utils/format'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D', '1W']
 
@@ -65,9 +66,9 @@ function trendColor(increasing) {
 
 function fmtNum(val) {
   if (val == null) return '—'
-  if (val >= 1000000) return `${(val / 1000000).toFixed(1)}M`
-  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(0)
+  if (val >= 1000000) return `${formatNumber(val / 1000000, 1)}M`
+  if (val >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 0)
 }
 
 // ─── Tooltip content ──────────────────────────────────────────────────────────
@@ -252,8 +253,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function TradeActivityTable() {
-  const indicators = useStore((s) => s.indicators)
-  const general = indicators?.general || {}
+  const general = useStore((s) => s.indicators?.general || {})
 
   const rows = TFS.map((tf) => ({
     tf,

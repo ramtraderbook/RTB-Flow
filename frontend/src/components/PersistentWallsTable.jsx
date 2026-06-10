@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { formatNumber } from '../utils/format'
 
 const QUALITY_CONFIG = {
   HIGH:         { color: '#22c55e', bg: '#052e16', label: 'Alta calidad' },
@@ -15,22 +16,21 @@ function fmtPrice(val) {
 function fmtDist(val) {
   if (val == null) return '—'
   const sign = val >= 0 ? '+' : ''
-  return `${sign}${val.toFixed(2)}%`
+  return `${sign}${formatNumber(val, 2)}%`
 }
 
 function fmtStrength(val) {
   if (val == null) return '—'
-  return `${val.toFixed(1)}x`
+  return `${formatNumber(val, 1)}x`
 }
 
 function fmtPersist(val) {
   if (val == null) return '—'
-  return `${val.toFixed(0)}%`
+  return `${formatNumber(val, 0)}%`
 }
 
 export default function PersistentWallsTable() {
-  const indicators = useStore((s) => s.indicators)
-  const depth = indicators?.depth || {}
+  const depth = useStore((s) => s.indicators?.depth || {})
 
   const quality    = depth['persistent_analysis_quality'] || 'INSUFFICIENT'
   const bidCount   = depth['persistent_bid_walls_count'] ?? 0

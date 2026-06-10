@@ -22,13 +22,12 @@ function fmtCountdown(seconds) {
 
 export default function Header() {
   const price = useStore((s) => s.price)
-  const indicators = useStore((s) => s.indicators)
+  const general = useStore((s) => s.indicators?.general || {})
   const connected = useStore((s) => s.connected)
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
   const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
   const [nowTs, setNowTs] = useState(() => Date.now())
-  const general = indicators?.general || {}
 
   useEffect(() => {
     const timer = setInterval(() => setNowTs(Date.now()), 1000)
@@ -218,7 +217,7 @@ export default function Header() {
           </span>
           <span style={{ color: '#94a3b8', fontSize: '12px' }}>
             Funding: <span style={{ color: general.funding_rate_current >= 0 ? '#22c55e' : '#f43f5e' }}>
-              {general.funding_rate_current?.toFixed(4) ?? price.funding_rate?.toFixed(4) ?? '0.0000'}%
+              {general.funding_rate_current != null ? formatNumber(general.funding_rate_current, 4) : price.funding_rate != null ? formatNumber(price.funding_rate, 4) : '0,0000'}%
             </span>
             {' | '}
             <span style={{ color: '#475569' }}>{fmtCountdown(general.next_funding_countdown_s)}</span>

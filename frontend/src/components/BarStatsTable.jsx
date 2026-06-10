@@ -1,24 +1,24 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import { formatNumber } from '../utils/format'
 
 function fmtVol(val) {
   if (!val) return '—'
-  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(2)
+  if (val >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 2)
 }
 
 function fmtDelta(val) {
   if (val == null) return '—'
   const sign = val >= 0 ? '+' : ''
-  if (Math.abs(val) >= 1000) return `${sign}${(val / 1000).toFixed(1)}K`
-  return `${sign}${val.toFixed(2)}`
+  if (Math.abs(val) >= 1000) return `${sign}${formatNumber(val / 1000, 1)}K`
+  return `${sign}${formatNumber(val, 2)}`
 }
 
 const TFS = ['5m', '15m', '1h', '4h', '1D']
 
 export default function BarStatsTable() {
-  const indicators = useStore((s) => s.indicators)
-  const general = indicators?.general || {}
+  const general = useStore((s) => s.indicators?.general || {})
 
   const rows = TFS.map((tf) => {
     const current = general[`bar_stats_${tf}_current`] || {}
@@ -51,7 +51,7 @@ export default function BarStatsTable() {
               <span className="text-right pr-2" style={{ color: deltaColor }}>{fmtDelta(delta)}</span>
               <span className="text-right pr-2" style={{ color: '#3b82f6' }}>{fmtVol(current.buy_volume)}</span>
               <span className="text-right pr-2" style={{ color: '#f43f5e' }}>{fmtVol(current.sell_volume)}</span>
-              <span className="text-right" style={{ color: '#94a3b8' }}>{current.range_pct?.toFixed(2) ?? '—'}%</span>
+              <span className="text-right" style={{ color: '#94a3b8' }}>{current.range_pct != null ? `${formatNumber(current.range_pct, 2)}%` : '—'}</span>
             </div>
           )
         })}

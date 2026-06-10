@@ -103,8 +103,7 @@ function DivergencePanel({ divergence }) {
 }
 
 export default function NetPositionTable() {
-  const indicators = useStore((s) => s.indicators)
-  const general = indicators?.general || {}
+  const general = useStore((s) => s.indicators?.general || {})
 
   const ratio = general['net_ls_ratio'] || 0
   const longPct = general['net_long_pct'] || 50

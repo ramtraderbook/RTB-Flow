@@ -29,6 +29,38 @@ export function formatPercent2(value) {
   return prefix + formatNumber(value, 2) + '%'
 }
 
+/**
+ * Adaptive quantity format for tight grids (DOM, Delta, CVD).
+ * >=1000 → K notation with 1 decimal; >=100 → 1 decimal; else 2 decimals.
+ * Uses European locale.
+ */
+export function formatQty(value) {
+  if (value === null || value === undefined || isNaN(value)) return '—'
+  const n = Number(value)
+  const abs = Math.abs(n)
+  if (abs >= 1000) return formatNumber(n / 1000, 1) + 'K'
+  if (abs >= 100) return formatNumber(n, 1)
+  return formatNumber(n, 2)
+}
+
+/**
+ * Signed number with European locale: +1.234,56 / -1.234,56
+ */
+export function formatSigned(value, decimals = 2) {
+  if (value === null || value === undefined || isNaN(value)) return '—'
+  const sign = Number(value) > 0 ? '+' : ''
+  return `${sign}${formatNumber(value, decimals)}`
+}
+
+/**
+ * Price level with European thousands separator, no decimals.
+ * Used in DOM footprint grid for compact price display.
+ */
+export function formatPriceLevel(value) {
+  if (value === null || value === undefined || isNaN(value)) return '—'
+  return Number(value).toLocaleString('es-ES', { maximumFractionDigits: 0 })
+}
+
 export function formatTime(timestamp) {
   if (!timestamp) return '—'
   const d = new Date(timestamp)

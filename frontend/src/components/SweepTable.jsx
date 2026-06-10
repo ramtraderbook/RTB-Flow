@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const TOOLTIP_SWEEPS = (
   <div>
@@ -22,8 +23,8 @@ const TOOLTIP_SWEEPS = (
 
 function fmtBTC(val) {
   if (val == null) return '—'
-  if (Math.abs(val) >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(3)
+  if (Math.abs(val) >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 3)
 }
 
 function fmtTime(ts) {
@@ -33,10 +34,10 @@ function fmtTime(ts) {
 
 function fmtUSD(val) {
   if (val == null) return '—'
-  if (val >= 1000) return `$${(val / 1000).toFixed(1)}K`
-  if (val >= 10) return `$${val.toFixed(0)}`
-  if (val >= 1) return `$${val.toFixed(1)}`
-  return `$${val.toFixed(2)}`   // valores < $1 con 2 decimales
+  if (val >= 1000) return `$${formatNumber(val / 1000, 1)}K`
+  if (val >= 10) return `$${formatNumber(val, 0)}`
+  if (val >= 1) return `$${formatNumber(val, 1)}`
+  return `$${formatNumber(val, 2)}`   // valores < $1 con 2 decimales
 }
 
 function fmtPct(val) {
@@ -83,8 +84,7 @@ const WINDOWS = [
 ]
 
 export default function SweepTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const sweepDetected  = of['sweep_detected']
   const sweepDir       = of['sweep_direction']

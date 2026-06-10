@@ -118,9 +118,8 @@ function DistanceBadge({ price, level, side }) {
 }
 
 export default function PriceLevelsTable() {
-  const indicators = useStore((s) => s.indicators)
+  const general = useStore((s) => s.indicators?.general || {})
   const price = useStore((s) => s.price.last)
-  const general = indicators?.general || {}
   const dailyPct = general['price_position_daily_pct']
 
   // Recopilar señales activas para el panel de alertas
@@ -168,7 +167,7 @@ export default function PriceLevelsTable() {
         <div className="flex items-center gap-3">
           {dailyPct != null && (
             <span className="text-xs" style={{ color: GRAY_DIM }}>
-              Pos: <span style={{ color: YELLOW }}>{dailyPct?.toFixed(1)}%</span>
+              Pos: <span style={{ color: YELLOW }}>{formatNumber(dailyPct, 1)}%</span>
             </span>
           )}
           {activeSignals.length > 0 && (
@@ -296,7 +295,7 @@ export default function PriceLevelsTable() {
           <div className="px-3 py-2">
             <div className="flex justify-between text-[10px] mb-1">
               <span style={{ color: RED }}>Low</span>
-              <span style={{ color: GRAY_DIM }}>Posicion Diaria: {dailyPct?.toFixed(1)}%</span>
+              <span style={{ color: GRAY_DIM }}>Posicion Diaria: {formatNumber(dailyPct, 1)}%</span>
               <span style={{ color: GREEN }}>High</span>
             </div>
             <RangeBar

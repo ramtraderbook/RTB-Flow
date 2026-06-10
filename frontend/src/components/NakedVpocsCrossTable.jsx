@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import { formatNumber } from '../utils/format'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D']
 
@@ -11,12 +12,11 @@ function fmtPrice(val) {
 function fmtDist(val) {
   if (val == null) return '—'
   const sign = val >= 0 ? '+' : ''
-  return `${sign}${val.toFixed(2)}%`
+  return `${sign}${formatNumber(val, 2)}%`
 }
 
 export default function NakedVpocsCrossTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const rows = TFS.map((tf) => {
     const abovePrice = of[`naked_vpoc_nearest_above_${tf}`] ?? null

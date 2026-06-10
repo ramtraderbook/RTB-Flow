@@ -1,6 +1,7 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -40,8 +41,8 @@ const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) minmax(68px, 0.9
 function fmtBTC(val) {
   if (!val && val !== 0) return '—'
   const abs = Math.abs(val)
-  if (abs >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(2)
+  if (abs >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 2)
 }
 
 function fmtCVD(val) {
@@ -78,8 +79,7 @@ function divergenceBadge(div, strength) {
 }
 
 export default function CVDTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
   const PANEL_MIN_WIDTH = '520px'
 
   const rows = TIMEFRAMES.map((tf) => {

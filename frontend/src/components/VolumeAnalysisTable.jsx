@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
+import { formatNumber } from '../utils/format'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D', '1W']
 
@@ -49,8 +50,8 @@ function trendColor(increasing) {
 
 function fmtVol(val) {
   if (val == null) return '—'
-  if (val >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(2)
+  if (val >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 2)
 }
 
 function fmtPct(val) {
@@ -61,7 +62,7 @@ function fmtPct(val) {
 function fmtZscore(val) {
   if (val == null) return '—'
   const sign = val >= 0 ? '+' : ''
-  return `${sign}${val.toFixed(1)}σ`
+  return `${sign}${formatNumber(val, 1)}σ`
 }
 
 function zscoreColor(val) {
@@ -259,8 +260,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function VolumeAnalysisTable() {
-  const indicators = useStore((s) => s.indicators)
-  const general = indicators?.general || {}
+  const general = useStore((s) => s.indicators?.general || {})
 
   const rows = TFS.map((tf) => ({
     tf,

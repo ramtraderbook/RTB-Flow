@@ -1,17 +1,18 @@
 import useStore from '../hooks/useStore'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 /* --- Helpers de formato --- */
 
 function fmtPrice(val) {
   if (val == null) return '—'
-  return val.toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  return formatNumber(val, 1)
 }
 
 function fmtPct(val) {
   if (val == null) return '—'
   const sign = val >= 0 ? '+' : ''
-  return `${sign}${val.toFixed(2)}%`
+  return `${sign}${formatNumber(val, 2)}%`
 }
 
 /* --- Definicion de periods --- */

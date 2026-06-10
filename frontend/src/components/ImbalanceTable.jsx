@@ -1,6 +1,7 @@
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -79,8 +80,7 @@ function diagonalBadge(dBuy, dSell) {
 }
 
 export default function ImbalanceTable() {
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   const anyStacked = TIMEFRAMES.some(
     (tf) => of[`imbalance_stacked_buy_${tf}`] || of[`imbalance_stacked_sell_${tf}`]
@@ -299,13 +299,13 @@ export default function ImbalanceTable() {
                       {stkBuy && buyZone && (
                         <span>
                           <span style={{ color: '#22c55e' }}>↑ {buyCt}×</span>{' '}
-                          ${buyZone[0].toLocaleString()} – ${buyZone[1].toLocaleString()}
+                          ${formatNumber(buyZone[0], 0)} – ${formatNumber(buyZone[1], 0)}
                         </span>
                       )}
                       {stkSell && sellZone && (
                         <span>
                           <span style={{ color: '#ef4444' }}>↓ {sellCt}×</span>{' '}
-                          ${sellZone[0].toLocaleString()} – ${sellZone[1].toLocaleString()}
+                          ${formatNumber(sellZone[0], 0)} – ${formatNumber(sellZone[1], 0)}
                         </span>
                       )}
                     </div>

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import useStore from '../hooks/useStore'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { formatNumber } from '../utils/format'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -31,13 +32,13 @@ function fmtPrice(val) {
 function fmtBTC(val) {
   if (val == null) return '—'
   const abs = Math.abs(val)
-  if (abs >= 1000) return `${(val / 1000).toFixed(1)}K`
-  return val.toFixed(2)
+  if (abs >= 1000) return `${formatNumber(val / 1000, 1)}K`
+  return formatNumber(val, 2)
 }
 
 function fmtPct(val) {
   if (val === null || val === undefined) return '—'
-  return `${val.toFixed(2)}%`
+  return `${formatNumber(val, 2)}%`
 }
 
 function fmtPctBadge(val) {
@@ -149,8 +150,7 @@ function ZoneList({ zones, side }) {
 
 export default function TrappedTradersTable() {
   const [activeTF, setActiveTF] = useState('5m')
-  const indicators = useStore((s) => s.indicators)
-  const of = indicators?.orderflow || {}
+  const of = useStore((s) => s.indicators?.orderflow || {})
 
   // Read TF-specific indicators
   const longsActive    = of[`trapped_longs_active_${activeTF}`]

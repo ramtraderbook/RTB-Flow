@@ -186,11 +186,10 @@ export default function FootprintLiveTable() {
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
   const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
-  const indicators = useStore((s) => s.indicators)
+  const orderflow = useStore((s) => s.indicators?.orderflow || {})
+  const general = useStore((s) => s.indicators?.general || {})
+  const depth = useStore((s) => s.indicators?.depth || {})
   const oi = useStore((s) => s.oi)
-  const orderflow = indicators?.orderflow || {}
-  const general = indicators?.general || {}
-  const depth = indicators?.depth || {}
   const [nowTs, setNowTs] = useState(() => Date.now())
 
   useEffect(() => {
