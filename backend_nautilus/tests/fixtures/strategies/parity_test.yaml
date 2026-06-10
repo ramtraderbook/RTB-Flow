@@ -1,0 +1,49 @@
+name: "parity_test"
+version: "1.0"
+description: "Minimal parity gate strategy — fires on every 5m bar close. NOT for production."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 0
+max_daily_trades: 50
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"
+    operator: ">"
+    value: 1.0
+    description: "ohlcv_close > 1.0 — always true for any real BTC price"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+
+stop_loss:
+  type: "none"
+
+take_profit:
+  type: "none"
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 100.0
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 300
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - parity

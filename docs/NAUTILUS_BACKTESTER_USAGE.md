@@ -357,6 +357,75 @@ Expected:
 - Long determinism is separate from the quick benchmark loop.
 - Prior local durations may be useful observations, but they are not acceptance targets.
 
+---
+
+## Replay-Parity Verification
+
+**Manual operator step — requires an active live paper session (live WebSocket data). Not a CI check.**
+
+The CI gate `backend_nautilus/tests/test_paper_parity.py` proves the comparison logic and replay determinism on a synthetic fixture. This operator run is the only step that proves a real live session and its replay agree.
+
+### Steps
+
+1. **Run a paper session** via `scripts/run_live_nautilus.py`:
+
+   ```bash
+   C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+       scripts/run_live_nautilus.py --strategy <strategy_name>
+   ```
+
+   The `LiveTradeRecorder` side-car captures live TradeTicks to:
+   ```
+   data/live_capture/<SESSION>/btcusdt/aggTrades/YYYY-MM-DD.parquet
+   ```
+   This path is **separate from** `data/btcusdt/aggTrades/` (canonical real history). It is never clobbered.
+
+2. **Replay that capture** through the backtester, pointing `--data-dir` at the live-capture session:
+
+   ```bash
+   C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+       scripts/run_backtest_nautilus.py \
+       --data-dir data/live_capture/<SESSION> \
+       --from <YYYY-MM-DD> --to <YYYY-MM-DD> \
+       --strategy <same_strategy_name>
+   ```
+
+   > **Seeded-indicator caveat:** The live-capture session directory contains **only** the captured aggTrades.
+   > Actors that require historical seed data (VWAP, CVD, BarStats, VolumeProfile, OI) will start
+   > **zero-seeded** in replay if no klines/OI data is present, producing structurally different decisions
+   > from the live session — a false divergence (or false parity) that hides real bugs.
+   >
+   > To verify a **real strategy** that depends on seeded indicators, ensure the session date's klines
+   > and OI history are also available under `--data-dir` (e.g. copy or symlink
+   > `data/btcusdt/klines_1m/` and `data/btcusdt/oi_history/` into
+   > `data/live_capture/<SESSION>/btcusdt/`, or point `--data-dir` at a directory that already has both).
+   >
+   > The synthetic CI gate (`parity_test.yaml`) uses only `ohlcv_close` and avoids seeded indicators
+   > deliberately — it sidesteps this issue. Real-strategy operator parity does **not**.
+
+3. **Compare paper signals/orders/fills vs replay.** Parity is defined at bar granularity:
+
+   | What | Rule |
+   |---|---|
+   | `trade_count` | **EXACT** — no extra or missing trades |
+   | `direction` (LONG/SHORT) | **EXACT** per trade |
+   | `exit_reason` | **EXACT** per trade |
+   | `entry_bar` (5m bar index) | **±1 tolerance** — absorbs last-tick-of-bar boundary jitter only |
+   | PnL / tick-level timestamps | **NOT compared** — live WS jitter is non-deterministic by design |
+
+   A ≥2-bar shift, a flipped direction, or a different exit_reason is a real divergence and must be investigated.
+
+### CI gate vs operator run
+
+`backend_nautilus/tests/test_paper_parity.py` confirms:
+- comparison logic is correct (structural assertions pass/fail as expected),
+- replay is deterministic on a synthetic 200-tick fixture,
+- the ±1 bar gate accepts a 1-bar boundary shift and **rejects** a 2-bar shift (`test_bar_window_plus_two_fails`).
+
+The operator run above is the only path to prove real live session == replay.
+
+---
+
 ## Legacy vs Nautilus Workflows
 
 | Feature | Legacy (`run_backtest.py`) | Nautilus (`run_backtest_nautilus.py`) |
