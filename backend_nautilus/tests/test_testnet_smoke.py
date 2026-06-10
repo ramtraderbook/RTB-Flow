@@ -1,4 +1,14 @@
-"""Testnet execution smoke test (SDD-4 / WU 4.5).
+"""Testnet execution smoke test scaffold (SDD-4 / WU 4.5).
+
+SCAFFOLD — not a full integration test.
+This file verifies that the ExecutionGate module is importable and can be
+constructed from env-sourced config, nothing more.  The real end-to-end
+connect→fill→close flow is an operator step executed via:
+
+    python scripts/run_live_nautilus.py --strategy <name> --testnet-exec
+
+See docs/NAUTILUS_BACKTESTER_USAGE.md (Testnet Execution WU 4.5 section) for
+the full operator checklist.
 
 This test requires real Binance Futures testnet API keys and is NOT part of CI.
 It is decorated with skipif so it is SKIPPED (not failed) when keys are absent.

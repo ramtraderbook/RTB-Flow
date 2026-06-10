@@ -856,6 +856,7 @@ def main() -> None:
             max_position_usdt=float(os.getenv("TESTNET_MAX_POSITION_USDT", "500")),
             max_daily_loss_usdt=float(os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50")),
             use_reduce_only=os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false",
+            max_leverage=int(os.getenv("TESTNET_MAX_LEVERAGE", "20")),
         )
 
     DATA_DIR = Path(args.data_dir)
@@ -1000,8 +1001,23 @@ def main() -> None:
             dry_run=live_config.exec_dry_run,
             max_position_usdt=live_config.max_position_usdt,
             max_daily_loss_usdt=live_config.max_daily_loss_usdt,
+            max_leverage=live_config.max_leverage,
             session_start_equity=initial_capital,
         )
+
+        # Startup check: --leverage must not exceed the gate's configured ceiling.
+        # If it does, every entry would be silently blocked by leverage_exceeded.
+        # Hard-exit here so the operator knows immediately, before any orders are
+        # attempted (fail loud, fail early).
+        if args.leverage > exec_gate.max_leverage:
+            log.error(
+                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
+                "All entries would be silently blocked (leverage_exceeded). "
+                "Either lower --leverage or raise TESTNET_MAX_LEVERAGE in your env.",
+                args.leverage,
+                exec_gate.max_leverage,
+            )
+            sys.exit(1)
         strategy_inst._config.execution_gate = exec_gate
         log.info(
             "ExecutionGate injected: enabled=%s dry_run=%s "

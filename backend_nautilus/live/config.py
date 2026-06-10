@@ -74,6 +74,10 @@ class LiveConfig:
     # use_reduce_only: demo-fapi may reject reduce-only on some order types.
     # Toggle to False if the testnet exchange rejects reduce-only exits.
     use_reduce_only: bool = True
+    # TESTNET_MAX_LEVERAGE: ceiling enforced by ExecutionGate; default 20 so it
+    # doesn't block normal operation while still providing a hard cap.  Must be
+    # >= args.leverage or the startup check will hard-exit with a clear message.
+    max_leverage: int = 20
 
     # Observability
     state_file: str = "logs/live_paper_state.json"

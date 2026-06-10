@@ -638,6 +638,14 @@ class YAMLSignalStrategy(Strategy):
         """Submit a native reduce-only exit order for the current position."""
         # ExecutionGate check (WU 4.5): top of exit, before close_all_positions or submit.
         # None default → backtest/paper paths unchanged.
+        #
+        # Stale-position safety analysis:
+        #   In dry_run mode allow_entry always returns False, so _submit_native_entry
+        #   sets _current_position=None before returning.  _check_exit_at_price
+        #   therefore finds pos=None and never reaches this method — the early return
+        #   below cannot strand a real open position.  In live mode (dry_run=False)
+        #   allow_exit returns True even after a kill-switch trip, so a real position
+        #   can always be flattened regardless of gate state.
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
             return

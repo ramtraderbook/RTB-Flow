@@ -136,10 +136,19 @@ class ExecutionGate:
         """Evaluate whether an exit order may be submitted.
 
         Returns True when enabled and not dry_run, EVEN after a kill-switch trip
-        (allows flattening a losing position). Dry-run logs intent only.
+        (allows flattening a losing position).  dry_run=True blocks exit too
+        (logs intent, returns False).
 
         Note: enabled is checked directly here (not _tripped) — after trip,
         enabled was set to False, but we override for exit to allow flatten.
+
+        Reachability note: in dry_run mode allow_entry always returns False,
+        so _submit_native_entry clears _current_position before returning.
+        That means _check_exit_at_price finds pos=None and never calls
+        _submit_native_exit.  A blocked exit therefore cannot strand a real
+        open position in dry_run.  In live mode (dry_run=False) allow_exit
+        returns True after a kill-switch trip, so a real position can always
+        be flattened.
         """
         # After kill-switch trip, enabled=False but we still allow exit.
         # We detect trip via _tripped flag.
