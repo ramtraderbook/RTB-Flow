@@ -685,3 +685,80 @@ endpoints. `docs/MIGRACION_NAUTILUS.md` is historical; use this guide and
 ### Tests
 
 API cache-mode smoke tests live in `backend_nautilus/tests/test_api_backtest.py`.
+
+
+---
+
+## Testnet Execution (WU 4.5 / SDD-4)
+
+Route the YAML signal strategy to Binance USD-M Futures TESTNET for real order fills.
+Uses a defense-in-depth safety layer; defaults submit NO orders.
+
+### Required environment variables
+
+| Variable | Description |
+|----------|-------------|
+| BINANCE_FUTURES_TESTNET_API_KEY | Binance Futures testnet API key (demo-fapi.binance.com) |
+| BINANCE_FUTURES_TESTNET_API_SECRET | Binance Futures testnet API secret |
+| TESTNET_EXEC_ENABLED | true to allow real testnet orders. Default: false (scaffold). |
+| TESTNET_EXEC_DRY_RUN | false to allow actual submission. Default: true (log intent only). |
+
+Set these in .env (see .env.example). Never use mainnet keys for these vars.
+
+### CLI usage
+
+    # Scaffold mode (default): connects testnet, ExecutionGate blocks all submission.
+    python scripts/run_live_nautilus.py --strategy <name> --testnet-exec
+
+    # Set TESTNET_EXEC_ENABLED=true in .env to allow dry-run logging.
+    # Set TESTNET_EXEC_DRY_RUN=false to allow actual order submission.
+
+--testnet-exec auto-implies --testnet. The paper (Sandbox) path is byte-for-byte
+unchanged when --testnet-exec is absent.
+
+### ExecutionGate defaults
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| enabled | False | Master off-switch; no orders sent by default. |
+| dry_run | True | Log intent only, even when enabled. |
+| max_position_usdt | 500.0 | Maximum notional per order in USDT. |
+| max_daily_loss_usdt | 50.0 | Session loss cap; kill switch latches when breached. |
+| allowed_symbols | BTCUSDT-PERP.BINANCE | Symbol whitelist. |
+| max_leverage | 5 | Maximum leverage guard. |
+
+Kill switch: when session_start_equity - current_equity >= max_daily_loss_usdt,
+the gate flips enabled=False and latches _tripped=True for the session.
+allow_exit returns True after a trip to allow flattening a losing position.
+
+### Operator smoke checklist
+
+1. Set BINANCE_FUTURES_TESTNET_API_KEY and BINANCE_FUTURES_TESTNET_API_SECRET in .env.
+2. Set TESTNET_EXEC_ENABLED=true and TESTNET_EXEC_DRY_RUN=false.
+3. Run: python scripts/run_live_nautilus.py --strategy <name> --testnet-exec
+4. Verify console shows: ExecutionGate injected: enabled=True dry_run=False
+5. After a signal fires, verify [native] LONG/SHORT entry submitted in logs.
+6. Verify on_position_opened event is logged.
+7. Let the strategy exit (or Ctrl+C -- exit gate allows flatten after trip).
+8. Verify on_position_closed realized_pnl=... is logged (non-null).
+9. Verify strategy.native_orphan_fills is empty.
+
+### Safety guarantees
+
+- assert_testnet_safe() is called before TradingNode build; if the resolved
+  environment is not TESTNET, the process exits with code 2 before any node is built.
+- API keys never appear in any log line or traceback.
+- Gate enabled=False default blocks all orders even if keys are present.
+- LiveRiskEngineConfig backstop is always active on --testnet-exec:
+  max_order_submit_rate=5/00:00:01, max_notional_per_order BTCUSDT-PERP.BINANCE: 500.
+  bypass is never True.
+- Paper path without --testnet-exec is identical to pre-WU-4.5 behavior.
+
+### Known caveats
+
+- use_reduce_only: demo-fapi may reject reduce-only exits. If exits are rejected,
+  set TESTNET_USE_REDUCE_ONLY=false in .env.
+- Leverage: futures_leverages is set explicitly to avoid the exchange default (20x).
+- Mid-trade restart: position reconciliation after a crash is not in scope for WU 4.5.
+- Instrument pre-seed is skipped on --testnet-exec; BinanceFuturesInstrumentProvider
+  fetches the real instrument on connect.

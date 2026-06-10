@@ -127,6 +127,17 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Connect to Binance Futures testnet. Requires testnet API keys.",
     )
     parser.add_argument(
+        "--testnet-exec", action="store_true", dest="testnet_exec",
+        help=(
+            "Enable REAL order submission to Binance USD-M Futures TESTNET. "
+            "Implies --testnet. Requires BINANCE_FUTURES_TESTNET_API_KEY and "
+            "BINANCE_FUTURES_TESTNET_API_SECRET env vars. "
+            "Gate defaults to enabled=False + dry_run=True (scaffold mode). "
+            "Set TESTNET_EXEC_ENABLED=true + TESTNET_EXEC_DRY_RUN=false to "
+            "allow actual order submission."
+        ),
+    )
+    parser.add_argument(
         "--strategies-dir",
         default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
         help="YAML strategies directory. Default: backend/signals/strategies/.",
@@ -711,6 +722,10 @@ def main() -> None:
     _load_dotenv(PROJECT_ROOT)
     args = parse_args()
 
+    # --testnet-exec implies --testnet (ADR-3)
+    if getattr(args, "testnet_exec", False):
+        args.testnet = True
+
     # ── Logging setup ──────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
@@ -809,6 +824,41 @@ def main() -> None:
         # Fallback if enum path differs between Nautilus versions
         binance_env = None
 
+    # ── Testnet-exec: explicit key read + LiveConfig testnet fields (WU 4.5) ──
+    # Keys are read EXPLICITLY via os.getenv — never falls back to mainnet vars.
+    # Hard-exit if keys are absent so the error is clear (not a Nautilus ValueError).
+    testnet_exec_api_key: Optional[str] = None
+    testnet_exec_api_secret: Optional[str] = None
+    live_config = None
+    if getattr(args, "testnet_exec", False):
+        from backend_nautilus.live.config import LiveConfig
+        from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe
+
+        testnet_exec_api_key = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY")
+        testnet_exec_api_secret = os.getenv("BINANCE_FUTURES_TESTNET_API_SECRET")
+        if not testnet_exec_api_key:
+            log.error(
+                "BINANCE_FUTURES_TESTNET_API_KEY is not set. "
+                "Set it in .env or environment before using --testnet-exec."
+            )
+            sys.exit(1)
+        if not testnet_exec_api_secret:
+            log.error(
+                "BINANCE_FUTURES_TESTNET_API_SECRET is not set. "
+                "Set it in .env or environment before using --testnet-exec."
+            )
+            sys.exit(1)
+
+        live_config = LiveConfig(
+            testnet_exec=True,
+            exec_enabled=os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true",
+            exec_dry_run=os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false",
+            max_position_usdt=float(os.getenv("TESTNET_MAX_POSITION_USDT", "500")),
+            max_daily_loss_usdt=float(os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50")),
+            use_reduce_only=os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false",
+            max_leverage=int(os.getenv("TESTNET_MAX_LEVERAGE", "20")),
+        )
+
     DATA_DIR = Path(args.data_dir)
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
@@ -881,59 +931,155 @@ def main() -> None:
 
     data_client_config = BinanceDataClientConfig(**data_client_kwargs)
 
-    # ── Sandbox exec client config (ADR-001 A', SDD-3) ────────────────────────
-    # SandboxExecutionClient wraps SimulatedExchange + BacktestExecClient, giving
-    # the same fill/fee/margin engine as backtest runs (fidelity inviolable).
-    # Fee model is embedded in make_instrument(taker_fee=...) pre-seeded below.
-    # G3: SandboxExecutionClient emits AccountState in __init__ (before connect),
-    #     so ExecEngine/portfolio must be registered before the client builds.
-    #     TradingNodeConfig exec_clients ensures that order.
-    paper_exec_cfg = SandboxExecutionClientConfig(
-        venue="BINANCE",
-        oms_type="NETTING",
-        account_type="MARGIN",
-        base_currency="USDT",
-        starting_balances=[f"{initial_capital} USDT"],
-        default_leverage=Decimal(str(args.leverage)),
-        bar_execution=False,
-        trade_execution=True,
-    )
+    if getattr(args, "testnet_exec", False):
+        # ── Testnet exec path (WU 4.5 / ADR-2, ADR-3, ADR-4, ADR-5) ─────────
+        # assert_testnet_safe: hard-exit before TradingNode build if env != TESTNET.
+        # Called here so binance_env is already resolved (ADR-4).
+        assert_testnet_safe(binance_env)
 
-    node_config = TradingNodeConfig(
-        trader_id=TraderId("LIVE-PAPER-001"),
-        data_clients={"BINANCE": data_client_config},
-        exec_clients={"BINANCE": paper_exec_cfg},  # Sandbox paper fills (SDD-3)
-        logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
-    )
+        # Import testnet exec client classes (ADR-3)
+        try:
+            from nautilus_trader.adapters.binance.config import (
+                BinanceExecClientConfig,
+            )
+            from nautilus_trader.adapters.binance.common.enums import (
+                BinanceAccountType as _BinanceAccountType,
+            )
+            from nautilus_trader.adapters.binance.factories import (
+                BinanceLiveExecClientFactory,
+            )
+            from nautilus_trader.live.config import LiveRiskEngineConfig
+        except ImportError as exc:
+            log.error("Cannot import Nautilus testnet-exec dependencies: %s", exc)
+            sys.exit(1)
 
-    # ── Build TradingNode ──────────────────────────────────────────────────────
-    log.info("Building TradingNode (env=%s)...", environment_str)
-    try:
-        node = TradingNode(config=node_config)
-        node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
-        # G1/G2: factory __name__ == 'SandboxLiveExecClientFactory' is required
-        # for TradingNodeBuilder to inject the portfolio into the exec client.
-        node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
-        node.build()
-    except Exception as exc:
-        log.error("TradingNode build failed: %s", exc, exc_info=True)
-        sys.exit(1)
+        testnet_exec_cfg = BinanceExecClientConfig(
+            account_type=_BinanceAccountType.USDT_FUTURES,
+            environment=binance_env,
+            api_key=testnet_exec_api_key,
+            api_secret=testnet_exec_api_secret,
+            futures_leverages={"BTCUSDT": args.leverage},
+            use_reduce_only=live_config.use_reduce_only,
+        )
 
-    # ── Pre-seed instrument cache (G4/G5) ──────────────────────────────────────
-    # Must happen AFTER node.build() but BEFORE node.run() (which calls connect).
-    # SandboxExecutionClient.connect() calls cache.instruments(venue=...) — the
-    # instrument must be present. Live DataClient.connect() fires after this
-    # pre-seed so there is no overwrite race (pre-seed always wins on ID collision).
-    # Fee model embedded here so SimulatedExchange uses configured taker_fee.
-    _paper_instrument = make_instrument(
-        taker_fee=sim_config.taker_fee,
-        maker_fee=sim_config.taker_fee,
-    )
-    node.kernel.cache.add_instrument(_paper_instrument)
-    log.info(
-        "Instrument pre-seeded: %s  taker_fee=%.5f",
-        _paper_instrument.id, float(str(_paper_instrument.taker_fee)),
-    )
+        risk_engine_cfg = LiveRiskEngineConfig(
+            bypass=False,
+            max_order_submit_rate="5/00:00:01",
+            max_notional_per_order={
+                "BTCUSDT-PERP.BINANCE": int(live_config.max_position_usdt)
+            },
+        )
+
+        node_config = TradingNodeConfig(
+            trader_id=TraderId("TESTNET-EXEC-001"),
+            data_clients={"BINANCE": data_client_config},
+            exec_clients={"BINANCE": testnet_exec_cfg},
+            risk_engine=risk_engine_cfg,
+            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
+        )
+
+        log.info("Building TradingNode for testnet execution (env=TESTNET)...")
+        try:
+            node = TradingNode(config=node_config)
+            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+            node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
+            node.build()
+        except Exception as exc:
+            log.error("TradingNode build failed: %s", exc, exc_info=True)
+            sys.exit(1)
+
+        # ADR-5: Skip paper instrument pre-seed — BinanceFuturesInstrumentProvider
+        # fetches the real instrument on connect (avoids fee-model conflict).
+        log.info(
+            "Testnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+
+        # Build and inject ExecutionGate into the strategy config (ADR-1)
+        exec_gate = ExecutionGate(
+            enabled=live_config.exec_enabled,
+            dry_run=live_config.exec_dry_run,
+            max_position_usdt=live_config.max_position_usdt,
+            max_daily_loss_usdt=live_config.max_daily_loss_usdt,
+            max_leverage=live_config.max_leverage,
+            session_start_equity=initial_capital,
+        )
+
+        # Startup check: --leverage must not exceed the gate's configured ceiling.
+        # If it does, every entry would be silently blocked by leverage_exceeded.
+        # Hard-exit here so the operator knows immediately, before any orders are
+        # attempted (fail loud, fail early).
+        if args.leverage > exec_gate.max_leverage:
+            log.error(
+                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
+                "All entries would be silently blocked (leverage_exceeded). "
+                "Either lower --leverage or raise TESTNET_MAX_LEVERAGE in your env.",
+                args.leverage,
+                exec_gate.max_leverage,
+            )
+            sys.exit(1)
+        strategy_inst._config.execution_gate = exec_gate
+        log.info(
+            "ExecutionGate injected: enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+
+    else:
+        # ── Paper (Sandbox) path — UNCHANGED from pre-WU-4.5 (ADR-3) ─────────
+        # Sandbox exec client config (ADR-001 A', SDD-3):
+        # SandboxExecutionClient wraps SimulatedExchange + BacktestExecClient.
+        # Fee model is embedded in make_instrument(taker_fee=...) pre-seeded below.
+        # G3: SandboxExecutionClient emits AccountState in __init__ (before connect),
+        #     so ExecEngine/portfolio must be registered before the client builds.
+        paper_exec_cfg = SandboxExecutionClientConfig(
+            venue="BINANCE",
+            oms_type="NETTING",
+            account_type="MARGIN",
+            base_currency="USDT",
+            starting_balances=[f"{initial_capital} USDT"],
+            default_leverage=Decimal(str(args.leverage)),
+            bar_execution=False,
+            trade_execution=True,
+        )
+
+        node_config = TradingNodeConfig(
+            trader_id=TraderId("LIVE-PAPER-001"),
+            data_clients={"BINANCE": data_client_config},
+            exec_clients={"BINANCE": paper_exec_cfg},  # Sandbox paper fills (SDD-3)
+            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
+        )
+
+        # ── Build TradingNode ──────────────────────────────────────────────────
+        log.info("Building TradingNode (env=%s)...", environment_str)
+        try:
+            node = TradingNode(config=node_config)
+            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+            # G1/G2: factory __name__ == 'SandboxLiveExecClientFactory' is required
+            # for TradingNodeBuilder to inject the portfolio into the exec client.
+            node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
+            node.build()
+        except Exception as exc:
+            log.error("TradingNode build failed: %s", exc, exc_info=True)
+            sys.exit(1)
+
+        # ── Pre-seed instrument cache (G4/G5) ──────────────────────────────────
+        # ADR-5: only for paper path. Testnet-exec path uses provider on connect.
+        # Must happen AFTER node.build() but BEFORE node.run() (which calls connect).
+        # SandboxExecutionClient.connect() calls cache.instruments(venue=...) — the
+        # instrument must be present.
+        _paper_instrument = make_instrument(
+            taker_fee=sim_config.taker_fee,
+            maker_fee=sim_config.taker_fee,
+        )
+        node.kernel.cache.add_instrument(_paper_instrument)
+        log.info(
+            "Instrument pre-seeded: %s  taker_fee=%.5f",
+            _paper_instrument.id, float(str(_paper_instrument.taker_fee)),
+        )
 
     # ── Register actors and strategy with the trader ───────────────────────────
     log.info("Registering %d actors + strategy...", len(actors_all))
