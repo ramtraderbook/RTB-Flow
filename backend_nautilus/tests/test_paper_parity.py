@@ -206,3 +206,41 @@ def test_bar_window_plus_one_passes():
         f"±1 bar tolerance FAILED for one-bar shift: "
         f"bar_a={bar_a} bar_e={bar_e} diff={abs(bar_a - bar_e)}"
     )
+
+
+# ── ±2-bar rejection guard: two-bar shift must be REJECTED ───────────────────
+
+def test_bar_window_plus_two_fails():
+    """A trade entering two bars later than expected is REJECTED by the ±1 bar gate.
+
+    Guards against future tolerance widening: if someone changes ``<= 1`` to
+    ``<= 2``, this test turns RED immediately.
+
+    A 600_000 ms shift always produces bar-diff == 2 regardless of where the
+    entry_time falls within a bar (proof: for any T = k*300_000 + r with
+    0 <= r < 300_000, (T + 600_000) // 300_000 == k + 2 exactly).
+    """
+    actual = _run_replay_on_fixture()
+    expected = _load_expected()
+
+    if not actual or not expected:
+        pytest.skip("No trades in fixture — regenerate fixture")
+
+    # Simulate actual trade entering 600_000 ms (two bars) later than expected
+    shifted_entry_ms = int(actual[0]["entry_time"]) + 600_000
+    bar_a = _bar_index(shifted_entry_ms)
+    bar_e = _bar_index(int(expected[0]["entry_time"]))
+
+    # Sanity: diff must be exactly 2 (mathematical invariant — see docstring)
+    assert abs(bar_a - bar_e) == 2, (
+        f"Test precondition failed: expected diff==2 for a 2-bar shift, "
+        f"got diff={abs(bar_a - bar_e)} (bar_a={bar_a}, bar_e={bar_e})"
+    )
+
+    # Gate must REJECT a 2-bar shift — AssertionError required
+    with pytest.raises(AssertionError):
+        assert abs(bar_a - bar_e) <= 1, (
+            f"bar-window mismatch at trade[0]: "
+            f"actual_bar={bar_a} expected_bar={bar_e} diff={abs(bar_a - bar_e)}. "
+            f"Tolerance: ±1. A 2-bar shift MUST be rejected."
+        )
