@@ -52,6 +52,7 @@ from nautilus_trader.trading.strategy import Strategy
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
+from backend_nautilus.live.execution_gate import ExecutionGate
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.registry.bridge import RegistryBridge
 from backend_nautilus.signals.context_evaluator import ContextEvaluator
@@ -114,6 +115,7 @@ class YAMLSignalStrategyConfig:
     live_mode: bool = False
     strategy_name: Optional[str] = None
     execution_mode: str = "compat_fixed_slippage"
+    execution_gate: Optional[ExecutionGate] = None
 
 
 class YAMLSignalStrategy(Strategy):
@@ -599,6 +601,25 @@ class YAMLSignalStrategy(Strategy):
             self._current_position = None  # release FR-POS-1 lock
             self._pending_native_entry = None  # discard stale pending metadata (FIX C)
             return False
+        # ExecutionGate check (WU 4.5): before order creation and submit.
+        # None default → backtest/paper paths unchanged.
+        gate = getattr(self._config, "execution_gate", None)
+        if gate is not None:
+            notional = qty_value * price
+            if not gate.allow_entry(
+                symbol=INSTRUMENT_ID_STR,
+                notional_usdt=notional,
+                leverage=int(getattr(
+                    self._config.backtest_config or type("_", (), {"leverage": 5})(),
+                    "leverage", 5,
+                )),
+                current_equity=self._native_current_equity,
+            ):
+                # Release position locks so future entries can proceed
+                self._current_position = None
+                self._pending_native_entry = None
+                return False
+
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
         # Keep order quantity precision instrument-compatible until we move this
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
@@ -615,6 +636,12 @@ class YAMLSignalStrategy(Strategy):
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> None:
         """Submit a native reduce-only exit order for the current position."""
+        # ExecutionGate check (WU 4.5): top of exit, before close_all_positions or submit.
+        # None default → backtest/paper paths unchanged.
+        gate = getattr(self._config, "execution_gate", None)
+        if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
+            return
+
         self._pending_native_exit_reason = exit_signal.reason
         self._pending_native_exit = {
             "reason": exit_signal.reason,
