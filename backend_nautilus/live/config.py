@@ -62,6 +62,19 @@ class LiveConfig:
     api_key: Optional[str] = None
     api_secret: Optional[str] = None
 
+    # Testnet execution (WU 4.5 / SDD-4) — only active with --testnet-exec flag.
+    # These fields are ignored in the default paper path.
+    testnet_exec: bool = False
+    # TESTNET_EXEC_ENABLED=true to allow real testnet orders; default False (dry-run scaffold).
+    exec_enabled: bool = False
+    # TESTNET_EXEC_DRY_RUN=false to allow actual submission; default True (log intent only).
+    exec_dry_run: bool = True
+    max_position_usdt: float = 500.0   # Maximum notional per order in USDT.
+    max_daily_loss_usdt: float = 50.0  # Session daily-loss kill-switch cap in USDT.
+    # use_reduce_only: demo-fapi may reject reduce-only on some order types.
+    # Toggle to False if the testnet exchange rejects reduce-only exits.
+    use_reduce_only: bool = True
+
     # Observability
     state_file: str = "logs/live_paper_state.json"
     heartbeat_every: int = 60          # seconds; 0 = disabled
