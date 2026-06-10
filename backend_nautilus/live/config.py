@@ -47,8 +47,15 @@ class LiveConfig:
     # Paper trading simulation
     capital: float = 500.0
     leverage: int = 5
-    slippage_pct: float = 0.01
-    taker_fee: float = 0.00055
+    slippage_pct: float = 0.01       # Simulated slippage per trade side (0.01 = 0.01%)
+    taker_fee: float = 0.00055       # Simulated taker fee (0.00055 = 0.055%)
+
+    # Canonical paper-execution parameters (SDD-3 / ADR-003).
+    # For SandboxExecutionClient (A'), fees are embedded in the instrument via
+    # make_instrument(taker_fee=paper_fee_rate); paper_slippage_bps is 0 bps at
+    # the exchange level (fills at market price, no directional adverse slippage).
+    paper_slippage_bps: float = 0.0  # Adverse slippage in basis points (BUY: +bps, SELL: -bps)
+    paper_fee_rate: float = 0.00055  # Taker fee rate (0.00055 = 0.055%); embedded in instrument
 
     # Binance connection
     environment: str = "LIVE"          # "LIVE" | "TESTNET"

@@ -41,6 +41,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
@@ -266,7 +267,11 @@ class _PublisherThread(threading.Thread):
 
     @staticmethod
     def _rolling_metrics(trade_history: list) -> dict:
-        """Calculate rolling performance metrics from full trade history."""
+        """Calculate rolling performance metrics from full trade history.
+
+        Supports both native-ledger dicts (dict.get()) and compat SimulatedTrade
+        objects (getattr()), so compat and native paths share this method.
+        """
         if not trade_history:
             return {
                 "drawdown_max_pct": 0.0,
@@ -275,8 +280,12 @@ class _PublisherThread(threading.Thread):
                 "avg_duration_s": 0.0,
             }
         try:
-            pnl_nets = [float(getattr(t, "pnl_net", 0.0) or 0.0) for t in trade_history]
-            durations = [float(getattr(t, "duration_seconds", 0.0) or 0.0) for t in trade_history]
+            # Support dict (native ledger) and object (compat TradeSimulator)
+            def _get(t, key, default=0.0):
+                return t.get(key, default) if isinstance(t, dict) else getattr(t, key, default)
+
+            pnl_nets = [float(_get(t, "pnl_net") or 0.0) for t in trade_history]
+            durations = [float(_get(t, "duration_seconds") or 0.0) for t in trade_history]
             winners = [p for p in pnl_nets if p > 0]
             losers = [p for p in pnl_nets if p < 0]
             win_rate = round(len(winners) / len(pnl_nets) * 100, 2)
@@ -309,6 +318,72 @@ class _PublisherThread(threading.Thread):
                 "profit_factor": 0.0,
                 "avg_duration_s": 0.0,
             }
+
+    @staticmethod
+    def _native_trade_to_snapshot(t: Any) -> dict:
+        """Convert a trade entry to a snapshot-compatible dict.
+
+        Supports both native-ledger dicts (from native_trades_for_metrics())
+        and compat SimulatedTrade objects so the same JSON shape is produced
+        regardless of the execution path.
+
+        ADR-004 (SDD-3): dict path is the native (nautilus_trade_fill) path;
+        object path is the compat (compat_fixed_slippage) path.
+        """
+        if isinstance(t, dict):
+            return {
+                "id": int(t.get("id") or 0),
+                "strategy_name": str(t.get("strategy_name") or ""),
+                "direction": str(t.get("direction") or ""),
+                "entry_time": float(t.get("entry_time") or 0.0),
+                "exit_time": float(t.get("exit_time") or 0.0),
+                "entry_price": float(t.get("entry_price") or 0.0),
+                "entry_price_raw": float(t.get("entry_intended_price") or t.get("entry_price") or 0.0),
+                "exit_price": float(t.get("exit_price") or 0.0),
+                "exit_price_raw": float(t.get("exit_intended_price") or t.get("exit_price") or 0.0),
+                "entry_fee": float(t.get("entry_fee") or 0.0),
+                "exit_fee": float(t.get("exit_fee") or 0.0),
+                "exit_reason": str(t.get("exit_reason") or ""),
+                "pnl_gross": float(t.get("pnl_gross") or 0.0),
+                "pnl_net": float(t.get("pnl_net") or 0.0),
+                "pnl_pct": float(t.get("pnl_pct") or 0.0),
+                "duration_seconds": float(t.get("duration_seconds") or 0.0),
+                "max_favorable": float(t.get("max_favorable") or 0.0),
+                "max_adverse": float(t.get("max_adverse") or 0.0),
+                "convergence_score": int(t.get("convergence_score") or 0),
+                "market_mode": str(t.get("market_mode") or ""),
+                "position_size_usdt": float(t.get("position_size_usdt") or 0.0),
+                "leverage": int(t.get("leverage") or 1),
+                "capital_at_entry": float(t.get("capital_at_entry") or 0.0),
+                "is_partial": bool(t.get("is_partial", False)),
+            }
+        # Compat path: SimulatedTrade object with attribute access
+        return {
+            "id": int(getattr(t, "id", 0)),
+            "strategy_name": str(getattr(t, "strategy_name", "")),
+            "direction": str(getattr(t, "direction", getattr(t, "side", ""))),
+            "entry_time": float(getattr(t, "entry_time", getattr(t, "entry_time_ms", 0.0))),
+            "exit_time": float(getattr(t, "exit_time", getattr(t, "exit_time_ms", 0.0)) or 0.0),
+            "entry_price": float(getattr(t, "entry_price", 0.0)),
+            "entry_price_raw": float(getattr(t, "entry_price_raw", getattr(t, "entry_price", 0.0))),
+            "exit_price": float(getattr(t, "exit_price", 0.0) or 0.0),
+            "exit_price_raw": float(getattr(t, "exit_price_raw", getattr(t, "exit_price", 0.0)) or 0.0),
+            "entry_fee": float(getattr(t, "entry_fee", 0.0)),
+            "exit_fee": float(getattr(t, "exit_fee", 0.0) or 0.0),
+            "exit_reason": str(getattr(t, "exit_reason", "") or ""),
+            "pnl_gross": float(getattr(t, "pnl_gross", 0.0) or 0.0),
+            "pnl_net": float(getattr(t, "pnl_net", getattr(t, "pnl_usdt", 0.0)) or 0.0),
+            "pnl_pct": float(getattr(t, "pnl_pct", 0.0) or 0.0),
+            "duration_seconds": float(getattr(t, "duration_seconds", 0.0) or 0.0),
+            "max_favorable": float(getattr(t, "max_favorable", 0.0) or 0.0),
+            "max_adverse": float(getattr(t, "max_adverse", 0.0) or 0.0),
+            "convergence_score": int(getattr(t, "convergence_score", 0)),
+            "market_mode": str(getattr(t, "market_mode", "")),
+            "position_size_usdt": float(getattr(t, "position_size_usdt", getattr(t, "size_usdt", 0.0))),
+            "leverage": int(getattr(t, "leverage", 1)),
+            "capital_at_entry": float(getattr(t, "capital_at_entry", 0.0)),
+            "is_partial": bool(getattr(t, "is_partial", False)),
+        }
 
     def _update_ohlc_buffer(self) -> None:
         """Read current 5m OHLC from registry and append a new bar if close changed."""
@@ -344,9 +419,19 @@ class _PublisherThread(threading.Thread):
         uptime_s = int(time.time() - self._start_ts)
 
         try:
-            sim = self._strategy._sim
-            capital = float(sim.capital) if sim else self._initial_capital
-            trade_history = list(sim.trade_history) if sim else []
+            # ADR-004 (SDD-3): native path reads from Nautilus ledger; compat path
+            # reads from TradeSimulator. Guard by _sim is None — zero-touch rollback.
+            if getattr(self._strategy, "_sim", None) is None:
+                # nautilus_trade_fill path: capital from native equity, history from ledger
+                capital = float(
+                    getattr(self._strategy, "_native_current_equity", self._initial_capital)
+                )
+                trade_history = list(self._strategy.native_trades_for_metrics())
+            else:
+                # compat_fixed_slippage path: capital from TradeSimulator
+                sim = self._strategy._sim
+                capital = float(sim.capital)
+                trade_history = list(sim.trade_history)
         except Exception:
             capital = self._initial_capital
             trade_history = []
@@ -391,36 +476,12 @@ class _PublisherThread(threading.Thread):
         except Exception:
             position_data = None
 
-        # Full trade history (capped at _MAX_TRADE_HISTORY most recent) — all SimulatedTrade fields
+        # Full trade history (capped at _MAX_TRADE_HISTORY most recent).
+        # _native_trade_to_snapshot() handles both native dicts and compat objects.
         all_trades = []
         try:
             for t in trade_history[-self._MAX_TRADE_HISTORY:]:
-                all_trades.append({
-                    "id": int(getattr(t, "id", 0)),
-                    "strategy_name": str(getattr(t, "strategy_name", "")),
-                    "direction": str(getattr(t, "direction", getattr(t, "side", ""))),
-                    "entry_time": float(getattr(t, "entry_time", getattr(t, "entry_time_ms", 0.0))),
-                    "exit_time": float(getattr(t, "exit_time", getattr(t, "exit_time_ms", 0.0)) or 0.0),
-                    "entry_price": float(getattr(t, "entry_price", 0.0)),
-                    "entry_price_raw": float(getattr(t, "entry_price_raw", getattr(t, "entry_price", 0.0))),
-                    "exit_price": float(getattr(t, "exit_price", 0.0) or 0.0),
-                    "exit_price_raw": float(getattr(t, "exit_price_raw", getattr(t, "exit_price", 0.0)) or 0.0),
-                    "entry_fee": float(getattr(t, "entry_fee", 0.0)),
-                    "exit_fee": float(getattr(t, "exit_fee", 0.0) or 0.0),
-                    "exit_reason": str(getattr(t, "exit_reason", "") or ""),
-                    "pnl_gross": float(getattr(t, "pnl_gross", 0.0) or 0.0),
-                    "pnl_net": float(getattr(t, "pnl_net", getattr(t, "pnl_usdt", 0.0)) or 0.0),
-                    "pnl_pct": float(getattr(t, "pnl_pct", 0.0) or 0.0),
-                    "duration_seconds": float(getattr(t, "duration_seconds", 0.0) or 0.0),
-                    "max_favorable": float(getattr(t, "max_favorable", 0.0) or 0.0),
-                    "max_adverse": float(getattr(t, "max_adverse", 0.0) or 0.0),
-                    "convergence_score": int(getattr(t, "convergence_score", 0)),
-                    "market_mode": str(getattr(t, "market_mode", "")),
-                    "position_size_usdt": float(getattr(t, "position_size_usdt", getattr(t, "size_usdt", 0.0))),
-                    "leverage": int(getattr(t, "leverage", 1)),
-                    "capital_at_entry": float(getattr(t, "capital_at_entry", 0.0)),
-                    "is_partial": bool(getattr(t, "is_partial", False)),
-                })
+                all_trades.append(self._native_trade_to_snapshot(t))
         except Exception:
             all_trades = []
 
@@ -621,9 +682,12 @@ class _HeartbeatThread(threading.Thread):
     def run(self) -> None:
         while not self._stop_event.wait(self._interval):
             try:
-                sim = self._strategy._sim
                 price = self._registry.get("ohlcv_close") or self._registry.get("ohlcv_4h_close")
-                capital = sim.capital if sim else 0.0
+                # ADR-004: native path reads _native_current_equity; compat reads _sim.capital
+                if getattr(self._strategy, "_sim", None) is None:
+                    capital = float(getattr(self._strategy, "_native_current_equity", 0.0))
+                else:
+                    capital = self._strategy._sim.capital
                 position = getattr(self._strategy, "_current_position", None)
                 pos_str = "FLAT"
                 if position is not None:
@@ -719,6 +783,12 @@ def main() -> None:
             YAMLSignalStrategy,
             YAMLSignalStrategyConfig,
         )
+        # Sandbox exec client for paper fills (ADR-001, Option A', SDD-3)
+        from nautilus_trader.adapters.sandbox.config import SandboxExecutionClientConfig
+        from nautilus_trader.model.currencies import USDT
+        from nautilus_trader.model.objects import Money
+        from backend_nautilus.data.catalog_helpers import make_instrument
+        from backend_nautilus.live.sandbox_factory import SandboxLiveExecClientFactory
     except ImportError as exc:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
@@ -808,10 +878,28 @@ def main() -> None:
 
     data_client_config = BinanceDataClientConfig(**data_client_kwargs)
 
+    # ── Sandbox exec client config (ADR-001 A', SDD-3) ────────────────────────
+    # SandboxExecutionClient wraps SimulatedExchange + BacktestExecClient, giving
+    # the same fill/fee/margin engine as backtest runs (fidelity inviolable).
+    # Fee model is embedded in make_instrument(taker_fee=...) pre-seeded below.
+    # G3: SandboxExecutionClient emits AccountState in __init__ (before connect),
+    #     so ExecEngine/portfolio must be registered before the client builds.
+    #     TradingNodeConfig exec_clients ensures that order.
+    paper_exec_cfg = SandboxExecutionClientConfig(
+        venue="BINANCE",
+        oms_type="NETTING",
+        account_type="MARGIN",
+        base_currency="USDT",
+        starting_balances=[f"{initial_capital} USDT"],
+        default_leverage=Decimal(str(args.leverage)),
+        bar_execution=False,
+        trade_execution=True,
+    )
+
     node_config = TradingNodeConfig(
-        trader_id=TraderId(f"LIVE-PAPER-001"),
+        trader_id=TraderId("LIVE-PAPER-001"),
         data_clients={"BINANCE": data_client_config},
-        # No exec_clients — paper mode via TradeSimulator (no real orders)
+        exec_clients={"BINANCE": paper_exec_cfg},  # Sandbox paper fills (SDD-3)
         logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
     )
 
@@ -820,10 +908,29 @@ def main() -> None:
     try:
         node = TradingNode(config=node_config)
         node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+        # G1/G2: factory __name__ == 'SandboxLiveExecClientFactory' is required
+        # for TradingNodeBuilder to inject the portfolio into the exec client.
+        node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
         node.build()
     except Exception as exc:
         log.error("TradingNode build failed: %s", exc, exc_info=True)
         sys.exit(1)
+
+    # ── Pre-seed instrument cache (G4/G5) ──────────────────────────────────────
+    # Must happen AFTER node.build() but BEFORE node.run() (which calls connect).
+    # SandboxExecutionClient.connect() calls cache.instruments(venue=...) — the
+    # instrument must be present. Live DataClient.connect() fires after this
+    # pre-seed so there is no overwrite race (pre-seed always wins on ID collision).
+    # Fee model embedded here so SimulatedExchange uses configured taker_fee.
+    _paper_instrument = make_instrument(
+        taker_fee=sim_config.taker_fee,
+        maker_fee=sim_config.taker_fee,
+    )
+    node.kernel.cache.add_instrument(_paper_instrument)
+    log.info(
+        "Instrument pre-seeded: %s  taker_fee=%.5f",
+        _paper_instrument.id, float(str(_paper_instrument.taker_fee)),
+    )
 
     # ── Register actors and strategy with the trader ───────────────────────────
     log.info("Registering %d actors + strategy...", len(actors_all))
@@ -889,10 +996,32 @@ def main() -> None:
             oi_poller.stop()
         publisher.stop()
 
-        # Save paper state
+        # ADR-005 (SDD-3): on graceful shutdown, on_stop() closes any open native
+        # position via close_all_positions() before the node disposes, which updates
+        # _native_current_equity via on_position_closed(). State is therefore persisted
+        # AFTER node.stop() so the post-close equity and flat position are captured.
+        # Stale-while-open=HOLD still holds: only this graceful shutdown path triggers
+        # on_stop(); no freshness-degradation or disconnect path force-closes positions.
         try:
-            sim = strategy_inst._sim
-            final_capital = sim.capital if sim else initial_capital
+            node.stop()
+        except Exception:
+            pass
+
+        # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
+        # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
+        # event-loop bug, commit d6c4056), which would prevent _save_state() from
+        # running if placed after dispose.  ADR-004 (SDD-3): on_stop() may call
+        # close_all_positions() (native path) or force_close_all() (compat path),
+        # updating _native_current_equity / _sim.capital before we read them.
+        try:
+            if getattr(strategy_inst, "_sim", None) is None:
+                # nautilus_trade_fill path: read from native ledger
+                final_capital = float(
+                    getattr(strategy_inst, "_native_current_equity", initial_capital)
+                )
+            else:
+                # compat path: read from TradeSimulator
+                final_capital = strategy_inst._sim.capital
             position_data = None
             pos = getattr(strategy_inst, "_current_position", None)
             if pos is not None:
@@ -908,18 +1037,26 @@ def main() -> None:
 
         _save_state(args.state_file, args.strategy, final_capital, position_data)
 
-        log.info(
-            "Shutdown complete — final capital=%.2f | trades=%d | signals=%d",
-            final_capital,
-            len(strategy_inst._sim.trade_history) if strategy_inst._sim else 0,
-            len(strategy_inst.signals),
-        )
-
+        # Dispose AFTER save — on Windows node.dispose() can hang (asyncio event-loop
+        # bug, commit d6c4056).  State is already persisted above; a hang here cannot
+        # prevent the save from completing.
         try:
-            node.stop()
             node.dispose()
         except Exception:
             pass
+
+        # Trade count: native path uses native_trade_history, compat uses _sim
+        _trade_count = (
+            len(strategy_inst.native_trade_history)
+            if getattr(strategy_inst, "_sim", None) is None
+            else len(strategy_inst._sim.trade_history)
+        )
+        log.info(
+            "Shutdown complete — final capital=%.2f | trades=%d | signals=%d",
+            final_capital,
+            _trade_count,
+            len(strategy_inst.signals),
+        )
 
 
 # ── Actor factory (no TestClock) ───────────────────────────────────────────────
@@ -1054,14 +1191,15 @@ def _build_actors_and_strategy(
     technical_actor = TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)
 
     # ── Strategy ──────────────────────────────────────────────────────────────
-    _info("Instantiating YAMLSignalStrategy (live_mode=True)...")
+    _info("Instantiating YAMLSignalStrategy (live_mode=True, execution_mode=nautilus_trade_fill)...")
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
-        backtest_mode="precise",   # controls active modules in RegistryBridge
+        backtest_mode="precise",           # controls active modules in RegistryBridge
         backtest_config=sim_config,
-        live_mode=True,            # INFO logs, _backtest_mode=False on sub-components
+        live_mode=True,                    # INFO logs, _backtest_mode=False on sub-components
         strategy_name=getattr(sim_config, "strategy_name", None),
+        execution_mode="nautilus_trade_fill",  # native Sandbox fills; _sim=None (SDD-3)
     )
     strategy_inst = YAMLSignalStrategy(strat_config)
 
