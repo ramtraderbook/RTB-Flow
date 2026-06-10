@@ -250,6 +250,20 @@ class TestAssertTestnetSafe:
             assert_testnet_safe(live_env)
         mock_exit.assert_called_once_with(2)
 
+    def test_assert_testnet_safe_exits_on_none_with_clear_message(self) -> None:
+        """Should call sys.exit(2) with an explicit import-failure message when
+        environment is None (S2 fix — avoid cryptic 'resolved to NONE' message)."""
+        from backend_nautilus.live.execution_gate import assert_testnet_safe
+
+        with patch("sys.exit") as mock_exit, \
+             patch("backend_nautilus.live.execution_gate._log") as mock_log:
+            assert_testnet_safe(None)
+
+        mock_exit.assert_called_once_with(2)
+        # Confirm the error message mentions the likely cause explicitly.
+        error_call_args = str(mock_log.error.call_args)
+        assert "nautilus_trader" in error_call_args or "import" in error_call_args.lower()
+
 
 # ---------------------------------------------------------------------------
 # Phase 3 — Strategy seam integration test (appended per tasks 3.1)
@@ -315,3 +329,69 @@ class TestSeamGateBlocksEntry:
         # Gate blocked: result must be False and position lock must be released
         assert result is False
         assert strategy._current_position is None
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — Exit seam integration test (appended per verify W2)
+# ---------------------------------------------------------------------------
+
+class TestSeamGateBlocksExit:
+    """ExecutionGate injected into YAMLSignalStrategyConfig blocks close_all_positions
+    and submit_order on the exit path when allow_exit returns False."""
+
+    def test_seam_gate_blocks_exit_does_not_close_positions(self) -> None:
+        """When gate.enabled=False, _submit_native_exit must NOT call
+        close_all_positions or submit_order."""
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        from backend_nautilus.signals.yaml_signal_strategy import (
+            YAMLSignalStrategy,
+            YAMLSignalStrategyConfig,
+        )
+        from backend_nautilus.registry.adapter import RegistryAdapter
+        from backend_nautilus.signals.exit_manager import ExitSignal, OpenPosition
+
+        gate = ExecutionGate(
+            enabled=False,
+            dry_run=True,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+        )
+        strategies_dir = (
+            "C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies"
+        )
+        cfg = YAMLSignalStrategyConfig(
+            strategies_dir=strategies_dir,
+            registry=RegistryAdapter(),
+            execution_mode="nautilus_trade_fill",
+            execution_gate=gate,
+        )
+        strategy = YAMLSignalStrategy(cfg)
+
+        # Set up an open position so _submit_native_exit has state to act on.
+        strategy._current_position = OpenPosition(
+            direction="LONG",
+            entry_price=50000.0,
+            entry_time_ms=0.0,
+            strategy_name="test",
+            position_size_pct=1.0,
+            initial_sl=49000.0,
+            current_sl=49000.0,
+            tp1_price=51000.0,
+        )
+
+        # Mock the two submission sites that must NOT be called.
+        strategy.close_all_positions = MagicMock()
+        strategy.submit_order = MagicMock()
+
+        exit_sig = ExitSignal(
+            reason="stop_loss",
+            exit_price=49000.0,
+            close_pct=100.0,
+        )
+        strategy._submit_native_exit(exit_sig, price=49000.0, now_ms=0.0)
+
+        # Gate blocked: neither submission site may have been called.
+        strategy.close_all_positions.assert_not_called()
+        strategy.submit_order.assert_not_called()

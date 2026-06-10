@@ -182,6 +182,16 @@ def assert_testnet_safe(environment: object) -> None:
         environment: A BinanceEnvironment enum value (or any object whose name/value
                      indicates TESTNET vs LIVE).
     """
+    # None guard: if environment is None, a nautilus_trader import failure upstream
+    # likely left the env unresolved.  Fail closed with a clear diagnostic.
+    if environment is None:
+        _log.error(
+            "[gate] REAL-CAPITAL BLOCK: Binance environment is None — likely a "
+            "nautilus_trader import failure; refusing to start for safety."
+        )
+        sys.exit(2)
+        return  # unreachable in production; prevents fall-through when sys.exit is mocked in tests
+
     # Resolve the environment to a canonical string for comparison.
     # Works with real BinanceEnvironment and stub enums alike.
     env_str = ""
