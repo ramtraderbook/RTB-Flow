@@ -769,7 +769,8 @@ class Database:
         if self._conn is None:
             raise RuntimeError("Database no conectada — llama connect() antes de save_ai_analysis()")
         usage = analysis.get("llm_usage", {})
-        summary = analysis.get("summary", {})
+        executive = analysis.get("executive", {})
+        confidence_metadata = analysis.get("confidence_metadata", {})
         # Excluir campos pesados del JSON persistido (snapshot ~750 indicadores, dom_analysis)
         # Se reconstruyen en memoria al cargar desde el módulo; no son necesarios en historial.
         slim = {k: v for k, v in analysis.items() if k not in ("snapshot", "dom_analysis", "used_indicators", "omitted_indicators")}
@@ -785,8 +786,8 @@ class Database:
                 analysis.get("generated_at", ""),
                 usage.get("model", ""),
                 usage.get("provider", ""),
-                summary.get("direction"),
-                summary.get("confidence_overall"),
+                executive.get("direction"),
+                confidence_metadata.get("overall"),
                 usage.get("input_tokens"),
                 usage.get("output_tokens"),
                 usage.get("estimated_cost_usd"),
