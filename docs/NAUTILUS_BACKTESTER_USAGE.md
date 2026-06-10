@@ -390,6 +390,19 @@ The CI gate `backend_nautilus/tests/test_paper_parity.py` proves the comparison 
        --strategy <same_strategy_name>
    ```
 
+   > **Seeded-indicator caveat:** The live-capture session directory contains **only** the captured aggTrades.
+   > Actors that require historical seed data (VWAP, CVD, BarStats, VolumeProfile, OI) will start
+   > **zero-seeded** in replay if no klines/OI data is present, producing structurally different decisions
+   > from the live session — a false divergence (or false parity) that hides real bugs.
+   >
+   > To verify a **real strategy** that depends on seeded indicators, ensure the session date's klines
+   > and OI history are also available under `--data-dir` (e.g. copy or symlink
+   > `data/btcusdt/klines_1m/` and `data/btcusdt/oi_history/` into
+   > `data/live_capture/<SESSION>/btcusdt/`, or point `--data-dir` at a directory that already has both).
+   >
+   > The synthetic CI gate (`parity_test.yaml`) uses only `ohlcv_close` and avoids seeded indicators
+   > deliberately — it sidesteps this issue. Real-strategy operator parity does **not**.
+
 3. **Compare paper signals/orders/fills vs replay.** Parity is defined at bar granularity:
 
    | What | Rule |
