@@ -106,6 +106,26 @@ class AnalysisError(Exception):
     """Excepción personalizada del módulo AI Analysis."""
 
 
+class AnalysisConfigError(AnalysisError):
+    """API key inválida, modelo no soportado o configuración faltante."""
+
+
+class AnalysisRateLimitError(AnalysisError):
+    """Rate limit del proveedor LLM alcanzado."""
+
+
+class AnalysisTimeoutError(AnalysisError):
+    """El proveedor LLM no respondió a tiempo."""
+
+
+class AnalysisConnectionError(AnalysisError):
+    """Error de red/conexión con el proveedor LLM."""
+
+
+class AnalysisInProgressError(AnalysisError):
+    """Ya hay un análisis en progreso — conflicto."""
+
+
 # ── Cliente ───────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -216,19 +236,19 @@ class LLMAnalysisClient:
         try:
             response = await provider.generate(request)
         except Exception as exc:
-            # Traducir excepciones del LLM provider a AnalysisError
+            # Traducir excepciones del LLM provider a AnalysisError tipadas
             from backend.llm.exceptions import (
                 LLMConfigError, LLMRateLimitError, LLMTimeoutError,
                 LLMConnectionError, LLMAPIError,
             )
             if isinstance(exc, LLMConfigError):
-                raise AnalysisError(f"API key inválida o modelo no soportado: {exc}") from exc
+                raise AnalysisConfigError(f"API key inválida o modelo no soportado: {exc}") from exc
             if isinstance(exc, LLMRateLimitError):
-                raise AnalysisError("Rate limit alcanzado. Espera unos minutos antes de reintentar.") from exc
+                raise AnalysisRateLimitError("Rate limit alcanzado. Espera unos minutos antes de reintentar.") from exc
             if isinstance(exc, LLMTimeoutError):
-                raise AnalysisError("Timeout — el análisis tardó demasiado. Intenta con un modelo más rápido.") from exc
+                raise AnalysisTimeoutError("Timeout — el análisis tardó demasiado. Intenta con un modelo más rápido.") from exc
             if isinstance(exc, LLMConnectionError):
-                raise AnalysisError("No se pudo conectar con OpenCode Zen. Verifica la conexión a internet.") from exc
+                raise AnalysisConnectionError("No se pudo conectar con OpenCode Zen. Verifica la conexión a internet.") from exc
             if isinstance(exc, LLMAPIError):
                 raise AnalysisError(f"Error de la API ({exc}). Intenta de nuevo.") from exc
             raise AnalysisError(f"Error inesperado en el análisis: {exc}") from exc

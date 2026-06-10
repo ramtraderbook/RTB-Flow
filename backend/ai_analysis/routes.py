@@ -8,7 +8,16 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.ai_analysis.claude_client import AnalysisError, AI_ANALYSIS_MODELS, get_default_model_id
+from backend.ai_analysis.claude_client import (
+    AnalysisConfigError,
+    AnalysisConnectionError,
+    AnalysisError,
+    AnalysisInProgressError,
+    AnalysisRateLimitError,
+    AnalysisTimeoutError,
+    AI_ANALYSIS_MODELS,
+    get_default_model_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +74,7 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
     """Genera un análisis completo llamando al LLM (OpenCode Zen).
 
     Puede tardar 25-60s dependiendo del modelo. Acepta modelo y temperatura opcionales.
+    Retorna 429 si se llama antes de que expire el throttle (default 60s).
     """
     if not _ai_module:
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
@@ -73,6 +83,15 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
         raise HTTPException(
             status_code=409,
             detail="Análisis ya en progreso. Espere que termine antes de solicitar otro.",
+        )
+
+    # Backend-side throttle: reject if called too soon after last analysis
+    throttle_remaining = _ai_module.get_throttle_remaining()
+    if throttle_remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Throttle activo. Espera {int(throttle_remaining)}s antes de generar otro análisis.",
+            headers={"Retry-After": str(int(throttle_remaining))},
         )
 
     user_context = (body.user_context if body else "") or ""
@@ -88,9 +107,24 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
             use_memory=use_memory,
         )
         return result
+    except AnalysisInProgressError as exc:
+        logger.warning("AnalysisInProgressError: %s", exc)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AnalysisConfigError as exc:
+        logger.error("AnalysisConfigError: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AnalysisRateLimitError as exc:
+        logger.error("AnalysisRateLimitError: %s", exc)
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except AnalysisTimeoutError as exc:
+        logger.error("AnalysisTimeoutError: %s", exc)
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except AnalysisConnectionError as exc:
+        logger.error("AnalysisConnectionError: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except AnalysisError as exc:
         logger.error("AnalysisError en generate_analysis: %s", exc)
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Error inesperado en generate_analysis: %s", exc)
         raise HTTPException(status_code=500, detail=f"Error interno: {exc}") from exc

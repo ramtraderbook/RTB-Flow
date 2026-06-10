@@ -672,6 +672,7 @@ export default function AIAnalysisPanel() {
     models,
     selectedModel,
     selectedTemperature,
+    modelsError,
     generateAnalysis,
     setUserContext,
     useMemory,
@@ -779,6 +780,16 @@ export default function AIAnalysisPanel() {
         </div>
       </div>
 
+      {/* ── READ-ONLY DISCLAIMER ──────────────────────────────────────── */}
+      <div
+        className="flex items-center gap-2 px-5 py-1.5"
+        style={{ backgroundColor: '#0a0f1a', borderBottom: '1px solid #1e293b20' }}
+      >
+        <span style={{ fontSize: '10px', color: '#475569', fontFamily: 'monospace' }}>
+          Lectura personal · No automatiza señales ni ejecución
+        </span>
+      </div>
+
       {/* ── VISTA HISTORIAL ────────────────────────────────────────────── */}
       {view === VIEWS.HISTORY && (
         <HistoryPanel
@@ -866,6 +877,16 @@ export default function AIAnalysisPanel() {
             </div>
           )}
 
+          {/* modelsError — catálogo no disponible */}
+          {modelsError && (
+            <div
+              className="flex items-center gap-2 rounded px-3 py-1.5 mb-2 text-xs font-mono"
+              style={{ backgroundColor: '#2d0a0a', border: '1px solid #7f1d1d', color: '#fca5a5' }}
+            >
+              ⚠ {modelsError}
+            </div>
+          )}
+
           {/* Info del modelo seleccionado */}
           {models.length > 0 && selectedModel && (() => {
             const m = models.find((x) => x.id === selectedModel)
@@ -921,7 +942,7 @@ export default function AIAnalysisPanel() {
                 onClick={cancelAnalysis}
                 className="px-3 py-2 rounded text-xs transition-colors"
                 style={{ backgroundColor: '#2d0a0a', color: '#f87171', border: '1px solid #7f1d1d' }}
-                title="Cancela el análisis y libera el estado del backend"
+                title="Deja de esperar y libera el estado. La llamada al proveedor puede seguir corriendo pero su resultado se descartará."
               >
                 Cancelar
               </button>

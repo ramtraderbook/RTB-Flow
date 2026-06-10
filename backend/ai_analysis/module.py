@@ -9,7 +9,11 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from backend.ai_analysis.claude_client import AnalysisError, LLMAnalysisClient
+from backend.ai_analysis.claude_client import (
+    AnalysisError,
+    AnalysisInProgressError,
+    LLMAnalysisClient,
+)
 from backend.ai_analysis.collector import MarketDataCollector
 from backend.ai_analysis.dom_processor import DOMProcessor
 from backend.ai_analysis.prompt_builder import AnalysisPromptBuilder
@@ -65,6 +69,12 @@ class AIAnalysisModule:
         self._analysis_history: deque[dict] = deque(maxlen=HISTORY_MAX)
         self._analysis_in_progress: bool = False
         self._start_time: datetime = datetime.now(timezone.utc)
+        # Generation token: incremented on each generate call; reset_in_progress()
+        # invalidates the active token so stale provider responses are discarded.
+        self._generation_token: int = 0
+        self._active_token: int | None = None
+        # Throttle: timestamp of last successfully started analysis
+        self._last_generated_at: datetime | None = None
 
     def _build_confidence_metadata(self, snapshot: dict, dom_analysis: dict) -> dict:
         """Construye la metadata de confianza por dominio."""
@@ -211,14 +221,21 @@ class AIAnalysisModule:
             Dict estructurado con sections, tweets, executive, raw y metadata.
 
         Raises:
-            AnalysisError: Si ya hay un análisis en progreso o falla la API.
+            AnalysisInProgressError: Si ya hay un análisis en progreso.
+            AnalysisError: Si falla la API del proveedor.
         """
         if self._analysis_in_progress:
-            raise AnalysisError("Análisis ya en progreso. Espere que termine.")
+            raise AnalysisInProgressError("Análisis ya en progreso. Espere que termine.")
+
+        # Issue a new generation token for stale-result rejection
+        self._generation_token += 1
+        my_token = self._generation_token
+        self._active_token = my_token
 
         try:
             self._analysis_in_progress = True
-            logger.info("Iniciando análisis IA (uptime: %.1fh)", self._get_uptime())
+            self._last_generated_at = datetime.now(timezone.utc)
+            logger.info("Iniciando análisis IA (uptime: %.1fh, token: %d)", self._get_uptime(), my_token)
 
             # 1. Recopilar snapshot de indicadores
             snapshot = self.collector.collect()
@@ -254,17 +271,29 @@ class AIAnalysisModule:
                 analysis_result.estimated_cost_usd, analysis_result.latency_ms,
             )
 
-            # Debug: volcar raw al disco para diagnóstico (no-blocking)
-            try:
-                _debug_dir = pathlib.Path("logs")
-                _debug_dir.mkdir(exist_ok=True)
-                _debug_file = _debug_dir / "ai_last_raw.txt"
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(
-                    None,
-                    lambda: _debug_file.write_text(raw_response, encoding="utf-8"),
+            # Stale check: if reset_in_progress() was called while we awaited the
+            # provider, discard this result — do not save to history or DB.
+            if self._active_token != my_token:
+                logger.warning(
+                    "Análisis descartado: token %d stale (activo: %s). "
+                    "El usuario canceló o reseteó el estado.",
+                    my_token, self._active_token,
                 )
-                logger.info("Raw volcado a logs/ai_last_raw.txt (%d chars)", len(raw_response))
+                raise AnalysisError("Análisis cancelado — el estado fue reseteado durante la ejecución.")
+
+            # Debug: volcar raw al disco SOLO si AI_ANALYSIS_DUMP_RAW=true
+            try:
+                from backend.config import settings
+                if settings.ai_analysis_dump_raw:
+                    _debug_dir = pathlib.Path("logs")
+                    _debug_dir.mkdir(exist_ok=True)
+                    _debug_file = _debug_dir / "ai_last_raw.txt"
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None,
+                        lambda: _debug_file.write_text(raw_response, encoding="utf-8"),
+                    )
+                    logger.debug("Raw volcado a logs/ai_last_raw.txt (%d chars)", len(raw_response))
             except Exception as _e:
                 logger.warning("No se pudo volcar raw: %s", _e)
 
@@ -306,12 +335,49 @@ class AIAnalysisModule:
                 "temperature": analysis_result.temperature,
             }
 
+            # Second stale check before persisting — provider may have returned
+            # but user cancelled between parse and save
+            if self._active_token != my_token:
+                logger.warning(
+                    "Análisis descartado pre-persist: token %d stale (activo: %s).",
+                    my_token, self._active_token,
+                )
+                raise AnalysisError("Análisis cancelado — el estado fue reseteado durante la ejecución.")
+
             # Persistir en SQLite si hay DB disponible (antes de actualizar estado en memoria)
+            _saved_row_id: int | None = None
             if self._db is not None:
                 try:
-                    await self._db.save_ai_analysis(parsed)
+                    _saved_row_id = await self._db.save_ai_analysis(parsed)
                 except Exception as _e:
                     logger.warning("No se pudo persistir análisis en SQLite: %s", _e, exc_info=True)
+
+            # Post-persist stale check: reset_in_progress() may have invalidated
+            # _active_token while save_ai_analysis() was awaiting. If stale, roll
+            # back the DB row (best-effort) and do NOT update in-memory state.
+            if self._active_token != my_token:
+                logger.warning(
+                    "Análisis descartado post-persist: token %d stale (activo: %s). "
+                    "Rollback de fila DB id=%s.",
+                    my_token, self._active_token, _saved_row_id,
+                )
+                if _saved_row_id is not None and self._db is not None:
+                    try:
+                        await self._db.delete_ai_analysis_by_id(_saved_row_id)
+                    except Exception as _e:
+                        logger.warning(
+                            "No se pudo eliminar fila stale (id=%s) de SQLite: %s",
+                            _saved_row_id, _e, exc_info=True,
+                        )
+                raise AnalysisError("Análisis cancelado — el estado fue reseteado durante la ejecución.")
+
+            # Token accepted — prune history now that we know the row is valid.
+            # Prune AFTER the stale check so a rollback never deletes a valid old row.
+            if self._db is not None:
+                try:
+                    await self._db.prune_ai_analysis_history(limit=HISTORY_MAX)
+                except Exception as _e:
+                    logger.warning("No se pudo recortar historial AI en SQLite: %s", _e, exc_info=True)
 
             self._last_analysis = parsed
             self._analysis_history.appendleft(parsed)
@@ -319,7 +385,10 @@ class AIAnalysisModule:
             return parsed
 
         finally:
-            self._analysis_in_progress = False
+            # Only clear in_progress if our token is still active (not cancelled)
+            if self._active_token == my_token:
+                self._analysis_in_progress = False
+                self._active_token = None
 
     def get_last_analysis(self) -> dict | None:
         """Retorna el último análisis generado sin llamar a Claude."""
@@ -354,10 +423,32 @@ class AIAnalysisModule:
         return self._analysis_in_progress
 
     def reset_in_progress(self) -> None:
-        """Fuerza el reset del flag in_progress. Usar solo si un análisis quedó trabado."""
+        """Fuerza el reset del flag in_progress e invalida el token activo.
+
+        Si un análisis está corriendo en el provider, su resultado será descartado
+        al retornar (stale-token rejection). Usar cuando la UI muestra 'en progreso'
+        pero el usuario quiere liberar el estado.
+        """
         if self._analysis_in_progress:
-            logger.warning("reset_in_progress: forzando reset del flag analysis_in_progress")
+            logger.warning(
+                "reset_in_progress: invalidando token %d y reseteando flag",
+                self._active_token,
+            )
+            self._active_token = None
             self._analysis_in_progress = False
+
+    def get_last_generated_at(self) -> datetime | None:
+        """Retorna el timestamp UTC del último análisis iniciado exitosamente."""
+        return self._last_generated_at
+
+    def get_throttle_remaining(self) -> float:
+        """Segundos restantes del throttle. 0 si no hay throttle activo."""
+        from backend.config import settings
+        if self._last_generated_at is None:
+            return 0.0
+        elapsed = (datetime.now(timezone.utc) - self._last_generated_at).total_seconds()
+        remaining = settings.ai_analysis_throttle_seconds - elapsed
+        return max(0.0, remaining)
 
     def get_snapshot_only(self) -> dict:
         """Recopila y retorna solo el snapshot de datos (sin llamar a Claude).

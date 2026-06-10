@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # ── AI Analysis Engine — API key y modelo dedicados ───────────────────────
     ai_analysis_zen_api_key: str = ""
     ai_analysis_default_model: str = "claude-sonnet-4-6"
+    ai_analysis_dump_raw: bool = False
+    ai_analysis_throttle_seconds: int = 60
     # ── Configuracion global LLM ───────────────────────────────────────────────
     llm_default_provider: str = "anthropic"
     llm_default_model: str = "claude-sonnet-4-6"

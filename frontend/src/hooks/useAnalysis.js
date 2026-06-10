@@ -20,12 +20,14 @@ export default function useAnalysis() {
   const [defaultModelId, setDefaultModelId] = useState(null)
   const [selectedModel, setSelectedModel] = useState(null)
   const [selectedTemperature, setSelectedTemperature] = useState(null)
+  const [modelsError, setModelsError] = useState(null)
 
   const pollRef = useRef(null)
 
   // ── Fetch helpers ────────────────────────────────────────────────────────
 
   const fetchModels = useCallback(async () => {
+    setModelsError(null)
     try {
       const res = await fetch(`${API_BASE}/api/analysis/models`)
       if (res.ok) {
@@ -37,9 +39,11 @@ export default function useAnalysis() {
         if (defaultMeta) {
           setSelectedTemperature((prev) => prev ?? defaultMeta.temp_recommended)
         }
+      } else {
+        setModelsError('No se pudo cargar el catálogo de modelos')
       }
     } catch {
-      // Silencioso si el backend no responde
+      setModelsError('No se pudo conectar con el backend para cargar modelos')
     }
   }, [])
 
@@ -189,7 +193,19 @@ export default function useAnalysis() {
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
-        setError(errData.detail || `Error del servidor (${res.status})`)
+        const detail = errData.detail || `Error del servidor (${res.status})`
+        // Map status codes to user-friendly messages
+        if (res.status === 429) {
+          setError(detail) // throttle or rate limit — already descriptive from backend
+        } else if (res.status === 503) {
+          setError(`Configuración faltante: ${detail}`)
+        } else if (res.status === 504) {
+          setError(`Timeout: ${detail}`)
+        } else if (res.status === 502) {
+          setError(`Sin conexión al proveedor: ${detail}`)
+        } else {
+          setError(detail)
+        }
         setIsLoading(false)
         return false
       }
@@ -224,6 +240,8 @@ export default function useAnalysis() {
   const cancelAnalysis = useCallback(async () => {
     stopPolling()
     try {
+      // Reset invalidates the generation token on the backend.
+      // If the provider call is still running, its result will be discarded.
       await fetch(`${API_BASE}/api/analysis/reset`, { method: 'POST' })
     } catch {
       // silencioso
@@ -246,6 +264,7 @@ export default function useAnalysis() {
     defaultModelId,
     selectedModel,
     selectedTemperature,
+    modelsError,
     generateAnalysis,
     setUserContext,
     setUseMemory,

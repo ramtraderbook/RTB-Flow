@@ -324,7 +324,7 @@ Ramiro verifica directamente en el panel CVD
 - Throttle frontend: botón deshabilitado 60s **solo si el análisis se generó exitosamente** (no en errores 409/500)
 - Al montar `AIAnalysisPanel`: carga `GET /api/analysis/last` e `GET /api/analysis/history` para restaurar estado
 - `latestGeneratedAt` ≠ `lastGeneratedAt`: el badge "viendo historial" compara contra `latestGeneratedAt` (solo se actualiza al generar, no al cargar del historial)
-- Raw de Claude volcado a `logs/ai_last_raw.txt` en cada análisis — útil para diagnosticar truncamiento o errores de parser
+- Raw de Claude volcado a `logs/ai_last_raw.txt` **solo si** `AI_ANALYSIS_DUMP_RAW=true` en `.env` (default: off) — útil para diagnosticar truncamiento o errores de parser
 - Los paneles de `TradingPage` tienen `id="panel-xxx"`; los chips navegan a `/#panel-xxx` y el scroll se hace en el div `col3Ref` (no en el window, que tiene `overflow: hidden`)
 
 ### Historial en memoria

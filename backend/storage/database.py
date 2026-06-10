@@ -760,11 +760,21 @@ class Database:
 
     # ── AI Analysis History ─────────────────────────────────────────────────
 
-    async def save_ai_analysis(self, analysis: dict) -> None:
-        """Persiste un análisis AI en SQLite, conservando solo los últimos 10.
+    async def save_ai_analysis(self, analysis: dict) -> int:
+        """Persiste un análisis AI en SQLite (solo INSERT, sin prune).
+
+        El recorte del historial se delega a :meth:`prune_ai_analysis_history`,
+        que el caller debe invocar SOLO después de validar que el análisis es
+        aceptado (post-save token check). Esto evita que un prune prematuro
+        elimine filas válidas cuando la fila insertada resulta stale y se
+        rollbackea.
 
         Args:
             analysis: Dict completo del análisis (resultado de AIAnalysisModule).
+
+        Returns:
+            El ``lastrowid`` de la fila insertada, útil para rollback selectivo
+            via :meth:`delete_ai_analysis_by_id` si el resultado queda stale.
         """
         if self._conn is None:
             raise RuntimeError("Database no conectada — llama connect() antes de save_ai_analysis()")
@@ -774,7 +784,7 @@ class Database:
         # Excluir campos pesados del JSON persistido (snapshot ~750 indicadores, dom_analysis)
         # Se reconstruyen en memoria al cargar desde el módulo; no son necesarios en historial.
         slim = {k: v for k, v in analysis.items() if k not in ("snapshot", "dom_analysis", "used_indicators", "omitted_indicators")}
-        await self._conn.execute(
+        cursor = await self._conn.execute(
             """
             INSERT INTO ai_analysis_history (
                 generated_at, model, provider, direction, confidence_overall,
@@ -796,21 +806,59 @@ class Database:
                 json.dumps(slim, default=str),
             ),
         )
-        # Mantener solo los últimos 10
-        await self._conn.execute(
+        inserted_id: int = cursor.lastrowid
+        await self._conn.commit()
+        return inserted_id
+
+    async def prune_ai_analysis_history(self, limit: int = 10) -> int:
+        """Recorta ai_analysis_history conservando solo las últimas ``limit`` filas.
+
+        Debe llamarse SOLO después de que el caller haya validado que la fila
+        recién insertada es aceptada (post-save token check). Si se llama antes
+        y la fila insertada resulta stale, se perderían filas válidas.
+
+        Args:
+            limit: Cantidad de filas más recientes a conservar (default 10).
+
+        Returns:
+            Cantidad de filas eliminadas.
+        """
+        if self._conn is None:
+            raise RuntimeError("Database no conectada — llama connect() antes de prune_ai_analysis_history()")
+        cursor = await self._conn.execute(
             """
             DELETE FROM ai_analysis_history
             WHERE id NOT IN (
                 SELECT id FROM ai_analysis_history
-                ORDER BY id DESC LIMIT 10
+                ORDER BY id DESC LIMIT ?
             )
-            """
+            """,
+            (limit,),
+        )
+        deleted: int = cursor.rowcount
+        await self._conn.commit()
+        return deleted
+
+    async def delete_ai_analysis_by_id(self, row_id: int) -> None:
+        """Elimina una fila específica de ai_analysis_history por su ID.
+
+        Uso: rollback selectivo cuando un análisis se persistió pero el token
+        de generación fue invalidado antes de actualizar el estado en memoria.
+
+        Args:
+            row_id: El ``lastrowid`` retornado por :meth:`save_ai_analysis`.
+        """
+        if self._conn is None:
+            raise RuntimeError("Database no conectada — llama connect() antes de delete_ai_analysis_by_id()")
+        await self._conn.execute(
+            "DELETE FROM ai_analysis_history WHERE id = ?", (row_id,)
         )
         await self._conn.commit()
 
     async def load_ai_analysis_history(self) -> list[dict]:
         """Carga los últimos 10 análisis AI ordenados del más reciente al más antiguo."""
-        assert self._conn is not None
+        if self._conn is None:
+            raise RuntimeError("Database no conectada — llama connect() antes de load_ai_analysis_history()")
         async with self._conn.execute(
             """
             SELECT id, generated_at, model, provider, direction,
