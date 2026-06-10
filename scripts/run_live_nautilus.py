@@ -996,7 +996,21 @@ def main() -> None:
             oi_poller.stop()
         publisher.stop()
 
-        # Save paper state — ADR-004 (SDD-3): native path reads from Nautilus ledger
+        # ADR-005 (SDD-3): on graceful shutdown, on_stop() closes any open native
+        # position via close_all_positions() before the node disposes, which updates
+        # _native_current_equity via on_position_closed(). State is therefore persisted
+        # AFTER node.stop() so the post-close equity and flat position are captured.
+        # Stale-while-open=HOLD still holds: only this graceful shutdown path triggers
+        # on_stop(); no freshness-degradation or disconnect path force-closes positions.
+        try:
+            node.stop()
+            node.dispose()
+        except Exception:
+            pass
+
+        # Save paper state AFTER node.stop() — ADR-004 (SDD-3): on_stop() may call
+        # close_all_positions() (native path) or force_close_all() (compat path),
+        # updating _native_current_equity / _sim.capital before we read them.
         try:
             if getattr(strategy_inst, "_sim", None) is None:
                 # nautilus_trade_fill path: read from native ledger
@@ -1033,15 +1047,6 @@ def main() -> None:
             _trade_count,
             len(strategy_inst.signals),
         )
-        # ADR-005 invariant (stale-while-open=HOLD, no auto-flatten): no
-        # close_all_positions() or force_close() is called here on shutdown.
-        # Open positions are left as-is; state is persisted for next session.
-
-        try:
-            node.stop()
-            node.dispose()
-        except Exception:
-            pass
 
 
 # ── Actor factory (no TestClock) ───────────────────────────────────────────────
