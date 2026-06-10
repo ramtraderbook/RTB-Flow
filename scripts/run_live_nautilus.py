@@ -789,6 +789,9 @@ def main() -> None:
         from nautilus_trader.model.objects import Money
         from backend_nautilus.data.catalog_helpers import make_instrument
         from backend_nautilus.live.sandbox_factory import SandboxLiveExecClientFactory
+        # LiveTradeRecorder: side-car actor that captures live TradeTicks to parquet
+        # for post-session replay-parity verification (SDD-3 PR2).
+        from backend_nautilus.live.live_recorder import LiveTradeRecorder
     except ImportError as exc:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
@@ -938,6 +941,14 @@ def main() -> None:
         node.trader.add_actor(actor)
     node.trader.add_strategy(strategy_inst)
 
+    # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
+    # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/
+    # for post-session replay-parity verification. NEVER writes to data/btcusdt/aggTrades/.
+    _capture_root = os.path.join(PROJECT_ROOT, "data", "live_capture")
+    recorder = LiveTradeRecorder(capture_root=_capture_root)
+    node.trader.add_actor(recorder)
+    log.info("LiveTradeRecorder registered — session=%s", recorder.session_id)
+
     # ── Heartbeat ──────────────────────────────────────────────────────────────
     heartbeat: Optional[_HeartbeatThread] = None
     if args.heartbeat > 0:
@@ -1036,6 +1047,14 @@ def main() -> None:
             position_data = None
 
         _save_state(args.state_file, args.strategy, final_capital, position_data)
+
+        # Flush LiveTradeRecorder before dispose — ensures in-memory buffer is written
+        # to parquet even on SIGINT paths where on_stop() may not have been called yet.
+        # on_stop() also calls flush(), so double-flush is safe (idempotent).
+        try:
+            recorder.flush()
+        except Exception as _rec_exc:
+            log.warning("LiveTradeRecorder flush error on shutdown: %s", _rec_exc)
 
         # Dispose AFTER save — on Windows node.dispose() can hang (asyncio event-loop
         # bug, commit d6c4056).  State is already persisted above; a hang here cannot
