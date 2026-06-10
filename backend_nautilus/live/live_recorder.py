@@ -102,6 +102,18 @@ class LiveTradeRecorder(Actor):
         # Single-worker executor offloads parquet writes off the engine bus thread
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ltr-flush")
         self._total_ticks: int = 0
+        # FIX 1: guard against unbounded executor queue — only one flush in flight at a time
+        self._flush_pending = threading.Event()
+
+        # FIX 5: runtime guard — capture_dir must never resolve to canonical aggTrades path
+        abs_capture = os.path.abspath(self._capture_dir)
+        canonical = os.path.abspath(os.path.join("data", self._symbol, "aggTrades"))
+        if abs_capture == canonical or abs_capture.startswith(canonical + os.sep):
+            raise ValueError(
+                f"capture_dir {abs_capture!r} resolves to or is inside the canonical "
+                f"aggTrades directory {canonical!r}. "
+                "This would clobber real trading history. Set a distinct capture_root / session_id."
+            )
 
         logger.info(
             "LiveTradeRecorder session=%s capture_dir=%s",
@@ -206,10 +218,16 @@ class LiveTradeRecorder(Actor):
         now = time.monotonic()
         if (now - self._last_flush_wall) >= self._periodic_flush_s:
             self._last_flush_wall = now
-            self._executor.submit(self._flush_locked)
+            # FIX 1: only submit if no flush is already pending/in-flight
+            if not self._flush_pending.is_set():
+                self._flush_pending.set()
+                self._executor.submit(self._flush_locked)
         elif len(self._buffer) >= self._buffer_size:
             # Buffer-full flush: offload to executor to stay off the engine bus thread
-            self._executor.submit(self._flush_locked)
+            # FIX 1: only submit if no flush is already pending/in-flight
+            if not self._flush_pending.is_set():
+                self._flush_pending.set()
+                self._executor.submit(self._flush_locked)
 
     def _flush_locked(self) -> None:
         """Write-then-clear under flush lock.
@@ -223,7 +241,13 @@ class LiveTradeRecorder(Actor):
 
         Protected by _flush_lock: periodic executor flush and on_stop flush
         never run concurrently on the same parquet file.
+
+        FIX 1: _flush_pending is cleared at the very start so new ticks can
+        trigger a new submit as soon as this flush begins executing.
         """
+        # FIX 1: clear the pending flag BEFORE acquiring the write lock so new
+        # buffer-full ticks can schedule the next flush while this one runs.
+        self._flush_pending.clear()
         with self._flush_lock:
             if not self._buffer:
                 return
@@ -270,12 +294,24 @@ class LiveTradeRecorder(Actor):
                     combined.sort_values("timestamp", inplace=True)
                     combined.reset_index(drop=True, inplace=True)
                 except Exception as exc:
-                    logger.warning(
-                        "LiveTradeRecorder: error reading %s: %s — overwriting",
+                    # FIX 4: do NOT silently overwrite — that would discard all
+                    # previously-flushed ticks.  Write the new batch to a recovery
+                    # file so the original intact parquet is preserved.
+                    recovery_path = os.path.join(
+                        self._capture_dir,
+                        f"{date_str}.parquet.recovery.{int(time.time() * 1000)}",
+                    )
+                    logger.error(
+                        "LiveTradeRecorder: error reading %s: %s — "
+                        "writing new batch to %s to preserve prior data",
                         path,
                         exc,
+                        recovery_path,
                     )
-                    combined = new_df.sort_values("timestamp").reset_index(drop=True)
+                    new_df.sort_values("timestamp").reset_index(drop=True).to_parquet(
+                        recovery_path, compression="snappy", index=False
+                    )
+                    continue  # CRITICAL: skip overwriting the intact original
             else:
                 combined = new_df.sort_values("timestamp").reset_index(drop=True)
 

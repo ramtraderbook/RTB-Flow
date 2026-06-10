@@ -241,3 +241,124 @@ def test_reconnect_dup_dropped_by_trade_id(tmp_path):
     assert len(df) == 3, (
         f"Expected 3 rows (1 deduped DUP1 + 2 same-value different-id), got {len(df)}"
     )
+
+
+# ---------------------------------------------------------------------------
+# T1.7 — FIX 1: no duplicate executor submits under sustained buffer-full ticks
+# ---------------------------------------------------------------------------
+
+def test_no_duplicate_flush_submit_under_buffer_full(tmp_path):
+    """Repeated buffer-full ticks must NOT submit more than one pending flush at a time.
+
+    Patches the executor so submit() is counted. With 3× buffer_size ticks fired
+    synchronously (no real executor threads), only ONE submit should occur because
+    _flush_pending blocks further submits until the in-flight flush clears the flag.
+    """
+    from unittest.mock import MagicMock, patch
+
+    recorder = LiveTradeRecorder(
+        capture_root=str(tmp_path / "live_capture"),
+        symbol="btcusdt",
+        session_id="test_no_dup",
+        buffer_size=3,        # tiny buffer → triggers quickly
+        periodic_flush_s=3600,  # suppress periodic flush
+    )
+
+    submit_count = 0
+
+    def fake_submit(fn, *args, **kwargs):
+        nonlocal submit_count
+        submit_count += 1
+        # Do NOT actually run fn — simulate "in-flight" flush (never clears pending)
+        mock_future = MagicMock()
+        return mock_future
+
+    ts_base = _BASE_TS_NS
+    with patch.object(recorder._executor, "submit", side_effect=fake_submit):
+        # Fire 3× buffer_size ticks — every group of 3 would trigger a submit
+        # without the FIX 1 guard; WITH the guard only the first submit goes through.
+        for i in range(9):
+            recorder._buffer_tick(
+                _make_tick(ts_base + i * 1_000_000_000, 50000.0, 0.1, AggressorSide.BUYER, f"NDS{i}")
+            )
+
+    assert submit_count == 1, (
+        f"Expected exactly 1 executor submit (flush already pending), got {submit_count}. "
+        "FIX 1 guard (_flush_pending) is not working."
+    )
+
+
+# ---------------------------------------------------------------------------
+# T1.8 — FIX 4: read-failure writes recovery file, preserves original
+# ---------------------------------------------------------------------------
+
+def test_parquet_read_failure_preserves_original(tmp_path):
+    """When an existing parquet file cannot be read, original is kept intact
+    and new batch goes to a .recovery file — no data is silently lost.
+    """
+    recorder = _make_recorder(tmp_path)
+
+    ts_base = _BASE_TS_NS
+
+    # First flush: 2 ticks → creates the day parquet file
+    recorder._buffer_tick(_make_tick(ts_base + 0, 50000.0, 0.1, AggressorSide.BUYER, "ORIG1"))
+    recorder._buffer_tick(_make_tick(ts_base + 1_000_000_000, 50001.0, 0.1, AggressorSide.BUYER, "ORIG2"))
+    recorder.flush()
+
+    # Verify original was written
+    capture_dir = str(tmp_path / "live_capture" / "test_session" / "btcusdt" / "aggTrades")
+    orig_path = os.path.join(capture_dir, "2026-06-10.parquet")
+    assert os.path.exists(orig_path), "Original parquet must exist after first flush"
+
+    # Corrupt the existing parquet file so pd.read_parquet raises
+    with open(orig_path, "wb") as f:
+        f.write(b"CORRUPTED_DATA_NOT_A_VALID_PARQUET")
+
+    # Second flush: 2 more ticks → must NOT overwrite the original
+    recorder._buffer_tick(_make_tick(ts_base + 2_000_000_000, 50002.0, 0.1, AggressorSide.BUYER, "NEW1"))
+    recorder._buffer_tick(_make_tick(ts_base + 3_000_000_000, 50003.0, 0.1, AggressorSide.BUYER, "NEW2"))
+    recorder.flush()
+
+    # Original parquet must still contain only corrupted bytes (not replaced)
+    with open(orig_path, "rb") as f:
+        contents = f.read()
+    assert contents == b"CORRUPTED_DATA_NOT_A_VALID_PARQUET", (
+        "FIX 4 failed: original parquet was overwritten. Prior data was lost."
+    )
+
+    # A .recovery file must have been created alongside the original
+    recovery_files = [
+        f for f in os.listdir(capture_dir)
+        if f.startswith("2026-06-10.parquet.recovery")
+    ]
+    assert len(recovery_files) == 1, (
+        f"Expected exactly 1 recovery file, found: {recovery_files}. "
+        "FIX 4: new batch should be written to a .recovery file on read error."
+    )
+
+    # Recovery file must contain the 2 new ticks
+    recovery_df = pd.read_parquet(os.path.join(capture_dir, recovery_files[0]))
+    assert len(recovery_df) == 2, (
+        f"Recovery file should have 2 new ticks, got {len(recovery_df)}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# T1.9 — FIX 5: constructor raises ValueError when capture_dir == canonical
+# ---------------------------------------------------------------------------
+
+def test_canonical_dir_raises_value_error(tmp_path):
+    """Constructor raises ValueError if capture_dir resolves to canonical aggTrades path.
+
+    This hardens the INVIOLABLE invariant that the recorder never clobbers
+    the canonical data/btcusdt/aggTrades/ directory.
+
+    Misconfiguration: capture_root=".", session_id="data" →
+    _capture_dir = ./data/btcusdt/aggTrades → abspath == data/btcusdt/aggTrades (canonical).
+    """
+    with pytest.raises(ValueError, match="canonical"):
+        LiveTradeRecorder(
+            capture_root=".",
+            symbol="btcusdt",
+            session_id="data",  # ./data/btcusdt/aggTrades == canonical path
+        )
