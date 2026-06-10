@@ -297,7 +297,7 @@ class YAMLSignalStrategy(Strategy):
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),
-            len(self._sim.trade_history) if self._sim else 0,
+            len(self._sim.trade_history) if self._sim is not None else len(self.native_trade_history),
         )
 
     def native_trades_for_metrics(self) -> List[dict]:
@@ -342,9 +342,9 @@ class YAMLSignalStrategy(Strategy):
                         + self._native_float(trade.get("entry_fee"))
                         + self._native_float(trade.get("exit_fee"))
                     ),
-                    "pnl_net": trade.get("realized_pnl"),
-                    "entry_fee": trade.get("entry_fee"),
-                    "exit_fee": trade.get("exit_fee"),
+                    "pnl_net": self._native_float(trade.get("realized_pnl")),
+                    "entry_fee": self._native_float(trade.get("entry_fee")),
+                    "exit_fee": self._native_float(trade.get("exit_fee")),
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
                     "status": trade.get("status"),
@@ -949,7 +949,12 @@ class YAMLSignalStrategy(Strategy):
                     continue
                 if hasattr(value, "value"):
                     return value.value
-                return str(value) if not isinstance(value, (str, int, float, bool, type(None))) else value
+                if not isinstance(value, (str, int, float, bool, type(None))):
+                    try:
+                        return float(value)
+                    except (TypeError, ValueError):
+                        return str(value)
+                return value
         return None
 
     def _native_open_trade_quantity(self) -> float:
