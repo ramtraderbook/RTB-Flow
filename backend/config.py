@@ -1,6 +1,6 @@
 """Configuración global del backend RTB-Flow v1.0."""
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend.runtime_limits import (
     DEPTH_FRESHNESS_MAX_AGE,
@@ -17,6 +17,8 @@ from backend.runtime_limits import (
 
 class Settings(BaseSettings):
     """Configuración cargada desde variables de entorno o archivo .env."""
+
+    model_config = SettingsConfigDict(env_file=".env")
 
     binance_api_key: str
     binance_api_secret: str
@@ -124,10 +126,6 @@ class Settings(BaseSettings):
             f"{self.futures_market_ws_base}/stream?streams={market_streams}",
             f"{self.futures_public_ws_base}/stream?streams={public_streams}",
         ]
-
-    class Config:
-        env_file = ".env"
-
 
 # Constantes del sistema
 TIMEFRAMES: dict[str, int] = {
