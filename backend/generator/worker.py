@@ -161,6 +161,7 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         from backend.generator.llm_designer.models import DesignerConfig
         try:
             config_payload = json.loads(row.get("config_json") or "{}")
+            use_nautilus = bool(config_payload.get("use_nautilus", False))
             designer_payload = config_payload.get("designer", {})
         except Exception:
             designer_payload = {}
@@ -237,9 +238,9 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         watcher_task = asyncio.create_task(_db_watcher())
 
         # 9. Ejecutar el loop
-        logger.info("Iniciando run_llm para %s", run_id)
+        logger.info("Iniciando run_llm para %s use_nautilus=%s", run_id, use_nautilus)
         try:
-            summary = await engine.run_llm(run_config, designer_config, storage)
+            summary = await engine.run_llm(run_config, designer_config, storage, use_nautilus=use_nautilus)
         finally:
             _watcher_running = False
             watcher_task.cancel()

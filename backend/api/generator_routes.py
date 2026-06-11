@@ -204,6 +204,7 @@ class LLMRunBody(BaseModel):
     """Body completo para iniciar un run LLM autónomo."""
     run_config: LLMRunConfigBody = LLMRunConfigBody()
     designer: LLMDesignerConfigBody = LLMDesignerConfigBody()
+    use_nautilus: bool = False
 
 
 class LLMStopBody(BaseModel):
@@ -1387,6 +1388,11 @@ async def start_llm_run(body: LLMRunBody) -> dict:
         run_config.fitness_targets = {}
     run_config.fitness_targets["target_passed"] = designer_config.target_passed
 
+    # Validate Nautilus venv BEFORE any DB write — raises HTTP 400 if missing.
+    # venv isolation from backend_nautilus is mandatory.
+    if body.use_nautilus:
+        _get_nautilus_venv_python()
+
     # Validar antes de persistir
     errors = run_config.validate()
     if errors:
@@ -1452,7 +1458,10 @@ async def start_llm_run(body: LLMRunBody) -> dict:
         }
         await storage.save_llm_run(run_config)
         try:
-            await storage.merge_run_config_json(run_id, {"designer": designer_dict})
+            await storage.merge_run_config_json(run_id, {
+                "designer": designer_dict,
+                "use_nautilus": body.use_nautilus,
+            })
         except Exception as exc:
             logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except ValueError as exc:

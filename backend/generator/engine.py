@@ -489,6 +489,7 @@ class GeneratorEngine:
         designer_config: DesignerConfig,
         storage: GeneratorStorage,
         output_dir: str = "results",
+        use_nautilus: bool = False,
     ) -> LoopSummary:
         """Ejecuta un run LLM autónomo vía StrategyIterator.
 
@@ -537,6 +538,7 @@ class GeneratorEngine:
             designer_config=designer_config,
             storage=storage,
             indicator_registry=self._indicator_registry,
+            use_nautilus=use_nautilus,
         )
         self._current_iterator = iterator
 
