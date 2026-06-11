@@ -884,135 +884,134 @@ class StrategyIterator:
         except Exception as exc:
             return {}, [], f"Error staging micro-run {micro_id}: {exc}", None
 
-        # Resolver venv y db_path
+        # A partir de acá la fila micro-run EXISTE en generator_runs. Garantizar
+        # su limpieza en TODO path de salida (éxito, error, stop, o excepción
+        # inesperada durante proc.wait) con un único delete_run en el finally —
+        # evita filas huérfanas (requisito de spec "no orphan rows"). delete_run
+        # es idempotente y cascada a generator_strategies; los SELECT corren antes
+        # del finally, así que el orden read-then-delete se preserva.
         try:
-            import backend.config as _cfg
-            venv_python: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
-        except Exception:
-            venv_python = os.environ.get("NAUTILUS_VENV_PATH", "")
-
-        if not venv_python:
-            await self._storage.delete_run(micro_id)
-            return {}, [], "NAUTILUS_VENV_PATH not configured (mid-iteration check)", None
-
-        db_path = self._storage._db._path
-
-        # Abrir log para el micro-run
-        logs_dir = os.path.join(os.getcwd(), "logs")
-        os.makedirs(logs_dir, exist_ok=True)
-        log_path = os.path.join(logs_dir, f"nautilus_llm_{micro_id}.log")
-        try:
-            _log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
-        except OSError:
-            _log_fh = None
-
-        proc: "_subprocess.Popen | None" = None
-        try:
-            cmd = [
-                venv_python, "-m",
-                "backend_nautilus.generator.nautilus_batch_worker",
-                micro_id, "--db-path", db_path,
-            ]
-            proc = _subprocess.Popen(
-                cmd, cwd=os.getcwd(),
-                stdout=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
-                stderr=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
-            )
-        except Exception as exc:
-            if _log_fh is not None:
-                try:
-                    _log_fh.close()
-                except Exception:
-                    pass
-            await self._storage.delete_run(micro_id)
-            return {}, [], f"Failed to spawn Nautilus worker: {exc}", None
-        finally:
-            # Cerrar handle en el padre (el hijo ya heredó los FDs)
-            if _log_fh is not None:
-                try:
-                    _log_fh.close()
-                except Exception:
-                    pass
-
-        # Esperar con polling del stop_flag
-        POLL_S = 2.0
-        ret_code: int | None = None
-        while True:
-            if self._stop_flag.is_set():
-                logger.info(
-                    "[StrategyIterator] Stop detectado durante wait Nautilus iter=%d — terminando proceso",
-                    iteration,
-                )
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                await self._storage.delete_run(micro_id)
-                raise asyncio.CancelledError("Stop requested during Nautilus subprocess wait")
-
+            # Resolver venv y db_path
             try:
-                ret_code = await asyncio.wait_for(
-                    asyncio.to_thread(proc.wait), timeout=POLL_S
-                )
-                break
-            except asyncio.TimeoutError:
-                continue
+                import backend.config as _cfg
+                venv_python: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
+            except Exception:
+                venv_python = os.environ.get("NAUTILUS_VENV_PATH", "")
 
-        if ret_code != 0:
-            # Leer error_message desde DB antes de eliminar el micro-run
-            error_msg = f"Nautilus worker exit {ret_code}"
+            if not venv_python:
+                return {}, [], "NAUTILUS_VENV_PATH not configured (mid-iteration check)", None
+
+            db_path = self._storage._db._path
+
+            # Abrir log para el micro-run
+            logs_dir = os.path.join(os.getcwd(), "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            log_path = os.path.join(logs_dir, f"nautilus_llm_{micro_id}.log")
+            try:
+                _log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
+            except OSError:
+                _log_fh = None
+
+            proc: "_subprocess.Popen | None" = None
+            try:
+                cmd = [
+                    venv_python, "-m",
+                    "backend_nautilus.generator.nautilus_batch_worker",
+                    micro_id, "--db-path", db_path,
+                ]
+                proc = _subprocess.Popen(
+                    cmd, cwd=os.getcwd(),
+                    stdout=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
+                    stderr=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
+                )
+            except Exception as exc:
+                return {}, [], f"Failed to spawn Nautilus worker: {exc}", None
+            finally:
+                # Cerrar handle en el padre (el hijo ya heredó los FDs)
+                if _log_fh is not None:
+                    try:
+                        _log_fh.close()
+                    except Exception:
+                        pass
+
+            # Esperar con polling del stop_flag
+            POLL_S = 2.0
+            ret_code: int | None = None
+            while True:
+                if self._stop_flag.is_set():
+                    logger.info(
+                        "[StrategyIterator] Stop detectado durante wait Nautilus iter=%d — terminando proceso",
+                        iteration,
+                    )
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    raise asyncio.CancelledError("Stop requested during Nautilus subprocess wait")
+
+                try:
+                    ret_code = await asyncio.wait_for(
+                        asyncio.to_thread(proc.wait), timeout=POLL_S
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    continue
+
+            if ret_code != 0:
+                # Leer error_message desde DB antes de que el finally elimine el micro-run
+                error_msg = f"Nautilus worker exit {ret_code}"
+                try:
+                    conn = self._storage._db._conn
+                    if conn is not None:
+                        async with conn.execute(
+                            "SELECT error_message FROM generator_runs WHERE run_id = ?",
+                            (micro_id,),
+                        ) as cur:
+                            _row = await cur.fetchone()
+                            if _row and _row[0]:
+                                error_msg = str(_row[0])
+                except Exception:
+                    pass
+                return {}, [], error_msg, None
+
+            # Leer fila de estrategia
+            fitness_row: dict | None = None
+            equity_curve: list = []
             try:
                 conn = self._storage._db._conn
                 if conn is not None:
                     async with conn.execute(
-                        "SELECT error_message FROM generator_runs WHERE run_id = ?",
+                        "SELECT * FROM generator_strategies WHERE run_id = ? LIMIT 1",
                         (micro_id,),
                     ) as cur:
-                        _row = await cur.fetchone()
-                        if _row and _row[0]:
-                            error_msg = str(_row[0])
-            except Exception:
-                pass
-            await self._storage.delete_run(micro_id)
-            return {}, [], error_msg, None
+                        _cols = [d[0] for d in cur.description] if cur.description else []
+                        _r = await cur.fetchone()
+                        if _r is not None:
+                            fitness_row = dict(zip(_cols, _r))
+            except Exception as exc:
+                logger.warning(
+                    "[StrategyIterator] No se pudo leer fitness_row micro_id=%s: %s",
+                    micro_id, exc,
+                )
 
-        # Leer fila de estrategia
-        fitness_row: dict | None = None
-        equity_curve: list = []
-        try:
-            conn = self._storage._db._conn
-            if conn is not None:
-                async with conn.execute(
-                    "SELECT * FROM generator_strategies WHERE run_id = ? LIMIT 1",
-                    (micro_id,),
-                ) as cur:
-                    _cols = [d[0] for d in cur.description] if cur.description else []
-                    _r = await cur.fetchone()
-                    if _r is not None:
-                        fitness_row = dict(zip(_cols, _r))
-        except Exception as exc:
-            logger.warning(
-                "[StrategyIterator] No se pudo leer fitness_row micro_id=%s: %s",
-                micro_id, exc,
-            )
+            # Extraer equity_curve_json del fitness_row si existe
+            if fitness_row:
+                try:
+                    _eq_raw = fitness_row.get("equity_curve_json") or "[]"
+                    equity_curve = json.loads(_eq_raw) if isinstance(_eq_raw, str) else []
+                except Exception:
+                    equity_curve = []
 
-        # Extraer equity_curve_json del fitness_row si existe
-        if fitness_row:
+            return {}, equity_curve, None, fitness_row
+        finally:
+            # Cleanup garantizado del micro-run en cualquier salida (cascada a
+            # generator_strategies). Idempotente: si ya no existe, es no-op.
             try:
-                _eq_raw = fitness_row.get("equity_curve_json") or "[]"
-                equity_curve = json.loads(_eq_raw) if isinstance(_eq_raw, str) else []
-            except Exception:
-                equity_curve = []
-
-        # Eliminar micro-run (cleanup — cascada a generator_strategies)
-        try:
-            await self._storage.delete_run(micro_id)
-        except Exception as exc:
-            logger.warning(
-                "[StrategyIterator] Error eliminando micro_id=%s: %s", micro_id, exc,
-            )
-
-        return {}, equity_curve, None, fitness_row
+                await self._storage.delete_run(micro_id)
+            except Exception as exc:
+                logger.warning(
+                    "[StrategyIterator] Error eliminando micro_id=%s: %s", micro_id, exc,
+                )
 
     def _fitness_row_to_iteration_result(
         self, row: dict

@@ -347,7 +347,11 @@ def test_feedback_loop_metrics_in_next_iteration():
     # (todas las claves presentes → no KeyError)
     summary = _summarize_metrics_for_feedback(metrics)
     assert isinstance(summary, dict)
-    assert "sortino_ratio" in summary or True  # .get() safe; no KeyError si ausente
+    # El adapter siempre emite sortino_ratio (0.0 si ausente en el worker), así
+    # que debe estar presente en el feedback que alimenta la iteración N+1.
+    assert "sortino_ratio" in summary, (
+        "el shape de feedback debe incluir sortino_ratio para iter N+1"
+    )
 
 
 # ── Import isolation ──────────────────────────────────────────────────────────
