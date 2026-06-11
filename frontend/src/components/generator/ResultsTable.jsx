@@ -328,6 +328,26 @@ export default function ResultsTable() {
                       }}>
                         {s.strategy_name || '—'}
                       </span>
+                      {s.result_class === 'SCREENING' && (
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '0px 4px',
+                            borderRadius: 2,
+                            background: '#78350f44',
+                            border: '1px solid #f59e0b88',
+                            color: '#fbbf24',
+                            fontSize: 9,
+                            fontWeight: 'bold',
+                            whiteSpace: 'nowrap',
+                            marginTop: 2,
+                            letterSpacing: '0.04em',
+                          }}
+                          title="Nautilus screening result — requires fresh replay to confirm edge before promoting"
+                        >
+                          SCREENING
+                        </span>
+                      )}
                     </td>
 
                     {/* Dirección */}

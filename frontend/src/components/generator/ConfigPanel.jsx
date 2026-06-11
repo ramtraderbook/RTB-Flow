@@ -1465,6 +1465,7 @@ export default function ConfigPanel() {
   const [activeTab, setActiveTab] = useState('auto')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [yamlErrors, setYamlErrors] = useState([])
+  const [useNautilus, setUseNautilus] = useState(false)
 
   // ── Manual overrides state ────────────────────────────────────────────────
   const [overridesEnabled, setOverridesEnabled] = useState(false)
@@ -1559,6 +1560,7 @@ export default function ConfigPanel() {
         slippage_pct: config.slippage_pct,
         taker_fee: config.taker_fee,
         maker_fee: config.maker_fee,
+        use_nautilus: useNautilus,
       }
       await runManual(manualConfig)
     } else {
@@ -1582,6 +1584,7 @@ export default function ConfigPanel() {
         max_stagnation_pct: config.max_stagnation_pct,
         shuffle: config.shuffle,
         seed: config.seed || null,
+        use_nautilus: useNautilus,
       }
       await startRun(autoConfig)
 
@@ -2048,6 +2051,34 @@ export default function ConfigPanel() {
         enabled={!!config.notification_sound_enabled}
         onChange={(v) => setConfig({ notification_sound_enabled: v })}
       />
+
+      {/* Nautilus engine toggle */}
+      <div
+        data-testid="nautilus-toggle-row"
+        style={{
+          background: '#0f172a',
+          border: `1px solid ${useNautilus ? '#f59e0b' : '#374151'}`,
+          borderRadius: 6,
+          padding: '8px 10px',
+          marginBottom: 8,
+          transition: 'border-color 0.2s',
+        }}
+        title="Evaluate strategies using the Nautilus engine (screening mode). Requires a pre-built Nautilus indicator cache."
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div>
+            <div style={{ color: useNautilus ? '#fbbf24' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
+              NAUTILUS ENGINE: {useNautilus ? 'ON' : 'OFF'}
+            </div>
+            <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+              {useNautilus
+                ? 'Results tagged SCREENING — requires fresh replay to confirm edge'
+                : 'Requires pre-built Nautilus cache'}
+            </div>
+          </div>
+          <Toggle value={useNautilus} onChange={setUseNautilus} />
+        </div>
+      </div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
