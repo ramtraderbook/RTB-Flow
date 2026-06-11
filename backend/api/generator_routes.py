@@ -613,14 +613,10 @@ async def start_run(body: RunBody) -> dict:
     engine = _get_engine()
     config = _body_to_generator_config(body)
 
+    # Resolve Nautilus venv BEFORE any run state is set — raises HTTP 400 if missing.
+    # NEVER falls back to sys.executable; venv isolation from backend_nautilus is mandatory.
     if body.use_nautilus:
-        raise HTTPException(
-            status_code=501,
-            detail=(
-                "Nautilus screening for auto mode is not yet supported. "
-                "Submit a single strategy YAML via POST /run-manual with use_nautilus=true."
-            ),
-        )
+        venv_python = _get_nautilus_venv_python()
 
     if config.mode == "manual":
         _validate_manual_yaml_or_raise(config.manual_yaml or "")
@@ -645,6 +641,103 @@ async def start_run(body: RunBody) -> dict:
         logger.exception("Error inesperado en generate_auto: %s", exc)
         _current_run_id = None
         raise HTTPException(status_code=500, detail=str(exc))
+
+    # ── Nautilus dispatch — early return when use_nautilus=True ──────────────────
+    if body.use_nautilus:
+        import dataclasses as _dc
+        run_id = anticipated_run_id
+        config_dict = {
+            "mode": "auto",
+            "date_from": body.date_from,
+            "date_to": body.date_to,
+            "initial_capital": body.initial_capital,
+            "leverage": body.leverage,
+            "slippage_pct": body.slippage_pct,
+            "taker_fee": body.taker_fee,
+            "maker_fee": body.maker_fee,
+            "combinator": _dc.asdict(config.combinator),
+            "generated_strategies": [
+                {
+                    "name": str(s.get("name") or f"{run_id}_{i}"),
+                    "yaml": yaml.dump(s, allow_unicode=True, default_flow_style=False),
+                }
+                for i, s in enumerate(strategies)
+            ],
+        }
+        config_json = json.dumps(config_dict, default=str)
+
+        storage = _get_storage()
+        try:
+            await storage.save_manual_run_config(
+                run_id=run_id,
+                config_json=config_json,
+                date_from=body.date_from,
+                date_to=body.date_to,
+                initial_capital=body.initial_capital,
+                leverage=body.leverage,
+                backtest_mode=config.combinator.backtest_mode,
+            )
+        except Exception as exc:
+            logger.error("Error persistiendo auto nautilus run config en DB: %s", exc)
+            _current_run_id = None
+            raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+
+        from backend.storage.database import DB_PATH as _DB_PATH
+        db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+        _current_process = n_proc
+
+        async def _watch_auto_nautilus() -> None:
+            global _current_run_id, _current_task, _current_process
+            try:
+                ret = await asyncio.to_thread(n_proc.wait)
+                logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
+                if _ws_manager and _storage is not None:
+                    try:
+                        if ret != 0:
+                            try:
+                                await _storage.mark_run_stopped(run_id)
+                            except Exception:
+                                pass
+                        run_detail = await _storage.get_run_detail(run_id)
+                        if run_detail:
+                            _ws_manager.send_generator_progress({
+                                "run_id": run_id,
+                                "status": run_detail.get("status", "stopped"),
+                                "run_type": "auto",
+                                "total_strategies": run_detail.get("total_generated", 0),
+                                "tested": run_detail.get("total_tested", 0),
+                                "passed": run_detail.get("total_passed", 0),
+                                "failed": run_detail.get("total_failed", 0),
+                                "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
+                                "estimated_remaining_seconds": 0,
+                                "current_strategy": "",
+                            })
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.error("Error in Nautilus auto worker watcher run=%s: %s", run_id, exc)
+            finally:
+                if _current_run_id == run_id:
+                    _current_run_id = None
+                    _current_task = None
+                    _current_process = None
+
+        _current_task = asyncio.create_task(
+            _watch_auto_nautilus(),
+            name=f"watch-nautilus-auto-{run_id}",
+        )
+        logger.info(
+            "Nautilus auto worker %s launched PID=%s total_strategies=%s — logs: %s",
+            run_id, n_proc.pid, total, n_log_path,
+        )
+        return {
+            "run_id": run_id,
+            "status": "started",
+            "mode": "nautilus_auto",
+            "subprocess_pid": n_proc.pid,
+            "total_strategies": total,
+        }
 
     # Registrar callback de progreso WebSocket (fire-and-forget)
     def _ws_progress_callback(progress_data: dict) -> None:

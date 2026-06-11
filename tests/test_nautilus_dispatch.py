@@ -188,37 +188,84 @@ def test_dispatch_nautilus_missing_venv():
     mock_popen.assert_not_called()
 
 
-# ── W1: Auto mode with use_nautilus=True → HTTP 501, no silent fallback ───────
+# ── W1: Auto mode with use_nautilus=True → Nautilus worker spawned ────────────
 
 
-def test_dispatch_auto_nautilus_501_no_legacy():
-    """use_nautilus=True on /run (auto) → HTTP 501, no legacy worker/task spawned.
+def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
+    """use_nautilus=True on /run (auto) → Popen with .venv-nautilus + nautilus_batch_worker.
 
-    Guards the honest-deferral contract: auto+nautilus must raise 501 immediately
-    and must NOT silently fall back to the legacy generator engine (no asyncio task,
-    no Popen subprocess).  If the 501 were replaced by a silent legacy run, this
-    test would fail because asyncio.create_task and/or Popen would be called.
+    Replaces the old 501-deferral contract.  Auto mode now dispatches to the
+    Nautilus subprocess worker exactly like Manual mode does, and must NOT run
+    the in-process legacy _run_in_background coroutine.
     """
-    client, R = _make_client()
+    fake_python = str(tmp_path / "python.exe")
+    (tmp_path / "python.exe").write_text("fake")
 
-    with patch("backend.api.generator_routes.subprocess.Popen") as mock_popen, \
-         patch("backend.api.generator_routes.asyncio.create_task") as mock_create_task:
+    client, R = _make_client()
+    mock_proc = _make_mock_proc()
+
+    with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python), \
+         patch("backend.api.generator_routes._run_in_background") as mock_run_bg:
 
         resp = client.post("/api/generator/run", json={
             "mode": "auto",
             "use_nautilus": True,
         })
 
-    assert resp.status_code == 501, (
-        f"auto+use_nautilus must return HTTP 501, got {resp.status_code}: {resp.text}"
+    assert resp.status_code == 200, (
+        f"auto+use_nautilus must return HTTP 200, got {resp.status_code}: {resp.text}"
+    )
+    data = resp.json()
+    assert data.get("mode") == "nautilus_auto", (
+        f"mode must be 'nautilus_auto', got: {data.get('mode')}"
+    )
+    assert "run_id" in data, "Response must include run_id"
+
+    # Popen must be called with the .venv-nautilus interpreter and nautilus_batch_worker
+    assert mock_popen.called, "Popen must be called for Nautilus auto path"
+    cmd = mock_popen.call_args[0][0]
+    cmd_str = " ".join(str(c) for c in cmd)
+    assert fake_python in cmd_str, (
+        f"Nautilus Popen must use .venv-nautilus python, got: {cmd_str}"
+    )
+    assert "nautilus_batch_worker" in cmd_str, (
+        f"Nautilus Popen must target nautilus_batch_worker, got: {cmd_str}"
+    )
+
+    # Legacy in-process evaluation must NOT run (_run_in_background not called)
+    mock_run_bg.assert_not_called()
+
+    # backend_nautilus must not be imported by the route (venv isolation)
+    assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (
+        "backend_nautilus must not be imported into the main process (venv isolation)"
+    )
+
+
+# ── W2: Auto mode Nautilus with missing venv → HTTP 400, no fallback ──────────
+
+
+def test_dispatch_auto_nautilus_missing_venv():
+    """use_nautilus=True + missing venv on /run (auto) → HTTP 400, Popen NOT called."""
+    client, R = _make_client()
+
+    with patch("backend.api.generator_routes.subprocess.Popen") as mock_popen, \
+         patch("backend.api.generator_routes._get_nautilus_venv_python",
+               side_effect=__import__("fastapi").HTTPException(
+                   status_code=400,
+                   detail="Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured.",
+               )):
+
+        resp = client.post("/api/generator/run", json={
+            "mode": "auto",
+            "use_nautilus": True,
+        })
+
+    assert resp.status_code == 400, (
+        f"Missing venv on auto must return HTTP 400, got {resp.status_code}: {resp.text}"
     )
     detail = resp.json().get("detail", "")
-    assert "auto" in detail.lower() or "not yet" in detail.lower() or "not supported" in detail.lower(), (
-        f"501 detail must mention auto mode or not-supported, got: {detail}"
+    assert "Nautilus" in detail or "venv" in detail.lower() or "NAUTILUS" in detail, (
+        f"400 detail must mention Nautilus/venv, got: {detail}"
     )
-    assert "run-manual" in detail or "/run-manual" in detail or "run_manual" in detail.lower(), (
-        f"501 detail must point toward /run-manual, got: {detail}"
-    )
-    # No legacy path invoked — neither a subprocess nor an asyncio task.
     mock_popen.assert_not_called()
-    mock_create_task.assert_not_called()
