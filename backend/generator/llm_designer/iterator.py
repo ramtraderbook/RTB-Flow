@@ -14,6 +14,7 @@ Loop autónomo de generación de estrategias. Orquesta:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -213,11 +214,13 @@ class StrategyIterator:
         storage: GeneratorStorage,
         provider: LLMProvider | None = None,
         indicator_registry: "IndicatorRegistry | None" = None,
+        use_nautilus: bool = False,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
         self._storage = storage
         self._indicator_registry = indicator_registry
+        self._use_nautilus = use_nautilus
 
         # Proveedor LLM
         self._provider: LLMProvider = provider or get_provider(
@@ -815,6 +818,247 @@ class StrategyIterator:
             primary_family, len(recent), recent_iters, best_in_recent,
         )
 
+    # ── Evaluación vía Nautilus subprocess (batch-de-1 micro-run) ────────────
+
+    async def _eval_via_nautilus_subprocess(
+        self,
+        yaml_dict_local: dict,
+        strategy_name: str,
+        iteration: int,
+        output_dir: str,
+    ) -> tuple[dict, list, str | None, dict | None]:
+        """Evalúa una estrategia mediante un micro-run en el worker Nautilus.
+
+        Ciclo de vida:
+          1. Crear micro_id efímero.
+          2. Stagear config_dict en generator_runs vía save_manual_run_config.
+          3. Spawnear nautilus_batch_worker en .venv-nautilus.
+          4. Esperar con polling de stop_flag; terminar proceso si stop solicitado.
+          5. En exit != 0, leer error_message y retornar como error.
+          6. SELECT fila de generator_strategies para el micro_id.
+          7. Eliminar el micro-run (delete_run).
+
+        Retorna:
+            (metrics_dict, equity_curve, error_str_or_None, fitness_row_or_None)
+        """
+        import subprocess as _subprocess
+
+        run_id = self._run.run_id
+        micro_id = f"{run_id}__iter{iteration}"
+
+        # Serializar el YAML con position_size sobreescrito
+        yaml_content_local = yaml.dump(
+            yaml_dict_local,
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
+            width=120,
+        )
+
+        # GOTCHA: worker lee fees_pct como PORCENTAJE (0.055 = 0.00055 * 100).
+        # NO pasar taker_fee directamente (fracción); multiplicar * 100.
+        config_dict = {
+            "date_from": self._run.date_from,
+            "date_to": self._run.date_to,
+            "initial_capital": self._run.initial_capital,
+            "leverage": self._run.leverage,
+            "slippage_pct": self._run.slippage_pct,
+            "fees_pct": self._run.taker_fee * 100,
+            "generated_strategies": [
+                {"name": strategy_name, "yaml": yaml_content_local}
+            ],
+        }
+        config_json_micro = json.dumps(config_dict, default=str)
+
+        # Persistir micro-run como pending
+        try:
+            await self._storage.save_manual_run_config(
+                run_id=micro_id,
+                config_json=config_json_micro,
+                date_from=self._run.date_from,
+                date_to=self._run.date_to,
+                initial_capital=self._run.initial_capital,
+                leverage=self._run.leverage,
+                backtest_mode="precise",
+            )
+        except Exception as exc:
+            return {}, [], f"Error staging micro-run {micro_id}: {exc}", None
+
+        # Resolver venv y db_path
+        try:
+            import backend.config as _cfg
+            venv_python: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
+        except Exception:
+            venv_python = os.environ.get("NAUTILUS_VENV_PATH", "")
+
+        if not venv_python:
+            await self._storage.delete_run(micro_id)
+            return {}, [], "NAUTILUS_VENV_PATH not configured (mid-iteration check)", None
+
+        db_path = self._storage._db._path
+
+        # Abrir log para el micro-run
+        logs_dir = os.path.join(os.getcwd(), "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        log_path = os.path.join(logs_dir, f"nautilus_llm_{micro_id}.log")
+        try:
+            _log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
+        except OSError:
+            _log_fh = None
+
+        proc: "_subprocess.Popen | None" = None
+        try:
+            cmd = [
+                venv_python, "-m",
+                "backend_nautilus.generator.nautilus_batch_worker",
+                micro_id, "--db-path", db_path,
+            ]
+            proc = _subprocess.Popen(
+                cmd, cwd=os.getcwd(),
+                stdout=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
+                stderr=_log_fh if _log_fh is not None else _subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            if _log_fh is not None:
+                try:
+                    _log_fh.close()
+                except Exception:
+                    pass
+            await self._storage.delete_run(micro_id)
+            return {}, [], f"Failed to spawn Nautilus worker: {exc}", None
+        finally:
+            # Cerrar handle en el padre (el hijo ya heredó los FDs)
+            if _log_fh is not None:
+                try:
+                    _log_fh.close()
+                except Exception:
+                    pass
+
+        # Esperar con polling del stop_flag
+        POLL_S = 2.0
+        ret_code: int | None = None
+        while True:
+            if self._stop_flag.is_set():
+                logger.info(
+                    "[StrategyIterator] Stop detectado durante wait Nautilus iter=%d — terminando proceso",
+                    iteration,
+                )
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                await self._storage.delete_run(micro_id)
+                raise asyncio.CancelledError("Stop requested during Nautilus subprocess wait")
+
+            try:
+                ret_code = await asyncio.wait_for(
+                    asyncio.to_thread(proc.wait), timeout=POLL_S
+                )
+                break
+            except asyncio.TimeoutError:
+                continue
+
+        if ret_code != 0:
+            # Leer error_message desde DB antes de eliminar el micro-run
+            error_msg = f"Nautilus worker exit {ret_code}"
+            try:
+                conn = self._storage._db._conn
+                if conn is not None:
+                    async with conn.execute(
+                        "SELECT error_message FROM generator_runs WHERE run_id = ?",
+                        (micro_id,),
+                    ) as cur:
+                        _row = await cur.fetchone()
+                        if _row and _row[0]:
+                            error_msg = str(_row[0])
+            except Exception:
+                pass
+            await self._storage.delete_run(micro_id)
+            return {}, [], error_msg, None
+
+        # Leer fila de estrategia
+        fitness_row: dict | None = None
+        equity_curve: list = []
+        try:
+            conn = self._storage._db._conn
+            if conn is not None:
+                async with conn.execute(
+                    "SELECT * FROM generator_strategies WHERE run_id = ? LIMIT 1",
+                    (micro_id,),
+                ) as cur:
+                    _cols = [d[0] for d in cur.description] if cur.description else []
+                    _r = await cur.fetchone()
+                    if _r is not None:
+                        fitness_row = dict(zip(_cols, _r))
+        except Exception as exc:
+            logger.warning(
+                "[StrategyIterator] No se pudo leer fitness_row micro_id=%s: %s",
+                micro_id, exc,
+            )
+
+        # Extraer equity_curve_json del fitness_row si existe
+        if fitness_row:
+            try:
+                _eq_raw = fitness_row.get("equity_curve_json") or "[]"
+                equity_curve = json.loads(_eq_raw) if isinstance(_eq_raw, str) else []
+            except Exception:
+                equity_curve = []
+
+        # Eliminar micro-run (cleanup — cascada a generator_strategies)
+        try:
+            await self._storage.delete_run(micro_id)
+        except Exception as exc:
+            logger.warning(
+                "[StrategyIterator] Error eliminando micro_id=%s: %s", micro_id, exc,
+            )
+
+        return {}, equity_curve, None, fitness_row
+
+    def _fitness_row_to_iteration_result(
+        self, row: dict
+    ) -> tuple[dict, Any]:
+        """Adapta una fila de generator_strategies a (metrics_dict, fitness_ns).
+
+        El shape de metrics_dict debe ser idéntico al producido por
+        _summarize_metrics_for_feedback para que el PromptBuilder reciba
+        el mismo contrato independientemente del path de evaluación.
+
+        fitness_ns es un SimpleNamespace que imita FitnessResult con los
+        campos mínimos necesarios para el wiring posterior en _run_iteration.
+        """
+        import types
+
+        total_trades = int(row.get("total_trades") or 0)
+        net_profit = float(row.get("net_profit") or 0.0)
+
+        metrics = {
+            "total_trades": total_trades,
+            "total_pnl": net_profit,
+            "profit_factor": float(row.get("profit_factor") or 0.0),
+            "win_rate": float(row.get("win_rate") or 0.0),
+            "max_drawdown_pct": float(row.get("max_drawdown_pct") or 0.0),
+            "avg_trade": net_profit / total_trades if total_trades > 0 else 0.0,
+            "sharpe_ratio": float(row.get("sharpe") or 0.0),
+            # sortino_ratio ausente en FitnessResult de Nautilus → defecto 0.0
+            "sortino_ratio": 0.0,
+            "avg_duration_seconds": float(row.get("avg_duration_minutes") or 0.0) * 60.0,
+            "max_consecutive_losses": int(row.get("max_consecutive_losses") or 0),
+        }
+
+        try:
+            _ff_raw = row.get("filter_failures") or "[]"
+            filter_failures: list = json.loads(_ff_raw) if isinstance(_ff_raw, str) else []
+        except Exception:
+            filter_failures = []
+
+        fitness_ns = types.SimpleNamespace(
+            fitness_score=float(row.get("fitness_score") or 0.0),
+            passes_filters=bool(row.get("passes_filters")),
+            filter_failures=filter_failures,
+        )
+
+        return metrics, fitness_ns
+
     # ── Ejecución de una iteración ────────────────────────────────────────────
 
     async def _run_iteration(
@@ -1290,6 +1534,88 @@ class StrategyIterator:
                 iteration, result.strategy_name,
             )
             await self._persist_iteration(result, iteration)
+            return result
+
+        # ── 4c. Nautilus path: batch-de-1 micro-run vía subprocess ──────────
+        if self._use_nautilus:
+            yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
+            await self._emit_activity(
+                run_id, iteration, "backtesting",
+                f"nautilus {self._run.date_from} → {self._run.date_to}",
+            )
+
+            # Persistencia temprana (misma que legacy)
+            try:
+                await self._storage.upsert_llm_iteration_early(
+                    run_id=run_id,
+                    iteration_number=iteration,
+                    outcome="backtesting",
+                    strategy_name=result.strategy_name,
+                    yaml_content=result.yaml_content,
+                )
+            except Exception as _early_exc:
+                logger.warning(
+                    "[StrategyIterator] No se pudo persistir fila temprana iter=%d (nautilus): %s",
+                    iteration, _early_exc,
+                )
+
+            _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
+                await self._eval_via_nautilus_subprocess(
+                    yaml_dict_local=yaml_dict_local_n,
+                    strategy_name=result.strategy_name,
+                    iteration=iteration,
+                    output_dir=output_dir,
+                )
+            )
+
+            yaml_content_n = yaml.dump(
+                yaml_dict_local_n,
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+                width=120,
+            )
+            result.yaml_content = yaml_content_n
+
+            if bt_error_n:
+                result.error_msg = bt_error_n
+                result.outcome = IterationOutcome.FAIL_BACKTEST
+                logger.warning(
+                    "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: %s",
+                    iteration, bt_error_n,
+                )
+                await self._persist_iteration(result, iteration)
+                return result
+
+            if fitness_row_n is None:
+                result.error_msg = "Nautilus worker returned no fitness row"
+                result.outcome = IterationOutcome.FAIL_BACKTEST
+                logger.warning(
+                    "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: no fitness row",
+                    iteration,
+                )
+                await self._persist_iteration(result, iteration)
+                return result
+
+            metrics_n, fitness_result_n = self._fitness_row_to_iteration_result(fitness_row_n)
+            result.backtest_metrics = _summarize_metrics_for_feedback(metrics_n)
+            await self._emit_activity(run_id, iteration, "evaluating_fitness",
+                                      result.strategy_name or "")
+            result.fitness_score = fitness_result_n.fitness_score
+            result.passed = fitness_result_n.passes_filters
+            result.filter_failures = fitness_result_n.filter_failures
+            result.outcome = (
+                IterationOutcome.PASS if result.passed else IterationOutcome.FAIL_FITNESS
+            )
+
+            await self._persist_iteration(
+                result=result,
+                iteration_number=iteration,
+                metrics=metrics_n,
+                equity_curve=equity_curve_n,
+                trades=[],
+                fitness_result=fitness_result_n,
+            )
             return result
 
         # ── 6/7/8. Compute pesado en thread (yaml.dump + backtest + fitness) ──
