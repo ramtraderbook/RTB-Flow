@@ -1,0 +1,359 @@
+"""Nautilus batch worker for generator SCREENING runs (SDD WU 3.6, Phase 2).
+
+Subprocess entrypoint — runs under .venv-nautilus, physically isolated from the
+main FastAPI process.  Reads a pending generator run from the SQLite DB, evaluates
+all generated strategies via the Nautilus-native cache, writes FitnessResult rows
+tagged result_class='SCREENING', and exits.
+
+Invocation (from generator_routes.py):
+    {NAUTILUS_VENV_PATH} -m backend_nautilus.generator.nautilus_batch_worker \\
+        <run_id> --db-path PATH [--cache-dir PATH]
+
+FIDELITY GUARANTEE
+    Missing or stale cache → error marked in DB with 'NAUTILUS_CACHE_MISSING:' prefix,
+    exit code 1.  NEVER falls back to the legacy engine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+# Ensure project root (repo root) is in sys.path so that backend.* packages
+# are importable.  __file__ is .../backend_nautilus/generator/nautilus_batch_worker.py
+_PROJECT_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..")
+)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("generator.nautilus_batch_worker")
+
+
+# ─── SQLite helpers (synchronous — aiosqlite not in .venv-nautilus) ───────────
+
+
+def _open_db(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _fetch_run_row(conn: sqlite3.Connection, run_id: str) -> dict | None:
+    cur = conn.execute(
+        "SELECT * FROM generator_runs WHERE run_id = ?", (run_id,)
+    )
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def _mark_run_in_progress(conn: sqlite3.Connection, run_id: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
+        (now, run_id),
+    )
+    conn.commit()
+
+
+def _mark_run_failed(conn: sqlite3.Connection, run_id: str, error_msg: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            """
+            UPDATE generator_runs
+               SET status = 'error',
+                   error_message = ?,
+                   completed_at = ?,
+                   updated_at = ?
+             WHERE run_id = ?
+            """,
+            (error_msg[:2000], now, now, run_id),
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.error("Failed to mark run %s as failed: %s", run_id, exc)
+
+
+def _save_results(
+    conn: sqlite3.Connection,
+    run_id: str,
+    fitness_results: list,
+    elapsed_seconds: float,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    total_passed = sum(1 for r in fitness_results if r.passes_filters)
+    total_failed = len(fitness_results) - total_passed
+
+    for r in fitness_results:
+        fitness_d = r.to_dict()
+        conn.execute(
+            """
+            INSERT INTO generator_strategies (
+                run_id, strategy_name, direction, yaml_content,
+                fitness_score, profit_factor, win_rate, max_drawdown_pct,
+                total_trades, net_profit, ret_dd_ratio, stagnation_pct,
+                stability, sharpe, avg_duration_minutes, payout_ratio,
+                max_consecutive_losses, passes_filters, filter_failures,
+                fitness_json, equity_curve_json, created_at, result_class
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                r.strategy_name,
+                getattr(r, "direction", ""),
+                getattr(r, "yaml_content", ""),
+                r.fitness_score,
+                r.profit_factor,
+                r.win_rate,
+                r.max_drawdown_pct,
+                r.total_trades,
+                r.net_profit,
+                r.ret_dd_ratio,
+                r.stagnation_pct,
+                r.stability,
+                r.sharpe,
+                r.avg_duration_minutes,
+                r.payout_ratio,
+                r.max_consecutive_losses,
+                1 if r.passes_filters else 0,
+                json.dumps(r.filter_failures),
+                json.dumps(fitness_d, default=str),
+                json.dumps(r.equity_curve),
+                now,
+                r.result_class,  # always "SCREENING"
+            ),
+        )
+
+    conn.execute(
+        """
+        UPDATE generator_runs
+           SET status = 'completed',
+               total_tested = ?,
+               total_passed = ?,
+               total_failed = ?,
+               elapsed_seconds = ?,
+               completed_at = ?,
+               updated_at = ?
+         WHERE run_id = ?
+        """,
+        (
+            len(fitness_results),
+            total_passed,
+            total_failed,
+            elapsed_seconds,
+            now,
+            now,
+            run_id,
+        ),
+    )
+    conn.commit()
+
+
+# ─── Metric adapter ───────────────────────────────────────────────────────────
+
+
+def _adapt_metrics(metrics: dict) -> dict:
+    """Ensure avg_duration_seconds is present.
+
+    BacktestMetrics already returns avg_duration_seconds, but if a future
+    refactor renames the key to avg_duration we remap it here at the boundary
+    rather than changing the shared FitnessEvaluator (ADR-6).
+    """
+    if "avg_duration_seconds" not in metrics and "avg_duration" in metrics:
+        metrics = dict(metrics)
+        metrics["avg_duration_seconds"] = metrics["avg_duration"]
+    return metrics
+
+
+def _count_period_days(date_from: str, date_to: str) -> int:
+    try:
+        d0 = date.fromisoformat(date_from)
+        d1 = date.fromisoformat(date_to)
+        return max(1, (d1 - d0).days + 1)
+    except Exception:
+        return 1
+
+
+# ─── Main entry ───────────────────────────────────────────────────────────────
+
+
+def _run(run_id: str, db_path: str, cache_dir: str) -> None:
+    """Execute the batch worker (synchronous).
+
+    Callable by tests directly (no subprocess) via:
+        from backend_nautilus.generator.nautilus_batch_worker import _run
+    """
+    logger.info(
+        "NautilusBatchWorker started — run_id=%s db=%s cache_dir=%s",
+        run_id,
+        db_path,
+        cache_dir,
+    )
+
+    conn = _open_db(db_path)
+    t0 = time.monotonic()
+
+    try:
+        # ── 1. Read run config ────────────────────────────────────────────────
+        row = _fetch_run_row(conn, run_id)
+        if row is None:
+            logger.error("Run %s not found in DB. Aborting.", run_id)
+            sys.exit(1)
+
+        try:
+            config = json.loads(row.get("config_json") or "{}")
+        except Exception:
+            config = {}
+
+        date_from: str = config.get("date_from") or ""
+        date_to: str = config.get("date_to") or ""
+        initial_capital: float = float(config.get("initial_capital") or 500.0)
+        leverage: int = int(config.get("leverage") or 5)
+        fees_pct: float = float(config.get("fees_pct") or 0.055)
+        slippage_pct: float = float(config.get("slippage_pct") or 0.01)
+        generated_strategies: list[dict] = config.get("generated_strategies") or []
+
+        if not date_from or not date_to:
+            _mark_run_failed(conn, run_id, "missing date_from or date_to in config_json")
+            sys.exit(1)
+
+        if not generated_strategies:
+            _mark_run_failed(
+                conn, run_id, "NAUTILUS_CACHE_MISSING: no generated_strategies in config_json"
+            )
+            sys.exit(1)
+
+        strategy_names = [s["name"] for s in generated_strategies]
+        yaml_map = {s["name"]: s["yaml"] for s in generated_strategies}
+
+        # ── 2. Mark in_progress ───────────────────────────────────────────────
+        _mark_run_in_progress(conn, run_id)
+
+        # ── 3. Import Nautilus evaluator (lazy — requires .venv-nautilus) ─────
+        from backend_nautilus.backtest.nautilus_cache_evaluator import (
+            batch_evaluate_from_nautilus_cache,
+        )
+        from backend_nautilus.backtest.cache import CacheMissError, CacheStaleError
+
+        # ── 4. Materialize YAMLs to tmpdir + evaluate ─────────────────────────
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for s in generated_strategies:
+                (Path(tmpdir) / f"{s['name']}.yaml").write_text(
+                    s["yaml"], encoding="utf-8"
+                )
+
+            try:
+                batch_result = batch_evaluate_from_nautilus_cache(
+                    strategy_names=strategy_names,
+                    date_from=date_from,
+                    date_to=date_to,
+                    initial_capital=initial_capital,
+                    leverage=leverage,
+                    fees_pct=fees_pct,
+                    slippage_pct=slippage_pct,
+                    strategies_dir=tmpdir,
+                    cache_dir=cache_dir,
+                    execution_mode="compat_fixed_slippage",
+                )
+            except (CacheMissError, CacheStaleError) as exc:
+                error_msg = f"NAUTILUS_CACHE_MISSING: {exc}"
+                logger.error(error_msg)
+                _mark_run_failed(conn, run_id, error_msg)
+                sys.exit(1)
+
+        # tmpdir cleaned up; batch_result is in memory
+
+        # ── 5. Evaluate fitness + tag SCREENING ───────────────────────────────
+        from backend.generator.fitness import FitnessEvaluator
+
+        evaluator = FitnessEvaluator()
+        period_days = _count_period_days(date_from, date_to)
+        fitness_results = []
+
+        for strat_name, (trades, metrics, strategy_obj) in batch_result.items():
+            metrics = _adapt_metrics(metrics)
+
+            # Extract equity curve from strategy simulator (best-effort)
+            equity_curve: list[dict] = []
+            sim = getattr(strategy_obj, "_sim", None)
+            if sim is not None:
+                equity_curve = getattr(sim, "equity_curve", []) or []
+
+            result = evaluator.evaluate(
+                strategy_name=strat_name,
+                metrics=metrics,
+                equity_curve=equity_curve,
+                trades=trades,
+                backtest_mode="precise",
+                period_days=period_days,
+            )
+            # Inviolable: every Nautilus result is SCREENING
+            result.result_class = "SCREENING"
+            result.yaml_content = yaml_map.get(strat_name, "")
+            fitness_results.append(result)
+
+        elapsed = time.monotonic() - t0
+
+        # ── 6. Persist to DB ──────────────────────────────────────────────────
+        _save_results(conn, run_id, fitness_results, elapsed)
+
+        logger.info(
+            "NautilusBatchWorker completed — run_id=%s strategies=%d elapsed=%.1fs",
+            run_id,
+            len(fitness_results),
+            elapsed,
+        )
+
+    except SystemExit:
+        raise
+    except Exception as exc:
+        logger.exception("Unexpected error in NautilusBatchWorker: %s", exc)
+        try:
+            _mark_run_failed(conn, run_id, f"WORKER_ERROR: {exc}")
+        except Exception:
+            pass
+        sys.exit(1)
+    finally:
+        conn.close()
+
+
+# ─── CLI entrypoint ───────────────────────────────────────────────────────────
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(
+        description="Nautilus batch worker — runs generator SCREENING evaluation "
+        "under .venv-nautilus and writes FitnessResult rows to SQLite.",
+    )
+    parser.add_argument("run_id", help="Generator run ID to process")
+    parser.add_argument(
+        "--db-path",
+        default="rtbflow.db",
+        help="Path to the SQLite DB (default: rtbflow.db)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default="",
+        help="Path to Nautilus indicator cache dir (default: auto-resolved)",
+    )
+    args = parser.parse_args()
+    _run(args.run_id, args.db_path, args.cache_dir)
+
+
+if __name__ == "__main__":
+    _cli()
