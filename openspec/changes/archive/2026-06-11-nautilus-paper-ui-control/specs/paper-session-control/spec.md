@@ -1,0 +1,200 @@
+# Paper Session Control Specification
+
+## Purpose
+
+UI-driven lifecycle management for a single Nautilus paper (Sandbox) session.
+Covers strategy listing, session start/stop, safety boundaries, and frontend control.
+Preserved guardrails: `paper-execution` (SandboxExecutionClient fills) and
+`paper-replay-parity` (paper==replay fill identity) are **unchanged**.
+
+---
+
+## Requirements
+
+### Requirement: Strategy Listing
+
+The system MUST expose available strategies via `GET /api/nautilus/live/strategies`.
+It SHALL return YAML base-names from `backend/signals/strategies/`, sorted by mtime descending.
+It MUST NOT spawn a subprocess or import nautilus code.
+
+#### Scenario: Strategies present
+
+- GIVEN `backend/signals/strategies/` contains one or more `*.yaml` files
+- WHEN a client GETs `/api/nautilus/live/strategies`
+- THEN HTTP 200 with a list of base-names sorted newest-first
+- AND the response arrives without spawning any subprocess
+
+#### Scenario: No strategies found
+
+- GIVEN the strategies directory is empty
+- WHEN a client GETs `/api/nautilus/live/strategies`
+- THEN HTTP 200 with an empty list
+
+---
+
+### Requirement: Start Paper Session
+
+The system MUST spawn a paper-only `.venv-nautilus` subprocess via `POST /api/nautilus/live/start`
+accepting `{strategy, capital?, leverage?}`. The spawned command MUST NOT contain
+`--testnet-exec`. It SHALL track the process in module-level state, launch a watcher
+task, remove any stale stop-file, and return the initial session status.
+
+#### Scenario: Successful start
+
+- GIVEN no paper session is running AND `NAUTILUS_VENV_PATH` is configured
+- WHEN a client POSTs `/api/nautilus/live/start` with a valid strategy name
+- AND any stale stop-file is present
+- THEN the stale stop-file is removed BEFORE spawn
+- AND a `.venv-nautilus` subprocess is spawned with strategy/capital/leverage
+- AND the spawned args do NOT contain `--testnet-exec`
+- AND a watcher task is launched
+- AND the response contains the session status
+
+#### Scenario: Testnet exclusion (hard boundary)
+
+- GIVEN a start request with any strategy
+- WHEN the subprocess args are constructed
+- THEN `--testnet-exec` is absent from the arg list in all code paths
+
+---
+
+### Requirement: Single Session Guard
+
+The system MUST reject a second start if a paper session is already running.
+
+#### Scenario: Duplicate start
+
+- GIVEN a paper session is already running
+- WHEN a client POSTs `/api/nautilus/live/start`
+- THEN HTTP 409 with no subprocess spawned
+
+---
+
+### Requirement: Missing Venv Guard
+
+The system MUST validate `NAUTILUS_VENV_PATH` before any spawn attempt.
+
+#### Scenario: Venv not configured
+
+- GIVEN `NAUTILUS_VENV_PATH` is absent or points to a non-existent path
+- WHEN a client POSTs `/api/nautilus/live/start`
+- THEN HTTP 400 before any subprocess is spawned
+
+---
+
+### Requirement: Graceful Stop via Stop-File
+
+`POST /api/nautilus/live/stop` MUST write a stop-file and return `{status: "stop_requested"}`.
+The runner SHALL poll the stop-file and trigger its OWN graceful shutdown sequence
+(`node.stop → _save_state → recorder.flush → dispose`). The endpoint MUST NOT hard-kill the process.
+
+#### Scenario: Stop requested while running
+
+- GIVEN a paper session is running
+- WHEN a client POSTs `/api/nautilus/live/stop`
+- THEN a stop-file is written
+- AND the response is `{status: "stop_requested"}`
+- AND the runner detects the stop-file and executes its graceful shutdown
+- AND paper state and LiveTradeRecorder data are preserved on exit
+
+#### Scenario: Stop while not running
+
+- GIVEN no paper session is running
+- WHEN a client POSTs `/api/nautilus/live/stop`
+- THEN HTTP 200 or 404 with no error (idempotent)
+
+---
+
+### Requirement: Stop-File Lifecycle
+
+The system MUST ensure stop-files cannot ghost across sessions.
+
+#### Scenario: Stale stop-file cleaned on start
+
+- GIVEN a stop-file exists from a previous session
+- WHEN a new start request is processed
+- THEN the stop-file is removed before the subprocess is spawned
+
+#### Scenario: Stop-file removed after graceful exit
+
+- GIVEN the runner receives a stop-file signal
+- WHEN the runner completes its graceful shutdown
+- THEN the stop-file is removed
+- AND the next start request proceeds without immediate shutdown
+
+---
+
+### Requirement: Session Status via Snapshot WS
+
+Session state SHALL be observable through the existing
+`logs/live_state_snapshot.json` → WS channel. No change to the monitoring mechanism.
+
+#### Scenario: Running session
+
+- GIVEN a paper session was successfully started
+- WHEN the WS client reads the snapshot channel
+- THEN the snapshot reports running state with a recent heartbeat
+
+#### Scenario: Stopped session
+
+- GIVEN the runner has completed graceful shutdown
+- WHEN the WS client reads the snapshot channel
+- THEN the snapshot reports `{"type":"offline"}`
+
+---
+
+### Requirement: Orphan Detection on Backend Restart
+
+When the backend restarts and loses `_current_process`, session liveness MUST be
+derivable from the snapshot (pid + heartbeat recency).
+A stale running snapshot MUST NOT permanently block new starts.
+
+#### Scenario: Stale snapshot after restart
+
+- GIVEN the backend restarted and `_current_process` is null
+- AND the snapshot contains a pid with an old heartbeat (beyond recency threshold)
+- WHEN a client POSTs `/api/nautilus/live/start`
+- THEN the backend treats the session as not-running and allows the start
+- OR provides a recovery stop path targeting the pid in the snapshot
+
+---
+
+### Requirement: Frontend ControlBar
+
+`NautilusLivePanel.jsx` MUST render a ControlBar with: strategy `<select>` (populated
+from the strategies endpoint), a capital input, and Start/Stop buttons.
+Buttons MUST be enabled/disabled according to session state.
+
+#### Scenario: Idle state
+
+- GIVEN no paper session is running
+- WHEN the panel renders
+- THEN the strategy select and capital input are enabled
+- AND Start is enabled, Stop is disabled
+
+#### Scenario: Running state
+
+- GIVEN a paper session is running
+- WHEN the panel renders
+- THEN Start is disabled, Stop is enabled
+
+#### Scenario: Stop in progress
+
+- GIVEN the user clicked Stop
+- WHEN the stop request is sent
+- THEN a "stopping..." indicator is shown
+- AND the UI waits until the WS snapshot reports offline before returning to idle
+
+---
+
+### Requirement: Fidelity and Safety Preservation
+
+Paper sessions spawned via the ControlBar MUST use the native `SandboxExecutionClient`
+fills unchanged. No code path from these endpoints MAY reach testnet or real execution.
+
+#### Scenario: Paper fill integrity
+
+- GIVEN a strategy executing in a paper session started via the UI
+- WHEN a trade is filled
+- THEN the fill originates from `SandboxExecutionClient` (Sandbox mode)
+- AND the fill behavior is identical to a session started via CLI without `--testnet-exec`
