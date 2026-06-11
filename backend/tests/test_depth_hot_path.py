@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
-from backend.api.ws_server import ConnectionManager
+from backend.api.ws_server import BroadcastQueue, ConnectionManager
 from backend.main import AppState
 from backend.engine.dom import DOMProcessor
 
@@ -36,37 +37,46 @@ def test_dom_processor_defers_snapshot_build_until_requested() -> None:
 
 
 def test_high_frequency_broadcasts_coalesce_to_latest_payload() -> None:
-    """Los broadcasts pesados deben colapsar al último payload disponible."""
+    """Una ráfaga síncrona de mensajes del mismo tipo colapsa al último payload.
+
+    Diseño actual (commit hot-path-protection): los mensajes de alta frecuencia
+    se coalescen en `_pending_coalesced` antes de que corra la task de drenado,
+    así una ráfaga sin ceder el loop deja una sola entrega con el valor más
+    reciente. La BroadcastQueue + worker entregan ese único mensaje vía
+    `_broadcast_impl`. El backpressure ante consumidores lentos lo maneja la cola
+    (drop-oldest), no el coalescing.
+    """
 
     async def run() -> None:
         manager = ConnectionManager()
         manager._clients.add(object())  # type: ignore[arg-type]
 
+        queue = BroadcastQueue()
+        manager.set_broadcast_queue(queue)
+
         sent: list[int] = []
-        first_started = asyncio.Event()
-        release = asyncio.Event()
-        call_count = 0
 
         async def fake_broadcast(message: dict) -> None:
-            nonlocal call_count
-            call_count += 1
             sent.append(message["data"]["seq"])
-            if call_count == 1:
-                first_started.set()
-                await release.wait()
 
         manager._broadcast_impl = fake_broadcast  # type: ignore[method-assign]
 
-        manager.send_dom_update({"seq": 1})
-        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        worker = asyncio.create_task(queue.worker(manager))
+        try:
+            # Ráfaga síncrona (sin await entre envíos) → coalescing al último.
+            manager.send_dom_update({"seq": 1})
+            manager.send_dom_update({"seq": 2})
+            manager.send_dom_update({"seq": 3})
 
-        manager.send_dom_update({"seq": 2})
-        manager.send_dom_update({"seq": 3})
+            await asyncio.wait_for(_wait_for_processed_count(sent, 1), timeout=1.0)
+            # Dar margen a entregas extra: no deben ocurrir (2 fue coalescido).
+            await asyncio.sleep(0.05)
 
-        release.set()
-        await asyncio.wait_for(_wait_until_empty(manager), timeout=1.0)
-
-        assert sent == [1, 3]
+            assert sent == [3]
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
 
     asyncio.run(run())
 
@@ -127,11 +137,6 @@ def test_ws_broadcast_skips_clients_already_pending_disconnect() -> None:
         assert websocket not in manager._clients
 
     asyncio.run(run())
-
-
-async def _wait_until_empty(manager: ConnectionManager) -> None:
-    while manager._coalesced_tasks:
-        await asyncio.sleep(0.01)
 
 
 async def _wait_for_processed_count(items: list[int], expected: int) -> None:

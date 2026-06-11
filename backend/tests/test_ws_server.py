@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
-from backend.api.ws_server import ConnectionManager
+from backend.api.ws_server import BroadcastQueue, ConnectionManager
+
+
+async def _wait_for_count(items: list, expected: int) -> None:
+    """Espera hasta que `items` tenga al menos `expected` elementos."""
+    while len(items) < expected:
+        await asyncio.sleep(0.01)
 
 
 def test_zombie_disconnect_threshold_is_more_tolerant() -> None:
@@ -31,28 +38,44 @@ def test_zombie_disconnect_threshold_is_more_tolerant() -> None:
 
 
 def test_frontend_broadcast_pressure_can_be_suppressed_runtime() -> None:
-    """El switch runtime debe cortar broadcasts sin matar el WS client loop."""
+    """El switch runtime corta broadcasts (cuenta suprimidos) sin matar el loop.
+
+    Modela el flujo de producción: los broadcasts pasan por la BroadcastQueue y
+    su worker. Con la presión apagada, `broadcast_fire_and_forget` incrementa
+    `suppressed_broadcasts` y NO entrega; al reactivarla, el mensaje vuelve a
+    fluir por la cola hasta `_broadcast_impl`.
+    """
 
     async def run() -> None:
         manager = ConnectionManager()
         manager._clients.add(object())  # type: ignore[arg-type]
 
-        called = asyncio.Event()
+        queue = BroadcastQueue()
+        manager.set_broadcast_queue(queue)
+
+        delivered: list[int] = []
 
         async def fake_broadcast_impl(message: dict) -> None:
-            called.set()
+            delivered.append(message["data"]["p"])
 
         manager._broadcast_impl = fake_broadcast_impl  # type: ignore[method-assign]
 
-        manager.set_broadcast_pressure_enabled(False)
-        manager.broadcast_fire_and_forget({"type": "price", "data": {"p": 1}})
-        await asyncio.sleep(0.05)
-        assert called.is_set() is False
-        assert manager.get_runtime_state()["broadcast_pressure_enabled"] is False
-        assert manager.get_runtime_state()["suppressed_broadcasts"] == 1
+        worker = asyncio.create_task(queue.worker(manager))
+        try:
+            manager.set_broadcast_pressure_enabled(False)
+            manager.broadcast_fire_and_forget({"type": "price", "data": {"p": 1}})
+            await asyncio.sleep(0.05)
+            assert delivered == []
+            assert manager.get_runtime_state()["broadcast_pressure_enabled"] is False
+            assert manager.get_runtime_state()["suppressed_broadcasts"] == 1
 
-        manager.set_broadcast_pressure_enabled(True)
-        manager.broadcast_fire_and_forget({"type": "price", "data": {"p": 2}})
-        await asyncio.wait_for(called.wait(), timeout=0.5)
+            manager.set_broadcast_pressure_enabled(True)
+            manager.broadcast_fire_and_forget({"type": "price", "data": {"p": 2}})
+            await asyncio.wait_for(_wait_for_count(delivered, 1), timeout=0.5)
+            assert delivered == [2]
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
 
     asyncio.run(run())
