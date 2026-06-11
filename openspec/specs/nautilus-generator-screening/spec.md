@@ -1,28 +1,28 @@
 # Nautilus Generator Screening Specification
 
 > Capability: nautilus-generator-screening
-> WU: 3.6 (nautilus-generator-integration) + WU 3.6 deferred half
-> Delivery: Manual mode IMPLEMENTED; Auto mode IMPLEMENTED; LLM unchanged
+> WU: 3.6 (nautilus-generator-integration) + WU 3.6 deferred half + nautilus-generator-llm-dispatch
+> Delivery: Manual mode IMPLEMENTED; Auto mode IMPLEMENTED; LLM mode IMPLEMENTED
 
 ## Purpose
 
-Generator Manual mode (`POST /api/generator/run-manual`) and Auto mode (`POST /api/generator/run`)
-both evaluate strategies through the Nautilus engine (batch, cache-backed) when `use_nautilus=true`,
-always tagged `result_class="SCREENING"`. The legacy engine is untouched and remains the default
-(`use_nautilus=false`). LLM mode stays on the legacy path, unchanged.
+Generator Manual mode (`POST /api/generator/run-manual`), Auto mode (`POST /api/generator/run`),
+and LLM mode (`POST /api/generator/llm/runs`) all evaluate strategies through the Nautilus engine
+when `use_nautilus=true`, always tagged `result_class="SCREENING"`. The legacy engine is untouched
+and remains the default (`use_nautilus=false`).
 
 ---
 
 ## Requirements
 
-### Requirement: Dispatch on Flag — Manual and Auto Routes (IMPLEMENTED)
+### Requirement: Dispatch on Flag — Manual, Auto, and LLM Routes (IMPLEMENTED)
 
-`POST /api/generator/run-manual` and `POST /api/generator/run` MUST accept `use_nautilus: bool = False`.
-When `true`, the route MUST resolve the Nautilus venv (raises HTTP 400 if absent), generate strategy
-dicts via the combinator, stage them as `generated_strategies:[{name,yaml}]` in `config_json`, and
-dispatch to the Nautilus subprocess worker. When `false` (default) or absent, the route MUST follow
-the legacy path with zero changes. LLM mode (`/api/generator/llm/runs`) MUST remain on the legacy
-path unchanged.
+`POST /api/generator/run-manual`, `POST /api/generator/run`, and `POST /api/generator/llm/runs`
+MUST accept `use_nautilus: bool = False`. When `true`, each route MUST resolve the Nautilus venv
+(raises HTTP 400 if absent). Manual and Auto routes dispatch strategies as a batch. LLM route
+threads the flag through `config_json` to the `StrategyIterator`, which evaluates per-iteration
+(batch-of-1 micro-run). When `false` (default) or absent, all routes MUST follow the legacy path
+with zero changes.
 
 #### Scenario: use_nautilus=true routes to Nautilus worker (Manual)
 
@@ -40,9 +40,16 @@ path unchanged.
 - AND the legacy in-process `_run_in_background` path is NOT invoked
 - AND response is HTTP 200 with `mode: "nautilus_auto"`
 
-#### Scenario: use_nautilus absent or false routes to legacy (Manual / Auto)
+#### Scenario: use_nautilus=true on LLM route threads flag to iterator
 
-- GIVEN `use_nautilus` absent or `false` on Manual or Auto
+- GIVEN `POST /api/generator/llm/runs` with `use_nautilus: true`
+- WHEN the route handler processes the request
+- THEN `use_nautilus=true` is threaded through `config_json` to the `StrategyIterator`
+- AND each iteration dispatches a batch-of-1 micro-run to the Nautilus subprocess worker
+
+#### Scenario: use_nautilus absent or false — legacy path on all routes
+
+- GIVEN `use_nautilus` absent or `false` on Manual, Auto, or LLM route
 - WHEN the route handler processes the request
 - THEN the legacy code path executes byte-for-byte unchanged
 - AND no Nautilus subprocess is spawned
@@ -91,6 +98,94 @@ rows to the DB.
 
 ---
 
+### Requirement: LLM Iterator — Per-Iteration Nautilus Evaluation (IMPLEMENTED)
+
+When `use_nautilus=true`, the LLM iterator MUST evaluate each generated strategy as a batch-of-1
+micro-run through the Nautilus subprocess worker. The legacy in-process evaluator MUST NOT be
+invoked. Each iteration MUST: stage an ephemeral `generator_runs` row → spawn worker via
+`NAUTILUS_VENV_PATH` → await completion (timeout-bounded) → read `FitnessResult` → delete row.
+
+#### Scenario: LLM iteration dispatches to Nautilus worker
+
+- GIVEN an LLM run with `use_nautilus=true`, valid venv, and valid cache for the requested range
+- WHEN iteration N executes
+- THEN the strategy is evaluated by the Nautilus worker subprocess (batch-of-1)
+- AND no legacy in-process evaluator is invoked for that iteration
+
+#### Scenario: venv missing — rejected before any DB write or iteration
+
+- GIVEN `NAUTILUS_VENV_PATH` is absent or points to a non-existent executable
+- WHEN `POST /api/generator/llm/runs` with `use_nautilus=true` is received
+- THEN HTTP 400 is returned before any DB write or subprocess spawn
+
+#### Scenario: cache missing — hard error, no legacy fallback
+
+- GIVEN no Nautilus-native cache exists for the requested date range
+- WHEN iteration N attempts evaluation
+- THEN the iteration fails with a `NAUTILUS_CACHE_MISSING` error surfaced to the caller
+- AND no legacy engine fallback occurs and no SCREENING result is silently replaced
+
+---
+
+### Requirement: Per-Iteration Feedback Loop Preserved (IMPLEMENTED)
+
+After each Nautilus evaluation, `FitnessResult` MUST be adapted to `IterationResult` and fed to
+iteration N+1's `PromptBuilder` — identical feedback semantics to the legacy path. The adapter
+MUST map: `total_trades`, `total_pnl`, `profit_factor`, `win_rate`, `max_drawdown_pct`,
+`avg_trade`, `sharpe_ratio`, `avg_duration_seconds`, `max_consecutive_losses`.
+
+#### Scenario: Iteration N metrics appear in iteration N+1 prompt
+
+- GIVEN iteration N completed Nautilus evaluation with valid metrics
+- WHEN the iterator prepares iteration N+1
+- THEN PromptBuilder receives the adapted IterationResult from iteration N
+- AND all required feedback fields are present with the same structure as the legacy path
+
+---
+
+### Requirement: Micro-Run Row Lifecycle (IMPLEMENTED)
+
+Each ephemeral `generator_runs` row staged for a per-iteration micro-run MUST be deleted after
+its `FitnessResult` is read. No orphan rows MAY persist after a completed or failed iteration.
+
+#### Scenario: Micro-run row deleted after FitnessResult read
+
+- GIVEN a micro-run row was created for iteration N's Nautilus evaluation
+- WHEN the `FitnessResult` for that iteration has been read from the DB
+- THEN the micro-run row is deleted from `generator_runs`
+- AND no residual row remains after the iteration ends (success or failure)
+
+---
+
+### Requirement: Stop-Signal Honored During Subprocess Wait (IMPLEMENTED)
+
+When a stop is requested while awaiting a per-iteration subprocess, the loop MUST detect and
+honor it within a bounded time (timeout + poll interval). The subprocess MUST be terminated if
+still running when stop is detected.
+
+#### Scenario: Stop during subprocess wait exits cleanly
+
+- GIVEN an LLM run with `use_nautilus=true` and a subprocess pending for iteration N
+- WHEN a stop is requested
+- THEN the loop detects `stop_requested` within the configured poll interval
+- AND the iteration exits without indefinite blocking
+
+---
+
+### Requirement: Adapter Robustness — Missing sortino_ratio (IMPLEMENTED)
+
+The `FitnessResult`→`IterationResult` adapter MUST default `sortino_ratio` to `0.0` when the
+field is absent. `PromptBuilder` MUST read this field via `.get()` to prevent `KeyError`.
+
+#### Scenario: sortino_ratio absent — defaults to 0.0
+
+- GIVEN a `FitnessResult` that does not include `sortino_ratio`
+- WHEN the adapter maps it to `IterationResult`
+- THEN `sortino_ratio` is `0.0` in the result
+- AND no exception is raised
+
+---
+
 ### Requirement: SCREENING Tag — Fidelity Inviolable
 
 Every `FitnessResult` produced by the Nautilus worker MUST carry `result_class="SCREENING"`.
@@ -128,15 +223,14 @@ silently fall back to the legacy engine or emit results under a different class.
 
 ---
 
-### Requirement: Legacy and LLM Modes Untouched
+### Requirement: Legacy Mode Unchanged
 
-`use_nautilus=false` (default) on Manual MUST produce byte-for-byte identical results to the
-pre-change Manual path. The LLM mode MUST remain on the legacy path, unchanged.
-The Auto mode dispatches via Nautilus subprocess when `use_nautilus=true` (see Requirement 1, Auto scenario).
+`use_nautilus=false` (default) on Manual, Auto, and LLM routes MUST produce behavior identical
+to the pre-change paths. No existing functionality is altered by this change.
 
 #### Scenario: Legacy path byte-for-byte unchanged
 
-- GIVEN `use_nautilus=false` (or absent) on any Manual generator run
+- GIVEN `use_nautilus=false` (or absent) on any generator run
 - WHEN the run completes
 - THEN behavior is identical to a pre-change run with the same configuration
 
@@ -160,17 +254,16 @@ migration MUST add it with no backfill. Existing rows MUST remain unaffected.
 
 1. **SCREENING inviolable**: no result from the Nautilus worker path may carry a class other than `SCREENING`.
 2. **No silent fallback**: missing cache → hard error surfaced to UI. Never route to legacy engine.
-3. **Legacy/LLM default**: `use_nautilus=false` is the default; legacy and LLM paths are byte-for-byte unchanged.
+3. **Legacy default**: `use_nautilus=false` is the default; legacy paths are byte-for-byte unchanged.
 4. **venv isolation**: `backend_nautilus` MUST NOT be imported in the main FastAPI process.
 5. **Secrets/paths from config**: `NAUTILUS_VENV_PATH` from env/config only; never hardcoded or logged.
-6. **No signal/indicator changes**: this change touches routing (Manual + Auto modes), worker, DB, and UI only.
-7. **LLM mode stays legacy**: LLM mode (`/llm/runs`) remains on the legacy path, unchanged.
+6. **No signal/indicator changes**: this change touches routing (Manual, Auto, and LLM modes), worker, DB, and UI only.
+7. **Import isolation**: the LLM worker process MUST NOT import `backend_nautilus`; the subprocess boundary is the only crossing point every iteration.
 
 ---
 
-## Non-Goals (out of WU 3.6 scope)
+## Non-Goals (out of WU 3.6 and nautilus-generator-llm-dispatch scope)
 
-- LLM mode Nautilus evaluation (deferred to a future slice).
 - Removing or replacing the legacy engine.
 - Auto-building the Nautilus-native cache (operator prerequisite).
 - Live/paper/testnet UI or execution changes.
@@ -183,14 +276,18 @@ migration MUST add it with no backfill. Existing rows MUST remain unaffected.
 
 ### Auto Mode Implementation
 
-Auto mode (`/run`) now dispatches to the Nautilus subprocess worker when `use_nautilus=true`,
+Auto mode (`/run`) dispatches to the Nautilus subprocess worker when `use_nautilus=true`,
 mirroring the Manual mode pattern. Strategy generation via the combinator remains in-process
 (default venv), and strategies are staged as `generated_strategies:[{name,yaml}]` in `config_json`
 for the worker. The watcher task pattern from Manual mode is reused. Legacy path is byte-for-byte
 unchanged when `use_nautilus=false`.
 
-### LLM Mode Deferred
+### LLM Mode Implementation
 
-LLM mode (`/api/generator/llm/runs`) integration with Nautilus requires rearchitecting the
-iterative prompt/iterate pattern to work within the subprocess boundary. This is a separate
-scope item; LLM mode remains on the legacy path, unchanged.
+LLM mode (`/api/generator/llm/runs`) integration with Nautilus preserves the iterative feedback loop
+by evaluating each generated strategy as an ephemeral batch-of-1 micro-run via the Nautilus subprocess
+worker. The `use_nautilus` flag is threaded from the route through `config_json` to `StrategyIterator`,
+which dispatches per-iteration micro-runs. Each iteration: stage micro-run → spawn worker → await result
+→ adapt `FitnessResult` to `IterationResult` for the next prompt → delete micro-run row. This approach
+reuses the unchanged worker and maintains per-iteration feedback semantics while gaining SCREENING
+validation and full Nautilus fidelity.
