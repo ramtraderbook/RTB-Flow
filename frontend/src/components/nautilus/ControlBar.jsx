@@ -1,0 +1,167 @@
+/**
+ * ControlBar — Paper session lifecycle controls for NautilusLivePanel.
+ *
+ * Fetches strategy list from GET /api/nautilus/live/strategies on mount.
+ * Start/Stop buttons react to the WS snapshot status (state prop from useNautilusLive).
+ *
+ * Disabled logic:
+ *   offline  → Start enabled, Stop disabled
+ *   running  → Start disabled, Stop enabled
+ *   stopping → both disabled, Stop label shows "Deteniendo..."
+ *
+ * "stopping" is a local flag set on Stop click; reset when WS reports offline.
+ */
+import { useState, useEffect } from 'react'
+
+const CARD = {
+  background: '#0d1320',
+  border: '1px solid #1e293b',
+  borderRadius: 6,
+  padding: '10px 14px',
+}
+
+const INPUT = {
+  background: '#0a0f1a',
+  border: '1px solid #334155',
+  borderRadius: 4,
+  color: '#e2e8f0',
+  fontFamily: 'monospace',
+  fontSize: 12,
+  padding: '5px 8px',
+  outline: 'none',
+}
+
+const BTN_BASE = {
+  fontFamily: 'monospace',
+  fontSize: 12,
+  fontWeight: 600,
+  padding: '6px 14px',
+  borderRadius: 4,
+  border: 'none',
+  letterSpacing: '0.05em',
+}
+
+export default function ControlBar({ state }) {
+  const [strategyList, setStrategyList] = useState([])
+  const [selectedStrategy, setSelectedStrategy] = useState('')
+  const [capital, setCapital] = useState('')
+  const [stopping, setStopping] = useState(false)
+  const [error, setError] = useState(null)
+
+  // Fetch available strategies once on mount
+  useEffect(() => {
+    fetch('/api/nautilus/live/strategies')
+      .then(r => r.json())
+      .then(data => {
+        const list = data.strategies ?? []
+        setStrategyList(list)
+        if (list.length > 0) setSelectedStrategy(list[0])
+      })
+      .catch(() => {})
+  }, [])
+
+  // Reset local "stopping" state when WS reports the session is offline
+  useEffect(() => {
+    if (stopping && (!state || state.status !== 'running')) {
+      setStopping(false)
+    }
+  }, [state, stopping])
+
+  const isRunning = state?.status === 'running'
+
+  const startDisabled = stopping || isRunning || !selectedStrategy
+  const stopDisabled  = stopping || !isRunning
+
+  async function handleStart() {
+    setError(null)
+    const body = { strategy: selectedStrategy }
+    const parsed = parseFloat(capital)
+    if (!isNaN(parsed) && parsed > 0) body.capital = parsed
+    try {
+      const res = await fetch('/api/nautilus/live/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        setError(data.detail ?? `Error ${res.status}`)
+      }
+    } catch {
+      setError('Error de conexión')
+    }
+  }
+
+  async function handleStop() {
+    setError(null)
+    setStopping(true)
+    try {
+      await fetch('/api/nautilus/live/stop', { method: 'POST' })
+    } catch {
+      setStopping(false)
+    }
+  }
+
+  return (
+    <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
+      {/* Strategy selector */}
+      <select
+        value={selectedStrategy}
+        onChange={e => setSelectedStrategy(e.target.value)}
+        disabled={isRunning || stopping}
+        style={{ ...INPUT, minWidth: 210, opacity: (isRunning || stopping) ? 0.5 : 1, cursor: (isRunning || stopping) ? 'not-allowed' : 'pointer' }}
+      >
+        <option value="">— Seleccionar estrategia —</option>
+        {strategyList.map(s => <option key={s} value={s}>{s}</option>)}
+      </select>
+
+      {/* Capital input */}
+      <input
+        type="number"
+        placeholder="Capital (USDT)"
+        value={capital}
+        onChange={e => setCapital(e.target.value)}
+        disabled={isRunning || stopping}
+        min={0}
+        step={100}
+        style={{ ...INPUT, width: 140, opacity: (isRunning || stopping) ? 0.5 : 1 }}
+        aria-label="Capital"
+      />
+
+      {/* Start */}
+      <button
+        onClick={handleStart}
+        disabled={startDisabled}
+        style={{
+          ...BTN_BASE,
+          background: startDisabled ? '#1e293b' : '#14532d',
+          color: startDisabled ? '#475569' : '#4ade80',
+          cursor: startDisabled ? 'not-allowed' : 'pointer',
+        }}
+      >
+        Iniciar
+      </button>
+
+      {/* Stop */}
+      <button
+        onClick={handleStop}
+        disabled={stopDisabled}
+        style={{
+          ...BTN_BASE,
+          background: stopDisabled ? '#1e293b' : '#7f1d1d',
+          color: stopDisabled ? '#475569' : '#f87171',
+          cursor: stopDisabled ? 'not-allowed' : 'pointer',
+        }}
+      >
+        {stopping ? 'Deteniendo...' : 'Detener'}
+      </button>
+
+      {/* Inline error */}
+      {error && (
+        <span style={{ color: '#f43f5e', fontFamily: 'monospace', fontSize: 11 }}>
+          {error}
+        </span>
+      )}
+    </div>
+  )
+}

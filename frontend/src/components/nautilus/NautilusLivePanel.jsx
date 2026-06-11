@@ -19,6 +19,7 @@ import RollingMetricsBar from './RollingMetricsBar'
 import TradesDetailTable from './TradesDetailTable'
 import SignalLog from './SignalLog'
 import OHLCChart from './OHLCChart'
+import ControlBar from './ControlBar'
 import { formatNumber, formatUSD, formatPercent2 } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
@@ -75,9 +76,6 @@ function StatusBar({ state, isConnected }) {
         <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#ef4444' }} />
         <span style={{ color: '#ef4444', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
           ENGINE OFFLINE
-        </span>
-        <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11, marginLeft: 8 }}>
-          Run: scripts/run_live_nautilus.py --strategy &lt;name&gt;
         </span>
       </div>
     )
@@ -361,7 +359,8 @@ export default function NautilusLivePanel() {
 
   return (
     <div style={{ padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }}>
-      {/* TOP ZONE: StatusBar + RollingMetricsBar */}
+      {/* TOP ZONE: ControlBar + StatusBar + RollingMetricsBar */}
+      <ControlBar state={state} />
       <StatusBar state={state} isConnected={isConnected} />
 
       {isRunning ? (
