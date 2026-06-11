@@ -20,7 +20,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch, patch as _patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
