@@ -186,3 +186,39 @@ def test_dispatch_nautilus_missing_venv():
         f"400 detail must mention Nautilus/venv, got: {detail}"
     )
     mock_popen.assert_not_called()
+
+
+# ── W1: Auto mode with use_nautilus=True → HTTP 501, no silent fallback ───────
+
+
+def test_dispatch_auto_nautilus_501_no_legacy():
+    """use_nautilus=True on /run (auto) → HTTP 501, no legacy worker/task spawned.
+
+    Guards the honest-deferral contract: auto+nautilus must raise 501 immediately
+    and must NOT silently fall back to the legacy generator engine (no asyncio task,
+    no Popen subprocess).  If the 501 were replaced by a silent legacy run, this
+    test would fail because asyncio.create_task and/or Popen would be called.
+    """
+    client, R = _make_client()
+
+    with patch("backend.api.generator_routes.subprocess.Popen") as mock_popen, \
+         patch("backend.api.generator_routes.asyncio.create_task") as mock_create_task:
+
+        resp = client.post("/api/generator/run", json={
+            "mode": "auto",
+            "use_nautilus": True,
+        })
+
+    assert resp.status_code == 501, (
+        f"auto+use_nautilus must return HTTP 501, got {resp.status_code}: {resp.text}"
+    )
+    detail = resp.json().get("detail", "")
+    assert "auto" in detail.lower() or "not yet" in detail.lower() or "not supported" in detail.lower(), (
+        f"501 detail must mention auto mode or not-supported, got: {detail}"
+    )
+    assert "run-manual" in detail or "/run-manual" in detail or "run_manual" in detail.lower(), (
+        f"501 detail must point toward /run-manual, got: {detail}"
+    )
+    # No legacy path invoked — neither a subprocess nor an asyncio task.
+    mock_popen.assert_not_called()
+    mock_create_task.assert_not_called()
