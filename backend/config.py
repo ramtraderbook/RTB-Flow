@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     frontend_broadcast_pressure_enabled: bool = True
     write_queue_maxsize: int = 256
     write_queue_stats_interval_s: float = 60.0
+    # Path al intérprete .venv-nautilus usado para spawnear el worker Nautilus.
+    # Se lee del .env (este campo) o de os.environ (fallback para scripts).
+    nautilus_venv_path: str = ""
 
     @property
     def ws_url(self) -> str:
@@ -181,12 +184,13 @@ SPOOFING_QTY_MIN_BTC: float = 2.0        # BTC mínimo para spoofing
 DEPTH_INDICATOR_THROTTLE_S: float = 0.5  # segundos entre actualizaciones de indicadores
 INDICATOR_SCHEDULER_INTERVAL_S: float = 2.0
 
-# ── Nautilus integration ──────────────────────────────────────────────────────
-# Path to the .venv-nautilus Python interpreter used to spawn the Nautilus
-# batch worker subprocess.  Resolved from the NAUTILUS_VENV_PATH environment
-# variable; falls back to an empty string (caller must validate before use).
-# Set in .env:  NAUTILUS_VENV_PATH=C:/path/to/.venv-nautilus/Scripts/python.exe
-NAUTILUS_VENV_PATH: str = os.environ.get("NAUTILUS_VENV_PATH", "")
-
 # Instancia global de settings (se carga al importar)
 settings = Settings()
+
+# ── Nautilus integration ──────────────────────────────────────────────────────
+# Path to the .venv-nautilus Python interpreter used to spawn the Nautilus
+# batch worker subprocess.  Source of truth is .env (Settings.nautilus_venv_path);
+# falls back to the NAUTILUS_VENV_PATH environment variable for scripts that run
+# outside the FastAPI process. Empty string if unset (caller must validate).
+# Set in .env:  NAUTILUS_VENV_PATH=C:/path/to/.venv-nautilus/Scripts/python.exe
+NAUTILUS_VENV_PATH: str = settings.nautilus_venv_path or os.environ.get("NAUTILUS_VENV_PATH", "")
