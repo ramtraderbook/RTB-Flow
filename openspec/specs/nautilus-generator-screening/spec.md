@@ -1,27 +1,28 @@
 # Nautilus Generator Screening Specification
 
-> Capability: nautilus-generator-screening (NEW — no prior spec)
-> WU: 3.6 (nautilus-generator-integration)
-> Delivery: Manual mode IMPLEMENTED; Auto mode DEFERRED (HTTP 501); LLM unchanged
+> Capability: nautilus-generator-screening
+> WU: 3.6 (nautilus-generator-integration) + WU 3.6 deferred half
+> Delivery: Manual mode IMPLEMENTED; Auto mode IMPLEMENTED; LLM unchanged
 
 ## Purpose
 
-Generator Manual mode (`POST /api/generator/run-manual`) evaluates strategies through the Nautilus engine
-(batch, cache-backed) behind a `use_nautilus` flag, always tagged `result_class="SCREENING"`.
-The legacy engine is untouched and remains the default. Auto mode (`POST /api/generator/run`)
-returns HTTP 501 ("not yet implemented") when `use_nautilus=true`; operators should use Manual mode
-with `use_nautilus=true` for Nautilus-backed screening. LLM mode stays on the legacy path.
+Generator Manual mode (`POST /api/generator/run-manual`) and Auto mode (`POST /api/generator/run`)
+both evaluate strategies through the Nautilus engine (batch, cache-backed) when `use_nautilus=true`,
+always tagged `result_class="SCREENING"`. The legacy engine is untouched and remains the default
+(`use_nautilus=false`). LLM mode stays on the legacy path, unchanged.
 
 ---
 
 ## Requirements
 
-### Requirement: Dispatch on Flag — Manual Route (IMPLEMENTED)
+### Requirement: Dispatch on Flag — Manual and Auto Routes (IMPLEMENTED)
 
-`POST /api/generator/run-manual` MUST accept `use_nautilus: bool = False`. When `true`, the route
-MUST dispatch to the Nautilus subprocess worker. When `false` (default) or absent, the route MUST
-follow the legacy path with zero changes. LLM mode (`/api/generator/llm/runs`) MUST remain on the
-legacy path unchanged.
+`POST /api/generator/run-manual` and `POST /api/generator/run` MUST accept `use_nautilus: bool = False`.
+When `true`, the route MUST resolve the Nautilus venv (raises HTTP 400 if absent), generate strategy
+dicts via the combinator, stage them as `generated_strategies:[{name,yaml}]` in `config_json`, and
+dispatch to the Nautilus subprocess worker. When `false` (default) or absent, the route MUST follow
+the legacy path with zero changes. LLM mode (`/api/generator/llm/runs`) MUST remain on the legacy
+path unchanged.
 
 #### Scenario: use_nautilus=true routes to Nautilus worker (Manual)
 
@@ -30,20 +31,21 @@ legacy path unchanged.
 - THEN execution is dispatched to the Nautilus subprocess worker
 - AND the legacy `worker_manual.py` path is NOT invoked
 
-#### Scenario: use_nautilus absent or false routes to legacy (Manual)
-
-- GIVEN POST `/api/generator/run-manual` with `use_nautilus` absent or `false`
-- WHEN the route handler processes the request
-- THEN the legacy code path executes byte-for-byte unchanged
-- AND no Nautilus subprocess is spawned
-
-#### Scenario: Auto mode deferred — HTTP 501 (DEFERRED)
+#### Scenario: use_nautilus=true routes to Nautilus worker (Auto)
 
 - GIVEN POST `/api/generator/run` with `use_nautilus: true`
 - WHEN the route handler processes the request
-- THEN HTTP 501 "Not Implemented" is returned
-- WITH message: "Nautilus screening for auto mode is not yet supported. Submit a single strategy YAML via POST /run-manual with use_nautilus=true."
-- AND no strategy generation or worker execution occurs
+- THEN strategies are generated via the combinator (default venv, in-process)
+- AND execution is dispatched to the Nautilus subprocess worker
+- AND the legacy in-process `_run_in_background` path is NOT invoked
+- AND response is HTTP 200 with `mode: "nautilus_auto"`
+
+#### Scenario: use_nautilus absent or false routes to legacy (Manual / Auto)
+
+- GIVEN `use_nautilus` absent or `false` on Manual or Auto
+- WHEN the route handler processes the request
+- THEN the legacy code path executes byte-for-byte unchanged
+- AND no Nautilus subprocess is spawned
 
 ---
 
@@ -65,7 +67,7 @@ a clear error surfaced to the UI.
 #### Scenario: venv path missing or invalid — clear error
 
 - GIVEN `NAUTILUS_VENV_PATH` is absent or points to a non-existent executable
-- WHEN Manual dispatch with `use_nautilus=true` is attempted
+- WHEN Manual or Auto dispatch with `use_nautilus=true` is attempted
 - THEN HTTP 400 "Bad Request" is returned before any DB write or subprocess spawn
 - WITH error message identifying the misconfiguration
 - AND no Nautilus subprocess is launched
@@ -130,7 +132,7 @@ silently fall back to the legacy engine or emit results under a different class.
 
 `use_nautilus=false` (default) on Manual MUST produce byte-for-byte identical results to the
 pre-change Manual path. The LLM mode MUST remain on the legacy path, unchanged.
-The Auto mode defers Nautilus support via HTTP 501 (see Requirement 1, Auto scenario).
+The Auto mode dispatches via Nautilus subprocess when `use_nautilus=true` (see Requirement 1, Auto scenario).
 
 #### Scenario: Legacy path byte-for-byte unchanged
 
@@ -161,14 +163,13 @@ migration MUST add it with no backfill. Existing rows MUST remain unaffected.
 3. **Legacy/LLM default**: `use_nautilus=false` is the default; legacy and LLM paths are byte-for-byte unchanged.
 4. **venv isolation**: `backend_nautilus` MUST NOT be imported in the main FastAPI process.
 5. **Secrets/paths from config**: `NAUTILUS_VENV_PATH` from env/config only; never hardcoded or logged.
-6. **No signal/indicator changes**: this change touches routing (Manual mode), worker, DB, and UI only.
-7. **Manual-only in WU 3.6**: Auto mode returns HTTP 501 (deferred); LLM mode stays legacy (deferred).
+6. **No signal/indicator changes**: this change touches routing (Manual + Auto modes), worker, DB, and UI only.
+7. **LLM mode stays legacy**: LLM mode (`/llm/runs`) remains on the legacy path, unchanged.
 
 ---
 
 ## Non-Goals (out of WU 3.6 scope)
 
-- Auto mode Nautilus evaluation (deferred; see Requirement 1 Auto scenario for HTTP 501 behavior).
 - LLM mode Nautilus evaluation (deferred to a future slice).
 - Removing or replacing the legacy engine.
 - Auto-building the Nautilus-native cache (operator prerequisite).
@@ -178,18 +179,15 @@ migration MUST add it with no backfill. Existing rows MUST remain unaffected.
 
 ---
 
-## Rationale for Scope Changes
+## Rationale for Scope Decisions
 
-### Auto Mode Deferred (HTTP 501)
+### Auto Mode Implementation
 
-The initial proposal included both Auto and Manual modes for Nautilus dispatch. Implementation
-revealed that Auto mode (`/run` route) requires in-process asyncio coordination to dispatch
-the worker subprocess, which exceeded the Phase 2 budget (PR2 line delta). The solution was:
-- **Manual mode fully implemented**: single-strategy `/run-manual` with `use_nautilus=true` → Nautilus subprocess.
-- **Auto mode deferred honestly**: `/run` with `use_nautilus=true` → HTTP 501 with clear message directing to Manual mode.
-- **No silent fallback**: Auto with `use_nautilus=true` does NOT fall back to legacy generation; instead, the operator receives a transparent error prompting them to use Manual mode.
-
-This preserves fidelity (SCREENING tag is honest; no silent downgrades) while deferring the asyncio integration work.
+Auto mode (`/run`) now dispatches to the Nautilus subprocess worker when `use_nautilus=true`,
+mirroring the Manual mode pattern. Strategy generation via the combinator remains in-process
+(default venv), and strategies are staged as `generated_strategies:[{name,yaml}]` in `config_json`
+for the worker. The watcher task pattern from Manual mode is reused. Legacy path is byte-for-byte
+unchanged when `use_nautilus=false`.
 
 ### LLM Mode Deferred
 
