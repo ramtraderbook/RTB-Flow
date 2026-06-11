@@ -756,6 +756,9 @@ class _StopFileWatcherThread(threading.Thread):
         self._shutdown_event = shutdown_event
         self._watcher_stop = threading.Event()
         self._log = logging.getLogger("live.stop_watcher")
+        # Set once this watcher has triggered node.stop() (so the main finally
+        # block does NOT call node.stop() a second time → avoids double on_stop()).
+        self.fired = threading.Event()
 
     def run(self) -> None:
         self._log.debug("Stop-file watcher started — polling %s every 1s", self._stop_file)
@@ -785,6 +788,9 @@ class _StopFileWatcherThread(threading.Thread):
                         os.kill(os.getpid(), _signal.SIGINT)
                     except Exception as sig_exc:
                         self._log.error("SIGINT fallback also failed: %s", sig_exc)
+                # Mark that THIS watcher triggered the stop, so the main finally
+                # block skips its own node.stop() call (no double on_stop()).
+                self.fired.set()
                 # One-shot: stop polling after triggering shutdown
                 break
 
@@ -1264,10 +1270,17 @@ def main() -> None:
         # AFTER node.stop() so the post-close equity and flat position are captured.
         # Stale-while-open=HOLD still holds: only this graceful shutdown path triggers
         # on_stop(); no freshness-degradation or disconnect path force-closes positions.
-        try:
-            node.stop()
-        except Exception:
-            pass
+        #
+        # If the stop-file watcher already triggered node.stop() (it scheduled it on
+        # the loop thread, which is what unblocked node.run()), do NOT call it again —
+        # a second node.stop() would re-run kernel.stop_async() → on_stop() twice.
+        if not stop_watcher.fired.is_set():
+            try:
+                node.stop()
+            except Exception:
+                pass
+        else:
+            log.info("node.stop() already triggered by stop-file watcher; skipping duplicate.")
 
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio

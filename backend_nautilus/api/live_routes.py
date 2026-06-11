@@ -42,9 +42,11 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, field_validator
 
-# Bare strategy name: letters, digits, underscore, dot, dash. No path separators,
-# spaces, or other chars — blocks path traversal and arg-shape surprises.
-_STRATEGY_NAME_RE = re.compile(r"^[\w.-]+$")
+# Bare strategy name: must START with an alphanumeric, then letters/digits/_/./-.
+# Leading-alphanumeric requirement blocks dash-prefixed names (e.g. "--testnet")
+# that would otherwise be parsed as a flag by the runner's argparse. Also blocks
+# path separators and spaces — defends against traversal and arg-shape surprises.
+_STRATEGY_NAME_RE = re.compile(r"^[A-Za-z0-9][\w.-]*$")
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +233,10 @@ async def start_paper_session(body: StartPaperBody) -> dict:
     No branch in this function may add testnet flags.
 
     Sequence:
-      1. Delete stale stop-file (prevents immediate shutdown of new session).
-      2. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
-      3. Single-session guard (HTTP 409 if already live).
+      1. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
+      2. Single-session guard (HTTP 409 if already live).
+      3. Delete stale stop-file — only AFTER the 409 guard, so a /stop racing a
+         /start cannot have its stop-file wiped while a session keeps running.
       4. Build args (paper-only, no testnet flags).
       5. Popen with dedicated log file.
       6. Store session state; launch watcher task.

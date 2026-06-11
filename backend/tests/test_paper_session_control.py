@@ -286,9 +286,17 @@ def test_start_removes_stale_stop_file_before_popen(client, fake_venv):
 
 # ── S-001: POST /start rejects path-traversal / malformed strategy names ─────
 
-@pytest.mark.parametrize("bad", ["../../etc/passwd", "foo/bar", "has space", "", "a\\b"])
+@pytest.mark.parametrize(
+    "bad",
+    ["../../etc/passwd", "foo/bar", "has space", "", "a\\b", "--testnet", "--testnet-exec", "-x", ".hidden"],
+)
 def test_start_422_rejects_bad_strategy(client, fake_venv, bad):
-    """Hardening: a strategy name with path separators/spaces/empty is rejected (422), no spawn."""
+    """Hardening: path separators/spaces/empty AND dash/dot-prefixed names are rejected (422), no spawn.
+
+    The dash-prefixed cases (--testnet, -x) matter: without the leading-alphanumeric
+    rule they'd pass to the runner's argparse as flags and spawn a dead process that
+    still reported HTTP 200 'started'.
+    """
     with patch("subprocess.Popen") as mock_popen:
         resp = client.post("/api/nautilus/live/start", json={"strategy": bad})
 
