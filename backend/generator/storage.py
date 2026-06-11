@@ -1612,6 +1612,30 @@ class GeneratorStorage:
             row = await cursor.fetchone()
             return row[0] if row else None
 
+    async def get_run_error_message(self, run_id: str) -> str | None:
+        """Retorna el error_message de un run, o None si no existe o está vacío."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT error_message FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return str(row[0]) if row and row[0] else None
+
+    async def get_first_strategy_row(self, run_id: str) -> dict | None:
+        """Primera fila de generator_strategies de un run como dict completo
+        (todas las columnas), o None si el run no tiene estrategias."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_strategies WHERE run_id = ? LIMIT 1", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cursor.description] if cursor.description else []
+            return dict(zip(cols, row))
+
     async def delete_run(self, run_id: str) -> bool:
         """Elimina un run y todas sus estrategias."""
         conn = self._db._conn

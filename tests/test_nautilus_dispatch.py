@@ -158,6 +158,44 @@ def test_dispatch_nautilus_valid_venv(tmp_path):
     )
 
 
+# ── S2: Manual dispatch stages fees_pct as PERCENT (taker_fee * 100) ──────────
+
+
+def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
+    """S2: Manual nautilus dispatch stages fees_pct = taker_fee * 100.
+
+    The worker reads `fees_pct` as a PERCENT value; staging the raw `taker_fee`
+    fraction (or omitting fees_pct) would silently fall back to the worker
+    default and ignore the user's fee, corrupting screening PnL.
+    """
+    import json as _json
+
+    fake_python = str(tmp_path / "python.exe")
+    (tmp_path / "python.exe").write_text("fake")
+
+    client, R = _make_client()
+    mock_proc = _make_mock_proc()
+
+    with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc), \
+         patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
+
+        resp = client.post("/api/generator/run-manual", json={
+            "yaml_content": MINIMAL_YAML,
+            "use_nautilus": True,
+            "taker_fee": 0.0004,
+        })
+
+    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+
+    call = R._storage.save_manual_run_config.call_args
+    config_json = call.kwargs.get("config_json")
+    cfg = _json.loads(config_json)
+    assert cfg.get("fees_pct") == pytest.approx(0.0004 * 100), (
+        f"fees_pct must be taker_fee*100 (PERCENT), got: {cfg.get('fees_pct')}"
+    )
+
+
 # ── Phase 3.5: Nautilus dispatch with missing/unconfigured venv ───────────────
 
 

@@ -179,10 +179,11 @@ async def test_migration_v10_creates_table():
         assert "idx_gen_trades_run" in index_names
         assert "idx_gen_trades_exit_time" in index_names
 
-        # Verificar schema_version == 10
+        # El user_version debe coincidir con el SCHEMA_VERSION vigente (no
+        # hardcodear un número: el schema evoluciona con cada migración).
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
-        assert row[0] == SCHEMA_VERSION == 10
+        assert row[0] == SCHEMA_VERSION
     finally:
         await conn.close()
 
