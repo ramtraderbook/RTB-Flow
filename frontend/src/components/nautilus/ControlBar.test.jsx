@@ -1,0 +1,144 @@
+/**
+ * Tests for ControlBar — paper session start/stop UI.
+ *
+ * Coverage:
+ * - Renders strategy options populated from /strategies fetch
+ * - Start enabled + Stop disabled in idle state (offline)
+ * - Start disabled when no strategy available
+ * - Start disabled + Stop enabled in running state
+ * - Clicking Start POSTs to /start with selected strategy
+ * - Clicking Stop POSTs to /stop and shows "Deteniendo..."
+ *
+ * Strategy: mock global fetch, render ControlBar with state prop, assert DOM + calls.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import ControlBar from './ControlBar'
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+function mockFetch(routes) {
+  return vi.fn(async (url, init) => {
+    const path = typeof url === 'string' ? url : url.toString()
+    for (const [pattern, handler] of Object.entries(routes)) {
+      if (path.includes(pattern)) {
+        const result = typeof handler === 'function' ? handler(path, init) : handler
+        return {
+          ok: result.ok ?? true,
+          status: result.status ?? 200,
+          json: async () => result.body ?? result,
+        }
+      }
+    }
+    throw new Error(`No mock registered for ${path}`)
+  })
+}
+
+const STRATEGIES_RESPONSE = { strategies: ['momentum_long.yaml', 'absorption_fade.yaml'] }
+
+// ─── Tests ────────────────────────────────────────────────────────────────
+
+describe('ControlBar', () => {
+  beforeEach(() => {
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('renders strategy options populated from /strategies fetch', async () => {
+    render(<ControlBar state={null} />)
+    expect(await screen.findByText('momentum_long.yaml')).toBeInTheDocument()
+    expect(screen.getByText('absorption_fade.yaml')).toBeInTheDocument()
+  })
+
+  it('Start enabled and Stop disabled in idle (offline) state', async () => {
+    render(<ControlBar state={null} />)
+    // Wait for strategies to load — first one is auto-selected → Start becomes enabled
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Detener' })).toBeDisabled()
+  })
+
+  it('Start disabled when no strategy available (empty list)', async () => {
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: [] },
+    })
+    render(<ControlBar state={null} />)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+    })
+  })
+
+  it('Start disabled and Stop enabled when running', async () => {
+    render(<ControlBar state={{ status: 'running' }} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Detener' })).not.toBeDisabled()
+  })
+
+  it('clicking Start POSTs to /start with the selected strategy', async () => {
+    const user = userEvent.setup()
+    const startCalls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': (url, init) => {
+        startCalls.push(JSON.parse(init.body))
+        return { status: 'started', pid: 1234, strategy: 'momentum_long.yaml' }
+      },
+    })
+
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    await waitFor(() => {
+      expect(startCalls).toHaveLength(1)
+      expect(startCalls[0].strategy).toBe('momentum_long.yaml')
+    })
+  })
+
+  it('clicking Stop POSTs to /stop and shows "Deteniendo..."', async () => {
+    const user = userEvent.setup()
+    const stopCalls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': (url, init) => {
+        stopCalls.push(init?.method)
+        return { status: 'stop_requested' }
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} />)
+    await screen.findByText('momentum_long.yaml')
+
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    expect(screen.getByText('Deteniendo...')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(stopCalls).toHaveLength(1)
+    })
+  })
+
+  it('shows inline error message when Start returns a non-OK response', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': () => ({
+        ok: false,
+        status: 409,
+        body: { detail: 'Already running' },
+      }),
+    })
+
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    expect(await screen.findByText('Already running')).toBeInTheDocument()
+  })
+})
