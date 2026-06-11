@@ -1,0 +1,339 @@
+"""Worker tests for nautilus_batch_worker (SDD WU 3.6, Phase 2).
+
+Run with:
+    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+        -m pytest backend_nautilus/tests/test_nautilus_batch_worker.py -v
+
+Default system python lacks nautilus_trader and some test fixtures will be
+skipped or collected-only; run under .venv-nautilus for full execution.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+
+# ─── DB helpers ───────────────────────────────────────────────────────────────
+
+_DDL_RUNS = """
+CREATE TABLE IF NOT EXISTS generator_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    mode TEXT NOT NULL DEFAULT 'auto',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    total_generated INTEGER DEFAULT 0,
+    total_tested INTEGER DEFAULT 0,
+    total_passed INTEGER DEFAULT 0,
+    total_failed INTEGER DEFAULT 0,
+    elapsed_seconds REAL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT '',
+    completed_at TEXT,
+    error_message TEXT,
+    updated_at TEXT
+)
+"""
+
+_DDL_STRATEGIES = """
+CREATE TABLE IF NOT EXISTS generator_strategies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    strategy_name TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT '',
+    yaml_content TEXT NOT NULL DEFAULT '',
+    fitness_score REAL,
+    profit_factor REAL,
+    win_rate REAL,
+    max_drawdown_pct REAL,
+    total_trades INTEGER,
+    net_profit REAL,
+    ret_dd_ratio REAL,
+    stagnation_pct REAL,
+    stability REAL,
+    sharpe REAL,
+    avg_duration_minutes REAL,
+    payout_ratio REAL,
+    max_consecutive_losses INTEGER,
+    passes_filters INTEGER NOT NULL DEFAULT 0,
+    filter_failures TEXT,
+    fitness_json TEXT,
+    equity_curve_json TEXT,
+    created_at TEXT NOT NULL DEFAULT '',
+    result_class TEXT DEFAULT 'LEGACY'
+)
+"""
+
+
+def _setup_test_db(db_path: str, run_id: str, strategies: list[dict]) -> None:
+    """Create minimal generator DB with one run row."""
+    config = {
+        "date_from": "2026-03-10",
+        "date_to": "2026-03-10",
+        "initial_capital": 500.0,
+        "leverage": 5,
+        "fees_pct": 0.055,
+        "slippage_pct": 0.01,
+        "generated_strategies": strategies,
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(_DDL_RUNS)
+        conn.execute(_DDL_STRATEGIES)
+        conn.execute(
+            "INSERT INTO generator_runs (run_id, status, config_json, created_at) "
+            "VALUES (?, 'pending', ?, '2026-01-01T00:00:00Z')",
+            (run_id, json.dumps(config)),
+        )
+        conn.commit()
+
+
+def _read_strategies(db_path: str, run_id: str) -> list[dict]:
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            "SELECT * FROM generator_strategies WHERE run_id = ?", (run_id,)
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def _read_run(db_path: str, run_id: str) -> dict | None:
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            "SELECT * FROM generator_runs WHERE run_id = ?", (run_id,)
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+# ─── Mock helpers ─────────────────────────────────────────────────────────────
+
+def _mock_metrics(avg_duration_seconds: float = 600.0) -> dict:
+    """Return a plausible metrics dict from BacktestMetrics.calculate()."""
+    return {
+        "total_pnl": 50.0,
+        "profit_factor": 1.5,
+        "max_drawdown_pct": 5.0,
+        "max_drawdown_abs": 25.0,
+        "total_trades": 40,
+        "win_rate": 60.0,
+        "avg_trade": 1.25,
+        "max_consecutive_losses": 3,
+        "avg_win": 3.0,
+        "avg_loss": -1.5,
+        "sharpe_ratio": 1.2,
+        "sortino_ratio": 1.8,
+        "avg_duration_seconds": avg_duration_seconds,
+        "result_class": "SCREENING",
+        "cache_source": "nautilus_native",
+    }
+
+
+class _MockSim:
+    capital = 550.0
+    equity_curve: list = []
+
+
+class _MockStrategy:
+    _sim = _MockSim()
+
+
+# ─── Phase 2 tests ────────────────────────────────────────────────────────────
+
+
+def test_worker_happy_path(tmp_path):
+    """Happy path: 2 strategies → 2 FitnessResult rows tagged SCREENING, avg_duration_minutes > 0.
+
+    Verifies:
+    - R4: every row has result_class='SCREENING'
+    - R3: metric adapter keeps avg_duration_seconds > 0 → avg_duration_minutes > 0
+    - run is marked completed in DB
+    """
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_happy.db")
+    strategies = [
+        {"name": "strat_alpha", "yaml": "name: strat_alpha\ndirection: LONG\n"},
+        {"name": "strat_beta",  "yaml": "name: strat_beta\ndirection: LONG\n"},
+    ]
+    _setup_test_db(db_path, "run_happy", strategies)
+
+    mock_batch_result = {
+        "strat_alpha": ([], _mock_metrics(avg_duration_seconds=600.0), _MockStrategy()),
+        "strat_beta":  ([], _mock_metrics(avg_duration_seconds=300.0), _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_happy", db_path, str(tmp_path / "cache"))
+
+    rows = _read_strategies(db_path, "run_happy")
+    assert len(rows) == 2, f"Expected 2 strategy rows, got {len(rows)}"
+
+    for row in rows:
+        assert row["result_class"] == "SCREENING", (
+            f"result_class must be 'SCREENING', got {row['result_class']!r} "
+            f"for strategy {row['strategy_name']}"
+        )
+        assert row["avg_duration_minutes"] is not None and row["avg_duration_minutes"] > 0, (
+            f"avg_duration_minutes must be > 0, got {row['avg_duration_minutes']!r} "
+            f"for strategy {row['strategy_name']}"
+        )
+
+    run = _read_run(db_path, "run_happy")
+    assert run is not None
+    assert run["status"] == "completed", f"run status must be 'completed', got {run['status']!r}"
+    assert run["total_tested"] == 2
+
+
+def test_worker_metric_adapter_avg_duration(tmp_path):
+    """Metric adapter: avg_duration (legacy key) is promoted to avg_duration_seconds.
+
+    If batch_evaluate returns 'avg_duration' (no _seconds suffix), the worker must
+    remap it so FitnessEvaluator reads a valid duration instead of defaulting to 0.
+    Verifies the boundary adapter described in ADR-6.
+    """
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_adapter.db")
+    strategies = [{"name": "strat_x", "yaml": "name: strat_x\n"}]
+    _setup_test_db(db_path, "run_adapter", strategies)
+
+    # Metrics use 'avg_duration' (no _seconds) — legacy gap
+    metrics_no_suffix = {k: v for k, v in _mock_metrics(avg_duration_seconds=900.0).items()}
+    metrics_no_suffix.pop("avg_duration_seconds")
+    metrics_no_suffix["avg_duration"] = 900.0  # legacy key
+
+    mock_batch_result = {
+        "strat_x": ([], metrics_no_suffix, _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_adapter", db_path, str(tmp_path / "cache"))
+
+    rows = _read_strategies(db_path, "run_adapter")
+    assert len(rows) == 1
+    assert rows[0]["avg_duration_minutes"] is not None, "avg_duration_minutes must be set"
+    assert rows[0]["avg_duration_minutes"] > 0, (
+        f"avg_duration_minutes must be > 0 after adapter, got {rows[0]['avg_duration_minutes']!r}"
+    )
+
+
+def test_worker_cache_miss_no_fallback(tmp_path):
+    """CacheMissError → run marked failed with 'NAUTILUS_CACHE_MISSING:' prefix.
+
+    Verifies:
+    - R5: no fallback to legacy engine (no FitnessResult rows written)
+    - R4: error is surfaced via DB status and error_message (not swallowed)
+    - Worker exits non-zero (SystemExit(1))
+    """
+    from backend_nautilus.backtest.cache import CacheMissError
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_miss.db")
+    strategies = [{"name": "strat_missing", "yaml": "name: strat_missing\n"}]
+    _setup_test_db(db_path, "run_miss", strategies)
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        side_effect=CacheMissError("2026-03-10 not cached"),
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            _run("run_miss", db_path, str(tmp_path / "cache"))
+
+    assert exc_info.value.code == 1, (
+        f"Worker must exit with code 1 on CacheMissError, got code={exc_info.value.code}"
+    )
+
+    # Run must be marked as failed
+    run = _read_run(db_path, "run_miss")
+    assert run is not None
+    assert run["status"] == "error", f"run status must be 'error', got {run['status']!r}"
+    assert "NAUTILUS_CACHE_MISSING" in (run["error_message"] or ""), (
+        f"error_message must contain 'NAUTILUS_CACHE_MISSING', got {run['error_message']!r}"
+    )
+
+    # No FitnessResult rows written — no fallback to legacy
+    rows = _read_strategies(db_path, "run_miss")
+    assert len(rows) == 0, (
+        f"No strategy rows must be written on CacheMissError (no legacy fallback), "
+        f"got {len(rows)} rows"
+    )
+
+
+def test_worker_cache_stale_no_fallback(tmp_path):
+    """CacheStaleError → same treatment as CacheMissError (NAUTILUS_CACHE_MISSING prefix)."""
+    from backend_nautilus.backtest.cache import CacheStaleError
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_stale.db")
+    strategies = [{"name": "strat_stale", "yaml": "name: strat_stale\n"}]
+    _setup_test_db(db_path, "run_stale", strategies)
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        side_effect=CacheStaleError("code_hash mismatch"),
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            _run("run_stale", db_path, str(tmp_path / "cache"))
+
+    assert exc_info.value.code == 1
+
+    run = _read_run(db_path, "run_stale")
+    assert run["status"] == "error"
+    assert "NAUTILUS_CACHE_MISSING" in (run["error_message"] or "")
+
+    rows = _read_strategies(db_path, "run_stale")
+    assert len(rows) == 0, "CacheStaleError must produce zero strategy rows"
+
+
+def test_worker_screening_tag_inviolable(tmp_path):
+    """result_class='SCREENING' on every row regardless of fitness outcome.
+
+    A strategy that fails filters still gets result_class='SCREENING', not 'LEGACY'.
+    """
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_tag.db")
+    strategies = [{"name": "strat_fail_filters", "yaml": "name: strat_fail_filters\n"}]
+    _setup_test_db(db_path, "run_tag", strategies)
+
+    # Metrics that fail most filters (very low profit, too few trades)
+    bad_metrics = dict(_mock_metrics())
+    bad_metrics.update({
+        "total_pnl": -10.0,
+        "profit_factor": 0.5,
+        "total_trades": 5,   # below min_trades=30
+        "win_rate": 20.0,
+    })
+
+    mock_batch_result = {
+        "strat_fail_filters": ([], bad_metrics, _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_tag", db_path, str(tmp_path / "cache"))
+
+    rows = _read_strategies(db_path, "run_tag")
+    assert len(rows) == 1
+    assert rows[0]["result_class"] == "SCREENING", (
+        "result_class must be SCREENING even when strategy fails filters"
+    )
+    assert rows[0]["passes_filters"] == 0, "Strategy with bad metrics should fail filters"

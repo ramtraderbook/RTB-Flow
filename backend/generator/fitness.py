@@ -88,6 +88,8 @@ class FitnessResult:
     equity_curve: list = field(default_factory=list)  # [{timestamp, equity, ...}]
     exit_reasons_summary: dict = field(default_factory=dict)  # {reason: {count, win_rate, total_pnl}}
     trades: list = field(default_factory=list)  # lista de SimulatedTrade.to_dict() para persistencia
+    # ── Engine tag ────────────────────────────────────────────────────────────
+    result_class: str = "LEGACY"  # "LEGACY" | "SCREENING"; SCREENING = Nautilus-native cache eval
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a dict con floats redondeados a 4 decimales."""
