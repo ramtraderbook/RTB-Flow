@@ -655,6 +655,9 @@ async def start_run(body: RunBody) -> dict:
             "leverage": body.leverage,
             "slippage_pct": body.slippage_pct,
             "taker_fee": body.taker_fee,
+            # Nautilus worker reads fees_pct as PERCENT (0.055 = 0.00055 fraction);
+            # stage taker_fee * 100 so non-default fees reach the worker.
+            "fees_pct": body.taker_fee * 100,
             "maker_fee": body.maker_fee,
             "combinator": _dc.asdict(config.combinator),
             "generated_strategies": [
@@ -826,6 +829,9 @@ async def run_manual(body: RunManualBody) -> dict:
         "leverage": body.leverage,
         "slippage_pct": body.slippage_pct,
         "taker_fee": body.taker_fee,
+        # Nautilus worker reads fees_pct as PERCENT (0.055 = 0.00055 fraction);
+        # stage taker_fee * 100 so non-default fees reach the worker.
+        "fees_pct": body.taker_fee * 100,
         "maker_fee": body.maker_fee,
         "combinator": _dc.asdict(config.combinator),
     }

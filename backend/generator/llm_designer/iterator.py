@@ -903,12 +903,13 @@ class StrategyIterator:
 
             db_path = self._storage._db._path
 
-            # Abrir log para el micro-run
+            # Abrir log compartido por run (append) — un único archivo por run en
+            # vez de uno por iteración, así no se acumulan N archivos por corrida.
             logs_dir = os.path.join(os.getcwd(), "logs")
             os.makedirs(logs_dir, exist_ok=True)
-            log_path = os.path.join(logs_dir, f"nautilus_llm_{micro_id}.log")
+            log_path = os.path.join(logs_dir, f"nautilus_llm_{run_id}.log")
             try:
-                _log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
+                _log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
             except OSError:
                 _log_fh = None
 
@@ -961,33 +962,18 @@ class StrategyIterator:
                 # Leer error_message desde DB antes de que el finally elimine el micro-run
                 error_msg = f"Nautilus worker exit {ret_code}"
                 try:
-                    conn = self._storage._db._conn
-                    if conn is not None:
-                        async with conn.execute(
-                            "SELECT error_message FROM generator_runs WHERE run_id = ?",
-                            (micro_id,),
-                        ) as cur:
-                            _row = await cur.fetchone()
-                            if _row and _row[0]:
-                                error_msg = str(_row[0])
+                    _db_err = await self._storage.get_run_error_message(micro_id)
+                    if _db_err:
+                        error_msg = _db_err
                 except Exception:
                     pass
                 return {}, [], error_msg, None
 
-            # Leer fila de estrategia
+            # Leer fila de estrategia (vía accesor público de storage)
             fitness_row: dict | None = None
             equity_curve: list = []
             try:
-                conn = self._storage._db._conn
-                if conn is not None:
-                    async with conn.execute(
-                        "SELECT * FROM generator_strategies WHERE run_id = ? LIMIT 1",
-                        (micro_id,),
-                    ) as cur:
-                        _cols = [d[0] for d in cur.description] if cur.description else []
-                        _r = await cur.fetchone()
-                        if _r is not None:
-                            fitness_row = dict(zip(_cols, _r))
+                fitness_row = await self._storage.get_first_strategy_row(micro_id)
             except Exception as exc:
                 logger.warning(
                     "[StrategyIterator] No se pudo leer fitness_row micro_id=%s: %s",

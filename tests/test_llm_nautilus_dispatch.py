@@ -83,9 +83,11 @@ def _make_mock_storage():
     storage = MagicMock()
     storage.save_manual_run_config = AsyncMock(return_value=None)
     storage.delete_run = AsyncMock(return_value=True)
+    # Accesores públicos que usa el iterator (W1: ya no toca _db._conn directo).
+    storage.get_run_error_message = AsyncMock(return_value=None)
+    storage.get_first_strategy_row = AsyncMock(return_value=None)
     storage._db = MagicMock()
     storage._db._path = "rtbflow_test.db"
-    storage._db._conn = None
     return storage
 
 
@@ -155,24 +157,15 @@ async def test_use_nautilus_true_spawns_worker_per_iteration(tmp_path):
     mock_proc.pid = 12345
     mock_proc.wait.return_value = 0
 
-    # Simular fila de resultado en DB
-    fake_conn = MagicMock()
-    fake_cursor = MagicMock()
-    fake_cursor.description = [
-        ("run_id",), ("strategy_name",), ("net_profit",), ("total_trades",),
-        ("profit_factor",), ("win_rate",), ("max_drawdown_pct",),
-        ("sharpe",), ("avg_duration_minutes",), ("max_consecutive_losses",),
-        ("fitness_score",), ("passes_filters",), ("filter_failures",),
-        ("equity_curve_json",),
-    ]
-    fake_cursor.__aenter__ = AsyncMock(return_value=fake_cursor)
-    fake_cursor.__aexit__ = AsyncMock(return_value=None)
-    fake_cursor.fetchone = AsyncMock(return_value=(
-        "run__iter1", "strat_test", 10.0, 5, 1.5, 60.0, 5.0,
-        1.2, 10.0, 2, 0.85, 1, "[]", "[]",
-    ))
-    fake_conn.execute = MagicMock(return_value=fake_cursor)
-    iterator._storage._db._conn = fake_conn
+    # Simular fila de resultado vía el accesor público de storage (W1).
+    iterator._storage.get_first_strategy_row = AsyncMock(return_value={
+        "run_id": "run__iter1", "strategy_name": "strat_test",
+        "net_profit": 10.0, "total_trades": 5, "profit_factor": 1.5,
+        "win_rate": 60.0, "max_drawdown_pct": 5.0, "sharpe": 1.2,
+        "avg_duration_minutes": 10.0, "max_consecutive_losses": 2,
+        "fitness_score": 0.85, "passes_filters": 1,
+        "filter_failures": "[]", "equity_curve_json": "[]",
+    })
 
     with patch("backend.config.NAUTILUS_VENV_PATH", fake_python), \
          patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
