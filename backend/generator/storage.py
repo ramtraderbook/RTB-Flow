@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -264,6 +264,9 @@ class GeneratorStorage:
             current_version = 9
         if current_version < 10:
             await self._migrate_to_v10(conn)
+            current_version = 10
+        if current_version < 11:
+            await self._migrate_to_v11(conn)
 
         await conn.commit()
         logger.info(
@@ -403,6 +406,22 @@ class GeneratorStorage:
         for idx in CREATE_GENERATOR_TRADES_INDEXES:
             await conn.execute(idx)
         await conn.execute("PRAGMA user_version = 10;")
+
+    async def _migrate_to_v11(self, conn: Any) -> None:
+        """Migración v10->v11: columna result_class en generator_strategies.
+
+        Identifica el origen del resultado: 'LEGACY' (motor original) o
+        'SCREENING' (Nautilus-native cache evaluator).  Columna aditiva y
+        retro-compatible — filas existentes reciben DEFAULT 'LEGACY'.
+        """
+        logger.info("GeneratorStorage: aplicando migracion v10->v11")
+        strat_cols = await self._get_table_columns(conn, "generator_strategies")
+        if "result_class" not in strat_cols:
+            await conn.execute(
+                "ALTER TABLE generator_strategies "
+                "ADD COLUMN result_class TEXT DEFAULT 'LEGACY';"
+            )
+        await conn.execute("PRAGMA user_version = 11;")
 
     async def save_rejected_strategy(
         self,
@@ -636,8 +655,8 @@ class GeneratorStorage:
                         total_trades, net_profit, ret_dd_ratio, stagnation_pct,
                         stability, sharpe, avg_duration_minutes, payout_ratio,
                         max_consecutive_losses, passes_filters, filter_failures,
-                        fitness_json, equity_curve_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        fitness_json, equity_curve_json, created_at, result_class
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         result.run_id,
@@ -662,6 +681,7 @@ class GeneratorStorage:
                         json.dumps(fitness_d, default=str),
                         equity_json,
                         now_iso,
+                        getattr(r, "result_class", "LEGACY"),
                     ),
                 )
                 strategy_id = strat_cursor.lastrowid or 0

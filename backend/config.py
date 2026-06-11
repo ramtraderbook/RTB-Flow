@@ -1,5 +1,7 @@
 """Configuración global del backend RTB-Flow v1.0."""
 
+import os
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend.runtime_limits import (
@@ -178,6 +180,13 @@ LTHT_THRESHOLD_MINUTES: int = 10         # minutos para clasificar como LTHT
 SPOOFING_QTY_MIN_BTC: float = 2.0        # BTC mínimo para spoofing
 DEPTH_INDICATOR_THROTTLE_S: float = 0.5  # segundos entre actualizaciones de indicadores
 INDICATOR_SCHEDULER_INTERVAL_S: float = 2.0
+
+# ── Nautilus integration ──────────────────────────────────────────────────────
+# Path to the .venv-nautilus Python interpreter used to spawn the Nautilus
+# batch worker subprocess.  Resolved from the NAUTILUS_VENV_PATH environment
+# variable; falls back to an empty string (caller must validate before use).
+# Set in .env:  NAUTILUS_VENV_PATH=C:/path/to/.venv-nautilus/Scripts/python.exe
+NAUTILUS_VENV_PATH: str = os.environ.get("NAUTILUS_VENV_PATH", "")
 
 # Instancia global de settings (se carga al importar)
 settings = Settings()
