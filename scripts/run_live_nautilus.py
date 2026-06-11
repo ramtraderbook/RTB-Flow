@@ -724,14 +724,17 @@ class _HeartbeatThread(threading.Thread):
 # ── Stop-file watcher thread ───────────────────────────────────────────────────
 
 class _StopFileWatcherThread(threading.Thread):
-    """Daemon thread that polls the stop-file and triggers graceful shutdown via node.stop().
+    """Daemon thread that polls the stop-file and triggers graceful shutdown.
 
-    Shutdown determination: node.run() BLOCKS the main thread (line ~1143). Setting
-    _shutdown_requested alone does NOT return node.run() — there is no internal poll
-    loop checking that event. node.stop() IS the documented Nautilus programmatic stop
-    and DOES unblock node.run(). Therefore the watcher calls node.stop() directly.
-    Fallback: if node.stop() raises, we fire os.kill(os.getpid(), signal.SIGINT) to
-    invoke the existing SIGINT handler and let Nautilus handle the interrupt natively.
+    Shutdown determination: node.run() BLOCKS the main thread via
+    loop.run_until_complete(run_async()). Setting _shutdown_requested alone does NOT
+    return node.run() — there is no internal poll loop checking that event. The way
+    to stop is node.stop(), BUT node.stop() internally calls loop.create_task(), which
+    is not thread-safe from this daemon thread. So the watcher schedules node.stop()
+    on the loop's own thread via loop.call_soon_threadsafe(node.stop); that runs
+    create_task where the loop lives and wakes run_until_complete() so node.run()
+    unblocks on the main thread. Fallback: if scheduling raises (e.g. loop closed), we
+    fire os.kill(os.getpid(), signal.SIGINT) to invoke the existing SIGINT handler.
 
     Lifecycle:
       - Started BEFORE node.run() (in main) so it can catch a stop-file written
@@ -763,10 +766,17 @@ class _StopFileWatcherThread(threading.Thread):
                 )
                 self._shutdown_event.set()
                 try:
-                    self._node.stop()
+                    # node.stop() internally calls loop.create_task(), which is NOT
+                    # thread-safe to invoke from this daemon thread. Schedule it on the
+                    # event loop's own thread via call_soon_threadsafe: create_task then
+                    # runs where the loop lives, AND this wakes loop.run_until_complete()
+                    # so node.run() unblocks on the main thread and the graceful
+                    # shutdown (node.stop -> _save_state -> recorder.flush -> dispose)
+                    # proceeds.
+                    self._node.kernel.loop.call_soon_threadsafe(self._node.stop)
                 except Exception as exc:
                     self._log.warning(
-                        "node.stop() raised in stop-file watcher: %s — "
+                        "Scheduling node.stop() failed in stop-file watcher: %s — "
                         "falling back to SIGINT to unblock node.run()",
                         exc,
                     )

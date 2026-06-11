@@ -9,6 +9,8 @@ Scenario → task mapping:
   test_start_400_when_venv_missing      → 4.5  (Spec: Venv not configured)
   test_stop_writes_stop_file            → 4.6  (Spec: Stop requested while running)
   test_start_removes_stale_stop_file    → 4.7  (Spec: Stale stop-file cleaned on start)
+  test_start_422_rejects_bad_strategy   → S-001 (hardening: reject path/odd strategy names)
+  test_stop_when_not_running            → S-002 (Spec: Stop while not running — idempotent)
 
 All tests mock subprocess.Popen so no .venv-nautilus is required.
 """
@@ -84,6 +86,12 @@ def _make_mock_proc(pid: int = 12345) -> MagicMock:
     return proc
 
 
+def _closed_task(coro):
+    """Close the watcher coroutine (avoids 'never awaited' warning) + return a stub task."""
+    coro.close()
+    return MagicMock()
+
+
 @pytest.fixture
 def fake_venv(tmp_path):
     """Create a fake venv python file and patch _get_paper_venv_python to return its path."""
@@ -142,7 +150,7 @@ def test_start_spawns_correct_cmd(client, fake_venv):
     mock_proc = _make_mock_proc(pid=99001)
 
     with patch("subprocess.Popen", return_value=mock_proc) as mock_popen, \
-         patch("asyncio.create_task"):
+         patch("asyncio.create_task", side_effect=_closed_task):
         resp = client.post(
             "/api/nautilus/live/start",
             json={"strategy": "momentum_long", "capital": 500.0, "leverage": 5},
@@ -172,7 +180,7 @@ def test_start_no_testnet_args(client, fake_venv):
     mock_proc = _make_mock_proc(pid=99002)
 
     with patch("subprocess.Popen", return_value=mock_proc) as mock_popen, \
-         patch("asyncio.create_task"):
+         patch("asyncio.create_task", side_effect=_closed_task):
         resp = client.post(
             "/api/nautilus/live/start",
             json={"strategy": "any_strategy"},
@@ -263,7 +271,7 @@ def test_start_removes_stale_stop_file_before_popen(client, fake_venv):
         return prebuilt_proc
 
     with patch("subprocess.Popen", side_effect=capturing_popen), \
-         patch("asyncio.create_task"):
+         patch("asyncio.create_task", side_effect=_closed_task):
         resp = client.post(
             "/api/nautilus/live/start",
             json={"strategy": "momentum_long"},
@@ -273,4 +281,30 @@ def test_start_removes_stale_stop_file_before_popen(client, fake_venv):
     assert len(stop_file_existed_at_popen) == 1, "Popen must have been called exactly once"
     assert stop_file_existed_at_popen[0] is False, (
         "Stop-file must be DELETED before Popen is called (stale-file safety)"
+    )
+
+
+# ── S-001: POST /start rejects path-traversal / malformed strategy names ─────
+
+@pytest.mark.parametrize("bad", ["../../etc/passwd", "foo/bar", "has space", "", "a\\b"])
+def test_start_422_rejects_bad_strategy(client, fake_venv, bad):
+    """Hardening: a strategy name with path separators/spaces/empty is rejected (422), no spawn."""
+    with patch("subprocess.Popen") as mock_popen:
+        resp = client.post("/api/nautilus/live/start", json={"strategy": bad})
+
+    assert resp.status_code == 422, f"Expected 422 for strategy={bad!r}, got {resp.status_code}"
+    assert not mock_popen.called, "Popen must NOT be called for a rejected strategy name"
+
+
+# ── S-002: POST /stop is idempotent when no session is running ───────────────
+
+def test_stop_when_not_running(client):
+    """Scenario: Stop while not running — idempotent, no stop-file written, no error."""
+    # No session in module state (reset by fixture).
+    resp = client.post("/api/nautilus/live/stop")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "not_running"
+    assert not live_routes_mod._STOP_FILE.exists(), (
+        "No stop-file should be written when there is no running session"
     )

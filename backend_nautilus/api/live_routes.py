@@ -33,13 +33,18 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+# Bare strategy name: letters, digits, underscore, dot, dash. No path separators,
+# spaces, or other chars — blocks path traversal and arg-shape surprises.
+_STRATEGY_NAME_RE = re.compile(r"^[\w.-]+$")
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +80,17 @@ class StartPaperBody(BaseModel):
     strategy: str
     capital: Optional[float] = None
     leverage: Optional[int] = None
+
+    @field_validator("strategy")
+    @classmethod
+    def _validate_strategy(cls, v: str) -> str:
+        """Reject empty or non-bare-name strategy values (path traversal / odd args)."""
+        if not v or not _STRATEGY_NAME_RE.match(v):
+            raise ValueError(
+                "strategy must be a bare YAML name "
+                "([A-Za-z0-9_.-], no path separators or spaces)"
+            )
+        return v
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -226,19 +242,12 @@ async def start_paper_session(body: StartPaperBody) -> dict:
     """
     global _paper_process, _paper_pid, _paper_strategy, _paper_started_ts
 
-    # 1. Delete stale stop-file BEFORE any other checks so a leftover file from
-    #    a previous session does not immediately shut down the new session.
-    try:
-        if _STOP_FILE.exists():
-            _STOP_FILE.unlink()
-            logger.info("Deleted stale stop-file before starting new paper session.")
-    except Exception as exc:
-        logger.warning("Could not remove stale stop-file: %s", exc)
-
-    # 2. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
+    # 1. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
     venv_python = _get_paper_venv_python()
 
-    # 3. Single-session guard (HTTP 409 if already live)
+    # 2. Single-session guard (HTTP 409 if already live).
+    #    MUST run BEFORE deleting the stop-file: deleting it earlier would race a
+    #    just-issued /stop and silently keep the running session alive.
     if _session_is_live():
         raise HTTPException(
             status_code=409,
@@ -247,6 +256,15 @@ async def start_paper_session(body: StartPaperBody) -> dict:
                 "Stop it first via POST /api/nautilus/live/stop."
             ),
         )
+
+    # 3. Delete stale stop-file (only now that we KNOW no session is live) so a
+    #    leftover file from a crashed session does not shut down the new one.
+    try:
+        if _STOP_FILE.exists():
+            _STOP_FILE.unlink()
+            logger.info("Deleted stale stop-file before starting new paper session.")
+    except Exception as exc:
+        logger.warning("Could not remove stale stop-file: %s", exc)
 
     # 4. Build subprocess args
     # SAFETY BOUNDARY: --testnet and --testnet-exec are NEVER appended here.
