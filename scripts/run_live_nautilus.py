@@ -50,6 +50,9 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
 
+# Stop-file path: written by POST /api/nautilus/live/stop; polled by _StopFileWatcherThread.
+_STOP_FILE = os.path.join(PROJECT_ROOT, "logs", "live_paper_stop.request")
+
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
         sys.path.remove(_p)
@@ -573,6 +576,7 @@ class _PublisherThread(threading.Thread):
             "last_signal": last_signal,
             "heartbeat_ts": now_ms,
             "uptime_s": uptime_s,
+            "pid": os.getpid(),  # for orphan detection after backend restart
         }
 
     def run(self) -> None:
@@ -596,6 +600,7 @@ class _PublisherThread(threading.Thread):
                 "strategy": self._args.strategy,
                 "heartbeat_ts": int(time.time() * 1000),
                 "uptime_s": int(time.time() - self._start_ts),
+                "pid": os.getpid(),  # for orphan detection after backend restart
             })
             with open(self._SNAPSHOT_FILE_TMP, "w", encoding="utf-8") as f:
                 f.write(offline)
@@ -714,6 +719,84 @@ class _HeartbeatThread(threading.Thread):
 
     def stop(self) -> None:
         self._stop_event.set()
+
+
+# ── Stop-file watcher thread ───────────────────────────────────────────────────
+
+class _StopFileWatcherThread(threading.Thread):
+    """Daemon thread that polls the stop-file and triggers graceful shutdown.
+
+    Shutdown determination: node.run() BLOCKS the main thread via
+    loop.run_until_complete(run_async()). Setting _shutdown_requested alone does NOT
+    return node.run() — there is no internal poll loop checking that event. The way
+    to stop is node.stop(), BUT node.stop() internally calls loop.create_task(), which
+    is not thread-safe from this daemon thread. So the watcher schedules node.stop()
+    on the loop's own thread via loop.call_soon_threadsafe(node.stop); that runs
+    create_task where the loop lives and wakes run_until_complete() so node.run()
+    unblocks on the main thread. Fallback: if scheduling raises (e.g. loop closed), we
+    fire os.kill(os.getpid(), signal.SIGINT) to invoke the existing SIGINT handler.
+
+    Lifecycle:
+      - Started BEFORE node.run() (in main) so it can catch a stop-file written
+        during session initialization.
+      - Stopped in the finally block BEFORE heartbeat/oi_poller/publisher stop so it
+        cannot double-trigger node.stop() after we already stopped.
+      - One-shot: breaks out of the poll loop after triggering shutdown once.
+    """
+
+    def __init__(
+        self,
+        node: Any,
+        stop_file: str,
+        shutdown_event: threading.Event,
+    ) -> None:
+        super().__init__(daemon=True, name="StopFileWatcher")
+        self._node = node
+        self._stop_file = stop_file
+        self._shutdown_event = shutdown_event
+        self._watcher_stop = threading.Event()
+        self._log = logging.getLogger("live.stop_watcher")
+        # Set once this watcher has triggered node.stop() (so the main finally
+        # block does NOT call node.stop() a second time → avoids double on_stop()).
+        self.fired = threading.Event()
+
+    def run(self) -> None:
+        self._log.debug("Stop-file watcher started — polling %s every 1s", self._stop_file)
+        while not self._watcher_stop.wait(1.0):
+            if os.path.exists(self._stop_file):
+                self._log.info(
+                    "Stop-file detected — requesting graceful shutdown via node.stop()..."
+                )
+                self._shutdown_event.set()
+                try:
+                    # node.stop() internally calls loop.create_task(), which is NOT
+                    # thread-safe to invoke from this daemon thread. Schedule it on the
+                    # event loop's own thread via call_soon_threadsafe: create_task then
+                    # runs where the loop lives, AND this wakes loop.run_until_complete()
+                    # so node.run() unblocks on the main thread and the graceful
+                    # shutdown (node.stop -> _save_state -> recorder.flush -> dispose)
+                    # proceeds.
+                    self._node.kernel.loop.call_soon_threadsafe(self._node.stop)
+                except Exception as exc:
+                    self._log.warning(
+                        "Scheduling node.stop() failed in stop-file watcher: %s — "
+                        "falling back to SIGINT to unblock node.run()",
+                        exc,
+                    )
+                    try:
+                        import signal as _signal
+                        os.kill(os.getpid(), _signal.SIGINT)
+                    except Exception as sig_exc:
+                        self._log.error("SIGINT fallback also failed: %s", sig_exc)
+                # Mark that THIS watcher triggered the stop, so the main finally
+                # block skips its own node.stop() call (no double on_stop()).
+                self.fired.set()
+                # One-shot: stop polling after triggering shutdown
+                break
+
+    def stop(self) -> None:
+        """Signal the watcher to exit its poll loop without triggering shutdown."""
+        self._watcher_stop.set()
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -1131,6 +1214,24 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
+    # ── Boot: delete any pre-existing stop-file ────────────────────────────────
+    # Only a file written AFTER this process starts is a valid stop signal.
+    # Stale files from a previous session (e.g., crash without cleanup) are deleted
+    # here so the new session does not shut down immediately.
+    if os.path.exists(_STOP_FILE):
+        try:
+            os.remove(_STOP_FILE)
+            log.info("Deleted pre-existing stop-file at boot: %s", _STOP_FILE)
+        except Exception as _exc:
+            log.warning("Could not delete pre-existing stop-file at boot: %s", _exc)
+
+    # ── Stop-file watcher ──────────────────────────────────────────────────────
+    # Started BEFORE node.run() so it can detect a stop-file written by
+    # POST /api/nautilus/live/stop during or after session initialization.
+    # node.stop() is called by the watcher on detection — it unblocks node.run().
+    stop_watcher = _StopFileWatcherThread(node, _STOP_FILE, _shutdown_requested)
+    stop_watcher.start()
+
     # ── Run ────────────────────────────────────────────────────────────────────
     log.info(
         "TradingNode starting — strategy=%s env=%s capital=%.2f leverage=%dx",
@@ -1147,6 +1248,16 @@ def main() -> None:
         log.error("TradingNode runtime error: %s", exc, exc_info=True)
     finally:
         # ── Graceful shutdown ──────────────────────────────────────────────────
+        # Stop the watcher FIRST so it cannot fire node.stop() after we already stop.
+        stop_watcher.stop()
+        # Remove stop-file if still present (graceful exit — task 3.4 / spec lifecycle).
+        try:
+            if os.path.exists(_STOP_FILE):
+                os.remove(_STOP_FILE)
+                log.info("Stop-file removed on graceful exit.")
+        except Exception as _exc:
+            log.warning("Could not remove stop-file on exit: %s", _exc)
+
         if heartbeat is not None:
             heartbeat.stop()
         if oi_poller is not None:
@@ -1159,10 +1270,17 @@ def main() -> None:
         # AFTER node.stop() so the post-close equity and flat position are captured.
         # Stale-while-open=HOLD still holds: only this graceful shutdown path triggers
         # on_stop(); no freshness-degradation or disconnect path force-closes positions.
-        try:
-            node.stop()
-        except Exception:
-            pass
+        #
+        # If the stop-file watcher already triggered node.stop() (it scheduled it on
+        # the loop thread, which is what unblocked node.run()), do NOT call it again —
+        # a second node.stop() would re-run kernel.stop_async() → on_stop() twice.
+        if not stop_watcher.fired.is_set():
+            try:
+                node.stop()
+            except Exception:
+                pass
+        else:
+            log.info("node.stop() already triggered by stop-file watcher; skipping duplicate.")
 
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
