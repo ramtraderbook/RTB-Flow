@@ -38,6 +38,13 @@ for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
 sys.path.insert(0, NAUTILUS_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
 
+# Windows consoles default to cp1252 and crash on the Unicode glyphs this script
+# prints (→, ✓, etc.). Force UTF-8 so the operator can build the cache on Windows.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
