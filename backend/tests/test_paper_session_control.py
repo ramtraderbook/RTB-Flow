@@ -1,0 +1,276 @@
+"""Tests for paper session control endpoints — PR1, Phases 1-4.
+
+Scenario → task mapping:
+  test_strategies_sorted_by_mtime_desc  → 4.1  (Spec: Strategies present)
+  test_strategies_empty_dir             → 4.2  (Spec: No strategies found)
+  test_start_spawns_correct_cmd         → 4.3  (Spec: Successful start)
+  test_start_no_testnet_args            → 4.3  (Spec: Testnet exclusion — hard boundary)
+  test_start_409_when_already_live      → 4.4  (Spec: Duplicate start)
+  test_start_400_when_venv_missing      → 4.5  (Spec: Venv not configured)
+  test_stop_writes_stop_file            → 4.6  (Spec: Stop requested while running)
+  test_start_removes_stale_stop_file    → 4.7  (Spec: Stale stop-file cleaned on start)
+
+All tests mock subprocess.Popen so no .venv-nautilus is required.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from unittest.mock import MagicMock, patch, patch as _patch
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+import backend_nautilus.api.live_routes as live_routes_mod
+from backend_nautilus.api.live_routes import router
+
+
+# ── App fixture ───────────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def app():
+    """Minimal FastAPI app with the live_routes router for testing."""
+    _app = FastAPI()
+    _app.include_router(router)
+    return _app
+
+
+@pytest.fixture(scope="module")
+def client(app):
+    """Synchronous TestClient wrapping the minimal app."""
+    return TestClient(app, raise_server_exceptions=True)
+
+
+# ── State reset ───────────────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def reset_module_state():
+    """Reset module-level session state and stop-file before/after each test."""
+    # Before
+    live_routes_mod._paper_process = None
+    live_routes_mod._paper_pid = None
+    live_routes_mod._paper_strategy = None
+    live_routes_mod._paper_started_ts = None
+    _remove_stop_file()
+    yield
+    # After
+    live_routes_mod._paper_process = None
+    live_routes_mod._paper_pid = None
+    live_routes_mod._paper_strategy = None
+    live_routes_mod._paper_started_ts = None
+    _remove_stop_file()
+
+
+def _remove_stop_file() -> None:
+    """Remove the stop-file if it exists (test isolation helper)."""
+    try:
+        if live_routes_mod._STOP_FILE.exists():
+            live_routes_mod._STOP_FILE.unlink()
+    except Exception:
+        pass
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _make_mock_proc(pid: int = 12345) -> MagicMock:
+    """Return a mock Popen that appears alive (poll returns None)."""
+    proc = MagicMock(spec=subprocess.Popen)
+    proc.pid = pid
+    proc.poll.return_value = None  # still running
+    proc.wait.return_value = 0
+    return proc
+
+
+@pytest.fixture
+def fake_venv(tmp_path):
+    """Create a fake venv python file and patch _get_paper_venv_python to return its path."""
+    fake_python = tmp_path / "python.exe"
+    fake_python.write_text("fake")
+    with patch.object(live_routes_mod, "_get_paper_venv_python", return_value=str(fake_python)):
+        yield str(fake_python)
+
+
+@pytest.fixture
+def strategies_dir(tmp_path):
+    """Redirect _STRATEGIES_DIR to a temp dir for the duration of the test."""
+    strats = tmp_path / "strategies"
+    strats.mkdir()
+    original = live_routes_mod._STRATEGIES_DIR
+    live_routes_mod._STRATEGIES_DIR = strats
+    yield strats
+    live_routes_mod._STRATEGIES_DIR = original
+
+
+# ── 4.1: GET /strategies returns sorted base-names ───────────────────────────
+
+def test_strategies_sorted_by_mtime_desc(client, strategies_dir):
+    """Scenario: Strategies present — newest-first sort by mtime."""
+    f1 = strategies_dir / "alpha_strategy.yaml"
+    f1.write_text("name: alpha")
+    time.sleep(0.05)  # ensure different mtime on Windows (1ms resolution)
+    f2 = strategies_dir / "beta_strategy.yaml"
+    f2.write_text("name: beta")
+
+    resp = client.get("/api/nautilus/live/strategies")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "strategies" in data
+    assert len(data["strategies"]) == 2
+    # beta created last → mtime newer → should be first
+    assert data["strategies"][0] == "beta_strategy.yaml"
+    assert data["strategies"][1] == "alpha_strategy.yaml"
+
+
+# ── 4.2: GET /strategies returns [] when directory empty ─────────────────────
+
+def test_strategies_empty_dir(client, strategies_dir):
+    """Scenario: No strategies found — empty list returned with HTTP 200."""
+    resp = client.get("/api/nautilus/live/strategies")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"strategies": []}
+
+
+# ── 4.3 (part A): POST /start spawns with correct venv python and strategy ───
+
+def test_start_spawns_correct_cmd(client, fake_venv):
+    """Scenario: Successful start — subprocess spawned with .venv-nautilus python + --strategy."""
+    mock_proc = _make_mock_proc(pid=99001)
+
+    with patch("subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("asyncio.create_task"):
+        resp = client.post(
+            "/api/nautilus/live/start",
+            json={"strategy": "momentum_long", "capital": 500.0, "leverage": 5},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "started"
+    assert data["pid"] == 99001
+    assert data["strategy"] == "momentum_long"
+
+    assert mock_popen.called
+    cmd = mock_popen.call_args[0][0]
+    assert cmd[0] == fake_venv, "Must use the configured .venv-nautilus python"
+    assert "--strategy" in cmd
+    assert "momentum_long" in cmd
+    assert "--capital" in cmd
+    assert "500.0" in cmd
+    assert "--leverage" in cmd
+    assert "5" in cmd
+
+
+# ── 4.3 (part B): testnet exclusion — hard safety boundary ───────────────────
+
+def test_start_no_testnet_args(client, fake_venv):
+    """Scenario: Testnet exclusion (hard boundary) — --testnet-exec and --testnet absent."""
+    mock_proc = _make_mock_proc(pid=99002)
+
+    with patch("subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("asyncio.create_task"):
+        resp = client.post(
+            "/api/nautilus/live/start",
+            json={"strategy": "any_strategy"},
+        )
+
+    assert resp.status_code == 200
+    assert mock_popen.called
+
+    cmd = mock_popen.call_args[0][0]
+    assert "--testnet-exec" not in cmd, (
+        "SAFETY VIOLATION: --testnet-exec found in paper session args"
+    )
+    assert "--testnet" not in cmd, (
+        "SAFETY VIOLATION: --testnet found in paper session args"
+    )
+
+
+# ── 4.4: POST /start returns 409 on second start ─────────────────────────────
+
+def test_start_409_when_already_live(client, fake_venv):
+    """Scenario: Duplicate start — 409 when a paper session is already running."""
+    # Simulate a running session via module state
+    live_routes_mod._paper_process = _make_mock_proc(pid=99003)
+    live_routes_mod._paper_strategy = "some_strategy"
+    live_routes_mod._paper_started_ts = time.time()
+
+    with patch("subprocess.Popen") as mock_popen:
+        resp = client.post(
+            "/api/nautilus/live/start",
+            json={"strategy": "momentum_long"},
+        )
+
+    assert resp.status_code == 409
+    assert not mock_popen.called, "Popen must NOT be called when 409 guard fires"
+
+
+# ── 4.5: POST /start returns 400 when NAUTILUS_VENV_PATH unset ───────────────
+
+def test_start_400_when_venv_missing(client):
+    """Scenario: Venv not configured — HTTP 400 raised before any subprocess is spawned."""
+    # Patch _get_paper_venv_python to raise 400 (simulates missing/invalid NAUTILUS_VENV_PATH)
+    with patch.object(
+        live_routes_mod,
+        "_get_paper_venv_python",
+        side_effect=HTTPException(status_code=400, detail="NAUTILUS_VENV_PATH not configured"),
+    ), patch("subprocess.Popen") as mock_popen:
+        resp = client.post(
+            "/api/nautilus/live/start",
+            json={"strategy": "momentum_long"},
+        )
+
+    assert resp.status_code == 400
+    assert not mock_popen.called, "Popen must NOT be called when venv is missing"
+
+
+# ── 4.6: POST /stop writes stop-file ─────────────────────────────────────────
+
+def test_stop_writes_stop_file(client):
+    """Scenario: Stop requested while running — stop-file is written, response ok."""
+    live_routes_mod._paper_process = _make_mock_proc(pid=99004)
+    live_routes_mod._paper_strategy = "some_strategy"
+    live_routes_mod._paper_started_ts = time.time()
+
+    resp = client.post("/api/nautilus/live/stop")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "stop_requested"
+    assert live_routes_mod._STOP_FILE.exists(), "Stop-file must have been written"
+
+
+# ── 4.7: POST /start removes stale stop-file BEFORE Popen ────────────────────
+
+def test_start_removes_stale_stop_file_before_popen(client, fake_venv):
+    """Scenario: Stale stop-file cleaned on start — deleted BEFORE subprocess.Popen call."""
+    # Create a stale stop-file from a previous (crashed) session
+    live_routes_mod._STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    live_routes_mod._STOP_FILE.write_text("stale")
+    assert live_routes_mod._STOP_FILE.exists(), "Precondition: stale stop-file must exist"
+
+    stop_file_existed_at_popen: list[bool] = []
+    # Pre-create the mock proc OUTSIDE the patch context so that MagicMock(spec=subprocess.Popen)
+    # does not try to spec against the already-patched (Mock) object.
+    prebuilt_proc = _make_mock_proc(pid=99005)
+
+    def capturing_popen(cmd, **kwargs):
+        # Record whether the stop-file existed at the moment Popen is called
+        stop_file_existed_at_popen.append(live_routes_mod._STOP_FILE.exists())
+        return prebuilt_proc
+
+    with patch("subprocess.Popen", side_effect=capturing_popen), \
+         patch("asyncio.create_task"):
+        resp = client.post(
+            "/api/nautilus/live/start",
+            json={"strategy": "momentum_long"},
+        )
+
+    assert resp.status_code == 200
+    assert len(stop_file_existed_at_popen) == 1, "Popen must have been called exactly once"
+    assert stop_file_existed_at_popen[0] is False, (
+        "Stop-file must be DELETED before Popen is called (stale-file safety)"
+    )

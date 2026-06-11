@@ -10,6 +10,20 @@ Routes:
       file mtime changes. Handles WebSocketDisconnect and asyncio.CancelledError
       cleanly to avoid zombie coroutines.
 
+- GET  /api/nautilus/live/strategies
+      Lists available strategy YAML base-names from backend/signals/strategies/,
+      sorted by modification time descending (newest first). No subprocess spawned.
+
+- POST /api/nautilus/live/start
+      Spawn a paper-only .venv-nautilus subprocess for the given strategy.
+      Body: {strategy: str, capital?: float, leverage?: int}
+      Safety boundary: args built here NEVER contain --testnet or --testnet-exec.
+
+- POST /api/nautilus/live/stop
+      Write the stop-file (logs/live_paper_stop.request). The runner's
+      _StopFileWatcherThread detects it and triggers node.stop() for graceful
+      shutdown (node.stop -> _save_state -> recorder.flush -> dispose).
+
 Path resolution uses Path(__file__).parent to anchor to the project root
 regardless of cwd at uvicorn launch — same pattern as backtest_routes.py.
 """
@@ -19,9 +33,13 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
+import time
 from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +49,32 @@ router = APIRouter()
 
 _PROJECT_ROOT = Path(__file__).parent.parent.parent  # RTB-Flow-v1.0/
 _SNAPSHOT_FILE = _PROJECT_ROOT / "logs" / "live_state_snapshot.json"
+_STOP_FILE = _PROJECT_ROOT / "logs" / "live_paper_stop.request"
+_SESSION_LOG = _PROJECT_ROOT / "logs" / "live_paper_session.log"
+_STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
 _POLL_INTERVAL_S = 0.5
+_HEARTBEAT_STALE_S = 6.0  # seconds; publisher writes every 0.5s, so 6s detects dead orphan
 
 _OFFLINE_RESPONSE = {"status": "offline"}
+
+# ── Module-level session state (single-session guard) ─────────────────────────
+# These are set by /start and cleared by the watcher task when the process exits.
+# After a backend restart, these are None — orphan detection falls back to snapshot.
+
+_paper_process: Optional[subprocess.Popen] = None
+_paper_pid: Optional[int] = None
+_paper_strategy: Optional[str] = None
+_paper_started_ts: Optional[float] = None
+
+
+# ── Pydantic models ────────────────────────────────────────────────────────────
+
+class StartPaperBody(BaseModel):
+    """Request body for POST /api/nautilus/live/start."""
+
+    strategy: str
+    capital: Optional[float] = None
+    leverage: Optional[int] = None
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -58,12 +99,232 @@ def _snapshot_mtime() -> float:
         return 0.0
 
 
-# ── REST endpoint ──────────────────────────────────────────────────────────────
+def _get_paper_venv_python() -> str:
+    """Resolve the .venv-nautilus Python executable from NAUTILUS_VENV_PATH.
+
+    Raises HTTPException(400) if not configured or the executable does not exist
+    on disk. NEVER falls back to sys.executable — venv isolation is mandatory.
+    """
+    import backend.config as _cfg  # lazy import to avoid circular at module load
+    venv_path: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
+    if not venv_path:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured. "
+                "Set NAUTILUS_VENV_PATH in .env pointing to the .venv-nautilus python executable."
+            ),
+        )
+    if not os.path.isfile(venv_path):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Nautilus engine unavailable: NAUTILUS_VENV_PATH executable not found: {venv_path}"
+            ),
+        )
+    return venv_path
+
+
+def _session_is_live() -> bool:
+    """Return True if a paper session appears to be running.
+
+    Checks two sources in order:
+    1. Module-level Popen (in-process, cleared on exit by the watcher task).
+    2. Snapshot file: status==running with a recent heartbeat (orphan-on-restart
+       detection after backend restart when _paper_process is None).
+    """
+    global _paper_process
+
+    # In-process check: owned Popen still alive
+    if _paper_process is not None:
+        if _paper_process.poll() is None:
+            return True
+        # Process exited but watcher hasn't cleared yet — clear stale reference
+        _paper_process = None
+
+    # Snapshot check: orphan session running after backend restart
+    try:
+        snapshot = _read_snapshot()
+        if snapshot.get("status") == "running":
+            heartbeat_ts = snapshot.get("heartbeat_ts")
+            if heartbeat_ts is not None:
+                age_s = time.time() - (float(heartbeat_ts) / 1000.0)
+                if age_s < _HEARTBEAT_STALE_S:
+                    return True
+    except Exception:
+        pass
+
+    return False
+
+
+async def _watch_paper_process(proc: subprocess.Popen) -> None:
+    """Await subprocess exit and clear module-level session state.
+
+    Launched as an asyncio task by /start. Blocks on proc.wait() in a thread
+    pool so the event loop is not blocked. After exit, clears all session state
+    and removes any leftover stop-file (idempotent).
+    """
+    global _paper_process, _paper_pid, _paper_strategy, _paper_started_ts
+    try:
+        await asyncio.to_thread(proc.wait)
+    except Exception as exc:
+        logger.debug("Paper process watcher error: %s", exc)
+    finally:
+        _paper_process = None
+        _paper_pid = None
+        _paper_strategy = None
+        _paper_started_ts = None
+        try:
+            if _STOP_FILE.exists():
+                _STOP_FILE.unlink()
+        except Exception:
+            pass
+        logger.info("Paper session ended — module state cleared.")
+
+
+# ── REST endpoints ─────────────────────────────────────────────────────────────
 
 @router.get("/api/nautilus/live/state")
 async def get_live_state() -> dict:
     """Return the latest live engine snapshot, or {"status": "offline"}."""
     return _read_snapshot()
+
+
+@router.get("/api/nautilus/live/strategies")
+async def list_strategies() -> dict:
+    """List available strategy YAML base-names sorted by mtime descending (newest first).
+
+    Does not spawn a subprocess or import nautilus code.
+    Returns: {"strategies": ["newest.yaml", "older.yaml", ...]}
+    """
+    try:
+        yaml_files = list(_STRATEGIES_DIR.glob("*.yaml"))
+        yaml_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return {"strategies": [p.name for p in yaml_files]}
+    except Exception as exc:
+        logger.warning("Could not list strategies: %s", exc)
+        return {"strategies": []}
+
+
+@router.post("/api/nautilus/live/start")
+async def start_paper_session(body: StartPaperBody) -> dict:
+    """Spawn a paper-only .venv-nautilus subprocess for the given strategy.
+
+    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet or
+    --testnet-exec. This is the ONLY place args are constructed for the runner.
+    No branch in this function may add testnet flags.
+
+    Sequence:
+      1. Delete stale stop-file (prevents immediate shutdown of new session).
+      2. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
+      3. Single-session guard (HTTP 409 if already live).
+      4. Build args (paper-only, no testnet flags).
+      5. Popen with dedicated log file.
+      6. Store session state; launch watcher task.
+
+    Returns: {status: "started", pid: int, strategy: str}
+    """
+    global _paper_process, _paper_pid, _paper_strategy, _paper_started_ts
+
+    # 1. Delete stale stop-file BEFORE any other checks so a leftover file from
+    #    a previous session does not immediately shut down the new session.
+    try:
+        if _STOP_FILE.exists():
+            _STOP_FILE.unlink()
+            logger.info("Deleted stale stop-file before starting new paper session.")
+    except Exception as exc:
+        logger.warning("Could not remove stale stop-file: %s", exc)
+
+    # 2. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
+    venv_python = _get_paper_venv_python()
+
+    # 3. Single-session guard (HTTP 409 if already live)
+    if _session_is_live():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A paper session is already running. "
+                "Stop it first via POST /api/nautilus/live/stop."
+            ),
+        )
+
+    # 4. Build subprocess args
+    # SAFETY BOUNDARY: --testnet and --testnet-exec are NEVER appended here.
+    # This is the one and only place the runner command is constructed.
+    cmd = [
+        venv_python,
+        str(_PROJECT_ROOT / "scripts" / "run_live_nautilus.py"),
+        "--strategy", body.strategy,
+    ]
+    if body.capital is not None:
+        cmd += ["--capital", str(body.capital)]
+    if body.leverage is not None:
+        cmd += ["--leverage", str(body.leverage)]
+
+    # 5. Open dedicated session log and spawn
+    _SESSION_LOG.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fh = open(str(_SESSION_LOG), "w", encoding="utf-8", buffering=1)
+    except OSError:
+        fh = None
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_PROJECT_ROOT),
+            stdout=fh if fh is not None else subprocess.DEVNULL,
+            stderr=fh if fh is not None else subprocess.DEVNULL,
+        )
+        if fh is not None:
+            fh.close()
+    except Exception as exc:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        logger.error("Failed to spawn paper session: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to spawn paper session: {exc}")
+
+    # 6. Store session state and launch background watcher task
+    _paper_process = proc
+    _paper_pid = proc.pid
+    _paper_strategy = body.strategy
+    _paper_started_ts = time.time()
+
+    asyncio.create_task(_watch_paper_process(proc))
+
+    logger.info(
+        "Paper session started: strategy=%s pid=%d capital=%s leverage=%s",
+        body.strategy, proc.pid, body.capital, body.leverage,
+    )
+
+    return {"status": "started", "pid": proc.pid, "strategy": body.strategy}
+
+
+@router.post("/api/nautilus/live/stop")
+async def stop_paper_session() -> dict:
+    """Write the stop-file to request graceful shutdown of the running paper session.
+
+    The runner's _StopFileWatcherThread detects the file within ~1s and calls
+    node.stop(), which unblocks node.run() and triggers the existing finally
+    sequence (node.stop -> _save_state -> recorder.flush -> dispose).
+
+    Idempotent: returns {status: "not_running"} with HTTP 200 if no session is active.
+    Does NOT hard-kill the process — graceful shutdown is always used.
+    """
+    if not _session_is_live():
+        return {"status": "not_running"}
+
+    try:
+        _STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _STOP_FILE.write_text("stop", encoding="utf-8")
+        logger.info("Stop-file written — paper session graceful shutdown requested.")
+    except Exception as exc:
+        logger.error("Could not write stop-file: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Could not write stop-file: {exc}")
+
+    return {"status": "stop_requested"}
 
 
 # ── WebSocket endpoint ─────────────────────────────────────────────────────────
