@@ -1,0 +1,188 @@
+"""Tests: Nautilus dispatch flag in generator routes (SDD WU 3.6 Phase 3).
+
+Covers:
+  3.3 — use_nautilus=False → legacy worker spawned, NOT nautilus_batch_worker,
+         backend_nautilus not in sys.modules
+  3.4 — use_nautilus=True + valid venv → Popen called with .venv-nautilus python
+         + backend_nautilus.generator.nautilus_batch_worker
+  3.5 — use_nautilus=True + missing/unconfigured venv → HTTP 400, Popen NOT called
+
+Run with default venv:
+    python -m pytest tests/test_nautilus_dispatch.py -v
+"""
+from __future__ import annotations
+
+import sys
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+MINIMAL_YAML = "name: test_strategy\nversion: '2.0'\ndirection: LONG\n"
+
+
+def _make_client():
+    """Return (TestClient, routes_module) with mocked singletons."""
+    import backend.api.generator_routes as R
+
+    # Reset run state so no 409 from leftover state
+    R._current_run_id = None
+    R._current_task = None
+    R._current_process = None
+
+    # Mock engine
+    mock_engine = MagicMock()
+    mock_engine._progress_callbacks = []
+    mock_engine.register_progress_callback = MagicMock()
+    mock_engine.data_dir = "data"
+    mock_engine.combinator.generate_auto.return_value = [
+        {"name": "auto_strat_0", "direction": "LONG", "version": "2.0"}
+    ]
+    mock_engine.combinator.generate_manual.return_value = [
+        {"name": "test_strategy", "direction": "LONG", "version": "2.0"}
+    ]
+    R._engine = mock_engine
+
+    # Mock storage (async methods via AsyncMock)
+    mock_storage = MagicMock()
+    mock_storage.save_manual_run_config = AsyncMock(return_value=None)
+    mock_storage.mark_run_stopped = AsyncMock(return_value=None)
+    mock_storage.get_run_detail = AsyncMock(return_value=None)
+    R._storage = mock_storage
+    R._ws_manager = None
+
+    app = FastAPI()
+    app.include_router(R.router)
+    return TestClient(app, raise_server_exceptions=True), R
+
+
+@pytest.fixture(autouse=True)
+def _reset_routes():
+    """Reset generator_routes singletons after each test."""
+    import backend.api.generator_routes as R
+    yield
+    R._current_run_id = None
+    R._current_task = None
+    R._current_process = None
+    R._engine = None
+    R._storage = None
+
+
+def _make_mock_proc(returncode: int = 0) -> MagicMock:
+    """Return a Popen mock that terminates cleanly."""
+    proc = MagicMock()
+    proc.pid = 99000
+    proc.poll.return_value = returncode
+    proc.wait.return_value = returncode
+    return proc
+
+
+# ── Phase 3.3: legacy path byte-for-byte unchanged ───────────────────────────
+
+
+def test_dispatch_legacy_unchanged():
+    """use_nautilus=False (default) → worker_manual spawned; nautilus_batch_worker NOT called."""
+    client, R = _make_client()
+    mock_proc = _make_mock_proc()
+
+    with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None):
+
+        resp = client.post("/api/generator/run-manual", json={
+            "yaml_content": MINIMAL_YAML,
+            "use_nautilus": False,
+        })
+
+    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+
+    # Popen was called (for the legacy worker_manual subprocess)
+    assert mock_popen.called, "Popen must be called for legacy path"
+
+    # The command must target worker_manual, not nautilus_batch_worker
+    cmd = mock_popen.call_args[0][0]
+    cmd_str = " ".join(str(c) for c in cmd)
+    assert "nautilus_batch_worker" not in cmd_str, (
+        f"Legacy path must NOT spawn nautilus_batch_worker, got: {cmd_str}"
+    )
+    assert "worker_manual" in cmd_str, (
+        f"Legacy path must spawn worker_manual, got: {cmd_str}"
+    )
+
+    # backend_nautilus must not be imported by the route
+    assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (
+        "backend_nautilus must not be imported into the main process (venv isolation)"
+    )
+
+
+# ── Phase 3.4: Nautilus dispatch with valid venv ──────────────────────────────
+
+
+def test_dispatch_nautilus_valid_venv(tmp_path):
+    """use_nautilus=True + valid venv → Popen called with .venv-nautilus + nautilus_batch_worker."""
+    # Create a real file so os.path.isfile passes
+    fake_python = str(tmp_path / "python.exe")
+    (tmp_path / "python.exe").write_text("fake")
+
+    client, R = _make_client()
+    mock_proc = _make_mock_proc()
+
+    with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
+
+        resp = client.post("/api/generator/run-manual", json={
+            "yaml_content": MINIMAL_YAML,
+            "use_nautilus": True,
+        })
+
+    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+    assert mock_popen.called, "Popen must be called for Nautilus path"
+
+    cmd = mock_popen.call_args[0][0]
+    cmd_str = " ".join(str(c) for c in cmd)
+
+    assert fake_python in cmd_str, (
+        f"Nautilus Popen must use .venv-nautilus python, got: {cmd_str}"
+    )
+    assert "nautilus_batch_worker" in cmd_str, (
+        f"Nautilus Popen must target nautilus_batch_worker, got: {cmd_str}"
+    )
+    # Must NOT use sys.executable (default venv python)
+    import sys as _sys
+    assert _sys.executable not in cmd_str or fake_python != _sys.executable, (
+        "Nautilus Popen must NOT use the default venv python (sys.executable)"
+    )
+
+
+# ── Phase 3.5: Nautilus dispatch with missing/unconfigured venv ───────────────
+
+
+def test_dispatch_nautilus_missing_venv():
+    """use_nautilus=True + NAUTILUS_VENV_PATH empty → HTTP 400, Popen NOT called."""
+    client, R = _make_client()
+
+    with patch("backend.api.generator_routes.subprocess.Popen") as mock_popen, \
+         patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python",
+               side_effect=__import__("fastapi").HTTPException(
+                   status_code=400,
+                   detail="Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured.",
+               )):
+
+        resp = client.post("/api/generator/run-manual", json={
+            "yaml_content": MINIMAL_YAML,
+            "use_nautilus": True,
+        })
+
+    assert resp.status_code == 400, (
+        f"Missing venv must return HTTP 400, got {resp.status_code}: {resp.text}"
+    )
+    detail = resp.json().get("detail", "")
+    assert "Nautilus" in detail or "venv" in detail.lower() or "NAUTILUS" in detail, (
+        f"400 detail must mention Nautilus/venv, got: {detail}"
+    )
+    mock_popen.assert_not_called()

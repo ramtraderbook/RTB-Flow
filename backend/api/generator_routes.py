@@ -112,6 +112,7 @@ class RunBody(BaseModel):
     max_stagnation_pct: float = 30.0
     seed: int | None = None
     shuffle: bool = True
+    use_nautilus: bool = False
 
 
 class RunManualBody(BaseModel):
@@ -124,6 +125,7 @@ class RunManualBody(BaseModel):
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
+    use_nautilus: bool = False
 
 
 class ValidateYamlBody(BaseModel):
@@ -371,6 +373,67 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     return yaml_dict
 
 
+def _get_nautilus_venv_python() -> str:
+    """Resolve the .venv-nautilus Python executable from NAUTILUS_VENV_PATH.
+
+    Raises HTTPException(400) with a clear message if not configured or the
+    executable does not exist on disk.  NEVER falls back to sys.executable —
+    venv isolation from backend_nautilus is mandatory.
+    """
+    import backend.config as _cfg  # lazy import to avoid circular at module load
+    venv_path: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
+    if not venv_path:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured. "
+                "Set NAUTILUS_VENV_PATH in .env pointing to the .venv-nautilus python executable."
+            ),
+        )
+    if not os.path.isfile(venv_path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nautilus engine unavailable: NAUTILUS_VENV_PATH executable not found: {venv_path}",
+        )
+    return venv_path
+
+
+def _launch_nautilus_worker(
+    venv_python: str, run_id: str, db_path: str
+) -> tuple[subprocess.Popen, str]:
+    """Spawn nautilus_batch_worker subprocess, return (proc, log_path).
+
+    Raises HTTPException(500) if Popen fails.
+    """
+    cmd = [
+        venv_python, "-m", "backend_nautilus.generator.nautilus_batch_worker",
+        run_id, "--db-path", db_path,
+    ]
+    logs_dir = os.path.join(os.getcwd(), "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    log_path = os.path.join(logs_dir, f"nautilus_worker_{run_id}.log")
+    try:
+        fh = open(log_path, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        fh = None
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=os.getcwd(),
+            stdout=fh if fh is not None else subprocess.DEVNULL,
+            stderr=fh if fh is not None else subprocess.DEVNULL,
+        )
+        if fh is not None:
+            fh.close()
+    except Exception as exc:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail=f"Error launching Nautilus worker: {exc}")
+    return proc, log_path
+
+
 @router.post("/validate-yaml")
 async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
     """Valida un YAML manual con las mismas reglas que /run-manual."""
@@ -550,6 +613,15 @@ async def start_run(body: RunBody) -> dict:
     engine = _get_engine()
     config = _body_to_generator_config(body)
 
+    if body.use_nautilus:
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                "Nautilus screening for auto mode is not yet supported. "
+                "Submit a single strategy YAML via POST /run-manual with use_nautilus=true."
+            ),
+        )
+
     if config.mode == "manual":
         _validate_manual_yaml_or_raise(config.manual_yaml or "")
 
@@ -644,6 +716,10 @@ async def run_manual(body: RunManualBody) -> dict:
     config = _manual_body_to_generator_config(body)
     _validate_manual_yaml_or_raise(body.yaml_content)
 
+    # Validate Nautilus venv BEFORE any DB write — raises HTTP 400 if missing
+    if body.use_nautilus:
+        venv_python = _get_nautilus_venv_python()
+
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
     import dataclasses as _dc
@@ -659,6 +735,15 @@ async def run_manual(body: RunManualBody) -> dict:
         "maker_fee": body.maker_fee,
         "combinator": _dc.asdict(config.combinator),
     }
+    # Stage generated_strategies for Nautilus worker (single YAML from manual input)
+    if body.use_nautilus:
+        try:
+            _yd = yaml.safe_load(body.yaml_content) or {}
+        except Exception:
+            _yd = {}
+        config_dict["generated_strategies"] = [
+            {"name": str(_yd.get("name") or run_id), "yaml": body.yaml_content}
+        ]
     config_json = json.dumps(config_dict, default=str)
 
     # Persistir run pending en DB ANTES de spawnear el worker
@@ -681,6 +766,64 @@ async def run_manual(body: RunManualBody) -> dict:
     db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
     data_dir = getattr(engine, "data_dir", "data")
 
+    # ── Nautilus dispatch — early return (legacy path below is untouched) ─────
+    if body.use_nautilus:
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+        _current_run_id = run_id
+        _current_process = n_proc
+
+        async def _watch_nautilus_subprocess() -> None:
+            global _current_run_id, _current_task, _current_process
+            try:
+                ret = await asyncio.to_thread(n_proc.wait)
+                logger.info("Nautilus worker %s exited returncode=%s", run_id, ret)
+                if _ws_manager and _storage is not None:
+                    try:
+                        if ret != 0:
+                            try:
+                                await _storage.mark_run_stopped(run_id)
+                            except Exception:
+                                pass
+                        run_detail = await _storage.get_run_detail(run_id)
+                        if run_detail:
+                            _ws_manager.send_generator_progress({
+                                "run_id": run_id,
+                                "status": run_detail.get("status", "stopped"),
+                                "run_type": "manual",
+                                "total_strategies": run_detail.get("total_generated", 0),
+                                "tested": run_detail.get("total_tested", 0),
+                                "passed": run_detail.get("total_passed", 0),
+                                "failed": run_detail.get("total_failed", 0),
+                                "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
+                                "estimated_remaining_seconds": 0,
+                                "current_strategy": "",
+                            })
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.error("Error in Nautilus worker watcher run=%s: %s", run_id, exc)
+            finally:
+                if _current_run_id == run_id:
+                    _current_run_id = None
+                    _current_task = None
+                    _current_process = None
+
+        _current_task = asyncio.create_task(
+            _watch_nautilus_subprocess(),
+            name=f"watch-nautilus-{run_id}",
+        )
+        logger.info(
+            "Nautilus worker %s launched PID=%s — logs: %s",
+            run_id, n_proc.pid, n_log_path,
+        )
+        return {
+            "run_id": run_id,
+            "status": "started",
+            "mode": "nautilus_manual",
+            "subprocess_pid": n_proc.pid,
+        }
+
+    # ── Legacy worker subprocess (use_nautilus=False — byte-for-byte unchanged) ─
     cmd = [
         sys.executable, "-m", "backend.generator.worker_manual",
         run_id,
