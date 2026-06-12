@@ -367,13 +367,12 @@ export default function NautilusPanel() {
   const [leverage, setLeverage] = useState('5')
   const [slippagePct, setSlippagePct] = useState('0.01')
   const [feesPct, setFeesPct] = useState('0.055')
-  const [executionMode, setExecutionMode] = useState('compat_fixed_slippage')
+  const [executionMode, setExecutionMode] = useState('nautilus_trade_fill')
   const [plannerMode, setPlannerMode] = useState('warn')
   const [maxTicks, setMaxTicks] = useState('')
   const DEFAULT_NAUTILUS_CACHE_DIR = 'data/nautilus_indicator_cache/btcusdt_precise'
   const [cacheMode, setCacheMode] = useState('none')
   const [cacheDir, setCacheDir] = useState(DEFAULT_NAUTILUS_CACHE_DIR)
-  const [allowNativeExperimental, setAllowNativeExperimental] = useState(false)
 
   // ── Run state ──────────────────────────────────────────────────────────────
   const [runId, setRunId] = useState(null)
@@ -530,7 +529,6 @@ export default function NautilusPanel() {
       planner_mode: plannerMode,
       max_ticks: maxTicks ? parseInt(maxTicks, 10) : null,
       cache_mode: cacheMode,
-      allow_native_experimental: allowNativeExperimental,
     }
 
     if (cacheMode === 'nautilus_native' && cacheDir.trim()) {
@@ -840,10 +838,9 @@ export default function NautilusPanel() {
                 <div style={S.label}>Execution Mode</div>
                 <select style={S.select} value={executionMode} onChange={(e) => {
                   setExecutionMode(e.target.value)
-                  if (e.target.value === 'compat_fixed_slippage') setAllowNativeExperimental(false)
                 }} disabled={isRunning}>
-                  <option value="compat_fixed_slippage">compat_fixed_slippage</option>
-                  <option value="nautilus_trade_fill">nautilus_trade_fill</option>
+                  <option value="nautilus_trade_fill">nautilus_trade_fill (default)</option>
+                  <option value="compat_fixed_slippage">compat_fixed_slippage (fallback)</option>
                   <option value="nautilus_l2_fill">nautilus_l2_fill</option>
                 </select>
               </div>
@@ -899,22 +896,9 @@ export default function NautilusPanel() {
                 ⚠ Nautilus-native cache requires execution_mode = compat_fixed_slippage
               </div>
             )}
-            <label style={{ color: '#9ca3af', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={allowNativeExperimental}
-                onChange={(e) => setAllowNativeExperimental(e.target.checked)}
-                disabled={isRunning || executionMode === 'compat_fixed_slippage'}
-              />
-              allow native experimental
-            </label>
-            {executionMode !== 'compat_fixed_slippage' && (
-              <div style={S.banner('danger')}>
-                ⚠ Experimental — native execution is not parity-approved for edge validation.
-              </div>
-            )}
-            <div style={S.banner('warn')}>
-              ⚠ 3-day parity gate is manual/CI. See docs/NAUTILUS_BACKTESTER_USAGE.md.
+            <div style={S.banner('info')}>
+              ℹ Gate status determines result_class. Parity gates are now automated CI (B1).
+              See docs/NAUTILUS_BACKTESTER_USAGE.md.
             </div>
           </details>
 
@@ -992,7 +976,7 @@ export default function NautilusPanel() {
             <>
               <div style={S.section}>METRICS</div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                <span style={S.tag(resultExecutionMode === 'compat_fixed_slippage' ? 'ok' : 'danger')}>
+                <span style={S.tag(resultExecutionMode === 'nautilus_trade_fill' ? 'ok' : resultExecutionMode === 'compat_fixed_slippage' ? 'info' : 'danger')}>
                   {resultExecutionMode}
                 </span>
                 {resultClass && (
@@ -1033,11 +1017,6 @@ export default function NautilusPanel() {
               {gateStatus === 'untested' && (
                 <div style={S.banner('warn')}>
                   ⚠ Fidelity gates untested for this result.
-                </div>
-              )}
-              {resultExecutionMode !== 'compat_fixed_slippage' && (
-                <div style={S.banner('danger')}>
-                  ⚠ Experimental — native execution not parity-approved. Results may differ from backtesting.
                 </div>
               )}
               {actorWarning && <div style={S.banner('warn')}>⚠ {actorWarning}</div>}

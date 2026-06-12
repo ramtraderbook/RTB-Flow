@@ -34,7 +34,6 @@ def test_native_event_ledger_output_is_self_consistent():
             "--planner-mode", "warn",
             "--max-ticks", str(MAX_TICKS),
             "--execution-mode", "nautilus_trade_fill",
-            "--allow-native-experimental",
             "--fees-pct", "0.055",
             "--data-dir", str(DATA_DIR),
             "--output", tmpdir,

@@ -74,9 +74,7 @@ _PROGRESS_SCAN_BYTES = 256 * 1024
 _YAML_INLINE_FILENAME = "_strategy_inline.yaml"
 
 _EXECUTION_MODES = {"compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"}
-_NATIVE_EXECUTION_MODES = {"nautilus_trade_fill", "nautilus_l2_fill"}
 _PLANNER_MODES = {"strict", "warn", "compat"}
-_NATIVE_PARITY_STATUS = "experimental_not_parity_approved"
 
 
 def _resolve_nautilus_python() -> str:
@@ -103,11 +101,10 @@ class _BacktestRun:
         leverage: int,
         slippage_pct: float,
         fees_pct: float,
-        execution_mode: str = "compat_fixed_slippage",
+        execution_mode: str = "nautilus_trade_fill",
         planner_mode: str = "warn",
         max_ticks: Optional[int] = None,
         use_indicator_cache: bool = False,
-        allow_native_experimental: bool = False,
         yaml_inline: bool = False,
         cache_mode: str = "none",
         cache_dir: Optional[str] = None,
@@ -124,7 +121,6 @@ class _BacktestRun:
         self.planner_mode = planner_mode
         self.max_ticks = max_ticks
         self.use_indicator_cache = use_indicator_cache
-        self.allow_native_experimental = allow_native_experimental
         self.yaml_inline = yaml_inline  # True when launched from paste mode
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir
@@ -157,7 +153,6 @@ class _BacktestRun:
             "planner_mode": self.planner_mode,
             "max_ticks": self.max_ticks,
             "use_indicator_cache": self.use_indicator_cache,
-            "allow_native_experimental": self.allow_native_experimental,
             "cache_mode": self.cache_mode,
             "cache_dir": self.cache_dir,
             "status": self.status,
@@ -170,20 +165,7 @@ class _BacktestRun:
             "out_dir": str(self.out_dir) if self.out_dir else None,
             "yaml_inline": self.yaml_inline,
         }
-        if self.execution_mode in _NATIVE_EXECUTION_MODES:
-            out["native_experimental"] = True
-            out["native_parity_approved"] = False
-            out["native_parity_status"] = _NATIVE_PARITY_STATUS
         return out
-
-
-def _set_native_parity_headers(response: Response, execution_mode: str) -> None:
-    """Expose native-mode parity status explicitly for API consumers."""
-    if execution_mode not in _NATIVE_EXECUTION_MODES:
-        return
-    response.headers["X-Native-Experimental"] = "true"
-    response.headers["X-Native-Parity-Approved"] = "false"
-    response.headers["X-Native-Parity-Status"] = _NATIVE_PARITY_STATUS
 
 
 _RUNS: dict[str, _BacktestRun] = {}
@@ -490,13 +472,12 @@ class RunBody(BaseModel):
     leverage: int = 5
     slippage_pct: float = 0.01
     fees_pct: float = 0.055
-    execution_mode: str = "compat_fixed_slippage"
+    execution_mode: str = "nautilus_trade_fill"
     planner_mode: str = "warn"
     max_ticks: Optional[int] = None
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
     use_indicator_cache: bool = False  # DEPRECATED: use cache_mode='legacy' instead
-    allow_native_experimental: bool = False
 
 
 @router.post("/run")
@@ -620,7 +601,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         planner_mode=body.planner_mode,
         max_ticks=body.max_ticks,
         use_indicator_cache=body.use_indicator_cache,
-        allow_native_experimental=body.allow_native_experimental,
         yaml_inline=yaml_inline,
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
@@ -671,10 +651,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     elif resolved_cache_mode == "legacy":
         cmd.append("--use-indicator-cache")
     # none: no cache flags
-    if body.allow_native_experimental:
-        cmd.append("--allow-native-experimental")
-    if body.execution_mode == "nautilus_trade_fill":
-        cmd.append("--force-native")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
@@ -749,7 +725,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     if cache_warnings:
         status_dict["warnings"] = cache_warnings
         response.headers["Deprecation"] = "true"
-    _set_native_parity_headers(response, body.execution_mode)
     return status_dict
 
 
@@ -768,7 +743,6 @@ async def get_run_status(run_id: str, response: Response) -> dict:
         run.progress_pct, run.status_message = _parse_progress_from_log(run.log_path, total)
 
     out = run.to_status_dict()
-    _set_native_parity_headers(response, run.execution_mode)
 
     # Attach log tail
     if run.log_path and run.log_path.exists():
@@ -815,8 +789,6 @@ async def get_run_result(run_id: str, response: Response) -> dict:
     if cache_source in (None, "", "none"):
         cache_source = None
 
-    _set_native_parity_headers(response, execution_mode)
-
     out = {
         "run_id": run_id,
         "strategy": run.strategy,
@@ -834,10 +806,6 @@ async def get_run_result(run_id: str, response: Response) -> dict:
         "cache_stats": cache_stats,
         **result,
     }
-    if execution_mode in _NATIVE_EXECUTION_MODES:
-        out["native_experimental"] = metrics.get("native_experimental", True)
-        out["native_parity_approved"] = False
-        out["native_parity_status"] = metrics.get("native_parity_status", _NATIVE_PARITY_STATUS)
     return out
 
 

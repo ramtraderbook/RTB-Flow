@@ -60,9 +60,8 @@ Check data availability:
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
 | `--progress` | Off | Compact progress without debug logging |
 | `--info` | Off | Show available data and exit |
-| `--execution-mode` | `compat_fixed_slippage` | Choices: `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill` (L2 remains unsupported) |
-| `--allow-native-experimental` | Off | Deprecated compatibility flag; native mode uses explicit warnings |
-| `--force-native` | Off | Suppresses native-mode warning banner for CI/automation |
+| `--execution-mode` | `nautilus_trade_fill` | Choices: `nautilus_trade_fill` (default, canonical), `compat_fixed_slippage` (fallback/baseline), `nautilus_l2_fill` (unsupported) |
+| `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--max-ticks` | `0` | Bounds ticks per day for smoke runs; no timing promise |
 | `--planner-mode` | `warn` | Choices: `strict`, `warn`, `compat` |
@@ -121,7 +120,7 @@ Every `metrics.json` produced by a Nautilus backtest run carries metadata that c
 
 | Class | Meaning | When |
 |---|---|---|
-| `VALIDATED` | Edge-confidence grade. Fresh replay through Nautilus event ledger. | `nautilus_trade_fill` + gates passed, or `compat_fixed_slippage` fresh baseline |
+| `VALIDATED` | Edge-confidence grade. Fresh replay through Nautilus event ledger, gates passed. | `nautilus_trade_fill` (default) + gates passed, or `compat_fixed_slippage` (explicit fallback) |
 | `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof. | Any cache path used (`nautilus_native` or `legacy_indicator_bridge`) |
 | `EXPERIMENTAL` | Native execution without gate confirmation. | `nautilus_trade_fill` with gates untested |
 | `BLOCKED` | Result prevented by gate failure or unsupported mode. | Gates `failed` or `nautilus_l2_fill` attempted |

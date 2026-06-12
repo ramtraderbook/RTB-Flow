@@ -14,8 +14,8 @@ La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilu
 | Indicadores 3.0/3.1 como Actors | Portados, con tests de paridad por familias | Media-alta |
 | Módulo 3.3 técnico | Integrado vía `TechnicalIndicatorsActor` | Alta para sanity, falta uso amplio en YAMLs |
 | YAMLSignalStrategy | Evalúa señales dentro de Nautilus | Media |
-| Fills/PnL — `compat_fixed_slippage` | Usa `TradeSimulator` (regression bridge) | Alta — determinístico, parity-tested |
-| Fills/PnL — `nautilus_trade_fill` (NATIVE) | Usa `SimulatedExchange` + Nautilus event ledger | Media — functional, smoke-tested; not yet default |
+| Fills/PnL — `nautilus_trade_fill` (NATIVE) | Usa `SimulatedExchange` + Nautilus event ledger | Alta — canonical default; experimental metadata removed; parity CI gate active |
+| Fills/PnL — `compat_fixed_slippage` | Usa `TradeSimulator` (fallback/baseline) | Alta — determinístico, parity-tested |
 | Actor minimal VAH | Optimización específica | Experimental, no default confiable |
 | Full actor plan VAH | Canónico por ahora | Más lento y produce resultados distintos al minimal |
 | Long backtests | Mejoraron en modo minimal, pero full plan sigue lento | Insuficiente para hunt masivo |
@@ -76,8 +76,8 @@ Modos implementados:
 
 | Modo | Uso | Estado |
 |---|---|---|
-| `compat_fixed_slippage` | Comparar contra resultados actuales con `TradeSimulator`. Default. | **DONE** |
-| `nautilus_trade_fill` | Órdenes Nautilus + `SimulatedExchange` events. Primer modo real. | **DONE** — `--force-native` |
+| `compat_fixed_slippage` | Comparar contra resultados actuales con `TradeSimulator`. Fallback/baseline. | **DONE** |
+| `nautilus_trade_fill` | Órdenes Nautilus + `SimulatedExchange` events. Default mode — canonical. | **DONE (B1 promoted)** |
 | `nautilus_l2_fill` | Órdenes Nautilus + L2/depth cuando haya cobertura. | **PENDING** (Phase 5) |
 
 ### 4. Gates de fidelity ✅
@@ -152,6 +152,25 @@ En esta sesión se detectaron procesos activos permanentes del proyecto:
 No se deben matar sin aprobación explícita.
 
 También se lanzaron 3 scouts `pi -p` para investigación. Tras escribir sus reportes quedaron colgados sin modificar archivos; por aprobación del usuario se mataron sus procesos (`41792`, `11588`, `22608` y shells asociados `16664`, `44920`, `43356`).
+
+## B1 Promotion Complete (2026-06-11)
+
+`nautilus_trade_fill` is now the canonical default execution mode. Key changes:
+- `BacktestConfig.execution_mode` default → `nautilus_trade_fill`
+- `--allow-native-experimental` flag removed from CLI
+- `allow_native_experimental` field removed from API `RunBody`
+- `native_experimental`, `native_warning`, `native_parity_status` fields removed from metrics
+- `compat_fixed_slippage` remains as explicit fallback/baseline
+- Experimental headers (`X-Native-Experimental`, `X-Native-Parity-...`) removed from API
+- NautilusPanel defaults to `nautilus_trade_fill` with green OK badge
+- Automated parity CI gate test created: `test_parity_ci_gate.py`
+
+## Next Actions (B2-B4)
+
+- **B2: `nautilus-automated-parity-gates`** — 30-day expanded parity, performance CI, auto-rerun compat baseline
+- **B3: `nautilus-mass-batch-generator-integration`** — Route Generator mass batch through Nautilus-native cache
+- **B4: `nautilus-testnet-automation`** — Automated testnet smoke checklist, CI gate
+- **B5: Real capital** — Blocked until testnet sustained PnL evidence
 
 ## Criterio de “migration complete”
 

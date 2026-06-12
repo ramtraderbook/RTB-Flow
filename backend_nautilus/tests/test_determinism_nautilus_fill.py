@@ -45,7 +45,6 @@ def _run_native_once() -> tuple[dict, list[dict], list[dict]]:
             "--planner-mode", "warn",
             "--max-ticks", str(MAX_TICKS),
             "--execution-mode", "nautilus_trade_fill",
-            "--allow-native-experimental",
             "--fees-pct", "0.055",
             "--data-dir", str(DATA_DIR),
             "--output", tmpdir,
