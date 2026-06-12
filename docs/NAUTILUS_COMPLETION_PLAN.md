@@ -23,7 +23,7 @@ La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilu
 | Result classification | `VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED` en `metrics.json` | Alta |
 | Nautilus-native indicator cache | **DONE para screening manual/acotado** — key/path estrictos, separado del legacy cache; validación final sigue siendo fresh replay | Media-alta para contrato de screening |
 | API/UI cache mode clarity | **DONE** — `cache_mode=none|nautilus_native|legacy`; boolean deprecated mapea a legacy bridge | Alta |
-| Mass batch / Generator vía Nautilus cache | **PENDING** — integración de barridos masivos todavía no está lista | Pendiente |
+| Mass batch / Generator vía Nautilus cache | **DONE (Auto-mode mass batch via `nautilus_batch_worker`)** — pre-flight cache coverage check (B3 PR1), explicit `SCREENING` contract at dispatch. See `docs/NAUTILUS_BACKTESTER_USAGE.md` for the SCREENING contract and cache semantics. | Alta |
 | Stable benchmark targets | **PENDING** — playbook documenta comandos/metadatos, no objetivos de velocidad | Pendiente |
 
 ## Qué NO se acepta como solución final
@@ -168,7 +168,10 @@ También se lanzaron 3 scouts `pi -p` para investigación. Tras escribir sus rep
 ## Next Actions (B2-B4)
 
 - **B2: `nautilus-automated-parity-gates`** — 30-day expanded parity, performance CI, auto-rerun compat baseline
-- **B3: `nautilus-mass-batch-generator-integration`** — Route Generator mass batch through Nautilus-native cache
+- **B3: `nautilus-mass-batch-generator-integration`** — **PR1 DONE** (cache pre-flight + SCREENING metadata + doc fix). Remaining deferred:
+  - **PR2** (~300 lines): `POST /api/cache/build-nautilus` endpoint + Generator UI cache build panel.
+  - **PR3** (~150 lines): Fresh replay promotion workflow (SCREENING → VALIDATED) in the Generator UI.
+  - **PR4** (defer): Parallel batch evaluation (Capa 3 for Nautilus cache) — high complexity, low near-term value.
 - **B4: `nautilus-testnet-automation`** — Automated testnet smoke checklist, CI gate
 - **B5: Real capital** — Blocked until testnet sustained PnL evidence
 

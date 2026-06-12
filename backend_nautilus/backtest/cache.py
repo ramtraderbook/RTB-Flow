@@ -452,3 +452,81 @@ def dates_missing_in_cache(
         if not storage.exists(key):
             missing.append(date)
     return missing
+
+
+# ── B3 PR1: Pre-flight Cache Coverage Check ──────────────────────────────────
+
+@dataclass(frozen=True)
+class CacheCoverageReport:
+    """Result of a coverage pre-flight check for the Generator dispatch gate."""
+
+    uncovered_dates: list[str]
+    build_command: str
+    resolved_context: CacheContext
+
+
+def check_nautilus_cache_coverage(
+    date_from: str,
+    date_to: str,
+    *,
+    symbol: str = "btcusdt",
+    cache_dir: Path = CACHE_DIR_DEFAULT,
+) -> CacheCoverageReport:
+    """Pre-flight: verify Nautilus-native cache covers every day in [date_from, date_to].
+
+    Stale keys (wrong code_hash, actor_plan_hash, execution_mode) count as uncovered.
+    Returns a CacheCoverageReport with the list of uncovered dates and the exact
+    ``build_cache_nautilus.py`` command the operator must run to fill the gap.
+    """
+    context = resolve_nautilus_cache_context(
+        symbol=symbol,
+        execution_mode="compat_fixed_slippage",
+    )
+    storage = CacheStorage(cache_dir)
+
+    # Collect all dates in the range
+    try:
+        from datetime import date, timedelta
+        start = date.fromisoformat(date_from)
+        end = date.fromisoformat(date_to)
+    except (ValueError, TypeError):
+        raise CacheContractError(
+            f"Invalid date range: date_from={date_from} date_to={date_to}"
+        )
+
+    all_dates: list[str] = []
+    current = start
+    while current <= end:
+        all_dates.append(current.isoformat())
+        current += timedelta(days=1)
+
+    # Check each date — use load() which returns None for missing AND stale.
+    uncovered: list[str] = []
+    for d in all_dates:
+        key = CacheKey(
+            date=d,
+            symbol=context.symbol,
+            code_hash=context.code_hash,
+            actor_plan_hash=context.actor_plan_hash,
+            execution_mode=context.execution_mode,
+        )
+        day = storage.load(key)
+        if day is None:
+            uncovered.append(d)
+
+    # Build the exact CLI command for the missing range
+    if uncovered:
+        first_missing = uncovered[0]
+        last_missing = uncovered[-1]
+        cmd = (
+            f"python scripts/build_cache_nautilus.py "
+            f"--from {first_missing} --to {last_missing}"
+        )
+    else:
+        cmd = "python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}"
+
+    return CacheCoverageReport(
+        uncovered_dates=uncovered,
+        build_command=cmd,
+        resolved_context=context,
+    )
