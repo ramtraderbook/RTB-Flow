@@ -10,6 +10,7 @@ from backend_nautilus.backtest.cache import (
     CACHE_DIR_DEFAULT,
     CACHE_SCHEMA_VERSION,
     CACHE_SOURCE_NAUTILUS_NATIVE,
+    CacheContext,
     CacheInvalidSnapshotError,
     CacheKey,
     CacheMissError,
@@ -22,6 +23,13 @@ from backend_nautilus.backtest.cache import (
     resolve_nautilus_cache_context,
 )
 from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+
+# Import the new coverage checker — it does NOT exist yet (RED phase).
+# pylint: disable=import-error,no-name-in-module
+from backend_nautilus.backtest.cache import (
+    CacheCoverageReport,
+    check_nautilus_cache_coverage,
+)
 
 
 STRATEGIES_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
@@ -273,3 +281,73 @@ def test_evaluator_returns_screening_metadata_and_is_deterministic_for_same_cach
     assert first_trades == second_trades
     assert first_metrics == second_metrics
     assert first_strategy._sim.equity_curve == second_strategy._sim.equity_curve
+
+
+# ── B3 PR1: Pre-flight Cache Coverage Tests ──────────────────────────────────
+
+_CTX = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+
+
+def test_check_coverage_all_days_covered(tmp_path):
+    """1.1 — Three valid cache days → uncovered_dates empty."""
+    storage = CacheStorage(tmp_path)
+    for date in ("2026-03-10", "2026-03-11", "2026-03-12"):
+        key = CacheKey(
+            date=date, symbol=_CTX.symbol, code_hash=_CTX.code_hash,
+            actor_plan_hash=_CTX.actor_plan_hash, execution_mode=_CTX.execution_mode,
+        )
+        storage.save(_day_cache(key))
+
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-10", date_to="2026-03-12",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert isinstance(report, CacheCoverageReport)
+    assert report.uncovered_dates == []
+    assert report.resolved_context.symbol == "BTCUSDT"
+    assert "build_cache_nautilus.py" in report.build_command
+
+
+def test_check_coverage_partial_gap(tmp_path):
+    """1.2 — Two of three days cached → uncovered_dates has the missing one."""
+    storage = CacheStorage(tmp_path)
+    for date in ("2026-03-10", "2026-03-11"):
+        key = CacheKey(
+            date=date, symbol=_CTX.symbol, code_hash=_CTX.code_hash,
+            actor_plan_hash=_CTX.actor_plan_hash, execution_mode=_CTX.execution_mode,
+        )
+        storage.save(_day_cache(key))
+
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-10", date_to="2026-03-12",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert report.uncovered_dates == ["2026-03-12"]
+    assert "--from 2026-03-12 --to 2026-03-12" in report.build_command
+
+
+def test_check_coverage_no_cache_at_all(tmp_path):
+    """1.3 — Empty cache dir → all dates uncovered."""
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-08", date_to="2026-03-10",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert report.uncovered_dates == ["2026-03-08", "2026-03-09", "2026-03-10"]
+    assert "--from 2026-03-08 --to 2026-03-10" in report.build_command
+
+
+def test_check_coverage_stale_key_treated_as_uncovered(tmp_path):
+    """1.4 — Existing cache with wrong code_hash → stale, marked uncovered."""
+    storage = CacheStorage(tmp_path)
+    stale_key = CacheKey(
+        date="2026-03-10", symbol=_CTX.symbol, code_hash="stale-old-hash",
+        actor_plan_hash=_CTX.actor_plan_hash, execution_mode=_CTX.execution_mode,
+    )
+    storage.save(_day_cache(stale_key))
+
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-10", date_to="2026-03-10",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert report.uncovered_dates == ["2026-03-10"]
+    assert "build_cache_nautilus.py" in report.build_command
