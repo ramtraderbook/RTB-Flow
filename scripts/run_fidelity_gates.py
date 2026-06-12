@@ -109,20 +109,24 @@ def _environment_metadata() -> dict:
     return metadata
 
 
+def _has_pytest_skips(output: str) -> bool:
+    """Return True if pytest output summary indicates any tests were skipped."""
+    return "skipped" in output.lower()
+
+
 def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, dict]:
-    """Classify gate run as passed / skipped / failed.
+    """Classify gate run as passed / failed.
 
     Exit-code contract:
-      - 0  when all gates passed OR some gates were skipped but none failed.
-           Skipped gates are NOT treated as failures — CI stays green on a
-           data-free runner.
-      - 1+ when any gate actually failed (pytest returned non-zero).
+      - 0  when all gates passed (no failures, no skips).
+      - 1+ when any gate failed OR any mandatory gate was skipped.
+           Skipped mandatory gates are blocking — they prevent a green run.
 
     Skipped-gate contract:
       - Skipped gates are listed in ``untested_gates``, NEVER in passed gates.
-      - ``gate_status`` is set to ``"skipped"`` (not ``"passed"``) so that
-        ``get_gate_status()`` in run_backtest_nautilus.py maps it to
-        ``"untested"``, preventing a VALIDATED classification.
+      - ``gate_status`` is set to ``"failed"`` when gates are skipped, so that
+        ``get_gate_status()`` in run_backtest_nautilus.py blocks VALIDATED
+        classification.
     """
     per_gate = _per_gate_status(output, gates)
 
@@ -145,9 +149,9 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
             "untested_gates": untested_gates,
         }
     if untested_gates:
-        # Data-absent skip: gates are untested, NOT passed — do NOT claim VALIDATED.
-        return 0, {
-            "gate_status": "skipped",
+        # Skipped mandatory gates are blocking — exit non-zero, status failed.
+        return 1, {
+            "gate_status": "failed",
             "failed_gates": [],
             "untested_gates": untested_gates,
         }
@@ -188,11 +192,7 @@ def main() -> int:
     Path(args.summary).write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     if exit_code == 0:
-        if summary.get("untested_gates"):
-            skipped = ",".join(summary["untested_gates"])
-            print(f"GATE_SKIP: {skipped}  (data-free runner; wall_clock AST scan still ran)")
-        else:
-            print("GATE_PASS: all")
+        print("GATE_PASS: all")
     else:
         failed = summary["failed_gates"] or summary["untested_gates"]
         print(f"GATE_FAIL: {','.join(failed)}")

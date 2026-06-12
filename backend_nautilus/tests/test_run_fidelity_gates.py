@@ -14,9 +14,16 @@ def test_environment_metadata_records_python_and_nautilus_availability():
 
 
 def test_gate_result_passes_without_skips():
+    output = (
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_no_wall_clock PASSED [ 33%]\n"
+        "backend_nautilus/tests/test_actor_planner_parity.py::test_signal_parity PASSED [ 66%]\n"
+        "backend_nautilus/tests/test_determinism_nautilus_fill.py::test_determinism PASSED [100%]\n"
+        "\n"
+        "====== 3 passed in 59.4s ======\n"
+    )
     exit_code, summary = _gate_result(
         0,
-        "7 passed in 59.4s",
+        output,
         ["determinism", "signal_parity", "wall_clock"],
     )
 
@@ -29,9 +36,14 @@ def test_gate_result_passes_without_skips():
 
 
 def test_gate_result_fails_on_skipped_gate():
+    output = (
+        "backend_nautilus/tests/test_determinism_nautilus_fill.py::test_determinism SKIPPED [100%]\n"
+        "\n"
+        "====== 1 skipped in 10.0s ======\n"
+    )
     exit_code, summary = _gate_result(
         0,
-        "6 passed, 1 skipped in 10.0s",
+        output,
         ["determinism"],
     )
 
@@ -42,15 +54,22 @@ def test_gate_result_fails_on_skipped_gate():
 
 
 def test_gate_result_fails_on_pytest_error():
+    output = (
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_no_wall_clock FAILED [ 50%]\n"
+        "backend_nautilus/tests/test_determinism_nautilus_fill.py::test_determinism FAILED [100%]\n"
+        "\n"
+        "====== 2 failed in 10.0s ======\n"
+    )
     exit_code, summary = _gate_result(
         1,
-        "1 failed, 6 passed in 10.0s",
+        output,
         ["wall_clock", "determinism"],
     )
 
     assert exit_code == 1
     assert summary["gate_status"] == "failed"
-    assert summary["failed_gates"] == ["wall_clock", "determinism"]
+    # Per-gate parsed failures are sorted alphabetically
+    assert summary["failed_gates"] == ["determinism", "wall_clock"]
     assert summary["untested_gates"] == []
 
 
