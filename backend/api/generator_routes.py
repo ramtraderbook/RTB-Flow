@@ -435,6 +435,103 @@ def _launch_nautilus_worker(
     return proc, log_path
 
 
+def _ensure_nautilus_cache_coverage_or_400(date_from: str, date_to: str) -> None:
+    """Pre-flight: verify Nautilus-native cache covers the full date range.
+
+    Raises HTTPException(400) with ``missing_dates`` and ``build_command``
+    when ANY day in [date_from, date_to] is uncovered or stale.
+
+    This runs BEFORE any DB write or subprocess spawn — the operator sees the
+    actionable error immediately and the DB stays clean.
+    """
+    try:
+        from backend_nautilus.backtest.cache import (
+            check_nautilus_cache_coverage,
+            CacheContractError,
+        )
+    except ImportError:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "NAUTILUS_ENGINE_UNAVAILABLE",
+                "message": (
+                    "Nautilus engine (backend_nautilus) is not installed or not importable. "
+                    "Set NAUTILUS_VENV_PATH in .env or install backend_nautilus to use Nautilus screening."
+                ),
+                "result_class": "SCREENING",
+                "no_fallback": True,
+            },
+        )
+
+    from pathlib import Path
+    from datetime import date as _dt_date
+
+    # Validate date range — date_from must be <= date_to
+    try:
+        _start = _dt_date.fromisoformat(date_from)
+        _end = _dt_date.fromisoformat(date_to)
+        if _start > _end:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "INVALID_DATE_RANGE",
+                    "message": f"date_from ({date_from}) must be <= date_to ({date_to}).",
+                    "result_class": "SCREENING",
+                    "no_fallback": True,
+                },
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "INVALID_DATE_FORMAT",
+                "message": f"Invalid date format: {exc}. Use YYYY-MM-DD.",
+                "result_class": "SCREENING",
+                "no_fallback": True,
+            },
+        )
+
+    cache_dir = Path(os.environ.get(
+        "NAUTILUS_CACHE_DIR",
+        "data/nautilus_indicator_cache/btcusdt_precise",
+    ))
+
+    try:
+        report = check_nautilus_cache_coverage(
+            date_from=date_from,
+            date_to=date_to,
+            symbol="btcusdt",
+            cache_dir=cache_dir,
+        )
+    except CacheContractError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "NAUTILUS_CACHE_CONTRACT_ERROR",
+                "message": str(exc),
+                "result_class": "SCREENING",
+                "no_fallback": True,
+            },
+        )
+
+    if report.uncovered_dates:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "NAUTILUS_CACHE_COVERAGE_INCOMPLETE",
+                "message": "Nautilus-native cache is required for Generator SCREENING runs.",
+                "result_class": "SCREENING",
+                "cache_mode": "nautilus_native",
+                "cache_source": "nautilus_native",
+                "date_from": date_from,
+                "date_to": date_to,
+                "missing_dates": report.uncovered_dates,
+                "build_command": report.build_command,
+                "no_fallback": True,
+            },
+        )
+
+
 @router.post("/validate-yaml")
 async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
     """Valida un YAML manual con las mismas reglas que /run-manual."""
@@ -618,6 +715,7 @@ async def start_run(body: RunBody) -> dict:
     # NEVER falls back to sys.executable; venv isolation from backend_nautilus is mandatory.
     if body.use_nautilus:
         venv_python = _get_nautilus_venv_python()
+        _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
 
     if config.mode == "manual":
         _validate_manual_yaml_or_raise(config.manual_yaml or "")
@@ -660,6 +758,11 @@ async def start_run(body: RunBody) -> dict:
             "fees_pct": body.taker_fee * 100,
             "maker_fee": body.maker_fee,
             "combinator": _dc.asdict(config.combinator),
+            # SCREENING metadata — inviolable contract for any cache-backed dispatch.
+            "result_class": "SCREENING",
+            "cache_mode": "nautilus_native",
+            "cache_source": "nautilus_native",
+            "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
             "generated_strategies": [
                 {
                     "name": str(s.get("name") or f"{run_id}_{i}"),
@@ -813,9 +916,10 @@ async def run_manual(body: RunManualBody) -> dict:
     config = _manual_body_to_generator_config(body)
     _validate_manual_yaml_or_raise(body.yaml_content)
 
-    # Validate Nautilus venv BEFORE any DB write — raises HTTP 400 if missing
+    # Validate Nautilus venv and cache coverage BEFORE any DB write — raises HTTP 400 if missing
     if body.use_nautilus:
         venv_python = _get_nautilus_venv_python()
+        _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
 
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
@@ -835,8 +939,12 @@ async def run_manual(body: RunManualBody) -> dict:
         "maker_fee": body.maker_fee,
         "combinator": _dc.asdict(config.combinator),
     }
-    # Stage generated_strategies for Nautilus worker (single YAML from manual input)
+    # SCREENING metadata + generated_strategies for Nautilus worker (single YAML from manual input)
     if body.use_nautilus:
+        config_dict["result_class"] = "SCREENING"
+        config_dict["cache_mode"] = "nautilus_native"
+        config_dict["cache_source"] = "nautilus_native"
+        config_dict["result_usage"] = "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
         try:
             _yd = yaml.safe_load(body.yaml_content) or {}
         except Exception:
