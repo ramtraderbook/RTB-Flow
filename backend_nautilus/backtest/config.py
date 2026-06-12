@@ -27,7 +27,7 @@ class BacktestConfig:
     mode: str = "fast"               # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)
 
     # Modo de ejecución
-    execution_mode: ExecutionMode = "compat_fixed_slippage"
+    execution_mode: ExecutionMode = "nautilus_trade_fill"
 
     # Capital y costos
     initial_capital: float = 500.0   # USDT

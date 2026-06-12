@@ -58,7 +58,8 @@ sys.path.insert(0, NAUTILUS_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
 
 
-def parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments. Accepts optional argv for test injection."""
     parser = argparse.ArgumentParser(
         description="RTB-Flow v1.0 — Nautilus Backtester (precise mode, single-strategy)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -147,21 +148,16 @@ NOTE: Must be run with .venv-nautilus Python:
     )
     parser.add_argument(
         "--execution-mode",
-        default="compat_fixed_slippage",
+        default="nautilus_trade_fill",
         choices=["compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"],
-        help="Execution mode. compat_fixed_slippage uses current TradeSimulator. "
-             "nautilus_trade_fill uses Nautilus-native fills with explicit reconciliation warnings. "
-             "nautilus_l2_fill is not implemented. Default: compat_fixed_slippage.",
-    )
-    parser.add_argument(
-        "--allow-native-experimental",
-        action="store_true",
-        help="Deprecated compatibility flag. Native mode now runs with explicit warnings.",
+        help="Execution mode. nautilus_trade_fill uses native Nautilus fills (default, canonical). "
+             "compat_fixed_slippage uses TradeSimulator (fallback/baseline). "
+             "nautilus_l2_fill is not implemented. Default: nautilus_trade_fill.",
     )
     parser.add_argument(
         "--force-native",
         action="store_true",
-        help="Suppress the interactive native-mode warning banner for CI/automation.",
+        help="(No-op, retained for backward compatibility) Native is now the default execution mode.",
     )
     parser.add_argument(
         "--parity-report",
@@ -209,7 +205,12 @@ NOTE: Must be run with .venv-nautilus Python:
              "compat: full canonical plan with advisory warnings.",
     )
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def parse_args() -> argparse.Namespace:
+    """Public entry point — parses sys.argv (used by main())."""
+    return _parse_args(argv=None)
 
 
 def _gate_metadata_fields(data: dict) -> dict:
@@ -627,16 +628,15 @@ def _build_report_text(
                 lines.append(f"  ║  ─ ... and {len(advisory_unsupported) - 5} more {'':25} ║")
             lines.append("  ╚══════════════════════════════════════════════╝")
 
-    if m.get("native_experimental"):
-        lines.append("-" * 24 + " NATIVE EXPERIMENTAL " + "-" * 15)
-        lines.append(f"  Fill model:   {m.get('native_fill_model', 'unknown')}")
-        lines.append(f"  Fee model:    {m.get('native_fee_model', 'unknown')}")
-        lines.append(f"  Parity:       {m.get('native_parity_status', 'not_parity_approved')}")
-        lines.append(f"  Entry Δ avg:  {fmt_signed_number_or_na(m.get('native_avg_entry_fill_delta'))}")
-        lines.append(f"  Exit Δ avg:   {fmt_signed_number_or_na(m.get('native_avg_exit_fill_delta'))}")
-        warning = m.get("native_warning")
-        if warning:
-            lines.append(f"  WARNING: {warning}")
+    # ── Execution mode + classification badge ────────────────────────────
+    result_class = m.get("result_class")
+    gate_status = m.get("gate_status")
+    if result_class:
+        lines.append(f"  Result class:  {result_class}")
+    if gate_status:
+        lines.append(f"  Gate status:   {gate_status}")
+    if m.get("cache_source") and m["cache_source"] != "none":
+        lines.append(f"  Cache source:  {m['cache_source']}")
 
     lines.append("=" * 60)
     return "\n".join(lines)
@@ -665,7 +665,7 @@ def _annotate_native_execution_metrics(
     closed_trades_for_metrics: int,
     strategy=None,
 ) -> None:
-    """Add explicit experimental native execution diagnostics to metrics."""
+    """Add native execution diagnostics to metrics (B1: no experimental classification)."""
     entry_deltas = [
         _safe_float(t.get("entry_fill_delta"))
         for t in all_trades
@@ -676,14 +676,10 @@ def _annotate_native_execution_metrics(
         for t in all_trades
         if t.get("exit_fill_delta") is not None
     ]
-    metrics["native_experimental"] = True
-    metrics["native_warning"] = (
-        "nautilus_trade_fill is experimental: native orders/fills are used, "
-        "but exits, fees, and parity-approved metrics are not complete."
-    )
+    # B1 promotion: native_experimental, native_warning, native_parity_status REMOVED.
+    # Classification is now via result_class + gate_status, not native-specific fields.
     metrics["native_fill_model"] = "nautilus_market_matching"
     metrics["native_fee_model"] = "instrument_fee_from_cli_config"
-    metrics["native_parity_status"] = "experimental_not_parity_approved"
     metrics["native_avg_entry_fill_delta"] = _avg_existing(entry_deltas)
     metrics["native_avg_exit_fill_delta"] = _avg_existing(exit_deltas)
     metrics["native_total_trades_exported"] = len(all_trades)
@@ -1075,9 +1071,10 @@ def main() -> None:
     if args.use_nautilus_cache and config.execution_mode != "compat_fixed_slippage":
         print(
             "\nError: Nautilus-native cache screening supports only "
-            "--execution-mode compat_fixed_slippage in Slice A.\n"
+            "--execution-mode compat_fixed_slippage.\n"
             f"Requested execution mode: {config.execution_mode}\n"
-            "Run fresh Nautilus replay without --use-nautilus-cache for native fills.\n"
+            "Use --execution-mode compat_fixed_slippage with cache, or "
+            "run fresh Nautilus replay without cache for native fills.\n"
         )
         sys.exit(1)
 
@@ -1094,15 +1091,11 @@ def main() -> None:
     if (
         config.execution_mode == "nautilus_trade_fill"
         and native_gate_status["gate_status"] == "untested"
-        and not args.force_native
     ):
-        print(
-            f"\nWarning: execution_mode 'nautilus_trade_fill' is native-event-ledger mode.\n"
-            f"It is deterministic and internally gated, but not compat-PnL equivalent.\n"
-            f"Fidelity gate status: untested.\n"
-            f"Use --parity-report to generate a compat-vs-native reconciliation report.\n"
-            f"Use --force-native to suppress this warning in CI/automation.\n"
-        )
+        # Native is now default — untested gates allow the run to proceed
+        # with EXPERIMENTAL classification. No interactive warning needed.
+        # Gate status is recorded in metrics for auditability.
+        pass
 
     if show_progress:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
@@ -1589,8 +1582,8 @@ def main() -> None:
     metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
-    if config.execution_mode == "nautilus_trade_fill":
-        metrics["reconciliation"] = _native_reconciliation_metadata(native_gate_status)
+    # B1 promotion: reconciliation metadata removed — native is the default.
+    # Gate status and result_class are the authoritative classification fields.
     _annotate_result_class(
         metrics,
         execution_mode=config.execution_mode,

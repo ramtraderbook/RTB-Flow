@@ -230,7 +230,8 @@ def _valid_run_body(**overrides):
     return body
 
 
-def test_run_native_mode_without_allow_native_experimental_is_accepted_with_warning_metadata(client, tmp_path):
+def test_run_native_mode_without_allow_native_experimental_is_accepted(client, tmp_path):
+    """B1: native mode is now default; no experimental flag exists."""
     import backend_nautilus.api.backtest_routes as routes_mod
 
     mock_proc = MagicMock(pid=22344)
@@ -251,14 +252,16 @@ def test_run_native_mode_without_allow_native_experimental_is_accepted_with_warn
     assert resp.status_code == 200, resp.text
     data = resp.json()
     cmd = popen.call_args.args[0]
+    # allow-native-experimental flag no longer exists in CLI
     assert "--allow-native-experimental" not in cmd
-    assert "--force-native" in cmd
-    assert data["native_experimental"] is True
-    assert data["native_parity_approved"] is False
-    assert data["native_parity_status"] == "experimental_not_parity_approved"
-    assert resp.headers["X-Native-Experimental"] == "true"
-    assert resp.headers["X-Native-Parity-Approved"] == "false"
-    assert resp.headers["X-Native-Parity-Status"] == "experimental_not_parity_approved"
+    # native_experimental field no longer emitted in status
+    assert "native_experimental" not in data
+    assert "native_parity_approved" not in data
+    assert "native_parity_status" not in data
+    # Experimental headers removed
+    assert "X-Native-Experimental" not in resp.headers
+    assert "X-Native-Parity-Approved" not in resp.headers
+    assert "X-Native-Parity-Status" not in resp.headers
 
 
 def test_run_invalid_execution_mode_returns_400(client):
@@ -301,7 +304,8 @@ def test_run_invalid_max_ticks_returns_400(client, max_ticks):
     assert "max_ticks" in resp.json()["detail"]
 
 
-def test_run_allow_native_experimental_false_but_compat_mode_accepted(client, tmp_path):
+def test_run_allow_native_experimental_removed_but_compat_mode_accepted(client, tmp_path):
+    """B1: allow_native_experimental field removed; compat mode still works."""
     import backend_nautilus.api.backtest_routes as routes_mod
 
     mock_proc = MagicMock(pid=22345)
@@ -318,7 +322,6 @@ def test_run_allow_native_experimental_false_but_compat_mode_accepted(client, tm
             f"{_BASE}/run",
             json=_valid_run_body(
                 execution_mode="compat_fixed_slippage",
-                allow_native_experimental=False,
             ),
         )
 
@@ -326,6 +329,7 @@ def test_run_allow_native_experimental_false_but_compat_mode_accepted(client, tm
 
 
 def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
+    """B1: subprocess cmd includes execution mode flags but not removed experimental flags."""
     import backend_nautilus.api.backtest_routes as routes_mod
 
     mock_proc = MagicMock(pid=22346)
@@ -345,7 +349,6 @@ def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
                 planner_mode="strict",
                 max_ticks=150000,
                 use_indicator_cache=True,
-                allow_native_experimental=True,
             ),
         )
 
@@ -355,8 +358,9 @@ def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
     assert "--planner-mode" in cmd and "strict" in cmd
     assert "--max-ticks" in cmd and "150000" in cmd
     assert "--use-indicator-cache" in cmd
-    assert "--allow-native-experimental" in cmd
-    assert "--force-native" in cmd
+    # Removed: --allow-native-experimental and --force-native
+    assert "--allow-native-experimental" not in cmd
+    assert "--force-native" not in cmd
 
 
 def test_run_subprocess_cmd_max_ticks_not_appended_when_none(client, tmp_path):
@@ -418,10 +422,12 @@ def test_run_result_includes_metadata_fields(client, tmp_path):
     assert data["cache_source"] == "nautilus_native"
     assert data["actor_plan"]["warning"] == "advisory"
     assert data["cache_stats"]["cache_mode"] == "nautilus_native"
-    assert data["native_experimental"] is True
-    assert data["native_parity_approved"] is False
-    assert data["native_parity_status"] == "experimental_not_parity_approved"
-    assert resp.headers["X-Native-Parity-Approved"] == "false"
+    # B1: native_experimental, native_parity_approved, native_parity_status REMOVED
+    assert "native_experimental" not in data
+    assert "native_parity_approved" not in data
+    assert "native_parity_status" not in data
+    # Experimental headers removed
+    assert "X-Native-Parity-Approved" not in resp.headers
 
 
 # ── Verbose guard ─────────────────────────────────────────────────────────────

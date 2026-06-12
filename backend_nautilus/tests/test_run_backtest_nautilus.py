@@ -280,10 +280,11 @@ def test_annotate_native_execution_metrics_summarizes_fill_deltas():
         closed_trades_for_metrics=2,
     )
 
-    assert metrics["native_experimental"] is True
+    assert "native_experimental" not in metrics
     assert metrics["native_fill_model"] == "nautilus_market_matching"
     assert metrics["native_fee_model"] == "instrument_fee_from_cli_config"
-    assert metrics["native_parity_status"] == "experimental_not_parity_approved"
+    assert "native_parity_status" not in metrics
+    assert "native_warning" not in metrics
     assert metrics["native_avg_entry_fill_delta"] == pytest.approx(20.0)
     assert metrics["native_avg_exit_fill_delta"] == pytest.approx(1.0)
     assert metrics["native_total_trades_exported"] == 3
@@ -310,8 +311,8 @@ def test_annotate_native_execution_metrics_uses_none_when_no_fill_delta_data():
     assert metrics["native_open_trades"] == 0
 
 
-def test_report_text_includes_native_experimental_fill_block():
-    """Native report must make experimental fill model and parity status explicit."""
+def test_report_text_native_mode_omits_experimental_block():
+    """B1: Native report must NOT include native experimental block — classification via result_class."""
     from scripts.run_backtest_nautilus import _build_report_text
 
     report = _build_report_text(
@@ -329,42 +330,49 @@ def test_report_text_includes_native_experimental_fill_block():
             "total_pnl": 2.91,
             "total_pnl_pct": 0.58,
             "max_drawdown_pct": 0.0,
+            "max_drawdown_abs": 0.0,
             "profit_factor": 999.0,
             "sharpe_ratio": 0.0,
-            "avg_trade": 2.91,
-            "best_trade": 2.91,
-            "worst_trade": 2.91,
-            "avg_duration_seconds": 600.0,
-            "by_exit_reason": {},
-            "by_market_mode": {},
-            "native_experimental": True,
+            "sortino_ratio": 0.0,
+            "sqn": 0.0,
+            "calmar_ratio": 0.0,
+            "avg_win": 2.91,
+            "avg_loss": 0.0,
+            "expectancy": 2.91,
+            "avg_rr": 1.0,
+            "max_consecutive_wins": 1,
+            "max_consecutive_losses": 0,
+            "total_fees": 0.0,
+            "winners": 0,
+            "losers": 0,
+            "trade_count": 1,
+            "final_capital": 502.91,
+            "result_class": "VALIDATED",
+            "gate_status": "passed",
+            "execution_mode": "nautilus_trade_fill",
             "native_fill_model": "nautilus_market_matching",
             "native_fee_model": "instrument_fee_from_cli_config",
-            "native_parity_status": "experimental_not_parity_approved",
             "native_avg_entry_fill_delta": 31.6,
             "native_avg_exit_fill_delta": -2.6,
-            "native_warning": "native is experimental",
         },
         trades=[],
     )
 
-    assert "NATIVE EXPERIMENTAL" in report
-    assert "nautilus_market_matching" in report
-    assert "instrument_fee_from_cli_config" in report
+    assert "NATIVE EXPERIMENTAL" not in report
+    assert "experimental_not_parity_approved" not in report
+    assert "native is experimental" not in report
     assert "Slippage: N/A (native market matching)" in report
     assert "PnL Total:      $+2.91  (+0.58%)" in report
-    assert "experimental_not_parity_approved" in report
-    assert "Entry Δ avg:  +31.60" in report
-    assert "Exit Δ avg:   -2.60" in report
-    assert "WARNING: native is experimental" in report
+    assert "Result class:" in report
+    assert "VALIDATED" in report
 
 
-def test_report_text_shows_na_for_native_fill_deltas_without_data():
-    """Native report must show N/A instead of +0.00 when no deltas exist."""
+def test_report_text_native_mode_shows_result_class_not_native_experimental():
+    """B1: Result classification via result_class and gate_status, not native_experimental."""
     from scripts.run_backtest_nautilus import _build_report_text
 
     report = _build_report_text(
-        strategy_name="native_no_trades",
+        strategy_name="test",
         date_from=TEST_DAY,
         date_to=TEST_DAY,
         capital=500.0,
@@ -373,43 +381,38 @@ def test_report_text_shows_na_for_native_fill_deltas_without_data():
         fees_pct=0.055,
         execution_mode="nautilus_trade_fill",
         metrics={
-            "native_experimental": True,
-            "native_fill_model": "nautilus_market_matching",
-            "native_fee_model": "instrument_fee_from_cli_config",
-            "native_parity_status": "experimental_not_parity_approved",
-            "native_avg_entry_fill_delta": None,
-            "native_avg_exit_fill_delta": None,
+            "total_trades": 0,
+            "win_rate": 0.0,
+            "total_pnl": 0.0,
+            "total_pnl_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "max_drawdown_abs": 0.0,
+            "profit_factor": 0.0,
+            "sharpe_ratio": 0.0,
+            "sortino_ratio": 0.0,
+            "sqn": 0.0,
+            "calmar_ratio": 0.0,
+            "avg_win": 0.0,
+            "avg_loss": 0.0,
+            "expectancy": 0.0,
+            "avg_rr": 0.0,
+            "max_consecutive_wins": 0,
+            "max_consecutive_losses": 0,
+            "total_fees": 0.0,
+            "winners": 0,
+            "losers": 0,
+            "trade_count": 0,
+            "final_capital": 500.0,
+            "result_class": "EXPERIMENTAL",
+            "gate_status": "untested",
+            "execution_mode": "nautilus_trade_fill",
         },
         trades=[],
     )
 
-    assert "Entry Δ avg:  N/A" in report
-    assert "Exit Δ avg:   N/A" in report
-
-
-def test_report_text_omits_native_block_for_compat_mode():
-    """Compat report must not leak native experimental diagnostics."""
-    from scripts.run_backtest_nautilus import _build_report_text
-
-    report = _build_report_text(
-        strategy_name="compat_smoke",
-        date_from=TEST_DAY,
-        date_to=TEST_DAY,
-        capital=500.0,
-        leverage=5,
-        slippage_pct=0.01,
-        fees_pct=0.055,
-        execution_mode="compat_fixed_slippage",
-        metrics={
-            "total_pnl": 2.83,
-            "total_pnl_pct": 0.56,
-            "native_experimental": False,
-        },
-        trades=[],
-    )
-
-    assert "Slippage: 0.010%" in report
     assert "NATIVE EXPERIMENTAL" not in report
+    assert "Result class:  EXPERIMENTAL" in report
+    assert "Gate status:   untested" in report
 
 
 def test_synthetic_close_aggressor_side_matches_long_close_direction():
@@ -589,11 +592,11 @@ def _temporary_fidelity_gate_summary(summary: dict):
 # ── Execution mode tests ─────────────────────────────────────────────────────
 
 def test_backtest_config_execution_mode_default():
-    """BacktestConfig default execution_mode must be compat_fixed_slippage."""
+    """B1: BacktestConfig default execution_mode is nautilus_trade_fill."""
     from backend_nautilus.backtest.config import BacktestConfig
     config = BacktestConfig(strategy_file="/nonexistent/yaml")
-    assert config.execution_mode == "compat_fixed_slippage"
-    assert config.execution_mode != "nautilus_trade_fill"
+    assert config.execution_mode == "nautilus_trade_fill"
+    assert config.execution_mode != "compat_fixed_slippage"
 
 
 def test_backtest_config_accepts_explicit_execution_mode():
@@ -611,7 +614,7 @@ _EXEC_FAIL_MSG = "not implemented"
 
 
 def test_cli_execution_mode_nautilus_trade_fill_warns_and_runs(tmp_path):
-    """--execution-mode nautilus_trade_fill warns when fidelity gates are untested."""
+    """B1: nautilus_trade_fill is default — runs without warning even when gates untested."""
     if not AGG_TRADES.exists():
         pytest.skip(f"aggTrades not found: {AGG_TRADES}")
 
@@ -630,9 +633,9 @@ def test_cli_execution_mode_nautilus_trade_fill_warns_and_runs(tmp_path):
         )
     assert result.returncode == 0, result.stderr[-1000:]
     combined = (result.stdout + result.stderr).lower()
-    assert "warning" in combined
     assert "nautilus_trade_fill" in combined
-    assert "--force-native" in combined
+    # B1: no more warning banner for untested gates — native is default
+    # --force-native is no longer in output since it's a no-op
     with open(os.path.join(out, "metrics.json"), encoding="utf-8") as f:
         metrics = json.load(f)
     assert metrics["execution_mode"] == "nautilus_trade_fill"
@@ -784,14 +787,15 @@ def test_cli_execution_mode_does_not_silently_fallback(tmp_path):
 
 
 def test_cli_help_shows_native_warning_flags():
-    """--help must document native warning/compat flags."""
+    """B1: --help documents force-native as no-op; allow-native-experimental removed."""
     result = subprocess.run(
         [PYTHON, str(CLI_SCRIPT), "--help"],
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0
-    assert "--allow-native-experimental" in result.stdout
     assert "--force-native" in result.stdout
+    # B1: --allow-native-experimental removed
+    assert "--allow-native-experimental" not in result.stdout
 
 
 def test_cli_help_shows_max_ticks():
@@ -808,7 +812,7 @@ def test_cli_help_shows_max_ticks():
 
 
 def test_execution_metadata_untested_gates_warning_allow(tmp_path):
-    """Missing gate summary means native is warning+allow with untested metadata."""
+    """Missing gate summary: native runs proceed with untested+EXPERIMENTAL (B1)."""
     from scripts.run_backtest_nautilus import get_gate_status, _native_reconciliation_metadata
 
     status = get_gate_status(tmp_path / "missing_summary.json")

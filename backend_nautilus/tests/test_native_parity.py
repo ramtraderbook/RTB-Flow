@@ -297,7 +297,6 @@ def test_compat_vs_native_parity_full_day():
         r_native = subprocess.run(
             base_cmd + [
                 "--execution-mode", "nautilus_trade_fill",
-                "--allow-native-experimental",
                 "--output", native_dir,
             ],
             cwd=str(PROJECT_ROOT),

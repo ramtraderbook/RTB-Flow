@@ -43,8 +43,6 @@ def _run_backtest_with_stdout(
         args.extend(["--max-ticks", str(max_ticks)])
     if execution_mode != "compat_fixed_slippage":
         args.extend(["--execution-mode", execution_mode])
-        if execution_mode == "nautilus_trade_fill":
-            args.append("--allow-native-experimental")
     if extra_args:
         args.extend(extra_args)
 
@@ -94,8 +92,6 @@ def _run_backtest(
         args.extend(["--max-ticks", str(max_ticks)])
     if execution_mode != "compat_fixed_slippage":
         args.extend(["--execution-mode", execution_mode])
-        if execution_mode == "nautilus_trade_fill":
-            args.append("--allow-native-experimental")
     if extra_args:
         args.extend(extra_args)
 
