@@ -135,11 +135,13 @@ export default function ResultsTable() {
     expandedId,
     showAllResults,
     runType,
+    selectedRunId,
     setSort,
     setExpanded,
     setShowAllResults,
     saveStrategy,
     downloadYaml,
+    loadRun,
   } = useGeneratorStore()
 
   const isManual = runType === 'manual'
@@ -155,6 +157,9 @@ export default function ResultsTable() {
   const [detailData, setDetailData] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const prevExpandedId = useRef(null)
+
+  // PR3: promotion state (SCREENING fresh replay trigger)
+  const [promotingId, setPromotingId] = useState(null)
 
   // ── Datos a mostrar ────────────────────────────────────────────────────
 
@@ -211,6 +216,83 @@ export default function ResultsTable() {
     } else {
       setConfirmSaveId(strategy.id)
       setTimeout(() => setConfirmSaveId((id) => id === strategy.id ? null : id), 3000)
+    }
+  }
+
+  // PR3: Fresh replay promotion from SCREENING row (Generator UI)
+  // Reuses the canonical nautilus backtest launch (/api/nautilus/backtest/run with cache_mode=none)
+  // + records lineage via the generator promote mark (injects promoted_to into fitness_json).
+  // The fresh run (execution_mode=nautilus_trade_fill, no cache) is the path to result_class=VALIDATED.
+  const handlePromoteFresh = async (strategy) => {
+    if (!strategy || strategy.result_class !== 'SCREENING') return
+    if (!selectedRunId) {
+      // eslint-disable-next-line no-alert
+      alert('No active run context for promotion (load a run first)')
+      return
+    }
+    setPromotingId(strategy.id)
+    try {
+      // 1. Fetch run meta for dates/capital (generator_runs has direct cols + config_json)
+      const runResp = await fetch(`/api/generator/runs/${selectedRunId}`)
+      const run = runResp.ok ? await runResp.json() : {}
+      const dateFrom = run.date_from || '2026-03-10'
+      const dateTo = run.date_to || '2026-03-12'
+      const capital = run.initial_capital != null ? run.initial_capital : 500
+      const lev = run.leverage != null ? run.leverage : 5
+
+      // 2. Fetch full strat detail for yaml_content (list rows are light)
+      const detailResp = await fetch(`/api/generator/strategies/${strategy.id}`)
+      const detail = detailResp.ok ? await detailResp.json() : {}
+      const yamlContent = detail.yaml_content || ''
+
+      if (!yamlContent) {
+        throw new Error('No yaml_content for strategy; cannot launch inline fresh replay')
+      }
+
+      // 3. Launch fresh (reuse nautilus machinery; force no-cache for VALIDATED path)
+      const freshBody = {
+        yaml_content: yamlContent,
+        date_from: dateFrom,
+        date_to: dateTo,
+        capital,
+        leverage: lev,
+        slippage_pct: 0.01,
+        fees_pct: 0.055,
+        execution_mode: 'nautilus_trade_fill',
+        planner_mode: 'warn',
+        cache_mode: 'none',
+      }
+      const launchResp = await fetch('/api/nautilus/backtest/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(freshBody),
+      })
+      const launchData = launchResp.ok ? await launchResp.json() : {}
+      if (!launchResp.ok) {
+        throw new Error((launchData.detail && (launchData.detail.message || JSON.stringify(launchData.detail))) || 'Nautilus fresh launch failed')
+      }
+      const freshRunId = launchData.run_id || launchData.id
+
+      // 4. Record lineage metadata (promoted_to) on the screening record
+      if (freshRunId) {
+        await fetch(`/api/generator/strategies/${strategy.id}/promote`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nautilus_run_id: freshRunId }),
+        }).catch(() => {})
+      }
+
+      // 5. Feedback + refresh (lineage visible on re-expand via detail.fitness_json)
+      // eslint-disable-next-line no-alert
+      alert(`Fresh validation launched: ${freshRunId || 'n/a'}\nCheck Nautilus panel for result_class (VALIDATED if gates pass).\nReload run to refresh results.`)
+      if (loadRun && selectedRunId) {
+        await loadRun(selectedRunId)
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-alert
+      alert(`Promotion failed: ${e.message || e}`)
+    } finally {
+      setPromotingId(null)
     }
   }
 
@@ -429,6 +511,16 @@ export default function ResultsTable() {
                        >
                          Trades
                        </button>
+                       {s.result_class === 'SCREENING' && (
+                         <button
+                           style={S.btn(promotingId === s.id ? '#6b7280' : '#22d3ee')}
+                           onClick={(e) => { e.stopPropagation(); handlePromoteFresh(s) }}
+                           disabled={promotingId === s.id}
+                           title="Launch fresh Nautilus replay (no cache) for this SCREENING result. This is the required step to VALIDATED (per promotion ladder). Reuses nautilus /run machinery."
+                         >
+                           {promotingId === s.id ? '...' : 'Validate fresh'}
+                         </button>
+                       )}
                     </td>
                   </tr>,
 

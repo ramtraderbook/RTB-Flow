@@ -1612,6 +1612,36 @@ class GeneratorStorage:
             row = await cursor.fetchone()
             return row[0] if row else None
 
+    async def record_strategy_promotion(self, strategy_id: int, nautilus_run_id: str) -> None:
+        """PR3: Record promotion lineage for a SCREENING strategy result.
+        Reuses existing fitness_json (no schema migration / new column) to store
+        'promoted_to_nautilus_run_id' key. This links the original screening record
+        (from Generator mass-batch with nautilus_native cache) to the fresh replay
+        run_id (VALIDATED path when gates pass).
+        Invariant: only called for result_class=SCREENING rows; fresh replay must
+        have used cache_mode=none.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT fitness_json FROM generator_strategies WHERE id = ?", (strategy_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return
+            existing = {}
+            if row[0]:
+                try:
+                    existing = json.loads(row[0])
+                except Exception:
+                    existing = {}
+            existing["promoted_to_nautilus_run_id"] = nautilus_run_id
+            await conn.execute(
+                "UPDATE generator_strategies SET fitness_json = ? WHERE id = ?",
+                (json.dumps(existing, default=str), strategy_id),
+            )
+            await conn.commit()
+
     async def get_run_error_message(self, run_id: str) -> str | None:
         """Retorna el error_message de un run, o None si no existe o está vacío."""
         conn = self._db._conn

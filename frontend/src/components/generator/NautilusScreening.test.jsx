@@ -199,3 +199,81 @@ describe('ConfigPanel Nautilus toggle → use_nautilus in run payload (S1)', () 
     vi.restoreAllMocks()
   })
 })
+
+// ── PR3: Promotion action in ResultsTable (SCREENING → fresh VALIDATED path) ──
+// TDD RED: tests written before the button/handler in ResultsTable.jsx
+// Covers: button presence only for SCREENING (generator nautilus context), onClick triggers
+// fetch to /api/nautilus/backtest/run with cache_mode:"none" + execution_mode for fresh
+// (no cache), plus follow-up /strategies/{id}/promote to inject lineage metadata.
+// Reuses existing nautilus launch contract (see NautilusPanel handleRun).
+
+describe('PR3 promotion action (ResultsTable SCREENING rows)', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    const mod = await import('../../hooks/useGenerator')
+    mod.useGeneratorStore.mockReturnValue(_storeWith([]))
+  })
+
+  it('renders "Validate fresh" button for SCREENING result_class rows (nautilus_native context)', async () => {
+    const mod = await import('../../hooks/useGenerator')
+    mod.useGeneratorStore.mockReturnValue(
+      _storeWith([_baseRow({ result_class: 'SCREENING', strategy_name: 'screening_strat', id: 7 })])
+    )
+    render(<ResultsTable />)
+    // Button text per narrow impl (may be "Validate fresh" or "Validate fresh (promote...)")
+    expect(screen.getByText(/Validate fresh/i)).toBeInTheDocument()
+  })
+
+  it('does NOT render "Validate fresh" button for non-SCREENING rows', async () => {
+    const mod = await import('../../hooks/useGenerator')
+    mod.useGeneratorStore.mockReturnValue(
+      _storeWith([_baseRow({ result_class: 'LEGACY', strategy_name: 'legacy_strat', id: 8 })])
+    )
+    render(<ResultsTable />)
+    expect(screen.queryByText(/Validate fresh/i)).not.toBeInTheDocument()
+  })
+
+  it('on promote click for SCREENING row: launches fresh nautilus (cache_mode none, no cache flags) + records promotion metadata', async () => {
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ date_from: '2026-03-10', date_to: '2026-03-12', initial_capital: 1000, leverage: 5 }) }) // run detail
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 42, yaml_content: 'name: foo\ndirection: LONG\n...' }) }) // strat detail
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ run_id: 'nautilus_val_999', status: 'running' }) }) // nautilus /run fresh
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'recorded' }) }) // mark promote
+
+    globalThis.fetch = mockFetch
+
+    const mod = await import('../../hooks/useGenerator')
+    const fakeLoadRun = vi.fn()
+    mod.useGeneratorStore.mockReturnValue({
+      ..._storeWith([_baseRow({ result_class: 'SCREENING', strategy_name: 'promo_strat', id: 42 })]),
+      selectedRunId: 'gen_123',
+      loadRun: fakeLoadRun,
+    })
+
+    render(<ResultsTable />)
+    const btn = screen.getByText(/Validate fresh/i)
+    fireEvent.click(btn)
+
+    await waitFor(() => {
+      // At least 3 calls: run, strat detail, nautilus run
+      expect(mockFetch).toHaveBeenCalled()
+    })
+
+    // The nautilus launch call must use fresh params (cache_mode none)
+    const nautilusCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/nautilus/backtest/run'))
+    expect(nautilusCall).toBeTruthy()
+    const nautilusBody = JSON.parse(nautilusCall[1].body)
+    expect(nautilusBody.cache_mode).toBe('none')
+    expect(nautilusBody.execution_mode).toBe('nautilus_trade_fill')
+    expect(nautilusBody.yaml_content).toBeTruthy()
+    expect(nautilusBody.date_from).toBe('2026-03-10')
+
+    // Follow-up metadata record
+    const markCall = mockFetch.mock.calls.find((c) => String(c[0]).includes('/promote'))
+    expect(markCall).toBeTruthy()
+    const markBody = JSON.parse(markCall[1].body)
+    expect(markBody.nautilus_run_id).toBe('nautilus_val_999')
+
+    delete globalThis.fetch
+  })
+})

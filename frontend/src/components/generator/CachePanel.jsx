@@ -134,6 +134,7 @@ function CachePanel() {
   const [warmupDays, setWarmupDays] = useState(14)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [nautilusStatus, setNautilusStatus] = useState(null)
   const pollTimer = useRef(null)
 
   const fetchStatus = async () => {
@@ -151,6 +152,50 @@ function CachePanel() {
       }
     } catch (e) {
       setError(`Cache status: ${e.message}`)
+    }
+  }
+
+  const fetchNautilusStatus = async () => {
+    try {
+      // Use the Generator date range if possible (fallback broad)
+      const qs = `?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`
+      const r = await fetch(`${API_BASE}/api/cache/nautilus-status${qs}`)
+      if (!r.ok) return
+      const j = await r.json()
+      setNautilusStatus(j)
+    } catch {
+      // non-fatal for basic panel
+    }
+  }
+
+  const handleBuildNautilus = async () => {
+    setError(null)
+    setBusy(true)
+    try {
+      const r = await fetch(`${API_BASE}/api/cache/build-nautilus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          date_from: dateFrom,
+          date_to: dateTo,
+          symbol: 'btcusdt',
+          workers: Math.max(1, Math.min(32, parseInt(workers, 10) || 1)),
+          chunk_days: Math.max(1, Math.min(365, parseInt(chunkDays, 10) || 30)),
+          warmup_days: Math.max(0, Math.min(90, parseInt(warmupDays, 10) || 0)),
+        }),
+      })
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        throw new Error(detail.detail || `HTTP ${r.status}`)
+      }
+      const j = await r.json()
+      setJob(j)
+      // Refresh nautilus coverage after kickoff (job will fill gaps)
+      setTimeout(fetchNautilusStatus, 800)
+    } catch (e) {
+      setError(`Nautilus build: ${e.message}`)
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -183,6 +228,7 @@ function CachePanel() {
   useEffect(() => {
     fetchStatus()
     fetchActiveJob()
+    fetchNautilusStatus()
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
   }, [])
 
@@ -192,7 +238,10 @@ function CachePanel() {
     const interval = isActive ? 2000 : 8000
     pollTimer.current = setInterval(() => {
       fetchActiveJob()
-      if (!isActive) fetchStatus()  // refrescar coverage solo en idle
+      if (!isActive) {
+        fetchStatus()
+        fetchNautilusStatus()
+      }
     }, interval)
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
   }, [job?.status])
@@ -387,7 +436,37 @@ function CachePanel() {
         </div>
       </div>
 
-      {/* Job display */}
+      {/* Nautilus Cache Build (PR2) — for Generator use_nautilus / mass batch SCREENING.
+          Reuses the same form fields (workers/chunk/warmup) for simplicity.
+          Posts to /api/cache/build-nautilus (triggers venv-nautilus + build_cache_nautilus.py).
+          Coverage via /api/cache/nautilus-status (leverages check_nautilus_cache_coverage).
+          Jobs appear in shared /jobs + log tail. Result class is always SCREENING; validate finalists with fresh replay.
+      */}
+      <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed #334155' }}>
+        <div style={{ ...styles.title, color: '#60a5fa', marginBottom: 6 }}>Nautilus Cache Build (SCREENING only — Generator /run use_nautilus=true)</div>
+        <div style={styles.formRow}>
+          <button
+            style={{ ...styles.btn, background: '#3b82f6' }}
+            onClick={handleBuildNautilus}
+            disabled={busy || isActive}
+            title="Build Nautilus-native cache for the selected range. Use for Generator mass-batch SCREENING runs. Always followed by fresh Nautilus replay for VALIDATED finalists."
+          >
+            Build Nautilus Cache
+          </button>
+          <span style={{ color: '#64748b', fontSize: 9, marginLeft: 8 }}>
+            (chunk {chunkDays}d + warmup {warmupDays}d; workers param accepted for future)
+          </span>
+        </div>
+        {/* Nautilus coverage summary (populated from /nautilus-status) */}
+        {nautilusStatus && (
+          <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 4 }}>
+            Nautilus coverage: {nautilusStatus.has_full_coverage ? 'FULL' : `${(nautilusStatus.uncovered_dates || []).length} gaps`} 
+            {nautilusStatus.build_command && ` · cmd: ${nautilusStatus.build_command}`}
+          </div>
+        )}
+      </div>
+
+      {/* Job display (covers both legacy and nautilus jobs via shared /jobs) */}
       {job && (
         <div style={styles.jobBox}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -396,6 +475,7 @@ function CachePanel() {
               <span style={{ marginLeft: 6 }}>
                 {job.date_from} → {job.date_to}
                 {job.workers > 1 && ` · ${job.workers} workers`}
+                {(job.build_type === 'nautilus' || job.mode === 'nautilus') && ' · NAUTILUS'}
                 {job.elapsed_seconds != null && ` · ${job.elapsed_seconds}s`}
               </span>
             </div>

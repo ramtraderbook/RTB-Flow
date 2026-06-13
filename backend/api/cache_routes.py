@@ -392,3 +392,213 @@ async def cancel_job(job_id: str) -> dict:
         logger.warning("Error cancelando job %s: %s", job_id, exc)
         raise HTTPException(status_code=500, detail=str(exc))
     return job.to_dict()
+
+
+# ── B3 PR2: Nautilus-native cache build endpoint + coverage status ────────────
+# Reuses the existing _CacheJob / jobs machinery (shared with legacy /build).
+# Triggers scripts/build_cache_nautilus.py under the isolated .venv-nautilus Python.
+# Accepts workers in body (UI parity + future script extension) but current build
+# script runs chunks serially (no --workers flag). Idempotent fills gaps.
+# Leverages existing check_nautilus_cache_coverage for /nautilus-status actionable report.
+
+
+def _get_nautilus_venv_python() -> str:
+    """Resolve .venv-nautilus Python. Same contract as generator_routes (no sys.executable fallback)."""
+    import backend.config as _cfg
+    venv_path: str = _cfg.NAUTILUS_VENV_PATH or os.environ.get("NAUTILUS_VENV_PATH", "")
+    if not venv_path:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured. "
+                "Set NAUTILUS_VENV_PATH in .env pointing to the .venv-nautilus python executable."
+            ),
+        )
+    if not os.path.isfile(venv_path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nautilus engine unavailable: NAUTILUS_VENV_PATH executable not found: {venv_path}",
+        )
+    return venv_path
+
+
+class NautilusBuildBody(BaseModel):
+    """Body for Nautilus cache build (subset of legacy + same chunk/warmup semantics)."""
+    date_from: str
+    date_to: str
+    symbol: str = "btcusdt"
+    chunk_days: int = 30
+    warmup_days: int = 14
+    workers: int = 1  # accepted for UI + future; current script is single-process chunk loop
+
+
+@router.post("/build-nautilus")
+async def cache_build_nautilus(body: NautilusBuildBody) -> dict:
+    """Dispara build del Nautilus-native indicator cache (SCREENING use only).
+
+    Usa venv-nautilus + scripts/build_cache_nautilus.py .
+    No bloquea backend. Retorna job (reutiliza /jobs polling + log tail).
+    """
+    # Validaciones (paridad con legacy build)
+    try:
+        datetime.strptime(body.date_from, "%Y-%m-%d")
+        datetime.strptime(body.date_to, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date_from/date_to deben ser YYYY-MM-DD")
+
+    if body.date_from > body.date_to:
+        raise HTTPException(status_code=400, detail="date_from > date_to")
+
+    if body.chunk_days < 1 or body.chunk_days > 365:
+        raise HTTPException(status_code=400, detail="chunk_days debe estar entre 1 y 365")
+    if body.warmup_days < 0 or body.warmup_days > 90:
+        raise HTTPException(status_code=400, detail="warmup_days debe estar entre 0 y 90")
+    if body.workers < 1 or body.workers > 32:
+        raise HTTPException(status_code=400, detail="workers debe estar entre 1 y 32")
+
+    job_id = f"nautilus_cache_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    # Reutilizamos _CacheJob; marcamos mode para distinguir en UI/jobs
+    job = _CacheJob(
+        job_id, body.date_from, body.date_to, body.symbol, "nautilus",
+        body.workers, body.chunk_days, body.warmup_days,
+    )
+    _JOBS[job_id] = job
+    _prune_jobs()
+
+    logs_dir = Path("logs")
+    logs_dir.mkdir(exist_ok=True)
+    job.log_path = logs_dir / f"nautilus_cache_build_{job_id}.log"
+
+    venv_python = _get_nautilus_venv_python()
+
+    cmd = [
+        venv_python,
+        "scripts/build_cache_nautilus.py",
+        "--from", body.date_from,
+        "--to", body.date_to,
+        "--symbol", body.symbol,
+        "--chunk-days", str(body.chunk_days),
+        "--warmup-days", str(body.warmup_days),
+        # workers not passed (script does not accept; runs chunk loop internally)
+    ]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+    try:
+        fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
+        proc = subprocess.Popen(
+            cmd, cwd=os.getcwd(),
+            stdout=fh, stderr=subprocess.STDOUT, env=env,
+        )
+    except Exception as exc:
+        job.status = "failed"
+        job.error = f"Failed to launch Nautilus cache build: {exc}"
+        job.finished_at = time.time()
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    job.proc = proc
+    job.started_at = time.time()
+    job.status = "running"
+
+    async def _watch() -> None:
+        try:
+            rc = await asyncio.to_thread(proc.wait)
+            job.return_code = rc
+            job.finished_at = time.time()
+            if job.status == "cancelled":
+                pass
+            elif rc == 0:
+                job.status = "completed"
+            else:
+                job.status = "failed"
+                job.error = f"Subprocess exited with code {rc}"
+        except Exception as exc:
+            job.status = "failed"
+            job.error = str(exc)
+            job.finished_at = time.time()
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    asyncio.create_task(_watch(), name=f"nautilus-cache-watch-{job_id}")
+
+    logger.info(
+        "Nautilus cache build job %s started: %s → %s (pid=%s, venv=%s)",
+        job_id, body.date_from, body.date_to, proc.pid, venv_python,
+    )
+
+    d = job.to_dict()
+    # Surface that this is nautilus build (for UI discrimination)
+    d["build_type"] = "nautilus"
+    return d
+
+
+@router.get("/nautilus-status")
+async def nautilus_cache_status(
+    symbol: str = "btcusdt",
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict:
+    """Actionable Nautilus cache coverage status.
+
+    Leverages the PR1 check_nautilus_cache_coverage helper.
+    Returns uncovered_dates + exact build_command for the UI "Nautilus Cache Build" panel.
+    Safe to call from system Python (check does not require nautilus_trader at runtime).
+    """
+    try:
+        from backend_nautilus.backtest.cache import (
+            check_nautilus_cache_coverage,
+            CacheContractError,
+        )
+        from pathlib import Path as _P
+    except Exception as exc:
+        return {
+            "error": f"Nautilus cache contract unavailable: {exc}",
+            "nautilus_available": False,
+            "uncovered_dates": [],
+            "build_command": "",
+            "has_full_coverage": False,
+        }
+
+    cache_dir = _P(os.environ.get(
+        "NAUTILUS_CACHE_DIR",
+        "data/nautilus_indicator_cache/btcusdt_precise",
+    ))
+
+    # If no explicit range, use broad defaults (UI will typically pass the Generator range)
+    df = date_from or "2026-01-01"
+    dt = date_to or "2026-06-30"
+
+    try:
+        report = check_nautilus_cache_coverage(
+            date_from=df,
+            date_to=dt,
+            symbol=symbol,
+            cache_dir=cache_dir,
+        )
+    except CacheContractError as exc:
+        return {
+            "error": str(exc),
+            "nautilus_available": True,
+            "uncovered_dates": [],
+            "build_command": "",
+            "has_full_coverage": False,
+        }
+
+    return {
+        "symbol": symbol,
+        "cache_dir": str(cache_dir),
+        "date_from": df,
+        "date_to": dt,
+        "uncovered_dates": report.uncovered_dates,
+        "build_command": report.build_command,
+        "has_full_coverage": len(report.uncovered_dates) == 0,
+        "resolved_context": {
+            "symbol": report.resolved_context.symbol,
+            "code_hash": report.resolved_context.code_hash,
+            "actor_plan_hash": report.resolved_context.actor_plan_hash,
+            "execution_mode": report.resolved_context.execution_mode,
+        },
+        "nautilus_available": True,
+    }

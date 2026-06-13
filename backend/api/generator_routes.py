@@ -2,9 +2,9 @@
 Endpoints REST del Generador de Estrategias — RTB-Flow v1.0
 
 Prefijo: /api/generator
-12 endpoints: run, run-manual, validate-yaml, stop, status, runs, runs/{id},
+13 endpoints: run, run-manual, validate-yaml, stop, status, runs, runs/{id},
               runs/{id}/strategies, strategies/{id}, strategies/{id}/yaml,
-              strategies/{id}/save, catalog
+              strategies/{id}/save, strategies/{id}/promote, catalog
 """
 
 from __future__ import annotations
@@ -138,6 +138,15 @@ class StopBody(BaseModel):
 
 class SaveBody(BaseModel):
     pass   # sin body extra; usa el strategies_dir del engine
+
+
+class PromoteFreshBody(BaseModel):
+    """Body for recording SCREENING→VALIDATED promotion lineage (PR3).
+    nautilus_run_id is the fresh replay run (cache_mode=none) launched from the
+    Generator UI against the same strategy YAML + dates. The mark endpoint
+    injects the link into the screening strategy's fitness_json.
+    """
+    nautilus_run_id: str
 
 
 # ── Modelos Pydantic — LLM runs ───────────────────────────────────────────────
@@ -1342,6 +1351,30 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         "strategy_id": strategy_id,
         "path": path,
         "status": "saved",
+    }
+
+
+@router.post("/strategies/{strategy_id}/promote")
+async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> dict:
+    """PR3 narrow: Record promotion metadata linking a Generator SCREENING result
+    (nautilus_native cache) to a fresh Nautilus replay run (cache_mode=none).
+    Reuses the existing fitness_json blob (no new DB column).
+    The actual fresh launch is performed by the caller (UI) via POST
+    /api/nautilus/backtest/run (reuse of canonical nautilus launch machinery).
+    On success the UI follows up with this mark so lineage is persisted and
+    visible on re-load / expand (in fitness_json.promoted_to_nautilus_run_id).
+    Enforces the promotion ladder: SCREENING rows are the only ones that should
+    ever call this; fresh replay is the gate to VALIDATED.
+    """
+    storage = _get_storage()
+    try:
+        await storage.record_strategy_promotion(strategy_id, body.nautilus_run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to record promotion: {exc}")
+    return {
+        "strategy_id": strategy_id,
+        "promoted_to": body.nautilus_run_id,
+        "status": "recorded",
     }
 
 
