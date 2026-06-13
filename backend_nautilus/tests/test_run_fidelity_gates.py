@@ -33,6 +33,14 @@ def test_pytest_args_for_scope_defaults_to_pr_without_incomplete_b2_tests():
     assert "backend_nautilus/tests/test_parity_ci_gate.py" in args
     assert "backend_nautilus/tests/test_native_parity_second_strategy.py" not in args
     assert "backend_nautilus/tests/test_native_parity_multiday.py" not in args
+    # PR scope deselects the @slow full-day planner-parity matrix (nightly-only) by
+    # node id, without a blanket `-m "not slow"` that would drop other @slow gates.
+    assert "--deselect" in args
+    assert (
+        "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix"
+        in args
+    )
+    assert "not slow" not in args
 
 
 def test_pytest_args_for_scope_adds_nightly_characterization_skeleton_only():
@@ -41,6 +49,8 @@ def test_pytest_args_for_scope_adds_nightly_characterization_skeleton_only():
     assert "backend_nautilus/tests/test_parity_ci_gate.py" in args
     assert "backend_nautilus/tests/test_native_parity_multiday.py" in args
     assert "backend_nautilus/tests/test_native_parity_second_strategy.py" not in args
+    # Nightly runs the planner-parity matrix — it must NOT be deselected.
+    assert "--deselect" not in args
 
 
 def test_summarize_characterization_keeps_untested_non_blocking():

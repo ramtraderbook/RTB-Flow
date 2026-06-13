@@ -33,7 +33,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 | UI confidence display | **DONE** | Badges and warnings in `NautilusPanel` (SCREENING/EXPERIMENTAL/untested) |
 | Compat fixed-slippage baseline | **DONE** | `compat_fixed_slippage` preserved as regression bridge; parity tests pass |
 | 19 indicator actors (Módulos 3.0/3.1/3.3) | **DONE** | Byte-exact parity; TechnicalIndicatorsActor (115 keys in 5 TFs) |
-| Actor dependency planner | **PARTIAL** | Planner exists; minimal plan not parity-equivalent (divergence confirmed) |
+| Actor dependency planner | **PARTIAL** | Planner exists; full plan stays canonical default. Prior minimal-plan divergence root-caused to 3 bugs in a now-deleted experimental plan (publish-interval 300_000ms vs 250ms, missing DeltaActor, short CVD seed) — the current planner closes them. A nightly parity matrix gate now PROVES dep==full per (strategy,day); see `nautilus-actor-planner-parity`. Remaining: multi-day fixture coverage + dep-plan promotion (separate change). |
 | Strict Nautilus-native cache contract | **DONE** | Physically distinct path, strict key, `SCREENING` only |
 | API/UI cache-mode clarity | **DONE** | `cache_mode=none|nautilus_native|legacy`; UI selector maps to API |
 | Legacy cache bridge | **RETAINED / DEPRECATED** | Compatibility screening only; not native cache validation |
@@ -61,7 +61,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 | Paper live uses `TradeSimulator`, no exec client | (LEGACY, pre-cutover) Paper/live are not same-path as backtest | Closed 2026-06-12 by nautilus-paper-native-same-path: LiveConfig + --execution-mode nautilus_trade_fill (native) is now default+enforced for paper; `TradeSimulator` marked legacy compat bridge for backtest regression only (see LiveConfig docstring). The structural gate is test_paper_parity + replay of live_capture. (jd-fix: remaining phrase cleaned to avoid implying current state.) |
 | Legacy bridge retained beside native cache | Operator confusion if docs are stale; bridge is compatibility `SCREENING`, not native validation | Use `cache_mode` names and `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | Nautilus mass batch / Generator not integrated | Native cache is manual/bounded screening, not full strategy-hunt automation yet | Phase 3 pending work units |
-| Actor planner parity not proven at scale | Minimal plan diverges in PnL (2 trades: +0.99 vs +4.35) | `NAUTILUS_COMPLETION_PLAN.md` §Hallazgo nuevo |
+| Actor planner parity proof in progress | Nightly parity matrix (`test_planner_parity_matrix`, @slow) added by `nautilus-actor-planner-parity`: asserts dependency-plan == full-plan byte-exact (per-trade + aggregate metrics) per (strategy, day) cell; deselected from the PR gate. The historical PnL divergence (2 trades: +0.99 vs +4.35) was a now-deleted experimental plan, not the live planner. Remaining: commit multi-day fixtures so the matrix covers >1 day; dep-plan promotion is a separate gated change. |
 | No L2/depth fill model | Scalping fill fidelity is theoretical | `nautilus_l2_fill` not implemented |
 | Performance benchmark targets not stable | Full replay remains too slow for mass screening | Current playbook records commands/metadata only |
 

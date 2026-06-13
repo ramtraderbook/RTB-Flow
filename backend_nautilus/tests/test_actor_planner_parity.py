@@ -1,7 +1,17 @@
-"""Parity guard: dependency plan must match full plan behavior in compat path."""
+"""Parity guard: dependency plan must match full plan behavior in compat path.
+
+Phase 1 data (criterion 4 / nautilus-actor-planner-parity change):
+  CONFIRMED_DAYS  — committed aggTrades parquet days (guaranteed on all checkouts).
+  ParityCell      — frozen dataclass for a single matrix cell (strategy × day).
+  PARITY_CELLS    — complete comparison matrix; quarantined entries produce no test run.
+  _agg_metrics    — inline aggregate metrics; avoids BacktestMetrics.initial_capital dep.
+  assert_plan_parity — per-trade tuple + aggregate comparator (raises on first divergence).
+  test_planner_parity_matrix — @pytest.mark.slow, nightly-only parametrized matrix.
+"""
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
@@ -18,6 +28,52 @@ from backend_nautilus.backtest.engine_runner import (
 from backend_nautilus.signals.strategy_loader import load_strategies
 from backend_nautilus.signals.models import SignalCondition
 from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
+
+# ── Confirmed aggTrades days ───────────────────────────────────────────────────
+# Verified: 2026-03-10 exists in both:
+#   backend_nautilus/tests/fixtures/data/btcusdt/aggTrades/2026-03-10.parquet (committed)
+#   data/btcusdt/aggTrades/2026-03-10.parquet (local, gitignored)
+# Additional local parquet days are present in data/btcusdt/aggTrades/ but are NOT
+# committed fixtures — cells using them are automatically skipped on CI.
+CONFIRMED_DAYS: tuple[str, ...] = (
+    "2026-03-10",  # committed fixture — guaranteed on all checkouts
+)
+
+
+@dataclass(frozen=True)
+class ParityCell:
+    """Matrix cell for actor-planner parity test.
+
+    Attributes:
+        strategy:   Strategy YAML name (without .yaml extension).
+        day:        aggTrades date string (YYYY-MM-DD).
+        quarantine: Non-None reason string → cell is skipped, no test run generated.
+    """
+
+    strategy: str
+    day: str
+    quarantine: str | None = None
+
+
+# Matrix: in-scope strategies × confirmed days.
+# Quarantine reasoning is recorded inline for traceability.
+# Prerequisite for dep-plan promotion: ALL non-quarantined cells must pass nightly.
+PARITY_CELLS: list[ParityCell] = [
+    # ── In-scope strategies (distinct actor profiles, no liq_*/depth actors) ──
+    ParityCell("05152026_diagnostic_vwap_tap_fidelity", "2026-03-10"),
+    ParityCell("trapped_squeeze_long", "2026-03-10"),
+    ParityCell("vpoc_4h_breakout_long", "2026-03-10"),
+    ParityCell("05142026_test_generator_manual_vah_position_only", "2026-03-10"),
+    # ── Quarantined — liq_*/depth indicators require unported actors ──────────
+    ParityCell(
+        "momentum_long",
+        "2026-03-10",
+        quarantine=(
+            "unported liq_*/depth actors — LiquidationActor and depth actors not in "
+            "canonical plan; strategy requires unsupported indicators"
+        ),
+    ),
+]
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +93,13 @@ REPLAY_START_MS = 1_773_100_800_000
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
 
-def _run_for_plan(strategy_name: str, actor_names: set[str] | None):
+def _run_for_plan(
+    strategy_name: str,
+    actor_names: set[str] | None,
+    *,
+    day: str = DAY,
+    max_ticks: int = 50_000,
+):
     registry, actors_with_bar, actors_tick = build_registry_and_actors(
         data_dir=DATA_DIR,
         replay_start_ms=REPLAY_START_MS,
@@ -63,7 +125,10 @@ def _run_for_plan(strategy_name: str, actor_names: set[str] | None):
         actors_tick=actors_tick,
     )
 
-    df = pd.read_parquet(AGG_TRADES).head(50_000)
+    agg_path = DATA_DIR / "btcusdt" / "aggTrades" / f"{day}.parquet"
+    df = pd.read_parquet(agg_path)
+    if max_ticks and max_ticks > 0:
+        df = df.head(max_ticks)
     result = run_replay_loop(
         df_trades=df,
         actors_with_bar=actors_with_bar,
@@ -147,3 +212,179 @@ def test_missing_dependency_detection_blocks_before_replay():
 
     assert plan.validation_status == "BLOCKED"
     assert "liq_fake_missing_dependency" in plan.coverage_summary()["unsupported_indicators"]
+
+
+# ── Criterion 4: dependency-plan vs full-plan parity AT SCALE ──────────────────
+# Approach A (see openspec/changes/nautilus-actor-planner-parity): keep the full
+# 19-actor plan as the executed canonical default; PROVE the dependency plan is
+# byte-exact-equivalent (per-trade + aggregate metrics) across a strategy × day
+# matrix. These tests only COMPARE / ASSERT — zero behavioral change to any
+# executed path. The full-day matrix is @slow / nightly (deselected from the PR
+# gate in scripts/run_fidelity_gates.py); a skipped cell is NOT a pass.
+
+
+def _trade_pnl(trade: dict):
+    """Realized pnl of a trade dict, tolerant of both ledger shapes."""
+    pnl = trade.get("pnl")
+    if pnl is None:
+        pnl = trade.get("realized_pnl")
+    return pnl
+
+
+def _agg_metrics(trade_history: list[dict]) -> dict:
+    """Aggregate metrics computed inline from trade_history (no BacktestMetrics dep).
+
+    Rounded to 6 decimals (determinism-key convention). Compared between full and
+    dependency plans to catch aggregate-level divergence even if per-trade tuples
+    happen to match.
+    """
+    pnls = [float(p) for p in (_trade_pnl(t) for t in trade_history) if p is not None]
+    total = len(pnls)
+    winners = sum(1 for p in pnls if p > 0)
+    losers = sum(1 for p in pnls if p < 0)
+    return {
+        "total_trades": total,
+        "total_pnl": round(sum(pnls), 6),
+        "winners": winners,
+        "losers": losers,
+        "win_rate": round(winners / total * 100.0, 6) if total else 0.0,
+    }
+
+
+def assert_plan_parity(cell, full_signals, full_trades, dep_signals, dep_trades) -> None:
+    """Raise on the first divergence between full-plan and dependency-plan results.
+
+    Compares per-trade tuples, signals, and aggregate metrics; diagnostics name the
+    matrix cell and the diverging field.
+    """
+    label = f"{cell.strategy}@{cell.day}"
+
+    full_t = [_normalize_trade(t) for t in full_trades]
+    dep_t = [_normalize_trade(t) for t in dep_trades]
+    assert dep_t == full_t, (
+        f"[{label}] per-trade divergence dependency-plan vs full-plan:\n"
+        f"  full={full_t!r}\n  dep ={dep_t!r}"
+    )
+
+    full_s = [_normalize_signal(s) for s in full_signals]
+    dep_s = [_normalize_signal(s) for s in dep_signals]
+    assert dep_s == full_s, f"[{label}] signal divergence dependency-plan vs full-plan"
+
+    full_m = _agg_metrics(full_trades)
+    dep_m = _agg_metrics(dep_trades)
+    for key in full_m:
+        assert dep_m[key] == full_m[key], (
+            f"[{label}] aggregate metric '{key}' diverged: "
+            f"full={full_m[key]} dep={dep_m[key]}"
+        )
+
+
+_LIVE_CELLS = [c for c in PARITY_CELLS if c.quarantine is None]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("cell", _LIVE_CELLS, ids=lambda c: f"{c.strategy}@{c.day}")
+def test_planner_parity_matrix(cell: ParityCell):
+    """Nightly: dependency plan == full plan byte-exact (trades + aggregate metrics).
+
+    Full-day replay per cell — @slow, nightly-only (deselected from the PR gate).
+    A skipped cell (missing data) is NOT a pass.
+    """
+    agg_path = DATA_DIR / "btcusdt" / "aggTrades" / f"{cell.day}.parquet"
+    if not agg_path.exists():
+        pytest.skip(f"aggTrades parquet absent for {cell.day} — cell skipped (NOT a pass)")
+
+    strategy = list(
+        load_strategies(str(STRATEGIES_DIR), strategy_name=cell.strategy).values()
+    )[0]
+    dependency_plan = plan_for_strategies(
+        [strategy],
+        mode="precise",
+        include_context=True,
+        planner_mode=PlannerMode.WARN,
+    )
+
+    full_signals, full_trades = _run_for_plan(
+        cell.strategy, actor_names=None, day=cell.day, max_ticks=0
+    )
+    dep_signals, dep_trades = _run_for_plan(
+        cell.strategy,
+        actor_names=set(dependency_plan.actors),
+        day=cell.day,
+        max_ticks=0,
+    )
+    assert_plan_parity(cell, full_signals, full_trades, dep_signals, dep_trades)
+
+
+def test_quarantined_cells_have_documented_reasons():
+    """Every quarantined matrix cell must record a non-empty reason (traceability)."""
+    quarantined = [c for c in PARITY_CELLS if c.quarantine is not None]
+    assert quarantined, "expected at least one quarantined cell (liq_*/depth strategies)"
+    for cell in quarantined:
+        assert cell.quarantine and cell.quarantine.strip(), (
+            f"{cell.strategy}@{cell.day} is quarantined without a reason"
+        )
+
+
+@pytest.mark.skipif(
+    not _DATA_AVAILABLE,
+    reason="aggTrades fixture data absent — skip actor-construction guard",
+)
+def test_volume_profile_actor_publish_interval_is_canonical():
+    """Regression pin for the prior experimental divergence root cause.
+
+    The VolumeProfileActor must publish at the canonical 250ms sim-time interval —
+    identical under any plan. The deleted experimental minimal plan used 300_000ms,
+    which staled vah_1D_position at 5m evaluation and shifted entries. Actors are
+    built plan-independently (engine_runner only filters the list), so this pins
+    that invariant: any future plan-dependent interval mutation fails loudly.
+    """
+    _registry, actors_with_bar, actors_tick = build_registry_and_actors(
+        data_dir=DATA_DIR,
+        replay_start_ms=REPLAY_START_MS,
+        instrument_id=INSTRUMENT_ID,
+        trader_id="PLANNER-PARITY-GUARD",
+        verbose=False,
+    )
+    vps = [
+        a
+        for a in (actors_with_bar + actors_tick)
+        if a.__class__.__name__ == "VolumeProfileActor"
+    ]
+    assert vps, "VolumeProfileActor must be present in the canonical actor set"
+    interval = getattr(vps[0], "_publish_interval_ms", None)
+    assert interval == 250, (
+        f"VolumeProfileActor publish interval drifted from canonical 250ms: {interval} "
+        f"(root cause of the prior experimental minimal-plan divergence)"
+    )
+
+
+# ── Comparator self-tests (fast, no replay) — prove the gate actually gates ────
+
+def _fake_trade(*, exit_price: float, realized_pnl: float) -> dict:
+    return {
+        "entry_side": "BUY",
+        "entry_time": 1,
+        "exit_time": 2,
+        "entry_price": 100.0,
+        "exit_price": exit_price,
+        "quantity": 1.0,
+        "realized_pnl": realized_pnl,
+    }
+
+
+def test_assert_plan_parity_passes_on_identical():
+    """No false positive: identical full/dep results must NOT raise."""
+    cell = ParityCell("synthetic", "2026-03-10")
+    full = [_fake_trade(exit_price=110.0, realized_pnl=10.0)]
+    dep = [_fake_trade(exit_price=110.0, realized_pnl=10.0)]
+    assert_plan_parity(cell, [], full, [], dep)  # must not raise
+
+
+def test_assert_plan_parity_detects_per_trade_divergence():
+    """The comparator must FAIL loudly (naming the cell) on a per-trade divergence."""
+    cell = ParityCell("synthetic", "2026-03-10")
+    full = [_fake_trade(exit_price=110.0, realized_pnl=10.0)]
+    dep = [_fake_trade(exit_price=111.0, realized_pnl=10.0)]  # different exit_price
+    with pytest.raises(AssertionError, match="synthetic@2026-03-10"):
+        assert_plan_parity(cell, [], full, [], dep)

@@ -27,6 +27,14 @@ BASE_GATE_ARGS = [
 NIGHTLY_EXTRA_ARGS = [
     "backend_nautilus/tests/test_native_parity_multiday.py",
 ]
+# The full-day actor-planner parity matrix (criterion 4) is nightly-only — a full
+# replay per (strategy, day) cell. Deselect it from the fast PR gate by node id so
+# it never balloons PR time. Deselecting by node id (not a blanket `-m "not slow"`)
+# keeps other @slow gate tests — e.g. the wall-clock gate — running in PR scope.
+PR_DESELECT_ARGS = [
+    "--deselect",
+    "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix",
+]
 PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {
     "test_no_wall_clock_backtest_paths.py": "wall_clock",
@@ -67,6 +75,8 @@ def _pytest_args_for_scope(gate_scope: str) -> list[str]:
     pytest_args = list(BASE_GATE_ARGS)
     if gate_scope == "nightly":
         pytest_args.extend(NIGHTLY_EXTRA_ARGS)
+    else:
+        pytest_args.extend(PR_DESELECT_ARGS)
     pytest_args.extend(PYTEST_OUTPUT_ARGS)
     return pytest_args
 

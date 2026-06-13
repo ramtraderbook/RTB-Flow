@@ -42,7 +42,12 @@ The nightly scope keeps the same hard structural expectations as PR scope, then 
   - `05152026_diagnostic_vwap_tap_fidelity`
   - `05142026_test_generator_manual_vah_position_only`
 - explicit `untested` cells when local aggTrades data is missing;
-- JSON artifact output at `results/parity_characterization/<run-date>.json`.
+- JSON artifact output at `results/parity_characterization/<run-date>.json`;
+- **actor-planner parity matrix** (`test_actor_planner_parity.py::test_planner_parity_matrix`, `@slow`):
+  asserts the dependency plan == the full 19-actor plan BYTE-EXACT (per-trade tuples + aggregate
+  metrics) per (strategy, day) cell. Deselected from the PR gate by node id (nightly-only). A
+  skipped cell (missing day data) is NOT a pass. The full plan remains the executed canonical
+  default; this gate is the prerequisite proof for any future dependency-plan promotion.
 
 ## Hard-blocking vs diagnostic semantics
 
