@@ -53,8 +53,12 @@ except FileNotFoundError:
     _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 
-# Subprocess timeout per run. Each full-day replay takes ~3-4 min.
-RUN_TIMEOUT_S = 540
+# Subprocess timeout per run. A full-day native replay is slow BY DESIGN
+# (Lane B validation: millions of aggTrade ticks -> real SimulatedExchange fills);
+# measured ~6 min for the diagnostic strategy and more for heavier days/strategies.
+# Generous cap so a long-but-correct full-day parity/characterization cell is never
+# misread as a failure. This is a ceiling, not a wait — fast cells return immediately.
+RUN_TIMEOUT_S = 1800
 
 
 TradeRecord = dict[str, Any]
