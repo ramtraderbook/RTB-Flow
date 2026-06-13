@@ -23,6 +23,14 @@ STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
 
 DIAGNOSTIC_STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 
+# A bounded run is fast; a full-day native replay is slow BY DESIGN — it is the
+# Lane B validation path (millions of aggTrade ticks → real SimulatedExchange
+# fills), not the cached screening lane. Give the full-day determinism gate a
+# generous per-run subprocess budget so it asserts bit-exact reproducibility
+# without spurious TimeoutExpired failures that masquerade as determinism breaks.
+_BOUNDED_RUN_TIMEOUT_S = 300
+_FULL_DAY_RUN_TIMEOUT_S = 1800
+
 
 def _run_backtest_with_stdout(
     strategy: str,
@@ -31,6 +39,7 @@ def _run_backtest_with_stdout(
     max_ticks: int = 0,
     execution_mode: str = "compat_fixed_slippage",
     extra_args: list[str] | None = None,
+    timeout_s: int = _BOUNDED_RUN_TIMEOUT_S,
 ) -> tuple[dict, str]:
     """Run a single backtest and return (metrics.json, stdout)."""
     args = [
@@ -57,7 +66,7 @@ def _run_backtest_with_stdout(
             [sys.executable, str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py")] + args,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=timeout_s,
             env=env,
             cwd=str(PROJECT_ROOT),
         )
@@ -80,6 +89,7 @@ def _run_backtest(
     max_ticks: int = 0,
     execution_mode: str = "compat_fixed_slippage",
     extra_args: list[str] | None = None,
+    timeout_s: int = _BOUNDED_RUN_TIMEOUT_S,
 ) -> dict:
     """Run a single backtest and return parsed metrics.json."""
     args = [
@@ -106,7 +116,7 @@ def _run_backtest(
             [sys.executable, str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py")] + args,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=timeout_s,
             env=env,
             cwd=str(PROJECT_ROOT),
         )
@@ -162,10 +172,19 @@ class TestBacktestDeterminism:
 
     @pytest.mark.slow
     def test_full_day_determinism_x3(self):
-        """3 identical full-day runs produce identical trade metrics."""
-        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
-        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
-        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10")
+        """3 identical full-day runs produce bit-exact identical trade metrics.
+
+        This is the Lane B (validation) determinism gate over a FULL trading day
+        of aggTrade ticks — slow by design (real native SimulatedExchange fills,
+        millions of ticks). It is `slow`-marked (out of the PR/fast suite) and
+        each run gets a generous subprocess budget so a long-but-correct replay
+        is never misread as a determinism failure. Determinism itself is also
+        covered fast by test_smoke_determinism_x3 (bounded) + the wall-clock-leak
+        gate; this adds full-day coverage.
+        """
+        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
 
         keys1 = _deterministic_keys(run1)
         keys2 = _deterministic_keys(run2)
