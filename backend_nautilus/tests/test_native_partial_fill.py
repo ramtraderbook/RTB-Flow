@@ -147,6 +147,121 @@ def test_exit_partial_fills_aggregate_fee_and_quantity_before_position_close() -
     assert trade["exit_price"] == 83_750.0
 
 
+def test_position_changed_partial_close_creates_closed_trade_and_preserves_remaining_open_trade() -> None:
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT"})
+    strategy.on_order_filled(_fill_event(quantity=0.20, commission=0.04))
+    strategy._pending_native_exit_reason = "take_profit_1"
+    strategy._pending_native_exit = {
+        "intended_price": 83_700.0,
+        "exit_price": 83_700.0,
+        "intended_time": 1_773_148_250_000_000_000,
+        "close_pct": 50.0,
+    }
+    strategy.on_order_filled(
+        _fill_event(
+            quantity=0.10,
+            commission=0.02,
+            order_side="SELL",
+            client_order_id="CID-EXIT",
+        )
+    )
+
+    strategy.on_position_changed(
+        SimpleNamespace(
+            ts_event=1_773_148_300_000_000_000,
+            position_id="POS-1",
+            signed_qty=0.10,
+            avg_px_close=83_750.0,
+            realized_pnl=6.25,
+        )
+    )
+
+    assert len(strategy.native_trade_history) == 2
+    partial_trade = strategy.native_trade_history[0]
+    remaining_trade = strategy.native_trade_history[1]
+
+    assert partial_trade["status"] == "CLOSED"
+    assert partial_trade["is_partial"] is True
+    assert partial_trade["exit_reason"] == "take_profit_1"
+    assert partial_trade["entry_quantity"] == 0.10
+    assert partial_trade["entry_fee"] == 0.02
+    assert partial_trade["exit_fee"] == 0.02
+    assert partial_trade["realized_pnl"] == 6.25
+
+    assert remaining_trade["status"] == "OPEN"
+    assert remaining_trade["entry_quantity"] == 0.10
+    assert remaining_trade["entry_fee"] == 0.02
+    assert remaining_trade["remaining_quantity"] == 0.10
+    assert remaining_trade.get("exit_fee") is None
+    assert remaining_trade.get("exit_fill_quantity") is None
+    assert strategy._native_current_equity == 1_006.25
+    assert strategy._native_ledger.equity_snapshots[-1]["equity"] == 1_006.25
+
+
+def test_native_trades_for_metrics_exports_partial_trade_before_final_close() -> None:
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT-TP1", "CID-EXIT-FINAL"})
+    strategy.on_order_filled(_fill_event(quantity=0.20, commission=0.04))
+    strategy._pending_native_exit_reason = "take_profit_1"
+    strategy._pending_native_exit = {
+        "intended_price": 83_700.0,
+        "exit_price": 83_700.0,
+        "intended_time": 1_773_148_250_000_000_000,
+        "close_pct": 50.0,
+    }
+    strategy.on_order_filled(
+        _fill_event(
+            quantity=0.10,
+            commission=0.02,
+            order_side="SELL",
+            client_order_id="CID-EXIT-TP1",
+        )
+    )
+    strategy.on_position_changed(
+        SimpleNamespace(
+            ts_event=1_773_148_300_000_000_000,
+            position_id="POS-1",
+            signed_qty=0.10,
+            avg_px_close=83_750.0,
+            realized_pnl=6.25,
+        )
+    )
+
+    strategy._pending_native_exit_reason = "stop_loss"
+    strategy._pending_native_exit = {
+        "intended_price": 83_400.0,
+        "exit_price": 83_400.0,
+        "intended_time": 1_773_148_500_000_000_000,
+        "close_pct": 100.0,
+    }
+    strategy.on_order_filled(
+        _fill_event(
+            quantity=0.10,
+            commission=0.02,
+            order_side="SELL",
+            client_order_id="CID-EXIT-FINAL",
+        )
+    )
+    strategy.on_position_closed(
+        SimpleNamespace(
+            ts_event=1_773_148_500_000_000_000,
+            position_id="POS-1",
+            avg_px_close=83_400.0,
+            realized_pnl=-1.0,
+        )
+    )
+
+    trades = strategy.native_trades_for_metrics()
+
+    assert [trade["exit_reason"] for trade in trades] == ["take_profit_1", "stop_loss"]
+    assert [trade["is_partial"] for trade in trades] == [True, False]
+    assert [trade["entry_time"] for trade in trades] == [
+        1_773_148_200_000_000_000,
+        1_773_148_200_000_000_000,
+    ]
+
+
 def test_position_closed_exit_time_never_precedes_entry_time() -> None:
     strategy = _build_strategy()
     strategy._native_submitted_client_ids.add("CID-ENTRY")

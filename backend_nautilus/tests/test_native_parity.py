@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any, TypedDict, cast
 
 import pytest
 
@@ -46,12 +47,87 @@ try:
     DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
     _DATA_AVAILABLE = True
 except FileNotFoundError:
-    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    DATA_DIR = (
+        PROJECT_ROOT / "data"
+    )  # placeholder — never accessed when _DATA_AVAILABLE=False
     _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
 
 # Subprocess timeout per run. Each full-day replay takes ~3-4 min.
 RUN_TIMEOUT_S = 540
+
+
+TradeRecord = dict[str, Any]
+MetricsRecord = dict[str, Any]
+
+
+class BacktestOutputs(TypedDict):
+    trades: list[TradeRecord]
+    metrics: MetricsRecord
+    closed_trades: list[TradeRecord]
+
+
+def _build_backtest_cmd(
+    *,
+    strategy: str,
+    day: str,
+    data_dir: Path,
+    output_dir: Path,
+) -> list[str]:
+    """Build the shared one-day backtest command for a strategy/day pair."""
+    return [
+        RUNNER,
+        str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"),
+        "--strategy",
+        strategy,
+        "--from",
+        day,
+        "--to",
+        day,
+        "--planner-mode",
+        "warn",
+        "--fees-pct",
+        "0.055",
+        "--data-dir",
+        str(data_dir),
+        "--output",
+        str(output_dir),
+    ]
+
+
+def _run_backtest_subprocess(
+    *,
+    base_cmd: list[str],
+    execution_mode: str,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Run one parity subprocess for the requested execution mode."""
+    return subprocess.run(
+        base_cmd + ["--execution-mode", execution_mode],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=RUN_TIMEOUT_S,
+        env=env,
+    )
+
+
+def _load_backtest_outputs(output_dir: Path) -> BacktestOutputs:
+    """Load trade/metric artifacts and derive closed trades for comparisons."""
+    trades = cast(
+        list[TradeRecord],
+        json.loads((output_dir / "trades.json").read_text(encoding="utf-8")),
+    )
+    metrics = cast(
+        MetricsRecord,
+        json.loads((output_dir / "metrics.json").read_text(encoding="utf-8")),
+    )
+    closed_trades = [trade for trade in trades if trade.get("status") != "OPEN"]
+    return {
+        "trades": trades,
+        "metrics": metrics,
+        "closed_trades": closed_trades,
+    }
 
 
 def _entry_seconds(trade: dict) -> float:
@@ -251,6 +327,61 @@ def test_parity_gate_catches_gross_fee_mismatch():
     )
 
 
+def test_build_backtest_cmd_uses_requested_day_strategy_and_output_dir(tmp_path):
+    cmd = _build_backtest_cmd(
+        strategy="momentum_long",
+        day="2026-03-11",
+        data_dir=tmp_path,
+        output_dir=tmp_path / "native",
+    )
+
+    assert cmd == [
+        RUNNER,
+        str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"),
+        "--strategy",
+        "momentum_long",
+        "--from",
+        "2026-03-11",
+        "--to",
+        "2026-03-11",
+        "--planner-mode",
+        "warn",
+        "--fees-pct",
+        "0.055",
+        "--data-dir",
+        str(tmp_path),
+        "--output",
+        str(tmp_path / "native"),
+    ]
+
+
+def test_load_backtest_outputs_filters_closed_trades(tmp_path):
+    output_dir = tmp_path / "compat"
+    output_dir.mkdir()
+    (output_dir / "trades.json").write_text(
+        json.dumps(
+            [
+                {"id": 1, "status": "CLOSED"},
+                {"id": 2, "status": "OPEN"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (output_dir / "metrics.json").write_text(
+        json.dumps({"total_trades": 2, "win_rate": 50.0}),
+        encoding="utf-8",
+    )
+
+    outputs = _load_backtest_outputs(output_dir)
+
+    assert outputs["trades"] == [
+        {"id": 1, "status": "CLOSED"},
+        {"id": 2, "status": "OPEN"},
+    ]
+    assert outputs["closed_trades"] == [{"id": 1, "status": "CLOSED"}]
+    assert outputs["metrics"] == {"total_trades": 2, "win_rate": 50.0}
+
+
 # ---------------------------------------------------------------------------
 # Integration test: full-day compat vs native subprocess comparison
 # ---------------------------------------------------------------------------
@@ -266,55 +397,53 @@ def test_compat_vs_native_parity_full_day():
     Runs compat and native separately (no --parity-report flag to avoid triple-run)
     then compares directly with the same logic as _compare_parity_metrics.
     """
-    with tempfile.TemporaryDirectory() as native_dir, \
-         tempfile.TemporaryDirectory() as compat_dir:
-
+    with (
+        tempfile.TemporaryDirectory() as native_dir,
+        tempfile.TemporaryDirectory() as compat_dir,
+    ):
         env = os.environ.copy()
-        env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT), env.get("PYTHONPATH", "")])
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(PROJECT_ROOT), env.get("PYTHONPATH", "")]
+        )
 
-        base_cmd = [
-            RUNNER,
-            str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"),
-            "--strategy", STRATEGY,
-            "--from", DAY, "--to", DAY,
-            "--planner-mode", "warn",
-            "--fees-pct", "0.055",
-            "--data-dir", str(DATA_DIR),
-        ]
+        compat_output_dir = Path(compat_dir)
+        native_output_dir = Path(native_dir)
+        compat_cmd = _build_backtest_cmd(
+            strategy=STRATEGY,
+            day=DAY,
+            data_dir=DATA_DIR,
+            output_dir=compat_output_dir,
+        )
+        native_cmd = _build_backtest_cmd(
+            strategy=STRATEGY,
+            day=DAY,
+            data_dir=DATA_DIR,
+            output_dir=native_output_dir,
+        )
 
         # -- Run compat baseline -----------------------------------------------
-        r_compat = subprocess.run(
-            base_cmd + ["--execution-mode", "compat_fixed_slippage", "--output", compat_dir],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=RUN_TIMEOUT_S,
+        r_compat = _run_backtest_subprocess(
+            base_cmd=compat_cmd,
+            execution_mode="compat_fixed_slippage",
             env=env,
         )
         assert r_compat.returncode == 0, r_compat.stderr[-3000:]
 
         # -- Run native (no --max-ticks, no --parity-report) -------------------
-        r_native = subprocess.run(
-            base_cmd + [
-                "--execution-mode", "nautilus_trade_fill",
-                "--output", native_dir,
-            ],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=RUN_TIMEOUT_S,
+        r_native = _run_backtest_subprocess(
+            base_cmd=native_cmd,
+            execution_mode="nautilus_trade_fill",
             env=env,
         )
         assert r_native.returncode == 0, r_native.stderr[-3000:]
 
         # -- Load outputs ------------------------------------------------------
-        compat_all = json.loads((Path(compat_dir) / "trades.json").read_text(encoding="utf-8"))
-        native_all = json.loads((Path(native_dir) / "trades.json").read_text(encoding="utf-8"))
-        native_metrics = json.loads((Path(native_dir) / "metrics.json").read_text(encoding="utf-8"))
-        compat_metrics = json.loads((Path(compat_dir) / "metrics.json").read_text(encoding="utf-8"))
-
-        compat_closed = [t for t in compat_all if t.get("status") != "OPEN"]
-        native_closed = [t for t in native_all if t.get("status") != "OPEN"]
+        compat_outputs = _load_backtest_outputs(compat_output_dir)
+        native_outputs = _load_backtest_outputs(native_output_dir)
+        compat_closed = compat_outputs["closed_trades"]
+        native_closed = native_outputs["closed_trades"]
+        compat_metrics = compat_outputs["metrics"]
+        native_metrics = native_outputs["metrics"]
 
         # -- ASSERTION 1 (PRIMARY): trade count --------------------------------
         # Fails first when strategy semantics diverge (e.g., tp1_close_pct bug
@@ -334,7 +463,7 @@ def test_compat_vs_native_parity_full_day():
         # a few seconds later; 300s is one bar, a safe tolerance for bar-granular
         # signal timing.
         BAR_S = 300
-        for i, (n, c) in enumerate(zip(nat, cmp)):
+        for i, (n, c) in enumerate(zip(nat, cmp, strict=True)):
             delta = abs(_entry_seconds(n) - _entry_seconds(c))
             assert delta <= BAR_S, (
                 f"Trade #{i + 1}: entry time delta {delta:.0f}s exceeds 1 bar ({BAR_S}s). "
@@ -343,7 +472,7 @@ def test_compat_vs_native_parity_full_day():
 
         # -- ASSERTION 3: exit reasons match per trade -------------------------
         # Same strategy YAML must produce the same exit path on the same data.
-        for i, (n, c) in enumerate(zip(nat, cmp)):
+        for i, (n, c) in enumerate(zip(nat, cmp, strict=True)):
             n_reason = n.get("exit_reason")
             c_reason = c.get("exit_reason")
             assert n_reason == c_reason, (

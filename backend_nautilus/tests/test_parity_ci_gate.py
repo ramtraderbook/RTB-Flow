@@ -25,6 +25,8 @@ B1 parity contract (informational / known mapping):
 This test runs in CI via the committed fixture dataset under
 backend_nautilus/tests/fixtures/data/. It prefers local data/ when available.
 """
+
+import importlib.util
 import json
 import os
 import subprocess
@@ -33,8 +35,12 @@ import warnings
 
 import pytest
 
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
+
 # ── Paths ──────────────────────────────────────────────────────────────────────
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
 CLI_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "run_backtest_nautilus.py")
 
@@ -46,11 +52,8 @@ def _resolve_nautilus_python() -> str | None:
     Fallback (Ramiro dev): known Nautilus venv path.
     Returns None when no suitable Python is available.
     """
-    try:
-        import nautilus_trader  # noqa: F401
+    if importlib.util.find_spec("nautilus_trader") is not None:
         return sys.executable
-    except ImportError:
-        pass
     # Windows dev fallback — the Nautilus project uses a dedicated venv
     venv_python = os.path.join(NAUTILUS_ROOT, ".venv-nautilus", "Scripts", "python.exe")
     if os.path.exists(venv_python):
@@ -64,7 +67,6 @@ TEST_STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 TEST_DAY = "2026-03-10"
 
 # ── Data directory resolution (fixture fallback for CI) ───────────────────────
-from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
 
 def _resolve_cli_data_dir() -> str:
@@ -78,6 +80,7 @@ def _resolve_cli_data_dir() -> str:
     )
     return str(data_dir)
 
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -87,14 +90,22 @@ def _run_backtest(execution_mode: str, tmp_path: str, data_dir: str) -> dict:
     cmd = [
         _PYTHON,
         CLI_SCRIPT,
-        "--strategy", TEST_STRATEGY,
-        "--from", TEST_DAY,
-        "--to", TEST_DAY,
-        "--max-ticks", "10000",
-        "--execution-mode", execution_mode,
-        "--data-dir", data_dir,
-        "--output", out_dir,
-        "--strategies-dir", os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
+        "--strategy",
+        TEST_STRATEGY,
+        "--from",
+        TEST_DAY,
+        "--to",
+        TEST_DAY,
+        "--max-ticks",
+        "10000",
+        "--execution-mode",
+        execution_mode,
+        "--data-dir",
+        data_dir,
+        "--output",
+        out_dir,
+        "--strategies-dir",
+        os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
     ]
     result = subprocess.run(
         cmd,
@@ -124,9 +135,19 @@ def _load_trades(execution_mode: str, tmp_path: str) -> list[dict]:
 # ── Exit reason normalization ──────────────────────────────────────────────────
 
 # Known naming equivalences between compat and native fill models.
-# Both mean "position closed at end of replay data" — only the naming differs.
+# Each mapping requires an explicit semantic rationale so parity audits stay
+# reviewable when native and compat emit different labels for the same event.
 _EXIT_REASON_MAP = {
-    "nautilus_position_closed": "END_OF_DATA",
+    "nautilus_position_closed": {
+        "native": "nautilus_position_closed",
+        "compat": "END_OF_DATA",
+        "rationale": "Both labels mean the remaining position was closed at the end of replay data.",
+    },
+    "end_of_data_force_close": {
+        "native": "end_of_data_force_close",
+        "compat": "END_OF_DATA",
+        "rationale": "Native marks the force-close signal before the final fill; compat exports the resulting end-of-data close.",
+    },
 }
 
 
@@ -134,7 +155,11 @@ def _normalize_exit_reason(reason: str | None) -> str | None:
     """Map native exit reasons to compat equivalents for structural comparison."""
     if reason is None:
         return None
-    return _EXIT_REASON_MAP.get(reason, reason)
+    mapping = _EXIT_REASON_MAP.get(reason)
+    if mapping:
+        assert mapping["native"] == reason
+        return str(mapping["compat"])
+    return reason
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -152,6 +177,27 @@ def _require_nautilus_python():
 
 
 # ── Tests ──────────────────────────────────────────────────────────────────────
+
+
+def test_exit_reason_map_entries_have_native_compat_and_rationale():
+    end_of_data_mapping = _EXIT_REASON_MAP["nautilus_position_closed"]
+    force_close_mapping = _EXIT_REASON_MAP["end_of_data_force_close"]
+
+    assert end_of_data_mapping == {
+        "native": "nautilus_position_closed",
+        "compat": "END_OF_DATA",
+        "rationale": "Both labels mean the remaining position was closed at the end of replay data.",
+    }
+    assert force_close_mapping["native"] == "end_of_data_force_close"
+    assert force_close_mapping["compat"] == "END_OF_DATA"
+    assert "force-close" in force_close_mapping["rationale"].lower()
+
+
+def test_normalize_exit_reason_uses_mapping_and_passthrough():
+    assert _normalize_exit_reason("nautilus_position_closed") == "END_OF_DATA"
+    assert _normalize_exit_reason("end_of_data_force_close") == "END_OF_DATA"
+    assert _normalize_exit_reason("take_profit_1") == "take_profit_1"
+    assert _normalize_exit_reason(None) is None
 
 
 def test_parity_trade_count_exact_match(tmp_path):
@@ -199,7 +245,9 @@ def test_parity_exit_reason_structural_match(tmp_path):
     trades_native = _load_trades("nautilus_trade_fill", str(tmp_path))
 
     compat_reasons = [t.get("exit_reason") for t in trades_compat]
-    native_reasons = [_normalize_exit_reason(t.get("exit_reason")) for t in trades_native]
+    native_reasons = [
+        _normalize_exit_reason(t.get("exit_reason")) for t in trades_native
+    ]
 
     assert compat_reasons == native_reasons, (
         f"Exit reason mismatch after normalization:\n"
@@ -235,7 +283,7 @@ def test_parity_pnl_diagnostic(tmp_path):
     )
 
     divergences = []
-    for i, (tc, tn) in enumerate(zip(trades_compat, trades_native)):
+    for i, (tc, tn) in enumerate(zip(trades_compat, trades_native, strict=True)):
         pnl_compat = float(tc.get("pnl_net", 0) or 0)
         pnl_native = float(tn.get("pnl_net", 0) or 0)
 
@@ -263,7 +311,8 @@ def test_parity_pnl_diagnostic(tmp_path):
             f"PnL divergence between native and compat "
             f"(B1 informational, B2 reconciles). "
             f"Native uses real aggTrade fills; compat uses fixed slippage.\n"
-            f"Max divergence: {max_finite:.2f}%\n{report}"
+            f"Max divergence: {max_finite:.2f}%\n{report}",
+            stacklevel=2,
         )
 
         # Structural safety net: fail on extreme divergence (>50%) which may

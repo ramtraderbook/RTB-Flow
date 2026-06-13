@@ -357,6 +357,7 @@ class YAMLSignalStrategy(Strategy):
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
                     "status": trade.get("status"),
+                    "is_partial": bool(trade.get("is_partial", False)),
                     "source": trade.get("source"),
                     "position_id": trade.get("position_id"),
                     "client_order_id": trade.get("entry_client_order_id"),
@@ -800,15 +801,99 @@ class YAMLSignalStrategy(Strategy):
             self._native_open_trade["status"] = "OPEN"
 
     def on_position_changed(self, event: Any) -> None:
-        """Record Nautilus PositionChanged events for native execution."""
+        """Record Nautilus PositionChanged events for native execution.
+
+        A PositionChanged carrying a pending exit reason plus a recorded exit fill
+        is a PARTIAL close (e.g. TP1 closing 50%). Split the open trade into a
+        CLOSED partial leg (flagged ``is_partial``) plus a fresh OPEN leg for the
+        remainder so metrics account for each independently. A full close fires
+        PositionClosed instead and is handled there.
+        """
         position = self._native_event_dict(event, "position_changed")
         self._native_ledger.record_position_event(position)
-        if self._native_open_trade is not None:
-            self._native_open_trade["position_id"] = (
-                position.get("position_id") or self._native_open_trade.get("position_id")
-            )
-            if position.get("quantity") is not None:
-                self._native_open_trade["remaining_quantity"] = position.get("quantity")
+        if self._native_open_trade is None:
+            return
+        self._native_open_trade["position_id"] = (
+            position.get("position_id") or self._native_open_trade.get("position_id")
+        )
+        if (
+            self._native_open_trade.get("exit_fill_quantity") is not None
+            and self._pending_native_exit_reason is not None
+        ):
+            self._record_native_partial_close(position)
+            return
+        if position.get("quantity") is not None:
+            self._native_open_trade["remaining_quantity"] = position.get("quantity")
+
+    def _record_native_partial_close(self, position: dict) -> None:
+        """Close the filled leg of a partial exit and reopen the remainder.
+
+        The existing open-trade row (already in native_trade_history) becomes the
+        CLOSED partial leg; a new OPEN row is appended for the surviving quantity.
+        Entry fees are split proportionally to the closed fraction.
+        """
+        open_trade = self._native_open_trade
+        if open_trade is None:
+            return
+
+        original_entry_qty = self._native_float(open_trade.get("entry_quantity"))
+        original_entry_fee = self._native_float(open_trade.get("entry_fee"))
+        closed_qty = self._native_float(open_trade.get("exit_fill_quantity"))
+        remaining_qty = self._native_float(position.get("quantity"))
+        if remaining_qty <= 0.0:
+            remaining_qty = max(original_entry_qty - closed_qty, 0.0)
+
+        closed_fraction = (
+            closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
+        )
+        partial_entry_fee = original_entry_fee * closed_fraction
+        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+
+        # New OPEN leg for the surviving quantity (entry-side fields copied from the
+        # original row before it is mutated into the closed leg below).
+        self._native_trade_counter += 1
+        remaining_trade = {
+            "id": self._native_trade_counter,
+            "strategy_name": open_trade.get("strategy_name", "native_nautilus"),
+            "entry_time": open_trade.get("entry_time"),
+            "entry_price": open_trade.get("entry_price"),
+            "entry_intended_price": open_trade.get("entry_intended_price"),
+            "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_quantity": remaining_qty,
+            "entry_fee": remaining_entry_fee,
+            "entry_side": open_trade.get("entry_side"),
+            "convergence_score": open_trade.get("convergence_score", 0),
+            "market_mode": open_trade.get("market_mode", ""),
+            "entry_client_order_id": open_trade.get("entry_client_order_id"),
+            "entry_order_id": open_trade.get("entry_order_id"),
+            "entry_position_id": open_trade.get("entry_position_id"),
+            "position_id": open_trade.get("position_id"),
+            "remaining_quantity": remaining_qty,
+            "is_partial": False,
+            "status": "OPEN",
+            "source": "nautilus_position_changed_partial",
+        }
+
+        # Transform the existing row into the CLOSED partial leg.
+        open_trade.update(
+            {
+                "entry_quantity": closed_qty,
+                "entry_fee": partial_entry_fee,
+                "exit_time": self._native_exit_time(position),
+                "exit_price": position.get("price") or position.get("avg_px_close"),
+                "realized_pnl": position.get("realized_pnl"),
+                "exit_reason": self._pending_native_exit_reason,
+                "is_partial": True,
+                "status": "CLOSED",
+                "exit_source": "nautilus_position_changed",
+            }
+        )
+        self._record_native_equity_snapshot(position)
+
+        self._native_ledger.record_trade(remaining_trade)
+        self._native_open_trade = remaining_trade
+        self._pending_native_exit_reason = None
+        self._pending_native_exit = None
 
     def on_position_closed(self, event: Any) -> None:
         """Record Nautilus PositionClosed events and close the native ledger row."""
