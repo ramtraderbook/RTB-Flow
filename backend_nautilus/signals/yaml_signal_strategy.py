@@ -340,12 +340,18 @@ class YAMLSignalStrategy(Strategy):
                     # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
                     # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
                     # Equity rolls on realized_pnl (net).
+                    # Open trades (no realized_pnl yet) must NOT report a fake 0.0
+                    # PnL — keep None so metrics never count an unrealized position
+                    # as a breakeven closed trade. Closed trades carry realized_pnl.
                     "pnl_gross": (
                         self._native_float(trade.get("realized_pnl"))
                         + self._native_float(trade.get("entry_fee"))
                         + self._native_float(trade.get("exit_fee"))
+                    ) if trade.get("realized_pnl") is not None else None,
+                    "pnl_net": (
+                        self._native_float(trade.get("realized_pnl"))
+                        if trade.get("realized_pnl") is not None else None
                     ),
-                    "pnl_net": self._native_float(trade.get("realized_pnl")),
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
                     "duration_seconds": duration,

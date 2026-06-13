@@ -203,8 +203,9 @@ def test_metrics_structure(cli_run_result):
 
     # Execution mode metadata
     assert "execution_mode" in m, "metrics.json missing execution_mode"
-    assert m["execution_mode"] == "compat_fixed_slippage", (
-        f"execution_mode must be compat_fixed_slippage when default is used. "
+    assert m["execution_mode"] == "nautilus_trade_fill", (
+        f"execution_mode must be nautilus_trade_fill when default is used "
+        f"(native is the canonical default since B1). "
         f"Got: {m['execution_mode']}"
     )
 
@@ -259,8 +260,8 @@ def test_report_txt_content(cli_run_result):
     assert "ACTOR PLAN" in content, "report.txt should include actor plan section"
     assert "Runtime plan" in content, "report.txt should include runtime plan metadata"
     assert "Execution:" in content, "report.txt should include Execution line"
-    assert "compat_fixed_slippage" in content, "report.txt should show execution mode as compat_fixed_slippage"
-    assert "NATIVE EXPERIMENTAL" not in content, "compat report must not include native block"
+    assert "nautilus_trade_fill" in content, "report.txt should show execution mode as nautilus_trade_fill (native default since B1)"
+    assert "NATIVE EXPERIMENTAL" not in content, "report must not include the removed experimental native block"
 
 
 def test_annotate_native_execution_metrics_summarizes_fill_deltas():
@@ -1888,9 +1889,12 @@ def test_native_trades_for_metrics_exports_entry_and_exit_fees():
         realized_pnl=0.20,
     ))
 
+    # Fees are exported as raw float values (percent magnitude, e.g. 0.055),
+    # NOT as unit-tagged strings. The Nautilus commission "0.055 USDT" is parsed
+    # to its numeric value via _native_float.
     trade = strat.native_trades_for_metrics()[0]
-    assert trade["entry_fee"] == "0.055 USDT"
-    assert trade["exit_fee"] == "0.056 USDT"
+    assert trade["entry_fee"] == pytest.approx(0.055)
+    assert trade["exit_fee"] == pytest.approx(0.056)
 
 
 def test_native_trades_for_metrics_exports_intended_prices_and_fill_deltas():
