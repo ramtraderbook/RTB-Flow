@@ -17,6 +17,11 @@ from pathlib import Path
 
 import pytest
 
+# The API layer requires FastAPI, which lives in the main backend venv — not in
+# .venv-nautilus. Skip this module cleanly when FastAPI is unavailable instead of
+# erroring at runtime, so the Nautilus venv suite stays green.
+pytest.importorskip("fastapi")
+
 # ── Path setup ─────────────────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:

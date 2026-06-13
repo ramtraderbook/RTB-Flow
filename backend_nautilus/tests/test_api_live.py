@@ -16,6 +16,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+# The API layer requires FastAPI, which lives in the main backend venv — not in
+# .venv-nautilus. Skip this module cleanly when FastAPI is unavailable instead of
+# erroring at runtime, so the Nautilus venv suite stays green.
+pytest.importorskip("fastapi")
+
 
 # ── Build a minimal FastAPI test app ──────────────────────────────────────────
 
