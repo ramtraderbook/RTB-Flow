@@ -2,8 +2,13 @@
 """Live paper trading entry point — Nautilus TradingNode (Fase 6.1a).
 
 Runs the full Nautilus Actor pipeline + YAMLSignalStrategy continuously against
-Binance Futures live market data. Fills are simulated by TradeSimulator (paper mode).
-No real orders are sent to Binance.
+Binance Futures live market data. Paper (default) uses native Nautilus execution
+(execution_mode=nautilus_trade_fill via LiveConfig, SandboxExecutionClient +
+SimulatedExchange events, strategy submit_order path, _sim=None). This is the
+same path validated in backtest. Compat TradeSimulator (compat_fixed_slippage)
+path remains available ONLY for backtest regression baselines and specific tests;
+it is the legacy bridge and MUST NOT activate for paper (enforced by default +
+routes/CLI pass-through). No real orders are sent to Binance (unless --testnet-exec).
 
 Usage:
     python scripts/run_live_nautilus.py \\
@@ -161,6 +166,17 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--verbose", "-v", action="store_true",
         help="Enable verbose logging (DEBUG level for backend_nautilus).",
+    )
+    parser.add_argument(
+        "--execution-mode",
+        default="nautilus_trade_fill",
+        choices=["nautilus_trade_fill", "compat_fixed_slippage"],
+        help=(
+            "Execution mode for the strategy. "
+            "For paper (default path, without --testnet-exec): MUST be nautilus_trade_fill "
+            "(native Sandbox/SimulatedExchange; compat_fixed_slippage is FORBIDDEN for paper to preserve fidelity with backtest). "
+            "compat_fixed_slippage is legacy/compat-only bridge retained for backtest regression baselines."
+        ),
     )
     return parser.parse_args()
 
@@ -805,6 +821,23 @@ def main() -> None:
     _load_dotenv(PROJECT_ROOT)
     args = parse_args()
 
+    # ── Guard for paper non-testnet-exec path (jd-fix per spec 'MUST' + design "no hidden TradeSimulator for paper")
+    # Only the paper lane (not --testnet-exec) is guarded. testnet-exec lane untouched.
+    # If user passes --execution-mode compat_fixed_slippage for paper: hard error + sys.exit(1).
+    # This enforces that paper always uses nautilus_trade_fill (Sandbox path) identical to backtest validation.
+    if not getattr(args, "testnet_exec", False):
+        exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
+        if exec_mode != "nautilus_trade_fill":
+            print(
+                "ERROR: --execution-mode compat_fixed_slippage is not permitted for the paper (non --testnet-exec) path.\n"
+                "Paper MUST use native nautilus_trade_fill (SandboxExecutionClient + SimulatedExchange events)\n"
+                "to preserve bit-for-bit fidelity with the backtest nautilus_trade_fill path.\n"
+                "TradeSimulator (compat_fixed_slippage) is the legacy compat bridge for backtest regression ONLY.\n"
+                "Omit --execution-mode or use --execution-mode nautilus_trade_fill (the default).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):
         args.testnet = True
@@ -912,9 +945,55 @@ def main() -> None:
     # Hard-exit if keys are absent so the error is clear (not a Nautilus ValueError).
     testnet_exec_api_key: Optional[str] = None
     testnet_exec_api_secret: Optional[str] = None
-    live_config = None
+    # (live_config construction moved earlier — always for paper path + testnet adds;
+    # see "LiveConfig (paper path always..." block above. The previous if/None block
+    # was removed by nautilus-paper-native-same-path SDD to avoid duplication and
+    # ensure LiveConfig exists for the default paper (non-testnet-exec) path.)
+
+    DATA_DIR = Path(args.data_dir)
+    INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+    # ── Instrument provider config ─────────────────────────────────────────────
+    try:
+        from nautilus_trader.adapters.binance.config import BinanceInstrumentProviderConfig
+        instrument_provider_config = BinanceInstrumentProviderConfig(
+            load_ids=frozenset({"BTCUSDT-PERP.BINANCE"}),
+        )
+    except ImportError:
+        instrument_provider_config = None
+
+    # ── Build BacktestConfig for TradeSimulator (compat regression only) ─────
+    sim_config = BacktestConfig(
+        strategy_file=strategy_path,
+        strategy_name=args.strategy,
+        date_from=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        date_to=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        mode="precise",
+        initial_capital=initial_capital,
+        leverage=args.leverage,
+        slippage_pct=args.slippage_pct,
+        taker_fee=args.fees_pct / 100.0,
+        data_dir=str(DATA_DIR),
+        verbose=True,
+    )
+
+    # ── LiveConfig (paper path always; testnet-exec adds exec_* fields) ────────
+    # This SDD (nautilus-paper-native-same-path): LiveConfig is now constructed
+    # for the default paper path (not only testnet_exec). It carries the
+    # execution_mode (from --execution-mode, default nautilus_trade_fill) and
+    # live_mode=True so that _build and YAMLSignalStrategyConfig receive explicit
+    # values instead of hardcodes. Testnet-exec lane continues to layer its
+    # exec_* fields (pass-through or override).
+    from backend_nautilus.live.config import LiveConfig
+    live_config = LiveConfig(
+        execution_mode=getattr(args, "execution_mode", "nautilus_trade_fill"),
+        live_mode=True,
+        # Thread CLI fee into LiveConfig so it is the declared source for paper instrument pre-seed.
+        # (paper_fee_rate / paper_slippage_bps were previously dead / split-truth; now paper path reads from here.)
+        paper_fee_rate=args.fees_pct / 100.0,
+        paper_slippage_bps=0.0,  # native paper: adverse slippage=0; fills at market via Sandbox (per LiveConfig doc)
+    )
     if getattr(args, "testnet_exec", False):
-        from backend_nautilus.live.config import LiveConfig
         from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe
 
         testnet_exec_api_key = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY")
@@ -932,42 +1011,13 @@ def main() -> None:
             )
             sys.exit(1)
 
-        live_config = LiveConfig(
-            testnet_exec=True,
-            exec_enabled=os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true",
-            exec_dry_run=os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false",
-            max_position_usdt=float(os.getenv("TESTNET_MAX_POSITION_USDT", "500")),
-            max_daily_loss_usdt=float(os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50")),
-            use_reduce_only=os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false",
-            max_leverage=int(os.getenv("TESTNET_MAX_LEVERAGE", "20")),
-        )
-
-    DATA_DIR = Path(args.data_dir)
-    INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
-
-    # ── Instrument provider config ─────────────────────────────────────────────
-    try:
-        from nautilus_trader.adapters.binance.config import BinanceInstrumentProviderConfig
-        instrument_provider_config = BinanceInstrumentProviderConfig(
-            load_ids=frozenset({"BTCUSDT-PERP.BINANCE"}),
-        )
-    except ImportError:
-        instrument_provider_config = None
-
-    # ── Build BacktestConfig for TradeSimulator ───────────────────────────────
-    sim_config = BacktestConfig(
-        strategy_file=strategy_path,
-        strategy_name=args.strategy,
-        date_from=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        date_to=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        mode="precise",
-        initial_capital=initial_capital,
-        leverage=args.leverage,
-        slippage_pct=args.slippage_pct,
-        taker_fee=args.fees_pct / 100.0,
-        data_dir=str(DATA_DIR),
-        verbose=True,
-    )
+        live_config.testnet_exec = True
+        live_config.exec_enabled = os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true"
+        live_config.exec_dry_run = os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false"
+        live_config.max_position_usdt = float(os.getenv("TESTNET_MAX_POSITION_USDT", "500"))
+        live_config.max_daily_loss_usdt = float(os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50"))
+        live_config.use_reduce_only = os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false"
+        live_config.max_leverage = int(os.getenv("TESTNET_MAX_LEVERAGE", "20"))
 
     # ── Build registry and actors via engine_runner ────────────────────────────
     # engine_runner.build_registry_and_actors() uses register_base() (TestClock stubs).
@@ -993,6 +1043,8 @@ def main() -> None:
             strategies_dir=args.strategies_dir,
             sim_config=sim_config,
             verbose=args.verbose,
+            execution_mode=live_config.execution_mode,
+            live_mode=live_config.live_mode,
         )
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
@@ -1112,12 +1164,19 @@ def main() -> None:
         )
 
     else:
-        # ── Paper (Sandbox) path — UNCHANGED from pre-WU-4.5 (ADR-3) ─────────
+        # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─
+        # LiveConfig(execution_mode=nautilus_trade_fill, live_mode=True) was threaded
+        # from CLI/args (or default) into _build_actors_and_strategy → YAMLSignalStrategyConfig.
+        # This makes paper use the identical Sandbox/SimulatedExchange path as
+        # backtest nautilus_trade_fill validation (strategy._sim=None, native ledger).
         # Sandbox exec client config (ADR-001 A', SDD-3):
         # SandboxExecutionClient wraps SimulatedExchange + BacktestExecClient.
-        # Fee model is embedded in make_instrument(taker_fee=...) pre-seeded below.
+        # Fee model sourced from live_config.paper_fee_rate (now the declared carrier for paper; CLI --fees-pct threaded).
+        # Previously split (sim_config.taker_fee from BacktestConfig/args) making paper_* dead code.
         # G3: SandboxExecutionClient emits AccountState in __init__ (before connect),
         #     so ExecEngine/portfolio must be registered before the client builds.
+        # TradeSimulator (compat) is NOT used for paper; it is the legacy bridge for
+        # backtest regression only (see LiveConfig docstring).
         paper_exec_cfg = SandboxExecutionClientConfig(
             venue="BINANCE",
             oms_type="NETTING",
@@ -1155,12 +1214,12 @@ def main() -> None:
         # SandboxExecutionClient.connect() calls cache.instruments(venue=...) — the
         # instrument must be present.
         _paper_instrument = make_instrument(
-            taker_fee=sim_config.taker_fee,
-            maker_fee=sim_config.taker_fee,
+            taker_fee=live_config.paper_fee_rate,
+            maker_fee=live_config.paper_fee_rate,
         )
         node.kernel.cache.add_instrument(_paper_instrument)
         log.info(
-            "Instrument pre-seeded: %s  taker_fee=%.5f",
+            "Instrument pre-seeded: %s  taker_fee=%.5f (from live_config.paper_fee_rate)",
             _paper_instrument.id, float(str(_paper_instrument.taker_fee)),
         )
 
@@ -1352,6 +1411,8 @@ def _build_actors_and_strategy(
     strategies_dir: str,
     sim_config: Any,
     verbose: bool = False,
+    execution_mode: str = "nautilus_trade_fill",
+    live_mode: bool = True,
 ) -> tuple:
     """Instantiate all Actors and Strategy for use with TradingNode.
 
@@ -1360,6 +1421,13 @@ def _build_actors_and_strategy(
     - Actors are raw instances; Nautilus kernel handles base registration when
       trader.add_actor() is called, then on_start() is invoked automatically.
     - Seeds happen inside each Actor's on_start() — NOT called here.
+
+    Args:
+        execution_mode: "nautilus_trade_fill" (native Sandbox path, _sim=None,
+            canonical for paper) or "compat_fixed_slippage" (TradeSimulator legacy
+            bridge, backtest regression only). Threaded from LiveConfig / CLI.
+        live_mode: If True, strategy and sub-components run in live/paper context
+            (INFO logs, _backtest_mode=False). Default True for paper path.
 
     Returns:
         (actors_list, strategy_instance)
@@ -1474,15 +1542,15 @@ def _build_actors_and_strategy(
     technical_actor = TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)
 
     # ── Strategy ──────────────────────────────────────────────────────────────
-    _info("Instantiating YAMLSignalStrategy (live_mode=True, execution_mode=nautilus_trade_fill)...")
+    _info("Instantiating YAMLSignalStrategy (live_mode=%s, execution_mode=%s)...", live_mode, execution_mode)
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
         backtest_mode="precise",           # controls active modules in RegistryBridge
         backtest_config=sim_config,
-        live_mode=True,                    # INFO logs, _backtest_mode=False on sub-components
+        live_mode=live_mode,                    # INFO logs, _backtest_mode=False on sub-components
         strategy_name=getattr(sim_config, "strategy_name", None),
-        execution_mode="nautilus_trade_fill",  # native Sandbox fills; _sim=None (SDD-3)
+        execution_mode=execution_mode,  # native Sandbox fills; _sim=None (SDD-3) or compat
     )
     strategy_inst = YAMLSignalStrategy(strat_config)
 

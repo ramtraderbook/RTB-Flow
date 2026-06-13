@@ -180,7 +180,7 @@ RTB-Flow-v1.0/
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
 | **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` canonical default; compat fallback; gates CI-ready; experimental metadata removed** | **⏳ (B1 promoted, B2-B4 pending)** |
-| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper usa TradeSimulator; exec client pendiente** | **⏳** |
+| **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper usa nautilus_trade_fill (native canonical, Sandbox/SimulatedExchange); TradeSimulator legacy/compat-only para backtest regression; exec client pendiente (testnet)** | **⏳** |
 | Paso 6 | Sensibilidad y Robustez | ⏳ |
 | Paso 7 | Crear y probar estrategias | ⏳ |
 | Paso 8 | Motor de Ejecución (trading real) | ⏳ |

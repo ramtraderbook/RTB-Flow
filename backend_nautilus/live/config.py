@@ -3,7 +3,13 @@
 Analogous to BacktestConfig but for the continuous live mode (Fase 6.1a).
 
 Notes:
-- No exec_clients registered (paper mode via TradeSimulator).
+- Paper execution defaults to native Nautilus path (nautilus_trade_fill via
+  SandboxLiveExecClientFactory + SandboxExecutionClient/SimulatedExchange +
+  YAMLSignalStrategy with execution_mode=nautilus_trade_fill). Native is the
+  canonical path for paper (same as backtest nautilus_trade_fill validation).
+- TradeSimulator (compat_fixed_slippage) is a legacy compat bridge retained
+  ONLY for backtest regression baselines and specific tests. It MUST NOT be
+  used for paper sessions (explicit default + routes/CLI enforcement).
 - environment: "LIVE" uses Binance mainnet market data (no orders placed).
   "TESTNET" uses Binance Futures testnet market data (separate keys required).
 - API key/secret are optional for market-data-only connections (lower rate limits).
@@ -27,6 +33,13 @@ class LiveConfig:
         leverage:        Leverage multiplier (1-125).
         slippage_pct:    Simulated slippage per trade side (0.01 = 0.01%).
         taker_fee:       Simulated taker fee (0.00055 = 0.055%).
+
+        execution_mode:  "nautilus_trade_fill" (native Sandbox/SimulatedExchange path,
+                         canonical default for paper) or "compat_fixed_slippage"
+                         (legacy TradeSimulator bridge for backtest regression only).
+                         Paper launches (CLI + /start) MUST use nautilus_trade_fill.
+        live_mode:       If True, strategy runs in live/paper context (affects logging
+                         and sub-component flags). Default True for paper paths.
 
         environment:     "LIVE" (mainnet) or "TESTNET" (Binance Futures testnet).
                          TESTNET requires separate testnet API keys.
@@ -56,6 +69,13 @@ class LiveConfig:
     # the exchange level (fills at market price, no directional adverse slippage).
     paper_slippage_bps: float = 0.0  # Adverse slippage in basis points (BUY: +bps, SELL: -bps)
     paper_fee_rate: float = 0.00055  # Taker fee rate (0.00055 = 0.055%); embedded in instrument
+
+    # Execution carrier for paper (this SDD: nautilus-paper-native-same-path).
+    # LiveConfig is the single source for paper path (CLI, routes, runner).
+    # Default: native (nautilus_trade_fill) — same path validated in backtest.
+    # live_mode=True signals live/paper context to strategy (vs backtest defaults).
+    execution_mode: str = "nautilus_trade_fill"
+    live_mode: bool = True
 
     # Binance connection
     environment: str = "LIVE"          # "LIVE" | "TESTNET"

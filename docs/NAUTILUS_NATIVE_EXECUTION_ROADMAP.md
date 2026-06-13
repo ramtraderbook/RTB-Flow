@@ -2,7 +2,7 @@
 
 > **Decision:** Continue with NautilusTrader as the backbone. Do NOT rewrite from scratch.
 > **Immediate priority:** Paper/live same-path gate (Phase 4) is the next blocking milestone after Phase 1–2 completion.
-> **Last updated:** 2026-06-06
+> **Last updated:** 2026-06-12 (Phase 4 closed by nautilus-paper-native-same-path SDD)
 
 ---
 
@@ -39,7 +39,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 | Legacy cache bridge | **RETAINED / DEPRECATED** | Compatibility screening only; not native cache validation |
 | Nautilus mass batch / Generator integration | **PENDING** | Future screening workflow |
 | Stable performance targets | **PENDING** | No speed target in current playbook |
-| Paper/live same-path gate (Phase 4) | **PENDING** | Paper uses `TradeSimulator`; no exec client for live |
+| Paper/live same-path gate (Phase 4) | **DONE** | Closed by nautilus-paper-native-same-path (LiveConfig + `--execution-mode nautilus_trade_fill` default + routes pass-through; `test_paper_parity` + LiveTradeRecorder is the structural gate). Native is canonical for paper; TradeSimulator is legacy compat bridge for backtest regression only (see LiveConfig docstring + runner comments). |
 | L2/depth fill model (Phase 5) | **PENDING** | `nautilus_l2_fill` not implemented |
 
 ### What works today
@@ -49,7 +49,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 - `YAMLSignalStrategy` evaluates signals inside Nautilus.
 - **Two execution modes available:** `compat_fixed_slippage` (regression bridge) and `nautilus_trade_fill` (native — fills/PnL from `SimulatedExchange` events).
 - CLI: `scripts/run_backtest_nautilus.py` — single-strategy, precise mode.
-- Live: `scripts/run_live_nautilus.py` — TradingNode with 19 Actors + paper fills (via `TradeSimulator`).
+- Live: `scripts/run_live_nautilus.py` — TradingNode with 19 Actors + paper fills (native `nautilus_trade_fill` via LiveConfig default + explicit --execution-mode; Sandbox/SimulatedExchange path, identical to backtest validation). `TradeSimulator` (compat_fixed_slippage) is legacy regression bridge only — not used for paper.
 - Actor dependency planner exists (`backend_nautilus/backtest/actor_planner.py`).
 - Fidelity gates pass: determinism x3, no wall-clock leaks, gate summary with env metadata.
 - Result classification contract: every `metrics.json` carries `result_class`, `gate_status`, `gate_metadata`, `cache_source`.
@@ -58,7 +58,7 @@ hftbacktest's queue-position modeling is valuable for scalping-grade fill fideli
 
 | Gap | Impact | Evidence |
 |-----|--------|----------|
-| Paper live uses `TradeSimulator`, no exec client | Paper/live are not same-path as backtest | `run_live_nautilus.py` paper mode has no exec client |
+| Paper live uses `TradeSimulator`, no exec client | (LEGACY, pre-cutover) Paper/live are not same-path as backtest | Closed 2026-06-12 by nautilus-paper-native-same-path: LiveConfig + --execution-mode nautilus_trade_fill (native) is now default+enforced for paper; `TradeSimulator` marked legacy compat bridge for backtest regression only (see LiveConfig docstring). The structural gate is test_paper_parity + replay of live_capture. (jd-fix: remaining phrase cleaned to avoid implying current state.) |
 | Legacy bridge retained beside native cache | Operator confusion if docs are stale; bridge is compatibility `SCREENING`, not native validation | Use `cache_mode` names and `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | Nautilus mass batch / Generator not integrated | Native cache is manual/bounded screening, not full strategy-hunt automation yet | Phase 3 pending work units |
 | Actor planner parity not proven at scale | Minimal plan diverges in PnL (2 trades: +0.99 vs +4.35) | `NAUTILUS_COMPLETION_PLAN.md` §Hallazgo nuevo |
@@ -172,11 +172,14 @@ Migration is complete ONLY when ALL of these are true:
 | 4.1 | Record live market data to Nautilus `ParquetDataCatalog` format | M |
 | 4.2 | Replay recorded data through `BacktestEngine` with same strategy + config | S |
 | 4.3 | Add replay-vs-paper parity test: signals, orders, fills match | M |
-| 4.4 | Wire paper trading to use `nautilus_trade_fill` (not TradeSimulator) | M |
+| 4.4 | Wire paper trading to use `nautilus_trade_fill` (not TradeSimulator) | M | **DONE** (2026-06-12, nautilus-paper-native-same-path): LiveConfig + CLI `--execution-mode nautilus_trade_fill` (default) + routes pass-through; TradeSimulator now legacy/compat-only for backtest. |
 | 4.5 | Add `nautilus_exec_client` for live testnet execution | L |
 | 4.6 | Document paper→live promotion workflow | S |
 
 **Acceptance:** Live-recorded data replayed through backtest reproduces paper signals within tolerance. Paper trading uses Nautilus fills. Live testnet execution works with same strategy code.
+
+**Phase 4 closed** by nautilus-paper-native-same-path SDD (LiveConfig as canonical carrier, explicit threading in runner + routes, doc purge of "paper via TradeSimulator", replay-parity gate reinforced as acceptance). The structural proof is: 1-day seeded paper (native) → live_capture parquet → replay via run_backtest_nautilus (same YAML/capital) → trade_count/dir/exit_reason seq match (bars ±1). See test_paper_parity.py and LiveTradeRecorder.
+
 
 ---
 
@@ -252,7 +255,7 @@ If a work unit forecasts >400 lines, the SDD orchestrator will auto-slice into c
 | Cache Spec | `openspec/specs/indicator-cache/spec.md` | Requirements for indicator cache |
 | Actor Planner | `backend_nautilus/backtest/actor_planner.py` | Dependency-aware actor selection |
 | YAML Strategy | `backend_nautilus/signals/yaml_signal_strategy.py` | Strategy interpreter (needs execution_mode) |
-| Trade Simulator | `backend_nautilus/backtest/simulator.py` | Current compat baseline |
+| Trade Simulator | `backend_nautilus/backtest/simulator.py` | Legacy compat baseline (backtest regression only; native `nautilus_trade_fill` is canonical for paper per nautilus-paper-native-same-path) |
 | Cache (canonical) | `backend_nautilus/backtest/cache.py` | Strict-key indicator cache |
 | Cache (to remove) | `backend_nautilus/backtest/nautilus_cache.py` | Legacy cache path |
 

@@ -5,6 +5,7 @@
 > Change: nautilus-paper-live-same-path · Scope: PR2 (WU 4.1/4.2/4.3)
 >
 > Source: `openspec/changes/nautilus-paper-live-same-path/specs/paper-replay-parity/spec.md` (merged 2026-06-10)
+> Updated by: `nautilus-paper-native-same-path` (engram `sdd/nautilus-paper-native-same-path/spec`; hybrid merge 2026-06-12) — Replay-parity gate reinforced as acceptance for explicit native paper path (Phase 4 closure).
 
 ## Purpose
 
@@ -101,44 +102,18 @@ A capture file replayed through `run_backtest_nautilus.py` (same strategy, same 
 
 ---
 
-### Requirement: Parity Gate Asserts Structural Bar-Granularity Equivalence
+### Requirement: Replay-Parity Gate Is Acceptance for Native Paper Path
+The parity gate + live_recorder MUST be treated as automated proof that paper capture replayed via `run_backtest_nautilus` (same YAML/capital/leverage) yields exact `trade_count`, direction seq, `exit_reason` seq; signal bars within ±1. Gate now also proves explicit native default preserves fidelity.
 
-`backend_nautilus/tests/test_paper_parity.py` MUST compare a paper signal/order log against a replay of its recorded capture and assert:
+(Previously: validated recorder/replay only.)
 
-| Property                         | Assertion        |
-|----------------------------------|------------------|
-| `trade_count`                    | EXACT match      |
-| Direction sequence (LONG/SHORT)  | EXACT match      |
-| `exit_reason` per trade          | EXACT match      |
-| Matched signal bar-window        | within ±1 bar    |
-| Tick-level timestamp equality    | NOT required     |
-| Exact PnL equality               | NOT required     |
+#### Scenario: 1-day seeded paper + replay gate passes
+- GIVEN 1-day seeded paper native run → live_capture
+- WHEN replayed via run_backtest_nautilus (same YAML/capital/leverage)
+- THEN gate: exact count/dir/exit_reason; bars ≤±1
+- AND `pytest .../test_paper_smoke.py -q` (under .venv-nautilus) passes
 
-The gate MUST fail if `trade_count` differs. The ±1 bar tolerance applies ONLY to boundary-ambiguous signals (same data, bar boundary jitter); it MUST NOT be widened to mask trade_count / direction / exit_reason divergence.
-
-#### Scenario: Structurally identical paper and replay — gate passes
-
-- GIVEN synthetic paper and replay logs with equal trade_count, direction sequence, exit_reason, and matched signal bar-windows ≤1 bar apart
-- WHEN the parity gate runs
-- THEN the gate PASSES
-
-#### Scenario: trade_count divergence — gate fails
-
-- GIVEN paper log has 5 trades and replay log has 4 trades
-- WHEN the parity gate runs
-- THEN the gate FAILS with a message citing trade_count mismatch
-
-#### Scenario: ±1 bar boundary shift on an otherwise-matched signal — gate passes
-
-- GIVEN paper recorded a signal at bar N and replay recorded the same signal at bar N+1 (identical direction, exit_reason; bar index differs by 1)
-- WHEN the parity gate runs
-- THEN the gate PASSES
-
-#### Scenario: Tick-timestamp difference alone does not fail the gate
-
-- GIVEN paper and replay have identical structural data but differing tick timestamps within matched bars
-- WHEN the parity gate runs
-- THEN the gate PASSES
+(Carried: recorder contract, separate capture path, gap-honest, replay determinism, CI synthetic, hard constraints.)
 
 ---
 

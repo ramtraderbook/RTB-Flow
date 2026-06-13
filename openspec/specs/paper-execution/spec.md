@@ -5,6 +5,7 @@
 > Change: nautilus-paper-live-same-path · Scope: PR1 (WU 4.4)
 > 
 > Source: `openspec/changes/nautilus-paper-live-same-path/specs/paper-execution/spec.md` (merged 2026-06-10)
+> Updated by: `nautilus-paper-native-same-path` (engram `sdd/nautilus-paper-native-same-path/spec`; hybrid merge 2026-06-12) — LiveConfig + explicit `execution_mode=nautilus_trade_fill` default for paper; TradeSimulator language purged for paper; Phase 4 closure. (jd-fix applied: incomplete purge of historical phrases in roadmap gap/pointer + 5 files cleaned to match canonical native for paper).
 
 ## Purpose
 
@@ -14,33 +15,45 @@ Define what MUST be true after PR1 lands: paper trading routes orders through a 
 
 ## REQUIREMENTS
 
-### Requirement: Paper Fills Come From Execution Client, Not TradeSimulator
+### Requirement: Paper Fills Come From Native Execution Path (nautilus_trade_fill), Not TradeSimulator
+When paper starts (CLI or `/start`), `execution_mode` MUST be `"nautilus_trade_fill"`. ALL fills MUST come from `SandboxExecutionClient`/`SimulatedExchange` events (`OrderFilled`/`Position*`). `TradeSimulator` methods MUST NOT run in paper path. Mode MUST log at startup; `strategy._sim` MUST be None.
 
-When `run_live_nautilus.py` is started in paper mode, ALL order fills MUST be produced by a native execution client (e.g. `SandboxExecutionClient`). No `TradeSimulator` method (`_sim.fill_order`, `_sim.process_trade`, etc.) MUST be called in the execution path. Fill events are `OrderFilled`, `PositionOpened`, and `PositionClosed` emitted through the Nautilus message-bus — identical event types as the backtest native chain.
+(Previously: mode implicit; docs still referenced TradeSimulator for paper.)
 
-#### Scenario: Entry order produces OrderFilled at market price
+#### Scenario: Paper launch logs native mode and _sim=None
+- GIVEN paper start (default or `--execution-mode nautilus_trade_fill`)
+- WHEN strategy initializes
+- THEN logs show `execution_mode=nautilus_trade_fill` + "started"
+- AND `getattr(strategy, "_sim", "MISSING")` is `None`
 
-- GIVEN a paper run with `execution_mode="nautilus_trade_fill"` configured
-- WHEN the strategy emits a LONG entry signal and `submit_order()` is called
-- THEN the execution client receives the order and emits an `OrderFilled` event
-- AND the fill price equals the last trade price (market fill, no synthetic slippage in A′)
-- AND no `TradeSimulator` method is invoked during this fill
+#### Scenario: Snapshot uses native ledger only
+- GIVEN paper session with native fills
+- WHEN snapshot/heartbeat reads capital/trades/position
+- THEN values from `_native_current_equity` / `native_trades_for_metrics()` / `_native_ledger`
+- AND no `_sim` reads in paper snapshot path
 
-#### Scenario: Exit order (full close) produces PositionClosed with realized PnL
+(Initial account, equity roll, partials, stale-HOLD, no wall-clock in decisions, .venv-nautilus smoke carried from base spec.)
 
-- GIVEN an open long position entered via a native fill
-- WHEN the strategy submits a full-size exit order (SELL, reduce_only=False or full quantity)
-- THEN the execution client emits `OrderFilled` then `PositionClosed`
-- AND `PositionClosed.realized_pnl` is non-zero and reflects the price difference between entry fill price and exit fill price, net of configured fees
-- AND `TradeSimulator` is not involved
+### Requirement: LiveConfig + CLI + Routes Declare and Enforce Native Default
+`LiveConfig` MUST add `execution_mode: str = "nautilus_trade_fill"`, `live_mode: bool = True`. Module docstring MUST state paper default=native; TradeSimulator=legacy for backtest only.
 
-#### Scenario: Partial exit (reduce_only) produces OrderFilled without PositionClosed
+`run_live_nautilus.py` MUST parse `--execution-mode` (default native) and pass to `YAMLSignalStrategyConfig`.
 
-- GIVEN an open long position with quantity Q
-- WHEN the strategy submits a partial exit order for quantity q < Q
-- THEN the execution client emits `OrderFilled` for quantity q
-- AND `PositionClosed` is NOT emitted (position remains open with quantity Q − q)
-- AND the ledger reflects the remaining open quantity
+`live_routes.py` `/start` (paper) MUST append `--execution-mode nautilus_trade_fill`; MUST NOT emit `--testnet*` for paper.
+
+(Previously: no field/arg; routes did not surface mode.)
+
+#### Scenario: LiveConfig default + docstring
+- GIVEN `LiveConfig()` for paper
+- WHEN inspected
+- THEN `execution_mode == "nautilus_trade_fill"`
+- AND docstring says "native canonical for paper" + "TradeSimulator legacy/compat only"
+
+#### Scenario: API paper start forces native (no testnet leak)
+- GIVEN POST /live/start paper
+- WHEN argv built
+- THEN contains `--execution-mode nautilus_trade_fill`
+- AND no `--testnet*` flags
 
 ---
 

@@ -18,6 +18,10 @@ Routes:
       Spawn a paper-only .venv-nautilus subprocess for the given strategy.
       Body: {strategy: str, capital?: float, leverage?: int}
       Safety boundary: args built here NEVER contain --testnet or --testnet-exec.
+      Paper start ALWAYS appends --execution-mode nautilus_trade_fill (native
+      Sandbox/SimulatedExchange path, matching LiveConfig default and CLI
+      default). This is the explicit declaration/enforcement for paper native
+      (nautilus-paper-native-same-path). The flag appears in argv, ps, and logs.
 
 - POST /api/nautilus/live/stop
       Write the stop-file (logs/live_paper_stop.request). The runner's
@@ -272,6 +276,9 @@ async def start_paper_session(body: StartPaperBody) -> dict:
     # 4. Build subprocess args
     # SAFETY BOUNDARY: --testnet and --testnet-exec are NEVER appended here.
     # This is the one and only place the runner command is constructed.
+    # Paper ALWAYS forces --execution-mode nautilus_trade_fill (native Sandbox path)
+    # per nautilus-paper-native-same-path SDD. This makes the flag visible in
+    # ps, session.log, and operator view; matches LiveConfig default + CLI.
     cmd = [
         venv_python,
         str(_PROJECT_ROOT / "scripts" / "run_live_nautilus.py"),
@@ -281,6 +288,7 @@ async def start_paper_session(body: StartPaperBody) -> dict:
         cmd += ["--capital", str(body.capital)]
     if body.leverage is not None:
         cmd += ["--leverage", str(body.leverage)]
+    cmd += ["--execution-mode", "nautilus_trade_fill"]
 
     # 5. Open dedicated session log and spawn
     _SESSION_LOG.parent.mkdir(parents=True, exist_ok=True)

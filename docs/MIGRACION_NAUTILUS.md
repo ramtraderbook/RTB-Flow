@@ -162,7 +162,8 @@ estable. Fase 4 se retoma cuando sea necesario reconectar el frontend al motor n
 
 `scripts/run_live_nautilus.py` arranca un TradingNode de Nautilus con 19 Actors y la
 YAMLSignalStrategy corriendo continuamente sobre data live de Binance Futures.
-Los fills son simulados por TradeSimulator (paper). Sin órdenes reales.
+(Pre-nautilus-paper-native-same-path: fills simulados por TradeSimulator (paper). )
+Post-cutover (nautilus-paper-native-same-path): paper usa nautilus_trade_fill nativo (Sandbox/SimulatedExchange, mismo path que backtest); TradeSimulator es legacy/compat-only para regresión de backtest. Sin órdenes reales a Binance (a menos --testnet-exec).
 
 ```bash
 # Live mainnet — solo market data (sin API key, funciona igual para datos)
