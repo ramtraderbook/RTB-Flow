@@ -274,6 +274,13 @@ def main() -> int:
             # The runner still adds the filename for direct collection; -m ensures marker filtering.
             pytest_args = ["-m", "nautilus_testnet_smoke", smoke] + list(pytest_args)
     gates = _selected_gates(pytest_args)
+    if getattr(args, "include_testnet_smoke", False):
+        # The injected `-m nautilus_testnet_smoke` marker restricts execution to the
+        # testnet smoke gate alone — all other gate files are collected but fully
+        # deselected by the marker. Evaluate ONLY that gate so the deselected base
+        # gates are not falsely reported as untested → GATE_FAIL. The base gates run
+        # in the separate "Run fidelity gates" step (without this flag).
+        gates = ["testnet_smoke"]
     cmd = [sys.executable, "-m", "pytest", *pytest_args]
     result = subprocess.run(
         cmd,
