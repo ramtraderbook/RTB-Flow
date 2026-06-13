@@ -24,7 +24,7 @@ Each gate is a hard stop, not a recommendation.
   [3] PAPER ──────── GATE: paper/replay parity gate passes (structural match)
         │
         ▼
-  [4] TESTNET ─────── GATE: smoke checklist passes with TESTNET_EXEC_ENABLED=true
+  [4] TESTNET ─────── GATE: automated smoke test (backend_nautilus/tests/test_testnet_smoke.py via nautilus-testnet-smoke-gate or fidelity gates) passes (or skips cleanly when no keys)
         │
         ▼
   [5] REAL ──────────── BLOCKED — deliberately gated; criteria documented below
@@ -181,8 +181,25 @@ Spec: `openspec/specs/paper-replay-parity/spec.md`.
 ## Step 4 — Testnet (Binance Testnet, Real Orders, Demo Capital)
 
 **Purpose:** Route strategy orders to Binance USD-M Futures TESTNET via the
-`BinanceLiveExecClientFactory`. Same strategy code as all prior steps. Real
-order lifecycle (submit → fill → close), fake money.
+`BinanceLiveExecClientFactory`. Same strategy code as all prior steps.
+
+**Automated gate (primary / promotion-blocking, R03, post-jd-fix):** The CI
+nautilus-testnet-smoke-gate (run_fidelity_gates.py --include-testnet-smoke or
+direct `pytest -m nautilus_testnet_smoke`) invokes the *production*
+`--testnet-exec` path under *forced* `TESTNET_EXEC_DRY_RUN=true` + tiny caps.
+It proves: `assert_testnet_safe` passed, `ExecutionGate` was injected with the
+env values (enabled/dry_run/caps), R02 safety, and (via harness-supplied
+synthetic strings) emission of the R01 checklist observables.
+
+**It does NOT exercise real order submission, Nautilus position lifecycle
+callbacks (`on_position_*` from actual fills), or `realized_pnl` from a real
+close.** Those require a manual/ad-hoc operator run with
+`TESTNET_EXEC_DRY_RUN=false` + live testnet market data that produces a signal
+(and valid keys that survive connect).
+
+The old phrasing "Real order lifecycle (submit → fill → close), fake money"
+applies only to manual verification. The automated blocking gate is the
+synthetic dry_run reachability + emission check.
 
 **Prerequisites:**
 1. Provision Binance Futures testnet keys at `demo-fapi.binance.com`.
@@ -203,9 +220,18 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
 `--testnet-exec` auto-implies `--testnet`. Without the flag, the paper
 (Sandbox) path is byte-for-byte unchanged.
 
-**Operator smoke checklist (must complete in order):**
+**Manual operator reference (ad-hoc / debug / real-lifecycle verification only)** —
+the authoritative *promotion* gate is the automated test (R03 +
+backend_nautilus/tests/test_testnet_smoke.py + nautilus-testnet-smoke-gate in CI).
+The automated gate exercises the prod `--testnet-exec` path under dry_run + synthetic
+harness observables; it does not perform real submission or observe real
+Nautilus/ExecutionGate lifecycle.
 
-| # | Check |
+Run the automated smoke via CI or:
+  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_testnet_smoke.py -q -m nautilus_testnet_smoke
+(under .venv-nautilus or GHA python with nautilus; skips green when absent).
+
+| # | Check (manual/ad-hoc real-lifecycle reference only; automated gate is synthetic dry_run reachability + emission) |
 |---|-------|
 | 1 | Console shows `ExecutionGate injected: enabled=True dry_run=False` |
 | 2 | After a signal fires, `[native] LONG/SHORT entry submitted` appears in logs |
@@ -214,7 +240,7 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
 | 5 | `on_position_closed realized_pnl=...` is logged (non-null) |
 | 6 | `strategy.native_orphan_fills` is empty |
 
-**Gate:** All six checklist items pass in a real testnet session.
+**Gate:** The automated smoke (gate injection + R02 safety + synthetic R01 emission under dry_run) passes (or skips cleanly). The table above is manual reference for real-lifecycle ad-hoc runs only. Real submission remains manual/ad-hoc.
 
 **ExecutionGate defaults (safety layer — modify deliberately):**
 

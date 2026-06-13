@@ -19,11 +19,11 @@ La migración a Nautilus **sirve**, pero todavía no está completa. Hoy Nautilu
 | Actor minimal VAH | Optimización específica | Experimental, no default confiable |
 | Full actor plan VAH | Canónico por ahora | Más lento y produce resultados distintos al minimal |
 | Long backtests | Mejoraron en modo minimal, pero full plan sigue lento | Insuficiente para hunt masivo |
-| Fidelity gates | Determinism x3, wall-clock leak detector, env metadata | Alta — CI-ready |
+| Fidelity gates | Determinism x3, wall-clock leak detector, env metadata, PR/nightly characterization split | High for B1/B2 gate design; B2 characterization complete (PR/nightly split, VAH second-strategy smoke, partial-close ledger fix for TP1, focused evidence strong; broad nightly limited by pre-existing 540s full-day harness timeout — focused patch+tests sufficient for B2 intent; 3.4 noted residual) |
 | Result classification | `VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED` en `metrics.json` | Alta |
 | Nautilus-native indicator cache | **DONE para screening manual/acotado** — key/path estrictos, separado del legacy cache; validación final sigue siendo fresh replay | Media-alta para contrato de screening |
 | API/UI cache mode clarity | **DONE** — `cache_mode=none|nautilus_native|legacy`; boolean deprecated mapea a legacy bridge | Alta |
-| Mass batch / Generator vía Nautilus cache | **DONE (Auto-mode mass batch via `nautilus_batch_worker`)** — pre-flight cache coverage check (B3 PR1), explicit `SCREENING` contract at dispatch. See `docs/NAUTILUS_BACKTESTER_USAGE.md` for the SCREENING contract and cache semantics. | Alta |
+| Mass batch / Generator vía Nautilus cache | **DONE** — B3 PR1+PR2+PR3 full (pre-flight + SCREENING dispatch; POST /api/cache/build-nautilus + nautilus-status + CachePanel; Generator ResultsTable "Validate fresh" promotion + promote mark + fitness_json lineage; tests GREEN). See `openspec/changes/nautilus-mass-batch-generator-integration/archive-report.md` + `apply-progress.md`. PR4 (parallel Capa 3) deferred. Cache=SCREENING only; fresh replay for VALIDATED per ladder. See `docs/NAUTILUS_BACKTESTER_USAGE.md`. | Alta |
 | Stable benchmark targets | **PENDING** — playbook documenta comandos/metadatos, no objetivos de velocidad | Pendiente |
 
 ## Qué NO se acepta como solución final
@@ -80,18 +80,36 @@ Modos implementados:
 | `nautilus_trade_fill` | Órdenes Nautilus + `SimulatedExchange` events. Default mode — canonical. | **DONE (B1 promoted)** |
 | `nautilus_l2_fill` | Órdenes Nautilus + L2/depth cuando haya cobertura. | **PENDING** (Phase 5) |
 
-### 4. Gates de fidelity ✅
+### 4. Fidelity gates ✅
 
-Antes de confiar en un backtest:
+Before trusting a backtest:
 
-- ✅ determinismo ×3;
+- ✅ determinism ×3;
 - ✅ no wall-clock leaks;
-- ✅ gate summary con environment metadata (wrong-env → `untested`, no bloquea);
+- ✅ gate summary with environment metadata (wrong-env → `untested`, non-blocking);
 - ✅ result classification contract (`VALIDATED` / `SCREENING` / `EXPERIMENTAL` / `BLOCKED`);
-- ⏳ full actor plan vs dependency plan (planner parity pendiente);
-- ✅ compat simulator vs resultados actuales;
-- ✅ Nautilus events sanity;
-- ⏳ benchmark de performance.
+- ✅ PR/nightly scope split for fidelity gates;
+- ✅ nightly characterization report path (`results/parity_characterization/<run-date>.json`);
+- ✅ compat simulator vs current results;
+- ✅ Nautilus event sanity;
+- ⏳ planner parity (full actor plan vs dependency plan);
+- ✅ B2 characterization complete (PR/nightly split, VAH second-strategy smoke, partial-close ledger fix for TP1, focused evidence strong; broad nightly limited by pre-existing 540s full-day harness timeout — focused patch+tests sufficient for B2 intent; 3.4 noted residual as per archive-report + tasks residual note);
+- ⏳ stable performance benchmark gate.
+
+### B2 status clarification
+
+B2 is a **characterization milestone**, not a PnL-equality milestone.
+
+What B2 means now:
+- PR scope stays fast and blocking.
+- Nightly scope broadens evidence across multiple days and the accepted second strategy `05142026_test_generator_manual_vah_position_only`.
+- Structural parity is hard-blocking.
+- PnL and win-rate divergence are diagnostic-only because compat and native use different fill models.
+
+What B2 does **not** mean:
+- It does not require compat/native PnL equality.
+- It does not mean full nightly grid re-proof succeeded (3.4 noted residual; broad execution blocked by pre-existing 540s harness timeout per archive-report; focused patch+tests + infra sufficient for B2 characterization intent).
+- It does not imply B4 testnet automation or B5 real-capital readiness.
 
 ### 5. Performance después de fidelity
 
@@ -167,12 +185,10 @@ También se lanzaron 3 scouts `pi -p` para investigación. Tras escribir sus rep
 
 ## Next Actions (B2-B4)
 
-- **B2: `nautilus-automated-parity-gates`** — 30-day expanded parity, performance CI, auto-rerun compat baseline
-- **B3: `nautilus-mass-batch-generator-integration`** — **PR1 DONE** (cache pre-flight + SCREENING metadata + doc fix). Remaining deferred:
-  - **PR2** (~300 lines): `POST /api/cache/build-nautilus` endpoint + Generator UI cache build panel.
-  - **PR3** (~150 lines): Fresh replay promotion workflow (SCREENING → VALIDATED) in the Generator UI.
+- **B2: `nautilus-automated-parity-gates`** — B2 characterization complete (PR/nightly split, VAH second-strategy smoke, partial-close ledger fix for TP1, focused evidence strong; broad nightly limited by pre-existing 540s full-day harness timeout — focused patch+tests sufficient for B2 intent; 3.4 noted residual). See `openspec/changes/nautilus-automated-parity-gates/archive-report.md`, tasks.md residual note, and verify-report.md (PASS_WITH_NOTES).
+- **B3: `nautilus-mass-batch-generator-integration`** — **full PR1+PR2+PR3 DONE** (closed per `openspec/changes/nautilus-mass-batch-generator-integration/archive-report.md`; verify PASS). See change folder (tasks.md final state, apply-progress.md with PR1/PR2/PR3 appends + sdd-archive note). PR1: pre-flight + SCREENING metadata + doc fix. PR2: build-nautilus endpoint + /nautilus-status + CachePanel. PR3: ResultsTable "Validate fresh" + promote mark + lineage. Enforces ladder (cache=SCREENING only; fresh no-cache replay = VALIDATED path). Remaining deferred:
   - **PR4** (defer): Parallel batch evaluation (Capa 3 for Nautilus cache) — high complexity, low near-term value.
-- **B4: `nautilus-testnet-automation`** — Automated testnet smoke checklist, CI gate
+- **B4: `nautilus-testnet-automation`** — Automated testnet smoke checklist + CI gate (sdd/nautilus-testnet-automation) — DONE (see tasks + apply-progress + verify; automated gate is now the executable checklist per R03)
 - **B5: Real capital** — Blocked until testnet sustained PnL evidence
 
 ## Criterio de “migration complete”

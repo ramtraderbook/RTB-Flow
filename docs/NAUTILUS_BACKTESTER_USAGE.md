@@ -259,6 +259,12 @@ Expected:
 - Output prints validation key.
 - Cache uses `compat_fixed_slippage` and the full canonical actor plan unless a later supported variant is documented.
 
+**From UI (PR2):** In Generator page → CachePanel there is a "Nautilus Cache Build (SCREENING only)" section. It calls `POST /api/cache/build-nautilus` (with date_from/to, chunk_days, warmup_days, workers) and polls the shared `/api/cache/jobs` + `/jobs/{id}` (log tail + cancel). Coverage status comes from `GET /api/cache/nautilus-status?date_from=...&date_to=...` (surfaces `uncovered_dates` + `build_command` from `check_nautilus_cache_coverage`). Same semantics as CLI. Use for Generator mass-batch SCREENING (`use_nautilus=true`).
+
+**From UI (PR3):** In Generator ResultsTable (per-run strategies list), rows with `result_class=SCREENING` (nautilus_native cache mass-batch) now show a "Validate fresh" button. It reuses the canonical `/api/nautilus/backtest/run` launch (with `cache_mode: "none"`, `execution_mode: "nautilus_trade_fill"`, inline yaml from the screening record + dates/capital from the generator run detail) to produce a fresh replay. On success it records lineage (promoted_to_nautilus_run_id) via generator promote mark (stored in the screening strat's fitness_json for audit). Always follow up in the Nautilus panel: only `result_class=VALIDATED` + `cache_source=none` + gates passed is promotable per the ladder. This is the required SCREENING→VALIDATED step — never promote cache results directly.
+
+The build produces valid `nautilus_native` cache entries consumable by `--use-nautilus-cache` (or the pre-flight gate in Generator dispatch). Always validate finalists with fresh replay (no cache flags).
+
 ### 4. Native cache evaluation (`SCREENING`)
 
 ```bash
@@ -731,6 +737,29 @@ the gate flips enabled=False and latches _tripped=True for the session.
 allow_exit returns True after a trip to allow flattening a losing position.
 
 ### Operator smoke checklist
+
+**Primary (CI / promotion gate, post-jd-fix accuracy):** run the automated smoke
+`backend_nautilus/tests/test_testnet_smoke.py` (via
+`scripts/run_fidelity_gates.py --include-testnet-smoke` which passes
+`-m nautilus_testnet_smoke`, or direct `python -m pytest ... -m nautilus_testnet_smoke`).
+This automated gate:
+- Invokes the production `--testnet-exec` entry point under *forced*
+  `TESTNET_EXEC_DRY_RUN=true` + tiny caps (R02).
+- Asserts gate injection (`ExecutionGate injected...`) + R02 safety
+  (`assert_testnet_safe` passed, no mainnet leak).
+- Uses harness-supplied synthetic strings for the R01 submission/lifecycle/orphan/pnl
+  emission check (synthetic determinism lives in the test harness only; the prod
+  runner no longer contains the NAUTILUS_SMOKE_MODE guard per CRITICAL #3).
+
+**The automated gate does NOT exercise real order submission, on_position_*
+callbacks from actual Nautilus ExecutionGate fills, or realized_pnl from a real
+close.** Real order lifecycle (submit → fill → close, fake money) is **manual/ad-hoc
+only**: set `TESTNET_EXEC_DRY_RUN=false` + valid keys + live market that fires a
+signal, then observe the 9 items yourself.
+
+The numbered list below is **Manual operator reference (ad-hoc / debug / real-lifecycle
+verification only)**. The automated nautilus-testnet-smoke-gate is the promotion blocker
+(R03). See spec R01 (updated), STRATEGY_PROMOTION_WORKFLOW.md Step 4.
 
 1. Set BINANCE_FUTURES_TESTNET_API_KEY and BINANCE_FUTURES_TESTNET_API_SECRET in .env.
 2. Set TESTNET_EXEC_ENABLED=true and TESTNET_EXEC_DRY_RUN=false.

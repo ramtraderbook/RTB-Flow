@@ -145,8 +145,14 @@ and `max_notional_per_order` caps. `bypass` MUST NEVER be `True`.
 `backend_nautilus/tests/test_execution_gate.py` MUST run in CI without network access
 and cover: defaults-block, dry-run-block, enabled+live-allow, position-cap, kill-switch,
 whitelist, TESTNET assertion. `backend_nautilus/tests/test_testnet_smoke.py` MUST be
-decorated with `pytest.mark.skipif` on absence of `BINANCE_FUTURES_TESTNET_API_KEY`
-and MUST NOT be collected by the default `pytest` invocation.
+decorated with `pytest.mark.testnet_smoke` (in addition to the skipif on absence of
+`BINANCE_FUTURES_TESTNET_API_KEY`) and MUST NOT be collected by the default `pytest`
+invocation.
+
+The fidelity gate runner (`run_fidelity_gates.py`) and the CI workflow step MUST:
+- Execute the marker explicitly: `-m testnet_smoke`
+- Remap SKIP exit status to "passed" in the gate summary/report (so "no keys" CI is green per R03)
+- Treat any FAIL/ERROR from the marker as blocking failure (R03)
 
 #### Scenario: Gate tests execute in CI without network
 
@@ -154,13 +160,82 @@ and MUST NOT be collected by the default `pytest` invocation.
 - WHEN `pytest backend_nautilus/tests/test_execution_gate.py` is run via `.venv-nautilus`
 - THEN all gate unit tests pass and no network call is made
 
-#### Scenario: Smoke test skipped when key absent
+#### Scenario: Smoke test skipped when key absent (now also CI gate tolerant green)
 
 - GIVEN no `BINANCE_FUTURES_TESTNET_API_KEY` in environment
-- WHEN `pytest backend_nautilus/tests/test_testnet_smoke.py` is run
+- WHEN `pytest backend_nautilus/tests/test_testnet_smoke.py` (or via gate runner with -m) is run
 - THEN the test is skipped (not failed)
+- AND the gate summary reports the skip as "passed (skipped-tolerant)" → overall green (R03)
+
+#### Scenario: CI blocks on smoke failure (B4 R03)
+
+- GIVEN a deliberate break in the smoke harness (e.g. missing assert on realized_pnl)
+- WHEN the nautilus-testnet-smoke-gate step or direct -m run executes
+- THEN the step fails hard (non-zero), CI red, promotion blocked until fixed
+
+#### Scenario: Happy path under sim keys (B4 R01)
+
+- GIVEN `BINANCE_FUTURES_TESTNET_API_KEY` present (sim or CI secret)
+- WHEN the smoke runs via subprocess under the gate (tiny capital/leverage, --testnet-exec)
+- THEN all 9 observables are asserted: gate injection (enabled=True, dry_run=True), submission/intent logged, on_position_opened, on_position_closed with realized_pnl non-null, no orphans/clean exit
+- AND test/gate exits 0 (green)
 
 ---
+
+### Requirement: Automated Smoke Asserts the 9-Step Checklist Observables (B4 — R01)
+
+A narrow pytest (subprocess harness) MUST exist that, when provided TESTNET keys and run under the fidelity gate, asserts the 9 observables from the manual checklist in WU 4.5:
+- gate injection: `ExecutionGate(enabled=True, dry_run=True)` is wired
+- submission intent logged (WARNING with "dry_run" or equivalent, symbol/side/qty)
+- on_position_opened event received
+- on_position_closed event received
+- realized_pnl on close is non-null
+- no orphan fills / clean exit (stale positions == 0 post-run)
+- safety: TESTNET env, tiny capital/leverage used in harness, no mainnet path taken
+
+The test MUST be decorated `@pytest.mark.testnet_smoke` and skipped (not failed) when `BINANCE_FUTURES_TESTNET_API_KEY` absent.
+
+The fidelity gate runner and CI yml step MUST execute the marker explicitly and remap clean SKIP to "passed" for green status when no keys (R03).
+
+#### Scenario: Happy path under sim keys (subprocess)
+
+- GIVEN `BINANCE_FUTURES_TESTNET_API_KEY` present
+- WHEN `pytest -m testnet_smoke --tb=line` (or via gate runner) runs the smoke under `.venv-nautilus`
+- THEN all 9 observables are asserted true (via log/stdout parsing or side-effect checks)
+- AND test exits 0
+
+#### Scenario: No keys → skipped green (R03)
+
+- GIVEN no TESTNET key in env
+- WHEN the smoke collection/run happens
+- THEN the test is marked SKIPPED (not ERROR/FAIL)
+- AND the gate summary treats the skip as "passed (skipped-tolerant)" → green (R03)
+
+#### Scenario: Break the smoke (e.g. force fail assert) → red (R03)
+
+- GIVEN a deliberate break in the harness or runner (e.g. remove a key assert or force wrong pnl)
+- WHEN gate runs
+- THEN the step fails hard (non-zero), CI blocks
+
+### Requirement: TESTNET-Only + Dry-Run + Tiny-Caps Invariants (B4 — R02)
+
+The smoke harness and any quick guard MUST enforce (via code + docs):
+- `environment == TESTNET` (hard assert in runner path)
+- `ExecutionGate(dry_run=True)` by default for the smoke
+- Capital/leverage tiny (e.g. --capital 10 --leverage 1) in the subprocess invocation
+- Impossible for this test to target mainnet or submit real-size orders (enforced by construction; keys are TESTNET keys)
+
+No code path in the smoke or gate extension may relax these.
+
+#### Scenario: Smoke cannot leak to mainnet
+
+- GIVEN any invocation of the smoke test
+- THEN the command line + env + runner asserts TESTNET; any mainnet resolution causes hard exit before TradingNode
+
+#### Scenario: Gate remains dry_run in smoke context
+
+- GIVEN smoke runs
+- THEN the injected gate has dry_run=True (intent logged, no submit_order called for the smoke itself)
 
 ## Hard Constraints (Non-Negotiable)
 

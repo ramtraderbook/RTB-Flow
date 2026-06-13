@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run Nautilus fidelity gates and write a machine-readable summary."""
+
 from __future__ import annotations
 
 import argparse
@@ -10,28 +11,40 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUMMARY_PATH = PROJECT_ROOT / "fidelity_gates_summary.json"
-DEFAULT_ARGS = [
+CHARACTERIZATION_GATE = "nightly_characterization"
+BASE_GATE_ARGS = [
     "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py",
     "backend_nautilus/tests/test_actor_planner_parity.py",
     "backend_nautilus/tests/test_determinism_nautilus_fill.py",
-    "backend_nautilus/tests/test_native_parity.py",
-    "-v",
-    "--tb=short",
+    "backend_nautilus/tests/test_parity_ci_gate.py",
 ]
+# Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
+NIGHTLY_EXTRA_ARGS = [
+    "backend_nautilus/tests/test_native_parity_multiday.py",
+]
+PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {
     "test_no_wall_clock_backtest_paths.py": "wall_clock",
     "test_actor_planner_parity.py": "signal_parity",
     "test_determinism_nautilus_fill.py": "determinism",
-    "test_native_parity.py": "trade_parity",
+    "test_parity_ci_gate.py": "trade_parity",
+    "test_testnet_smoke.py": "testnet_smoke",
 }
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run RTB-Flow Nautilus fidelity gates")
+    parser.add_argument(
+        "--gate-scope",
+        choices=("pr", "nightly"),
+        default="pr",
+        help="Run the fast PR gate suite or the nightly characterization suite.",
+    )
     parser.add_argument(
         "--pytest-args",
         default="",
@@ -42,7 +55,55 @@ def _parse_args() -> argparse.Namespace:
         default=str(SUMMARY_PATH),
         help="Path for fidelity_gates_summary.json output.",
     )
+    parser.add_argument(
+        "--include-testnet-smoke",
+        action="store_true",
+        help="Include nautilus-testnet-smoke-gate (test_testnet_smoke.py). Per R03: skipped (no keys) counts as green/passed for this gate only.",
+    )
     return parser.parse_args()
+
+
+def _pytest_args_for_scope(gate_scope: str) -> list[str]:
+    pytest_args = list(BASE_GATE_ARGS)
+    if gate_scope == "nightly":
+        pytest_args.extend(NIGHTLY_EXTRA_ARGS)
+    pytest_args.extend(PYTEST_OUTPUT_ARGS)
+    return pytest_args
+
+
+def _summarize_characterization(report: dict[str, Any] | None) -> dict[str, object]:
+    cells = list((report or {}).get("cells") or [])
+    untested_reasons: dict[str, int] = {}
+    for cell in cells:
+        if cell.get("status") == "untested":
+            reason = str(cell.get("reason") or "unknown")
+            untested_reasons[reason] = untested_reasons.get(reason, 0) + 1
+    return {
+        "passed_cells": sum(1 for cell in cells if cell.get("status") == "passed"),
+        "failed_cells": sum(1 for cell in cells if cell.get("status") == "failed"),
+        "untested_cells": sum(1 for cell in cells if cell.get("status") == "untested"),
+        "untested_reasons": untested_reasons,
+    }
+
+
+def _apply_characterization_gate(
+    exit_code: int,
+    summary: dict[str, Any],
+    report: dict[str, Any] | None,
+) -> tuple[int, dict[str, Any]]:
+    characterization = _summarize_characterization(report)
+    next_summary = {**summary, "characterization": characterization}
+    if exit_code != 0:
+        return exit_code, next_summary
+    if characterization["failed_cells"]:
+        return 1, {
+            **next_summary,
+            "gate_status": "failed",
+            "failed_gates": sorted(
+                {*next_summary.get("failed_gates", []), CHARACTERIZATION_GATE}
+            ),
+        }
+    return exit_code, next_summary
 
 
 def _selected_gates(pytest_args: list[str]) -> list[str]:
@@ -83,13 +144,21 @@ def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
     return result
 
 
+def _ensure_project_root_on_sys_path() -> None:
+    project_root = str(PROJECT_ROOT)
+    sys.path[:] = [entry for entry in sys.path if entry != project_root]
+    sys.path.insert(0, project_root)
+
+
 def _environment_metadata() -> dict:
     """Return reporting metadata for the Python environment running gates."""
     metadata = {
         "python_executable": sys.executable,
         "python_version": sys.version,
         "nautilus_trader_available": False,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "generated_at_utc": datetime.now(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
         "cwd": str(PROJECT_ROOT),
     }
     try:
@@ -130,6 +199,12 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
     """
     per_gate = _per_gate_status(output, gates)
 
+    # R03 + spec: for the testnet_smoke gate, "skipped" (keys absent in this CI run) is
+    # explicitly green/passed per contract ("green means either skipped or passed").
+    # Real failure (bad observables) will have set "failed" in _per_gate_status and is blocking.
+    if per_gate.get("testnet_smoke") == "skipped":
+        per_gate["testnet_smoke"] = "passed"
+
     failed_gates = sorted(g for g in gates if per_gate.get(g) == "failed")
     untested_gates = sorted(g for g in gates if per_gate.get(g) == "skipped")
 
@@ -162,9 +237,32 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
     }
 
 
+def _run_nightly_characterization(
+    *,
+    run_date: str,
+) -> tuple[Path, dict[str, Any]]:
+    _ensure_project_root_on_sys_path()
+    from backend_nautilus.tests.test_native_parity_multiday import (
+        run_nightly_characterization_report,
+    )
+
+    return run_nightly_characterization_report(run_date=run_date)
+
+
 def main() -> int:
     args = _parse_args()
-    pytest_args = shlex.split(args.pytest_args) if args.pytest_args else DEFAULT_ARGS
+    pytest_args = (
+        shlex.split(args.pytest_args)
+        if args.pytest_args
+        else _pytest_args_for_scope(args.gate_scope)
+    )
+    if getattr(args, "include_testnet_smoke", False):
+        smoke = "backend_nautilus/tests/test_testnet_smoke.py"
+        if not any(smoke in a for a in pytest_args):
+            # Pass -m explicitly so the command matches the documented contract in
+            # .github/workflows/fidelity-gates.yml and tasks ("-m nautilus_testnet_smoke").
+            # The runner still adds the filename for direct collection; -m ensures marker filtering.
+            pytest_args = ["-m", "nautilus_testnet_smoke", smoke] + list(pytest_args)
     gates = _selected_gates(pytest_args)
     cmd = [sys.executable, "-m", "pytest", *pytest_args]
     result = subprocess.run(
@@ -188,7 +286,15 @@ def main() -> int:
         **_environment_metadata(),
         "command": cmd,
         "returncode": result.returncode,
+        "gate_scope": args.gate_scope,
     }
+
+    if args.gate_scope == "nightly" and exit_code == 0:
+        run_date = datetime.now(timezone.utc).date().isoformat()
+        report_path, report = _run_nightly_characterization(run_date=run_date)
+        exit_code, summary = _apply_characterization_gate(exit_code, summary, report)
+        summary["characterization_report"] = str(report_path)
+
     Path(args.summary).write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     if exit_code == 0:

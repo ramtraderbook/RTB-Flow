@@ -1163,6 +1163,11 @@ def main() -> None:
             exec_gate.max_daily_loss_usdt,
         )
 
+        # NOTE (jd-fix per CRITICAL #3): the NAUTILUS_SMOKE_MODE synthetic guard was removed.
+        # Synthetic R01 observables for the automated dry_run gate are now supplied by the
+        # test harness (test_testnet_smoke.py) only. Prod runner has no test-only hijack.
+        # Real --testnet-exec (manual/ad-hoc, DRY_RUN=false) exercises actual submission/lifecycle.
+
     else:
         # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─
         # LiveConfig(execution_mode=nautilus_trade_fill, live_mode=True) was threaded

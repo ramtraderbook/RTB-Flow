@@ -25,3 +25,15 @@ jobs:
 
       - name: Run fidelity gates
         run: python scripts/run_fidelity_gates.py
+
+      - name: nautilus-testnet-smoke-gate
+        # R03 gate (sdd/nautilus-testnet-automation B4). Runs the automated smoke via
+        # run_fidelity_gates.py --include-testnet-smoke (which passes -m nautilus_testnet_smoke
+        # + the test file, per the comment contract and R03 intent).
+        # Contract in run_fidelity_gates.py: clean skip (no testnet keys/secret) → "passed" (green);
+        # real failure (missing R01 observables) → non-zero, blocks job.
+        # The automated gate is a dry_run + tiny-caps reachability + synthetic-observable-emission
+        # check (gate injection + safety). Real submission/lifecycle (submit→fill→close with
+        # realized_pnl from actual Nautilus/ExecutionGate) is manual/ad-hoc only.
+        # See spec R01/R03 (post-jd-fix), tasks, STRATEGY_PROMOTION_WORKFLOW.md, NAUTILUS_BACKTESTER_USAGE.md.
+        run: python scripts/run_fidelity_gates.py --include-testnet-smoke
