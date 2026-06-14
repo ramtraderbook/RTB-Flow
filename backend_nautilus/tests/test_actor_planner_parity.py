@@ -460,6 +460,26 @@ def test_engine_path_dependency_vs_full_parity(cell: ParityCell):
     if not agg_path.exists():
         pytest.skip(f"aggTrades parquet absent for {cell.day} — cell skipped (NOT a pass)")
 
+    # Non-VALIDATED strategies never run the dependency plan on the real script path:
+    # the VALIDATED guard (promotion safety feature) forces them to the full plan, so a
+    # dependency-vs-full comparison is not exercisable here. They are covered by the
+    # in-process matrix (test_planner_parity_matrix), which builds the actor subset
+    # directly via run_replay_loop (bypassing the guard). Resolve the status cheaply
+    # (no replay) and skip with a documented reason — same boat as quarantined momentum_long.
+    strategies = list(
+        load_strategies(str(STRATEGIES_DIR), strategy_name=cell.strategy).values()
+    )
+    plan = plan_for_strategies(
+        strategies, mode="precise", include_context=True, planner_mode=PlannerMode.WARN
+    )
+    if plan.validation_status != "VALIDATED":
+        pytest.skip(
+            f"{cell.strategy} is {plan.validation_status} "
+            f"(unsupported: {[ref.key for ref in plan.unsupported]}) — VALIDATED guard forces "
+            f"the full plan on the real engine path, so dependency-vs-full is not exercisable "
+            f"here; covered by the in-process matrix (NOT a pass)"
+        )
+
     dep = _run_backtest(cell.strategy, cell.day, timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
     full = _run_backtest(
         cell.strategy,
