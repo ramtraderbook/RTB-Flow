@@ -92,7 +92,7 @@ Before trusting a backtest:
 - ✅ nightly characterization report path (`results/parity_characterization/<run-date>.json`);
 - ✅ compat simulator vs current results;
 - ✅ Nautilus event sanity;
-- ⏳ planner parity (full actor plan vs dependency plan);
+- ✅ planner parity (full actor plan vs dependency plan) — PROVEN 2026-06-14: full @slow matrix all-green (14 passed, 2 documented skips, 0 failed; 4:59:10). Dependency-plan == full-plan byte-exact for every VALIDATED strategy across 2026-03-10 (normal) and 2026-03-04 (high-activity), via both the in-process replay loop (8/8) and the real BacktestEngine subprocess path (6 passed; trapped_squeeze_long skipped as non-VALIDATED → guard forces full plan, covered in-process). See `backend_nautilus/tests/test_actor_planner_parity.py`;
 - ✅ B2 characterization complete (PR/nightly split, VAH second-strategy smoke, partial-close ledger fix for TP1, focused evidence strong; broad nightly limited by pre-existing 540s full-day harness timeout — focused patch+tests sufficient for B2 intent; 3.4 noted residual as per archive-report + tasks residual note);
 - ⏳ stable performance benchmark gate.
 
