@@ -842,17 +842,24 @@ def _synthetic_close_aggressor_side(open_trade: dict, aggressor_side_enum):
     return aggressor_side_enum.BUYER
 
 
-def _resolve_actor_plan_metadata(strategies_dir: str, strategy_name: str) -> dict:
+def _resolve_actor_plan_metadata(
+    strategies_dir: str,
+    strategy_name: str,
+    *,
+    dependency_plan_active: bool = False,
+    validation_status: str | None = None,
+) -> dict:
     """Return auditable actor-plan metadata without changing execution behavior.
 
-    Includes BOTH:
-      - Runtime/canonical plan: what is actually executed (full_actor_plan).
-      - Advisory dependency plan: what plan_for_strategies would propose,
-        including unsupported/unmapped indicators.
+    ``runtime_plan`` reflects WHAT ACTUALLY EXECUTED, driven by the caller's
+    ``dependency_plan_active`` flag (the same boolean that gates the engine's
+    actor_plan), so the audit metadata can never disagree with execution:
+      - ``"dependency"``        — reduced/dependency actor plan ran (VALIDATED + non-COMPAT).
+      - ``"full_canonical"``    — full 19-actor plan ran (WARNING fallback or COMPAT).
+      - ``"vah_minimal_experimental"`` — experimental env gate (not parity-approved).
 
-    Runtime today is canonical full actors by default. If the experimental
-    minimal-plan env gate is enabled for a VAH diagnostic candidate, annotate the
-    metadata loudly so outputs are not mistaken for parity-approved runs.
+    ``advisory_plan`` always reports what plan_for_strategies would propose
+    (including unsupported/unmapped indicators) for auditability.
     """
     from backend_nautilus.backtest.actor_planner import full_actor_plan, plan_for_strategies
     from backend_nautilus.backtest.engine_runner import (
@@ -889,23 +896,35 @@ def _resolve_actor_plan_metadata(strategies_dir: str, strategy_name: str) -> dic
             "EXPERIMENTAL actor plan active (RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN). "
             "Not parity-approved for final edge validation."
         )
+    elif dependency_plan_active:
+        runtime_plan = "dependency"
     elif advisory_unsupported:
         warning = (
             "ADVISORY UNSUPPORTED INDICATORS: The strategy references indicators "
-            "that have no Nautilus actor mapping (e.g. liq_*). Execution still uses "
-            "the full canonical actor plan — this is a dependency-plan advisory gap, "
-            "not a runtime error. Dependency-plan promotion blocked until all "
-            "strategy indicators are mapped."
+            "that have no Nautilus actor mapping (e.g. liq_*). The VALIDATED guard "
+            "kept execution on the FULL canonical actor plan (the reduced/dependency "
+            "plan runs only for VALIDATED strategies) — this is a dependency-plan "
+            "advisory gap, not a runtime error. Dependency-plan promotion stays "
+            "blocked for this strategy until all its indicators are mapped."
         )
+
+    # The executed plan reference reflects what actually ran (reduced vs full).
+    executed_plan_meta = (
+        advisory_dep_plan.to_metadata()
+        if runtime_plan == "dependency"
+        else full_actor_plan().to_metadata()
+    )
 
     return {
         "runtime_plan": runtime_plan,
         "plan_source": "actor_planner.full_actor_plan",
+        "validation_status": validation_status,
+        "dependency_plan_active": dependency_plan_active,
         "is_experimental": is_experimental,
         "experimental_env_enabled": minimal_enabled,
         "experimental_candidate": minimal_candidate,
         "warning": warning,
-        "plan": full_actor_plan().to_metadata(),
+        "plan": executed_plan_meta,
         "advisory_plan": advisory_dep_plan.to_metadata(),
         "advisory_unsupported_count": len(advisory_unsupported),
         "advisory_unsupported_indicators": advisory_unsupported_indicators,
@@ -994,6 +1013,18 @@ def main() -> None:
             print(f"  ⚠ Unsupported: {ref.key} (module={ref.module})")
         print(f"  Mode: {planner_mode.value} — results will be marked as {plan.validation_status}")
         print()
+
+    # ── Dependency-plan execution guard (formalizes the already-live default) ─────
+    # The reduced/dependency actor plan executes ONLY when the planner is not in
+    # COMPAT mode AND the strategy is fully supported (validation_status ==
+    # "VALIDATED"). WARNING strategies (unmapped liq_*/depth indicators) and COMPAT
+    # mode fall back to the FULL canonical plan — conservative + reversible
+    # (--planner-mode compat). Parity is proven byte-exact for VALIDATED strategies
+    # (criterion-4 nightly matrix). This single boolean drives BOTH the actor_plan
+    # passed to the engine and the audit metadata, so they can never disagree.
+    dependency_plan_active = (
+        planner_mode != PlannerMode.COMPAT and plan.validation_status == "VALIDATED"
+    )
 
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
@@ -1137,7 +1168,12 @@ def main() -> None:
         elapsed = _t.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
-        metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+        metrics["actor_plan"] = _resolve_actor_plan_metadata(
+            args.strategies_dir,
+            args.strategy,
+            dependency_plan_active=dependency_plan_active,
+            validation_status=plan.validation_status,
+        )
         metrics["indicator_coverage"] = coverage
         metrics["validation_status"] = plan.validation_status
         metrics["execution_mode"] = config.execution_mode
@@ -1230,7 +1266,12 @@ def main() -> None:
         elapsed = _time.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
-        metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+        metrics["actor_plan"] = _resolve_actor_plan_metadata(
+            args.strategies_dir,
+            args.strategy,
+            dependency_plan_active=dependency_plan_active,
+            validation_status=plan.validation_status,
+        )
         metrics["indicator_coverage"] = coverage
         metrics["validation_status"] = plan.validation_status
         metrics["execution_mode"] = config.execution_mode
@@ -1311,7 +1352,7 @@ def main() -> None:
         backtest_config=config,
         live_mode=False,
         verbose=args.verbose,
-        actor_plan=plan if planner_mode != PlannerMode.COMPAT else None,
+        actor_plan=plan if dependency_plan_active else None,
     )
 
     engine = BacktestEngine(
@@ -1579,7 +1620,12 @@ def main() -> None:
                 )
     else:
         _annotate_parity_report(metrics, config.execution_mode, args.parity_report)
-    metrics["actor_plan"] = _resolve_actor_plan_metadata(args.strategies_dir, args.strategy)
+    metrics["actor_plan"] = _resolve_actor_plan_metadata(
+        args.strategies_dir,
+        args.strategy,
+        dependency_plan_active=dependency_plan_active,
+        validation_status=plan.validation_status,
+    )
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
     # B1 promotion: reconciliation metadata removed — native is the default.

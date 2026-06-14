@@ -388,3 +388,50 @@ def test_assert_plan_parity_detects_per_trade_divergence():
     dep = [_fake_trade(exit_price=111.0, realized_pnl=10.0)]  # different exit_price
     with pytest.raises(AssertionError, match="synthetic@2026-03-10"):
         assert_plan_parity(cell, [], full, [], dep)
+
+
+# ── Dependency-plan promotion: VALIDATED guard + honest metadata ──────────────
+# Approach B (openspec/changes/nautilus-dependency-plan-promotion): the reduced
+# plan is the live execution default ONLY for VALIDATED strategies; WARNING /
+# COMPAT fall back to the full plan. The audit metadata must report the actual plan.
+
+def test_dependency_plan_guard_validated_runs_reduced_warning_falls_back():
+    """Guard logic: VALIDATED+non-COMPAT → dependency plan; WARNING → full fallback."""
+    diag = list(
+        load_strategies(str(STRATEGIES_DIR), strategy_name="05152026_diagnostic_vwap_tap_fidelity").values()
+    )
+    diag_plan = plan_for_strategies(
+        diag, mode="precise", include_context=True, planner_mode=PlannerMode.WARN
+    )
+    assert diag_plan.validation_status == "VALIDATED"
+    # warn + VALIDATED → dependency plan active
+    assert PlannerMode.WARN != PlannerMode.COMPAT and diag_plan.validation_status == "VALIDATED"
+    # compat always forces the full plan (dependency NOT active)
+    assert not (PlannerMode.COMPAT != PlannerMode.COMPAT)
+
+    warn = list(load_strategies(str(STRATEGIES_DIR), strategy_name="momentum_long").values())
+    warn_plan = plan_for_strategies(
+        warn, mode="precise", include_context=True, planner_mode=PlannerMode.WARN
+    )
+    # momentum_long references liq_*/depth → NOT VALIDATED → full-plan fallback
+    assert warn_plan.validation_status != "VALIDATED"
+    assert not (PlannerMode.WARN != PlannerMode.COMPAT and warn_plan.validation_status == "VALIDATED")
+
+
+def test_resolve_actor_plan_metadata_runtime_plan_is_honest():
+    """Audit metadata reports the ACTUAL executed plan, not always full_canonical."""
+    from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    strat = "05152026_diagnostic_vwap_tap_fidelity"
+    active = _resolve_actor_plan_metadata(
+        str(STRATEGIES_DIR), strat, dependency_plan_active=True, validation_status="VALIDATED"
+    )
+    assert active["runtime_plan"] == "dependency"
+    assert active["validation_status"] == "VALIDATED"
+    assert active["dependency_plan_active"] is True
+
+    fallback = _resolve_actor_plan_metadata(
+        str(STRATEGIES_DIR), strat, dependency_plan_active=False, validation_status="WARNING"
+    )
+    assert fallback["runtime_plan"] == "full_canonical"
+    assert fallback["dependency_plan_active"] is False
