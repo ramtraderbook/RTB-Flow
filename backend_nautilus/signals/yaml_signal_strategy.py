@@ -187,6 +187,11 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
         self.native_orphan_fills: List[dict] = []
+        # Per-position baseline for cumulative realized_pnl delta tracking (FIX 2).
+        # NautilusTrader Position.realized_pnl is CUMULATIVE for the position
+        # lifecycle; we apply the delta each time instead of the raw value so
+        # partial-close (TP1) PnL is not counted twice.
+        self._native_last_realized_pnl: float = 0.0
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -799,6 +804,8 @@ class YAMLSignalStrategy(Strategy):
         if self._native_open_trade is not None:
             self._native_open_trade["position_id"] = position.get("position_id")
             self._native_open_trade["status"] = "OPEN"
+        # Reset cumulative-PnL baseline: each new position starts fresh (FIX 2).
+        self._native_last_realized_pnl = 0.0
 
     def on_position_changed(self, event: Any) -> None:
         """Record Nautilus PositionChanged events for native execution.
@@ -965,18 +972,26 @@ class YAMLSignalStrategy(Strategy):
     # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
     # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
     # Equity rolls on realized_pnl (net).
+    # IMPORTANT: realized_pnl is CUMULATIVE for the position lifecycle in
+    # NautilusTrader. We apply the DELTA each call so TP1 partial-close PnL
+    # is not double-counted when the position subsequently closes (FIX 2).
     def _record_native_equity_snapshot(self, position: dict) -> None:
-        realized_pnl = self._native_float(position.get("realized_pnl"))
-        self._native_current_equity += realized_pnl
+        cumulative_pnl = self._native_float(position.get("realized_pnl"))
+        delta = cumulative_pnl - self._native_last_realized_pnl
+        self._native_last_realized_pnl = cumulative_pnl
+        self._native_current_equity += delta
         # Floor equity at 0: after a catastrophic loss the rolling equity must not
         # go negative, which would cause _native_entry_quantity to return 0 or a
         # meaningless negative quantity and corrupt the sizing ledger.
         self._native_current_equity = max(self._native_current_equity, 0.0)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
+        # FIX 1: store drawdown_pct NEGATIVE to match simulator convention
+        # (metrics.py filters p["drawdown_pct"] < 0 to find drawdown points).
+        # 0.0 at peak, negative below peak.
         drawdown_pct = 0.0
         if self._native_peak_equity > 0:
             drawdown_pct = (
-                (self._native_peak_equity - self._native_current_equity)
+                (self._native_current_equity - self._native_peak_equity)
                 / self._native_peak_equity
             ) * 100.0
         self._native_ledger.record_equity(

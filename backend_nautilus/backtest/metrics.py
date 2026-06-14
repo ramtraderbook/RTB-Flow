@@ -3,7 +3,7 @@ import math
 from typing import Any, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from backend.backtest.simulator import SimulatedTrade
+    from backend_nautilus.backtest.simulator import SimulatedTrade
 
 
 class BacktestMetrics:
@@ -97,12 +97,15 @@ class BacktestMetrics:
         max_drawdown_pct = 0.0
         max_drawdown_abs = 0.0
         if equity_curve:
-            drawdowns_pct = [abs(p["drawdown_pct"]) for p in equity_curve if p["drawdown_pct"] < 0]
-            if drawdowns_pct:
-                max_drawdown_pct = max(drawdowns_pct)
-                # Calcular en $
-                peak_at_max_dd = max(p["peak"] for p in equity_curve)
-                max_drawdown_abs = initial_capital * max_drawdown_pct / 100
+            dd_points = [p for p in equity_curve if p["drawdown_pct"] < 0]
+            if dd_points:
+                # Worst-% drawdown point. The $ drawdown must use the running peak
+                # AT that point (peak - equity), NOT the all-time-high peak —
+                # otherwise it overstates the figure when the worst % drawdown
+                # happened before the equity reached its high-water mark.
+                max_dd_point = max(dd_points, key=lambda p: abs(p["drawdown_pct"]))
+                max_drawdown_pct = abs(max_dd_point["drawdown_pct"])
+                max_drawdown_abs = max_dd_point["peak"] - max_dd_point["equity"]
 
         # Duraciones
         durations = [t.duration_seconds for t in trades if t.duration_seconds is not None]

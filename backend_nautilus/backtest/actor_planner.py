@@ -108,7 +108,7 @@ class ActorPlan:
 
     @property
     def coverage_pct(self) -> float:
-        total = len(self.indicator_refs) + len(self.unsupported)
+        total = len(self.indicator_refs)
         if total == 0:
             return 100.0
         return round((len(self.indicator_refs) - len(self.unsupported)) / total * 100, 1)

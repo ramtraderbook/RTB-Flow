@@ -358,13 +358,48 @@ class CacheStorage:
             )
 
     def load_range_strict(self, keys: list[CacheKey]) -> list[DayCache]:
-        """Preflight full requested coverage, then return validated days."""
-        missing = [key.date for key in keys if not self._path_for(key).exists() and not self._candidate_paths_for_date(key)]
+        """Preflight full requested coverage, then return validated days.
+
+        Detects both absent and stale files up front so the error message is
+        accurate before any day is loaded.
+        """
+        missing: list[str] = []
+        stale: list[str] = []
+
+        for key in keys:
+            exact_path = self._path_for(key)
+            if exact_path.exists():
+                # File with the exact name exists — still check for staleness
+                # (key fields embedded in the name match, but schema/source may not).
+                # Reuse the stored key from raw data to catch cross-field drift.
+                try:
+                    data = self._read_raw(exact_path)
+                    stored_key = self._raw_key(data, key)
+                    if self._stale_fields(key, stored_key):
+                        stale.append(key.date)
+                except Exception:
+                    # Unreadable artifact — treat as missing.
+                    missing.append(key.date)
+            else:
+                candidates = self._candidate_paths_for_date(key)
+                if candidates:
+                    # A file for this date exists but under a different key — stale.
+                    stale.append(key.date)
+                else:
+                    missing.append(key.date)
+
         if missing:
             raise CacheMissError(
                 "Missing nautilus_native cache day(s): "
                 f"cache_dir={self.cache_dir} missing_dates={missing} "
                 f"requested_dates={[key.date for key in keys]}"
+            )
+        if stale:
+            raise CacheStaleError(
+                "Stale nautilus_native cache day(s) detected in preflight: "
+                f"cache_dir={self.cache_dir} stale_dates={stale} "
+                f"requested_dates={[key.date for key in keys]} "
+                "Rebuild the cache for these dates before evaluation."
             )
         return [self.load_strict(key) for key in keys]
 
@@ -419,7 +454,11 @@ class CacheReader:
             try:
                 strategy._evaluate(ts_s)
             except Exception:
-                pass
+                _log.warning(
+                    "Strategy evaluation failed at ts_s=%.3f during cache replay",
+                    ts_s,
+                    exc_info=True,
+                )
 
         if hasattr(strategy, "_sim") and strategy._sim is not None:
             try:
@@ -523,7 +562,7 @@ def check_nautilus_cache_coverage(
             f"--from {first_missing} --to {last_missing}"
         )
     else:
-        cmd = "python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}"
+        cmd = f"python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}"
 
     return CacheCoverageReport(
         uncovered_dates=uncovered,

@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 from typing import List, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from backend.backtest.config import BacktestConfig
-    from backend.backtest.simulator import SimulatedTrade
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.simulator import SimulatedTrade
 
 
 class ReportGenerator:
@@ -108,7 +108,7 @@ class ReportGenerator:
             f"Periodo:    {cfg.date_from} -> {cfg.date_to}",
             f"Modo:       {cfg.mode.upper()}",
             f"Capital:    ${cfg.initial_capital:,.2f} USDT | Leverage: {cfg.leverage}x",
-            f"Fees:       Entry {cfg.entry_fee_type} ({cfg.taker_fee*100:.3f}%) + Exit {cfg.exit_fee_type} ({cfg.taker_fee*100:.3f}%)",
+            f"Fees:       Entry {cfg.entry_fee_type} ({(cfg.maker_fee if cfg.entry_fee_type == 'maker' else cfg.taker_fee)*100:.3f}%) + Exit {cfg.exit_fee_type} ({(cfg.maker_fee if cfg.exit_fee_type == 'maker' else cfg.taker_fee)*100:.3f}%)",
             f"Slippage:   {cfg.slippage_pct:.3f}%",
             "-" * 30 + " RESULTADO " + "-" * 15,
             f"Capital final:  ${m['final_capital']:,.2f}",

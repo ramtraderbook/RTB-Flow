@@ -268,11 +268,12 @@ def build_nautilus_cache(
                 engine.sort_data()
                 snapper.clear()
                 engine.run(streaming=True)
-                engine.clear_data()
             except Exception:
                 if verbose:
                     _log.exception("Cache build failed for %s", day_str)
                 continue
+            finally:
+                engine.clear_data()
 
             if day_index < save_start:
                 continue

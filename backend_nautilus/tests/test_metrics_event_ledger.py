@@ -79,6 +79,29 @@ def test_calculate_from_event_ledger_empty_marks_source() -> None:
     assert metrics["final_capital"] == 1_000.0
 
 
+def test_max_drawdown_abs_uses_peak_at_worst_point_not_global_peak() -> None:
+    """Regression (judgment-day R2): max_drawdown_abs must use the running peak AT
+    the worst-% drawdown point (peak - equity there), NOT the all-time-high peak.
+    Here the worst % drawdown (-30%) happens at $700 from a $1000 peak, BEFORE the
+    equity climbs to a new $2000 high. Correct $ drawdown = 1000-700 = 300; the old
+    global-peak form would wrongly report 2000*0.30 = 600.
+    """
+    trades = [
+        {"realized_pnl": 1000.0, "pnl_net": 1000.0, "entry_fee": 0.0, "exit_fee": 0.0,
+         "convergence_score": 3, "market_mode": "RANGE", "exit_reason": "tp", "duration_seconds": 60},
+    ]
+    equity_curve = [
+        {"timestamp": 1, "equity": 1000.0, "peak": 1000.0, "drawdown_pct": 0.0},
+        {"timestamp": 2, "equity": 700.0, "peak": 1000.0, "drawdown_pct": -30.0},
+        {"timestamp": 3, "equity": 2000.0, "peak": 2000.0, "drawdown_pct": 0.0},
+    ]
+    m = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=1_000.0, equity_curve=equity_curve
+    )
+    assert m["max_drawdown_pct"] == 30.0
+    assert m["max_drawdown_abs"] == 300.0
+
+
 # ── TDD RED tests (tasks 1.1 & 1.2) ─────────────────────────────────────────
 
 
@@ -209,8 +232,13 @@ def test_positive_equity_after_zero_allows_next_entry() -> None:
     )
 
     # Drive equity to 0, then let a profitable trade bring it back.
+    # NOTE: realized_pnl is CUMULATIVE per position; the rolling ledger applies the
+    # delta and resets its baseline on each new position (on_position_opened). These
+    # are two SEPARATE trades, so we reset the baseline between them — exactly what
+    # the real lifecycle does — instead of feeding two raw values to one position.
     strat._record_native_equity_snapshot({"realized_pnl": -1_000.0, "ts_event": 1})
     assert strat._native_current_equity == pytest.approx(0.0)
+    strat._native_last_realized_pnl = 0.0  # new position opens → baseline reset
     strat._record_native_equity_snapshot({"realized_pnl": 200.0, "ts_event": 2})
     assert strat._native_current_equity == pytest.approx(200.0)
 
