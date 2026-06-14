@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -60,10 +61,17 @@ class ParityCell:
 # Prerequisite for dep-plan promotion: ALL non-quarantined cells must pass nightly.
 PARITY_CELLS: list[ParityCell] = [
     # ── In-scope strategies (distinct actor profiles, no liq_*/depth actors) ──
+    # Day 2026-03-10 — medium-high activity baseline.
     ParityCell("05152026_diagnostic_vwap_tap_fidelity", "2026-03-10"),
     ParityCell("trapped_squeeze_long", "2026-03-10"),
     ParityCell("vpoc_4h_breakout_long", "2026-03-10"),
     ParityCell("05142026_test_generator_manual_vah_position_only", "2026-03-10"),
+    # Day 2026-03-04 — high-activity regime (busiest March day, ~3.9M trades) to
+    # prove dep==full parity holds under a denser tape, not just one calm baseline.
+    ParityCell("05152026_diagnostic_vwap_tap_fidelity", "2026-03-04"),
+    ParityCell("trapped_squeeze_long", "2026-03-04"),
+    ParityCell("vpoc_4h_breakout_long", "2026-03-04"),
+    ParityCell("05142026_test_generator_manual_vah_position_only", "2026-03-04"),
     # ── Quarantined — liq_*/depth indicators require unported actors ──────────
     ParityCell(
         "momentum_long",
@@ -89,8 +97,27 @@ except FileNotFoundError:
     DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
     _DATA_AVAILABLE = False
 AGG_TRADES = DATA_DIR / "btcusdt" / "aggTrades" / f"{DAY}.parquet"
-REPLAY_START_MS = 1_773_100_800_000
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+
+def _day_start_ms(day: str) -> int:
+    """UTC-midnight epoch-ms for a YYYY-MM-DD day — the replay/warmup seed reference.
+
+    Multi-day matrix cells each need their own start: actors seed warmup history
+    relative to this timestamp, so a hardcoded single-day value would mis-seed any
+    other day. The committed 50k slices start at the day's first trade (~midnight),
+    so UTC-midnight is the correct reference for both sliced and full-day data.
+    """
+    return int(
+        datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+    )
+
+
+# Lock the derivation against the previously hardcoded baseline (regression guard).
+REPLAY_START_MS = _day_start_ms(DAY)
+assert REPLAY_START_MS == 1_773_100_800_000, (
+    f"_day_start_ms('{DAY}') drifted from the canonical baseline: {REPLAY_START_MS}"
+)
 
 
 def _run_for_plan(
@@ -102,7 +129,7 @@ def _run_for_plan(
 ):
     registry, actors_with_bar, actors_tick = build_registry_and_actors(
         data_dir=DATA_DIR,
-        replay_start_ms=REPLAY_START_MS,
+        replay_start_ms=_day_start_ms(day),
         instrument_id=INSTRUMENT_ID,
         trader_id=f"PLANNER-PARITY-{strategy_name}",
         verbose=False,
