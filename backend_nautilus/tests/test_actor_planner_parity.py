@@ -435,3 +435,49 @@ def test_resolve_actor_plan_metadata_runtime_plan_is_honest():
     )
     assert fallback["runtime_plan"] == "full_canonical"
     assert fallback["dependency_plan_active"] is False
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("cell", _LIVE_CELLS, ids=lambda c: f"{c.strategy}@{c.day}")
+def test_engine_path_dependency_vs_full_parity(cell: ParityCell):
+    """Production BacktestEngine path: dependency plan == full plan byte-exact.
+
+    Closes the gap left by test_planner_parity_matrix (which uses the in-process
+    run_replay_loop, not engine.run): this runs the REAL script/engine twice via
+    subprocess — once with the default `warn` mode (VALIDATED → dependency plan) and
+    once with `--planner-mode compat` (full 19-actor plan) — and asserts identical
+    trade-determining metrics. Running the real script avoids reconstructing the
+    aggTrades->TradeTick conversion in-test (no false-GREEN from a mis-fed engine).
+    @slow / nightly-only (deselected from the PR gate).
+    """
+    from backend_nautilus.tests.test_backtest_determinism import (
+        _run_backtest,
+        _deterministic_keys,
+        _FULL_DAY_RUN_TIMEOUT_S,
+    )
+
+    agg_path = DATA_DIR / "btcusdt" / "aggTrades" / f"{cell.day}.parquet"
+    if not agg_path.exists():
+        pytest.skip(f"aggTrades parquet absent for {cell.day} — cell skipped (NOT a pass)")
+
+    dep = _run_backtest(cell.strategy, cell.day, timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+    full = _run_backtest(
+        cell.strategy,
+        cell.day,
+        extra_args=["--planner-mode", "compat"],
+        timeout_s=_FULL_DAY_RUN_TIMEOUT_S,
+    )
+
+    # False-GREEN guard: prove the two runs actually executed DIFFERENT plans on the
+    # engine path (otherwise a trivially-equal comparison would mean nothing).
+    assert dep["actor_plan"]["runtime_plan"] == "dependency", (
+        f"[{cell.strategy}] expected dependency plan under warn, got {dep['actor_plan']['runtime_plan']}"
+    )
+    assert full["actor_plan"]["runtime_plan"] == "full_canonical", (
+        f"[{cell.strategy}] expected full plan under compat, got {full['actor_plan']['runtime_plan']}"
+    )
+
+    assert _deterministic_keys(dep) == _deterministic_keys(full), (
+        f"[{cell.strategy}@{cell.day}] engine-path dependency vs full divergence:\n"
+        f"  dep ={_deterministic_keys(dep)}\n  full={_deterministic_keys(full)}"
+    )

@@ -34,6 +34,8 @@ NIGHTLY_EXTRA_ARGS = [
 PR_DESELECT_ARGS = [
     "--deselect",
     "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix",
+    "--deselect",
+    "backend_nautilus/tests/test_actor_planner_parity.py::test_engine_path_dependency_vs_full_parity",
 ]
 PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {

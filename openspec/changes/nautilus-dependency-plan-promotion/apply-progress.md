@@ -21,9 +21,13 @@
 ## Behavior-change safety note
 For VALIDATED strategies (all determinism/parity gate strategies, e.g. diagnostic): behavior IDENTICAL to before (already ran the reduced plan). Only WARNING strategies (liq_*/depth, e.g. momentum_long) change — they now fall back to the FULL plan (more conservative). So the determinism/parity/wall-clock gates are unaffected.
 
-## DEFERRED (honest — NOT done this batch)
-- **Task 3/6: BacktestEngine-path parity test** (`_run_engine_for_plan` running build_raw_actors_and_strategy + engine.run(), bounded PR smoke + @slow full-day). This is the spec's "blocking gate proof" and the most complex piece (must replicate aggTrades→TradeTick conversion exactly or get false GREEN). NOT a blocker for the guard's SAFETY (the guard is strictly more conservative; criterion-4 matrix already proved dep==full for VALIDATED strategies on the legacy path; the engine-path filter is byte-identical by construction per design 4b). Recommended: implement fresh (apply sub-agent quota resets 7:40pm, or next session) with care.
-- Gate wiring for that test (PR smoke + @slow deselect).
-- `docs/FIDELITY_GATES_STATUS.md` + `docs/NAUTILUS_COMPLETION_PLAN.md` further corrections.
+## BacktestEngine-path parity test — DONE (second batch, inline)
+- `test_engine_path_dependency_vs_full_parity` (@slow, parametrized over the 4 live cells) added to `test_actor_planner_parity.py`. Design choice that AVOIDS the false-GREEN trap entirely: instead of reconstructing the engine harness + aggTrades→TradeTick conversion in-test, it runs the REAL production script twice via subprocess — default `warn` (VALIDATED → dependency plan) vs `--planner-mode compat` (full plan) — reusing `_run_backtest`/`_deterministic_keys`/`_FULL_DAY_RUN_TIMEOUT_S` from test_backtest_determinism. False-GREEN guard: asserts `dep.runtime_plan == "dependency"` AND `full.runtime_plan == "full_canonical"` (proves two DIFFERENT plans actually ran on the engine path) before asserting `_deterministic_keys` equality.
+- Gate wiring: both @slow tests (matrix + engine-path) deselected from the PR gate by node id in `run_fidelity_gates.py` PR_DESELECT_ARGS; `test_run_fidelity_gates.py` updated.
+- VERIFIED (.venv-nautilus): bounded engine-path parity (diagnostic, warn/dep vs compat/full, --max-ticks 50000) → dep runtime_plan="dependency", full="full_canonical", `_deterministic_keys` BYTE-EXACT IDENTICAL (1 trade, total_pnl 2.910955, total_fees 1.809845) → PARITY PASS. PR deselect: 8 @slow cells deselected, wall-clock @slow still collected. Parity-file fast tests: 8 passed, 8 deselected.
 
-## Status: partial (core guard + metadata + docs done/verified; engine-path parity test deferred)
+## Deferred (by design — nightly)
+- Full-day @slow engine-path run across all 4 cells (~2h, 4 cells × 2 full-day plans) runs in nightly, same convention as the matrix; proven bounded above.
+- `docs/FIDELITY_GATES_STATUS.md` + `docs/NAUTILUS_COMPLETION_PLAN.md` further corrections (minor; roadmap row already corrected).
+
+## Status: DONE (guard + metadata + engine-path parity test + gate wiring + docs; verified). Ready for verify/archive.

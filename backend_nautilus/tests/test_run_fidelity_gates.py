@@ -40,6 +40,10 @@ def test_pytest_args_for_scope_defaults_to_pr_without_incomplete_b2_tests():
         "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix"
         in args
     )
+    assert (
+        "backend_nautilus/tests/test_actor_planner_parity.py::test_engine_path_dependency_vs_full_parity"
+        in args
+    )
     assert "not slow" not in args
 
 
