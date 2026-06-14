@@ -934,6 +934,15 @@ def _resolve_actor_plan_metadata(
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
+    # Force UTF-8 stdout/stderr so summary glyphs (e.g. the warning sign in the
+    # non-VALIDATED validation line) don't crash the run on cp1252 consoles (Windows).
+    # Does not affect compared output: metrics/trades are written to UTF-8 JSON files.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
     args = parse_args()
     show_progress = args.verbose or args.progress
 
