@@ -201,6 +201,7 @@ class BacktestMetrics:
                 "trades": len(mode_trades),
                 "win_rate": len(mode_winners) / len(mode_trades) * 100,
                 "total_pnl": sum(t.pnl_net for t in mode_trades),
+                "avg_pnl": sum(t.pnl_net for t in mode_trades) / len(mode_trades),
             }
 
         return {

@@ -11,6 +11,9 @@
  */
 
 import { useState, useEffect, useRef, useCallback } from 'react'
+import TradesDetailTable from './TradesDetailTable'
+import { tradesToCsv, metricsToJson, downloadBlob } from '../../utils/exportNautilus'
+import { formatNumber, formatPnl, formatPct } from '../../utils/formatNumber'
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 
@@ -628,6 +631,18 @@ export default function NautilusPanel() {
   const gateMetadata = result?.gate_metadata || m.gate_metadata
   const failedGates = gateMetadata?.failed_gates
 
+  const handleExportCsv = () => {
+    const csv = tradesToCsv(result?.trades || [])
+    const strat = result?.strategy || 'backtest'
+    downloadBlob(`${strat}_trades.csv`, csv, 'text/csv')
+  }
+
+  const handleExportJson = () => {
+    const json = metricsToJson(result?.metrics || {})
+    const strat = result?.strategy || 'backtest'
+    downloadBlob(`${strat}_metrics.json`, json, 'application/json')
+  }
+
   return (
     <div style={S.wrap}>
       <div style={S.title}>
@@ -1049,6 +1064,109 @@ export default function NautilusPanel() {
                     {result.report_text}
                   </div>
                 </>
+              )}
+
+              {/* ── Export buttons ──────────────────────────────────── */}
+              <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                <button style={S.btnSmall('#818cf8')} onClick={handleExportCsv}>
+                  CSV Trades
+                </button>
+                <button style={S.btnSmall('#818cf8')} onClick={handleExportJson}>
+                  JSON Metrics
+                </button>
+              </div>
+
+              {/* ── Trades table ────────────────────────────────────── */}
+              {result.trades && result.trades.length > 0 && (
+                <details style={{ marginTop: 12 }}>
+                  <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>
+                    TRADES ({result.trades.length})
+                  </summary>
+                  <div style={{ height: 440, marginTop: 6 }}>
+                    <TradesDetailTable trades={result.trades} />
+                  </div>
+                </details>
+              )}
+
+              {/* ── By Exit Reason ──────────────────────────────────── */}
+              {m.by_exit_reason && Object.keys(m.by_exit_reason).length > 0 && (
+                <details style={{ marginTop: 12 }}>
+                  <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>
+                    BY EXIT REASON
+                  </summary>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
+                    <thead>
+                      <tr style={{ color: '#9ca3af', textAlign: 'left' }}>
+                        <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937' }}>Reason</th>
+                        <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Count</th>
+                        <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Win%</th>
+                        <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Total PnL</th>
+                        <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Avg PnL</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Object.entries(m.by_exit_reason).map(([reason, row]) => {
+                        const pnlColor = row.total_pnl > 0 ? '#22c55e' : row.total_pnl < 0 ? '#ef4444' : '#f59e0b'
+                        const avgColor = row.avg_pnl > 0 ? '#22c55e' : row.avg_pnl < 0 ? '#ef4444' : '#f59e0b'
+                        return (
+                          <tr key={reason} style={{ borderBottom: '1px solid #111827' }}>
+                            <td style={{ padding: '3px 6px', color: '#e5e7eb' }}>{reason}</td>
+                            <td style={{ padding: '3px 6px', textAlign: 'right', color: '#e5e7eb' }}>{row.count}</td>
+                            <td style={{ padding: '3px 6px', textAlign: 'right', color: '#e5e7eb' }}>{formatNumber(row.win_rate, 1)}%</td>
+                            <td style={{ padding: '3px 6px', textAlign: 'right', color: pnlColor }}>{formatPnl(row.total_pnl)}</td>
+                            <td style={{ padding: '3px 6px', textAlign: 'right', color: avgColor }}>{formatPnl(row.avg_pnl)}</td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </details>
+              )}
+
+              {/* ── By Market Mode ──────────────────────────────────── */}
+              {m.by_market_mode && Object.keys(m.by_market_mode).length > 0 && (
+                <details style={{ marginTop: 12 }}>
+                  <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>
+                    BY MARKET MODE
+                  </summary>
+                  {(() => {
+                    const entries = Object.entries(m.by_market_mode)
+                    const hasAvgPnl = entries.some(([, row]) => row.avg_pnl !== undefined)
+                    return (
+                      <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
+                        <thead>
+                          <tr style={{ color: '#9ca3af', textAlign: 'left' }}>
+                            <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937' }}>Mode</th>
+                            <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Trades</th>
+                            <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Win%</th>
+                            <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Total PnL</th>
+                            {hasAvgPnl && (
+                              <th style={{ padding: '3px 6px', borderBottom: '1px solid #1f2937', textAlign: 'right' }}>Avg PnL</th>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {entries.map(([mode, row]) => {
+                            const pnlColor = row.total_pnl > 0 ? '#22c55e' : row.total_pnl < 0 ? '#ef4444' : '#f59e0b'
+                            return (
+                              <tr key={mode} style={{ borderBottom: '1px solid #111827' }}>
+                                <td style={{ padding: '3px 6px', color: '#e5e7eb' }}>{mode}</td>
+                                <td style={{ padding: '3px 6px', textAlign: 'right', color: '#e5e7eb' }}>{row.trades}</td>
+                                <td style={{ padding: '3px 6px', textAlign: 'right', color: '#e5e7eb' }}>{formatNumber(row.win_rate, 1)}%</td>
+                                <td style={{ padding: '3px 6px', textAlign: 'right', color: pnlColor }}>{formatPnl(row.total_pnl)}</td>
+                                {hasAvgPnl && (
+                                  <td style={{ padding: '3px 6px', textAlign: 'right', color: row.avg_pnl > 0 ? '#22c55e' : row.avg_pnl < 0 ? '#ef4444' : '#f59e0b' }}>
+                                    {formatPnl(row.avg_pnl)}
+                                  </td>
+                                )}
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    )
+                  })()}
+                </details>
               )}
             </>
           )}
