@@ -1,0 +1,210 @@
+/**
+ * Tests for NautilusLivePanel.
+ *
+ * Coverage:
+ * - Disconnected state (isConnected: false) → shows "CONNECTING..." and
+ *   "Connecting to backend..." placeholder in the main content area
+ * - Connected but engine offline (isConnected: true, state.status: 'offline') →
+ *   shows "ENGINE OFFLINE" and "Waiting for engine data..."
+ * - Connected and running (isConnected: true, state.status: 'running') →
+ *   shows "LIVE" status and the running content zone (RollingMetricsBar stub, etc.)
+ *
+ * Mocks:
+ * - useNautilusLive → vi.fn() so each test can set its own return value via
+ *   vi.mocked(useNautilusLive).mockReturnValue(...)
+ * - All child components that have heavy deps (WebSocket, recharts, react-virtual)
+ *   are replaced with lightweight stubs so the panel layout can be tested in isolation.
+ *
+ * Import paths verified against NautilusLivePanel.jsx lines 16-23:
+ *   import useNautilusLive from '../../hooks/useNautilusLive'
+ *   import EquityCurveChart from '../generator/EquityCurveChart'
+ *   import RollingMetricsBar from './RollingMetricsBar'
+ *   import TradesDetailTable from './TradesDetailTable'
+ *   import SignalLog from './SignalLog'
+ *   import OHLCChart from './OHLCChart'
+ *   import ControlBar from './ControlBar'
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import NautilusLivePanel from './NautilusLivePanel'
+import useNautilusLive from '../../hooks/useNautilusLive'
+
+// ── Module mocks ──────────────────────────────────────────────────────────────
+
+vi.mock('../../hooks/useNautilusLive', () => ({
+  default: vi.fn(() => ({ state: null, isConnected: false })),
+}))
+
+// Stub child components to isolate panel layout from their dependencies
+vi.mock('./ControlBar', () => ({
+  default: ({ state }) => (
+    <div data-testid="controlbar-stub" data-status={state?.status ?? 'null'} />
+  ),
+}))
+
+vi.mock('./RollingMetricsBar', () => ({
+  default: () => <div data-testid="rolling-metrics-stub" />,
+}))
+
+vi.mock('./TradesDetailTable', () => ({
+  default: () => <div data-testid="trades-table-stub" />,
+}))
+
+vi.mock('./SignalLog', () => ({
+  default: () => <div data-testid="signal-log-stub" />,
+}))
+
+vi.mock('./OHLCChart', () => ({
+  default: () => <div data-testid="ohlc-chart-stub" />,
+}))
+
+vi.mock('../generator/EquityCurveChart', () => ({
+  default: () => <div data-testid="equity-chart-stub" />,
+}))
+
+// ── Shared state fixtures ─────────────────────────────────────────────────────
+
+const RUNNING_STATE = {
+  status: 'running',
+  strategy: 'momentum_long.yaml',
+  mode: 'mainnet',
+  uptime_s: 300,
+  heartbeat_ts: Date.now(),
+  trade_history: [],
+  signal_log: [],
+  rolling_metrics: { drawdown_max_pct: 5, win_rate: 60, profit_factor: 1.5, avg_duration_s: 90 },
+  equity_history: [1000, 1010],
+  ohlc_5m: [],
+  indicators: { vwap_session: 50100 },
+  position: null,
+  capital: 1000,
+  pnl_pct: 1.0,
+  pnl_total: 10,
+}
+
+const OFFLINE_STATE = { status: 'offline' }
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function setHook(state, isConnected) {
+  vi.mocked(useNautilusLive).mockReturnValue({ state, isConnected })
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe('NautilusLivePanel', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    // Reset hook to default disconnected state after each test
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  describe('disconnected state (isConnected: false)', () => {
+    beforeEach(() => {
+      setHook(null, false)
+    })
+
+    it('renders without crash', () => {
+      expect(() => render(<NautilusLivePanel />)).not.toThrow()
+    })
+
+    it('shows CONNECTING... in StatusBar', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('CONNECTING...')).toBeInTheDocument()
+    })
+
+    it('shows "Connecting to backend..." in main content area', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('Connecting to backend...')).toBeInTheDocument()
+    })
+
+    it('renders ControlBar stub (always present regardless of connection)', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByTestId('controlbar-stub')).toBeInTheDocument()
+    })
+
+    it('does not render RollingMetricsBar when disconnected', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.queryByTestId('rolling-metrics-stub')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('connected but engine offline (isConnected: true, status: offline)', () => {
+    beforeEach(() => {
+      setHook(OFFLINE_STATE, true)
+    })
+
+    it('shows ENGINE OFFLINE in StatusBar', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('ENGINE OFFLINE')).toBeInTheDocument()
+    })
+
+    it('shows "Waiting for engine data..." in main content area', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('Waiting for engine data...')).toBeInTheDocument()
+    })
+
+    it('does not render running-only sub-components', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.queryByTestId('rolling-metrics-stub')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('ohlc-chart-stub')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('connected and running (isConnected: true, status: running)', () => {
+    beforeEach(() => {
+      setHook(RUNNING_STATE, true)
+    })
+
+    it('shows LIVE badge in StatusBar', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('LIVE')).toBeInTheDocument()
+    })
+
+    it('shows strategy name in StatusBar', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByText('momentum_long.yaml')).toBeInTheDocument()
+    })
+
+    it('does not show disconnected or offline placeholders', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.queryByText('CONNECTING...')).not.toBeInTheDocument()
+      expect(screen.queryByText('ENGINE OFFLINE')).not.toBeInTheDocument()
+      expect(screen.queryByText('Connecting to backend...')).not.toBeInTheDocument()
+      expect(screen.queryByText('Waiting for engine data...')).not.toBeInTheDocument()
+    })
+
+    it('renders RollingMetricsBar stub when running', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByTestId('rolling-metrics-stub')).toBeInTheDocument()
+    })
+
+    it('renders OHLCChart stub when running', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByTestId('ohlc-chart-stub')).toBeInTheDocument()
+    })
+
+    it('renders TRADES and SIGNALS tab buttons', () => {
+      render(<NautilusLivePanel />)
+      expect(screen.getByRole('button', { name: /TRADES/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /SIGNALS/i })).toBeInTheDocument()
+    })
+
+    it('switches from Trades tab to Signals tab', async () => {
+      const user = userEvent.setup()
+      render(<NautilusLivePanel />)
+
+      // Initially on trades tab — TradesDetailTable stub visible
+      expect(screen.getByTestId('trades-table-stub')).toBeInTheDocument()
+      expect(screen.queryByTestId('signal-log-stub')).not.toBeInTheDocument()
+
+      // Click Signals tab
+      await user.click(screen.getByRole('button', { name: /SIGNALS/i }))
+
+      // Now SignalLog stub visible, TradesDetailTable hidden
+      expect(screen.getByTestId('signal-log-stub')).toBeInTheDocument()
+      expect(screen.queryByTestId('trades-table-stub')).not.toBeInTheDocument()
+    })
+  })
+})
