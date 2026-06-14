@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -54,12 +55,12 @@ def test_get_state_offline_when_no_file(client):
 # ── GET /api/nautilus/live/state — file present ───────────────────────────────
 
 def test_get_state_returns_snapshot(client, tmp_path):
-    """Returns snapshot JSON when file exists and is valid."""
+    """Returns snapshot JSON when file exists, is valid, and the heartbeat is fresh."""
     snapshot = {
         "status": "running",
         "strategy": "test_strategy",
         "capital": 510.0,
-        "heartbeat_ts": 1748000000000,
+        "heartbeat_ts": int(time.time() * 1000),  # fresh: now
     }
     snap_file = tmp_path / "live_state_snapshot.json"
     snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
@@ -73,6 +74,65 @@ def test_get_state_returns_snapshot(client, tmp_path):
     assert data["status"] == "running"
     assert data["strategy"] == "test_strategy"
     assert data["capital"] == 510.0
+
+
+# ── Freshness guard — stale/orphan snapshot served as offline ─────────────────
+
+def test_get_state_offline_when_stale_heartbeat(client, tmp_path):
+    """REGRESSION: a 'running' snapshot with an old heartbeat (orphan file from a
+    dead session) must be reported as offline, not served as live frozen data."""
+    snapshot = {
+        "status": "running",
+        "strategy": "old_session",
+        "capital": 500.0,
+        # Heartbeat far in the past — the exact shape of the observed bug
+        # (May-26 orphan file shown behind a green LIVE badge).
+        "heartbeat_ts": 1748000000000,
+    }
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    import backend_nautilus.api.live_routes as mod
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.get("/api/nautilus/live/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "offline"
+
+
+def test_snapshot_is_fresh_truth_table(tmp_path):
+    """_snapshot_is_fresh: running+recent → True; offline/stale/no-hb-old-file → False."""
+    import backend_nautilus.api.live_routes as mod
+
+    now_ms = int(time.time() * 1000)
+    # running + recent heartbeat → fresh
+    assert mod._snapshot_is_fresh({"status": "running", "heartbeat_ts": now_ms}) is True
+    # running + old heartbeat → stale
+    assert mod._snapshot_is_fresh({"status": "running", "heartbeat_ts": 1748000000000}) is False
+    # not running → never fresh
+    assert mod._snapshot_is_fresh({"status": "offline"}) is False
+    assert mod._snapshot_is_fresh({}) is False
+
+    # No heartbeat field → fall back to file mtime. Fresh file → True.
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        assert mod._snapshot_is_fresh({"status": "running"}) is True
+        # Old file mtime → stale
+        old = time.time() - (mod._HEARTBEAT_STALE_S + 5)
+        os.utime(snap_file, (old, old))
+        assert mod._snapshot_is_fresh({"status": "running"}) is False
+
+
+def test_session_is_live_false_on_stale_orphan(tmp_path):
+    """_session_is_live must not treat a stale orphan snapshot as a live session."""
+    import backend_nautilus.api.live_routes as mod
+    snapshot = {"status": "running", "heartbeat_ts": 1748000000000}
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+    with patch.object(mod, "_paper_process", None), \
+         patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        assert mod._session_is_live() is False
 
 
 # ── GET /api/nautilus/live/state — corrupted file ─────────────────────────────

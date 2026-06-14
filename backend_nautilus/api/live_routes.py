@@ -121,6 +121,34 @@ def _snapshot_mtime() -> float:
         return 0.0
 
 
+def _snapshot_is_fresh(snapshot: dict) -> bool:
+    """Return True only if the snapshot is a RUNNING session with a recent heartbeat.
+
+    A snapshot file persists on disk after a session dies (crash, kill, or a
+    shutdown that did not flip status to "offline"). Without a freshness check
+    the consumer paths (WS, /state) would serve that orphan file as if it were
+    live — showing frozen data behind a green LIVE badge. We treat a snapshot as
+    live only when:
+      - status == "running", AND
+      - the heartbeat is recent (publisher writes every ~0.5s; > _HEARTBEAT_STALE_S
+        without an update means the session is dead/stalled).
+
+    Heartbeat source preference: explicit ``heartbeat_ts`` field (sim/wall ms);
+    falls back to the file mtime when the field is absent.
+    """
+    if snapshot.get("status") != "running":
+        return False
+    hb = snapshot.get("heartbeat_ts")
+    if hb is not None:
+        try:
+            return (time.time() - float(hb) / 1000.0) < _HEARTBEAT_STALE_S
+        except (TypeError, ValueError):
+            pass
+    # Fallback: no heartbeat field — use file mtime as the freshness signal.
+    mtime = _snapshot_mtime()
+    return mtime > 0.0 and (time.time() - mtime) < _HEARTBEAT_STALE_S
+
+
 def _get_paper_venv_python() -> str:
     """Resolve the .venv-nautilus Python executable from NAUTILUS_VENV_PATH.
 
@@ -164,15 +192,11 @@ def _session_is_live() -> bool:
         # Process exited but watcher hasn't cleared yet — clear stale reference
         _paper_process = None
 
-    # Snapshot check: orphan session running after backend restart
+    # Snapshot check: orphan session running after backend restart. Reuses the
+    # shared freshness rule so start-guard and serve-paths never disagree.
     try:
-        snapshot = _read_snapshot()
-        if snapshot.get("status") == "running":
-            heartbeat_ts = snapshot.get("heartbeat_ts")
-            if heartbeat_ts is not None:
-                age_s = time.time() - (float(heartbeat_ts) / 1000.0)
-                if age_s < _HEARTBEAT_STALE_S:
-                    return True
+        if _snapshot_is_fresh(_read_snapshot()):
+            return True
     except Exception:
         pass
 
@@ -208,8 +232,15 @@ async def _watch_paper_process(proc: subprocess.Popen) -> None:
 
 @router.get("/api/nautilus/live/state")
 async def get_live_state() -> dict:
-    """Return the latest live engine snapshot, or {"status": "offline"}."""
-    return _read_snapshot()
+    """Return the latest live engine snapshot, or {"status": "offline"}.
+
+    A stale/orphan snapshot (status "running" but heartbeat too old) is reported
+    as offline so the UI never shows frozen data behind a live badge.
+    """
+    snapshot = _read_snapshot()
+    if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot):
+        return _OFFLINE_RESPONSE
+    return snapshot
 
 
 @router.get("/api/nautilus/live/strategies")
@@ -374,6 +405,7 @@ async def ws_live(websocket: WebSocket) -> None:
 
     last_mtime: float = -1.0
     last_status: str = ""
+    snapshot: dict = _OFFLINE_RESPONSE
 
     try:
         while True:
@@ -386,21 +418,27 @@ async def ws_live(websocket: WebSocket) -> None:
                 if last_status != "offline":
                     last_status = "offline"
                     await websocket.send_json({"type": "offline"})
+                last_mtime = -1.0
                 continue
 
-            if mtime == last_mtime:
-                # File unchanged — no need to push
-                continue
+            # Re-read only when the file changed (avoids redundant JSON parse),
+            # but re-evaluate freshness every poll so a session that dies/stalls
+            # while the client is connected transitions to offline within
+            # _HEARTBEAT_STALE_S — the file mtime stops advancing in that case.
+            file_changed = mtime != last_mtime
+            if file_changed:
+                last_mtime = mtime
+                snapshot = _read_snapshot()
 
-            last_mtime = mtime
-            snapshot = _read_snapshot()
-            status = snapshot.get("status", "offline")
-
-            if status == "offline":
+            if not _snapshot_is_fresh(snapshot):
+                # Offline status OR stale/orphan snapshot (frozen data on disk).
                 if last_status != "offline":
                     last_status = "offline"
                     await websocket.send_json({"type": "offline"})
-            else:
+                continue
+
+            # Fresh running snapshot — push on file change or offline→running flip.
+            if file_changed or last_status != "running":
                 last_status = "running"
                 await websocket.send_json({"type": "snapshot", "data": snapshot})
 
