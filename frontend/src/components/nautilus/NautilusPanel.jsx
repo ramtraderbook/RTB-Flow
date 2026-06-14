@@ -1077,16 +1077,20 @@ export default function NautilusPanel() {
               </div>
 
               {/* ── Trades table ────────────────────────────────────── */}
-              {result.trades && result.trades.length > 0 && (
-                <details style={{ marginTop: 12 }}>
-                  <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>
-                    TRADES ({result.trades.length})
-                  </summary>
+              <details style={{ marginTop: 12 }}>
+                <summary style={{ ...S.section, cursor: 'pointer', userSelect: 'none' }}>
+                  TRADES ({result.trades?.length ?? 0})
+                </summary>
+                {result.trades && result.trades.length > 0 ? (
                   <div style={{ height: 440, marginTop: 6 }}>
                     <TradesDetailTable trades={result.trades} />
                   </div>
-                </details>
-              )}
+                ) : (
+                  <div style={{ color: '#6b7280', fontSize: 11, padding: '12px 4px', textAlign: 'center' }}>
+                    No trades for this run — the strategy opened no positions in the selected range.
+                  </div>
+                )}
+              </details>
 
               {/* ── By Exit Reason ──────────────────────────────────── */}
               {m.by_exit_reason && Object.keys(m.by_exit_reason).length > 0 && (

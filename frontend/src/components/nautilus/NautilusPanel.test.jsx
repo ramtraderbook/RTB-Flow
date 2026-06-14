@@ -5,7 +5,7 @@
  * - Idle state: strategies populated, RUN BACKTEST button enabled
  * - After run → done flow: TRADES section, CSV/JSON export buttons, BY EXIT REASON
  *   and BY MARKET MODE breakdown sections appear
- * - 0 trades result: TRADES section NOT rendered (guarded on trades.length > 0)
+ * - 0 trades result: TRADES (0) section shown with an explicit empty-state message
  *
  * Mocks:
  * - @tanstack/react-virtual → useVirtualizer stub (needed by TradesDetailTable)
@@ -233,14 +233,16 @@ describe('NautilusPanel', () => {
     expect(screen.getByText('BY MARKET MODE')).toBeInTheDocument()
   })
 
-  it('does not render TRADES section when result has 0 trades', async () => {
+  it('renders TRADES (0) section with an explicit empty-state message when result has 0 trades', async () => {
     global.fetch = makeFetch({ trades: [] })
 
     render(<NautilusPanel />)
     await driveRunToDone()
 
-    // METRICS section appears but TRADES guarded by trades.length > 0
+    // Section is always shown; with 0 trades it surfaces an empty-state message
+    // instead of the table (no silent hide).
     expect(screen.getByText('METRICS')).toBeInTheDocument()
-    expect(screen.queryByText(/^TRADES \(/)).not.toBeInTheDocument()
+    expect(screen.getByText('TRADES (0)')).toBeInTheDocument()
+    expect(screen.getByText(/strategy opened no positions/i)).toBeInTheDocument()
   })
 })
