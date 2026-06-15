@@ -368,6 +368,7 @@ def evaluate_from_nautilus_cache(
             code_hash=cache_ctx.code_hash,
             actor_plan_hash=cache_ctx.actor_plan_hash,
             execution_mode=cache_ctx.execution_mode,
+            engine_order_hash=cache_ctx.engine_order_hash,
         )
         for day in requested_dates
     ]
@@ -473,6 +474,7 @@ def batch_evaluate_from_nautilus_cache(
             code_hash=cache_ctx.code_hash,
             actor_plan_hash=cache_ctx.actor_plan_hash,
             execution_mode=cache_ctx.execution_mode,
+            engine_order_hash=cache_ctx.engine_order_hash,
         )
         for day in requested_dates
     ]

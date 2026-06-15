@@ -60,6 +60,16 @@ class CacheInvalidSnapshotError(CacheContractError):
     """A cache artifact cannot drive strategy evaluation boundaries."""
 
 
+class CacheIntegrityError(CacheContractError):
+    """Actor registration order changed; cached data must be rebuilt.
+
+    Raised by check_integrity() (strict mode) when the engine_order_hash of a
+    stored artifact does not match the current FULL_ACTOR_ORDER hash.  This
+    prevents silently serving indicator values computed under a different actor
+    dispatch order (e.g., a C1-class reorder fix).
+    """
+
+
 @dataclass(frozen=True)
 class CacheContext:
     """Resolved key context shared by builder and evaluator."""
@@ -68,7 +78,28 @@ class CacheContext:
     code_hash: str
     actor_plan_hash: str
     execution_mode: str
+    engine_order_hash: str  # Computed from FULL_ACTOR_ORDER; changes on any reorder
     actor_plan: dict[str, Any] = field(default_factory=default_actor_plan_metadata)
+
+
+def _engine_order_hash() -> str:
+    """Compute a stable hash of the canonical actor registration order.
+
+    Uses ``FULL_ACTOR_ORDER`` from ``actor_planner`` as the single authoritative
+    source.  Both the cache builder and the evaluator call this via
+    ``resolve_nautilus_cache_context()``, so they always agree on the value.
+
+    A change to FULL_ACTOR_ORDER (e.g., reordering FootprintActor before
+    LevelRejectionActor) produces a different hash → different cache filename →
+    old files treated as MISS → automatic rebuild without manual intervention.
+    """
+    try:
+        from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
+        payload = "|".join(FULL_ACTOR_ORDER).encode("utf-8")
+    except Exception:
+        payload = b""
+    return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def _code_hash(indicator_dirs: list[Path]) -> str:
@@ -111,31 +142,56 @@ def resolve_nautilus_cache_context(
     actor_plan: dict[str, Any] | None = None,
     code_hash: str | None = None,
 ) -> CacheContext:
-    """Resolve deterministic cache key context for builder/evaluator defaults."""
+    """Resolve deterministic cache key context for builder/evaluator defaults.
+
+    Both the cache builder (build_cache_nautilus.py) and the evaluator
+    (nautilus_cache_evaluator.py) must call this function to construct their
+    CacheContext.  Computing ``engine_order_hash`` here — from the shared
+    ``FULL_ACTOR_ORDER`` constant in actor_planner — guarantees that builder and
+    evaluator always agree on the value (design risk #1 mitigation).
+    """
     metadata = actor_plan if actor_plan is not None else default_actor_plan_metadata()
     return CacheContext(
         symbol=symbol.upper(),
         code_hash=code_hash or _compute_hash_for_backend_nautilus(),
         actor_plan_hash=actor_plan_hash(metadata),
         execution_mode=execution_mode,
+        engine_order_hash=_engine_order_hash(),
         actor_plan=dict(metadata),
     )
 
 
 @dataclass(frozen=True)
 class CacheKey:
-    """Unique cache key for one UTC day and execution context."""
+    """Unique cache key for one UTC day and execution context.
+
+    The 6th segment ``engine_order_hash`` (added in C3, 2026-06-15) captures the
+    actor registration order at build time.  Files built before C3 have a 5-segment
+    filename and are treated as MISS under the new key — they will never silently
+    match.  Operator action: delete the stale 5-segment cache and rebuild.
+
+    ``engine_order_hash`` defaults via ``_engine_order_hash()`` so existing call
+    sites that omit the field automatically receive the current canonical hash.
+    This keeps all pre-C3 test helpers and builder/evaluator code correct without
+    requiring every call site to be updated.
+    """
 
     date: str
     symbol: str
     code_hash: str
     actor_plan_hash: str
     execution_mode: str
+    engine_order_hash: str = field(default_factory=_engine_order_hash)
 
     def file_name(self) -> str:
         safe_symbol = self.symbol.upper()
         safe_mode = self.execution_mode.replace("/", "_")
-        return f"{self.date}__{safe_symbol}__{self.code_hash}__{self.actor_plan_hash}__{safe_mode}.pkl.gz"
+        # 6th segment: engine_order_hash captures FULL_ACTOR_ORDER; any reorder →
+        # different hash → different filename → old cache files are auto-invalidated.
+        return (
+            f"{self.date}__{safe_symbol}__{self.code_hash}"
+            f"__{self.actor_plan_hash}__{safe_mode}__{self.engine_order_hash}.pkl.gz"
+        )
 
 
 @dataclass
@@ -230,6 +286,7 @@ class CacheStorage:
                 "code_hash": day_cache.key.code_hash,
                 "actor_plan_hash": day_cache.key.actor_plan_hash,
                 "execution_mode": day_cache.key.execution_mode,
+                "engine_order_hash": day_cache.key.engine_order_hash,
             },
             "metadata": metadata,
             "snapshots": [(s.timestamp_ms, s.values, s.metadata) for s in day_cache.snapshots],
@@ -259,6 +316,9 @@ class CacheStorage:
             "actor_plan_hash": data.get("actor_plan_hash", ""),
             "execution_mode": data.get("execution_mode", fallback.execution_mode),
         }
+        # Pre-C3 files don't store engine_order_hash; default to "" so they never
+        # accidentally match a current key (which carries the real hash).
+        raw.setdefault("engine_order_hash", "")
         return CacheKey(**raw)
 
     def _stale_fields(self, requested: CacheKey, found: CacheKey) -> list[str]:
@@ -268,6 +328,7 @@ class CacheStorage:
             "code_hash": (requested.code_hash, found.code_hash),
             "actor_plan_hash": (requested.actor_plan_hash, found.actor_plan_hash),
             "execution_mode": (requested.execution_mode, found.execution_mode),
+            "engine_order_hash": (requested.engine_order_hash, found.engine_order_hash),
         }
         return [name for name, (expected, actual) in checks.items() if expected != actual]
 
@@ -276,9 +337,11 @@ class CacheStorage:
             "Stale cache artifact rejected for nautilus_native: "
             f"date={requested.date} cache_dir={self.cache_dir} stale_fields={fields} "
             f"expected={{symbol:{requested.symbol.upper()}, code_hash:{requested.code_hash}, "
-            f"actor_plan_hash:{requested.actor_plan_hash}, execution_mode:{requested.execution_mode}}} "
+            f"actor_plan_hash:{requested.actor_plan_hash}, execution_mode:{requested.execution_mode}, "
+            f"engine_order_hash:{requested.engine_order_hash}}} "
             f"found={{date:{found.date}, symbol:{found.symbol.upper()}, code_hash:{found.code_hash}, "
-            f"actor_plan_hash:{found.actor_plan_hash}, execution_mode:{found.execution_mode}}}"
+            f"actor_plan_hash:{found.actor_plan_hash}, execution_mode:{found.execution_mode}, "
+            f"engine_order_hash:{found.engine_order_hash}}}"
         )
 
     def _warn_stale(self, requested: CacheKey, found: CacheKey) -> None:
@@ -416,19 +479,51 @@ class CacheStorage:
         files = sorted(self.cache_dir.glob("*.pkl.gz"))
         return sorted({f.name.split("__", 1)[0].replace(".pkl.gz", "") for f in files})
 
-    def check_integrity(self, current_code_hash: str) -> tuple[list[str], list[str]]:
-        """Return (valid_dates, stale_dates) based on code hash comparison."""
+    def check_integrity(
+        self,
+        current_code_hash: str,
+        current_engine_order_hash: str | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Return (valid_dates, stale_dates) based on code and actor-order hash comparison.
+
+        Args:
+            current_code_hash: Hash of the indicator source files (from
+                ``_compute_hash_for_backend_nautilus()``).
+            current_engine_order_hash: Hash of the current ``FULL_ACTOR_ORDER``
+                (from ``_engine_order_hash()``).  When provided, any stored file
+                whose ``engine_order_hash`` differs raises ``CacheIntegrityError``
+                — never silently classified as just stale.  Pass ``None`` to use
+                legacy behavior (mismatch goes to stale list, no raise).
+
+        Raises:
+            CacheIntegrityError: When ``current_engine_order_hash`` is provided
+                and a stored file has a different actor-order hash.  This forces
+                operator attention: the cache MUST be rebuilt, not silently skipped.
+        """
         valid: list[str] = []
         stale: list[str] = []
+        fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
         for path in sorted(self.cache_dir.glob("*.pkl.gz")):
             if "__" not in path.name:
                 continue
             try:
                 data = self._read_raw(path)
-                raw_key = self._raw_key(data, CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage"))
+                raw_key = self._raw_key(data, fallback)
             except Exception:
                 continue
-            (valid if raw_key.code_hash == current_code_hash else stale).append(raw_key.date)
+
+            if current_engine_order_hash is not None and raw_key.engine_order_hash != current_engine_order_hash:
+                raise CacheIntegrityError(
+                    "Actor registration order changed — cached data is stale: "
+                    f"cache_dir={self.cache_dir} date={raw_key.date} "
+                    f"stored_engine_order_hash={raw_key.engine_order_hash!r} "
+                    f"current_engine_order_hash={current_engine_order_hash!r} "
+                    "Action: delete this cache directory and rebuild with "
+                    "build_cache_nautilus.py --workers 8."
+                )
+
+            is_valid = raw_key.code_hash == current_code_hash
+            (valid if is_valid else stale).append(raw_key.date)
         return sorted(valid), sorted(stale)
 
 
