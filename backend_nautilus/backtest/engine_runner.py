@@ -601,25 +601,11 @@ def build_registry_and_actors(
     for tf in _AGG_TFS:
         sweep_actor._bar_types[tf] = _sweep_bar(instrument_id, tf)
 
-    # ── 16. LevelRejectionActor ───────────────────────────────────────────────
-    if verbose:
-        print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
-    level_rej_actor = reg(LevelRejectionActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
-    level_rej_actor._setup_bar_types()
-    level_rej_actor._seed_all()
-
-    # ── 17. OISignalsActor ────────────────────────────────────────────────────
-    if verbose:
-        print("[RUNNER] Seeding OISignalsActor...", flush=True)
-    oi_signals_actor = reg(OISignalsActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
-    oi_signals_actor._setup_bar_types()
-    oi_signals_actor._seed_all()
-
-    # ── 18. FootprintActor ────────────────────────────────────────────────────
+    # ── 16. FootprintActor ────────────────────────────────────────────────────
+    # Must be registered BEFORE LevelRejectionActor: LevelRejectionActor.on_bar
+    # cross-reads footprint_vpoc/vah/val_{1h,4h} from the registry. Nautilus
+    # dispatches on_bar in registration order, so Footprint must fire first to
+    # publish the current-period values before LevelRejection consumes them.
     if verbose:
         print("[RUNNER] Seeding FootprintActor...", flush=True)
     footprint_actor = reg(FootprintActor(
@@ -632,6 +618,24 @@ def build_registry_and_actors(
         logger.debug("FootprintActor seed warn: %s", exc)
     for tf in _ALL_TFS:
         footprint_actor._bar_types[tf] = _fp_bar(instrument_id, tf)
+
+    # ── 17. LevelRejectionActor ───────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
+    level_rej_actor = reg(LevelRejectionActor(
+        registry=registry, data_dir=data_dir, strict_warmup=False,
+    ))
+    level_rej_actor._setup_bar_types()
+    level_rej_actor._seed_all()
+
+    # ── 18. OISignalsActor ────────────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Seeding OISignalsActor...", flush=True)
+    oi_signals_actor = reg(OISignalsActor(
+        registry=registry, data_dir=data_dir, strict_warmup=False,
+    ))
+    oi_signals_actor._setup_bar_types()
+    oi_signals_actor._seed_all()
 
     # ── 19. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
     if verbose:
@@ -660,9 +664,9 @@ def build_registry_and_actors(
         imbalance_actor,
         trapped_actor,
         sweep_actor,
+        footprint_actor,
         level_rej_actor,
         oi_signals_actor,
-        footprint_actor,
         vol_profile_actor,  # internal boundary detection
         vwap_mp_actor,      # internal boundary detection
         price_levels_actor,
@@ -686,9 +690,9 @@ def build_registry_and_actors(
         imbalance_actor,
         trapped_actor,
         sweep_actor,
+        footprint_actor,
         level_rej_actor,
         oi_signals_actor,
-        footprint_actor,
         # technical_actor is bar-based only — NOT in actors_tick (no on_trade_tick needed)
         # strategy appended last by build_strategy()
     ]
@@ -864,9 +868,9 @@ def build_raw_actors_and_strategy(
         ("ImbalanceActor", ImbalanceActor(registry=registry, data_dir=data_dir)),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
+        ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
     ]
 

@@ -58,6 +58,11 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
 )
 
 # Actors required even when the YAML does not reference their keys directly.
+# S4 WON'T-FIX: OITrackerActor is intentionally NOT in this set.
+# No context/exit/market-mode path reads oi_current/oi_trend_*/oi_percentile_*
+# implicitly. The only implicit OI consumer is market_mode.oi_squeeze_4h, which
+# is served by OISignalsActor (already listed below). Adding OITrackerActor here
+# would bloat every dep-plan with no consumer for those keys. (2026-06-15)
 IMPLICIT_CONTEXT_ACTORS: frozenset[str] = frozenset({
     "OHLCVActor",          # current price + 5m exit segment keys
     "BarStatsActor",       # bar_stats_4h_history for MarketModeClassifier

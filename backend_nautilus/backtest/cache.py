@@ -166,7 +166,15 @@ class CacheWriter:
         self._snapshots: list[RegistrySnapshot] = []
 
     def snapshot(self, timestamp_ms: int) -> None:
-        """Capture all indicator values from the registry at this timestamp."""
+        """Capture all indicator values from the registry at this timestamp.
+
+        Shallow copy (dict(registry._values)) is safe here: the registry
+        replaces its internal dict reference on every write rather than
+        mutating values in-place, so each snapshot captures a distinct set
+        of value objects. A blanket deepcopy would be unnecessarily expensive
+        (~900+ keys x N bar-close snapshots) with no correctness benefit.
+        S5 WON'T-FIX (confirmed 2026-06-15).
+        """
         values: dict[str, Any] = {}
         if hasattr(self._registry, "_values"):
             values = dict(self._registry._values)

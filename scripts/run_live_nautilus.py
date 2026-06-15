@@ -1528,6 +1528,15 @@ def _build_actors_and_strategy(
     _info("Instantiating SweepActor...")
     sweep_actor = SweepActor(registry=registry, data_dir=data_dir)
 
+    # FootprintActor must be instantiated (and therefore registered) BEFORE
+    # LevelRejectionActor. Nautilus dispatches on_bar in add_actor order, and
+    # LevelRejectionActor.on_bar cross-reads footprint_vpoc/vah/val_{1h,4h}
+    # that FootprintActor publishes in its own on_bar. Order matches backtest.
+    _info("Instantiating FootprintActor...")
+    footprint_actor = FootprintActor(
+        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
+    )
+
     _info("Instantiating LevelRejectionActor...")
     level_rej_actor = LevelRejectionActor(
         registry=registry, data_dir=data_dir, strict_warmup=False,
@@ -1536,11 +1545,6 @@ def _build_actors_and_strategy(
     _info("Instantiating OISignalsActor...")
     oi_signals_actor = OISignalsActor(
         registry=registry, data_dir=data_dir, strict_warmup=False,
-    )
-
-    _info("Instantiating FootprintActor...")
-    footprint_actor = FootprintActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
     )
 
     _info("Instantiating TechnicalIndicatorsActor...")
@@ -1577,9 +1581,9 @@ def _build_actors_and_strategy(
         imbalance_actor,
         trapped_actor,
         sweep_actor,
+        footprint_actor,
         level_rej_actor,
         oi_signals_actor,
-        footprint_actor,
         technical_actor,
     ]
 
