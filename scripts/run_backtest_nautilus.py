@@ -48,6 +48,10 @@ RESULT_SCREENING = "SCREENING"
 RESULT_EXPERIMENTAL = "EXPERIMENTAL"
 RESULT_BLOCKED = "BLOCKED"
 
+# Gate summary older than this is considered stale → treated as "untested"
+# (conservative: unknown freshness never grants VALIDATED).
+_GATE_STALENESS_DAYS = 7
+
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
 # '' which resolves to the worktree dir). Insert both explicitly, PROJECT_ROOT first.
@@ -269,6 +273,41 @@ def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) ->
             **env_metadata,
         }
 
+    # ── Freshness guard (FIX #1) ──────────────────────────────────────────────
+    # A stale gate summary cannot grant VALIDATED. If we cannot confirm the summary
+    # is recent, treat as "untested" (conservative: less confidence, never more).
+    generated_at = data.get("generated_at_utc")
+    if not generated_at:
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+            "warning": "gate_summary_missing_timestamp",
+            **env_metadata,
+        }
+    try:
+        gate_ts = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+        gate_age = datetime.now(timezone.utc) - gate_ts
+        if gate_age.days > _GATE_STALENESS_DAYS:
+            return {
+                "gate_status": "untested",
+                "failed_gates": [],
+                "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+                "warning": (
+                    f"gate_summary_stale: generated {gate_age.days}d ago "
+                    f"(limit {_GATE_STALENESS_DAYS}d — re-run scripts/run_fidelity_gates.py)"
+                ),
+                **env_metadata,
+            }
+    except Exception:
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+            "warning": "gate_summary_timestamp_unparseable",
+            **env_metadata,
+        }
+
     failed = list(data.get("failed_gates") or [])
     untested = list(data.get("untested_gates") or [])
     status = str(data.get("gate_status") or data.get("status") or "untested").lower()
@@ -293,12 +332,25 @@ def _native_reconciliation_metadata(gate_status: dict) -> dict:
     }
 
 
-def _classify_result(*, execution_mode: str, used_cache: bool, gate_status: dict) -> str:
-    """Classify how a backtest result may be used by humans and tools."""
+def _classify_result(
+    *, execution_mode: str, used_cache: bool, gate_status: dict,
+    validation_status: str | None = None,
+) -> str:
+    """Classify how a backtest result may be used by humans and tools.
+
+    Conservative rule: when validation_status == "WARNING" (planner has unmapped /
+    approximated indicators) the result MUST NOT be plain VALIDATED — it is demoted
+    to EXPERIMENTAL so the label never overstates confidence.
+    """
     if used_cache:
         return RESULT_SCREENING
     if execution_mode == "nautilus_trade_fill":
-        return RESULT_VALIDATED if gate_status.get("gate_status") == "passed" else RESULT_EXPERIMENTAL
+        if gate_status.get("gate_status") == "passed":
+            # Demote if planner reported approximated/unmapped indicators (FIX #8).
+            if validation_status == "WARNING":
+                return RESULT_EXPERIMENTAL
+            return RESULT_VALIDATED
+        return RESULT_EXPERIMENTAL
     if execution_mode == "compat_fixed_slippage":
         return RESULT_VALIDATED
     return RESULT_BLOCKED
@@ -331,12 +383,14 @@ def _annotate_result_class(
     used_cache: bool,
     cache_source: str,
     gate_status: dict,
+    validation_status: str | None = None,
 ) -> None:
     """Attach result classification and source metadata before writing outputs."""
     metrics["result_class"] = _classify_result(
         execution_mode=execution_mode,
         used_cache=used_cache,
         gate_status=gate_status,
+        validation_status=validation_status,
     )
     metrics["gate_status"] = gate_status.get("gate_status")
     metrics["gate_metadata"] = dict(gate_status)
@@ -517,12 +571,23 @@ def _build_report_text(
         if execution_mode == "compat_fixed_slippage"
         else "N/A (native market matching)"
     )
+    # FIX #2: surface partial coverage in the report when days were missing.
+    days_requested = m.get("days_requested")
+    days_covered = m.get("days_covered")
+    days_missing = m.get("days_missing") or []
+    coverage_line = (
+        f"Coverage:   {days_covered}/{days_requested} day(s) "
+        f"(PARTIAL — {len(days_missing)} day(s) missing)"
+        if days_missing
+        else None
+    )
     lines = [
         "=" * 60,
         "RTB-Flow v1.0 -- Nautilus Backtester Report",
         "=" * 60,
         f"Strategy:   {strategy_name}",
         f"Period:     {date_from} -> {date_to}",
+        *(["[WARNING] " + coverage_line] if coverage_line else []),
         f"Mode:       PRECISE (aggTrades tick-by-tick)",
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
@@ -1042,6 +1107,7 @@ def main() -> None:
         sys.exit(1)
 
     # ── Check data availability ────────────────────────────────────────────────
+    _days_requested_total = len(days)  # FIX #2: snapshot before filtering
     missing = _check_data_available(args.data_dir, args.symbol, days)
     if missing:
         # Skip missing days but warn — don't abort (partial range might be intentional)
@@ -1055,6 +1121,9 @@ def main() -> None:
             print(f"Run: python scripts/run_backtest_nautilus.py --info")
             sys.exit(1)
         days = available_days
+    # FIX #2: honest coverage tracking — record actual vs. requested range.
+    _days_missing_list: list[str] = missing
+    _days_covered_count: int = len(days)
 
     # ── Nautilus imports ───────────────────────────────────────────────────────
     try:
@@ -1177,10 +1246,13 @@ def main() -> None:
         elapsed = _t.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
+        # FIX #4: cache was always built with the full canonical actor plan.
+        # Passing dependency_plan_active=False ensures runtime_plan="full_canonical"
+        # in the audit metadata — which accurately reflects what the cache contains.
         metrics["actor_plan"] = _resolve_actor_plan_metadata(
             args.strategies_dir,
             args.strategy,
-            dependency_plan_active=dependency_plan_active,
+            dependency_plan_active=False,
             validation_status=plan.validation_status,
         )
         metrics["indicator_coverage"] = coverage
@@ -1190,12 +1262,18 @@ def main() -> None:
         cache_stats["elapsed_s"] = round(elapsed, 1)
         cache_stats["fidelity"] = "nautilus_actors"
         metrics["cache_stats"] = cache_stats
+        # FIX #2: honest coverage — requested vs. actually covered days.
+        metrics["days_requested"] = _days_requested_total
+        metrics["days_covered"] = _days_covered_count
+        metrics["days_missing"] = _days_missing_list
+        # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,
             used_cache=True,
             cache_source="nautilus_native",
             gate_status=native_gate_status,
+            validation_status=plan.validation_status,
         )
 
         out_dir = _make_output_dir(args.output, args.strategy)
@@ -1215,6 +1293,11 @@ def main() -> None:
         print(f"  Period:        {args.date_from} -> {args.date_to}")
         print(f"  Execution:     {config.execution_mode}")
         print(f"  Speed:         {days_n} days in {elapsed:.1f}s ({elapsed/days_n:.1f}s/day)")
+        if _days_missing_list:
+            print(
+                f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "
+                f"(PARTIAL — {len(_days_missing_list)} day(s) missing)"
+            )
         print(f"  Trades:        {m.get('total_trades', 0)}")
         print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
         print(f"  PnL Net:       ${m.get('total_pnl', 0):+,.2f}  ({m.get('total_pnl_pct', 0):+.1f}%)")
@@ -1275,10 +1358,11 @@ def main() -> None:
         elapsed = _time.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
+        # FIX #4: legacy cache was always built with the full canonical actor plan.
         metrics["actor_plan"] = _resolve_actor_plan_metadata(
             args.strategies_dir,
             args.strategy,
-            dependency_plan_active=dependency_plan_active,
+            dependency_plan_active=False,
             validation_status=plan.validation_status,
         )
         metrics["indicator_coverage"] = coverage
@@ -1291,12 +1375,18 @@ def main() -> None:
             "days_total": len(days),
             "elapsed_s": round(elapsed, 1),
         }
+        # FIX #2: honest coverage — requested vs. actually covered days.
+        metrics["days_requested"] = _days_requested_total
+        metrics["days_covered"] = _days_covered_count
+        metrics["days_missing"] = _days_missing_list
+        # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,
             used_cache=True,
             cache_source="legacy_indicator_bridge",
             gate_status=native_gate_status,
+            validation_status=plan.validation_status,
         )
 
         # ── Output ──
@@ -1319,6 +1409,11 @@ def main() -> None:
         print(f"  Period:        {cached_days[0][0]} -> {cached_days[-1][0]}")
         print(f"  Execution:     {config.execution_mode}")
         print(f"  Speed:         {len(cached_days)} days in {elapsed:.1f}s ({elapsed/len(cached_days):.1f}s/day)")
+        if _days_missing_list:
+            print(
+                f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "
+                f"(PARTIAL — {len(_days_missing_list)} day(s) missing)"
+            )
         print(f"  Trades:        {m.get('total_trades', 0)}")
         print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
         print(f"  Profit Factor: {m.get('profit_factor', 0):.2f}")
@@ -1637,14 +1732,20 @@ def main() -> None:
     )
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
+    # FIX #2: honest coverage — requested vs. actually replayed days.
+    metrics["days_requested"] = _days_requested_total
+    metrics["days_covered"] = _days_covered_count
+    metrics["days_missing"] = _days_missing_list
     # B1 promotion: reconciliation metadata removed — native is the default.
     # Gate status and result_class are the authoritative classification fields.
+    # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
     _annotate_result_class(
         metrics,
         execution_mode=config.execution_mode,
         used_cache=False,
         cache_source="none",
         gate_status=native_gate_status,
+        validation_status=plan.validation_status,
     )
     # Structural parity divergence overrides the classification to BLOCKED.
     # _annotate_result_class runs first (normal classification), then this
@@ -1681,6 +1782,12 @@ def main() -> None:
     print(f"  Strategy:      {args.strategy}")
     print(f"  Period:        {args.date_from} -> {args.date_to}")
     print(f"  Execution:     {config.execution_mode}")
+    if _days_missing_list:
+        print(
+            f"  Coverage:      {_days_covered_count}/{_days_requested_total} day(s) "
+            f"(PARTIAL — {len(_days_missing_list)} day(s) missing: "
+            f"{_days_missing_list[:3]}{'...' if len(_days_missing_list) > 3 else ''})"
+        )
     print(f"  Trades:        {m.get('total_trades', 0)}")
     print(f"  Win Rate:      {m.get('win_rate', 0):.1f}%")
     print(f"  Profit Factor: {m.get('profit_factor', 0):.2f}")

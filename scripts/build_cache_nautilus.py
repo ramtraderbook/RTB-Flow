@@ -407,6 +407,7 @@ def main() -> None:
 
         if failed:
             print(f"\n[WARNING] {failed}/{n_total} chunk(s) failed — re-run to retry those days.")
+            sys.exit(1)
 
     elapsed = time.monotonic() - t0
     print(f"\n{'='*60}")
