@@ -60,6 +60,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cache-dir", default=os.path.join(PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"))
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
     p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 4),
+        help=(
+            "Parallel worker processes (default: min(8, cpu_count)). "
+            "Each worker builds one independent chunk in its own process — "
+            "Windows spawn-safe. At --workers 1 behavior is identical to the "
+            "previous sequential implementation."
+        ),
+    )
     p.add_argument("--verbose", "-v", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Show plan without executing")
     p.add_argument("--force", action="store_true", help="Re-convert already cached days")
@@ -241,6 +252,7 @@ def _build_chunk(
                 code_hash=cache_context.code_hash,
                 actor_plan_hash=cache_context.actor_plan_hash,
                 execution_mode=cache_context.execution_mode,
+                engine_order_hash=cache_context.engine_order_hash,
             )
 
             day_cache = DayCache(
@@ -268,6 +280,34 @@ def _build_chunk(
                 days_cached += 1
 
     return days_cached, total_ticks, 0.0
+
+
+def _build_chunk_worker(
+    args_tuple: tuple,
+) -> tuple[str, float, str | None, int, int]:
+    """Top-level worker for multiprocessing.Pool — Windows spawn-safe.
+
+    Must be a module-level function so that ``multiprocessing`` (spawn mode on
+    Windows) can pickle it. ``argparse.Namespace`` is picklable, so the full
+    ``args`` object is safe to pass.
+
+    Args:
+        args_tuple: (chunk_days, save_from_day, args) where args is the parsed
+                    argparse.Namespace from parse_args().
+
+    Returns:
+        (label, elapsed_seconds, error_or_None, days_cached, total_ticks)
+    """
+    import time as _time
+    chunk_days_list, save_from_day, args = args_tuple
+    label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
+    t0 = _time.monotonic()
+    try:
+        cached, ticks, _ = _build_chunk(chunk_days_list, save_from_day, args)
+        return (label, _time.monotonic() - t0, None, cached, ticks)
+    except Exception as exc:
+        import traceback as _tb
+        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0)
 
 
 def _get_registry_keys(registry: Any) -> list[str]:
@@ -299,7 +339,9 @@ def main() -> None:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 
     chunks = _chunk_days(days, args.chunk_days, args.warmup_days)
+    workers = max(1, args.workers)
     print(f"  Chunks:  {len(chunks)} (chunk={args.chunk_days}d, warmup={args.warmup_days}d)")
+    print(f"  Workers: {workers}")
 
     if args.dry_run:
         print("\n[Dry-run] Would process:")
@@ -314,21 +356,57 @@ def main() -> None:
     total_ticks = 0
     t0 = time.monotonic()
 
-    for i, chunk in enumerate(chunks):
+    # Build a list of (chunk_days, save_from_day) tuples for dispatch
+    chunk_tasks = []
+    for chunk in chunks:
         save_from = chunk[args.warmup_days][0] if args.warmup_days > 0 and len(chunk) > args.warmup_days else chunk[0][0]
-        range_str = f"{chunk[0][0]} → {chunk[-1][0]}"
-        print(f"\n[Chunk {i+1}/{len(chunks)}] {range_str} (save from {save_from})")
+        chunk_tasks.append((chunk, save_from))
 
-        try:
-            cached, ticks, _ = _build_chunk(chunk, save_from, args)
-            total_cached += cached
-            total_ticks += ticks
-            print(f"  Cached: {cached}d | Ticks: {ticks:,}")
-        except Exception as exc:
-            print(f"  ERROR: {exc}")
-            if args.verbose:
-                import traceback
-                traceback.print_exc()
+    if workers == 1 or len(chunks) == 1:
+        # Sequential path — identical behavior to the previous implementation.
+        for i, (chunk, save_from) in enumerate(chunk_tasks):
+            range_str = f"{chunk[0][0]} -> {chunk[-1][0]}"
+            print(f"\n[Chunk {i+1}/{len(chunks)}] {range_str} (save from {save_from})")
+            try:
+                cached, ticks, _ = _build_chunk(chunk, save_from, args)
+                total_cached += cached
+                total_ticks += ticks
+                print(f"  Cached: {cached}d | Ticks: {ticks:,}")
+            except Exception as exc:
+                print(f"  ERROR: {exc}")
+                if args.verbose:
+                    import traceback
+                    traceback.print_exc()
+    else:
+        # Parallel path — independent chunks dispatched via multiprocessing.Pool.
+        # _build_chunk_worker is module-level (picklable) for Windows spawn safety.
+        import multiprocessing as _mp
+
+        worker_args = [(chunk, save_from, args) for chunk, save_from in chunk_tasks]
+        n_total = len(chunks)
+        completed = 0
+        failed = 0
+
+        print(f"\n[Parallel] Dispatching {n_total} chunks to {workers} worker(s)...")
+        with _mp.Pool(processes=workers) as pool:
+            for label, elapsed, err, cached, ticks in pool.imap_unordered(
+                _build_chunk_worker, worker_args
+            ):
+                completed += 1
+                progress = f"[{completed}/{n_total}]"
+                if err:
+                    failed += 1
+                    first_line = err.splitlines()[0] if err else "unknown error"
+                    print(f"  {progress} {label} FAILED ({elapsed:.1f}s): {first_line}")
+                    if args.verbose:
+                        print(err)
+                else:
+                    total_cached += cached
+                    total_ticks += ticks
+                    print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}")
+
+        if failed:
+            print(f"\n[WARNING] {failed}/{n_total} chunk(s) failed — re-run to retry those days.")
 
     elapsed = time.monotonic() - t0
     print(f"\n{'='*60}")
