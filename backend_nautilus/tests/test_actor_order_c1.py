@@ -102,3 +102,31 @@ def test_footprint_before_level_rej_live_actors_list() -> None:
     body = _extract_list_body(source, "actors_list")
     _assert_order(body, "footprint_actor", "level_rej_actor",
                   "actors_list (run_live_nautilus.py)")
+
+
+# -- S1 -- full-sequence canonical-order enforcement -------------------------
+# Closes judgment-day WARNING F1: engine_order_hash is derived from
+# FULL_ACTOR_ORDER, so it only changes if FULL_ACTOR_ORDER changes. The C1 bug
+# was a BUILDER diverging from FULL_ACTOR_ORDER without changing it. This test
+# makes the canonical builder (build_raw_actors_and_strategy.actor_factories,
+# the one used by cache build + planner parity) match FULL_ACTOR_ORDER EXACTLY,
+# so any future builder drift fails red and the FULL_ACTOR_ORDER-derived hash
+# stays semantically equal to the real registration order.
+
+def test_actor_factories_subsequence_matches_full_actor_order() -> None:
+    """actor_factories class-name order must be a subsequence of FULL_ACTOR_ORDER."""
+    from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
+    source = ENGINE_RUNNER.read_text(encoding="utf-8")
+    body = _extract_list_body(source, "actor_factories")
+    # Ordered class-name string literals as they appear in the factory list.
+    found = re.findall(r'"(\w+Actor)"', body)
+    canon_set = set(FULL_ACTOR_ORDER)
+    found_in_canon = [a for a in found if a in canon_set]
+    expected = [a for a in FULL_ACTOR_ORDER if a in set(found)]
+    assert found_in_canon == expected, (
+        "actor_factories order diverges from FULL_ACTOR_ORDER "
+        "(engine_order_hash would not detect this).\n"
+        f"factories (canonical subset): {found_in_canon}\n"
+        f"FULL_ACTOR_ORDER (present subset): {expected}"
+    )

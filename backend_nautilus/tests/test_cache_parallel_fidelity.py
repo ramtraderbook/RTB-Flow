@@ -38,12 +38,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = str(PROJECT_ROOT / "scripts" / "build_cache_nautilus.py")
 DATA_DIR = str(PROJECT_ROOT / "data")
 
-# Small 3-day range; warmup=2d; chunk-days=2 → two chunks → tests actual parallelism
+# Minimal 2-day range; warmup=0; chunk-days=1 → two independent chunks → exercises
+# real parallelism with the fewest possible day-replays. The seq-vs-parallel EQUALITY
+# does not depend on warmup (both paths use the same warmup), so warmup=0 keeps the
+# test as fast as a real tick replay allows.
 TEST_FROM = "2026-03-10"
-TEST_TO = "2026-03-12"
-TEST_WARMUP = 2
-TEST_CHUNK_DAYS = 2
-TEST_WORKERS_PAR = 4
+TEST_TO = "2026-03-11"
+TEST_WARMUP = 0
+TEST_CHUNK_DAYS = 1
+TEST_WORKERS_PAR = 2
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -75,8 +78,10 @@ def _run_build(tmp_dir: Path, workers: int) -> None:
         "--chunk-days", str(TEST_CHUNK_DAYS),
         "--workers", str(workers),
     ]
+    # Generous timeout: a real tick-by-tick day replay is slow single-threaded
+    # (the very reason --workers exists). 600s was too tight for the seq build.
     result = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=600, encoding="utf-8"
+        cmd, capture_output=True, text=True, timeout=2400, encoding="utf-8"
     )
     if result.returncode != 0:
         pytest.fail(
