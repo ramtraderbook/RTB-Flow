@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Range-by-range driver for build_cache_nautilus.py (WS-A.2 + WS-A.4).
+
+Loops over monthly (or ``--range-days``-sized) sub-ranges within the requested
+date span, invoking ``build_cache_nautilus.py`` as a child subprocess for each
+range.  Done-markers and a ``cache_status.json`` heartbeat make the driver safe
+to kill and resume: already-completed ranges are skipped on relaunch as long as
+the code_hash / actor_plan_hash / engine_order_hash stored in the marker still
+match the current CacheContext.
+
+Architecture notes
+------------------
+- **One subprocess per range** — the child is the canonical
+  ``build_cache_nautilus.py`` so it inherits all existing skip-guard and
+  exit-code-honesty logic (WS-A.1, WS-B.4).
+- **Atomic markers** — done-markers are written via a tmp file + ``os.replace()``
+  so a monitor never sees a partial JSON and a crash mid-write leaves no marker.
+- **Heartbeat** — ``cache_status.json`` (same atomic pattern) is updated at
+  startup, after every range (success *or* failure), and at the end.  Only the
+  parent process writes it; child workers never touch it.
+- **Backgrounding** — left to the operator's shell (``&``, ``nohup``, etc.).
+
+Usage::
+
+    python scripts/build_cache_range_driver.py --from 2026-01-01 --to 2026-06-30
+    python scripts/build_cache_range_driver.py --from 2026-01-01 --to 2026-06-30 \\
+        --range-days 15 --workers 4
+    # Resume after a crash — already-done ranges are skipped automatically:
+    python scripts/build_cache_range_driver.py --from 2026-01-01 --to 2026-06-30
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+# ── path setup ────────────────────────────────────────────────────────────────
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+
+for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
+    if _p in sys.path:
+        sys.path.remove(_p)
+sys.path.insert(0, NAUTILUS_ROOT)
+sys.path.insert(0, PROJECT_ROOT)
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# ── imports (after path setup) ────────────────────────────────────────────────
+
+from backend_nautilus.backtest.cache import (  # noqa: E402
+    check_nautilus_cache_coverage,
+    resolve_nautilus_cache_context,
+)
+
+_log = logging.getLogger(__name__)
+
+# Status JSON schema version — bump when schema changes.
+_STATUS_SCHEMA_VERSION = 1
+# Done-marker schema version.
+_MARKER_SCHEMA_VERSION = 1
+
+
+# ── arg parsing ───────────────────────────────────────────────────────────────
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Range-by-range driver for build_cache_nautilus.py",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD")
+    p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD")
+    p.add_argument("--symbol", default="btcusdt")
+    p.add_argument(
+        "--data-dir",
+        default=os.path.join(PROJECT_ROOT, "data"),
+    )
+    p.add_argument(
+        "--strategies-dir",
+        default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
+    )
+    p.add_argument(
+        "--cache-dir",
+        default=os.path.join(
+            PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"
+        ),
+    )
+    p.add_argument(
+        "--range-days",
+        type=int,
+        default=30,
+        help="Days per sub-range (default: 30 ≈ monthly).",
+    )
+    p.add_argument(
+        "--chunk-days",
+        type=int,
+        default=30,
+        help="Passed through to build_cache_nautilus.py --chunk-days.",
+    )
+    p.add_argument(
+        "--warmup-days",
+        type=int,
+        default=14,
+        help="Passed through to build_cache_nautilus.py --warmup-days.",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=min(8, os.cpu_count() or 4),
+        help="Passed through to build_cache_nautilus.py --workers.",
+    )
+    p.add_argument(
+        "--spot-check",
+        action="store_true",
+        help=(
+            "After each range build, run spot_check_day_against_fresh() on one sample "
+            "day (the middle of the range).  Slower but provides fidelity assurance."
+        ),
+    )
+    p.add_argument("--force", action="store_true", help="Ignore existing done-markers and rebuild.")
+    p.add_argument("--verbose", "-v", action="store_true")
+    return p.parse_args()
+
+
+# ── range helpers ─────────────────────────────────────────────────────────────
+
+
+def _split_into_ranges(
+    date_from: str, date_to: str, range_days: int = 30
+) -> list[tuple[str, str]]:
+    """Split [date_from, date_to] into non-overlapping sub-ranges of *range_days* days.
+
+    Returns a list of (range_from, range_to) pairs where range_to may be clamped
+    to *date_to* for the last range.
+    """
+    if range_days <= 0:
+        range_days = 30
+    start = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+    ranges: list[tuple[str, str]] = []
+    current = start
+    while current <= end:
+        range_end = min(current + timedelta(days=range_days - 1), end)
+        ranges.append((current.strftime("%Y-%m-%d"), range_end.strftime("%Y-%m-%d")))
+        current = range_end + timedelta(days=1)
+    return ranges
+
+
+# ── done-marker helpers ───────────────────────────────────────────────────────
+
+
+def _marker_path(cache_dir: Path, range_from: str, range_to: str) -> Path:
+    """Return the canonical path for a done-marker."""
+    return cache_dir / "_range_markers" / f"{range_from}__{range_to}.done.json"
+
+
+def _read_marker(marker_path: Path) -> dict[str, Any] | None:
+    """Read and parse a done-marker, returning None if absent or malformed."""
+    try:
+        if not marker_path.exists():
+            return None
+        return json.loads(marker_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _marker_is_valid(marker: dict[str, Any] | None, context: Any) -> bool:
+    """Return True when *marker* exists and all three hashes match *context*."""
+    if marker is None:
+        return False
+    return (
+        marker.get("code_hash") == context.code_hash
+        and marker.get("actor_plan_hash") == context.actor_plan_hash
+        and marker.get("engine_order_hash") == context.engine_order_hash
+    )
+
+
+def _write_marker_atomic(marker_path: Path, data: dict[str, Any]) -> None:
+    """Write a done-marker atomically via a temporary file + os.replace()."""
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=marker_path.parent, prefix=".tmp_", suffix=".json"
+    )
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_name, marker_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+# ── status-JSON heartbeat ─────────────────────────────────────────────────────
+
+
+def _write_status(cache_dir: Path, status: dict[str, Any]) -> None:
+    """Write cache_status.json atomically.  Only the parent process calls this."""
+    status_path = cache_dir / "cache_status.json"
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=cache_dir, prefix=".tmp_status_", suffix=".json")
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            json.dump(status, fh, indent=2)
+        os.replace(tmp_name, status_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+# ── child build ───────────────────────────────────────────────────────────────
+
+
+def _run_child_build(range_from: str, range_to: str, args: argparse.Namespace) -> int:
+    """Invoke build_cache_nautilus.py for [range_from, range_to] as a subprocess.
+
+    Returns the child's exit code (0 = success).
+    """
+    child_script = os.path.join(PROJECT_ROOT, "scripts", "build_cache_nautilus.py")
+    cmd = [
+        sys.executable,
+        child_script,
+        "--from", range_from,
+        "--to", range_to,
+        "--cache-dir", str(getattr(args, "cache_dir", "")),
+        "--data-dir", str(getattr(args, "data_dir", "")),
+        "--symbol", str(getattr(args, "symbol", "btcusdt")),
+        "--chunk-days", str(getattr(args, "chunk_days", 30)),
+        "--warmup-days", str(getattr(args, "warmup_days", 14)),
+        "--workers", str(getattr(args, "workers", 4)),
+    ]
+    if getattr(args, "force", False):
+        cmd.append("--force")
+    if getattr(args, "verbose", False):
+        cmd.append("--verbose")
+
+    import subprocess
+    result = subprocess.run(cmd, text=True)
+    return result.returncode
+
+
+# ── verify gate ───────────────────────────────────────────────────────────────
+
+
+def _run_verify_gate(
+    cache_dir: Path,
+    range_from: str,
+    range_to: str,
+    context: Any,
+    args: argparse.Namespace,
+) -> tuple[bool, str | None]:
+    """Two-stage verify gate run after a successful child build.
+
+    Stage 1: ``check_nautilus_cache_coverage()`` — all days must be covered.
+    Stage 2 (with --spot-check): ``spot_check_day_against_fresh()`` on one sample day.
+
+    Returns:
+        (True, None) on success.
+        (False, error_message) on failure.
+    """
+    # Stage 1 — coverage preflight
+    report = check_nautilus_cache_coverage(
+        date_from=range_from,
+        date_to=range_to,
+        symbol=getattr(args, "symbol", "btcusdt"),
+        cache_dir=cache_dir,
+    )
+    if report.uncovered_dates:
+        return (
+            False,
+            f"Verify gate failed: {len(report.uncovered_dates)} uncovered date(s) in "
+            f"{range_from}..{range_to}: {report.uncovered_dates[:5]}",
+        )
+
+    # Stage 2 — optional spot-check fidelity assertion
+    if getattr(args, "spot_check", False):
+        from backend_nautilus.backtest.cache_verify import SpotCheckError, spot_check_day_against_fresh
+        from datetime import date
+
+        # Pick the middle day of the range as the sample
+        start_d = date.fromisoformat(range_from)
+        end_d = date.fromisoformat(range_to)
+        mid_d = start_d + (end_d - start_d) // 2
+        sample_day = mid_d.isoformat()
+
+        data_dir = Path(getattr(args, "data_dir", PROJECT_ROOT + "/data"))
+        try:
+            spot_check_day_against_fresh(
+                cache_dir=cache_dir,
+                day=sample_day,
+                context=context,
+                data_dir=data_dir,
+                symbol=getattr(args, "symbol", "btcusdt"),
+            )
+        except SpotCheckError as exc:
+            return (False, f"Spot-check failed for {sample_day}: {exc}")
+        except Exception as exc:
+            return (False, f"Spot-check raised unexpected error for {sample_day}: {exc}")
+
+    return (True, None)
+
+
+# ── main driver ───────────────────────────────────────────────────────────────
+
+
+def run_driver(
+    date_from: str,
+    date_to: str,
+    cache_dir: Path | str,
+    data_dir: Path | str,
+    range_days: int = 30,
+    *,
+    chunk_days: int = 30,
+    warmup_days: int = 14,
+    workers: int = 4,
+    symbol: str = "btcusdt",
+    spot_check: bool = False,
+    force: bool = False,
+    verbose: bool = False,
+    strategies_dir: str | None = None,
+) -> dict[str, Any]:
+    """Programmatic entry point for the range driver (used by tests + main()).
+
+    Returns a summary dict with keys:
+        ranges_total, ranges_skipped, ranges_built, ranges_failed
+    """
+    cache_dir = Path(cache_dir)
+    data_dir = Path(data_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build a minimal argparse.Namespace so helpers can use getattr() uniformly.
+    args = argparse.Namespace(
+        date_from=date_from,
+        date_to=date_to,
+        symbol=symbol,
+        data_dir=str(data_dir),
+        strategies_dir=strategies_dir or os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
+        cache_dir=str(cache_dir),
+        range_days=range_days,
+        chunk_days=chunk_days,
+        warmup_days=warmup_days,
+        workers=workers,
+        spot_check=spot_check,
+        force=force,
+        verbose=verbose,
+    )
+
+    context = resolve_nautilus_cache_context(
+        symbol=symbol, execution_mode="compat_fixed_slippage"
+    )
+    ranges = _split_into_ranges(date_from, date_to, range_days)
+
+    started_utc = datetime.now(timezone.utc).isoformat()
+    pid = os.getpid()
+
+    status: dict[str, Any] = {
+        "schema_version": _STATUS_SCHEMA_VERSION,
+        "pid": pid,
+        "started_utc": started_utc,
+        "last_progress_utc": started_utc,
+        "phase": "building",
+        "chunks_done": 0,
+        "chunks_total": len(ranges),
+        "days_cached": 0,
+        "current_range": None,
+        "last_error": None,
+    }
+    _write_status(cache_dir, status)
+
+    ranges_skipped = 0
+    ranges_built = 0
+    ranges_failed = 0
+
+    for i, (range_from, range_to) in enumerate(ranges):
+        range_label = f"{range_from} -> {range_to}"
+        status["current_range"] = range_label
+
+        # ── Skip check ────────────────────────────────────────────────────────
+        mpath = _marker_path(cache_dir, range_from, range_to)
+        if not force:
+            marker = _read_marker(mpath)
+            if _marker_is_valid(marker, context):
+                _log.info("[skip] %s — valid done-marker", range_label)
+                if verbose:
+                    print(f"\n[Range {i+1}/{len(ranges)}] {range_label} — SKIPPED (done-marker valid)")
+                ranges_skipped += 1
+                status["chunks_done"] = ranges_skipped + ranges_built
+                status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+                _write_status(cache_dir, status)
+                continue
+
+        if verbose:
+            print(f"\n[Range {i+1}/{len(ranges)}] {range_label} — building...")
+
+        # ── Child build ───────────────────────────────────────────────────────
+        status["phase"] = "building"
+        status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+        _write_status(cache_dir, status)
+
+        returncode = _run_child_build(range_from, range_to, args)
+        if returncode != 0:
+            err = f"Child build failed for {range_label} (exit code {returncode})"
+            _log.error(err)
+            if verbose:
+                print(f"  ERROR: {err}")
+            ranges_failed += 1
+            status["last_error"] = err
+            status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+            _write_status(cache_dir, status)
+            continue
+
+        # ── Verify gate ───────────────────────────────────────────────────────
+        status["phase"] = "verifying"
+        status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+        _write_status(cache_dir, status)
+
+        gate_ok, gate_error = _run_verify_gate(cache_dir, range_from, range_to, context, args)
+        if not gate_ok:
+            _log.error("Verify gate failed for %s: %s", range_label, gate_error)
+            if verbose:
+                print(f"  VERIFY FAILED: {gate_error}")
+            ranges_failed += 1
+            status["last_error"] = gate_error
+            status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+            _write_status(cache_dir, status)
+            continue
+
+        # ── Write done-marker ─────────────────────────────────────────────────
+        marker_data: dict[str, Any] = {
+            "schema_version": _MARKER_SCHEMA_VERSION,
+            "code_hash": context.code_hash,
+            "actor_plan_hash": context.actor_plan_hash,
+            "engine_order_hash": context.engine_order_hash,
+            "date_from": range_from,
+            "date_to": range_to,
+            "built_at_utc": datetime.now(timezone.utc).isoformat(),
+            "days_cached": (
+                (datetime.strptime(range_to, "%Y-%m-%d") - datetime.strptime(range_from, "%Y-%m-%d")).days + 1
+            ),
+        }
+        _write_marker_atomic(mpath, marker_data)
+        _log.info("Done-marker written for %s", range_label)
+        if verbose:
+            print(f"  [ok] {range_label} — done-marker written")
+
+        ranges_built += 1
+        status["chunks_done"] = ranges_skipped + ranges_built
+        status["days_cached"] = status["days_cached"] + marker_data["days_cached"]
+        status["last_error"] = None
+        status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+        _write_status(cache_dir, status)
+
+    # ── Final status ──────────────────────────────────────────────────────────
+    all_done = ranges_failed == 0
+    status["phase"] = "done" if all_done else "failed"
+    status["chunks_done"] = ranges_skipped + ranges_built
+    status["current_range"] = None
+    status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
+    _write_status(cache_dir, status)
+
+    return {
+        "ranges_total": len(ranges),
+        "ranges_skipped": ranges_skipped,
+        "ranges_built": ranges_built,
+        "ranges_failed": ranges_failed,
+    }
+
+
+# ── CLI entry point ───────────────────────────────────────────────────────────
+
+
+def main() -> None:
+    args = parse_args()
+    log_level = logging.DEBUG if args.verbose else logging.INFO
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    context = resolve_nautilus_cache_context(
+        symbol=args.symbol, execution_mode="compat_fixed_slippage"
+    )
+    ranges = _split_into_ranges(args.date_from, args.date_to, args.range_days)
+
+    print(f"\nIndicator Cache Range Driver — Nautilus")
+    print(f"  Total range: {args.date_from} → {args.date_to}")
+    print(f"  Sub-ranges:  {len(ranges)} x ~{args.range_days}d")
+    print(f"  Cache:       {args.cache_dir}")
+    print(f"  Code:        {context.code_hash}")
+    print(f"  Plan:        {context.actor_plan_hash}")
+    print(f"  Workers:     {args.workers} (per child build)")
+    if args.spot_check:
+        print(f"  Spot-check:  ON (one sample day per range after build)")
+
+    t0 = time.monotonic()
+    summary = run_driver(
+        date_from=args.date_from,
+        date_to=args.date_to,
+        cache_dir=Path(args.cache_dir),
+        data_dir=Path(args.data_dir),
+        range_days=args.range_days,
+        chunk_days=args.chunk_days,
+        warmup_days=args.warmup_days,
+        workers=args.workers,
+        symbol=args.symbol,
+        spot_check=args.spot_check,
+        force=args.force,
+        verbose=args.verbose,
+        strategies_dir=args.strategies_dir,
+    )
+    elapsed = time.monotonic() - t0
+
+    print(f"\n{'='*60}")
+    print(
+        f"Done. {summary['ranges_built']} built, "
+        f"{summary['ranges_skipped']} skipped, "
+        f"{summary['ranges_failed']} failed. "
+        f"Elapsed: {elapsed:.1f}s"
+    )
+    print(f"{'='*60}")
+
+    if summary["ranges_failed"] > 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
