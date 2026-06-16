@@ -1,0 +1,349 @@
+"""WS-A.2 + WS-A.4 — Range driver: done-markers, verify gate, cache_status.json.
+
+Tests four scenarios for build_cache_range_driver.py (S1-E1 — written BEFORE
+the script exists so they fail immediately; they turn GREEN after S1-E2+S1-E3).
+
+Scenario (a) — Skip when valid done-marker exists:
+    If a done-marker is present and its code_hash/actor_plan_hash/engine_order_hash
+    match the current CacheContext, the driver must NOT call the child build.
+
+Scenario (b) — Build when no marker → subprocess called, marker written:
+    When no done-marker exists, the driver must call the child build subprocess.
+    After a successful build AND a passing verify gate, it must write the done-marker
+    atomically.  cache_status.json must reflect chunks_done==chunks_total at the end.
+
+Scenario (c) — Verify-gate failure → done-marker NOT written:
+    When the child build succeeds but the verify gate returns failure, the driver
+    must NOT write the done-marker and must record last_error in cache_status.json.
+
+Scenario (d) — Stale code_hash → marker ignored, range rebuilt:
+    When a done-marker exists but its code_hash does not match the current context,
+    the driver treats it as absent and rebuilds the range.
+
+These tests FAIL before scripts/build_cache_range_driver.py exists (ImportError).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+# ── path setup (mirrors test_cache_chunk_skip.py) ────────────────────────────
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+for _p in [str(_NAUTILUS_ROOT), str(_PROJECT_ROOT)]:
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+
+def _resolve_context():
+    """Return the current canonical CacheContext."""
+    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
+    return resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+
+
+def _write_valid_marker(markers_dir: Path, range_from: str, range_to: str, context) -> Path:
+    """Write a done-marker that matches *context* (will be treated as valid/current)."""
+    markers_dir.mkdir(parents=True, exist_ok=True)
+    marker_name = f"{range_from}__{range_to}.done.json"
+    marker_path = markers_dir / marker_name
+    data = {
+        "schema_version": 1,
+        "code_hash": context.code_hash,
+        "actor_plan_hash": context.actor_plan_hash,
+        "engine_order_hash": context.engine_order_hash,
+        "date_from": range_from,
+        "date_to": range_to,
+        "built_at_utc": "2026-06-16T10:00:00Z",
+        "days_cached": 31,
+    }
+    marker_path.write_text(json.dumps(data))
+    return marker_path
+
+
+def _write_stale_marker(markers_dir: Path, range_from: str, range_to: str) -> Path:
+    """Write a done-marker with a stale code_hash (different from current context)."""
+    markers_dir.mkdir(parents=True, exist_ok=True)
+    marker_name = f"{range_from}__{range_to}.done.json"
+    marker_path = markers_dir / marker_name
+    data = {
+        "schema_version": 1,
+        "code_hash": "stalehash00000001",  # deliberately stale
+        "actor_plan_hash": "staleplan000001",
+        "engine_order_hash": "staleorder00001",
+        "date_from": range_from,
+        "date_to": range_to,
+        "built_at_utc": "2025-01-01T00:00:00Z",
+        "days_cached": 31,
+    }
+    marker_path.write_text(json.dumps(data))
+    return marker_path
+
+
+def _make_mock_coverage_ok(date_from: str, date_to: str):
+    """Return a mock CacheCoverageReport indicating no uncovered dates."""
+    from backend_nautilus.backtest.cache import CacheCoverageReport, resolve_nautilus_cache_context
+    context = resolve_nautilus_cache_context()
+    return CacheCoverageReport(
+        uncovered_dates=[],
+        build_command=f"python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}",
+        resolved_context=context,
+    )
+
+
+def _make_mock_coverage_fail(date_from: str, date_to: str, uncovered: list[str]):
+    """Return a mock CacheCoverageReport indicating uncovered dates."""
+    from backend_nautilus.backtest.cache import CacheCoverageReport, resolve_nautilus_cache_context
+    context = resolve_nautilus_cache_context()
+    return CacheCoverageReport(
+        uncovered_dates=uncovered,
+        build_command=f"python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}",
+        resolved_context=context,
+    )
+
+
+# ── Scenario (a): skip when valid done-marker exists ─────────────────────────
+
+def test_driver_skips_range_when_valid_marker_exists(tmp_path):
+    """(a) WS-A.2: done-marker with current hashes → child build NOT called.
+
+    This FAILS before build_cache_range_driver.py exists (ImportError).
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    context = _resolve_context()
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    markers_dir = cache_dir / "_range_markers"
+
+    range_from = "2026-01-01"
+    range_to = "2026-01-31"
+    _write_valid_marker(markers_dir, range_from, range_to, context)
+
+    child_build_calls: list[dict] = []
+
+    def fake_child_build(range_f: str, range_t: str, args) -> int:
+        child_build_calls.append({"from": range_f, "to": range_t})
+        return 0
+
+    with patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_build):
+        result = run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    assert child_build_calls == [], (
+        f"Child build was called despite a valid done-marker: {child_build_calls}"
+    )
+    assert result["ranges_skipped"] >= 1, (
+        f"Expected at least one range to be skipped, got: {result}"
+    )
+
+
+# ── Scenario (b): build when no marker → subprocess + marker written ──────────
+
+def test_driver_builds_and_writes_marker_when_no_marker(tmp_path):
+    """(b) WS-A.2: no done-marker → child build called → verify OK → marker written.
+
+    After success, done-marker must exist with current code_hash and cache_status.json
+    must show chunks_done == chunks_total.
+
+    This FAILS before build_cache_range_driver.py exists (ImportError).
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    context = _resolve_context()
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    range_from = "2026-01-01"
+    range_to = "2026-01-31"
+
+    coverage_report = _make_mock_coverage_ok(range_from, range_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", return_value=0),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_report),
+    ):
+        result = run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    # Done-marker must have been written
+    marker_path = cache_dir / "_range_markers" / f"{range_from}__{range_to}.done.json"
+    assert marker_path.exists(), (
+        f"Done-marker was NOT written after successful build + verify. "
+        f"Expected: {marker_path}"
+    )
+    marker_data = json.loads(marker_path.read_text())
+    assert marker_data.get("code_hash") == context.code_hash, (
+        f"Marker code_hash mismatch: {marker_data.get('code_hash')} != {context.code_hash}"
+    )
+    assert marker_data.get("actor_plan_hash") == context.actor_plan_hash
+    assert marker_data.get("engine_order_hash") == context.engine_order_hash
+
+    # cache_status.json must reflect completion
+    status_path = cache_dir / "cache_status.json"
+    assert status_path.exists(), "cache_status.json was not written"
+    status = json.loads(status_path.read_text())
+    assert status.get("chunks_done") == status.get("chunks_total"), (
+        f"cache_status.json shows incomplete: {status}"
+    )
+    assert status.get("phase") in ("done",), f"Expected phase=done, got {status.get('phase')}"
+
+    assert result["ranges_built"] >= 1
+
+
+# ── Scenario (c): verify-gate failure → no marker ────────────────────────────
+
+def test_driver_does_not_write_marker_when_verify_gate_fails(tmp_path):
+    """(c) WS-A.2+A.3: child build exits 0 but verify gate fails → NO done-marker.
+
+    cache_status.json must record last_error.
+
+    This FAILS before build_cache_range_driver.py exists (ImportError).
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    range_from = "2026-02-01"
+    range_to = "2026-02-28"
+
+    # Coverage check returns uncovered dates → verify gate fails
+    fail_report = _make_mock_coverage_fail(range_from, range_to, ["2026-02-15"])
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", return_value=0),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=fail_report),
+    ):
+        result = run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=28,
+        )
+
+    marker_path = cache_dir / "_range_markers" / f"{range_from}__{range_to}.done.json"
+    assert not marker_path.exists(), (
+        f"Done-marker was written despite verify-gate failure. "
+        f"Marker path: {marker_path}"
+    )
+
+    # cache_status.json must record the failure
+    status_path = cache_dir / "cache_status.json"
+    assert status_path.exists(), "cache_status.json was not written"
+    status = json.loads(status_path.read_text())
+    assert status.get("last_error") is not None, (
+        f"Expected last_error in cache_status.json, got: {status}"
+    )
+
+    assert result["ranges_failed"] >= 1
+
+
+# ── Scenario (d): stale code_hash → marker ignored, range rebuilt ─────────────
+
+def test_driver_ignores_stale_marker_and_rebuilds(tmp_path):
+    """(d) WS-A.2: done-marker with wrong code_hash is treated as absent → rebuild.
+
+    The driver must call the child build even though a done-marker file exists,
+    because its code_hash doesn't match the current CacheContext.
+
+    This FAILS before build_cache_range_driver.py exists (ImportError).
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    markers_dir = cache_dir / "_range_markers"
+
+    range_from = "2026-03-01"
+    range_to = "2026-03-31"
+    _write_stale_marker(markers_dir, range_from, range_to)
+
+    child_build_calls: list[dict] = []
+
+    def fake_child_build(range_f: str, range_t: str, args) -> int:
+        child_build_calls.append({"from": range_f, "to": range_t})
+        return 0
+
+    coverage_report = _make_mock_coverage_ok(range_from, range_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_build),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_report),
+    ):
+        run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    assert len(child_build_calls) >= 1, (
+        "Child build was NOT called even though the done-marker has a stale code_hash. "
+        f"child_build_calls={child_build_calls}"
+    )
+
+
+# ── Status-JSON schema ────────────────────────────────────────────────────────
+
+def test_cache_status_json_has_required_fields(tmp_path):
+    """WS-A.4: cache_status.json must have all required schema fields after a run.
+
+    Fields: pid, started_utc, last_progress_utc, phase, chunks_done, chunks_total,
+    days_cached, current_range, last_error.
+
+    This FAILS before build_cache_range_driver.py exists (ImportError).
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    range_from = "2026-04-01"
+    range_to = "2026-04-30"
+
+    coverage_report = _make_mock_coverage_ok(range_from, range_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", return_value=0),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_report),
+    ):
+        run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=30,
+        )
+
+    status_path = cache_dir / "cache_status.json"
+    assert status_path.exists(), "cache_status.json not written"
+    status = json.loads(status_path.read_text())
+
+    required_fields = {
+        "pid", "started_utc", "last_progress_utc", "phase",
+        "chunks_done", "chunks_total", "days_cached", "current_range", "last_error",
+    }
+    missing = required_fields - set(status.keys())
+    assert not missing, f"cache_status.json missing required fields: {missing}. Got: {list(status.keys())}"
+    assert isinstance(status["pid"], int), f"pid must be int, got {type(status['pid'])}"
+    assert status["chunks_done"] >= 0
+    assert status["chunks_total"] >= 1
