@@ -390,8 +390,10 @@ def main() -> None:
         save_from = chunk[args.warmup_days][0] if args.warmup_days > 0 and len(chunk) > args.warmup_days else chunk[0][0]
         chunk_tasks.append((chunk, save_from))
 
+    chunk_failed = False  # WS-B.4: track sequential failures for exit-code honesty
+
     if workers == 1 or len(chunks) == 1:
-        # Sequential path — identical behavior to the previous implementation.
+        # Sequential path — exits 1 on any chunk failure (WS-B.4).
         for i, (chunk, save_from) in enumerate(chunk_tasks):
             range_str = f"{chunk[0][0]} -> {chunk[-1][0]}"
             print(f"\n[Chunk {i+1}/{len(chunks)}] {range_str} (save from {save_from})")
@@ -401,6 +403,7 @@ def main() -> None:
                 total_ticks += ticks
                 print(f"  Cached: {cached}d | Ticks: {ticks:,}")
             except Exception as exc:
+                chunk_failed = True
                 print(f"  ERROR: {exc}")
                 if args.verbose:
                     import traceback
@@ -435,7 +438,16 @@ def main() -> None:
 
         if failed:
             print(f"\n[WARNING] {failed}/{n_total} chunk(s) failed — re-run to retry those days.")
-            sys.exit(1)
+            chunk_failed = True
+
+    # WS-B.4: exit 1 on any chunk failure (sequential or parallel) so CI
+    # pipelines detect the error instead of seeing a misleading exit code 0.
+    if chunk_failed:
+        elapsed = time.monotonic() - t0
+        print(f"\n{'='*60}")
+        print(f"FAILED. {total_cached} day(s) cached before failure. Elapsed: {elapsed:.1f}s")
+        print(f"{'='*60}")
+        sys.exit(1)
 
     elapsed = time.monotonic() - t0
     print(f"\n{'='*60}")
