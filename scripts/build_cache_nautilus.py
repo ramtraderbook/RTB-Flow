@@ -115,9 +115,13 @@ def _build_chunk(
     """Replay a chunk of days through the Nautilus engine and capture snapshots.
 
     Returns (days_cached, total_ticks, elapsed_seconds).
+
+    The chunk-level skip guard (WS-A.1) resolves save_dates and the canonical
+    cache context BEFORE importing or building the engine.  If all save-days
+    already exist under the current canonical key and --force is not set, the
+    function returns (0, 0, 0.0) immediately without spawning actors or replaying
+    any ticks.  --force bypasses the guard unconditionally.
     """
-    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
-    from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.backtest.cache import (
         CacheStorage,
         CacheKey,
@@ -125,6 +129,53 @@ def _build_chunk(
         RegistrySnapshot,
         resolve_nautilus_cache_context,
     )
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+
+    # ── Chunk-level skip guard (WS-A.1) ──────────────────────────────────────
+    # Compute save_dates and resolve the canonical cache context ABOVE the engine
+    # build so we can skip tick-by-tick replay when all days are already cached.
+    save_dates: set[str] = set()
+    first_save_ms = 0
+    if save_from_day:
+        save_dt = datetime.strptime(save_from_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        first_save_ms = int(save_dt.timestamp() * 1000)
+    for d, _ in chunk_days:
+        d_ms = int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        if first_save_ms == 0 or d_ms >= first_save_ms:
+            save_dates.add(d)
+
+    plan = full_actor_plan()
+    cache_context = resolve_nautilus_cache_context(
+        symbol=args.symbol,
+        execution_mode="compat_fixed_slippage",
+        actor_plan={
+            "runtime_plan": "full_canonical",
+            "plan_source": "actor_planner.full_actor_plan",
+            "plan": plan.to_metadata(),
+        },
+    )
+    storage = CacheStorage(Path(args.cache_dir))
+
+    if not args.force and save_dates:
+        cached_keys = [
+            CacheKey(
+                date=d,
+                symbol=cache_context.symbol,
+                code_hash=cache_context.code_hash,
+                actor_plan_hash=cache_context.actor_plan_hash,
+                execution_mode=cache_context.execution_mode,
+                engine_order_hash=cache_context.engine_order_hash,
+            )
+            for d in save_dates
+        ]
+        if all(storage.exists(k) for k in cached_keys):
+            if args.verbose:
+                print(f"  [skip] All {len(save_dates)} save-day(s) already cached — skipping engine build")
+            return (0, 0, 0.0)
+    # ── end skip guard ────────────────────────────────────────────────────────
+
+    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+    from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.registry.adapter import RegistryAdapter
 
     from nautilus_trader.backtest.config import BacktestEngineConfig
@@ -162,29 +213,6 @@ def _build_chunk(
         data_dir=str(DATA_DIR),
     )
 
-    storage = CacheStorage(Path(args.cache_dir))
-
-    save_dates: set[str] = set()
-    first_save_ms = 0
-    if save_from_day:
-        save_dt = datetime.strptime(save_from_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        first_save_ms = int(save_dt.timestamp() * 1000)
-    for d, _ in chunk_days:
-        if first_save_ms == 0 or int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) >= first_save_ms:
-            save_dates.add(d)
-
-    from backend_nautilus.backtest.actor_planner import full_actor_plan
-
-    plan = full_actor_plan()
-    cache_context = resolve_nautilus_cache_context(
-        symbol=args.symbol,
-        execution_mode="compat_fixed_slippage",
-        actor_plan={
-            "runtime_plan": "full_canonical",
-            "plan_source": "actor_planner.full_actor_plan",
-            "plan": plan.to_metadata(),
-        },
-    )
     actors, strat = build_raw_actors_and_strategy(
         registry=registry, data_dir=DATA_DIR, instrument_id=INSTRUMENT_ID,
         replay_start_ms=chunk_days[0][1], strategies_dir=STRATEGIES_DIR,
