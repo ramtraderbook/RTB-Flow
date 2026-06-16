@@ -47,6 +47,10 @@ RESULT_VALIDATED = "VALIDATED"
 RESULT_SCREENING = "SCREENING"
 RESULT_EXPERIMENTAL = "EXPERIMENTAL"
 RESULT_BLOCKED = "BLOCKED"
+# ADR-2: compat_fixed_slippage (TradeSimulator) is a regression/baseline tool, not a
+# promoted native run.  It must NOT report VALIDATED — COMPAT signals to all consumers
+# that fills come from the legacy simulator, not from Nautilus native execution.
+RESULT_COMPAT = "COMPAT"
 
 # Gate summary older than this is considered stale → treated as "untested"
 # (conservative: unknown freshness never grants VALIDATED).
@@ -335,12 +339,19 @@ def _native_reconciliation_metadata(gate_status: dict) -> dict:
 def _classify_result(
     *, execution_mode: str, used_cache: bool, gate_status: dict,
     validation_status: str | None = None,
+    days_missing: list[str] | None = None,
+    max_ticks: int = 0,
 ) -> str:
     """Classify how a backtest result may be used by humans and tools.
 
-    Conservative rule: when validation_status == "WARNING" (planner has unmapped /
-    approximated indicators) the result MUST NOT be plain VALIDATED — it is demoted
-    to EXPERIMENTAL so the label never overstates confidence.
+    Conservative rules:
+    - ``used_cache=True`` → always SCREENING (never promoted via cache path).
+    - ``compat_fixed_slippage`` → RESULT_COMPAT (ADR-2: TradeSimulator ≠ VALIDATED).
+    - ``nautilus_trade_fill`` + gate passed → VALIDATED, unless any of:
+        * validation_status == "WARNING" (FIX #8: approximated indicators)
+        * days_missing is non-empty (WS-B.1: incomplete coverage)
+        * max_ticks > 0 (WS-B.1: truncated replay)
+      In those cases → EXPERIMENTAL (never overstates confidence).
     """
     if used_cache:
         return RESULT_SCREENING
@@ -349,10 +360,16 @@ def _classify_result(
             # Demote if planner reported approximated/unmapped indicators (FIX #8).
             if validation_status == "WARNING":
                 return RESULT_EXPERIMENTAL
+            # WS-B.1: binary demotion for incomplete or truncated replays.
+            if days_missing:
+                return RESULT_EXPERIMENTAL
+            if max_ticks and max_ticks > 0:
+                return RESULT_EXPERIMENTAL
             return RESULT_VALIDATED
         return RESULT_EXPERIMENTAL
     if execution_mode == "compat_fixed_slippage":
-        return RESULT_VALIDATED
+        # ADR-2: compat uses TradeSimulator fills — honest label, NOT VALIDATED.
+        return RESULT_COMPAT
     return RESULT_BLOCKED
 
 
@@ -384,13 +401,22 @@ def _annotate_result_class(
     cache_source: str,
     gate_status: dict,
     validation_status: str | None = None,
+    days_missing: list[str] | None = None,
+    max_ticks: int = 0,
 ) -> None:
-    """Attach result classification and source metadata before writing outputs."""
+    """Attach result classification and source metadata before writing outputs.
+
+    ``days_missing`` and ``max_ticks`` thread the WS-B.1 demotion params into
+    ``_classify_result``.  Cache call sites pass ``used_cache=True`` so the
+    demotion is a no-op there (SCREENING gate fires first).
+    """
     metrics["result_class"] = _classify_result(
         execution_mode=execution_mode,
         used_cache=used_cache,
         gate_status=gate_status,
         validation_status=validation_status,
+        days_missing=days_missing,
+        max_ticks=max_ticks,
     )
     metrics["gate_status"] = gate_status.get("gate_status")
     metrics["gate_metadata"] = dict(gate_status)
@@ -1267,6 +1293,8 @@ def main() -> None:
         metrics["days_covered"] = _days_covered_count
         metrics["days_missing"] = _days_missing_list
         # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
+        # WS-B.1: days_missing/max_ticks threaded for completeness; used_cache=True
+        # means SCREENING fires first so the demotion gate is a no-op here.
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,
@@ -1274,6 +1302,8 @@ def main() -> None:
             cache_source="nautilus_native",
             gate_status=native_gate_status,
             validation_status=plan.validation_status,
+            days_missing=_days_missing_list,
+            max_ticks=args.max_ticks,
         )
 
         out_dir = _make_output_dir(args.output, args.strategy)
@@ -1380,6 +1410,7 @@ def main() -> None:
         metrics["days_covered"] = _days_covered_count
         metrics["days_missing"] = _days_missing_list
         # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
+        # WS-B.1: days_missing/max_ticks threaded; used_cache=True means demotion is no-op.
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,
@@ -1387,6 +1418,8 @@ def main() -> None:
             cache_source="legacy_indicator_bridge",
             gate_status=native_gate_status,
             validation_status=plan.validation_status,
+            days_missing=_days_missing_list,
+            max_ticks=args.max_ticks,
         )
 
         # ── Output ──
@@ -1739,6 +1772,8 @@ def main() -> None:
     # B1 promotion: reconciliation metadata removed — native is the default.
     # Gate status and result_class are the authoritative classification fields.
     # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
+    # WS-B.1: wire days_missing/max_ticks — incomplete or truncated replays are
+    # EXPERIMENTAL even with a passing gate (binary demotion per ADR-3).
     _annotate_result_class(
         metrics,
         execution_mode=config.execution_mode,
@@ -1746,6 +1781,8 @@ def main() -> None:
         cache_source="none",
         gate_status=native_gate_status,
         validation_status=plan.validation_status,
+        days_missing=_days_missing_list,
+        max_ticks=args.max_ticks,
     )
     # Structural parity divergence overrides the classification to BLOCKED.
     # _annotate_result_class runs first (normal classification), then this
