@@ -114,13 +114,39 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
 
 
 def _compute_hash_for_backend_nautilus() -> str:
-    """Compute code hash from cache-relevant Nautilus indicator actors."""
+    """Compute code hash from cache-relevant Nautilus indicator actors and backtest core.
+
+    Includes three specific backtest-core files in addition to the indicator
+    directories so that changes to bar_snapshot_actor.py, engine_runner.py, or
+    registry/adapter.py invalidate the cache automatically.
+
+    Deliberately excludes the entire backtest/ dir to avoid volatile churn from
+    non-indicator files (ADR-4: add specific files, not whole dirs).
+    """
     project_root = Path(__file__).resolve().parent.parent.parent
-    return _code_hash([
+    hasher = hashlib.md5()
+
+    # Hash indicator directories (original coverage)
+    for directory in [
         project_root / "backend_nautilus" / "indicators" / "general",
         project_root / "backend_nautilus" / "indicators" / "orderflow",
         project_root / "backend_nautilus" / "indicators" / "technical",
-    ])
+    ]:
+        if not directory.exists():
+            continue
+        for py_file in sorted(directory.rglob("*.py")):
+            hasher.update(py_file.read_bytes())
+
+    # Hash three specific backtest-core files (WS-B.5 expansion)
+    for specific_file in [
+        project_root / "backend_nautilus" / "backtest" / "bar_snapshot_actor.py",
+        project_root / "backend_nautilus" / "backtest" / "engine_runner.py",
+        project_root / "backend_nautilus" / "registry" / "adapter.py",
+    ]:
+        if specific_file.exists():
+            hasher.update(specific_file.read_bytes())
+
+    return hasher.hexdigest()[:16]
 
 
 def actor_plan_hash(actor_plan: dict[str, Any] | None = None) -> str:
