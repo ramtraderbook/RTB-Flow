@@ -998,6 +998,7 @@ export default function NautilusPanel() {
                   <span style={S.tag(
                     resultClass === 'VALIDATED' ? 'ok' :
                     resultClass === 'SCREENING' ? 'warn' :
+                    resultClass === 'COMPAT' ? 'warn' :
                     'danger'
                   )}>
                     {resultClass}
@@ -1017,6 +1018,12 @@ export default function NautilusPanel() {
                     : cacheSource === 'legacy_indicator_bridge'
                       ? 'Legacy cache screening result (bridge, lenient validation) — rebuild with --use-nautilus-cache when possible and validate with fresh Nautilus replay before claiming edge.'
                       : 'Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'}
+                </div>
+              )}
+              {resultClass === 'COMPAT' && (
+                <div style={S.banner('warn')}>
+                  ⚠ Compat result — uses TradeSimulator fills (compat_fixed_slippage), not Nautilus native execution.
+                  Run with nautilus_trade_fill to obtain a VALIDATED or EXPERIMENTAL result.
                 </div>
               )}
               {resultClass === 'EXPERIMENTAL' && (
