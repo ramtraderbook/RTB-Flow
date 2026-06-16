@@ -253,7 +253,10 @@ async def list_strategies() -> dict:
     try:
         yaml_files = list(_STRATEGIES_DIR.glob("*.yaml"))
         yaml_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return {"strategies": [p.name for p in yaml_files]}
+        # FIX #5: return bare names (stem) so the /start endpoint receives
+        # "strategy_name" not "strategy_name.yaml". The runner's _find_strategy_file
+        # appends ".yaml" itself — a name with extension would produce "foo.yaml.yaml".
+        return {"strategies": [p.stem for p in yaml_files]}
     except Exception as exc:
         logger.warning("Could not list strategies: %s", exc)
         return {"strategies": []}

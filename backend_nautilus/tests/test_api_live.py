@@ -164,3 +164,26 @@ def test_router_has_rest_route():
     from backend_nautilus.api import live_routes
     paths = [r.path for r in live_routes.router.routes]
     assert "/api/nautilus/live/state" in paths
+
+
+# ── FIX #5: list_strategies returns bare stem names (no .yaml suffix) ─────────
+
+def test_list_strategies_returns_bare_names(client, tmp_path):
+    """list_strategies must return stems without .yaml so /start does not
+    receive 'foo.yaml' and the runner never constructs 'foo.yaml.yaml'."""
+    (tmp_path / "momentum_long.yaml").write_text("name: momentum_long", encoding="utf-8")
+    (tmp_path / "absorption_fade.yaml").write_text("name: absorption_fade", encoding="utf-8")
+
+    import backend_nautilus.api.live_routes as mod
+    with patch.object(mod, "_STRATEGIES_DIR", tmp_path):
+        resp = client.get("/api/nautilus/live/strategies")
+
+    assert resp.status_code == 200
+    names = resp.json()["strategies"]
+    # Must be bare stems, not 'momentum_long.yaml'
+    for name in names:
+        assert not name.endswith(".yaml"), (
+            f"list_strategies returned '{name}' with .yaml suffix — "
+            "runner would construct '{name}.yaml' which does not exist"
+        )
+    assert set(names) == {"momentum_long", "absorption_fade"}
