@@ -100,7 +100,8 @@ def test_report_text_compat_mode_has_no_experimental_block():
             "losers": 0,
             "trade_count": 0,
             "final_capital": 500.0,
-            "result_class": "VALIDATED",
+            # ADR-2: compat_fixed_slippage produces RESULT_COMPAT, not VALIDATED.
+            "result_class": "COMPAT",
             "gate_status": "passed",
             "execution_mode": "compat_fixed_slippage",
         },

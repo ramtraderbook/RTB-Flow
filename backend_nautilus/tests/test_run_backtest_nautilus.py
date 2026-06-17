@@ -950,14 +950,15 @@ def test_classify_result_marks_fresh_native_untested_as_experimental():
     ) == RESULT_EXPERIMENTAL
 
 
-def test_classify_result_marks_fresh_compat_as_validated():
-    from scripts.run_backtest_nautilus import RESULT_VALIDATED, _classify_result
+def test_classify_result_marks_fresh_compat_as_compat():
+    # ADR-2: compat_fixed_slippage uses TradeSimulator — must be RESULT_COMPAT, not VALIDATED.
+    from scripts.run_backtest_nautilus import RESULT_COMPAT, _classify_result
 
     assert _classify_result(
         execution_mode="compat_fixed_slippage",
         used_cache=False,
         gate_status={"gate_status": "untested"},
-    ) == RESULT_VALIDATED
+    ) == RESULT_COMPAT
 
 
 def test_annotate_result_class_writes_metrics_metadata():
