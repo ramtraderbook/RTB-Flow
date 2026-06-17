@@ -25,8 +25,11 @@ import logging
 import os
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
@@ -74,6 +77,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--verbose", "-v", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="Show plan without executing")
     p.add_argument("--force", action="store_true", help="Re-convert already cached days")
+    p.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "Exit 0 even when some days were skipped (missing parquet) or failed "
+            "(replay exception) during this run. Without this flag, any gap makes "
+            "the CLI exit non-zero so a partial build is never mistaken for a "
+            "complete one."
+        ),
+    )
     return p.parse_args()
 
 
@@ -107,20 +120,69 @@ def _chunk_days(days: list[tuple[str, int]], chunk_size: int, warmup: int) -> li
     return chunks
 
 
+@dataclass(eq=False)
+class BuildChunkResult:
+    """Honest outcome of one ``_build_chunk()`` call (PR2.5 — Item B CLI gap).
+
+    Subscriptable/iterable as a 3-tuple ``(days_cached, total_ticks, elapsed_seconds)``
+    for backward compatibility with existing callers (``_build_chunk_worker`` and
+    any direct unpacking), while also exposing named honesty counters so missing
+    parquet days and per-day replay exceptions are countable instead of silently
+    vanishing via a bare ``continue``.
+    """
+
+    days_cached: int = 0
+    total_ticks: int = 0
+    elapsed_seconds: float = 0.0
+    days_skipped_missing_data: int = 0
+    days_failed: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        """True when this chunk had no missing-data skips and no replay failures."""
+        return self.days_skipped_missing_data == 0 and self.days_failed == 0
+
+    def __iter__(self):
+        return iter((self.days_cached, self.total_ticks, self.elapsed_seconds))
+
+    def __getitem__(self, index):
+        return (self.days_cached, self.total_ticks, self.elapsed_seconds)[index]
+
+    def __len__(self) -> int:
+        return 3
+
+    def __eq__(self, other):
+        if isinstance(other, tuple):
+            return (self.days_cached, self.total_ticks, self.elapsed_seconds) == other
+        return NotImplemented if not isinstance(other, BuildChunkResult) else (
+            self.days_cached == other.days_cached
+            and self.total_ticks == other.total_ticks
+            and self.elapsed_seconds == other.elapsed_seconds
+            and self.days_skipped_missing_data == other.days_skipped_missing_data
+            and self.days_failed == other.days_failed
+        )
+
+
 def _build_chunk(
     chunk_days: list[tuple[str, int]],
     save_from_day: str,
     args: argparse.Namespace,
-) -> tuple[int, int, float]:
+) -> BuildChunkResult:
     """Replay a chunk of days through the Nautilus engine and capture snapshots.
 
-    Returns (days_cached, total_ticks, elapsed_seconds).
+    Returns a ``BuildChunkResult`` — unpacks as the legacy 3-tuple
+    ``(days_cached, total_ticks, elapsed_seconds)`` for existing callers, and also
+    exposes ``days_skipped_missing_data`` / ``days_failed`` / ``errors`` so the CLI
+    can report and exit honestly on a partial build instead of silently returning
+    a result indistinguishable from a complete one.
 
     The chunk-level skip guard (WS-A.1) resolves save_dates and the canonical
     cache context BEFORE importing or building the engine.  If all save-days
     already exist under the current canonical key and --force is not set, the
-    function returns (0, 0, 0.0) immediately without spawning actors or replaying
-    any ticks.  --force bypasses the guard unconditionally.
+    function returns a clean (no skips/failures) result immediately without
+    spawning actors or replaying any ticks.  --force bypasses the guard
+    unconditionally.
     """
     from backend_nautilus.backtest.cache import (
         CacheStorage,
@@ -171,7 +233,7 @@ def _build_chunk(
         if all(storage.exists(k) for k in cached_keys):
             if args.verbose:
                 print(f"  [skip] All {len(save_dates)} save-day(s) already cached — skipping engine build")
-            return (0, 0, 0.0)
+            return BuildChunkResult()
     # ── end skip guard ────────────────────────────────────────────────────────
 
     from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
@@ -236,17 +298,21 @@ def _build_chunk(
     engine.add_actor(snapper)
     engine.add_strategy(strat)
 
-    days_cached = 0
-    total_ticks = 0
+    result = BuildChunkResult()
 
     for day_str, _ in chunk_days:
         agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
         if not agg_path.exists():
+            result.days_skipped_missing_data += 1
+            msg = f"[{day_str}] No aggTrades parquet at {agg_path} — day skipped (gap in cache coverage)."
+            _log.warning(msg)
+            if args.verbose:
+                print(f"  [skip-missing] {msg}")
             continue
 
         df = pd.read_parquet(str(agg_path))
         df = df.sort_values("timestamp").reset_index(drop=True)
-        total_ticks += len(df)
+        result.total_ticks += len(df)
 
         try:
             ticks = trade_ticks_from_df(df, instrument)
@@ -259,6 +325,10 @@ def _build_chunk(
             engine.clear_data()
 
         except Exception as exc:
+            result.days_failed += 1
+            err_msg = f"[{day_str}] Replay failed: {exc}"
+            result.errors.append(err_msg)
+            _log.error(err_msg, exc_info=args.verbose)
             if args.verbose:
                 import traceback
                 traceback.print_exc()
@@ -305,14 +375,14 @@ def _build_chunk(
                     print(f"  [{day_str}] Already cached, skipping")
             else:
                 storage.save(day_cache)
-                days_cached += 1
+                result.days_cached += 1
 
-    return days_cached, total_ticks, 0.0
+    return result
 
 
 def _build_chunk_worker(
     args_tuple: tuple,
-) -> tuple[str, float, str | None, int, int]:
+) -> tuple[str, float, str | None, int, int, int, int]:
     """Top-level worker for multiprocessing.Pool — Windows spawn-safe.
 
     Must be a module-level function so that ``multiprocessing`` (spawn mode on
@@ -324,18 +394,23 @@ def _build_chunk_worker(
                     argparse.Namespace from parse_args().
 
     Returns:
-        (label, elapsed_seconds, error_or_None, days_cached, total_ticks)
+        (label, elapsed_seconds, error_or_None, days_cached, total_ticks,
+         days_skipped_missing_data, days_failed)
     """
     import time as _time
     chunk_days_list, save_from_day, args = args_tuple
     label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
     t0 = _time.monotonic()
     try:
-        cached, ticks, _ = _build_chunk(chunk_days_list, save_from_day, args)
-        return (label, _time.monotonic() - t0, None, cached, ticks)
+        result = _build_chunk(chunk_days_list, save_from_day, args)
+        return (
+            label, _time.monotonic() - t0, None,
+            result.days_cached, result.total_ticks,
+            result.days_skipped_missing_data, result.days_failed,
+        )
     except Exception as exc:
         import traceback as _tb
-        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0)
+        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0)
 
 
 def _get_registry_keys(registry: Any) -> list[str]:
@@ -382,6 +457,8 @@ def main() -> None:
 
     total_cached = 0
     total_ticks = 0
+    total_skipped_missing = 0
+    total_failed_days = 0
     t0 = time.monotonic()
 
     # Build a list of (chunk_days, save_from_day) tuples for dispatch
@@ -398,10 +475,17 @@ def main() -> None:
             range_str = f"{chunk[0][0]} -> {chunk[-1][0]}"
             print(f"\n[Chunk {i+1}/{len(chunks)}] {range_str} (save from {save_from})")
             try:
-                cached, ticks, _ = _build_chunk(chunk, save_from, args)
-                total_cached += cached
-                total_ticks += ticks
-                print(f"  Cached: {cached}d | Ticks: {ticks:,}")
+                result = _build_chunk(chunk, save_from, args)
+                total_cached += result.days_cached
+                total_ticks += result.total_ticks
+                total_skipped_missing += result.days_skipped_missing_data
+                total_failed_days += result.days_failed
+                print(f"  Cached: {result.days_cached}d | Ticks: {result.total_ticks:,}")
+                if not result.is_complete:
+                    print(
+                        f"  [PARTIAL] skipped(missing-data)={result.days_skipped_missing_data} "
+                        f"failed={result.days_failed}"
+                    )
             except Exception as exc:
                 chunk_failed = True
                 print(f"  ERROR: {exc}")
@@ -420,7 +504,7 @@ def main() -> None:
 
         print(f"\n[Parallel] Dispatching {n_total} chunks to {workers} worker(s)...")
         with _mp.Pool(processes=workers) as pool:
-            for label, elapsed, err, cached, ticks in pool.imap_unordered(
+            for label, elapsed, err, cached, ticks, skipped_missing, failed_days in pool.imap_unordered(
                 _build_chunk_worker, worker_args
             ):
                 completed += 1
@@ -434,7 +518,12 @@ def main() -> None:
                 else:
                     total_cached += cached
                     total_ticks += ticks
-                    print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}")
+                    total_skipped_missing += skipped_missing
+                    total_failed_days += failed_days
+                    partial_note = ""
+                    if skipped_missing or failed_days:
+                        partial_note = f" [PARTIAL skipped={skipped_missing} failed={failed_days}]"
+                    print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}{partial_note}")
 
         if failed:
             print(f"\n[WARNING] {failed}/{n_total} chunk(s) failed — re-run to retry those days.")
@@ -450,12 +539,33 @@ def main() -> None:
         sys.exit(1)
 
     elapsed = time.monotonic() - t0
+    days_requested = len(days)
+    is_partial = total_skipped_missing > 0 or total_failed_days > 0
+
     print(f"\n{'='*60}")
-    print(f"Done. {total_cached} day(s) in {elapsed:.1f}s")
+    if is_partial:
+        print(f"PARTIAL BUILD. {total_cached} day(s) cached in {elapsed:.1f}s")
+        print(
+            f"  Requested: {days_requested}  Cached: {total_cached}  "
+            f"Skipped (missing data): {total_skipped_missing}  Failed: {total_failed_days}"
+        )
+    else:
+        print(f"Done. {total_cached} day(s) in {elapsed:.1f}s")
     print(f"Total ticks: {total_ticks:,}")
     print(f"Cache: {args.cache_dir}")
     print(f"Validation key: symbol={cache_context.symbol} execution_mode={cache_context.execution_mode} code_hash={cache_context.code_hash} actor_plan_hash={cache_context.actor_plan_hash}")
     print(f"{'='*60}")
+
+    # Item B (CLI gap, PR2.5): a partial build (missing-parquet skips and/or
+    # per-day replay failures) must exit non-zero unless the operator explicitly
+    # opted in via --allow-partial. A clean full build always exits 0.
+    if is_partial and not args.allow_partial:
+        print(
+            "\n[WARNING] This build is PARTIAL — not all requested days were cached. "
+            "Re-run after filling the data gap, or pass --allow-partial to accept "
+            "this result and exit 0 anyway."
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
