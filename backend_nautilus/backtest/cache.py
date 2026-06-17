@@ -116,12 +116,16 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
 def _compute_hash_for_backend_nautilus() -> str:
     """Compute code hash from cache-relevant Nautilus indicator actors and backtest core.
 
-    Includes three specific backtest-core files in addition to the indicator
-    directories so that changes to bar_snapshot_actor.py, engine_runner.py, or
-    registry/adapter.py invalidate the cache automatically.
+    Includes four specific backtest-core files in addition to the indicator
+    directories so that changes to bar_snapshot_actor.py, engine_runner.py,
+    registry/adapter.py, or data/catalog_helpers.py invalidate the cache
+    automatically. catalog_helpers.py produces the TradeTick/Bar objects fed
+    into the replay engine, so it directly shapes the cached registry stream.
 
     Deliberately excludes the entire backtest/ dir to avoid volatile churn from
-    non-indicator files (ADR-4: add specific files, not whole dirs).
+    non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
+    and metrics.py stay excluded — they act on post-evaluation fills/PnL, not on
+    the registry/Tick/Bar stream that the cache snapshots.
     """
     project_root = Path(__file__).resolve().parent.parent.parent
     hasher = hashlib.md5()
@@ -137,11 +141,12 @@ def _compute_hash_for_backend_nautilus() -> str:
         for py_file in sorted(directory.rglob("*.py")):
             hasher.update(py_file.read_bytes())
 
-    # Hash three specific backtest-core files (WS-B.5 expansion)
+    # Hash four specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers)
     for specific_file in [
         project_root / "backend_nautilus" / "backtest" / "bar_snapshot_actor.py",
         project_root / "backend_nautilus" / "backtest" / "engine_runner.py",
         project_root / "backend_nautilus" / "registry" / "adapter.py",
+        project_root / "backend_nautilus" / "data" / "catalog_helpers.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
