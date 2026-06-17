@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -890,6 +891,8 @@ def test_execution_metadata_failed_gates_hard_reject(tmp_path):
         "failed_gates": ["signal_parity"],
         "untested_gates": [],
         "nautilus_trader_available": True,
+        # Fresh timestamp so the freshness guard does not demote to "untested".
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }), encoding="utf-8")
 
     status = get_gate_status(summary)
@@ -908,6 +911,8 @@ def test_execution_metadata_passed_gates_no_warning(tmp_path):
         "failed_gates": [],
         "untested_gates": [],
         "nautilus_trader_available": True,
+        # Fresh timestamp so the freshness guard does not demote to "untested".
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }), encoding="utf-8")
 
     status = get_gate_status(summary)
