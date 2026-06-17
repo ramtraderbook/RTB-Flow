@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -118,6 +118,62 @@ class NautilusCacheStorage:
         return self._storage.check_integrity(current_hash)
 
 
+@dataclass
+class CacheBuildReport:
+    """Honest accounting of a build_nautilus_cache() run.
+
+    Before this report existed, build_nautilus_cache() silently swallowed a
+    missing aggTrades parquet (bare ``continue``) and any per-day replay
+    exception (bare ``except Exception: continue``), so a partial build was
+    indistinguishable from a complete one to any caller. This dataclass makes
+    the gap explicit: ``is_complete`` is False whenever any requested day was
+    skipped or failed.
+    """
+
+    days_requested: int = 0
+    days_cached: int = 0
+    days_skipped_missing_data: int = 0
+    days_failed: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        """True only when every requested day was cached with no skips/failures."""
+        return self.days_skipped_missing_data == 0 and self.days_failed == 0 and self.days_cached == self.days_requested
+
+
+def _scan_chunk_days(
+    chunk: list[tuple[str, int]],
+    *,
+    data_dir: Path,
+    symbol: str,
+    log_missing: bool = False,
+) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
+    """Split *chunk* into (days_with_parquet, days_missing_parquet).
+
+    Pure filesystem check — does not read/parse the parquet, only confirms
+    presence. Used both by the build loop (to count+log skips honestly) and
+    by tests (to exercise the skip-accounting logic without a real Nautilus
+    engine).
+    """
+    found: list[tuple[str, int]] = []
+    missing: list[tuple[str, int]] = []
+    for day_str, ts_ms in chunk:
+        agg_path = data_dir / symbol / "aggTrades" / f"{day_str}.parquet"
+        if agg_path.exists():
+            found.append((day_str, ts_ms))
+        else:
+            missing.append((day_str, ts_ms))
+            if log_missing:
+                _log.warning(
+                    "Cache build: missing aggTrades parquet for %s (%s) — day skipped, "
+                    "NOT counted as cached.",
+                    day_str,
+                    agg_path,
+                )
+    return found, missing
+
+
 def _dates(date_from: str, date_to: str) -> list[tuple[str, int]]:
     dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     dt_end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -142,8 +198,17 @@ def build_nautilus_cache(
     execution_mode: str = "compat_fixed_slippage",
     force: bool = False,
     verbose: bool = False,
+    report: CacheBuildReport | None = None,
 ) -> tuple[int, int, float]:
-    """Replay Nautilus engine and persist canonical boundary snapshot cache."""
+    """Replay Nautilus engine and persist canonical boundary snapshot cache.
+
+    Returns the legacy ``(total_cached, total_ticks, elapsed)`` 3-tuple for
+    backward compatibility with existing callers/tests. For honest
+    accounting of skipped/failed days (missing parquet, per-day replay
+    exceptions), pass a ``CacheBuildReport()`` instance via *report* — it is
+    mutated in place so callers (e.g. ``scripts/build_cache_range_driver.py``)
+    can assert ``report.is_complete`` instead of trusting a bare day count.
+    """
     if execution_mode != "compat_fixed_slippage":
         raise ValueError("Nautilus cache builder supports compat_fixed_slippage only in Slice A")
 
@@ -213,6 +278,8 @@ def build_nautilus_cache(
     )
     total_cached, total_ticks = 0, 0
     t0 = _time.monotonic()
+    if report is not None:
+        report.days_requested = len(all_days)
 
     for chunk_idx, chunk in enumerate(chunks):
         save_start = warmup_days if warmup_days and len(chunk) > warmup_days else 0
@@ -256,6 +323,14 @@ def build_nautilus_cache(
         for day_index, (day_str, _) in enumerate(chunk):
             agg_path = data_path / symbol / "aggTrades" / f"{day_str}.parquet"
             if not agg_path.exists():
+                _log.warning(
+                    "Cache build: missing aggTrades parquet for %s (%s) — day skipped, "
+                    "NOT counted as cached.",
+                    day_str,
+                    agg_path,
+                )
+                if report is not None:
+                    report.days_skipped_missing_data += 1
                 continue
 
             df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
@@ -268,9 +343,11 @@ def build_nautilus_cache(
                 engine.sort_data()
                 snapper.clear()
                 engine.run(streaming=True)
-            except Exception:
-                if verbose:
-                    _log.exception("Cache build failed for %s", day_str)
+            except Exception as exc:
+                _log.error("Cache build failed for %s: %s", day_str, exc, exc_info=verbose)
+                if report is not None:
+                    report.days_failed += 1
+                    report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
                 continue
             finally:
                 engine.clear_data()
@@ -287,6 +364,8 @@ def build_nautilus_cache(
             if not force and storage.exists(key):
                 if verbose:
                     print(f"  [{day_str}] Already cached, skipping")
+                if report is not None:
+                    report.days_cached += 1
                 continue
 
             snapshots = [
@@ -313,13 +392,15 @@ def build_nautilus_cache(
                 },
             ))
             total_cached += 1
+            if report is not None:
+                report.days_cached += 1
             if verbose:
                 print(f"  [{day_str}] Cached ({len(df):,} ticks, {len(snapshots)} bars)")
 
         try:
             engine.end()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning("BacktestEngine.end() raised during cache build shutdown: %s", exc)
 
     elapsed = _time.monotonic() - t0
     if verbose:
