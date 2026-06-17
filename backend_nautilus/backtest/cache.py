@@ -11,7 +11,9 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import pickle
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -302,7 +304,18 @@ class CacheStorage:
         return self._path_for(key).exists()
 
     def save(self, day_cache: DayCache) -> None:
-        """Save a day's cache to the strict canonical schema."""
+        """Save a day's cache to the strict canonical schema.
+
+        Writes are atomic: the payload is first written to a temporary file in
+        the SAME directory as the final path, flushed and fsynced, then moved
+        into place with ``os.replace()``. ``os.replace()`` is atomic on POSIX
+        and, on Windows, replaces an existing destination in a single
+        filesystem call — so a crash or kill mid-write can never leave a
+        partially-written file at the final path. Without this, ``exists()``
+        would report a truncated/corrupt file as a valid cache hit, and the
+        evaluator would only discover the corruption deep inside ``load()``
+        instead of triggering a clean rebuild.
+        """
         metadata = dict(day_cache.metadata)
         metadata.setdefault("cache_schema_version", CACHE_SCHEMA_VERSION)
         metadata.setdefault("source", CACHE_SOURCE_NAUTILUS_NATIVE)
@@ -325,8 +338,27 @@ class CacheStorage:
             "timeframes": day_cache.timeframes,
         }
         path = self._path_for(day_cache.key)
-        with gzip.open(str(path), "wb") as f:
-            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        self._atomic_write(path, data)
+
+    def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
+        """Pickle+gzip *data* into *path* via a tmp-file + os.replace() swap."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as raw_f:
+                with gzip.GzipFile(fileobj=raw_f, mode="wb") as gz_f:
+                    pickle.dump(data, gz_f, protocol=pickle.HIGHEST_PROTOCOL)
+                raw_f.flush()
+                os.fsync(raw_f.fileno())
+            os.replace(tmp_name, str(path))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def save_empty(self, key: CacheKey) -> None:
         self.save(DayCache(key=key, snapshots=[], total_ticks=0))
