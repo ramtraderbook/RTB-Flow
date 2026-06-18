@@ -161,3 +161,68 @@ def test_old_file_without_engine_order_hash_treated_as_mismatched(tmp_path):
             current_code_hash="code_abc",
             current_engine_order_hash=real_hash,
         )
+
+
+# ── F3: check_integrity() collects ALL mismatches/corrupt before raising once ──
+
+
+def _key_for_date(date: str, engine_order_hash: str) -> CacheKey:
+    kwargs = dict(_BASE_KWARGS)
+    kwargs["date"] = date
+    return CacheKey(**kwargs, engine_order_hash=engine_order_hash)
+
+
+def test_check_integrity_scans_all_files_before_raising_once(tmp_path):
+    """A multi-file scan with one mismatch and one corrupt file must NOT abort
+    mid-loop on the first mismatch — it must finish scanning every file, keep
+    the valid/stale/corrupt classification for the rest, and raise exactly
+    ONCE at the end naming every mismatched date.
+    """
+    storage = CacheStorage(tmp_path)
+
+    # Two valid (matching) files.
+    valid_key_1 = _key_for_date("2026-03-10", HASH_A)
+    storage.save(_day(valid_key_1))
+    valid_key_2 = _key_for_date("2026-03-11", HASH_A)
+    storage.save(_day(valid_key_2))
+
+    # One engine-order mismatch.
+    mismatch_key = _key_for_date("2026-03-12", HASH_B)
+    storage.save(_day(mismatch_key))
+
+    # One corrupt file (unreadable payload) — must still be classified as
+    # corrupt, not silently dropped, and must not block the scan.
+    corrupt_key = _key_for_date("2026-03-13", HASH_A)
+    corrupt_path = storage._path_for(corrupt_key)
+    corrupt_path.write_bytes(b"not-a-valid-gzip-pickle-payload")
+
+    with pytest.raises(CacheIntegrityError) as excinfo:
+        storage.check_integrity(
+            current_code_hash="code_abc",
+            current_engine_order_hash=HASH_A,
+        )
+
+    msg = str(excinfo.value)
+    assert "2026-03-12" in msg, f"Mismatched date must be named in the error: {msg}"
+
+
+def test_check_integrity_raises_once_naming_all_mismatched_dates(tmp_path):
+    """Two distinct engine-order mismatches must BOTH be named in the single raised error."""
+    storage = CacheStorage(tmp_path)
+
+    mismatch_1 = _key_for_date("2026-03-20", HASH_B)
+    storage.save(_day(mismatch_1))
+    mismatch_2 = _key_for_date("2026-03-21", HASH_B)
+    storage.save(_day(mismatch_2))
+    valid = _key_for_date("2026-03-22", HASH_A)
+    storage.save(_day(valid))
+
+    with pytest.raises(CacheIntegrityError) as excinfo:
+        storage.check_integrity(
+            current_code_hash="code_abc",
+            current_engine_order_hash=HASH_A,
+        )
+
+    msg = str(excinfo.value)
+    assert "2026-03-20" in msg, f"First mismatched date must be named: {msg}"
+    assert "2026-03-21" in msg, f"Second mismatched date must be named: {msg}"

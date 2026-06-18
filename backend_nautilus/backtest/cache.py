@@ -651,12 +651,16 @@ class CacheStorage:
 
         Raises:
             CacheIntegrityError: When ``current_engine_order_hash`` is provided
-                and a stored file has a different actor-order hash.  This forces
-                operator attention: the cache MUST be rebuilt, not silently skipped.
+                and one or more stored files have a different actor-order hash.
+                This forces operator attention: the cache MUST be rebuilt, not
+                silently skipped.  The full directory is scanned FIRST so the
+                error names every affected date, instead of aborting on the
+                first mismatch and discarding the rest of the scan.
         """
         valid: list[str] = []
         stale: list[str] = []
         corrupt: list[str] = []
+        mismatches: list[tuple[str, str]] = []  # (date, stored_engine_order_hash)
         fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
         for path in sorted(self.cache_dir.glob("*.pkl.gz")):
             if "__" not in path.name:
@@ -677,17 +681,26 @@ class CacheStorage:
                 continue
 
             if current_engine_order_hash is not None and raw_key.engine_order_hash != current_engine_order_hash:
-                raise CacheIntegrityError(
-                    "Actor registration order changed — cached data is stale: "
-                    f"cache_dir={self.cache_dir} date={raw_key.date} "
-                    f"stored_engine_order_hash={raw_key.engine_order_hash!r} "
-                    f"current_engine_order_hash={current_engine_order_hash!r} "
-                    "Action: delete this cache directory and rebuild with "
-                    "build_cache_nautilus.py --workers 8."
-                )
+                mismatches.append((raw_key.date, raw_key.engine_order_hash))
+                continue
 
             is_valid = raw_key.code_hash == current_code_hash
             (valid if is_valid else stale).append(raw_key.date)
+
+        if mismatches:
+            mismatched_dates = sorted(date for date, _ in mismatches)
+            details = ", ".join(
+                f"date={date} stored_engine_order_hash={stored!r}"
+                for date, stored in sorted(mismatches)
+            )
+            raise CacheIntegrityError(
+                "Actor registration order changed — cached data is stale: "
+                f"cache_dir={self.cache_dir} mismatched_dates={mismatched_dates} "
+                f"current_engine_order_hash={current_engine_order_hash!r} ({details}) "
+                "Action: delete this cache directory and rebuild with "
+                "build_cache_nautilus.py --workers 8."
+            )
+
         return sorted(valid), sorted(stale), sorted(corrupt)
 
 
