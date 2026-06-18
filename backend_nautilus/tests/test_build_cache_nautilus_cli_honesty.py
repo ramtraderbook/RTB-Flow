@@ -199,6 +199,119 @@ def test_main_exits_nonzero_when_days_skipped_missing_parquet(tmp_path, monkeypa
     )
 
 
+# ── T6 (R4): missing parquet for an injected WARMUP day must NOT be counted ──
+
+def test_build_chunk_excludes_warmup_day_from_missing_data_counter(tmp_path):
+    """A chunk built with a warmup prefix (chunk_days includes days BEFORE
+    save_from_day) must not count a missing-parquet WARMUP day against
+    days_skipped_missing_data. Only days in save_dates (day >= save_from_day)
+    are part of the "requested range" honesty contract — mirrors the
+    is_warmup_day gate in backend_nautilus/backtest/nautilus_cache.py:403.
+
+    Before the R4 fix, _build_chunk incremented days_skipped_missing_data /
+    days_failed for EVERY day in chunk_days unconditionally, inflating the
+    counters and falsely flagging is_partial=True / non-zero exit even when
+    every REQUESTED day succeeded.
+    """
+    data_dir = tmp_path / "data"
+    agg_dir = data_dir / "btcusdt" / "aggTrades"
+    agg_dir.mkdir(parents=True)
+
+    # Only the REQUESTED day (2026-03-11) has a parquet file. The WARMUP day
+    # (2026-03-10) has none — this must be excluded from the counters.
+    import pandas as pd
+
+    df = pd.DataFrame({
+        "timestamp": [1_710_115_200_000],
+        "price": [50000.0],
+        "quantity": [0.01],
+        "is_buyer_maker": [False],
+    })
+    df.to_parquet(agg_dir / "2026-03-11.parquet")
+
+    cache_dir = tmp_path / "cache"
+    args = _make_args(cache_dir=str(cache_dir), data_dir=str(data_dir), force=False)
+    chunk = [
+        ("2026-03-10", 1_710_028_800_000),  # warmup day — missing parquet, must NOT count
+        ("2026-03-11", 1_710_115_200_000),  # requested day — has parquet, must succeed
+    ]
+
+    from scripts.build_cache_nautilus import _build_chunk
+
+    result = _build_chunk(chunk, "2026-03-11", args)
+
+    assert result.days_skipped_missing_data == 0, (
+        "Missing parquet for a WARMUP day must not inflate days_skipped_missing_data "
+        "— only requested (save_dates) days count toward the honesty contract."
+    )
+    assert result.days_failed == 0
+    assert result.is_complete, (
+        "A chunk where every REQUESTED day succeeded must report is_complete=True "
+        "even when a warmup-only day's parquet is missing."
+    )
+
+
+def test_build_chunk_excludes_warmup_day_from_failed_counter(tmp_path):
+    """A replay exception on an injected WARMUP day must not count toward
+    days_failed when every REQUESTED (save_dates) day succeeds.
+
+    Uses a missing-parquet warmup day (same trigger as the sibling test above)
+    combined with a forced exception path is unnecessary here — the counter
+    gate is identical code for both the missing-data branch and the
+    replay-exception branch (``if day_str in save_dates: ...``), so this test
+    targets the exception branch directly via a patched conversion helper that
+    only raises for the warmup day's timestamp.
+    """
+    import pandas as pd
+
+    data_dir = tmp_path / "data"
+    agg_dir = data_dir / "btcusdt" / "aggTrades"
+    agg_dir.mkdir(parents=True)
+
+    df_warmup = pd.DataFrame({
+        "timestamp": [1_710_028_800_000],
+        "price": [50000.0],
+        "quantity": [0.01],
+        "is_buyer_maker": [False],
+    })
+    df_warmup.to_parquet(agg_dir / "2026-03-10.parquet")
+
+    df_save = pd.DataFrame({
+        "timestamp": [1_710_115_200_000],
+        "price": [50000.0],
+        "quantity": [0.01],
+        "is_buyer_maker": [False],
+    })
+    df_save.to_parquet(agg_dir / "2026-03-11.parquet")
+
+    cache_dir = tmp_path / "cache"
+    args = _make_args(cache_dir=str(cache_dir), data_dir=str(data_dir), force=False)
+    chunk = [
+        ("2026-03-10", 1_710_028_800_000),  # warmup day
+        ("2026-03-11", 1_710_115_200_000),  # requested day
+    ]
+
+    from scripts.build_cache_nautilus import _build_chunk
+    from backend_nautilus.data.catalog_helpers import trade_ticks_from_df as _real_trade_ticks_from_df
+
+    def _raise_only_for_warmup_day(df, instrument):
+        if int(df["timestamp"].iloc[0]) == 1_710_028_800_000:
+            raise RuntimeError("synthetic replay failure on warmup day")
+        return _real_trade_ticks_from_df(df, instrument)
+
+    with patch(
+        "backend_nautilus.data.catalog_helpers.trade_ticks_from_df",
+        side_effect=_raise_only_for_warmup_day,
+    ):
+        result = _build_chunk(chunk, "2026-03-11", args)
+
+    assert result.days_failed == 0, (
+        "A replay exception on a WARMUP day must not inflate days_failed — only "
+        "requested (save_dates) days count toward the honesty contract."
+    )
+    assert result.is_complete
+
+
 # ── T5: CLI main() with --allow-partial opts into exit 0 despite skips ───────
 
 def test_main_allow_partial_flag_exits_zero_despite_skips(tmp_path, monkeypatch):
