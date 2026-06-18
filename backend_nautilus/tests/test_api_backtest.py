@@ -353,7 +353,6 @@ def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
                 execution_mode="nautilus_trade_fill",
                 planner_mode="strict",
                 max_ticks=150000,
-                use_indicator_cache=True,
             ),
         )
 
@@ -362,7 +361,7 @@ def test_run_subprocess_cmd_includes_advanced_flags(client, tmp_path):
     assert "--execution-mode" in cmd and "nautilus_trade_fill" in cmd
     assert "--planner-mode" in cmd and "strict" in cmd
     assert "--max-ticks" in cmd and "150000" in cmd
-    assert "--use-indicator-cache" in cmd
+    assert "--use-indicator-cache" not in cmd
     # Removed: --allow-native-experimental and --force-native
     assert "--allow-native-experimental" not in cmd
     assert "--force-native" not in cmd
@@ -686,55 +685,25 @@ def test_cache_mode_nautilus_native_with_dir_sends_both_flags(client, tmp_path):
     assert "--use-indicator-cache" not in cmd
 
 
-def test_cache_mode_legacy_sends_indicator_flag(client, tmp_path):
-    """cache_mode=legacy adds --use-indicator-cache."""
+def test_cache_mode_legacy_rejected_with_400(client):
+    """cache_mode=legacy is REJECTED with 400 — the legacy bridge was removed entirely."""
     import backend_nautilus.api.backtest_routes as routes_mod
-
-    mock_proc = MagicMock(pid=22404)
-    mock_proc.poll.return_value = None
 
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
-        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
-        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
-        patch("subprocess.Popen", return_value=mock_proc) as popen,
+        patch("subprocess.Popen") as popen,
     ):
         resp = client.post(
             f"{_BASE}/run",
             json=_valid_run_body(cache_mode="legacy"),
         )
 
-    assert resp.status_code == 200, resp.text
-    cmd = popen.call_args.args[0]
-    assert "--use-indicator-cache" in cmd
-    assert "--use-nautilus-cache" not in cmd
-    assert "--cache-dir" not in cmd
-
-
-def test_cache_dir_ignored_for_legacy_mode(client, tmp_path):
-    """cache_dir is silently ignored when cache_mode=legacy."""
-    import backend_nautilus.api.backtest_routes as routes_mod
-
-    mock_proc = MagicMock(pid=22405)
-    mock_proc.poll.return_value = None
-
-    with (
-        patch.object(routes_mod, "_strategy_exists", return_value=True),
-        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
-        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
-        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
-        patch("subprocess.Popen", return_value=mock_proc) as popen,
-    ):
-        resp = client.post(
-            f"{_BASE}/run",
-            json=_valid_run_body(cache_mode="legacy", cache_dir="/some/path"),
-        )
-
-    assert resp.status_code == 200, resp.text
-    cmd = popen.call_args.args[0]
-    assert "--cache-dir" not in cmd
-    assert "--use-indicator-cache" in cmd
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+    detail = resp.json()["detail"]
+    assert "removed" in str(detail).lower()
+    assert "nautilus_native" in str(detail).lower() or "'none'" in str(detail)
 
 
 def test_nautilus_native_with_incompatible_execution_mode_returns_400(client):
@@ -761,37 +730,28 @@ def test_nautilus_native_with_incompatible_execution_mode_returns_400(client):
     assert "execution_mode" in str(detail).lower()
 
 
-def test_use_indicator_cache_shim_coerced_to_legacy(client, tmp_path):
-    """use_indicator_cache=True with omitted cache_mode resolves to legacy with deprecation."""
+def test_use_indicator_cache_true_rejected_with_400(client):
+    """use_indicator_cache=True with omitted cache_mode is REJECTED with 400 — no legacy shim."""
     import backend_nautilus.api.backtest_routes as routes_mod
-
-    mock_proc = MagicMock(pid=22407)
-    mock_proc.poll.return_value = None
 
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
-        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
-        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
-        patch("subprocess.Popen", return_value=mock_proc) as popen,
+        patch("subprocess.Popen") as popen,
     ):
         resp = client.post(
             f"{_BASE}/run",
             json=_valid_run_body(use_indicator_cache=True),
         )
 
-    assert resp.status_code == 200, resp.text
-    assert resp.headers.get("Deprecation") == "true"
-    data = resp.json()
-    assert "warnings" in data
-    assert any("deprecated" in w.lower() for w in data["warnings"])
-    cmd = popen.call_args.args[0]
-    assert "--use-indicator-cache" in cmd
-    assert "--use-nautilus-cache" not in cmd
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+    detail = resp.json()["detail"]
+    assert "removed" in str(detail).lower()
 
 
-def test_use_indicator_cache_true_with_explicit_cache_mode_conflict_returns_400(client):
-    """use_indicator_cache=True + cache_mode=nautilus_native returns 400."""
+def test_use_indicator_cache_true_with_nautilus_native_returns_400(client):
+    """use_indicator_cache=True + cache_mode=nautilus_native returns 400 (legacy removed)."""
     import backend_nautilus.api.backtest_routes as routes_mod
 
     with (
@@ -811,22 +771,17 @@ def test_use_indicator_cache_true_with_explicit_cache_mode_conflict_returns_400(
     assert resp.status_code == 400, resp.text
     popen.assert_not_called()
     detail = resp.json()["detail"]
-    assert "conflict" in str(detail).lower() or "cannot be combined" in str(detail).lower()
+    assert "removed" in str(detail).lower()
 
 
-def test_use_indicator_cache_true_with_cache_mode_legacy_accepted(client, tmp_path):
-    """use_indicator_cache=True + cache_mode=legacy is accepted with deprecation."""
+def test_use_indicator_cache_true_with_cache_mode_legacy_rejected(client):
+    """use_indicator_cache=True + cache_mode=legacy is REJECTED with 400 (legacy removed)."""
     import backend_nautilus.api.backtest_routes as routes_mod
-
-    mock_proc = MagicMock(pid=22409)
-    mock_proc.poll.return_value = None
 
     with (
         patch.object(routes_mod, "_strategy_exists", return_value=True),
         patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
-        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
-        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
-        patch("subprocess.Popen", return_value=mock_proc) as popen,
+        patch("subprocess.Popen") as popen,
     ):
         resp = client.post(
             f"{_BASE}/run",
@@ -836,12 +791,10 @@ def test_use_indicator_cache_true_with_cache_mode_legacy_accepted(client, tmp_pa
             ),
         )
 
-    assert resp.status_code == 200, resp.text
-    assert resp.headers.get("Deprecation") == "true"
-    data = resp.json()
-    assert any("deprecated" in w.lower() for w in data.get("warnings", []))
-    cmd = popen.call_args.args[0]
-    assert "--use-indicator-cache" in cmd
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+    detail = resp.json()["detail"]
+    assert "removed" in str(detail).lower()
 
 
 def test_run_record_persists_resolved_cache_mode_and_dir(client, tmp_path):

@@ -604,9 +604,7 @@ export default function NautilusPanel() {
   const cacheBadge = cacheSource && cacheSource !== 'none'
     ? cacheSource === 'nautilus_native'
       ? `Nautilus-native (SCREENING)${cacheCoverage ? ' · ' + cacheCoverage : ''}${cacheStats?.elapsed_s != null ? ' · ' + cacheStats.elapsed_s + 's' : ''}`
-      : cacheSource === 'legacy_indicator_bridge'
-        ? `Legacy cache${cacheCoverage ? ' · ' + cacheCoverage : ''}`
-        : `Cache: ${cacheSource}`
+      : `Cache: ${cacheSource}`
     : null
   const cacheTooltip = cacheSource && cacheSource !== 'none' && cacheStats
     ? [
@@ -887,7 +885,6 @@ export default function NautilusPanel() {
                 >
                   <option value="none">No cache (fresh replay)</option>
                   <option value="nautilus_native">Nautilus-native cache (SCREENING only)</option>
-                  <option value="legacy">Legacy indicator cache (bridge, deprecated)</option>
                 </select>
               </div>
             </div>
@@ -1015,9 +1012,7 @@ export default function NautilusPanel() {
                 <div style={S.banner('warn')}>
                   ⚠ {cacheSource === 'nautilus_native'
                     ? 'Nautilus-native cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'
-                    : cacheSource === 'legacy_indicator_bridge'
-                      ? 'Legacy cache screening result (bridge, lenient validation) — rebuild with --use-nautilus-cache when possible and validate with fresh Nautilus replay before claiming edge.'
-                      : 'Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'}
+                    : 'Cache screening result — validate candidates with fresh Nautilus replay before claiming edge.'}
                 </div>
               )}
               {resultClass === 'COMPAT' && (
