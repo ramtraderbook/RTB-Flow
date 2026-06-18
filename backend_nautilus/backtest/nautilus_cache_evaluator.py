@@ -86,6 +86,7 @@ def _cache_stats(
     code_hash: str,
     actor_plan_hash: str,
     execution_mode: str,
+    cache_warmup_days: list[int] | None = None,
 ) -> dict[str, Any]:
     return {
         "cache_mode": CACHE_SOURCE_NAUTILUS_NATIVE,
@@ -98,10 +99,29 @@ def _cache_stats(
         "code_hash": code_hash,
         "actor_plan_hash": actor_plan_hash,
         "execution_mode": execution_mode,
+        # Visibility (D-warmup): distinct warmup_days recorded across the cached
+        # days this result was screened on. [14] is the standard build; a mixed
+        # set like [5, 14] exposes an under-warmed day blended into the range.
+        "warmup_days": cache_warmup_days if cache_warmup_days is not None else [],
         "schema_version": CACHE_SCHEMA_VERSION,
         "validation_status": "valid",
         "result_usage": SCREENING_USAGE_MARKER,
     }
+
+
+def _warmup_days_seen(day_caches: list[Any]) -> list[int]:
+    """Distinct ``warmup_days`` recorded across the loaded cache days.
+
+    Surfaces what warmup each cached day was built with so a screening result
+    makes the cache's warmup explicit instead of hiding it. Days without the
+    field recorded are ignored (cannot be attributed).
+    """
+    seen: set[int] = set()
+    for day in day_caches:
+        raw = day.metadata.get("warmup_days")
+        if raw is not None:
+            seen.add(int(raw))
+    return sorted(seen)
 
 
 def _snapshot_values(snap: RegistrySnapshot | dict) -> dict[str, Any]:
@@ -294,6 +314,7 @@ def _finalize_strategy(
     requested_dates: list[str],
     validated_dates: list[str],
     cache_context: Any,
+    cache_warmup_days: list[int] | None = None,
 ) -> tuple[list[dict], dict, Any]:
     """Collect trades and compute metrics for a finished strategy context."""
     from backend_nautilus.backtest.metrics import BacktestMetrics
@@ -322,6 +343,7 @@ def _finalize_strategy(
         code_hash=cache_context.code_hash,
         actor_plan_hash=cache_context.actor_plan_hash,
         execution_mode=cache_context.execution_mode,
+        cache_warmup_days=cache_warmup_days,
     )
 
     return all_trades, metrics, ctx.strategy
@@ -413,6 +435,7 @@ def evaluate_from_nautilus_cache(
         requested_dates=requested_dates,
         validated_dates=validated_dates,
         cache_context=cache_ctx,
+        cache_warmup_days=_warmup_days_seen(day_caches),
     )
 
 
@@ -524,6 +547,7 @@ def batch_evaluate_from_nautilus_cache(
             requested_dates=requested_dates,
             validated_dates=validated_dates,
             cache_context=cache_ctx,
+            cache_warmup_days=_warmup_days_seen(day_caches),
         )
         results[name] = (trades, metrics, strategy)
 

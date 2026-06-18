@@ -610,6 +610,9 @@ export default function NautilusPanel() {
     ? [
         `cache_source: ${cacheSource}`,
         `cache_mode: ${cacheStats.cache_mode ?? 'N/A'}`,
+        cacheStats.warmup_days?.length
+          ? `warmup_days: ${cacheStats.warmup_days.join(', ')}`
+          : null,
         cacheStats.validated_dates?.length
           ? `validated_dates: ${cacheStats.validated_dates.join(', ')}`
           : null,
