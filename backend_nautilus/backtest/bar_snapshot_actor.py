@@ -9,6 +9,8 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType
 from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
+from backend_nautilus.backtest.cache import snapshot_copy
+
 _log = logging.getLogger(__name__)
 
 
@@ -30,7 +32,7 @@ class BarSnapshotActor(Actor):
             return
         values = {}
         if hasattr(self._registry, '_store'):
-            values = dict(self._registry._store)
+            values = snapshot_copy(self._registry._store)
         self.snapshots.append({
             "ts_event_ns": bar.ts_event,
             "ts_event_ms": bar.ts_event // 1_000_000,

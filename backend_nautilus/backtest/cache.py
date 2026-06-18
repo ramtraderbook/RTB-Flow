@@ -247,6 +247,35 @@ class DayCache:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def snapshot_copy(store: dict[str, Any]) -> dict[str, Any]:
+    """Copia defensiva de un nivel del store del registry.
+
+    Rompe la referencia compartida de los contenedores mutables top-level
+    (listas/dicts como ``cvd_history_{tf}``) para que una mutación in-place
+    posterior del actor no corrompa retroactivamente snapshots ya capturados.
+    ``CacheWriter`` acumula todos los snapshots del día en memoria antes de un
+    único ``save()``, así que sin esta copia una mutación tardía sangraría hacia
+    snapshots anteriores.
+
+    Un nivel alcanza para el stream actual: aunque existen contenedores
+    doblemente anidados (ej. ``bar_stats_4h_history`` es una lista de dicts),
+    NINGUNO se muta in-place después de publicarse al registry — los actores
+    construyen siempre objetos frescos en cada publish. Si un actor futuro
+    mutara in-place un dict anidado ya publicado, esta copia de un nivel NO lo
+    protegería y habría que recursar. Un deepcopy completo sería innecesariamente
+    caro (~900+ keys x N snapshots por barra). Mismo patrón que la inyección por
+    contexto en ``nautilus_cache_evaluator``.
+    """
+    return {
+        key: (
+            list(value) if isinstance(value, list)
+            else dict(value) if isinstance(value, dict)
+            else value
+        )
+        for key, value in store.items()
+    }
+
+
 class CacheWriter:
     """Captures registry snapshots during a live backtest replay."""
 
@@ -257,20 +286,18 @@ class CacheWriter:
     def snapshot(self, timestamp_ms: int) -> None:
         """Capture all indicator values from the registry at this timestamp.
 
-        Shallow copy (dict(registry._values)) is safe here: the registry
-        replaces its internal dict reference on every write rather than
-        mutating values in-place, so each snapshot captures a distinct set
-        of value objects. A blanket deepcopy would be unnecessarily expensive
-        (~900+ keys x N bar-close snapshots) with no correctness benefit.
-        S5 WON'T-FIX (confirmed 2026-06-15).
+        Uses a one-level defensive copy (``snapshot_copy``) so mutable container
+        values (e.g. ``cvd_history_{tf}`` lists mutated in-place by actors) are
+        not shared across the day's accumulated snapshots — a later mutation
+        must not retroactively corrupt an earlier captured snapshot.
         """
         values: dict[str, Any] = {}
         if hasattr(self._registry, "_values"):
-            values = dict(self._registry._values)
+            values = snapshot_copy(self._registry._values)
         elif hasattr(self._registry, "_store"):
-            values = dict(self._registry._store)
+            values = snapshot_copy(self._registry._store)
         elif hasattr(self._registry, "get_all"):
-            values = self._registry.get_all()
+            values = snapshot_copy(self._registry.get_all())
 
         self._snapshots.append(RegistrySnapshot(
             timestamp_ms=timestamp_ms,
