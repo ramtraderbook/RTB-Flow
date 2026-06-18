@@ -67,7 +67,6 @@ Check data availability:
 | `--planner-mode` | `warn` | Choices: `strict`, `warn`, `compat` |
 | `--use-nautilus-cache` | Off | Nautilus-native cache; `SCREENING` only |
 | `--cache-dir` | `data/nautilus_indicator_cache/btcusdt_precise` | Applies to `--use-nautilus-cache` |
-| `--use-indicator-cache` | Off | Legacy indicator bridge; deprecated compatibility screening |
 | `--use-catalog` | Off | Pre-converted catalog mode, if applicable |
 | `--catalog-dir` | `data/nautilus_catalog/btcusdt` | Applies to `--use-catalog` |
 
@@ -121,7 +120,7 @@ Every `metrics.json` produced by a Nautilus backtest run carries metadata that c
 | Class | Meaning | When |
 |---|---|---|
 | `VALIDATED` | Edge-confidence grade. Fresh replay through Nautilus event ledger, gates passed. | `nautilus_trade_fill` (default) + gates passed, or `compat_fixed_slippage` (explicit fallback) |
-| `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof. | Any cache path used (`nautilus_native` or `legacy_indicator_bridge`) |
+| `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof. | Any cache path used (`nautilus_native`) |
 | `EXPERIMENTAL` | Native execution without gate confirmation. | `nautilus_trade_fill` with gates untested |
 | `BLOCKED` | Result prevented by gate failure or unsupported mode. | Gates `failed` or `nautilus_l2_fill` attempted |
 
@@ -132,7 +131,7 @@ Every `metrics.json` produced by a Nautilus backtest run carries metadata that c
 | `result_class` | One of the four classes above |
 | `gate_status` | `passed`, `failed`, or `untested` |
 | `gate_metadata` | Full gate summary dict (env metadata, failed/untested gate names, warnings) |
-| `cache_source` | `"none"`, `"nautilus_native"`, or `"legacy_indicator_bridge"` |
+| `cache_source` | `"none"` or `"nautilus_native"` |
 
 ### Gate summary environment metadata
 
@@ -153,15 +152,13 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 |---|---|---|---|---|---|---|---|
 | Fresh replay | no cache flags | `none` | `No cache (fresh replay)` | `none` / null | N/A | `VALIDATED` when gates pass | Validation path |
 | Nautilus-native cache | `--use-nautilus-cache` | `nautilus_native` | `Nautilus-native cache (SCREENING only)` | `nautilus_native` | `data/nautilus_indicator_cache/btcusdt_precise` | `SCREENING` | Screening only; strict hard-fail on invalid/missing/stale cache |
-| Legacy bridge | `--use-indicator-cache` | `legacy` | `Legacy indicator cache (bridge, deprecated)` | `legacy_indicator_bridge` | `data/indicator_cache/btcusdt_precise` | `SCREENING` | Deprecated compatibility screening |
 
 Rules:
 
 1. `cache_mode=nautilus_native` requires `execution_mode=compat_fixed_slippage`.
-2. Deprecated API field `use_indicator_cache=true` maps to `cache_mode=legacy`, not Nautilus-native cache.
-3. Do not combine `use_indicator_cache=true` with `cache_mode=nautilus_native`.
-4. Nautilus-native cache hard-fails on missing/stale/invalid requested cache. It does not silently fall back to fresh replay or legacy cache.
-5. Fresh validation uses no cache flags and reports `cache_source=none` in `metrics.json` or null/no-cache provenance in API responses.
+2. The legacy indicator-cache bridge has been removed entirely. `cache_mode='legacy'` and `use_indicator_cache=true` are REJECTED with HTTP 400 — they no longer map to anything.
+3. Nautilus-native cache hard-fails on missing/stale/invalid requested cache. It does not silently fall back to fresh replay.
+4. Fresh validation uses no cache flags and reports `cache_source=none` in `metrics.json` or null/no-cache provenance in API responses.
 
 ---
 
@@ -283,23 +280,7 @@ Expected:
 - `cache_stats` includes requested dates, validated dates, cache directory, code hash, actor plan hash, execution mode, `validation_status=valid`, and `result_usage=SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED`.
 - Missing, stale, or invalid native cache hard-fails instead of silently falling back.
 
-### 5. Legacy bridge evaluation (`SCREENING`, deprecated bridge)
-
-```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-  scripts/run_backtest_nautilus.py \
-  --strategy 05152026_diagnostic_vwap_tap_fidelity \
-  --from 2026-03-10 --to 2026-03-12 \
-  --use-indicator-cache
-```
-
-Expected:
-
-- Uses `data/indicator_cache/btcusdt_precise`.
-- `metrics.json` includes `result_class=SCREENING` and `cache_source=legacy_indicator_bridge`.
-- This bridge is deprecated compatibility screening and is not native cache validation.
-
-### 6. Fresh compat replay (`VALIDATED` baseline)
+### 5. Fresh compat replay (`VALIDATED` baseline)
 
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
@@ -317,7 +298,7 @@ Expected:
 - `cache_source=none` in `metrics.json` or null/no-cache provenance in API response.
 - Compatibility baseline only; not final proof of native paper/live parity.
 
-### 7. Fresh native replay (`VALIDATED` or `EXPERIMENTAL` depending gates)
+### 6. Fresh native replay (`VALIDATED` or `EXPERIMENTAL` depending gates)
 
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
@@ -337,7 +318,7 @@ Expected:
 - `native_fills_count >= 1` when trades occur.
 - `result_class=VALIDATED` if gates passed, otherwise `EXPERIMENTAL` for untested gates; failed gates should block.
 
-### 8. Determinism and parity gates
+### 7. Determinism and parity gates
 
 Quick/cache gate:
 
@@ -629,7 +610,6 @@ existing frontend can launch and monitor runs without touching the terminal.
 4. In advanced settings, select **Cache Mode**:
    - `No cache (fresh replay)` → API `cache_mode=none`; validation path.
    - `Nautilus-native cache (SCREENING only)` → API `cache_mode=nautilus_native`; optional native cache directory field.
-   - `Legacy indicator cache (bridge, deprecated)` → API `cache_mode=legacy`; compatibility screening only.
 5. Click **RUN BACKTEST**.
 6. Progress bar and log tail update every 2 seconds while the run is active.
 7. When done: metrics table (PnL, win rate, Sharpe, result class, cache source, etc.) and equity curve appear.
@@ -664,20 +644,20 @@ UI guardrail: Nautilus-native cache is compatible only with `compat_fixed_slippa
 
 | Field | Values | Notes |
 |---|---|---|
-| `cache_mode` | `none`, `nautilus_native`, `legacy` | Explicit source selector |
+| `cache_mode` | `none`, `nautilus_native` | Explicit source selector. `legacy` is REJECTED with HTTP 400 — the legacy bridge has been removed. |
 | `cache_dir` | path or omitted | Only applies to `nautilus_native`; ignored otherwise |
-| `use_indicator_cache` | boolean | Deprecated compatibility field; maps to `legacy` / `legacy_indicator_bridge` |
+| `use_indicator_cache` | boolean | REMOVED: any truthy value is REJECTED with HTTP 400. |
 
 Response metadata to inspect:
 
 | Field | Meaning |
 |---|---|
 | `result_class` | `VALIDATED`, `SCREENING`, `EXPERIMENTAL`, or `BLOCKED` |
-| `cache_source` | `nautilus_native`, `legacy_indicator_bridge`, or null/no-cache |
+| `cache_source` | `nautilus_native` or null/no-cache |
 | `cache_mode` | Resolved API request mode |
 | `cache_dir` | Resolved native cache directory, if any |
-| `cache_stats` | Native/legacy cache provenance and validation metadata |
-| `warnings` | Deprecation and incompatible-mode warnings |
+| `cache_stats` | Native cache provenance and validation metadata |
+| `warnings` | Incompatible-mode warnings |
 
 ### backend/main.py modification note
 
