@@ -102,11 +102,12 @@ def test_check_integrity_raises_on_engine_order_mismatch(tmp_path):
     storage.save(_day(key_a))
 
     # Passing the same hash (HASH_A) → no raise, file is valid (code_hash matches)
-    valid, stale = storage.check_integrity(
+    valid, stale, corrupt = storage.check_integrity(
         current_code_hash="code_abc",
         current_engine_order_hash=HASH_A,
     )
     assert "2026-03-10" in valid
+    assert corrupt == []
 
     # Passing HASH_B → CacheIntegrityError (hard-fail, NOT silent stale)
     with pytest.raises(CacheIntegrityError) as excinfo:
@@ -128,10 +129,11 @@ def test_check_integrity_old_hash_none_falls_back_to_legacy_tuple(tmp_path):
     key_a = _key(HASH_A)
     storage.save(_day(key_a))
 
-    # Without engine_order_hash arg → legacy behavior: return (valid, stale), no raise
-    valid, stale = storage.check_integrity(current_code_hash="code_abc")
+    # Without engine_order_hash arg → legacy behavior: return (valid, stale, corrupt), no raise
+    valid, stale, corrupt = storage.check_integrity(current_code_hash="code_abc")
     assert "2026-03-10" in valid
     assert stale == []
+    assert corrupt == []
 
 
 def test_real_engine_order_hash_is_deterministic():

@@ -90,7 +90,7 @@ def _discover_cache_dates(cache_dir: Path) -> list[str]:
             symbol="btcusdt", execution_mode="compat_fixed_slippage"
         )
         storage = CacheStorage(cache_dir)
-        valid, _stale = storage.check_integrity(ctx.code_hash)
+        valid, _stale, _corrupt = storage.check_integrity(ctx.code_hash)
         if valid:
             return sorted(valid)
         # No hash-keyed files with current code found.

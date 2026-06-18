@@ -398,6 +398,25 @@ class CacheStorage:
         with gzip.open(str(path), "rb") as f:
             return pickle.load(f)
 
+    def _is_corrupt(self, path: Path) -> bool:
+        """Return True when *path* cannot be read back as a valid cache artifact.
+
+        Shared readability primitive used by both ``check_integrity()`` (R1 —
+        surfaces corrupt files instead of silently dropping them) and the build
+        skip-guard in ``scripts/build_cache_nautilus.py`` (R3 — a corrupt-but-
+        present file must never be mistaken for "already cached"). This is a
+        presence-of-readable-payload check ONLY — it does NOT impose any
+        warmup_days or schema-version minimum, preserving the existing
+        no-hard-reject contract on read.
+        """
+        try:
+            data = self._read_raw(path)
+            fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
+            self._raw_key(data, fallback)
+        except Exception:
+            return True
+        return False
+
     def _raw_key(self, data: dict[str, Any], fallback: CacheKey) -> CacheKey:
         raw = data.get("key") or {
             "date": data.get("date", fallback.date),
@@ -573,8 +592,8 @@ class CacheStorage:
         self,
         current_code_hash: str,
         current_engine_order_hash: str | None = None,
-    ) -> tuple[list[str], list[str]]:
-        """Return (valid_dates, stale_dates) based on code and actor-order hash comparison.
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Return (valid_dates, stale_dates, corrupt_dates) based on code/actor-order hash comparison.
 
         Args:
             current_code_hash: Hash of the indicator source files (from
@@ -592,6 +611,7 @@ class CacheStorage:
         """
         valid: list[str] = []
         stale: list[str] = []
+        corrupt: list[str] = []
         fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
         for path in sorted(self.cache_dir.glob("*.pkl.gz")):
             if "__" not in path.name:
@@ -599,7 +619,16 @@ class CacheStorage:
             try:
                 data = self._read_raw(path)
                 raw_key = self._raw_key(data, fallback)
-            except Exception:
+            except Exception as exc:
+                date = path.name.split("__", 1)[0]
+                corrupt.append(date)
+                _log.error(
+                    "Corrupt cache artifact detected during integrity check: "
+                    "path=%s date=%s exception=%s",
+                    path,
+                    date,
+                    exc,
+                )
                 continue
 
             if current_engine_order_hash is not None and raw_key.engine_order_hash != current_engine_order_hash:
@@ -614,7 +643,7 @@ class CacheStorage:
 
             is_valid = raw_key.code_hash == current_code_hash
             (valid if is_valid else stale).append(raw_key.date)
-        return sorted(valid), sorted(stale)
+        return sorted(valid), sorted(stale), sorted(corrupt)
 
 
 class CacheReader:
