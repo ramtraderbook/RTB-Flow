@@ -386,39 +386,39 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
 
 # ── Cache request resolution ───────────────────────────────────────────────────
 
-_CACHE_MODES = {"none", "nautilus_native", "legacy"}
+_CACHE_MODES = {"none", "nautilus_native"}
+
+_LEGACY_CACHE_REMOVED_MESSAGE = (
+    "use_indicator_cache and the legacy indicator cache have been removed; "
+    "use cache_mode='nautilus_native' or 'none'"
+)
 
 
 def _resolve_cache_request(body: RunBody) -> tuple[str, Optional[str], list[str]]:
     """Normalise and validate cache_mode / use_indicator_cache / cache_dir.
 
+    The legacy indicator-cache bridge has been removed entirely. Any attempt
+    to select it (via `cache_mode='legacy'` or the deprecated
+    `use_indicator_cache=True` flag) is REJECTED with HTTP 400 instead of
+    being silently coerced to a supported mode.
+
     Returns:
         (resolved_cache_mode, resolved_cache_dir, warnings)
 
     Raises:
-        HTTPException(400) on illegal combinations.
+        HTTPException(400) on illegal combinations or removed legacy selection.
     """
     resolved_mode = body.cache_mode or "none"
     warnings: list[str] = []
 
-    # Deprecated shim
-    if body.use_indicator_cache is True:
-        warnings.append(
-            "use_indicator_cache is deprecated, set cache_mode='legacy' or 'none'"
+    if body.use_indicator_cache is True or resolved_mode == "legacy":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Legacy indicator cache removed",
+                "errors": [_LEGACY_CACHE_REMOVED_MESSAGE],
+            },
         )
-        if resolved_mode == "nautilus_native":
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "message": "Conflicting cache selection",
-                    "errors": [
-                        "use_indicator_cache is deprecated and cannot be combined "
-                        "with cache_mode='nautilus_native'"
-                    ],
-                },
-            )
-        if resolved_mode in ("none", "legacy"):
-            resolved_mode = "legacy"
 
     # Nautilus-native requires compat_fixed_slippage
     if resolved_mode == "nautilus_native" and body.execution_mode != "compat_fixed_slippage":
@@ -477,7 +477,7 @@ class RunBody(BaseModel):
     max_ticks: Optional[int] = None
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
-    use_indicator_cache: bool = False  # DEPRECATED: use cache_mode='legacy' instead
+    use_indicator_cache: bool = False  # REMOVED: rejected with 400; use cache_mode
 
 
 @router.post("/run")
@@ -648,8 +648,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cmd.append("--use-nautilus-cache")
         if resolved_cache_dir:
             cmd.extend(["--cache-dir", resolved_cache_dir])
-    elif resolved_cache_mode == "legacy":
-        cmd.append("--use-indicator-cache")
     # none: no cache flags
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
