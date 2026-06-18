@@ -19,6 +19,7 @@ from backend_nautilus.backtest.cache import (
     DayCache,
     RegistrySnapshot,
     _compute_hash_for_backend_nautilus,
+    _engine_order_hash,
     resolve_nautilus_cache_context,
 )
 
@@ -114,8 +115,20 @@ class NautilusCacheStorage:
     def list_available(self) -> list[str]:
         return self._storage.list_available()
 
-    def check_integrity(self, current_hash: str) -> tuple[list[str], list[str]]:
-        return self._storage.check_integrity(current_hash)
+    def check_integrity(self, current_hash: str) -> tuple[list[str], list[str], list[str]]:
+        """Propagate the current engine-order hash so the C3 guard can fire.
+
+        Forwards ``current_engine_order_hash=_engine_order_hash()`` to the
+        canonical ``CacheStorage.check_integrity()``. A legitimately-built
+        current cache cannot spuriously raise here: builder and evaluator both
+        derive their hash from the same ``FULL_ACTOR_ORDER`` constant, so a
+        stored hash always matches the current one unless the actor order
+        genuinely changed (R2).
+        """
+        return self._storage.check_integrity(
+            current_hash,
+            current_engine_order_hash=_engine_order_hash(),
+        )
 
 
 @dataclass(eq=False)

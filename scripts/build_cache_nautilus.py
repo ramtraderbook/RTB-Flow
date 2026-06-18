@@ -230,7 +230,17 @@ def _build_chunk(
             )
             for d in save_dates
         ]
-        if all(storage.exists(k) for k in cached_keys):
+        # R3: a save-day only counts as "already cached" when its canonical
+        # file exists AND is readable. A corrupt-but-present artifact (e.g. a
+        # truncated write) must fall through to a full rebuild instead of being
+        # silently mistaken for complete coverage. This reuses the same
+        # readability primitive as check_integrity() (DRY) and does NOT impose
+        # any warmup/schema minimum — readability only.
+        all_cached = all(
+            storage.exists(k) and not storage._is_corrupt(storage._path_for(k))
+            for k in cached_keys
+        )
+        if all_cached:
             if args.verbose:
                 print(f"  [skip] All {len(save_dates)} save-day(s) already cached — skipping engine build")
             return BuildChunkResult()
