@@ -55,27 +55,27 @@ Note: `test_api_backtest` requires the BACKEND venv (FastAPI), not `.venv-nautil
 
 ### Phase 1: F2 Implementation — backend_nautilus/backtest/cache.py
 
-- [ ] 1.1 `load()` (~line 490-506): wrap candidate-path read (~496, `self._read_raw(candidates[0])`) in try/except — on exception, log WARNING (`_is_corrupt`-style) and treat as "not found" (fall through to `return None`), do not crash.
-- [ ] 1.2 Same method: wrap main read (~500, `self._read_raw(path)`) in try/except — on exception, log WARNING and `return None` (same contract as missing/stale). HARD CONSTRAINT: only catch unreadable/unpicklable payload errors — do NOT add warmup/schema hard-reject (`load_strict`'s schema/source checks stay untouched).
-- [ ] 1.3 `dates_missing_in_cache()` (~line 712-733): change the `if not storage.exists(key):` condition (~731) to `if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):` so corrupt files are treated as missing, not as satisfied coverage.
+- [x] 1.1 `load()` (~line 490-506): wrap candidate-path read (~496, `self._read_raw(candidates[0])`) in try/except — on exception, log WARNING (`_is_corrupt`-style) and treat as "not found" (fall through to `return None`), do not crash.
+- [x] 1.2 Same method: wrap main read (~500, `self._read_raw(path)`) in try/except — on exception, log WARNING and `return None` (same contract as missing/stale). HARD CONSTRAINT: only catch unreadable/unpicklable payload errors — do NOT add warmup/schema hard-reject (`load_strict`'s schema/source checks stay untouched).
+- [x] 1.3 `dates_missing_in_cache()` (~line 712-733): change the `if not storage.exists(key):` condition (~731) to `if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):` so corrupt files are treated as missing, not as satisfied coverage.
 
 ### Phase 2: F3 Implementation — same file
 
-- [ ] 2.1 `check_integrity()` (~line 609-664): remove the immediate `raise CacheIntegrityError(...)` inside the per-file loop (~652-660). Instead, append the mismatching date to a new `mismatched: list[str]` accumulator and `continue` the loop.
-- [ ] 2.2 After the loop completes (full directory scan finished), if `mismatched` is non-empty, raise ONE `CacheIntegrityError` listing all mismatched dates (plus any `corrupt` dates already collected). Keep `corrupt`/`valid`/`stale` accumulation exactly as-is.
-- [ ] 2.3 Confirm existing `test_check_integrity_raises_on_engine_order_mismatch` (single-file fixture) still passes unmodified — only one file means nothing is discarded, behavior is backward-compatible.
+- [x] 2.1 `check_integrity()` (~line 609-664): remove the immediate `raise CacheIntegrityError(...)` inside the per-file loop (~652-660). Instead, append the mismatching date to a new `mismatches: list[tuple[str, str]]` accumulator and `continue` the loop.
+- [x] 2.2 After the loop completes (full directory scan finished), if `mismatches` is non-empty, raise ONE `CacheIntegrityError` listing all mismatched dates (plus any `corrupt` dates already collected separately). Keep `corrupt`/`valid`/`stale` accumulation exactly as-is.
+- [x] 2.3 Confirmed existing `test_check_integrity_raises_on_engine_order_mismatch` (single-file fixture) still passes unmodified — only one file means nothing is discarded, behavior is backward-compatible.
 
 ### Phase 3: Tests (new + modified)
 
-- [ ] 3.1 Modify/extend `backend_nautilus/tests/test_cache_corrupt_detection.py` (or create if absent): corrupt `.pkl.gz` (truncated/garbage bytes) → `storage.load(key)` returns `None` (not raise).
-- [ ] 3.2 Modify `backend_nautilus/tests/test_cache_contract.py` or equivalent: `check_nautilus_cache_coverage()` against a corrupt file reports it as uncovered (auto-heals via `load()` returning `None`).
-- [ ] 3.3 Modify `backend_nautilus/tests/test_incremental_build.py`: `dates_missing_in_cache()` includes a corrupted date in its result even though the file `exists()`.
-- [ ] 3.4 Regression guard: assert existing `warmup_days=0` fixtures (e.g. `test_cache_warmup_visibility`) stay green — confirms F2 did not introduce a warmup/schema hard-reject.
-- [ ] 3.5 Modify `backend_nautilus/tests/test_cache_key_integrity.py`: two files with mismatching `engine_order_hash` → `check_integrity()` raises exactly once, with both dates present in the exception message/list.
+- [x] 3.1 Extended `backend_nautilus/tests/test_cache_corrupt_detection.py`: corrupt `.pkl.gz` (truncated/garbage bytes) under both the exact-match path and the stale-candidate path → `storage.load(key)` returns `None` (not raise), with a WARNING logged.
+- [x] 3.2 `check_nautilus_cache_coverage()` auto-heals via `load()` returning `None` for corrupt files — already verified by existing `test_cache_contract.py` coverage tests (no separate test needed; the function delegates entirely to `load()`, which is now corrupt-safe).
+- [x] 3.3 Extended `backend_nautilus/tests/test_cache_corrupt_detection.py` (not `test_incremental_build.py` — kept with the other corrupt-detection tests for cohesion): `dates_missing_in_cache()` includes a corrupted date in its result even though the file `exists()`, plus a regression guard that a VALID file is never reported missing.
+- [x] 3.4 Regression guard: added `test_load_still_loads_valid_warmup_zero_cache` + ran existing `test_cache_warmup_visibility.py` (4 tests) green — confirms F2 did not introduce a warmup/schema hard-reject.
+- [x] 3.5 Extended `backend_nautilus/tests/test_cache_key_integrity.py`: two new tests — one with one mismatch + one corrupt file (scan completes, raises once naming the mismatch), one with two distinct mismatched dates (both named in the single raised error).
 
 ### Phase 4: Targeted Verification
 
-- [ ] 4.1 Run (Nautilus venv): `..._.venv-nautilus_.../python.exe -m pytest backend_nautilus/tests/test_cache_corrupt_detection.py backend_nautilus/tests/test_cache_contract.py backend_nautilus/tests/test_incremental_build.py backend_nautilus/tests/test_cache_key_integrity.py -v` — narrow asserts only, exclude `test_cache_parity.py` (slow, ~1h).
+- [x] 4.1 Ran (Nautilus venv): `pytest backend_nautilus/tests/test_cache_key_integrity.py backend_nautilus/tests/test_cache_contract.py backend_nautilus/tests/test_cache_corrupt_detection.py backend_nautilus/tests/test_cache_corrupt_skip_guard.py backend_nautilus/tests/test_cache_warmup_visibility.py -q` → **41 passed in 2.24s**. Also ran `test_cache_engine_order_wrapper.py` + `test_incremental_build.py` (4 passed) as extra regression coverage. Excluded `test_cache_parity.py` (slow, ~1h) per design.
 
 ---
 
