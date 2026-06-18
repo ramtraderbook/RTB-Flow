@@ -72,6 +72,19 @@ class CacheIntegrityError(CacheContractError):
     """
 
 
+class CacheActorOrderError(CacheContractError):
+    """The canonical actor registration order could not be resolved.
+
+    Raised by ``_engine_order_hash()`` when importing or deriving
+    ``FULL_ACTOR_ORDER`` from ``actor_planner`` fails for any reason.  Previously
+    this failure was silently swallowed and degraded to a constant hash
+    (``sha256(b"")``), which made unrelated cache entries collide on
+    engine_order_hash and masked the real import/derivation failure.  Failing
+    loud here surfaces the broken actor_planner import immediately instead of
+    letting it manifest later as a confusing cache-key collision.
+    """
+
+
 @dataclass(frozen=True)
 class CacheContext:
     """Resolved key context shared by builder and evaluator."""
@@ -99,8 +112,13 @@ def _engine_order_hash() -> str:
         from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
 
         payload = "|".join(FULL_ACTOR_ORDER).encode("utf-8")
-    except Exception:
-        payload = b""
+    except Exception as exc:
+        raise CacheActorOrderError(
+            "Cannot resolve FULL_ACTOR_ORDER for cache key — actor_planner import "
+            "failed; engine_order_hash would collide to a constant sha256(b\"\") "
+            "hash if silently swallowed, which is unsafe. Fix the actor_planner "
+            "import/derivation before relying on the Nautilus-native cache."
+        ) from exc
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
