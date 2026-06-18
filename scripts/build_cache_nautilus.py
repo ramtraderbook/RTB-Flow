@@ -311,8 +311,23 @@ def _build_chunk(
     result = BuildChunkResult()
 
     for day_str, _ in chunk_days:
+        is_warmup_day = day_str not in save_dates
         agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
         if not agg_path.exists():
+            # R4: a missing parquet for an injected WARMUP day (outside the
+            # requested save_dates range) must not inflate the report's
+            # honesty counters — mirrors the is_warmup_day gate in
+            # backend_nautilus/backtest/nautilus_cache.py:403-419. Only days
+            # the operator actually requested count toward is_partial/exit code.
+            if is_warmup_day:
+                _log.warning(
+                    "[%s] No aggTrades parquet at %s — warmup day skipped, "
+                    "NOT counted in report (outside requested range).",
+                    day_str, agg_path,
+                )
+                if args.verbose:
+                    print(f"  [skip-missing-warmup] [{day_str}] no parquet — not counted (warmup day)")
+                continue
             result.days_skipped_missing_data += 1
             msg = f"[{day_str}] No aggTrades parquet at {agg_path} — day skipped (gap in cache coverage)."
             _log.warning(msg)
@@ -335,10 +350,19 @@ def _build_chunk(
             engine.clear_data()
 
         except Exception as exc:
-            result.days_failed += 1
             err_msg = f"[{day_str}] Replay failed: {exc}"
-            result.errors.append(err_msg)
-            _log.error(err_msg, exc_info=args.verbose)
+            # R4: same warmup-day exclusion as the missing-parquet branch above
+            # — a replay exception on an injected warmup day must not inflate
+            # days_failed when every requested (save_dates) day succeeds.
+            if is_warmup_day:
+                _log.error(
+                    "%s — warmup day, NOT counted in report (outside requested range).",
+                    err_msg, exc_info=args.verbose,
+                )
+            else:
+                result.days_failed += 1
+                result.errors.append(err_msg)
+                _log.error(err_msg, exc_info=args.verbose)
             if args.verbose:
                 import traceback
                 traceback.print_exc()
