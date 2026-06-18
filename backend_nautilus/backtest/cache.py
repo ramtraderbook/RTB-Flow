@@ -488,17 +488,44 @@ class CacheStorage:
         )
 
     def load(self, key: CacheKey) -> DayCache | None:
-        """Load a canonical artifact, returning None for missing/stale cache."""
+        """Load a canonical artifact, returning None for missing/stale/corrupt cache.
+
+        A corrupt (unreadable/unpicklable) artifact is treated exactly like a
+        missing or stale one — it must never crash the caller (F2). This is a
+        readability check ONLY; it does not impose any warmup_days or schema
+        minimum, preserving the existing no-hard-reject contract on read.
+        """
         path = self._path_for(key)
         if not path.exists():
             candidates = self._candidate_paths_for_date(key)
             if candidates:
-                found = self._raw_key(self._read_raw(candidates[0]), key)
+                try:
+                    found = self._raw_key(self._read_raw(candidates[0]), key)
+                except Exception as exc:
+                    _log.warning(
+                        "Corrupt nautilus_native cache candidate ignored on load: "
+                        "path=%s date=%s exception=%s",
+                        candidates[0],
+                        key.date,
+                        exc,
+                    )
+                    return None
                 self._warn_stale(key, found)
             return None
 
-        data = self._read_raw(path)
-        stored_key = self._raw_key(data, key)
+        try:
+            data = self._read_raw(path)
+            stored_key = self._raw_key(data, key)
+        except Exception as exc:
+            _log.warning(
+                "Corrupt nautilus_native cache artifact ignored on load: "
+                "path=%s date=%s exception=%s",
+                path,
+                key.date,
+                exc,
+            )
+            return None
+
         stale = self._stale_fields(key, stored_key)
         if stale:
             self._warn_stale(key, stored_key)
@@ -718,7 +745,11 @@ def dates_missing_in_cache(
     actor_plan_hash: str,
     execution_mode: str,
 ) -> list[str]:
-    """Return missing dates for idempotent incremental cache builds."""
+    """Return missing dates for idempotent incremental cache builds.
+
+    A corrupt-but-present artifact is treated as missing (not cached) so an
+    incremental build rebuilds it instead of leaving it silently broken forever.
+    """
     missing: list[str] = []
     for date in dates:
         key = CacheKey(
@@ -728,7 +759,7 @@ def dates_missing_in_cache(
             actor_plan_hash=actor_plan_hash,
             execution_mode=execution_mode,
         )
-        if not storage.exists(key):
+        if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
             missing.append(date)
     return missing
 
