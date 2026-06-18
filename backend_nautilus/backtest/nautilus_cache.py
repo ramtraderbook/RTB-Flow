@@ -118,7 +118,7 @@ class NautilusCacheStorage:
         return self._storage.check_integrity(current_hash)
 
 
-@dataclass
+@dataclass(eq=False)
 class CacheBuildReport:
     """Honest accounting of a build_nautilus_cache() run.
 
@@ -128,18 +128,64 @@ class CacheBuildReport:
     indistinguishable from a complete one to any caller. This dataclass makes
     the gap explicit: ``is_complete`` is False whenever any requested day was
     skipped or failed.
+
+    Field names match the ``cache-resilience`` spec exactly:
+    ``days_attempted``, ``days_cached``, ``days_skipped_missing_parquet``,
+    ``days_failed``. Only days within the user-requested ``[date_from,
+    date_to]`` range count toward these totals — chunk-internal warmup days
+    injected for cross-day indicator continuity are replayed but are NOT
+    part of what the caller asked to cache, so they must never inflate or
+    deflate the requested/skipped/failed counters (see
+    ``cache-resilience/spec.md`` Scenario "A partial build is never reported
+    as complete": ``days_attempted == days_cached + days_skipped_missing_parquet
+    + days_failed``).
+
+    Subscriptable/iterable as the legacy 3-tuple ``(days_cached, total_ticks,
+    elapsed_seconds)`` so this report IS the function's default return value
+    — no opt-in ``report=`` kwarg required for a caller to receive honest
+    counts (CRITICAL fix: a direct caller unpacking the tuple still gets
+    ``days_cached``/``total_ticks``/``elapsed_seconds`` positionally, while
+    named attributes expose the full honesty breakdown).
     """
 
-    days_requested: int = 0
+    days_attempted: int = 0
     days_cached: int = 0
-    days_skipped_missing_data: int = 0
+    days_skipped_missing_parquet: int = 0
     days_failed: int = 0
     errors: list[str] = field(default_factory=list)
+    total_ticks: int = 0
+    elapsed_seconds: float = 0.0
 
     @property
     def is_complete(self) -> bool:
         """True only when every requested day was cached with no skips/failures."""
-        return self.days_skipped_missing_data == 0 and self.days_failed == 0 and self.days_cached == self.days_requested
+        return (
+            self.days_skipped_missing_parquet == 0
+            and self.days_failed == 0
+            and self.days_cached == self.days_attempted
+        )
+
+    def __iter__(self):
+        return iter((self.days_cached, self.total_ticks, self.elapsed_seconds))
+
+    def __getitem__(self, index):
+        return (self.days_cached, self.total_ticks, self.elapsed_seconds)[index]
+
+    def __len__(self) -> int:
+        return 3
+
+    def __eq__(self, other):
+        if isinstance(other, tuple):
+            return (self.days_cached, self.total_ticks, self.elapsed_seconds) == other
+        if not isinstance(other, CacheBuildReport):
+            return NotImplemented
+        return (
+            self.days_attempted == other.days_attempted
+            and self.days_cached == other.days_cached
+            and self.days_skipped_missing_parquet == other.days_skipped_missing_parquet
+            and self.days_failed == other.days_failed
+            and self.total_ticks == other.total_ticks
+        )
 
 
 def _scan_chunk_days(
@@ -198,16 +244,17 @@ def build_nautilus_cache(
     execution_mode: str = "compat_fixed_slippage",
     force: bool = False,
     verbose: bool = False,
-    report: CacheBuildReport | None = None,
-) -> tuple[int, int, float]:
+) -> CacheBuildReport:
     """Replay Nautilus engine and persist canonical boundary snapshot cache.
 
-    Returns the legacy ``(total_cached, total_ticks, elapsed)`` 3-tuple for
-    backward compatibility with existing callers/tests. For honest
-    accounting of skipped/failed days (missing parquet, per-day replay
-    exceptions), pass a ``CacheBuildReport()`` instance via *report* — it is
-    mutated in place so callers (e.g. ``scripts/build_cache_range_driver.py``)
-    can assert ``report.is_complete`` instead of trusting a bare day count.
+    Returns a :class:`CacheBuildReport`. It unpacks as the legacy
+    ``(total_cached, total_ticks, elapsed)`` 3-tuple for backward
+    compatibility with existing callers that destructure the return value
+    positionally, while also exposing named honesty counters
+    (``days_attempted``, ``days_skipped_missing_parquet``, ``days_failed``,
+    ``errors``, ``is_complete``) so a DIRECT caller — not just a downstream
+    coverage gate such as ``build_cache_range_driver.py`` — can detect a
+    partial build without any opt-in kwarg.
     """
     if execution_mode != "compat_fixed_slippage":
         raise ValueError("Nautilus cache builder supports compat_fixed_slippage only in Slice A")
@@ -238,6 +285,13 @@ def build_nautilus_cache(
 
     all_days = _dates(date_from, date_to)
     chunks: list[list[tuple[str, int]]] = []
+    # Tracks, per chunk, how many LEADING days were injected as warmup (not
+    # part of the user-requested range). Computed explicitly here instead of
+    # inferred from `len(chunk) > warmup_days` below — that inference was
+    # WRONG whenever a chunk's own requested slice happened to be longer than
+    # warmup_days (e.g. chunk 1, which never gets warmup injected since
+    # `i == 0`), silently misclassifying real requested days as warmup days.
+    chunk_warmup_counts: list[int] = []
     for i in range(0, len(all_days), chunk_days):
         raw = all_days[i:i + chunk_days]
         if warmup_days > 0 and i > 0:
@@ -248,8 +302,10 @@ def build_nautilus_cache(
                 warmup.append((warmup_dt.strftime("%Y-%m-%d"), int(warmup_dt.timestamp() * 1000)))
                 warmup_dt += timedelta(days=1)
             chunks.append(warmup + raw)
+            chunk_warmup_counts.append(warmup_days)
         else:
             chunks.append(raw)
+            chunk_warmup_counts.append(0)
 
     config = BacktestConfig(
         strategy_file=strategies_dir,
@@ -278,11 +334,21 @@ def build_nautilus_cache(
     )
     total_cached, total_ticks = 0, 0
     t0 = _time.monotonic()
-    if report is not None:
-        report.days_requested = len(all_days)
+    report = CacheBuildReport(days_attempted=len(all_days))
 
     for chunk_idx, chunk in enumerate(chunks):
-        save_start = warmup_days if warmup_days and len(chunk) > warmup_days else 0
+        save_start = chunk_warmup_counts[chunk_idx]
+        # `chunk` may include injected warmup days (indices < save_start) that
+        # exist purely to seed cross-day indicator continuity — they are NOT
+        # part of the user-requested [date_from, date_to] range, so they must
+        # never inflate/deflate the report counters (cache-resilience spec:
+        # days_attempted == days_cached + days_skipped_missing_parquet + days_failed,
+        # scoped to requested days only).
+        requested_chunk = chunk[save_start:]
+        _found, missing_requested = _scan_chunk_days(
+            requested_chunk, data_dir=data_path, symbol=symbol, log_missing=True
+        )
+        report.days_skipped_missing_parquet += len(missing_requested)
         if verbose:
             print(f"\n[Chunk {chunk_idx + 1}/{len(chunks)}] {chunk[0][0]} -> {chunk[-1][0]} (save from {chunk[save_start][0]})")
 
@@ -321,20 +387,28 @@ def build_nautilus_cache(
         engine.add_strategy(strat)
 
         for day_index, (day_str, _) in enumerate(chunk):
+            is_warmup_day = day_index < save_start
             agg_path = data_path / symbol / "aggTrades" / f"{day_str}.parquet"
             if not agg_path.exists():
-                _log.warning(
-                    "Cache build: missing aggTrades parquet for %s (%s) — day skipped, "
-                    "NOT counted as cached.",
-                    day_str,
-                    agg_path,
-                )
-                if report is not None:
-                    report.days_skipped_missing_data += 1
+                # Requested-range misses were already logged by the
+                # _scan_chunk_days(log_missing=True) call above (single
+                # source of truth for the warning + counter). Warmup-day
+                # misses get their own log line here since they are outside
+                # the requested range and intentionally excluded from the
+                # report's counters.
+                if is_warmup_day:
+                    _log.warning(
+                        "Cache build: missing aggTrades parquet for warmup day %s (%s) — "
+                        "day skipped, NOT counted in report (warmup days are outside the "
+                        "requested range).",
+                        day_str,
+                        agg_path,
+                    )
                 continue
 
             df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
             total_ticks += len(df)
+            report.total_ticks += len(df)
             try:
                 ticks = trade_ticks_from_df(df, instrument)
                 bars = bars_from_df(df, instrument)
@@ -345,14 +419,14 @@ def build_nautilus_cache(
                 engine.run(streaming=True)
             except Exception as exc:
                 _log.error("Cache build failed for %s: %s", day_str, exc, exc_info=verbose)
-                if report is not None:
+                if not is_warmup_day:
                     report.days_failed += 1
                     report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
                 continue
             finally:
                 engine.clear_data()
 
-            if day_index < save_start:
+            if is_warmup_day:
                 continue
             key = CacheKey(
                 date=day_str,
@@ -364,8 +438,7 @@ def build_nautilus_cache(
             if not force and storage.exists(key):
                 if verbose:
                     print(f"  [{day_str}] Already cached, skipping")
-                if report is not None:
-                    report.days_cached += 1
+                report.days_cached += 1
                 continue
 
             snapshots = [
@@ -392,8 +465,7 @@ def build_nautilus_cache(
                 },
             ))
             total_cached += 1
-            if report is not None:
-                report.days_cached += 1
+            report.days_cached += 1
             if verbose:
                 print(f"  [{day_str}] Cached ({len(df):,} ticks, {len(snapshots)} bars)")
 
@@ -403,6 +475,15 @@ def build_nautilus_cache(
             _log.warning("BacktestEngine.end() raised during cache build shutdown: %s", exc)
 
     elapsed = _time.monotonic() - t0
+    report.elapsed_seconds = elapsed
     if verbose:
         print(f"\nDone. {total_cached} day(s) in {elapsed:.1f}s | {total_ticks:,} ticks")
-    return total_cached, total_ticks, elapsed
+    if not report.is_complete:
+        _log.warning(
+            "Cache build INCOMPLETE: attempted=%d cached=%d skipped_missing_parquet=%d failed=%d",
+            report.days_attempted,
+            report.days_cached,
+            report.days_skipped_missing_parquet,
+            report.days_failed,
+        )
+    return report
