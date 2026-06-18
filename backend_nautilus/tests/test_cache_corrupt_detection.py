@@ -126,6 +126,9 @@ def test_load_returns_none_for_corrupt_exact_match_path(tmp_path, caplog):
         result = storage.load(key)
 
     assert result is None
+    assert any(
+        record.levelno == logging.WARNING for record in caplog.records
+    ), "Expected a WARNING log when load() skips a corrupt exact-match file"
 
 
 def test_load_returns_none_for_corrupt_candidate_path(tmp_path, caplog):
@@ -144,6 +147,9 @@ def test_load_returns_none_for_corrupt_candidate_path(tmp_path, caplog):
         result = storage.load(requested)
 
     assert result is None
+    assert any(
+        record.levelno == logging.WARNING for record in caplog.records
+    ), "Expected a WARNING log when load() skips a corrupt stale-candidate file"
 
 
 def test_load_still_loads_valid_warmup_zero_cache(tmp_path):
