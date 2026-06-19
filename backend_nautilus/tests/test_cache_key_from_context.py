@@ -100,13 +100,8 @@ def test_from_context_uses_explicit_context_hash_not_recomputed_default():
 
 def test_key_for_delegates_to_from_context(monkeypatch):
     """_key_for MUST call CacheKey.from_context exactly once (structural spy)."""
-    from unittest.mock import MagicMock, patch
-
     from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage
     import backend_nautilus.backtest.cache as _cache_mod
-
-    canonical_hash = _engine_order_hash()
-    expected_context_hash = canonical_hash  # resolve_nautilus_cache_context always returns canonical
 
     calls: list[tuple] = []
 
@@ -134,7 +129,7 @@ def test_key_for_delegates_to_from_context(monkeypatch):
 def test_key_for_file_name_byte_identical_before_and_after_swap():
     """file_name() output MUST be bit-exact whether built inline or via from_context."""
     from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage
-    from backend_nautilus.backtest.cache import CacheContext, resolve_nautilus_cache_context
+    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
 
     storage = NautilusCacheStorage()
     key_via_key_for = storage._key_for(_DATE)
