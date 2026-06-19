@@ -1419,176 +1419,38 @@ def _build_actors_and_strategy(
     execution_mode: str = "nautilus_trade_fill",
     live_mode: bool = True,
 ) -> tuple:
-    """Instantiate all Actors and Strategy for use with TradingNode.
+    """Thin wrapper: delegate actor/strategy construction to the canonical builder.
 
-    Key difference from build_registry_and_actors() in engine_runner:
-    - NO register_base() / TestClock / TestComponentStubs.
-    - Actors are raw instances; Nautilus kernel handles base registration when
-      trader.add_actor() is called, then on_start() is invoked automatically.
-    - Seeds happen inside each Actor's on_start() — NOT called here.
+    Signature preserved (ADR-1) for the TradingNode call site. Maps live-specific
+    parameter names to the canonical builder's parameter names:
+      - now_ms         → replay_start_ms  (current wall-clock ms at TradingNode start)
+      - sim_config     → backtest_config  (BacktestConfig compat shim; execution_mode
+                                           is NOT read from it for live — see below)
 
-    Args:
-        execution_mode: "nautilus_trade_fill" (native Sandbox path, _sim=None,
-            canonical for paper) or "compat_fixed_slippage" (TradeSimulator legacy
-            bridge, backtest regression only). Threaded from LiveConfig / CLI.
-        live_mode: If True, strategy and sub-components run in live/paper context
-            (INFO logs, _backtest_mode=False). Default True for paper path.
+    Passes live_mode=True and actor_plan=None (live path always builds all 19 actors;
+    no dep-plan pruning). execution_mode is forwarded explicitly from live_config
+    (the only object that carries the CLI --execution-mode override) — the sim_config
+    BacktestConfig does NOT receive that override, so reading from it would silently
+    use the wrong fill path when a non-default mode is requested via CLI.
 
-    Returns:
-        (actors_list, strategy_instance)
-        actors_list: all 19 Actor instances (in order, strategy excluded)
+    The ONE intentional live/backtest difference (OITrackerActor date_from_ms=0 for
+    maximum OI history warmup vs replay_start_ms for backtest) is handled by
+    live_mode inside build_raw_actors_and_strategy().
     """
-    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
-    from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
-    from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
-    from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor
-    from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
-    from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
-    from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
-    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
-    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
-    from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
-    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
-    from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
-    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
-    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
-    from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
-    from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
-    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
-    from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
-    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
-    from backend_nautilus.signals.yaml_signal_strategy import (
-        YAMLSignalStrategy,
-        YAMLSignalStrategyConfig,
-    )
+    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 
-    log = logging.getLogger("live.builder")
-
-    def _info(msg: str) -> None:
-        if verbose:
-            log.info(msg)
-
-    _info("Instantiating VWAPActor...")
-    vwap_actor = VWAPActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
-    )
-
-    _info("Instantiating OHLCVActor...")
-    ohlcv_actor = OHLCVActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating BarStatsActor...")
-    bar_stats_actor = BarStatsActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating GeneralAccumulatorsActor...")
-    gen_accum_actor = GeneralAccumulatorsActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating OITrackerActor (parquet seed + live REST polling)...")
-    oi_tracker_actor = OITrackerActor(
-        registry=registry, data_dir=data_dir,
-        # date_from_ms=0 → seeds all available OI history (best-effort warmup).
-        # In live, updates come from _OIPollerThread via inject_oi_live() every 60s.
-        date_from_ms=0,
-    )
-
-    _info("Instantiating VolumeProfileActor...")
-    vol_profile_actor = VolumeProfileActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
-    )
-
-    _info("Instantiating VwapMultiperiodActor...")
-    vwap_mp_actor = VwapMultiperiodActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
-    )
-
-    _info("Instantiating PriceLevelsActor...")
-    price_levels_actor = PriceLevelsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
-    )
-
-    _info("Instantiating CVDActor...")
-    cvd_actor = CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)
-
-    _info("Instantiating DeltaActor...")
-    delta_actor = DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)
-
-    _info("Instantiating AggressiveOrderTrackerActor...")
-    aggressive_actor = AggressiveOrderTrackerActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    )
-
-    _info("Instantiating AbsorptionActor...")
-    absorption_actor = AbsorptionActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating ImbalanceActor...")
-    imbalance_actor = ImbalanceActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating TrappedActor...")
-    trapped_actor = TrappedActor(registry=registry, data_dir=data_dir)
-
-    _info("Instantiating SweepActor...")
-    sweep_actor = SweepActor(registry=registry, data_dir=data_dir)
-
-    # FootprintActor must be instantiated (and therefore registered) BEFORE
-    # LevelRejectionActor. Nautilus dispatches on_bar in add_actor order, and
-    # LevelRejectionActor.on_bar cross-reads footprint_vpoc/vah/val_{1h,4h}
-    # that FootprintActor publishes in its own on_bar. Order matches backtest.
-    _info("Instantiating FootprintActor...")
-    footprint_actor = FootprintActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=now_ms,
-    )
-
-    _info("Instantiating LevelRejectionActor...")
-    level_rej_actor = LevelRejectionActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    )
-
-    _info("Instantiating OISignalsActor...")
-    oi_signals_actor = OISignalsActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    )
-
-    _info("Instantiating TechnicalIndicatorsActor...")
-    technical_actor = TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)
-
-    # ── Strategy ──────────────────────────────────────────────────────────────
-    _info("Instantiating YAMLSignalStrategy (live_mode=%s, execution_mode=%s)...", live_mode, execution_mode)
-    strat_config = YAMLSignalStrategyConfig(
-        strategies_dir=strategies_dir,
+    return build_raw_actors_and_strategy(
         registry=registry,
-        backtest_mode="precise",           # controls active modules in RegistryBridge
+        data_dir=data_dir,
+        instrument_id=instrument_id,
+        replay_start_ms=now_ms,       # live: current wall-clock ms maps to replay_start_ms
+        strategies_dir=strategies_dir,
         backtest_config=sim_config,
-        live_mode=live_mode,                    # INFO logs, _backtest_mode=False on sub-components
-        strategy_name=getattr(sim_config, "strategy_name", None),
-        execution_mode=execution_mode,  # native Sandbox fills; _sim=None (SDD-3) or compat
+        live_mode=live_mode,          # always True for paper/live; controls OITracker warmup
+        verbose=verbose,
+        actor_plan=None,              # live always builds all 19 actors; no dep-plan pruning
+        execution_mode=execution_mode,  # from live_config.execution_mode (CLI or default)
     )
-    strategy_inst = YAMLSignalStrategy(strat_config)
-
-    # Actor list order matters: indicator actors FIRST, strategy registered last
-    # via node.trader.add_strategy() (not in this list).
-    actors_list = [
-        vwap_actor,
-        ohlcv_actor,
-        bar_stats_actor,
-        gen_accum_actor,
-        oi_tracker_actor,
-        vol_profile_actor,
-        vwap_mp_actor,
-        price_levels_actor,
-        cvd_actor,
-        delta_actor,
-        aggressive_actor,
-        absorption_actor,
-        imbalance_actor,
-        trapped_actor,
-        sweep_actor,
-        footprint_actor,
-        level_rej_actor,
-        oi_signals_actor,
-        technical_actor,
-    ]
-
-    log.info("Built %d actors + strategy", len(actors_list))
-    return actors_list, strategy_inst
 
 
 if __name__ == "__main__":

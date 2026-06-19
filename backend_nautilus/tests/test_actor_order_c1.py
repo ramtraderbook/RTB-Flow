@@ -94,14 +94,43 @@ def test_footprint_before_level_rej_actor_factories() -> None:
                   "actor_factories (build_raw_actors_and_strategy)")
 
 
-# -- T1.12 -- run_live_nautilus.py: actors_list -------------------------------
+# -- T1.12 -- run_live_nautilus.py: delegation to canonical builder -----------
+# After PR2, actors_list literal is removed. _build_actors_and_strategy is a
+# thin wrapper delegating to build_raw_actors_and_strategy(live_mode=True,
+# actor_plan=None). FootprintActor→LevelRejectionActor ordering is transitively
+# enforced by T1.11 (actor_factories in the canonical builder).
+
+def _extract_live_builder_body(source: str) -> str:
+    """Extract _build_actors_and_strategy function body from run_live_nautilus.py."""
+    func_match = re.search(r"(?m)^def _build_actors_and_strategy\b", source)
+    assert func_match is not None, "_build_actors_and_strategy not found in run_live_nautilus.py"
+    func_start = func_match.start()
+    next_toplevel = re.search(r"(?m)^(?:def |if )\w", source[func_start + 1:])
+    if next_toplevel is None:
+        return source[func_start:]
+    return source[func_start : func_start + 1 + next_toplevel.start()]
+
 
 def test_footprint_before_level_rej_live_actors_list() -> None:
-    """actors_list in run_live_nautilus.py: footprint_actor must precede level_rej_actor."""
+    """Live _build_actors_and_strategy delegates to canonical builder (PR2+).
+
+    After PR2, the actors_list literal is removed; _build_actors_and_strategy is a
+    thin wrapper calling build_raw_actors_and_strategy(live_mode=True, actor_plan=None).
+    The FootprintActor→LevelRejectionActor constraint is transitively enforced by T1.11
+    (actor_factories in the canonical builder, which is itself gated by that test).
+    """
     source = RUN_LIVE.read_text(encoding="utf-8")
-    body = _extract_list_body(source, "actors_list")
-    _assert_order(body, "footprint_actor", "level_rej_actor",
-                  "actors_list (run_live_nautilus.py)")
+    body = _extract_live_builder_body(source)
+    assert "build_raw_actors_and_strategy" in body, (
+        "T1.12: _build_actors_and_strategy must delegate to build_raw_actors_and_strategy"
+    )
+    assert "live_mode=True" in body, (
+        "T1.12: delegation must pass live_mode=True "
+        "(transitively enforces FootprintActor→LevelRejectionActor ordering)"
+    )
+    assert "actor_plan=None" in body, (
+        "T1.12: delegation must pass actor_plan=None (live builds all 19 actors)"
+    )
 
 
 # -- S1 -- full-sequence canonical-order enforcement -------------------------
@@ -132,64 +161,61 @@ def test_actor_factories_subsequence_matches_full_actor_order() -> None:
     )
 
 
-# -- S2 -- full-sequence canonical-order enforcement for live actors_list -----
-# Closes the coverage gap: S1 gates actor_factories (Site 2, backtest+cache);
-# S2 gates actors_list (Site 3, live/paper). Live path always builds all 19
-# actors (no dep-plan pruning), so we assert EXACT equality with FULL_ACTOR_ORDER
-# rather than the S1-style subsequence check.
-#
-# FALSE-GREEN TRAP: actors_list holds instance-variable names (e.g. vwap_actor),
-# NOT class-name string literals. re.findall('"(\w+Actor)"', body) returns [] on
-# this body -- a vacuously-passing test that never catches drift. S2 resolves
-# var->class via instantiation lines before comparing to FULL_ACTOR_ORDER.
+# -- S2 -- full-sequence canonical-order enforcement for live builder ----------
+# After PR2, actors_list literal is removed (ADR-7). S2 now verifies that
+# _build_actors_and_strategy is a thin wrapper calling build_raw_actors_and_strategy
+# with live_mode=True and actor_plan=None. The FULL_ACTOR_ORDER constraint is
+# transitively maintained: S1 gates actor_factories in the canonical builder;
+# S2 gates that the live path delegates to that same canonical builder.
 
 def test_actors_list_subsequence_matches_full_actor_order() -> None:
-    """actors_list (Site 3 live) class-name order must exactly match FULL_ACTOR_ORDER.
+    """Live builder delegates to canonical builder — FULL_ACTOR_ORDER transitively enforced.
 
-    Uses exact equality (not subsequence) because the live path always builds
-    all 19 actors -- a subsequence check would silently pass on omissions.
+    After PR2, _build_actors_and_strategy delegates to build_raw_actors_and_strategy
+    with live_mode=True, actor_plan=None. The canonical builder's full 19-actor order
+    is already enforced by S1 (actor_factories). This test verifies the delegation
+    contract: correct function, correct live_mode flag, correct actor_plan sentinel.
+
+    If either S1 or S2 is red, the live path cannot guarantee FULL_ACTOR_ORDER parity.
     """
-    from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
-
     source = RUN_LIVE.read_text(encoding="utf-8")
+    body = _extract_live_builder_body(source)
 
-    # Step 1: extract ordered instance-variable names from the actors_list literal.
-    body = _extract_list_body(source, "actors_list")
-    ordered_vars = [
-        v.strip()
-        for v in body.split(",")
-        if v.strip() and re.match(r"^\w+$", v.strip())
-    ]
-
-    # Step 2: build var->class map from instantiation lines in the same source.
-    # Matches lines like:  vwap_actor = VWAPActor(
-    pairs = re.findall(r"(?m)^\s*(\w+)\s*=\s*(\w+Actor)\s*\(", source)
-    var_to_class: dict[str, str] = {var: cls for var, cls in pairs}
-
-    # Every var in actors_list must resolve to a known Actor class.
-    unresolved = [v for v in ordered_vars if v not in var_to_class]
-    assert not unresolved, (
-        f"actors_list contains vars with no matching instantiation line: {unresolved}\n"
-        f"Known var->class map: {var_to_class}"
+    assert "build_raw_actors_and_strategy" in body, (
+        "S2: live _build_actors_and_strategy must delegate to build_raw_actors_and_strategy. "
+        "If the actors_list literal was restored, revert to the PR1-era S2 implementation."
+    )
+    assert "live_mode=True" in body, (
+        "S2: delegation must pass live_mode=True "
+        "(OITrackerActor warmup + strategy live context; required for FULL_ACTOR_ORDER parity)"
+    )
+    assert "actor_plan=None" in body, (
+        "S2: delegation must pass actor_plan=None "
+        "(live always builds all 19 actors; dep-plan pruning would cause live/backtest drift)"
     )
 
-    # Step 3: resolve to class names and assert exact equality with FULL_ACTOR_ORDER.
-    live_class_order = [var_to_class[v] for v in ordered_vars]
-    expected = list(FULL_ACTOR_ORDER)
 
-    if live_class_order != expected:
-        if len(live_class_order) != len(expected):
-            diag = f"length mismatch: live={len(live_class_order)} vs expected={len(expected)}"
-        else:
-            first_diff = next(
-                (i for i, (a, b) in enumerate(zip(live_class_order, expected)) if a != b),
-                None,
-            )
-            diag = f"first divergence at index {first_diff}" if first_diff is not None else "count differs"
-        raise AssertionError(
-            "actors_list (Site 3 live) diverges from FULL_ACTOR_ORDER -- "
-            "live/backtest drift detected.\n"
-            f"live:     {live_class_order}\n"
-            f"expected: {expected}\n"
-            f"diagnostic: {diag}"
-        )
+# -- S3 -- execution_mode default in live builder is nautilus_trade_fill ------
+# Closes the silent-regression risk (ADR-4): live sim_config (BacktestConfig)
+# does NOT carry the CLI --execution-mode override; only live_config.execution_mode
+# does. The explicit default in _build_actors_and_strategy's signature is the
+# declared safe fallback for the live/paper fill path.
+
+def test_live_builder_default_execution_mode_is_nautilus_trade_fill() -> None:
+    """_build_actors_and_strategy must default execution_mode to 'nautilus_trade_fill'.
+
+    This is the single declared safe default for the live/paper fill path.
+    live_config.execution_mode defaults to the same value, but this test ensures
+    the wrapper's own signature is also correct so callers without an explicit
+    execution_mode cannot silently fall back to the compat/legacy fill path.
+    """
+    source = RUN_LIVE.read_text(encoding="utf-8")
+    func_match = re.search(r"(?m)^def _build_actors_and_strategy\b", source)
+    assert func_match is not None, "_build_actors_and_strategy not found in run_live_nautilus.py"
+    # Extract the function signature up to the closing ') -> tuple:'.
+    sig_end = source.index(") -> tuple:", func_match.start())
+    signature = source[func_match.start() : sig_end + len(") -> tuple:")]
+    assert 'execution_mode: str = "nautilus_trade_fill"' in signature, (
+        "S3: live builder signature must default execution_mode to 'nautilus_trade_fill'.\n"
+        f"Actual signature:\n{signature}"
+    )
