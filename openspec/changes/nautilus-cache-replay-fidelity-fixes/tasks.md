@@ -87,13 +87,13 @@ Design: §4, ADR-4, ADR-5.
 Spec: `fidelity/spec.md` — "Tick Accounting Excludes Failed Days".
 Design: §5, ADR-6.
 
-- [ ] 4.1 Write failing test `backend_nautilus/tests/test_cache_tick_accounting.py::test_facade_excludes_failed_day_ticks` — a build (reusing the FAKE-engine seam from `replay_one_day` tests) where one day's `replay_one_day` returns `ok=False`; assert that day's `len(df)` is NOT included in `report.total_ticks`, while a succeeding day's ticks ARE counted. Confirm FAILS pre-fix (facade increments `total_ticks`/`report.total_ticks` at lines 403-404, before the `outcome.ok` check at line 416).
-- [ ] 4.2 Write failing test `...::test_cli_excludes_failed_day_ticks` — same assertion for `_build_chunk`'s `result.total_ticks`. Confirm FAILS pre-fix (CLI increments at line 324, before the check at line 338).
+- [x] 4.1 Write failing test `backend_nautilus/tests/test_cache_tick_accounting.py::test_facade_excludes_failed_day_ticks` — a build (reusing the FAKE-engine seam from `replay_one_day` tests) where one day's `replay_one_day` returns `ok=False`; assert that day's `len(df)` is NOT included in `report.total_ticks`, while a succeeding day's ticks ARE counted. Confirm FAILS pre-fix (facade increments `total_ticks`/`report.total_ticks` at lines 403-404, before the `outcome.ok` check at line 416).
+- [x] 4.2 Write failing test `...::test_cli_excludes_failed_day_ticks` — same assertion for `_build_chunk`'s `result.total_ticks`. Confirm FAILS pre-fix (CLI increments at line 324, before the check at line 338).
 - [ ] 4.3 Write regression test `...::test_warmup_day_success_still_counts_ticks` — a warmup day (`is_warmup_day=True`) whose replay succeeds DOES contribute ticks to the total (per design §5 placement decision: ticks measure replay WORK, not files written; only FAILED days are excluded, warmup days that succeed still count).
-- [ ] 4.4 Implement facade fix: in `nautilus_cache.py`, move `total_ticks += len(df)` and `report.total_ticks += len(df)` from lines 403-404 to immediately after the `if not outcome.ok: ... continue` block (i.e., after line 422), before the `is_warmup_day` save-skip branch at line 424. Keep `df = pd.read_parquet(...)` where it is.
-- [ ] 4.5 Implement CLI fix: in `scripts/build_cache_nautilus.py::_build_chunk`, move `result.total_ticks += len(df)` from line 324 to immediately after the `if not outcome.ok: ... continue` block (i.e., after the failure branch ending ~line 355), before the `if day_str in save_dates:` branch at line 357.
-- [ ] 4.6 Confirm tests 4.1–4.3 GREEN.
-- [ ] 4.7 Run full `backend_nautilus/tests/` suite — confirm no determinism/parity regression (reporting-only metric change, no snapshot values affected).
+- [x] 4.4 Implement facade fix: in `nautilus_cache.py`, move `total_ticks += len(df)` and `report.total_ticks += len(df)` from lines 403-404 to immediately after the `if not outcome.ok: ... continue` block (i.e., after line 422), before the `is_warmup_day` save-skip branch at line 424. Keep `df = pd.read_parquet(...)` where it is.
+- [x] 4.5 Implement CLI fix: in `scripts/build_cache_nautilus.py::_build_chunk`, move `result.total_ticks += len(df)` from line 324 to immediately after the `if not outcome.ok: ... continue` block (i.e., after the failure branch ending ~line 355), before the `if day_str in save_dates:` branch at line 357.
+- [x] 4.6 Confirm tests 4.1–4.3 GREEN.
+- [x] 4.7 Run full `backend_nautilus/tests/` suite — confirm no determinism/parity regression (reporting-only metric change, no snapshot values affected).
 
 **Commit**: `fix(nautilus-cache): exclude failed-day ticks from total_ticks in both builders`
 

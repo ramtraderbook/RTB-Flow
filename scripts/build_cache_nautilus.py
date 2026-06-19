@@ -329,7 +329,6 @@ def _build_chunk(
 
         df = pd.read_parquet(str(agg_path))
         df = df.sort_values("timestamp").reset_index(drop=True)
-        result.total_ticks += len(df)
 
         # PR3 (design D5/D6): shared replay_one_day() — clear_data() now runs
         # in `finally` on BOTH builders, fixing the CLI's old divergence
@@ -361,6 +360,10 @@ def _build_chunk(
                 import traceback
                 traceback.print_exc()
             continue
+
+        # WU4 (F4): count ticks only AFTER the replay succeeded — a failed day
+        # must not inflate total_ticks (reporting honesty; mirrors the facade).
+        result.total_ticks += len(df)
 
         if day_str in save_dates:
             snapshots_list = [

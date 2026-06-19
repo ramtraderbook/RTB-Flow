@@ -400,8 +400,6 @@ def build_nautilus_cache(
                 continue
 
             df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
-            total_ticks += len(df)
-            report.total_ticks += len(df)
             # PR3 (design D5/D6): shared replay_one_day() — clear_data() runs
             # in `finally` on BOTH builders (the facade already did this
             # correctly; the CLI's old try-based placement is now fixed too).
@@ -420,6 +418,11 @@ def build_nautilus_cache(
                     report.days_failed += 1
                     report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
                 continue
+
+            # WU4 (F4): count ticks only AFTER the replay succeeded — a failed
+            # day must not inflate total_ticks (reporting honesty).
+            total_ticks += len(df)
+            report.total_ticks += len(df)
 
             if is_warmup_day:
                 continue
