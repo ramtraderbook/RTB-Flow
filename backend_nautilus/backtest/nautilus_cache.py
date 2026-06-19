@@ -446,7 +446,7 @@ def build_nautilus_cache(
                     "builder": "backend_nautilus.backtest.nautilus_cache.build_nautilus_cache",
                     "mode": "precise",
                     "snapshot_boundary": "5m_bar_close",
-                    "warmup_days": warmup_days,
+                    "warmup_days": chunk_warmup_counts[chunk_idx],
                     "chunk_days": chunk_days,
                     "actor_plan": context.actor_plan,
                     "cache_dir": str(cache_path),

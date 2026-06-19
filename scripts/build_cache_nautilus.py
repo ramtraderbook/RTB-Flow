@@ -200,6 +200,14 @@ def _build_chunk(
         if first_save_ms == 0 or d_ms >= first_save_ms:
             save_dates.add(d)
 
+    # F1 fix: the TRUE per-chunk injected warmup count (leading days in
+    # chunk_days that are NOT part of the requested save_dates range) — NOT
+    # the raw configured args.warmup_days parameter. Chunk 0 is always cold
+    # (save_dates == all chunk_days), so this is contractually 0 for it.
+    # Derived locally from data already present — no signature change across
+    # the multiprocessing.Pool pickling boundary.
+    chunk_warmup_count = len(chunk_days) - len(save_dates)
+
     plan = full_actor_plan()
     cache_context = resolve_nautilus_cache_context(
         symbol=args.symbol,
@@ -374,7 +382,7 @@ def _build_chunk(
                     "builder": "scripts/build_cache_nautilus.py",
                     "mode": "precise",
                     "snapshot_boundary": "5m_bar_close",
-                    "warmup_days": args.warmup_days,
+                    "warmup_days": chunk_warmup_count,
                     "chunk_days": args.chunk_days,
                     "actor_plan": cache_context.actor_plan,
                     "cache_dir": str(args.cache_dir),
