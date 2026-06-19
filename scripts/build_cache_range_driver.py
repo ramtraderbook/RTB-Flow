@@ -68,7 +68,8 @@ from backend_nautilus.backtest.cache import (  # noqa: E402
 _log = logging.getLogger(__name__)
 
 # Status JSON schema version — bump when schema changes.
-_STATUS_SCHEMA_VERSION = 1
+# v2: adds honesty_counters (R3 aggregation from per-chunk cache_build_report.json).
+_STATUS_SCHEMA_VERSION = 2
 # Done-marker schema version.
 _MARKER_SCHEMA_VERSION = 1
 
@@ -224,6 +225,61 @@ def _write_status(cache_dir: Path, status: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+# ── per-chunk report aggregation (R3) ────────────────────────────────────────
+
+
+def _read_chunk_report(cache_dir: Path) -> dict[str, Any] | None:
+    """Read cache_build_report.json written by the CLI child for the last range.
+
+    Returns the parsed dict on success, or None if the file is absent or cannot
+    be parsed (corrupt / truncated).  Never raises — graceful degradation only.
+    """
+    report_path = cache_dir / "cache_build_report.json"
+    try:
+        if not report_path.exists():
+            return None
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) -> None:
+    """Fold one chunk's honesty report into the running aggregate in *status*.
+
+    Mutates ``status["honesty_counters"]`` in place.  If *report* is None (file
+    was absent or corrupt), increments ``reports_missing`` only — never raises.
+    """
+    h: dict[str, Any] = status.setdefault(
+        "honesty_counters",
+        {
+            "days_attempted": 0,
+            "days_cached": 0,
+            "days_skipped_missing_parquet": 0,
+            "days_failed": 0,
+            "total_ticks": 0,
+            "errors": [],
+            "reports_missing": 0,
+        },
+    )
+    if report is None:
+        h["reports_missing"] = h.get("reports_missing", 0) + 1
+        _log.warning(
+            "cache_build_report.json absent or unreadable for last range — "
+            "honesty counters will be incomplete for this chunk."
+        )
+        return
+
+    c = report.get("counters", {})
+    h["days_attempted"] = h.get("days_attempted", 0) + c.get("days_attempted", 0)
+    h["days_cached"] = h.get("days_cached", 0) + c.get("days_cached", 0)
+    h["days_skipped_missing_parquet"] = (
+        h.get("days_skipped_missing_parquet", 0) + c.get("days_skipped_missing_parquet", 0)
+    )
+    h["days_failed"] = h.get("days_failed", 0) + c.get("days_failed", 0)
+    h["total_ticks"] = h.get("total_ticks", 0) + c.get("total_ticks", 0)
+    h.setdefault("errors", []).extend(report.get("errors", []))
 
 
 # ── child build ───────────────────────────────────────────────────────────────
@@ -382,6 +438,16 @@ def run_driver(
         "days_cached": 0,
         "current_range": None,
         "last_error": None,
+        # R3: running aggregate of per-chunk cache_build_report.json honesty counters.
+        "honesty_counters": {
+            "days_attempted": 0,
+            "days_cached": 0,
+            "days_skipped_missing_parquet": 0,
+            "days_failed": 0,
+            "total_ticks": 0,
+            "errors": [],
+            "reports_missing": 0,
+        },
     }
     _write_status(cache_dir, status)
 
@@ -416,6 +482,12 @@ def run_driver(
         _write_status(cache_dir, status)
 
         returncode = _run_child_build(range_from, range_to, args)
+
+        # R3: read and fold per-chunk honesty report regardless of exit code.
+        # If the file is absent or corrupt, _fold_chunk_report increments
+        # reports_missing and logs a warning — it never raises.
+        _fold_chunk_report(status, _read_chunk_report(cache_dir))
+
         if returncode != 0:
             err = f"Child build failed for {range_label} (exit code {returncode})"
             _log.error(err)
