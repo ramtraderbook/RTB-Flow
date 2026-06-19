@@ -90,7 +90,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
+from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, replay_one_day
 
 # Thin re-exports (PR1 — design D1/CORE extraction). Kept as module-level
 # names because test_chunk_warmup_boundary.py imports these names directly
@@ -321,18 +321,20 @@ def _build_chunk(
         df = df.sort_values("timestamp").reset_index(drop=True)
         result.total_ticks += len(df)
 
-        try:
-            ticks = trade_ticks_from_df(df, instrument)
-            bars = bars_from_df(df, instrument)
-            engine.add_data(ticks, sort=False)
-            engine.add_data(bars, sort=False)
-            engine.sort_data()
-            snapper.clear()
-            engine.run(streaming=True)
-            engine.clear_data()
-
-        except Exception as exc:
-            err_msg = f"[{day_str}] Replay failed: {exc}"
+        # PR3 (design D5/D6): shared replay_one_day() — clear_data() now runs
+        # in `finally` on BOTH builders, fixing the CLI's old divergence
+        # (clear_data was inside try, skipped on a mid-chunk run() exception,
+        # leaking stale engine state into the next day's replay).
+        outcome = replay_one_day(
+            engine=engine,
+            snapper=snapper,
+            instrument=instrument,
+            df=df,
+            trade_ticks_from_df=trade_ticks_from_df,
+            bars_from_df=bars_from_df,
+        )
+        if not outcome.ok:
+            err_msg = f"[{day_str}] Replay failed: {outcome.error}"
             # R4: same warmup-day exclusion as the missing-parquet branch above
             # — a replay exception on an injected warmup day must not inflate
             # days_failed when every requested (save_dates) day succeeds.

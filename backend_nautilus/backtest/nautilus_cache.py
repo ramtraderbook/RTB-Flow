@@ -22,7 +22,7 @@ from backend_nautilus.backtest.cache import (
     _engine_order_hash,
     resolve_nautilus_cache_context,
 )
-from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
+from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, replay_one_day
 
 _log = logging.getLogger(__name__)
 
@@ -408,22 +408,24 @@ def build_nautilus_cache(
             df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
             total_ticks += len(df)
             report.total_ticks += len(df)
-            try:
-                ticks = trade_ticks_from_df(df, instrument)
-                bars = bars_from_df(df, instrument)
-                engine.add_data(ticks, sort=False)
-                engine.add_data(bars, sort=False)
-                engine.sort_data()
-                snapper.clear()
-                engine.run(streaming=True)
-            except Exception as exc:
+            # PR3 (design D5/D6): shared replay_one_day() — clear_data() runs
+            # in `finally` on BOTH builders (the facade already did this
+            # correctly; the CLI's old try-based placement is now fixed too).
+            outcome = replay_one_day(
+                engine=engine,
+                snapper=snapper,
+                instrument=instrument,
+                df=df,
+                trade_ticks_from_df=trade_ticks_from_df,
+                bars_from_df=bars_from_df,
+            )
+            if not outcome.ok:
+                exc = outcome.error
                 _log.error("Cache build failed for %s: %s", day_str, exc, exc_info=verbose)
                 if not is_warmup_day:
                     report.days_failed += 1
                     report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
                 continue
-            finally:
-                engine.clear_data()
 
             if is_warmup_day:
                 continue
