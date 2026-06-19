@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.backtest.cache import CacheKey, CacheReader, CacheStorage, DayCache, RegistrySnapshot
+from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache, RegistrySnapshot
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_strategy, run_replay_loop
 from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
@@ -75,87 +75,6 @@ def test_cache_load_rejects_stale_code_hash_and_warns(tmp_path, caplog):
 
     assert loaded is None
     assert "stale cache" in caplog.text.lower()
-
-
-class _RegistryStub:
-    def __init__(self):
-        self._values: dict[str, float] = {}
-
-    def set(self, key: str, value):
-        self._values[key] = value
-
-    def get(self, key: str):
-        return self._values.get(key)
-
-
-class _StrategyStub:
-    def __init__(self, registry: _RegistryStub):
-        self.registry = registry
-        self.signals: list[dict[str, float]] = []
-        self._sim = None
-
-    def _evaluate(self, ts_s: float):
-        self.signals.append(
-            {
-                "ts_s": ts_s,
-                "close": float(self.registry.get("ohlcv_close")),
-                "vwap_5m": float(self.registry.get("vwap_5m")),
-                "delta_5m": float(self.registry.get("delta_5m")),
-            }
-        )
-
-
-def _fresh_replay_eval(snapshots: list[RegistrySnapshot]) -> list[dict[str, float]]:
-    reg = _RegistryStub()
-    strat = _StrategyStub(reg)
-    for snap in snapshots:
-        for key, value in snap.values.items():
-            reg.set(key, value)
-        strat._evaluate(snap.timestamp_ms / 1000.0)
-    return strat.signals
-
-
-def test_cache_reader_matches_fresh_snapshot_replay_at_1e10(tmp_path):
-    storage = CacheStorage(tmp_path)
-    key = CacheKey(
-        date="2026-03-10",
-        symbol="BTCUSDT",
-        code_hash="abcd1234",
-        actor_plan_hash="plan001",
-        execution_mode="compat_fixed_slippage",
-    )
-    snapshots = [
-        RegistrySnapshot(
-            timestamp_ms=1710028800000,
-            values={"ohlcv_close": 71234.12345678901, "vwap_5m": 71230.00000000001, "delta_5m": -1.00000000001},
-            metadata={"source": "bar"},
-        ),
-        RegistrySnapshot(
-            timestamp_ms=1710029100000,
-            values={"ohlcv_close": 71235.12345678901, "vwap_5m": 71231.00000000001, "delta_5m": 2.00000000001},
-            metadata={"source": "bar"},
-        ),
-    ]
-    storage.save(DayCache(key=key, snapshots=snapshots, total_ticks=20))
-
-    loaded_day = storage.load(key)
-    assert loaded_day is not None
-
-    cache_registry = _RegistryStub()
-    cache_strategy = _StrategyStub(cache_registry)
-    reader = CacheReader(storage)
-    produced = reader.feed_to_registry(loaded_day, cache_registry, cache_strategy)
-    assert produced == 2
-
-    fresh_signals = _fresh_replay_eval(snapshots)
-    cached_signals = cache_strategy.signals
-
-    assert len(cached_signals) == len(fresh_signals) == 2
-    for got, exp in zip(cached_signals, fresh_signals):
-        assert abs(got["ts_s"] - exp["ts_s"]) <= 1e-10
-        assert abs(got["close"] - exp["close"]) <= 1e-10
-        assert abs(got["vwap_5m"] - exp["vwap_5m"]) <= 1e-10
-        assert abs(got["delta_5m"] - exp["delta_5m"]) <= 1e-10
 
 
 def _run_fresh_replay(strategy_name: str, days: list[str]):

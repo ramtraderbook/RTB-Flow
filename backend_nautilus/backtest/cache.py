@@ -704,51 +704,6 @@ class CacheStorage:
         return sorted(valid), sorted(stale), sorted(corrupt)
 
 
-class CacheReader:
-    """Replays cached indicator snapshots for strategy evaluation."""
-
-    def __init__(self, storage: CacheStorage):
-        self.storage = storage
-
-    def load_range(self, keys: list[CacheKey]) -> list[DayCache]:
-        """Load multiple day caches in order, skipping missing cache for legacy callers."""
-        days: list[DayCache] = []
-        for key in keys:
-            day = self.storage.load(key)
-            if day is None:
-                _log.warning("Cache miss for %s, skipping", key.date)
-                continue
-            days.append(day)
-        return days
-
-    def feed_to_registry(self, day: DayCache, registry: Any, strategy: Any) -> int:
-        """Replay one day's snapshots into the registry and evaluate strategy."""
-        signals_before = len(strategy.signals)
-
-        for snap in day.snapshots:
-            for key, value in snap.values.items():
-                if value is not None:
-                    registry.set(key, value)
-
-            ts_s = snap.timestamp_ms / 1000.0
-            try:
-                strategy._evaluate(ts_s)
-            except Exception:
-                _log.warning(
-                    "Strategy evaluation failed at ts_s=%.3f during cache replay",
-                    ts_s,
-                    exc_info=True,
-                )
-
-        if hasattr(strategy, "_sim") and strategy._sim is not None:
-            try:
-                strategy.on_stop()
-            except Exception:
-                pass
-
-        return len(strategy.signals) - signals_before
-
-
 def dates_missing_in_cache(
     *,
     storage: CacheStorage,

@@ -37,6 +37,19 @@ class StrategyContext:
     registry: Any   # RegistryAdapter
     bridge: Any     # RegistryBridge
     strategy: Any   # YAMLSignalStrategy
+    dropped_values: int = 0
+    """Count of ``registry.set()`` calls that raised inside ``_feed_snapshot``.
+
+    Previously these failures were swallowed with a bare ``except Exception: pass``
+    — an indicator value silently never reached the registry, with zero visibility.
+    This counter makes the failure rate observable without changing which values
+    reach the registry (F5: observability only, no behavior change)."""
+    eval_errors: int = 0
+    """Count of ``strategy._evaluate()`` calls that raised inside ``_feed_snapshot``.
+
+    Previously logged at DEBUG only (invisible without --verbose). This counter
+    feeds a single WARNING summary at finalize so a high error rate is visible
+    by default (F5: observability only, no behavior change)."""
 
 
 class _TProxy:
@@ -262,7 +275,7 @@ def _feed_snapshot(
                 )
                 registry.set(key, safe_value)
             except Exception:
-                pass
+                ctx.dropped_values += 1
 
     seg_close = values.get(
         "ohlcv_close",
@@ -303,6 +316,7 @@ def _feed_snapshot(
     try:
         strategy._evaluate(ts_ms)
     except Exception as ex:
+        ctx.eval_errors += 1
         _log.debug("Cache eval error snapshot: %s", ex)
 
 
@@ -318,6 +332,15 @@ def _finalize_strategy(
 ) -> tuple[list[dict], dict, Any]:
     """Collect trades and compute metrics for a finished strategy context."""
     from backend_nautilus.backtest.metrics import BacktestMetrics
+
+    if ctx.dropped_values > 0 or ctx.eval_errors > 0:
+        _log.warning(
+            "Cache eval observability summary for %s: dropped_values=%d eval_errors=%d "
+            "(previously silent — see _feed_snapshot in nautilus_cache_evaluator.py)",
+            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            ctx.dropped_values,
+            ctx.eval_errors,
+        )
 
     try:
         ctx.strategy.on_stop()
