@@ -800,6 +800,7 @@ def build_raw_actors_and_strategy(
     live_mode: bool = False,
     verbose: bool = False,
     actor_plan: Any = None,
+    execution_mode: str | None = None,
 ) -> tuple[list[Any], Any]:
     """Instantiate Actor/Strategy objects for a real Nautilus kernel.
 
@@ -857,7 +858,10 @@ def build_raw_actors_and_strategy(
         ("OHLCVActor", OHLCVActor(registry=registry, data_dir=data_dir)),
         ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir)),
-        ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms)),
+        # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
+        # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
+        # to avoid seeding OI data beyond the replay window. ONE intentional difference.
+        ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
         ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
@@ -876,6 +880,16 @@ def build_raw_actors_and_strategy(
 
     actors = [factory for name, factory in actor_factories if _include(name)]
 
+    # Resolve execution_mode: explicit param wins (live wrapper passes
+    # live_config.execution_mode, e.g. from CLI --execution-mode override).
+    # Backtest callers pass None → fall through to backtest_config attribute.
+    # Silent-regression guard: live sim_config does NOT carry the CLI override,
+    # only live_config.execution_mode does — so the explicit param is required.
+    exec_mode = (
+        execution_mode
+        if execution_mode is not None
+        else getattr(backtest_config, "execution_mode", "compat_fixed_slippage")
+    )
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
@@ -883,7 +897,7 @@ def build_raw_actors_and_strategy(
         backtest_config=backtest_config,
         live_mode=live_mode,
         strategy_name=getattr(backtest_config, "strategy_name", None),
-        execution_mode=getattr(backtest_config, "execution_mode", "compat_fixed_slippage"),
+        execution_mode=exec_mode,
     )
     strategy = YAMLSignalStrategy(strat_config)
 
