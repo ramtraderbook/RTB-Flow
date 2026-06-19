@@ -248,17 +248,7 @@ def _build_chunk(
     storage = CacheStorage(Path(args.cache_dir))
 
     if not args.force and save_dates:
-        cached_keys = [
-            CacheKey(
-                date=d,
-                symbol=cache_context.symbol,
-                code_hash=cache_context.code_hash,
-                actor_plan_hash=cache_context.actor_plan_hash,
-                execution_mode=cache_context.execution_mode,
-                engine_order_hash=cache_context.engine_order_hash,
-            )
-            for d in save_dates
-        ]
+        cached_keys = [CacheKey.from_context(cache_context, date=d) for d in save_dates]
         # R3: a save-day only counts as "already cached" when its canonical
         # file exists AND is readable. A corrupt-but-present artifact (e.g. a
         # truncated write) must fall through to a full rebuild instead of being
@@ -407,14 +397,7 @@ def _build_chunk(
                 for snap in snapper.snapshots
             ]
 
-            key = CacheKey(
-                date=day_str,
-                symbol=cache_context.symbol,
-                code_hash=cache_context.code_hash,
-                actor_plan_hash=cache_context.actor_plan_hash,
-                execution_mode=cache_context.execution_mode,
-                engine_order_hash=cache_context.engine_order_hash,
-            )
+            key = CacheKey.from_context(cache_context, date=day_str)
 
             day_cache = DayCache(
                 key=key,

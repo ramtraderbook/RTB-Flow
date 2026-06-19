@@ -1,0 +1,92 @@
+"""Tests for ``CacheKey.from_context`` factory (PR4, 2026-06-19).
+
+Verifies that the new factory:
+  T4.1 produces a CacheKey whose ``file_name()`` is byte-identical to the
+       current inline construction with an EXPLICIT ``engine_order_hash``
+       (the CLI's current style, ``scripts/build_cache_nautilus.py``).
+  T4.2 produces a CacheKey whose ``file_name()`` is byte-identical to the
+       current inline construction that OMITS ``engine_order_hash`` and
+       relies on the dataclass ``default_factory`` (the facade's current
+       style, ``backend_nautilus/backtest/nautilus_cache.py``), as long as
+       the context's ``engine_order_hash`` matches the current canonical
+       hash returned by ``_engine_order_hash()``.
+  T4.3 always uses the EXPLICIT context value for ``engine_order_hash`` —
+       it must never re-derive a default, even if the context carries a
+       hash that differs from the current canonical ``_engine_order_hash()``
+       (this is what makes the factory safe to call before/after an actor
+       reorder without silently picking the wrong segment).
+
+Design rationale (PR4, D2): unifies key construction so the facade and CLI
+builders cannot drift in how they build a ``CacheKey`` from a resolved
+``CacheContext``. Strictly additive — the existing ``engine_order_hash``
+``default_factory`` field stays untouched for any pre-C3 call site that
+still constructs ``CacheKey`` directly without going through this factory.
+"""
+from __future__ import annotations
+
+from backend_nautilus.backtest.cache import CacheContext, CacheKey, _engine_order_hash
+
+_DATE = "2026-03-10"
+
+
+def _context(engine_order_hash: str) -> CacheContext:
+    return CacheContext(
+        symbol="BTCUSDT",
+        code_hash="code_abc",
+        actor_plan_hash="plan_xyz",
+        execution_mode="compat_fixed_slippage",
+        engine_order_hash=engine_order_hash,
+    )
+
+
+# ── T4.1 — matches CLI's current explicit-hash construction ──────────────────
+
+def test_from_context_matches_explicit_engine_order_hash_construction():
+    context = _context("aaaaaaaaaaaa0001")
+
+    factory_key = CacheKey.from_context(context, date=_DATE)
+    explicit_key = CacheKey(
+        date=_DATE,
+        symbol=context.symbol,
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+
+    assert factory_key.file_name() == explicit_key.file_name()
+    assert factory_key == explicit_key
+
+
+# ── T4.2 — matches facade's current default-factory construction ────────────
+
+def test_from_context_matches_implicit_default_construction_when_canonical():
+    canonical_hash = _engine_order_hash()
+    context = _context(canonical_hash)
+
+    factory_key = CacheKey.from_context(context, date=_DATE)
+    implicit_key = CacheKey(
+        date=_DATE,
+        symbol=context.symbol,
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+        # engine_order_hash omitted on purpose: relies on default_factory,
+        # which resolves to the current canonical hash — the facade's
+        # current (pre-PR4) inline construction style.
+    )
+
+    assert factory_key.file_name() == implicit_key.file_name()
+    assert factory_key == implicit_key
+
+
+# ── T4.3 — always uses the explicit context value, never re-derives ─────────
+
+def test_from_context_uses_explicit_context_hash_not_recomputed_default():
+    stale_hash = "deadbeefdeadbeef"
+    context = _context(stale_hash)
+
+    factory_key = CacheKey.from_context(context, date=_DATE)
+
+    assert factory_key.engine_order_hash == stale_hash
+    assert factory_key.engine_order_hash != _engine_order_hash()
