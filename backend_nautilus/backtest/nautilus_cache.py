@@ -22,7 +22,7 @@ from backend_nautilus.backtest.cache import (
     _engine_order_hash,
     resolve_nautilus_cache_context,
 )
-from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, replay_one_day
+from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, finalize_engine, replay_one_day
 
 _log = logging.getLogger(__name__)
 
@@ -166,11 +166,17 @@ class CacheBuildReport:
 
     @property
     def is_complete(self) -> bool:
-        """True only when every requested day was cached with no skips/failures."""
+        """True only when every requested day was cached with no skips/failures.
+
+        WU2 (F2): also False when ``errors`` is non-empty, so an ``engine.end()``
+        shutdown failure (recorded via ``finalize_engine``'s on_error sink) is
+        reflected in build-completeness health, not silently swallowed.
+        """
         return (
             self.days_skipped_missing_parquet == 0
             and self.days_failed == 0
             and self.days_cached == self.days_attempted
+            and not self.errors
         )
 
     def __iter__(self):
@@ -379,92 +385,98 @@ def build_nautilus_cache(
         engine.add_actor(snapper)
         engine.add_strategy(strat)
 
-        for day_index, (day_str, _) in enumerate(chunk):
-            is_warmup_day = day_index < save_start
-            agg_path = data_path / symbol / "aggTrades" / f"{day_str}.parquet"
-            if not agg_path.exists():
-                # Requested-range misses were already logged by the
-                # _scan_chunk_days(log_missing=True) call above (single
-                # source of truth for the warning + counter). Warmup-day
-                # misses get their own log line here since they are outside
-                # the requested range and intentionally excluded from the
-                # report's counters.
-                if is_warmup_day:
-                    _log.warning(
-                        "Cache build: missing aggTrades parquet for warmup day %s (%s) — "
-                        "day skipped, NOT counted in report (warmup days are outside the "
-                        "requested range).",
-                        day_str,
-                        agg_path,
-                    )
-                continue
-
-            df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
-            # PR3 (design D5/D6): shared replay_one_day() — clear_data() runs
-            # in `finally` on BOTH builders (the facade already did this
-            # correctly; the CLI's old try-based placement is now fixed too).
-            outcome = replay_one_day(
-                engine=engine,
-                snapper=snapper,
-                instrument=instrument,
-                df=df,
-                trade_ticks_from_df=trade_ticks_from_df,
-                bars_from_df=bars_from_df,
-            )
-            if not outcome.ok:
-                exc = outcome.error
-                _log.error("Cache build failed for %s: %s", day_str, exc, exc_info=verbose)
-                if not is_warmup_day:
-                    report.days_failed += 1
-                    report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
-                continue
-
-            # WU4 (F4): count ticks only AFTER the replay succeeded — a failed
-            # day must not inflate total_ticks (reporting honesty).
-            total_ticks += len(df)
-            report.total_ticks += len(df)
-
-            if is_warmup_day:
-                continue
-            key = CacheKey.from_context(context, date=day_str)
-            if not force and storage.exists(key):
-                if verbose:
-                    print(f"  [{day_str}] Already cached, skipping")
-                report.days_cached += 1
-                continue
-
-            snapshots = [
-                RegistrySnapshot(
-                    timestamp_ms=int(snap["ts_event_ms"]),
-                    values=dict(snap.get("values") or {}),
-                    metadata={"boundary": "5m_bar_close", "ts_event_ns": snap.get("ts_event_ns"), "day": day_str},
-                )
-                for snap in snapper.snapshots
-            ]
-            storage.save(DayCache(
-                key=key,
-                snapshots=snapshots,
-                total_ticks=len(df),
-                metadata={
-                    "builder": "backend_nautilus.backtest.nautilus_cache.build_nautilus_cache",
-                    "mode": "precise",
-                    "snapshot_boundary": "5m_bar_close",
-                    "warmup_days": chunk_warmup_counts[chunk_idx],
-                    "chunk_days": chunk_days,
-                    "actor_plan": context.actor_plan,
-                    "cache_dir": str(cache_path),
-                    "target_strategy": strategy_name,
-                },
-            ))
-            total_cached += 1
-            report.days_cached += 1
-            if verbose:
-                print(f"  [{day_str}] Cached ({len(df):,} ticks, {len(snapshots)} bars)")
-
+        # WU2 (F2): wrap the day loop so finalize_engine ALWAYS runs (even on an
+        # early exception), and route engine.end() failures into report.errors
+        # via the shared shutdown seam — no longer swallowed silently.
         try:
-            engine.end()
-        except Exception as exc:
-            _log.warning("BacktestEngine.end() raised during cache build shutdown: %s", exc)
+            for day_index, (day_str, _) in enumerate(chunk):
+                is_warmup_day = day_index < save_start
+                agg_path = data_path / symbol / "aggTrades" / f"{day_str}.parquet"
+                if not agg_path.exists():
+                    # Requested-range misses were already logged by the
+                    # _scan_chunk_days(log_missing=True) call above (single
+                    # source of truth for the warning + counter). Warmup-day
+                    # misses get their own log line here since they are outside
+                    # the requested range and intentionally excluded from the
+                    # report's counters.
+                    if is_warmup_day:
+                        _log.warning(
+                            "Cache build: missing aggTrades parquet for warmup day %s (%s) — "
+                            "day skipped, NOT counted in report (warmup days are outside the "
+                            "requested range).",
+                            day_str,
+                            agg_path,
+                        )
+                    continue
+
+                df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
+                # PR3 (design D5/D6): shared replay_one_day() — clear_data() runs
+                # in `finally` on BOTH builders (the facade already did this
+                # correctly; the CLI's old try-based placement is now fixed too).
+                outcome = replay_one_day(
+                    engine=engine,
+                    snapper=snapper,
+                    instrument=instrument,
+                    df=df,
+                    trade_ticks_from_df=trade_ticks_from_df,
+                    bars_from_df=bars_from_df,
+                )
+                if not outcome.ok:
+                    exc = outcome.error
+                    _log.error("Cache build failed for %s: %s", day_str, exc, exc_info=verbose)
+                    if not is_warmup_day:
+                        report.days_failed += 1
+                        report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
+                    continue
+
+                # WU4 (F4): count ticks only AFTER the replay succeeded — a failed
+                # day must not inflate total_ticks (reporting honesty).
+                total_ticks += len(df)
+                report.total_ticks += len(df)
+
+                if is_warmup_day:
+                    continue
+                key = CacheKey.from_context(context, date=day_str)
+                if not force and storage.exists(key):
+                    if verbose:
+                        print(f"  [{day_str}] Already cached, skipping")
+                    report.days_cached += 1
+                    continue
+
+                snapshots = [
+                    RegistrySnapshot(
+                        timestamp_ms=int(snap["ts_event_ms"]),
+                        values=dict(snap.get("values") or {}),
+                        metadata={"boundary": "5m_bar_close", "ts_event_ns": snap.get("ts_event_ns"), "day": day_str},
+                    )
+                    for snap in snapper.snapshots
+                ]
+                storage.save(DayCache(
+                    key=key,
+                    snapshots=snapshots,
+                    total_ticks=len(df),
+                    metadata={
+                        "builder": "backend_nautilus.backtest.nautilus_cache.build_nautilus_cache",
+                        "mode": "precise",
+                        "snapshot_boundary": "5m_bar_close",
+                        "warmup_days": chunk_warmup_counts[chunk_idx],
+                        "chunk_days": chunk_days,
+                        "actor_plan": context.actor_plan,
+                        "cache_dir": str(cache_path),
+                        "target_strategy": strategy_name,
+                    },
+                ))
+                total_cached += 1
+                report.days_cached += 1
+                if verbose:
+                    print(f"  [{day_str}] Cached ({len(df):,} ticks, {len(snapshots)} bars)")
+        finally:
+            finalize_engine(
+                engine,
+                on_error=lambda exc: report.errors.append(
+                    f"engine.end(): {type(exc).__name__}({exc})"
+                ),
+            )
 
     elapsed = _time.monotonic() - t0
     report.elapsed_seconds = elapsed

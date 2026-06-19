@@ -149,3 +149,26 @@ def replay_one_day(
         return ReplayDayOutcome(ok=False, ticks=ticks_n, error=exc)
     finally:
         engine.clear_data()
+
+
+def finalize_engine(engine: Any, *, on_error: Callable[[Exception], None] | None = None) -> None:
+    """Apaga un BacktestEngine, enrutando fallos de ``engine.end()`` a ``on_error``.
+
+    Seam de shutdown COMPARTIDO entre ambos builders de cache (facade + CLI),
+    espejando el seam ``replay_one_day`` (design D5/D6 — F2). Los fallos de
+    ``engine.end()`` NO se tragan silenciosamente: el sink ``on_error`` provisto
+    por el caller los registra (p. ej. en ``report.errors``) para que
+    ``is_complete`` refleje la salud del shutdown. Si no se pasa ``on_error``,
+    la excepcion se propaga (fail-loud por defecto).
+
+    Determinismo: el camino feliz no altera ningun valor cacheado — solo
+    estandariza el apagado del engine entre los dos paths que antes divergian
+    (el facade tragaba el error; la CLI nunca llamaba ``end()``).
+    """
+    try:
+        engine.end()
+    except Exception as exc:
+        if on_error is not None:
+            on_error(exc)
+        else:
+            raise

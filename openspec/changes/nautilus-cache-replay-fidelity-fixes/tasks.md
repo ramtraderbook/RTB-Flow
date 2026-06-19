@@ -40,19 +40,19 @@ Design: §2, ADR-1.
 Spec: `fidelity/spec.md` — "Builder Engine Shutdown Parity".
 Design: §3, ADR-2, ADR-3.
 
-- [ ] 2.1 Write failing test `backend_nautilus/tests/test_cache_builder_shutdown.py::test_finalize_engine_routes_failure_to_sink` — a FAKE engine whose `.end()` raises is passed to `finalize_engine(engine, on_error=...)`; assert the exception is routed to `on_error` and NOT swallowed/re-raised when `on_error` is provided. `finalize_engine` does not exist yet — confirm this fails with `ImportError`/`AttributeError`.
-- [ ] 2.2 Write failing test `...::test_finalize_engine_raises_without_sink` — `finalize_engine(engine)` with no `on_error` re-raises the original exception (preserves a strict caller's ability to not swallow).
-- [ ] 2.3 Implement `finalize_engine(engine, *, on_error=None)` in `backend_nautilus/backtest/cache_build_core.py` per design §3 (try `engine.end()`, route exception to `on_error` if given, else re-raise).
-- [ ] 2.4 Confirm tests 2.1–2.2 GREEN.
-- [ ] 2.5 Write failing test `...::test_facade_records_shutdown_failure_in_report_errors` — build with a FAKE engine whose `.end()` raises; assert `report.errors` contains an `"engine.end(): ..."` entry and `report.is_complete is False`. Confirm FAILS pre-fix (facade swallows via bare `except Exception: log.warning`, line 461-464).
+- [x] 2.1 Write failing test `backend_nautilus/tests/test_cache_builder_shutdown.py::test_finalize_engine_routes_failure_to_sink` — a FAKE engine whose `.end()` raises is passed to `finalize_engine(engine, on_error=...)`; assert the exception is routed to `on_error` and NOT swallowed/re-raised when `on_error` is provided. `finalize_engine` does not exist yet — confirm this fails with `ImportError`/`AttributeError`.
+- [x] 2.2 Write failing test `...::test_finalize_engine_raises_without_sink` — `finalize_engine(engine)` with no `on_error` re-raises the original exception (preserves a strict caller's ability to not swallow).
+- [x] 2.3 Implement `finalize_engine(engine, *, on_error=None)` in `backend_nautilus/backtest/cache_build_core.py` per design §3 (try `engine.end()`, route exception to `on_error` if given, else re-raise).
+- [x] 2.4 Confirm tests 2.1–2.2 GREEN.
+- [x] 2.5 Write failing test `...::test_facade_records_shutdown_failure_in_report_errors` — build with a FAKE engine whose `.end()` raises; assert `report.errors` contains an `"engine.end(): ..."` entry and `report.is_complete is False`. Confirm FAILS pre-fix (facade swallows via bare `except Exception: log.warning`, line 461-464).
 - [ ] 2.6 Write failing test `...::test_cli_records_shutdown_failure_in_result_errors` — same assertion for `_build_chunk`'s `result.errors` / `result.is_complete`. Confirm FAILS pre-fix (CLI never calls `engine.end()` at all).
 - [ ] 2.7 Write failing test `...::test_facade_calls_engine_end_even_on_early_replay_error` — an exception raised mid-chunk during day replay (before the loop's natural end) still results in `engine.end()` being invoked exactly once (try/finally semantics). Confirm FAILS pre-fix (the `try/except` around `engine.end()` is OUTSIDE the day loop — an early exception in `replay_one_day`/day loop skips it because it propagates before reaching that block).
 - [ ] 2.8 Write failing test `...::test_cli_calls_engine_end_even_on_early_replay_error` — same for the CLI builder.
-- [ ] 2.9 Extend `CacheBuildReport.is_complete` (`nautilus_cache.py:168`) and `BuildChunkResult.is_complete` (`cache_build_core.py:136`) to also return `False` when `self.errors` is non-empty (currently only checks day counters).
-- [ ] 2.10 Implement facade wiring: in `nautilus_cache.py`, wrap the per-chunk day loop (`for day_index, (day_str, _) in enumerate(chunk): ...`) in `try:`/`finally:`, replacing the bare `try: engine.end() except Exception: log.warning(...)` at lines 461-464 with a `finally:` block calling `finalize_engine(engine, on_error=lambda exc: report.errors.append(f"engine.end(): {type(exc).__name__}({exc})"))`.
-- [ ] 2.11 Implement CLI wiring: in `scripts/build_cache_nautilus.py::_build_chunk`, wrap the day loop (`for day_str, _ in chunk_days: ...`) in `try:`/`finally:`, adding (there is currently NO `engine.end()` call) a `finally:` block calling `finalize_engine(engine, on_error=lambda exc: result.errors.append(f"engine.end(): {type(exc).__name__}({exc})"))`.
-- [ ] 2.12 Confirm tests 2.5–2.8 GREEN.
-- [ ] 2.13 Run full `backend_nautilus/tests/` suite — confirm the happy path (no `engine.end()` exception) is byte-identical: same `code_hash`, same cached snapshot values, existing parity/determinism tests unaffected.
+- [x] 2.9 Extend `CacheBuildReport.is_complete` (`nautilus_cache.py:168`) and `BuildChunkResult.is_complete` (`cache_build_core.py:136`) to also return `False` when `self.errors` is non-empty (currently only checks day counters).
+- [x] 2.10 Implement facade wiring: in `nautilus_cache.py`, wrap the per-chunk day loop (`for day_index, (day_str, _) in enumerate(chunk): ...`) in `try:`/`finally:`, replacing the bare `try: engine.end() except Exception: log.warning(...)` at lines 461-464 with a `finally:` block calling `finalize_engine(engine, on_error=lambda exc: report.errors.append(f"engine.end(): {type(exc).__name__}({exc})"))`.
+- [x] 2.11 Implement CLI wiring: in `scripts/build_cache_nautilus.py::_build_chunk`, wrap the day loop (`for day_str, _ in chunk_days: ...`) in `try:`/`finally:`, adding (there is currently NO `engine.end()` call) a `finally:` block calling `finalize_engine(engine, on_error=lambda exc: result.errors.append(f"engine.end(): {type(exc).__name__}({exc})"))`.
+- [x] 2.12 Confirm tests 2.5–2.8 GREEN.
+- [x] 2.13 Run full `backend_nautilus/tests/` suite — confirm the happy path (no `engine.end()` exception) is byte-identical: same `code_hash`, same cached snapshot values, existing parity/determinism tests unaffected.
 
 **Commit**: `fix(nautilus-cache): wrap engine lifecycle in try/finally with shared finalize_engine in both builders`
 
