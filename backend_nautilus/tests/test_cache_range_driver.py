@@ -347,3 +347,183 @@ def test_cache_status_json_has_required_fields(tmp_path):
     assert isinstance(status["pid"], int), f"pid must be int, got {type(status['pid'])}"
     assert status["chunks_done"] >= 0
     assert status["chunks_total"] >= 1
+
+
+# ── R3: per-chunk honesty aggregation ────────────────────────────────────────
+
+
+def _make_chunk_report(
+    days_attempted: int,
+    days_cached: int,
+    days_skipped_missing_parquet: int,
+    days_failed: int,
+    total_ticks: int,
+    errors: list[str] | None = None,
+) -> dict:
+    """Build a minimal cache_build_report.json payload matching schema_version:1."""
+    return {
+        "schema_version": 1,
+        "generated_at": "2026-06-19T00:00:00+00:00",
+        "range": {"from": "2026-01-01", "to": "2026-01-31"},
+        "symbol": "btcusdt",
+        "counters": {
+            "days_attempted": days_attempted,
+            "days_cached": days_cached,
+            "days_skipped_missing_parquet": days_skipped_missing_parquet,
+            "days_failed": days_failed,
+            "total_ticks": total_ticks,
+        },
+        "elapsed_seconds": 1.0,
+        "errors": errors or [],
+    }
+
+
+def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
+    """R3 (multi-chunk aggregation): two child builds each write a
+    cache_build_report.json; the driver must sum counters into
+    cache_status.json['honesty_counters'].
+
+    This fails RED before _read_chunk_report / _fold_chunk_report exist.
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    # Two ranges totalling ~59 days (31 Jan + 28 Feb)
+    date_from = "2026-01-01"
+    date_to = "2026-02-28"
+
+    report_a = _make_chunk_report(
+        days_attempted=31,
+        days_cached=29,
+        days_skipped_missing_parquet=2,
+        days_failed=0,
+        total_ticks=100_000,
+        errors=[],
+    )
+    report_b = _make_chunk_report(
+        days_attempted=28,
+        days_cached=28,
+        days_skipped_missing_parquet=0,
+        days_failed=0,
+        total_ticks=90_000,
+        errors=["some_warning"],
+    )
+    chunk_reports = [report_a, report_b]
+    call_count: list[int] = [0]
+
+    def fake_child_build_with_report(range_from: str, range_to: str, args) -> int:
+        """Simulate a child that writes cache_build_report.json before exiting."""
+        idx = call_count[0]
+        call_count[0] += 1
+        report_path = cache_dir / "cache_build_report.json"
+        report_path.write_text(json.dumps(chunk_reports[idx]), encoding="utf-8")
+        return 0
+
+    coverage_ok = _make_mock_coverage_ok(date_from, date_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_build_with_report),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_ok),
+    ):
+        run_driver(
+            date_from=date_from,
+            date_to=date_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    status_path = cache_dir / "cache_status.json"
+    assert status_path.exists(), "cache_status.json not written"
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+
+    assert "honesty_counters" in status, (
+        "cache_status.json must have 'honesty_counters' after R3 aggregation. "
+        f"Got keys: {list(status.keys())}"
+    )
+    h = status["honesty_counters"]
+
+    assert h["days_attempted"] == 31 + 28, f"Expected 59, got {h['days_attempted']}"
+    assert h["days_cached"] == 29 + 28, f"Expected 57, got {h['days_cached']}"
+    assert h["days_skipped_missing_parquet"] == 2, f"Expected 2, got {h['days_skipped_missing_parquet']}"
+    assert h["days_failed"] == 0
+    assert h["total_ticks"] == 100_000 + 90_000, f"Expected 190000, got {h['total_ticks']}"
+    assert len(h["errors"]) == 1, f"Expected 1 error from chunk B, got: {h['errors']}"
+    assert h.get("reports_missing", 0) == 0
+
+
+def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
+    """R3 (graceful degradation): when chunk 1's report is absent and chunk 2's
+    is corrupt JSON, the driver must NOT crash.  The aggregate must record
+    reports_missing >= 2 and still reflect the valid counters from chunk 3.
+
+    This fails RED before _read_chunk_report handles None / parse error gracefully.
+    """
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    # Three ranges (~31d each)
+    date_from = "2026-01-01"
+    date_to = "2026-03-31"
+
+    call_count: list[int] = [0]
+
+    def fake_child_with_degraded_reports(range_from: str, range_to: str, args) -> int:
+        idx = call_count[0]
+        call_count[0] += 1
+        report_path = cache_dir / "cache_build_report.json"
+
+        if idx == 0:
+            # Chunk 0: child exits 0 but never writes the report (e.g. hard crash)
+            if report_path.exists():
+                report_path.unlink()
+        elif idx == 1:
+            # Chunk 1: writes a corrupt (unparseable) report
+            report_path.write_text("{{not: valid: json", encoding="utf-8")
+        else:
+            # Chunk 2: valid report
+            valid = _make_chunk_report(
+                days_attempted=28,
+                days_cached=28,
+                days_skipped_missing_parquet=0,
+                days_failed=0,
+                total_ticks=50_000,
+            )
+            report_path.write_text(json.dumps(valid), encoding="utf-8")
+        return 0
+
+    coverage_ok = _make_mock_coverage_ok(date_from, date_to)
+
+    # The driver must NOT raise any exception
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_with_degraded_reports),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_ok),
+    ):
+        result = run_driver(
+            date_from=date_from,
+            date_to=date_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    # Driver must not have marked any range as failed due to the missing reports
+    assert result["ranges_failed"] == 0, (
+        f"Driver must not fail ranges due to missing/corrupt reports. Got: {result}"
+    )
+
+    status_path = cache_dir / "cache_status.json"
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+
+    assert "honesty_counters" in status, "honesty_counters key must be present"
+    h = status["honesty_counters"]
+
+    assert h.get("reports_missing", 0) >= 2, (
+        f"Two reports were absent/corrupt; reports_missing must be >= 2. Got: {h}"
+    )
+    # Valid counters from chunk 2 must be reflected
+    assert h["total_ticks"] == 50_000, f"Expected 50000 ticks from chunk 2, got {h['total_ticks']}"
