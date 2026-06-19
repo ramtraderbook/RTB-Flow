@@ -14,7 +14,9 @@ aritmetica de fechas pura.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
 
 _MS_PER_DAY = 86_400_000
 
@@ -93,3 +95,57 @@ def chunk_with_warmup(
             warmup_counts.append(0)
 
     return (chunks, warmup_counts) if return_warmup_counts else chunks
+
+
+@dataclass
+class ReplayDayOutcome:
+    """Resultado de reproducir UN dia en el engine (design D6 — PR3 seam)."""
+
+    ok: bool
+    ticks: int
+    error: Exception | None = None
+
+
+def replay_one_day(
+    *,
+    engine: Any,
+    snapper: Any,
+    instrument: Any,
+    df: Any,
+    trade_ticks_from_df: Callable[[Any, Any], Any],
+    bars_from_df: Callable[[Any, Any], Any],
+) -> ReplayDayOutcome:
+    """Reproduce UN dia en el engine ya construido (design D5/D6 — PR3 seam).
+
+    Secuencia compartida entre el facade (``build_nautilus_cache``) y la CLI
+    (``scripts/build_cache_nautilus.py::_build_chunk``):
+    ``add_data -> sort_data -> snapper.clear -> run -> clear_data``.
+
+    ``engine.clear_data()`` SIEMPRE corre (``finally``) — THE FIX (design D5):
+    antes, la CLI llamaba ``clear_data()`` dentro del ``try``, por lo que una
+    excepcion de ``engine.run()`` a mitad de chunk salteaba la limpieza y
+    contaminaba el dia siguiente con datos del dia que fallo. El facade ya
+    usaba ``finally`` correctamente; este seam estandariza ambos paths.
+
+    ``engine``/``snapper`` son duck-typed (``BacktestEngine`` de Nautilus es
+    inmutable/no monkeypatcheable) — los tests inyectan un motor FAKE para
+    probar la contaminacion sin un replay real. ``trade_ticks_from_df`` y
+    ``bars_from_df`` se pasan como parametros para preservar el seam de patch
+    existente en ``catalog_helpers`` (el caller los resuelve en tiempo de
+    llamada y los inyecta aca).
+
+    Determinismo INVIOLABLE: el camino feliz (sin excepcion) no cambia de
+    comportamiento — mismos valores cacheados bit-exact pre/post fix.
+    """
+    ticks_n = len(df)
+    try:
+        engine.add_data(trade_ticks_from_df(df, instrument), sort=False)
+        engine.add_data(bars_from_df(df, instrument), sort=False)
+        engine.sort_data()
+        snapper.clear()
+        engine.run(streaming=True)
+        return ReplayDayOutcome(ok=True, ticks=ticks_n)
+    except Exception as exc:
+        return ReplayDayOutcome(ok=False, ticks=ticks_n, error=exc)
+    finally:
+        engine.clear_data()
