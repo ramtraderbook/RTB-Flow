@@ -130,3 +130,66 @@ def test_actor_factories_subsequence_matches_full_actor_order() -> None:
         f"factories (canonical subset): {found_in_canon}\n"
         f"FULL_ACTOR_ORDER (present subset): {expected}"
     )
+
+
+# -- S2 -- full-sequence canonical-order enforcement for live actors_list -----
+# Closes the coverage gap: S1 gates actor_factories (Site 2, backtest+cache);
+# S2 gates actors_list (Site 3, live/paper). Live path always builds all 19
+# actors (no dep-plan pruning), so we assert EXACT equality with FULL_ACTOR_ORDER
+# rather than the S1-style subsequence check.
+#
+# FALSE-GREEN TRAP: actors_list holds instance-variable names (e.g. vwap_actor),
+# NOT class-name string literals. re.findall('"(\w+Actor)"', body) returns [] on
+# this body -- a vacuously-passing test that never catches drift. S2 resolves
+# var->class via instantiation lines before comparing to FULL_ACTOR_ORDER.
+
+def test_actors_list_subsequence_matches_full_actor_order() -> None:
+    """actors_list (Site 3 live) class-name order must exactly match FULL_ACTOR_ORDER.
+
+    Uses exact equality (not subsequence) because the live path always builds
+    all 19 actors -- a subsequence check would silently pass on omissions.
+    """
+    from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
+    source = RUN_LIVE.read_text(encoding="utf-8")
+
+    # Step 1: extract ordered instance-variable names from the actors_list literal.
+    body = _extract_list_body(source, "actors_list")
+    ordered_vars = [
+        v.strip()
+        for v in body.split(",")
+        if v.strip() and re.match(r"^\w+$", v.strip())
+    ]
+
+    # Step 2: build var->class map from instantiation lines in the same source.
+    # Matches lines like:  vwap_actor = VWAPActor(
+    pairs = re.findall(r"(?m)^\s*(\w+)\s*=\s*(\w+Actor)\s*\(", source)
+    var_to_class: dict[str, str] = {var: cls for var, cls in pairs}
+
+    # Every var in actors_list must resolve to a known Actor class.
+    unresolved = [v for v in ordered_vars if v not in var_to_class]
+    assert not unresolved, (
+        f"actors_list contains vars with no matching instantiation line: {unresolved}\n"
+        f"Known var->class map: {var_to_class}"
+    )
+
+    # Step 3: resolve to class names and assert exact equality with FULL_ACTOR_ORDER.
+    live_class_order = [var_to_class[v] for v in ordered_vars]
+    expected = list(FULL_ACTOR_ORDER)
+
+    if live_class_order != expected:
+        if len(live_class_order) != len(expected):
+            diag = f"length mismatch: live={len(live_class_order)} vs expected={len(expected)}"
+        else:
+            first_diff = next(
+                (i for i, (a, b) in enumerate(zip(live_class_order, expected)) if a != b),
+                None,
+            )
+            diag = f"first divergence at index {first_diff}" if first_diff is not None else "count differs"
+        raise AssertionError(
+            "actors_list (Site 3 live) diverges from FULL_ACTOR_ORDER -- "
+            "live/backtest drift detected.\n"
+            f"live:     {live_class_order}\n"
+            f"expected: {expected}\n"
+            f"diagnostic: {diag}"
+        )
