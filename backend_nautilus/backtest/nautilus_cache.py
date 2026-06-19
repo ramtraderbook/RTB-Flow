@@ -441,13 +441,7 @@ def build_nautilus_cache(
 
             if is_warmup_day:
                 continue
-            key = CacheKey(
-                date=day_str,
-                symbol=context.symbol,
-                code_hash=context.code_hash,
-                actor_plan_hash=context.actor_plan_hash,
-                execution_mode=context.execution_mode,
-            )
+            key = CacheKey.from_context(context, date=day_str)
             if not force and storage.exists(key):
                 if verbose:
                     print(f"  [{day_str}] Already cached, skipping")

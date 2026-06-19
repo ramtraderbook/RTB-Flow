@@ -234,6 +234,27 @@ class CacheKey:
     execution_mode: str
     engine_order_hash: str = field(default_factory=_engine_order_hash)
 
+    @classmethod
+    def from_context(cls, context: "CacheContext", *, date: str) -> "CacheKey":
+        """Build a ``CacheKey`` for *date* from a resolved ``CacheContext``.
+
+        Strictly additive (PR4, D2): unifies key construction so the facade
+        (``nautilus_cache.py``) and the CLI (``scripts/build_cache_nautilus.py``)
+        builders cannot drift in how they assemble a ``CacheKey``. The
+        ``engine_order_hash`` is always taken EXPLICITLY from *context* —
+        never re-derived via the dataclass ``default_factory`` — so both
+        builders always agree with whatever hash the context was resolved
+        with at ``resolve_nautilus_cache_context()`` time.
+        """
+        return cls(
+            date=date,
+            symbol=context.symbol,
+            code_hash=context.code_hash,
+            actor_plan_hash=context.actor_plan_hash,
+            execution_mode=context.execution_mode,
+            engine_order_hash=context.engine_order_hash,
+        )
+
     def file_name(self) -> str:
         safe_symbol = self.symbol.upper()
         safe_mode = self.execution_mode.replace("/", "_")
