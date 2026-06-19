@@ -48,15 +48,15 @@ PR order rationale (design D7): PR4 first (smallest, unifies key BEFORE loops so
 
 ## PR2: unified report field names
 
-- [ ] 2.1 In `backend_nautilus/backtest/cache_build_core.py`, add shared `_BuildCountersBase` (CORE) defining canonical field names: `days_attempted`, `days_cached`, `days_skipped_missing_parquet`, `days_failed`.
-- [ ] 2.2 Keep `CacheBuildReport` (facade, in `nautilus_cache.py`) and `BuildChunkResult` (CLI, in `scripts/build_cache_nautilus.py`) as TWO distinct dataclasses (real semantic diff: `days_attempted` is whole-range-only) — both now use the canonical field names from `_BuildCountersBase`.
-- [ ] 2.3 Rename CLI's `BuildChunkResult.days_skipped_missing_data` to `days_skipped_missing_parquet`; add a read-only property alias `days_skipped_missing_data` for back-compat with any external consumer reading the old name.
-- [ ] 2.4 Preserve the positional 3-tuple unpacking contract on both dataclasses (no signature break for existing callers).
-- [ ] 2.5 Preserve the honesty contract: warmup days excluded from requested-range counters; a partial build still surfaces non-zero exit/failure signal on both paths.
-- [ ] 2.6 Write `backend_nautilus/tests/test_build_chunk_result_alias.py`: assert old-name property reads the same value as the new canonical field; assert 3-tuple unpacking still works.
-- [ ] 2.7 Confirm `backend_nautilus/tests/test_nautilus_cache_build_report.py` passes unchanged (no breaking field rename on the facade side).
-- [ ] 2.8 Confirm `backend_nautilus/tests/test_build_cache_nautilus_cli_honesty.py` passes unchanged (honesty contract intact on the CLI side).
-- [ ] 2.9 Run targeted fast verify: `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_build_chunk_result_alias.py backend_nautilus/tests/test_nautilus_cache_build_report.py backend_nautilus/tests/test_build_cache_nautilus_cli_honesty.py -v`
+- [x] 2.1 ~~Shared `_BuildCountersBase` in CORE~~ — SKIPPED per design D3/D4 final decision: "KEEP TWO types over ONE shared `_BuildCountersBase` — real semantic diff (`days_attempted` is whole-range only)". No shared base class added; field NAMES are aligned directly on both existing dataclasses instead.
+- [x] 2.2 Kept `CacheBuildReport` (facade, in `nautilus_cache.py`) and `BuildChunkResult` (CLI, in `scripts/build_cache_nautilus.py`) as TWO distinct dataclasses (real semantic diff: `days_attempted` is whole-range-only, CLI has none) — both now use the canonical field name `days_skipped_missing_parquet`.
+- [x] 2.3 Renamed CLI's `BuildChunkResult.days_skipped_missing_data` to `days_skipped_missing_parquet`; added a read-only `@property days_skipped_missing_data` alias for back-compat with any external consumer reading the old name.
+- [x] 2.4 Preserved the positional 3-tuple unpacking contract on both dataclasses (no signature break for existing callers) — `__iter__`/`__getitem__`/`__len__` unchanged.
+- [x] 2.5 Preserved the honesty contract: warmup days excluded from requested-range counters (untouched — gate logic not modified); a partial build still surfaces non-zero exit/failure signal on both paths (verified via existing CLI honesty + facade report tests, unchanged pass).
+- [x] 2.6 Wrote `backend_nautilus/tests/test_build_chunk_result_alias.py` (5 tests): asserts canonical field name works for construction/mutation, old-name property reads the same value as the new canonical field and stays in sync after mutation, default construction unaffected, `is_complete` uses canonical field, equality semantics unaffected.
+- [x] 2.7 Confirmed `backend_nautilus/tests/test_nautilus_cache_build_report.py` passes unchanged (no breaking field rename on the facade side — file untouched).
+- [x] 2.8 Confirmed `backend_nautilus/tests/test_build_cache_nautilus_cli_honesty.py` passes unchanged (honesty contract intact on the CLI side, exercising the back-compat alias since this test file still reads `days_skipped_missing_data` directly — file untouched, proving the alias is load-bearing not just decorative).
+- [x] 2.9 Ran targeted fast verify: `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_build_chunk_result_alias.py backend_nautilus/tests/test_nautilus_cache_build_report.py backend_nautilus/tests/test_build_cache_nautilus_cli_honesty.py backend_nautilus/tests/test_cache_range_driver.py backend_nautilus/tests/test_cache_contract.py -q` -> 44 passed.
 
 ## PR3: shared replay loop + clear_data finally fix (HIGHEST RISK)
 

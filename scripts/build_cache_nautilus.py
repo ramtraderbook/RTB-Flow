@@ -110,19 +110,30 @@ class BuildChunkResult:
     any direct unpacking), while also exposing named honesty counters so missing
     parquet days and per-day replay exceptions are countable instead of silently
     vanishing via a bare ``continue``.
+
+    Field name ``days_skipped_missing_parquet`` is the PR2-unified canonical name,
+    matching ``CacheBuildReport`` (the facade's equivalent dataclass in
+    ``backend_nautilus/backtest/nautilus_cache.py``) and the ``cache-resilience``
+    spec. The old name ``days_skipped_missing_data`` is kept as a read-only
+    back-compat property alias in case any out-of-repo tooling reads it directly.
     """
 
     days_cached: int = 0
     total_ticks: int = 0
     elapsed_seconds: float = 0.0
-    days_skipped_missing_data: int = 0
+    days_skipped_missing_parquet: int = 0
     days_failed: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
+    def days_skipped_missing_data(self) -> int:
+        """Back-compat read-only alias for ``days_skipped_missing_parquet`` (PR2 rename)."""
+        return self.days_skipped_missing_parquet
+
+    @property
     def is_complete(self) -> bool:
         """True when this chunk had no missing-data skips and no replay failures."""
-        return self.days_skipped_missing_data == 0 and self.days_failed == 0
+        return self.days_skipped_missing_parquet == 0 and self.days_failed == 0
 
     def __iter__(self):
         return iter((self.days_cached, self.total_ticks, self.elapsed_seconds))
@@ -140,7 +151,7 @@ class BuildChunkResult:
             self.days_cached == other.days_cached
             and self.total_ticks == other.total_ticks
             and self.elapsed_seconds == other.elapsed_seconds
-            and self.days_skipped_missing_data == other.days_skipped_missing_data
+            and self.days_skipped_missing_parquet == other.days_skipped_missing_parquet
             and self.days_failed == other.days_failed
         )
 
@@ -154,7 +165,7 @@ def _build_chunk(
 
     Returns a ``BuildChunkResult`` — unpacks as the legacy 3-tuple
     ``(days_cached, total_ticks, elapsed_seconds)`` for existing callers, and also
-    exposes ``days_skipped_missing_data`` / ``days_failed`` / ``errors`` so the CLI
+    exposes ``days_skipped_missing_parquet`` / ``days_failed`` / ``errors`` so the CLI
     can report and exit honestly on a partial build instead of silently returning
     a result indistinguishable from a complete one.
 
@@ -299,7 +310,7 @@ def _build_chunk(
                 if args.verbose:
                     print(f"  [skip-missing-warmup] [{day_str}] no parquet — not counted (warmup day)")
                 continue
-            result.days_skipped_missing_data += 1
+            result.days_skipped_missing_parquet += 1
             msg = f"[{day_str}] No aggTrades parquet at {agg_path} — day skipped (gap in cache coverage)."
             _log.warning(msg)
             if args.verbose:
@@ -393,7 +404,7 @@ def _build_chunk_worker(
 
     Returns:
         (label, elapsed_seconds, error_or_None, days_cached, total_ticks,
-         days_skipped_missing_data, days_failed)
+         days_skipped_missing_parquet, days_failed)
     """
     import time as _time
     chunk_days_list, save_from_day, args = args_tuple
@@ -404,7 +415,7 @@ def _build_chunk_worker(
         return (
             label, _time.monotonic() - t0, None,
             result.days_cached, result.total_ticks,
-            result.days_skipped_missing_data, result.days_failed,
+            result.days_skipped_missing_parquet, result.days_failed,
         )
     except Exception as exc:
         import traceback as _tb
@@ -481,12 +492,12 @@ def main() -> None:
                 result = _build_chunk(chunk, save_from, args)
                 total_cached += result.days_cached
                 total_ticks += result.total_ticks
-                total_skipped_missing += result.days_skipped_missing_data
+                total_skipped_missing += result.days_skipped_missing_parquet
                 total_failed_days += result.days_failed
                 print(f"  Cached: {result.days_cached}d | Ticks: {result.total_ticks:,}")
                 if not result.is_complete:
                     print(
-                        f"  [PARTIAL] skipped(missing-data)={result.days_skipped_missing_data} "
+                        f"  [PARTIAL] skipped(missing-data)={result.days_skipped_missing_parquet} "
                         f"failed={result.days_failed}"
                     )
             except Exception as exc:
