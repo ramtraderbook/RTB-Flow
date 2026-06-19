@@ -44,6 +44,75 @@ class SpotCheckError(RuntimeError):
         self.reason = reason
 
 
+def _compare_snapshots_or_raise(
+    fresh_snaps: list[dict],
+    cached_snaps: list,
+    *,
+    day: str,
+    tolerance: float = 0.0,
+) -> None:
+    """Compare fresh replay snapshots against cached snapshots.
+
+    Raises ``SpotCheckError`` on any structural or value divergence.  This is
+    the pure comparison step; callers are responsible for ensuring *fresh_snaps*
+    come from a replay that used the same warmup window as the original build.
+
+    Args:
+        fresh_snaps: List of snapshot dicts from a ``BarSnapshotActor``
+            (each has keys ``"ts_event_ms"`` and ``"values"``).
+        cached_snaps: List of ``RegistrySnapshot`` objects loaded from storage.
+        day: Date string used in error messages.
+        tolerance: Float comparison tolerance (``0.0`` = bit-equality).
+
+    Raises:
+        SpotCheckError: On count mismatch, timestamp mismatch, or any
+            indicator value divergence beyond *tolerance*.
+    """
+    if len(fresh_snaps) != len(cached_snaps):
+        raise SpotCheckError(
+            f"Snapshot count mismatch for {day}: "
+            f"fresh={len(fresh_snaps)} cached={len(cached_snaps)}",
+            day=day,
+        )
+
+    for i, (fresh, cached) in enumerate(zip(fresh_snaps, cached_snaps)):
+        fresh_ts = int(fresh.get("ts_event_ms", 0))
+        cached_ts = cached.timestamp_ms
+        if abs(fresh_ts - cached_ts) > 1:
+            raise SpotCheckError(
+                f"Timestamp mismatch at snapshot[{i}] for {day}: "
+                f"fresh={fresh_ts} cached={cached_ts}",
+                day=day,
+            )
+
+        fresh_vals: dict = dict(fresh.get("values") or {})
+        cached_vals: dict = dict(cached.values)
+
+        all_keys = set(fresh_vals) | set(cached_vals)
+        mismatches: list[str] = []
+        for k in sorted(all_keys):
+            fv = fresh_vals.get(k)
+            cv = cached_vals.get(k)
+            if fv is None and cv is None:
+                continue
+            if fv is None or cv is None:
+                mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+                continue
+            try:
+                if abs(float(fv) - float(cv)) > tolerance:
+                    mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+            except (TypeError, ValueError):
+                if fv != cv:
+                    mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+
+        if mismatches:
+            raise SpotCheckError(
+                f"Value mismatch at snapshot[{i}] (ts={cached_ts}) for {day}. "
+                f"First {min(5, len(mismatches))} diverging keys: {mismatches[:5]}",
+                day=day,
+            )
+
+
 def spot_check_day_against_fresh(
     cache_dir: Path,
     day: str,
@@ -56,12 +125,32 @@ def spot_check_day_against_fresh(
 ) -> None:
     """Compare cached indicator values for one day against a fresh Nautilus replay.
 
-    Loads the DayCache stored in *cache_dir* for *day*, runs a one-day fresh
-    Nautilus replay through the full canonical actor plan, and asserts that every
-    5m bar-close snapshot has bit-equal indicator values (within *tolerance*).
+    Loads the DayCache stored in *cache_dir* for *day*, runs a fresh Nautilus
+    replay through the full canonical actor plan, and asserts that every 5m
+    bar-close snapshot has bit-equal indicator values (within *tolerance*).
 
     This is the same comparison logic used by the fidelity tests — sharing one
     implementation prevents the driver and the tests from drifting apart.
+
+    Warmup-aware replay (post-fix):
+        Previously this function always ran the fresh replay for *day* alone
+        (cold window: ``[day, day]``), which caused false ``SpotCheckError``
+        for any non-cold-chunk-0 day whose cached values were computed with
+        cross-day warmup.  For example, ``imbalance_buy_percentile_5m`` is
+        ``None`` after one cold bar close but non-``None`` after N >= 2 warmup
+        bars — a cold spot-check would always mismatch a warm-built cache.
+
+        Now the function reads ``day_cache.metadata["warmup_days"]`` (stored at
+        build time by both the facade and the CLI) and replays
+        ``[day - warmup_days, day]`` through the same engine via
+        ``cache_build_core.replay_one_day``, discarding the pre-day snapshots.
+        Only same-day snapshots are compared against the cache.
+
+        Cold chunk-0 exemption: when ``warmup_days == 0`` (the first day of
+        every range, built without any warmup prefix by ``chunk_with_warmup``
+        design), this function behaves exactly as before.  Very old caches that
+        predate the ``warmup_days`` metadata field also default to 0 (backward
+        compatible).
 
     Args:
         cache_dir: Directory where ``CacheStorage`` files live.
@@ -82,6 +171,7 @@ def spot_check_day_against_fresh(
     import pandas as pd
 
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.cache_build_core import replay_one_day
 
     storage = CacheStorage(Path(cache_dir))
     key = CacheKey(
@@ -99,6 +189,10 @@ def spot_check_day_against_fresh(
             f"cache_dir={cache_dir}",
             day=day,
         )
+
+    # Read the exact warmup window used at build time.  Defaults to 0 for cold
+    # chunk-0 days and for very old caches that predate this metadata field.
+    warmup_days = int(day_cache.metadata.get("warmup_days", 0))
 
     agg_path = Path(data_dir) / symbol / "aggTrades" / f"{day}.parquet"
     if not agg_path.exists():
@@ -182,62 +276,60 @@ def spot_check_day_against_fresh(
     engine.add_actor(snapper)
     engine.add_strategy(strat)
 
+    # ── Warmup replay (seeds indicator history, same as chunk build) ───────────
+    if warmup_days > 0:
+        from datetime import date as _date, timedelta
+
+        target_d = _date.fromisoformat(day)
+        # Replay warmup days in ascending order through the same engine so that
+        # indicator accumulators carry forward into the target day's replay.
+        # replay_one_day calls snapper.clear() at the start of each day and
+        # engine.clear_data() in finally — the warmup snapshots are discarded.
+        for offset in range(warmup_days, 0, -1):
+            warmup_day_str = (target_d - timedelta(days=offset)).isoformat()
+            w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
+            if not w_agg_path.exists():
+                _log.debug(
+                    "Warmup day %s parquet missing — skipping "
+                    "(indicator state may be under-seeded for %s)",
+                    warmup_day_str,
+                    day,
+                )
+                continue
+            w_df = pd.read_parquet(str(w_agg_path))
+            w_df = w_df.sort_values("timestamp").reset_index(drop=True)
+            replay_one_day(
+                engine=engine,
+                snapper=snapper,
+                instrument=instrument,
+                df=w_df,
+                trade_ticks_from_df=trade_ticks_from_df,
+                bars_from_df=bars_from_df,
+            )
+            _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
+
+    # ── Target day replay ──────────────────────────────────────────────────────
+    # replay_one_day calls snapper.clear() before engine.run(), so warmup
+    # snapshots are discarded here.  Only the target-day snapshots remain.
     df = pd.read_parquet(str(agg_path))
     df = df.sort_values("timestamp").reset_index(drop=True)
-    ticks = trade_ticks_from_df(df, instrument)
-    bars = bars_from_df(df, instrument)
-    engine.add_data(ticks, sort=False)
-    engine.add_data(bars, sort=False)
-    engine.sort_data()
-    snapper.clear()
-    engine.run(streaming=True)
+    outcome = replay_one_day(
+        engine=engine,
+        snapper=snapper,
+        instrument=instrument,
+        df=df,
+        trade_ticks_from_df=trade_ticks_from_df,
+        bars_from_df=bars_from_df,
+    )
+    if not outcome.ok:
+        raise SpotCheckError(
+            f"Fresh replay failed for {day}: {outcome.error}",
+            day=day,
+        )
 
     fresh_snaps: list[dict] = snapper.snapshots
     cached_snaps = day_cache.snapshots
 
     # ── Comparison ────────────────────────────────────────────────────────────
-    if len(fresh_snaps) != len(cached_snaps):
-        raise SpotCheckError(
-            f"Snapshot count mismatch for {day}: "
-            f"fresh={len(fresh_snaps)} cached={len(cached_snaps)}",
-            day=day,
-        )
-
-    for i, (fresh, cached) in enumerate(zip(fresh_snaps, cached_snaps)):
-        fresh_ts = int(fresh.get("ts_event_ms", 0))
-        cached_ts = cached.timestamp_ms
-        if abs(fresh_ts - cached_ts) > 1:
-            raise SpotCheckError(
-                f"Timestamp mismatch at snapshot[{i}] for {day}: "
-                f"fresh={fresh_ts} cached={cached_ts}",
-                day=day,
-            )
-
-        fresh_vals: dict = dict(fresh.get("values") or {})
-        cached_vals: dict = dict(cached.values)
-
-        all_keys = set(fresh_vals) | set(cached_vals)
-        mismatches: list[str] = []
-        for k in sorted(all_keys):
-            fv = fresh_vals.get(k)
-            cv = cached_vals.get(k)
-            if fv is None and cv is None:
-                continue
-            if fv is None or cv is None:
-                mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
-                continue
-            try:
-                if abs(float(fv) - float(cv)) > tolerance:
-                    mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
-            except (TypeError, ValueError):
-                if fv != cv:
-                    mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
-
-        if mismatches:
-            raise SpotCheckError(
-                f"Value mismatch at snapshot[{i}] (ts={cached_ts}) for {day}. "
-                f"First {min(5, len(mismatches))} diverging keys: {mismatches[:5]}",
-                day=day,
-            )
-
+    _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
     _log.info("spot_check OK for %s: %d snapshots bit-equal", day, len(cached_snaps))

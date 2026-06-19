@@ -326,7 +326,19 @@ def _run_verify_gate(
     """Two-stage verify gate run after a successful child build.
 
     Stage 1: ``check_nautilus_cache_coverage()`` — all days must be covered.
-    Stage 2 (with --spot-check): ``spot_check_day_against_fresh()`` on one sample day.
+    Stage 2 (with --spot-check): ``spot_check_day_against_fresh()`` on one
+        sample day (the middle day of the built range).
+
+    Warmup-aware spot-check (post-fix behavior):
+        ``spot_check_day_against_fresh`` reads ``warmup_days`` from the sample
+        day's ``DayCache.metadata["warmup_days"]`` and replays
+        ``[day - warmup_days, day]`` through the same engine before comparing.
+        This eliminates the false ``SpotCheckError`` that was previously raised
+        for any non-cold-chunk-0 day (whose warmup-dependent indicators, e.g.
+        ``imbalance_buy_percentile_5m``, were ``None`` in a cold replay but
+        non-``None`` in the cached build).  Cold chunk-0 days (``warmup_days
+        == 0``) and pre-metadata caches are unaffected (default 0 → cold
+        behavior).
 
     Returns:
         (True, None) on success.
