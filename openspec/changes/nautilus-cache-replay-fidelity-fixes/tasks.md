@@ -101,10 +101,10 @@ Design: §5, ADR-6.
 
 ## Work Unit 5 — Full regression sweep + spec/design closure
 
-- [ ] 5.1 Run the complete suite once more after all 4 work units land: `C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/` — full green, including pre-existing parity_*, determinism_*, and cache_* contract tests.
-- [ ] 5.2 Confirm no `code_hash`/`actor_plan_hash`/`CacheKey` change occurred anywhere in the diff (grep the diff for those identifiers) — existing on-disk cache must remain valid without rebuild, per design's stated non-goal.
-- [ ] 5.3 Spot-check the `nautilus_cache_contract` spec scenarios manually against `nautilus_cache_evaluator.py:134` (`_warmup_days_seen`) — confirm zero is treated as a genuine value, not a missing-metadata fallback, for both chunk-0 and non-chunk-0 days.
-- [ ] 5.4 Update `docs/NAUTILUS_BACKTESTER_USAGE.md` / `docs/NAUTILUS_COMPLETION_PLAN.md` ONLY if either currently documents the pre-fix `warmup_days` semantics or the shutdown/tick-accounting behavior as a known limitation (grep first; skip this task if neither references it).
+- [x] 5.1 Run the complete suite once more after all 4 work units land: `C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/` — full green, including pre-existing parity_*, determinism_*, and cache_* contract tests.
+- [x] 5.2 Confirm no `code_hash`/`actor_plan_hash`/`CacheKey` change occurred anywhere in the diff (grep the diff for those identifiers) — existing on-disk cache must remain valid without rebuild, per design's stated non-goal.
+- [x] 5.3 Spot-check the `nautilus_cache_contract` spec scenarios manually against `nautilus_cache_evaluator.py:134` (`_warmup_days_seen`) — confirm zero is treated as a genuine value, not a missing-metadata fallback, for both chunk-0 and non-chunk-0 days.
+- [x] 5.4 Update `docs/NAUTILUS_BACKTESTER_USAGE.md` / `docs/NAUTILUS_COMPLETION_PLAN.md` ONLY if either currently documents the pre-fix `warmup_days` semantics or the shutdown/tick-accounting behavior as a known limitation (grep first; skip this task if neither references it).
 
 **Commit**: `test(nautilus-cache): full regression sweep for replay fidelity fixes` (or fold into the WU4 commit if 5.1-5.3 surface nothing new — do not create an empty commit).
 
