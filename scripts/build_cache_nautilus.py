@@ -100,14 +100,40 @@ def _parse_dates(from_s: str, to_s: str) -> list[tuple[str, int]]:
     return result
 
 
-def _chunk_days(days: list[tuple[str, int]], chunk_size: int, warmup: int) -> list[list[tuple[str, int]]]:
-    """Split days into chunks with warmup prefix."""
+def _chunk_days(
+    days: list[tuple[str, int]],
+    chunk_size: int,
+    warmup: int,
+    return_warmup_counts: bool = False,
+) -> list[list[tuple[str, int]]] | tuple[list[list[tuple[str, int]]], list[int]]:
+    """Split days into chunks, injecting a warmup prefix into every chunk EXCEPT
+    the first (mirrors ``backend_nautilus/backtest/nautilus_cache.py::build_nautilus_cache``,
+    which only injects warmup when ``i > 0``).
+
+    Chunk 0 must start cold — it represents the leading edge of the user-requested
+    range, and a fresh ``[date_from, date_to]`` replay never has pre-range warmup
+    for its own first segment. Injecting warmup into chunk 0 here but not in the
+    facade made the CLI-built cache for the first chunk diverge from a canonical
+    facade build over the same range — a build-fidelity bug.
+
+    Returns the list of chunks. When ``return_warmup_counts`` is True also returns
+    a parallel list of how many LEADING days in each chunk are injected warmup
+    (not part of the user-requested range) — always 0 for chunk 0, ``warmup`` for
+    chunks 1+. Callers should use this explicit count instead of inferring it from
+    chunk length (``len(chunk) > warmup``), which silently misclassifies real
+    requested days as warmup whenever a chunk's own slice happens to be longer
+    than ``warmup``.
+    """
     if chunk_size <= 0:
-        return [days]
+        chunks = [days]
+        warmup_counts = [0]
+        return (chunks, warmup_counts) if return_warmup_counts else chunks
+
     chunks = []
+    warmup_counts = []
     for i in range(0, len(days), chunk_size):
         raw = days[i:i + chunk_size]
-        if warmup > 0:
+        if warmup > 0 and i > 0:
             warmup_start = raw[0][1] - warmup * 86_400_000
             warmup_days = []
             w_dt = datetime.fromtimestamp(warmup_start / 1000, tz=timezone.utc)
@@ -115,9 +141,12 @@ def _chunk_days(days: list[tuple[str, int]], chunk_size: int, warmup: int) -> li
                 warmup_days.append((w_dt.strftime("%Y-%m-%d"), int(w_dt.timestamp() * 1000)))
                 w_dt += timedelta(days=1)
             chunks.append(warmup_days + raw)
+            warmup_counts.append(warmup)
         else:
             chunks.append(raw)
-    return chunks
+            warmup_counts.append(0)
+
+    return (chunks, warmup_counts) if return_warmup_counts else chunks
 
 
 @dataclass(eq=False)
@@ -475,7 +504,7 @@ def main() -> None:
     if args.strategy:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 
-    chunks = _chunk_days(days, args.chunk_days, args.warmup_days)
+    chunks, chunk_warmup_counts = _chunk_days(days, args.chunk_days, args.warmup_days, return_warmup_counts=True)
     workers = max(1, args.workers)
     print(f"  Chunks:  {len(chunks)} (chunk={args.chunk_days}d, warmup={args.warmup_days}d)")
     print(f"  Workers: {workers}")
@@ -483,9 +512,9 @@ def main() -> None:
     if args.dry_run:
         print("\n[Dry-run] Would process:")
         print(f"  Validation key: symbol={cache_context.symbol} execution_mode={cache_context.execution_mode} code_hash={cache_context.code_hash} actor_plan_hash={cache_context.actor_plan_hash}")
-        for i, chunk in enumerate(chunks):
-            save_days = chunk[args.warmup_days:] if args.warmup_days > 0 and len(chunk) > args.warmup_days else chunk
-            warmup_days = chunk[:args.warmup_days] if args.warmup_days > 0 else []
+        for i, (chunk, w_count) in enumerate(zip(chunks, chunk_warmup_counts)):
+            warmup_days = chunk[:w_count]
+            save_days = chunk[w_count:]
             print(f"  Chunk {i+1}: warmup {len(warmup_days)}d {warmup_days[0][0] if warmup_days else 'none'} → {warmup_days[-1][0] if warmup_days else 'none'} | save {len(save_days)}d {save_days[0][0]} → {save_days[-1][0]}")
         return
 
@@ -495,10 +524,15 @@ def main() -> None:
     total_failed_days = 0
     t0 = time.monotonic()
 
-    # Build a list of (chunk_days, save_from_day) tuples for dispatch
+    # Build a list of (chunk_days, save_from_day) tuples for dispatch — uses the
+    # explicit per-chunk warmup count (chunk_warmup_counts) returned by
+    # _chunk_days, NOT an inferred `len(chunk) > warmup_days` check, since that
+    # inference misclassifies real requested days as warmup whenever a chunk's
+    # own slice happens to be longer than warmup_days (e.g. chunk 0, which never
+    # gets warmup injected since i == 0).
     chunk_tasks = []
-    for chunk in chunks:
-        save_from = chunk[args.warmup_days][0] if args.warmup_days > 0 and len(chunk) > args.warmup_days else chunk[0][0]
+    for chunk, w_count in zip(chunks, chunk_warmup_counts):
+        save_from = chunk[w_count][0]
         chunk_tasks.append((chunk, save_from))
 
     chunk_failed = False  # WS-B.4: track sequential failures for exit-code honesty
