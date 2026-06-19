@@ -340,3 +340,136 @@ def test_main_allow_partial_flag_exits_zero_despite_skips(tmp_path, monkeypatch)
         bcn.main()
     except SystemExit as exc:
         assert exc.code in (0, None)
+
+
+# ── T7: CLI main() writes cache_build_report.json with correct counters ───────
+
+def test_main_writes_build_report_json_to_disk(tmp_path, monkeypatch):
+    """Running the CLI over a range with a missing-parquet day must write
+    cache_build_report.json to the cache dir, with:
+    - schema_version == 1
+    - counters.days_skipped_missing_parquet == 1 (one day requested, one missing)
+    The file must be readable from disk (not just an in-memory side-effect) so it
+    survives a process exit — that is the whole point of R2.
+    """
+    import json
+
+    data_dir = tmp_path / "data"
+    (data_dir / "btcusdt" / "aggTrades").mkdir(parents=True)
+    cache_dir = tmp_path / "cache"
+
+    import scripts.build_cache_nautilus as bcn
+
+    test_args = [
+        "build_cache_nautilus.py",
+        "--from", "2026-03-10",
+        "--to", "2026-03-10",
+        "--data-dir", str(data_dir),
+        "--cache-dir", str(cache_dir),
+        "--workers", "1",
+        "--allow-partial",  # avoid sys.exit(1) so the assertion runs
+    ]
+    monkeypatch.setattr(sys, "argv", test_args)
+
+    try:
+        bcn.main()
+    except SystemExit as exc:
+        assert exc.code in (0, None), f"unexpected exit {exc.code}"
+
+    report_path = cache_dir / "cache_build_report.json"
+    assert report_path.exists(), (
+        "cache_build_report.json must be written to cache_dir by CLI main() — "
+        "this is the durable sidecar that R2 requires."
+    )
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 1, f"schema_version must be 1, got {report.get('schema_version')}"
+    assert report["counters"]["days_skipped_missing_parquet"] == 1, (
+        f"One day was requested with no parquet; days_skipped_missing_parquet must "
+        f"be 1, got {report['counters'].get('days_skipped_missing_parquet')}"
+    )
+
+
+# ── T8: atomic write leaves no .tmp files in the cache dir ───────────────────
+
+def test_build_report_atomic_write_no_tmp_files_remain(tmp_path, monkeypatch):
+    """After main() completes, no .tmp_report_*.json file must remain in the
+    cache dir — the atomic write must finish cleanly or clean up on failure.
+    """
+    data_dir = tmp_path / "data"
+    (data_dir / "btcusdt" / "aggTrades").mkdir(parents=True)
+    cache_dir = tmp_path / "cache"
+
+    import scripts.build_cache_nautilus as bcn
+
+    test_args = [
+        "build_cache_nautilus.py",
+        "--from", "2026-03-10",
+        "--to", "2026-03-10",
+        "--data-dir", str(data_dir),
+        "--cache-dir", str(cache_dir),
+        "--workers", "1",
+        "--allow-partial",
+    ]
+    monkeypatch.setattr(sys, "argv", test_args)
+
+    try:
+        bcn.main()
+    except SystemExit as exc:
+        assert exc.code in (0, None)
+
+    cache_dir_path = cache_dir
+    if cache_dir_path.exists():
+        tmp_files = list(cache_dir_path.glob(".tmp_report_*.json"))
+        assert tmp_files == [], f"Stale .tmp report files remain after main(): {tmp_files}"
+
+
+# ── T9: facade (build_nautilus_cache) must NOT write cache_build_report.json ─
+
+def test_facade_does_not_write_build_report(tmp_path):
+    """build_nautilus_cache() (the test-only facade in nautilus_cache.py) must
+    NOT write cache_build_report.json — the sidecar is CLI-only per R2.
+    Any filesystem side-effect here would break the 'NO filesystem writes in
+    the test-only facade' invariant from the spec.
+    """
+    from unittest.mock import MagicMock, patch
+
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    symbol = "btcusdt"
+    # No parquet files — the facade will count days as missing without
+    # touching the engine, which keeps the test lightweight.
+
+    fake_engine = MagicMock()
+    fake_engine.run.return_value = None
+    fake_engine.end.return_value = None
+    fake_snapper = MagicMock()
+    fake_snapper.snapshots = []
+
+    with (
+        patch(
+            "backend_nautilus.backtest.engine_runner.build_raw_actors_and_strategy",
+            return_value=([], MagicMock()),
+        ),
+        patch("backend_nautilus.backtest.bar_snapshot_actor.BarSnapshotActor", return_value=fake_snapper),
+        patch("nautilus_trader.backtest.engine.BacktestEngine", return_value=fake_engine),
+    ):
+        from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
+
+        build_nautilus_cache(
+            date_from="2026-03-01",
+            date_to="2026-03-01",
+            symbol=symbol,
+            data_dir=data_dir,
+            cache_dir=cache_dir,
+            chunk_days=2,
+            warmup_days=0,
+            force=True,
+            verbose=False,
+        )
+
+    report_path = cache_dir / "cache_build_report.json"
+    assert not report_path.exists(), (
+        "build_nautilus_cache() (facade) must NOT write cache_build_report.json — "
+        "this sidecar belongs to the CLI main() only (R2 spec invariant)."
+    )

@@ -21,9 +21,11 @@ not falsely validate a strategy-specific partial actor set as reusable cache.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -432,6 +434,78 @@ def _get_registry_keys(registry: Any) -> list[str]:
     return keys
 
 
+def _write_build_report(
+    cache_dir: str,
+    date_from: str,
+    date_to: str,
+    symbol: str,
+    days_attempted: int,
+    days_cached: int,
+    days_skipped_missing_parquet: int,
+    days_failed: int,
+    total_ticks: int,
+    elapsed_seconds: float,
+    errors: list,
+) -> None:
+    """Write cache_build_report.json atomically to <cache_dir>.
+
+    Uses the same mkstemp + json.dump + os.replace primitive as
+    build_cache_range_driver.py::_write_status to guarantee the file is never
+    partially written — a reader always sees a complete JSON or nothing at all.
+
+    Written ONLY by CLI main().  The test-only facade build_nautilus_cache()
+    must never call this function (R2 spec invariant: no FS writes in facade).
+
+    Schema v1:
+        {
+          "schema_version": 1,
+          "generated_at": "<ISO-8601 UTC>",
+          "range": {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"},
+          "symbol": "btcusdt",
+          "counters": {
+              "days_attempted": N,
+              "days_cached": N,
+              "days_skipped_missing_parquet": N,
+              "days_failed": N,
+              "total_ticks": N
+          },
+          "elapsed_seconds": 0.0,
+          "errors": []
+        }
+    """
+    report = {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "range": {"from": date_from, "to": date_to},
+        "symbol": symbol,
+        "counters": {
+            "days_attempted": days_attempted,
+            "days_cached": days_cached,
+            "days_skipped_missing_parquet": days_skipped_missing_parquet,
+            "days_failed": days_failed,
+            "total_ticks": total_ticks,
+        },
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "errors": errors,
+    }
+
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    report_path = cache_path / "cache_build_report.json"
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=str(cache_path), prefix=".tmp_report_", suffix=".json")
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+        os.replace(tmp_name, report_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _log.info("Build report written to %s", report_path)
+
+
 def main() -> None:
     from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
 
@@ -470,6 +544,7 @@ def main() -> None:
     total_ticks = 0
     total_skipped_missing = 0
     total_failed_days = 0
+    all_errors: list[str] = []
     t0 = time.monotonic()
 
     # Build a list of (chunk_days, save_from_day) tuples for dispatch — uses the
@@ -496,6 +571,7 @@ def main() -> None:
                 total_ticks += result.total_ticks
                 total_skipped_missing += result.days_skipped_missing_parquet
                 total_failed_days += result.days_failed
+                all_errors.extend(result.errors)
                 print(f"  Cached: {result.days_cached}d | Ticks: {result.total_ticks:,}")
                 if not result.is_complete:
                     print(
@@ -504,6 +580,7 @@ def main() -> None:
                     )
             except Exception as exc:
                 chunk_failed = True
+                all_errors.append(f"[chunk {i + 1}] Fatal: {exc}")
                 print(f"  ERROR: {exc}")
                 if args.verbose:
                     import traceback
@@ -528,6 +605,7 @@ def main() -> None:
                 if err:
                     failed += 1
                     first_line = err.splitlines()[0] if err else "unknown error"
+                    all_errors.append(f"[{label}] {first_line}")
                     print(f"  {progress} {label} FAILED ({elapsed:.1f}s): {first_line}")
                     if args.verbose:
                         print(err)
@@ -545,17 +623,31 @@ def main() -> None:
             print(f"\n[WARNING] {failed}/{n_total} chunk(s) failed — re-run to retry those days.")
             chunk_failed = True
 
+    # Write the durable build report before any exit — the file must survive even
+    # when the build is partial or a chunk failed (R2: CLI persistence invariant).
+    elapsed = time.monotonic() - t0
+    days_requested = len(days)
+    _write_build_report(
+        cache_dir=args.cache_dir,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        symbol=args.symbol,
+        days_attempted=days_requested,
+        days_cached=total_cached,
+        days_skipped_missing_parquet=total_skipped_missing,
+        days_failed=total_failed_days,
+        total_ticks=total_ticks,
+        elapsed_seconds=elapsed,
+        errors=all_errors,
+    )
+
     # WS-B.4: exit 1 on any chunk failure (sequential or parallel) so CI
     # pipelines detect the error instead of seeing a misleading exit code 0.
     if chunk_failed:
-        elapsed = time.monotonic() - t0
         print(f"\n{'='*60}")
         print(f"FAILED. {total_cached} day(s) cached before failure. Elapsed: {elapsed:.1f}s")
         print(f"{'='*60}")
         sys.exit(1)
-
-    elapsed = time.monotonic() - t0
-    days_requested = len(days)
     is_partial = total_skipped_missing > 0 or total_failed_days > 0
 
     print(f"\n{'='*60}")
