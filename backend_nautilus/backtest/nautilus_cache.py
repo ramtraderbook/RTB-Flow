@@ -72,13 +72,7 @@ class NautilusCacheStorage:
 
     def _key_for(self, date: str, code_hash: str | None = None) -> CacheKey:
         context = resolve_nautilus_cache_context(code_hash=code_hash or _code_hash())
-        return CacheKey(
-            date=date,
-            symbol=context.symbol,
-            code_hash=context.code_hash,
-            actor_plan_hash=context.actor_plan_hash,
-            execution_mode=context.execution_mode,
-        )
+        return CacheKey.from_context(context, date=date)
 
     def _path_for(self, date: str) -> Path:
         return self.cache_dir / self._key_for(date).file_name()
