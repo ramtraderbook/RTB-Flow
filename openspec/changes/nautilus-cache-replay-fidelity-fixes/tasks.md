@@ -63,20 +63,20 @@ Design: §3, ADR-2, ADR-3.
 Spec: `cache-resilience/spec.md` — both requirements.
 Design: §4, ADR-4, ADR-5.
 
-- [ ] 3.1 Write failing test `backend_nautilus/tests/test_cache_is_corrupt_snapshots.py::test_wrong_arity_is_corrupt` — write a gzip pickle with `snapshots=[(123,)]` (arity 1) directly to a cache path; assert `storage._is_corrupt(path) is True`. Confirm FAILS pre-fix (returns `False`).
-- [ ] 3.2 Write failing test `...::test_non_int_timestamp_is_corrupt` — `snapshots=[("notint", {}, {})]`; assert `_is_corrupt() is True`.
-- [ ] 3.3 Write failing test `...::test_non_dict_vals_is_corrupt` — `snapshots=[(123, ["not", "a", "dict"], {})]`; assert `_is_corrupt() is True`.
-- [ ] 3.4 Write no-regression test `...::test_well_formed_pickle_is_not_corrupt` — a valid 3-tuple pickle (`ts: int`, `vals: dict`, `meta: dict`) → `_is_corrupt() is False`.
-- [ ] 3.5 Write no-regression test `...::test_empty_snapshots_pickle_is_not_corrupt` — `snapshots=[]` (as written by `save_empty`, `cache.py:429`) → `_is_corrupt() is False`.
-- [ ] 3.6 Write no-regression test `...::test_legacy_meta_value_not_constrained` — a well-formed 3-tuple where `meta` is `None` (legacy) still passes `_is_corrupt() is False` (per ADR-5, `meta` is unconstrained beyond being present as the 3rd element).
-- [ ] 3.7 Confirm tests 3.1–3.3 FAIL and 3.4–3.6 PASS on current code (establishes the exact before-state).
-- [ ] 3.8 Implement the structural validation block inside `_is_corrupt` (`backend_nautilus/backtest/cache.py:440-457`) exactly per design §4's contract: `snapshots` must be `list`/`tuple`; each entry exactly 3 elements; `ts` must be `int`; `vals` must be `dict`; `meta` unconstrained; empty list passes.
-- [ ] 3.9 Confirm all of 3.1–3.6 GREEN.
-- [ ] 3.10 Write failing test `...::test_load_returns_miss_not_crash_on_corrupt` — `load()` on a structurally corrupt-but-gzip-readable file returns the same "not present" signal as a genuinely missing day (NOT an unhandled exception). Confirm FAILS pre-fix (raises from `_build_day_cache`'s tuple-unpacking, since `load()`'s try/except at lines 537-548 does not wrap the `_build_day_cache` call at line 554).
-- [ ] 3.11 Write failing test `...::test_load_strict_fails_explicitly_not_crash_on_corrupt` — `load_strict()` on the same fixture surfaces an explicit, catchable failure consistent with its existing strict-mode error contract (not a raw `ValueError`/`TypeError` from unpacking).
-- [ ] 3.12 Implement the minimal wiring in `cache.py` so the exact-path branch of `load()`/`load_strict()` routes through the now-authoritative `_is_corrupt` (or guards the `_build_day_cache` call with it) per design §4 "Read contract preserved" — choose whichever wiring requires the smaller diff while keeping `_is_corrupt` as the single source of truth.
-- [ ] 3.13 Confirm tests 3.10–3.11 GREEN.
-- [ ] 3.14 Run full `backend_nautilus/tests/` suite — confirm `check_integrity()` and the build skip-guard (`scripts/build_cache_nautilus.py:224`, `storage._is_corrupt(storage._path_for(k))`) are unaffected for valid caches (no false-reject regression).
+- [x] 3.1 Write failing test `backend_nautilus/tests/test_cache_is_corrupt_snapshots.py::test_wrong_arity_is_corrupt` — write a gzip pickle with `snapshots=[(123,)]` (arity 1) directly to a cache path; assert `storage._is_corrupt(path) is True`. Confirm FAILS pre-fix (returns `False`).
+- [x] 3.2 Write failing test `...::test_non_int_timestamp_is_corrupt` — `snapshots=[("notint", {}, {})]`; assert `_is_corrupt() is True`.
+- [x] 3.3 Write failing test `...::test_non_dict_vals_is_corrupt` — `snapshots=[(123, ["not", "a", "dict"], {})]`; assert `_is_corrupt() is True`.
+- [x] 3.4 Write no-regression test `...::test_well_formed_pickle_is_not_corrupt` — a valid 3-tuple pickle (`ts: int`, `vals: dict`, `meta: dict`) → `_is_corrupt() is False`.
+- [x] 3.5 Write no-regression test `...::test_empty_snapshots_pickle_is_not_corrupt` — `snapshots=[]` (as written by `save_empty`, `cache.py:429`) → `_is_corrupt() is False`.
+- [x] 3.6 Write no-regression test `...::test_legacy_meta_value_not_constrained` — a well-formed 3-tuple where `meta` is `None` (legacy) still passes `_is_corrupt() is False` (per ADR-5, `meta` is unconstrained beyond being present as the 3rd element).
+- [x] 3.7 Confirm tests 3.1–3.3 FAIL and 3.4–3.6 PASS on current code (establishes the exact before-state).
+- [x] 3.8 Implement the structural validation block inside `_is_corrupt` (`backend_nautilus/backtest/cache.py:440-457`) exactly per design §4's contract: `snapshots` must be `list`/`tuple`; each entry exactly 3 elements; `ts` must be `int`; `vals` must be `dict`; `meta` unconstrained; empty list passes.
+- [x] 3.9 Confirm all of 3.1–3.6 GREEN.
+- [x] 3.10 Write failing test `...::test_load_returns_miss_not_crash_on_corrupt` — `load()` on a structurally corrupt-but-gzip-readable file returns the same "not present" signal as a genuinely missing day (NOT an unhandled exception). Confirm FAILS pre-fix (raises from `_build_day_cache`'s tuple-unpacking, since `load()`'s try/except at lines 537-548 does not wrap the `_build_day_cache` call at line 554).
+- [x] 3.11 Write failing test `...::test_load_strict_fails_explicitly_not_crash_on_corrupt` — `load_strict()` on the same fixture surfaces an explicit, catchable failure consistent with its existing strict-mode error contract (not a raw `ValueError`/`TypeError` from unpacking).
+- [x] 3.12 Implement the minimal wiring in `cache.py` so the exact-path branch of `load()`/`load_strict()` routes through the now-authoritative `_is_corrupt` (or guards the `_build_day_cache` call with it) per design §4 "Read contract preserved" — choose whichever wiring requires the smaller diff while keeping `_is_corrupt` as the single source of truth.
+- [x] 3.13 Confirm tests 3.10–3.11 GREEN.
+- [x] 3.14 Run full `backend_nautilus/tests/` suite — confirm `check_integrity()` and the build skip-guard (`scripts/build_cache_nautilus.py:224`, `storage._is_corrupt(storage._path_for(k))`) are unaffected for valid caches (no false-reject regression).
 
 **Commit**: `fix(nautilus-cache): validate snapshots structure in _is_corrupt, treat corrupt-but-readable as cache miss`
 
