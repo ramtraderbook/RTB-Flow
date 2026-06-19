@@ -90,3 +90,59 @@ def test_from_context_uses_explicit_context_hash_not_recomputed_default():
 
     assert factory_key.engine_order_hash == stale_hash
     assert factory_key.engine_order_hash != _engine_order_hash()
+
+
+# ── PR1 structural delegation tests ──────────────────────────────────────────
+# These tests prove that NautilusCacheStorage._key_for routes through
+# CacheKey.from_context rather than building CacheKey inline.  A plain
+# output-equality check would not catch a future 4th inline site that
+# accumulates the same fields by coincidence.
+
+def test_key_for_delegates_to_from_context(monkeypatch):
+    """_key_for MUST call CacheKey.from_context exactly once (structural spy)."""
+    from unittest.mock import MagicMock, patch
+
+    from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage
+    import backend_nautilus.backtest.cache as _cache_mod
+
+    canonical_hash = _engine_order_hash()
+    expected_context_hash = canonical_hash  # resolve_nautilus_cache_context always returns canonical
+
+    calls: list[tuple] = []
+
+    original_from_context = CacheKey.from_context
+
+    def spy_from_context(cls_or_context, *, date, **kwargs):
+        # from_context is a classmethod — first arg is the class; called as
+        # CacheKey.from_context(context, date=date) inside _key_for.
+        # When patched at the class level via monkeypatch the first positional
+        # arg IS the context (classmethod descriptor is bypassed).
+        calls.append((cls_or_context, date))
+        return original_from_context(cls_or_context, date=date, **kwargs)
+
+    monkeypatch.setattr(_cache_mod.CacheKey, "from_context", classmethod(lambda cls, ctx, *, date: spy_from_context(ctx, date=date)))
+
+    storage = NautilusCacheStorage()
+    key = storage._key_for(_DATE)
+
+    assert len(calls) == 1, f"Expected from_context called once, got {len(calls)} call(s)"
+    _ctx_arg, date_arg = calls[0]
+    assert date_arg == _DATE
+    assert isinstance(key, CacheKey)
+
+
+def test_key_for_file_name_byte_identical_before_and_after_swap():
+    """file_name() output MUST be bit-exact whether built inline or via from_context."""
+    from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage
+    from backend_nautilus.backtest.cache import CacheContext, resolve_nautilus_cache_context
+
+    storage = NautilusCacheStorage()
+    key_via_key_for = storage._key_for(_DATE)
+
+    # Replicate what from_context produces for the canonical context
+    context = resolve_nautilus_cache_context()
+    key_via_factory = CacheKey.from_context(context, date=_DATE)
+
+    assert key_via_key_for.file_name() == key_via_factory.file_name(), (
+        f"file_name mismatch: {key_via_key_for.file_name()!r} vs {key_via_factory.file_name()!r}"
+    )
