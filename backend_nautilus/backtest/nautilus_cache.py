@@ -22,6 +22,7 @@ from backend_nautilus.backtest.cache import (
     _engine_order_hash,
     resolve_nautilus_cache_context,
 )
+from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
 
 _log = logging.getLogger(__name__)
 
@@ -233,14 +234,10 @@ def _scan_chunk_days(
     return found, missing
 
 
-def _dates(date_from: str, date_to: str) -> list[tuple[str, int]]:
-    dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    dt_end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    days: list[tuple[str, int]] = []
-    while dt <= dt_end:
-        days.append((dt.strftime("%Y-%m-%d"), int(dt.timestamp() * 1000)))
-        dt += timedelta(days=1)
-    return days
+# NOTE (PR1 — design D1/CORE extraction): the date-enumeration helper that
+# used to live here as a private ``_dates()`` function now lives in
+# backend_nautilus.backtest.cache_build_core.enumerate_days, shared with the
+# CLI (scripts/build_cache_nautilus.py) so both builders cannot drift.
 
 
 def build_nautilus_cache(
@@ -296,29 +293,18 @@ def build_nautilus_cache(
         root = Path(__file__).resolve().parent.parent.parent
         strategies_dir = str(root / "backend" / "signals" / "strategies")
 
-    all_days = _dates(date_from, date_to)
-    chunks: list[list[tuple[str, int]]] = []
-    # Tracks, per chunk, how many LEADING days were injected as warmup (not
-    # part of the user-requested range). Computed explicitly here instead of
-    # inferred from `len(chunk) > warmup_days` below — that inference was
-    # WRONG whenever a chunk's own requested slice happened to be longer than
-    # warmup_days (e.g. chunk 1, which never gets warmup injected since
-    # `i == 0`), silently misclassifying real requested days as warmup days.
-    chunk_warmup_counts: list[int] = []
-    for i in range(0, len(all_days), chunk_days):
-        raw = all_days[i:i + chunk_days]
-        if warmup_days > 0 and i > 0:
-            warmup_start_ms = raw[0][1] - warmup_days * 86_400_000
-            warmup_dt = datetime.fromtimestamp(warmup_start_ms / 1000, tz=timezone.utc)
-            warmup: list[tuple[str, int]] = []
-            for _ in range(warmup_days):
-                warmup.append((warmup_dt.strftime("%Y-%m-%d"), int(warmup_dt.timestamp() * 1000)))
-                warmup_dt += timedelta(days=1)
-            chunks.append(warmup + raw)
-            chunk_warmup_counts.append(warmup_days)
-        else:
-            chunks.append(raw)
-            chunk_warmup_counts.append(0)
+    all_days = enumerate_days(date_from, date_to)
+    # chunk_warmup_counts tracks, per chunk, how many LEADING days were
+    # injected as warmup (not part of the user-requested range). The shared
+    # chunk_with_warmup() (PR1 — design D1/CORE extraction, shared with the
+    # CLI) computes this explicitly instead of inferring it from
+    # `len(chunk) > warmup_days` — that inference was WRONG whenever a
+    # chunk's own requested slice happened to be longer than warmup_days
+    # (e.g. chunk 1, which never gets warmup injected since `i == 0`),
+    # silently misclassifying real requested days as warmup days.
+    chunks, chunk_warmup_counts = chunk_with_warmup(
+        all_days, chunk_days, warmup_days, return_warmup_counts=True
+    )
 
     config = BacktestConfig(
         strategy_file=strategies_dir,

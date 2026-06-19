@@ -90,63 +90,15 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _parse_dates(from_s: str, to_s: str) -> list[tuple[str, int]]:
-    dt = datetime.strptime(from_s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    dt_end = datetime.strptime(to_s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    result = []
-    while dt <= dt_end:
-        result.append((dt.strftime("%Y-%m-%d"), int(dt.timestamp() * 1000)))
-        dt += timedelta(days=1)
-    return result
+from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
 
-
-def _chunk_days(
-    days: list[tuple[str, int]],
-    chunk_size: int,
-    warmup: int,
-    return_warmup_counts: bool = False,
-) -> list[list[tuple[str, int]]] | tuple[list[list[tuple[str, int]]], list[int]]:
-    """Split days into chunks, injecting a warmup prefix into every chunk EXCEPT
-    the first (mirrors ``backend_nautilus/backtest/nautilus_cache.py::build_nautilus_cache``,
-    which only injects warmup when ``i > 0``).
-
-    Chunk 0 must start cold — it represents the leading edge of the user-requested
-    range, and a fresh ``[date_from, date_to]`` replay never has pre-range warmup
-    for its own first segment. Injecting warmup into chunk 0 here but not in the
-    facade made the CLI-built cache for the first chunk diverge from a canonical
-    facade build over the same range — a build-fidelity bug.
-
-    Returns the list of chunks. When ``return_warmup_counts`` is True also returns
-    a parallel list of how many LEADING days in each chunk are injected warmup
-    (not part of the user-requested range) — always 0 for chunk 0, ``warmup`` for
-    chunks 1+. Callers should use this explicit count instead of inferring it from
-    chunk length (``len(chunk) > warmup``), which silently misclassifies real
-    requested days as warmup whenever a chunk's own slice happens to be longer
-    than ``warmup``.
-    """
-    if chunk_size <= 0:
-        chunks = [days]
-        warmup_counts = [0]
-        return (chunks, warmup_counts) if return_warmup_counts else chunks
-
-    chunks = []
-    warmup_counts = []
-    for i in range(0, len(days), chunk_size):
-        raw = days[i:i + chunk_size]
-        if warmup > 0 and i > 0:
-            warmup_start = raw[0][1] - warmup * 86_400_000
-            warmup_days = []
-            w_dt = datetime.fromtimestamp(warmup_start / 1000, tz=timezone.utc)
-            for w in range(warmup):
-                warmup_days.append((w_dt.strftime("%Y-%m-%d"), int(w_dt.timestamp() * 1000)))
-                w_dt += timedelta(days=1)
-            chunks.append(warmup_days + raw)
-            warmup_counts.append(warmup)
-        else:
-            chunks.append(raw)
-            warmup_counts.append(0)
-
-    return (chunks, warmup_counts) if return_warmup_counts else chunks
+# Thin re-exports (PR1 — design D1/CORE extraction). Kept as module-level
+# names because test_chunk_warmup_boundary.py imports these names directly
+# from scripts.build_cache_nautilus; the actual implementation now lives in
+# backend_nautilus.backtest.cache_build_core (shared with the facade) and
+# must stay module-level + picklable for multiprocessing.Pool spawn workers.
+_parse_dates = enumerate_days
+_chunk_days = chunk_with_warmup
 
 
 @dataclass(eq=False)

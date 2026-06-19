@@ -267,3 +267,84 @@ def test_build_nautilus_cache_returns_honest_report_by_default(tmp_path):
     assert result.days_attempted == 2
     assert result.days_skipped_missing_parquet == 2
     assert not result.is_complete, "A fully-missing build must never report is_complete=True"
+
+
+def test_build_nautilus_cache_uses_shared_core_chunk_warmup_functions(tmp_path):
+    """PR1 (design D1) — build_nautilus_cache() must delegate date enumeration
+    and chunk/warmup splitting to the shared
+    backend_nautilus.backtest.cache_build_core functions (the same ones the
+    CLI re-exports as ``_parse_dates``/``_chunk_days``), not a private inline
+    helper. This pins the facade to the CORE module so both builders cannot
+    silently drift apart again.
+    """
+    from unittest.mock import MagicMock, patch
+
+    import backend_nautilus.backtest.cache_build_core as core
+
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    symbol = "btcusdt"
+
+    for day in ["2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04"]:
+        _write_minimal_parquet(data_dir / symbol / "aggTrades" / f"{day}.parquet")
+
+    fake_engine = MagicMock()
+    fake_engine.run.return_value = None
+    fake_engine.end.return_value = None
+    fake_snapper = MagicMock()
+    fake_snapper.snapshots = []
+
+    real_enumerate_days = core.enumerate_days
+    real_chunk_with_warmup = core.chunk_with_warmup
+
+    with (
+        patch(
+            "backend_nautilus.backtest.engine_runner.build_raw_actors_and_strategy",
+            return_value=([], MagicMock()),
+        ),
+        patch("backend_nautilus.backtest.bar_snapshot_actor.BarSnapshotActor", return_value=fake_snapper),
+        patch("nautilus_trader.backtest.engine.BacktestEngine", return_value=fake_engine),
+        patch(
+            "backend_nautilus.data.catalog_helpers.trade_ticks_from_df",
+            return_value=[],
+        ),
+        patch(
+            "backend_nautilus.data.catalog_helpers.bars_from_df",
+            return_value=[],
+        ),
+        patch(
+            "backend_nautilus.backtest.nautilus_cache.enumerate_days",
+            side_effect=real_enumerate_days,
+        ) as spy_enumerate,
+        patch(
+            "backend_nautilus.backtest.nautilus_cache.chunk_with_warmup",
+            side_effect=real_chunk_with_warmup,
+        ) as spy_chunk,
+    ):
+        from backend_nautilus.backtest.nautilus_cache import build_nautilus_cache
+
+        report = build_nautilus_cache(
+            date_from="2026-03-01",
+            date_to="2026-03-04",
+            symbol=symbol,
+            data_dir=data_dir,
+            cache_dir=cache_dir,
+            chunk_days=2,
+            warmup_days=1,
+            force=True,
+            verbose=False,
+        )
+
+    spy_enumerate.assert_called_once_with("2026-03-01", "2026-03-04")
+    spy_chunk.assert_called_once_with(
+        real_enumerate_days("2026-03-01", "2026-03-04"),
+        2,
+        1,
+        return_warmup_counts=True,
+    )
+    # Byte-identical chunk/warmup output through the facade path (no
+    # behavior change from the extraction) — chunk 1 has no warmup (i == 0),
+    # chunk 2 injects exactly 1 warmup day.
+    assert report.days_attempted == 4
+    assert report.days_cached == 4
+    assert report.is_complete
