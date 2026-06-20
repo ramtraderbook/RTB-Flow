@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
 from backend_nautilus.signals.models import MarketMode
 from backend_nautilus.utils.logger import get_logger
 
@@ -34,9 +35,12 @@ class MarketModeClassifier:
         """Clasifica el modo de mercado actual (sync — no async/await).
 
         Args:
-            now_ms: timestamp actual en epoch ms. En backtest debe pasarse el
-                sim-time del replay (no usar wall-clock). Si None, fallback a
-                wall-clock para compatibilidad con código legacy en live.
+            now_ms: timestamp actual en epoch ms. El signal path
+                (yaml_signal_strategy.py -> context_evaluator.py) siempre lo
+                inyecta desde bar.ts_event. now_ms=None es un wiring bug —
+                fail loud. now_ms=0.0 es válido (sim-time explícito, ej.
+                bootstrap de nautilus_cache_evaluator) y NO debe disparar el
+                guard — solo None dispara MissingSimTimeError.
         """
         bar_history = self.registry.get("general", "bar_stats_4h_history")
         vwap_session = self.registry.get("general", "vwap_session")
@@ -78,8 +82,16 @@ class MarketModeClassifier:
         if new_mode != self.current_mode:
             # FIDELITY: usar sim-time pasado por el caller. Sin esto, backtests
             # repetidos con mismos datos producen mode_since distintos
-            # (rompe determinismo end-to-end).
-            self.mode_since = now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000
+            # (rompe determinismo end-to-end). El signal path siempre inyecta
+            # now_ms — None aquí indica un wiring bug, no una condición válida.
+            if now_ms is None:
+                raise MissingSimTimeError(
+                    "MarketModeClassifier.classify() requiere now_ms "
+                    "(sim-time) al cambiar de modo. El signal path siempre "
+                    "lo inyecta desde bar.ts_event — recibir None indica un "
+                    "wiring bug."
+                )
+            self.mode_since = now_ms
             self.current_mode = new_mode
             _mode_log = logger.debug if self._backtest_mode else logger.info
             _mode_log("Modo de mercado cambiado a: %s", new_mode.value)
