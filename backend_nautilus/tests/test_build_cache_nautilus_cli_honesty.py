@@ -251,16 +251,20 @@ def test_build_chunk_excludes_warmup_day_from_missing_data_counter(tmp_path):
     )
 
 
-def test_build_chunk_excludes_warmup_day_from_failed_counter(tmp_path):
-    """A replay exception on an injected WARMUP day must not count toward
-    days_failed when every REQUESTED (save_dates) day succeeds.
+def test_build_chunk_aborts_on_warmup_replay_exception(tmp_path):
+    """A replay exception on an injected WARMUP day aborts the chunk.
 
-    Uses a missing-parquet warmup day (same trigger as the sibling test above)
-    combined with a forced exception path is unnecessary here — the counter
-    gate is identical code for both the missing-data branch and the
-    replay-exception branch (``if day_str in save_dates: ...``), so this test
-    targets the exception branch directly via a patched conversion helper that
-    only raises for the warmup day's timestamp.
+    A mid-chunk replay exception leaves the shared per-chunk engine/actors with
+    partially-updated accumulator state (replay_one_day's finally only clears the
+    DATA QUEUE, not actor state). Continuing would cache the requested day on
+    contaminated state — a silent fidelity break. So the chunk ABORTS:
+
+      - days_failed stays 0 (the warmup day is not a REQUESTED day), but
+      - the requested day is NOT cached (days_cached == 0),
+      - is_complete is False, and
+      - an abort note is recorded in errors.
+
+    The requested day is rebuilt on the next idempotent run with a fresh engine.
     """
     import pandas as pd
 
@@ -309,7 +313,13 @@ def test_build_chunk_excludes_warmup_day_from_failed_counter(tmp_path):
         "A replay exception on a WARMUP day must not inflate days_failed — only "
         "requested (save_dates) days count toward the honesty contract."
     )
-    assert result.is_complete
+    # Contamination guard: the warmup failure aborts the chunk, so the requested
+    # day is NOT cached and the build is reported incomplete with an abort note.
+    assert result.days_cached == 0
+    assert not result.is_complete
+    assert any("abort" in e.lower() for e in result.errors), (
+        f"Expected an abort note in errors, got: {result.errors}"
+    )
 
 
 # ── T5: CLI main() with --allow-partial opts into exit 0 despite skips ───────

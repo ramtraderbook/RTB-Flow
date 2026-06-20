@@ -364,7 +364,21 @@ def _build_chunk(
                 if args.verbose:
                     import traceback
                     traceback.print_exc()
-                continue
+                # ACTOR-STATE CONTAMINATION GUARD: engine + actors are built ONCE
+                # per chunk and replayed continuously day-by-day. replay_one_day's
+                # finally only clears the DATA QUEUE (engine.clear_data()); it does
+                # NOT reset actor accumulators/bar boundaries. So a mid-chunk replay
+                # exception leaves every subsequent day running on PARTIALLY-updated
+                # actor state — those snapshots would be cached as if valid, a silent
+                # fidelity break. ABORT the chunk: days already saved (before this
+                # failure) stay valid; the remaining requested days are left uncached
+                # and rebuilt on the next idempotent run with a fresh engine.
+                _day_kind = "warmup" if is_warmup_day else "requested"
+                result.errors.append(
+                    f"[{day_str}] chunk aborted after {_day_kind}-day replay failure — "
+                    "remaining days left uncached to avoid contaminated actor state."
+                )
+                break
 
             # WU4 (F4): count ticks only AFTER the replay succeeded — a failed day
             # must not inflate total_ticks (reporting honesty; mirrors the facade).
@@ -431,7 +445,7 @@ def _build_chunk(
 
 def _build_chunk_worker(
     args_tuple: tuple,
-) -> tuple[str, float, str | None, int, int, int, int]:
+) -> tuple[str, float, str | None, int, int, int, int, list[str]]:
     """Top-level worker for multiprocessing.Pool — Windows spawn-safe.
 
     Must be a module-level function so that ``multiprocessing`` (spawn mode on
@@ -444,7 +458,13 @@ def _build_chunk_worker(
 
     Returns:
         (label, elapsed_seconds, error_or_None, days_cached, total_ticks,
-         days_skipped_missing_parquet, days_failed)
+         days_skipped_missing_parquet, days_failed, chunk_errors)
+
+    ``chunk_errors`` is ``result.errors`` (per-day replay failures AND
+    engine.end() shutdown failures recorded via ``finalize_engine``). Without
+    propagating it, the parallel path silently dropped those errors — a build
+    whose only failure was a broken shutdown would report a clean ``Done.`` and
+    exit 0, hiding the problem (the sequential path already collected them).
     """
     import time as _time
     chunk_days_list, save_from_day, args = args_tuple
@@ -456,10 +476,11 @@ def _build_chunk_worker(
             label, _time.monotonic() - t0, None,
             result.days_cached, result.total_ticks,
             result.days_skipped_missing_parquet, result.days_failed,
+            list(result.errors),
         )
     except Exception as exc:
         import traceback as _tb
-        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0)
+        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0, [])
 
 
 def _get_registry_keys(registry: Any) -> list[str]:
@@ -633,7 +654,7 @@ def main() -> None:
 
         print(f"\n[Parallel] Dispatching {n_total} chunks to {workers} worker(s)...")
         with _mp.Pool(processes=workers) as pool:
-            for label, elapsed, err, cached, ticks, skipped_missing, failed_days in pool.imap_unordered(
+            for label, elapsed, err, cached, ticks, skipped_missing, failed_days, chunk_errors in pool.imap_unordered(
                 _build_chunk_worker, worker_args
             ):
                 completed += 1
@@ -650,9 +671,16 @@ def main() -> None:
                     total_ticks += ticks
                     total_skipped_missing += skipped_missing
                     total_failed_days += failed_days
+                    # Propagate per-chunk errors (per-day failures + engine.end()
+                    # shutdown failures) so the durable report and the exit code
+                    # reflect them — previously dropped in the parallel path.
+                    all_errors.extend(chunk_errors)
                     partial_note = ""
-                    if skipped_missing or failed_days:
-                        partial_note = f" [PARTIAL skipped={skipped_missing} failed={failed_days}]"
+                    if skipped_missing or failed_days or chunk_errors:
+                        partial_note = (
+                            f" [PARTIAL skipped={skipped_missing} failed={failed_days}"
+                            f" errors={len(chunk_errors)}]"
+                        )
                     print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}{partial_note}")
 
         if failed:
@@ -684,14 +712,19 @@ def main() -> None:
         print(f"FAILED. {total_cached} day(s) cached before failure. Elapsed: {elapsed:.1f}s")
         print(f"{'='*60}")
         sys.exit(1)
-    is_partial = total_skipped_missing > 0 or total_failed_days > 0
+    # A build is partial/unclean if any requested day was skipped or failed, OR
+    # if any error was recorded (e.g. an engine.end() shutdown failure that did
+    # not fail a day). Without the bool(all_errors) term a broken shutdown would
+    # print a clean "Done." and exit 0, hiding it (C4).
+    is_partial = total_skipped_missing > 0 or total_failed_days > 0 or bool(all_errors)
 
     print(f"\n{'='*60}")
     if is_partial:
         print(f"PARTIAL BUILD. {total_cached} day(s) cached in {elapsed:.1f}s")
         print(
             f"  Requested: {days_requested}  Cached: {total_cached}  "
-            f"Skipped (missing data): {total_skipped_missing}  Failed: {total_failed_days}"
+            f"Skipped (missing data): {total_skipped_missing}  Failed: {total_failed_days}  "
+            f"Errors: {len(all_errors)}"
         )
     else:
         print(f"Done. {total_cached} day(s) in {elapsed:.1f}s")

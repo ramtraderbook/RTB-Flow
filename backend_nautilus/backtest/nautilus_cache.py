@@ -435,7 +435,21 @@ def build_nautilus_cache(
                     if not is_warmup_day:
                         report.days_failed += 1
                         report.errors.append(f"{day_str}: {type(exc).__name__}({exc})")
-                    continue
+                    # ACTOR-STATE CONTAMINATION GUARD (mirrors _build_chunk in the
+                    # CLI): engine + actors are built once per chunk and replayed
+                    # continuously. replay_one_day's finally clears only the DATA
+                    # QUEUE, not actor accumulators/bar boundaries, so every day
+                    # after a mid-chunk failure would run on partially-updated actor
+                    # state and be cached as if valid — a silent fidelity break.
+                    # ABORT the chunk: already-saved days stay valid; the remaining
+                    # requested days are left uncached and rebuilt next run with a
+                    # fresh engine.
+                    _day_kind = "warmup" if is_warmup_day else "requested"
+                    report.errors.append(
+                        f"{day_str}: chunk aborted after {_day_kind}-day replay failure — "
+                        "remaining days left uncached to avoid contaminated actor state."
+                    )
+                    break
 
                 # WU4 (F4): count ticks only AFTER the replay succeeded — a failed
                 # day must not inflate total_ticks (reporting honesty).

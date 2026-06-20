@@ -113,9 +113,12 @@ def test_sequential_exits_0_on_success(tmp_path):
 
         import scripts.build_cache_nautilus as m
 
-        # Patch _build_chunk to succeed
+        # Patch _build_chunk to succeed. The sequential main() loop reads named
+        # attributes (result.days_cached, ...), so return a real BuildChunkResult
+        # (a clean default = no skips/failures/errors → is_complete True → exit 0)
+        # rather than a bare legacy 3-tuple.
         def _ok_chunk(chunk_days, save_from_day, args):
-            return (0, 0, 0.0)
+            return m.BuildChunkResult()
 
         m._build_chunk = _ok_chunk
 
