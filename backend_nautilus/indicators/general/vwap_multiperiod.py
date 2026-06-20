@@ -8,6 +8,8 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
+
 if TYPE_CHECKING:
     pass  # BinanceRESTClient not available in nautilus context
 
@@ -316,15 +318,20 @@ class MultiPeriodVWAPCalculator:
             trade_timestamp_ms: Timestamp en milisegundos (para tap tracking).
         """
         self._current_price = trade_price
-        # En backtest los trades siempre vienen con timestamp del exchange.
-        # Si por algun motivo no llega, usamos el último visto (sim-time);
-        # en último caso fallback a wall-clock para no romper en live.
+        # En backtest los trades siempre vienen con timestamp del exchange,
+        # inyectado por el Actor. Si no llega y tampoco hay sim-time previo,
+        # es un wiring bug — fail loud en lugar de filtrar wall-clock.
         if trade_timestamp_ms:
             now_s = trade_timestamp_ms / 1000
         elif self._last_ts_s > 0:
             now_s = self._last_ts_s
         else:
-            now_s = datetime.now(timezone.utc).timestamp()
+            raise MissingSimTimeError(
+                "MultiPeriodVWAPCalculator.update_with_trade() requiere "
+                "trade_timestamp_ms (sim-time) o un _last_ts_s previo. El "
+                "Actor siempre lo inyecta — recibir 0/None en el primer "
+                "trade indica un wiring bug, no una condición de runtime válida."
+            )
         self._last_ts_s = now_s
 
         # Weekly
@@ -468,7 +475,14 @@ class MultiPeriodVWAPCalculator:
         # vs is_active leído en wall-time, dando taps "siempre activos" o
         # "nunca activos" en backtest. Bug crítico para strategies que usen
         # vwap_*_tap como condition.
-        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
+        if self._last_ts_s <= 0:
+            raise MissingSimTimeError(
+                "MultiPeriodVWAPCalculator.get_indicators() requiere que "
+                "update_with_trade() haya sido llamado al menos una vez con "
+                "sim-time válido. El Actor siempre llama update_with_trade() "
+                "antes — _last_ts_s<=0 indica un wiring bug."
+            )
+        now_s = self._last_ts_s
 
         def _deviation(vwap: float | None) -> tuple[float | None, str | None]:
             if vwap is None or vwap == 0 or price == 0:
