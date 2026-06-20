@@ -1,7 +1,7 @@
 """AggressiveOrderTracker — Tracking mejorado de órdenes agresivas whale/large."""
 from __future__ import annotations
 import bisect
-import time
+import time  # noqa: F401 — referenced by wall-clock-leak parity tests via monkeypatch
 from collections import deque
 
 from backend_nautilus.indicators.errors import MissingSimTimeError

@@ -1,7 +1,7 @@
 """SweepDetector — Detecta barridas agresivas de liquidez en el orderbook."""
 from __future__ import annotations
 from collections import deque
-import time
+import time  # noqa: F401 — referenced by wall-clock-leak parity tests via monkeypatch
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
 

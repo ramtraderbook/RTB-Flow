@@ -1,9 +1,10 @@
 """PriceLevelsActor — NautilusTrader Actor for PriceLevelTracker (NO wall-clock, fidelity critical).
 
 Wall-clock discipline:
-- price_levels.py has datetime.now() fallbacks in update() and initialize_from_klines().
-  Both dead paths in Actor: we always pass ts_ms > 0 to update(), and initialize_from_klines()
-  uses klines[-1]['timestamp'] which is always set by aggregate_klines_1d output.
+- price_levels.py raises MissingSimTimeError (fail-loud) on absent sim-time in update()
+  and initialize_from_klines() — the wall-clock fallback was removed. The Actor always passes
+  ts_ms > 0 to update(), and initialize_from_klines() uses klines[-1]['timestamp'] which is
+  always set by aggregate_klines_1d output (invariant: day_key * 86_400_000 > 0).
 
 Subscriptions:
 - TradeTick: update() + throttled get_breakout_indicators() publish (250ms sim-time)

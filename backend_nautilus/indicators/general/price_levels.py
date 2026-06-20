@@ -32,7 +32,7 @@ def _current_period_start(period: str, now: datetime) -> datetime:
 
     Args:
         period: nombre del período ('daily', 'weekly', etc.).
-        now: datetime de referencia (del exchange en backtest, datetime.now() en live).
+        now: datetime de referencia (sim-time del exchange, inyectado por el Actor en backtest y live).
     """
     if period == "daily":
         return now.replace(hour=0, minute=0, second=0, microsecond=0)

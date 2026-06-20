@@ -101,9 +101,9 @@ class NakedVPOCTracker:
         Args:
             current_price: precio actual.
             timeframe: si se pasa, solo evalúa ese TF.
-            now_ts_ms: sim-time del momento del check (en ms). En backtest
-                debe pasarse para que `visited_at` sea sim-time. Si None,
-                cae a wall-clock (live default).
+            now_ts_ms: sim-time del momento del check (en ms). El Actor siempre
+                lo inyecta desde tick.ts_event/bar (backtest y live). Si None o
+                <= 0, lanza MissingSimTimeError (fail-loud, fidelity).
 
         Retorna lista de VPOCs recién visitados.
         """
