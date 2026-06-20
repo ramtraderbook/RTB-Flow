@@ -22,7 +22,13 @@ from backend_nautilus.backtest.cache import (
     _engine_order_hash,
     resolve_nautilus_cache_context,
 )
-from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, finalize_engine, replay_one_day
+from backend_nautilus.backtest.cache_build_core import (
+    assert_full_canonical_plan,
+    chunk_with_warmup,
+    enumerate_days,
+    finalize_engine,
+    replay_one_day,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -322,6 +328,7 @@ def build_nautilus_cache(
 
     storage = CacheStorage(cache_path)
     plan = full_actor_plan()
+    assert_full_canonical_plan(plan)  # guard (A2): raises CacheBuildPlanError if plan is not full-canonical
     context = resolve_nautilus_cache_context(
         symbol=symbol,
         execution_mode=execution_mode,

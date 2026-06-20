@@ -770,3 +770,17 @@ verification only)**. The automated nautilus-testnet-smoke-gate is the promotion
 - Mid-trade restart: position reconciliation after a crash is not in scope for WU 4.5.
 - Instrument pre-seed is skipped on --testnet-exec; BinanceFuturesInstrumentProvider
   fetches the real instrument on connect.
+
+
+---
+
+### Deferred follow-up — actor_planner.py into code_hash (next deliberate rebuild)
+
+`nautilus-cache-hash-and-copy-hardening` (Change #2 of 2) added a build-time full-plan GUARD
+(`assert_full_canonical_plan`) that neutralizes the latent `actor_planner.py` `code_hash` gap WITHOUT
+bumping `code_hash` — so the existing cache stays valid and no rebuild is forced by that change.
+
+When you next run a deliberate full rebuild (after all bugs are fixed, ~26h+), ALSO append
+`actor_planner.py` to `_compute_hash_for_backend_nautilus`'s specific-files list in the same pass.
+The bump is free during a rebuild you are running anyway, and it closes the latent gap permanently.
+Values remain bit-exact (the bump invalidates files, not indicator math).
