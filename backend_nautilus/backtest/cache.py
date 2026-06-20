@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import tempfile
@@ -452,9 +453,61 @@ class CacheStorage:
             data = self._read_raw(path)
             fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
             self._raw_key(data, fallback)
+            # WU3 (F3): also validate the snapshots payload STRUCTURE. A pickle
+            # that reads back and has a syntactically valid key block but a
+            # malformed snapshots payload (wrong tuple arity, non-dict values)
+            # would otherwise pass this guard, then crash deep inside
+            # _build_day_cache when load()/load_strict() unpack it. A
+            # structurally-corrupt-but-readable file must be reported corrupt.
+            self._validate_snapshot_payload_structure(data)
         except Exception:
             return True
         return False
+
+    def _validate_snapshot_payload_structure(self, data: dict[str, Any]) -> None:
+        """Validate the shape of ``data['snapshots']`` without imposing minimums.
+
+        Contract (WU3/F3): ``snapshots`` must be a list whose every entry is a
+        3-element ``(timestamp, values, metadata)`` tuple — matching exactly
+        what ``save()`` writes (``(s.timestamp_ms, s.values, s.metadata)``).
+        ``timestamp`` must be numeric; ``values``/``metadata`` must be dicts or
+        ``None``. An EMPTY list is valid (days with no 5m bar closes). This is a
+        STRUCTURE check only — it imposes NO count/warmup/schema minimum, so it
+        never hard-rejects an otherwise-valid (incl. legacy) payload.
+
+        Raises ``CacheInvalidSnapshotError`` on the first malformed entry.
+        """
+        snaps = data.get("snapshots", [])
+        if not isinstance(snaps, list):
+            raise CacheInvalidSnapshotError(
+                f"snapshots payload is not a list: type={type(snaps).__name__}"
+            )
+        for idx, entry in enumerate(snaps):
+            if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] is not a 3-element (ts, values, metadata) tuple: {entry!r}"
+                )
+            ts, vals, meta = entry
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] timestamp is not numeric: {ts!r}"
+                )
+            # A non-finite timestamp (inf/nan) passes the numeric isinstance
+            # check but explodes in _build_day_cache's int(ts) (OverflowError /
+            # ValueError). Reject it here so load_strict() surfaces the named
+            # contract error instead of a raw arithmetic exception.
+            if isinstance(ts, float) and not math.isfinite(ts):
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] timestamp is not finite: {ts!r}"
+                )
+            if vals is not None and not isinstance(vals, dict):
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] values is not a dict: type={type(vals).__name__}"
+                )
+            if meta is not None and not isinstance(meta, dict):
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] metadata is not a dict: type={type(meta).__name__}"
+                )
 
     def _raw_key(self, data: dict[str, Any], fallback: CacheKey) -> CacheKey:
         raw = data.get("key") or {
@@ -551,7 +604,23 @@ class CacheStorage:
         if stale:
             self._warn_stale(key, stored_key)
             return None
-        return self._build_day_cache(data, stored_key)
+        # WU3 (F3): a structurally-corrupt-but-readable snapshots payload must
+        # be treated as a miss, not crash the caller inside _build_day_cache.
+        # Validate structure first so load() stays consistent with _is_corrupt
+        # and load_strict() (e.g. a bool/non-finite timestamp that int() would
+        # silently coerce or blow up is rejected uniformly as a miss).
+        try:
+            self._validate_snapshot_payload_structure(data)
+            return self._build_day_cache(data, stored_key)
+        except Exception as exc:
+            _log.warning(
+                "Corrupt nautilus_native cache payload ignored on load: "
+                "path=%s date=%s exception=%s",
+                path,
+                key.date,
+                exc,
+            )
+            return None
 
     def load_strict(self, key: CacheKey) -> DayCache:
         """Load and validate one day, raising named cache-contract errors."""
@@ -585,6 +654,10 @@ class CacheStorage:
                 "stale_fields=['source']"
             )
 
+        # WU3 (F3): validate payload STRUCTURE before building so a malformed
+        # snapshots payload raises the named CacheInvalidSnapshotError contract
+        # error instead of a raw unpacking ValueError deep inside _build_day_cache.
+        self._validate_snapshot_payload_structure(data)
         day = self._build_day_cache(data, stored_key)
         self._validate_snapshots(day)
         return day
