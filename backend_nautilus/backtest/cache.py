@@ -287,33 +287,46 @@ class DayCache:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def snapshot_copy(store: dict[str, Any]) -> dict[str, Any]:
-    """Copia defensiva de un nivel del store del registry.
+def isolate_containers(value: Any) -> Any:
+    """Copia recursiva de aislamiento para contenedores mutables del registry.
 
-    Rompe la referencia compartida de los contenedores mutables top-level
-    (listas/dicts como ``cvd_history_{tf}``) para que una mutación in-place
-    posterior del actor no corrompa retroactivamente snapshots ya capturados.
-    ``CacheWriter`` acumula todos los snapshots del día en memoria antes de un
-    único ``save()``, así que sin esta copia una mutación tardía sangraría hacia
-    snapshots anteriores.
+    Reconstruye recursivamente dict/list/set/tuple para que ningún contenedor
+    mutable (ni un mutable envuelto dentro de un tuple) sea compartido entre
+    snapshots o entre contextos de estrategia en modo batch.  Los scalars
+    inmutables (int, float, str, bool, None) se devuelven por referencia —
+    no pueden mutarse in-place, así que compartirlos es seguro y barato.
 
-    Un nivel alcanza para el stream actual: aunque existen contenedores
-    doblemente anidados (ej. ``bar_stats_4h_history`` es una lista de dicts),
-    NINGUNO se muta in-place después de publicarse al registry — los actores
-    construyen siempre objetos frescos en cada publish. Si un actor futuro
-    mutara in-place un dict anidado ya publicado, esta copia de un nivel NO lo
-    protegería y habría que recursar. Un deepcopy completo sería innecesariamente
-    caro (~900+ keys x N snapshots por barra). Mismo patrón que la inyección por
-    contexto en ``nautilus_cache_evaluator``.
+    PRECONDICIÓN: los valores del snapshot son acíclicos (con forma de JSON).
+    Se usa recursión directa sin detección de ciclos (memo); no agregar manejo
+    de ciclos aquí — los valores del registry nunca son auto-referenciales.
     """
-    return {
-        key: (
-            list(value) if isinstance(value, list)
-            else dict(value) if isinstance(value, dict)
-            else value
-        )
-        for key, value in store.items()
-    }
+    if isinstance(value, dict):
+        return {k: isolate_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [isolate_containers(v) for v in value]
+    if isinstance(value, set):
+        return {isolate_containers(v) for v in value}
+    if isinstance(value, tuple):
+        return tuple(isolate_containers(v) for v in value)
+    # Scalar inmutable (int, float, str, bool, None) — seguro compartir.
+    return value
+
+
+def snapshot_copy(store: dict[str, Any]) -> dict[str, Any]:
+    """Copia defensiva recursiva del store del registry (write path).
+
+    Reconstruye el dict de top-level y aplica ``isolate_containers`` a cada
+    valor para aislar recursivamente los contenedores mutables anidados
+    (ej. ``bar_stats_4h_history`` es una lista de dicts; el one-level copy
+    anterior dejaba los dicts internos compartidos entre snapshots, lo que
+    permitía que una mutación tardía del actor corrompiera snapshots previos).
+
+    ``CacheWriter`` acumula todos los snapshots del día en memoria antes del
+    único ``save()``, por lo que sin este aislamiento una mutación tardía
+    sangraría hacia snapshots anteriores.  Los scalars inmutables se comparten
+    por referencia para evitar copias innecesarias.
+    """
+    return {key: isolate_containers(value) for key, value in store.items()}
 
 
 class CacheWriter:

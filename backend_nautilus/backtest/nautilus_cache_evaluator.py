@@ -20,6 +20,7 @@ from backend_nautilus.backtest.cache import (
     CacheStorage,
     DayCache,
     RegistrySnapshot,
+    isolate_containers,
     resolve_nautilus_cache_context,
 )
 
@@ -261,18 +262,15 @@ def _feed_snapshot(
     registry = ctx.registry
 
     # Inject non-None values into the per-strategy registry.
-    # Shallow-copy list/dict values so each context owns its own mutable
-    # container — the snapshot dict is shared across all N contexts, so
-    # storing it by reference would allow one context's mutation to silently
-    # corrupt sibling registries (ADR-2 isolation contract).
+    # Aplica isolate_containers para aislar recursivamente los contenedores
+    # mutables anidados (ej. bar_stats_*_history es list[dict]): el snapshot
+    # dict es compartido por todos los N contextos del batch, y sin aislamiento
+    # recursivo la mutación in-place de un dict anidado en un contexto corrompe
+    # silenciosamente los registries hermanos (ADR-2 isolation contract).
     for key, value in values.items():
         if value is not None:
             try:
-                safe_value = (
-                    list(value) if isinstance(value, list)
-                    else dict(value) if isinstance(value, dict)
-                    else value
-                )
+                safe_value = isolate_containers(value)
                 registry.set(key, safe_value)
             except Exception:
                 ctx.dropped_values += 1
