@@ -46,16 +46,14 @@ BACKTEST_PATHS = (
 # fallbacks covered by actor tests injecting sim-time). Keep this list explicit
 # so new wall-clock calls are blocked unless justified.
 ALLOWLIST: dict[str, str] = {
-    "backend_nautilus/signals/market_mode.py": "fallback when now_ms is None",
-    "backend_nautilus/indicators/general/vwap_multiperiod.py": "legacy/live init helpers and fallback branches",
-    "backend_nautilus/indicators/general/volume_profile.py": "nearest-profile fallback branch",
-    "backend_nautilus/indicators/orderflow/aggressive.py": "fallback now_ts when caller omits sim-time",
-    "backend_nautilus/indicators/orderflow/trapped.py": "fallback now_ts when caller omits sim-time",
-    "backend_nautilus/indicators/orderflow/sweep.py": "fallback now_ts in helper methods",
-    "backend_nautilus/indicators/orderflow/footprint.py": "fallback timestamp path outside actor-driven replay",
+    # Tier 2a (nautilus-cache-hash-wallclock-fidelity) converted the silent
+    # wall-clock fallbacks in market_mode.py, vwap.py, volume_profile.py,
+    # aggressive.py, trapped.py, sweep.py, footprint.py, price_levels.py to
+    # fail-loud MissingSimTimeError — those files no longer call
+    # time.time()/time.monotonic()/datetime.now() in decision paths and were
+    # removed from this allowlist.
+    "backend_nautilus/indicators/general/vwap_multiperiod.py": "legacy/live REST init helpers (initialize, update_daily) — out of Tier 2a scope, untouched",
     "backend_nautilus/backtest/nautilus_cache.py": "perf telemetry and cache capture timestamp",
-    "backend_nautilus/indicators/general/vwap.py": "legacy fallback branches; actor path injects sim-time",
-    "backend_nautilus/indicators/general/price_levels.py": "session bootstrap fallback when no sim timestamp provided",
     "backend_nautilus/backtest/report.py": "filesystem/report naming timestamp only, not decision path",
 }
 
@@ -122,7 +120,9 @@ def test_ast_scan_covers_signal_paths():
         "backend_nautilus/signals/trigger_evaluator.py",
     }
     assert expected.issubset(scanned)
-    assert "backend_nautilus/signals/market_mode.py" in ALLOWLIST
+    # Tier 2a removed market_mode.py's wall-clock fallback (now fail-loud via
+    # MissingSimTimeError), so it must NOT be in the allowlist anymore.
+    assert "backend_nautilus/signals/market_mode.py" not in ALLOWLIST
 
 
 class TimeLeakError(AssertionError):

@@ -66,7 +66,7 @@ action needed at merge).
 Spec: `specs/fidelity/spec.md`. Goal G2. Risks R1, R2. Each calculator file is its own work unit —
 they are independent of each other and can be committed/reviewed separately.
 
-### T2a.0 — Add `MissingSimTimeError` [no dependents block on this, but land first]
+### T2a.0 — Add `MissingSimTimeError` [no dependents block on this, but land first] [x]
 
 - **File**: choose a shared location already imported by all affected calculators — recommend
   `backend_nautilus/indicators/errors.py` if it exists, otherwise add a small new module
@@ -82,7 +82,7 @@ they are independent of each other and can be committed/reviewed separately.
   ```
 - **Verify**: importable from all 9 affected calculator files without circular import errors.
 
-### T2a.1 — `indicators/general/vwap.py` [parallel after T2a.0]
+### T2a.1 — `indicators/general/vwap.py` [parallel after T2a.0] [x]
 
 - **`update_trade` (`:129-136`)**: replace
   ```python
@@ -110,7 +110,7 @@ they are independent of each other and can be committed/reviewed separately.
   (or its sibling unit test file if calculator unit tests live separately from parity tests).
 - **Verify**: `pytest backend_nautilus/tests/test_vwap_parity.py -v` green; new raise tests pass.
 
-### T2a.2 — `indicators/general/vwap_multiperiod.py` [parallel after T2a.0]
+### T2a.2 — `indicators/general/vwap_multiperiod.py` [parallel after T2a.0] [x]
 
 - **Scope is narrow** — touch ONLY `update_with_trade` (`:322-327`) and `get_indicators` (`:471`).
 - **DO NOT TOUCH** `initialize()`/`update_daily()` wall-clock calls at `:163,180,210,246,399,420,446`
@@ -127,7 +127,7 @@ they are independent of each other and can be committed/reviewed separately.
   not touch the live REST helpers).
 - **Verify**: `pytest backend_nautilus/tests/test_vwap_multiperiod_parity.py -v` green.
 
-### T2a.3 — `indicators/orderflow/sweep.py` [parallel after T2a.0]
+### T2a.3 — `indicators/orderflow/sweep.py` [parallel after T2a.0] [x]
 
 - **`snapshot_window` (`:214`)** and **`get_all_indicators` (`:298`)**: replace
   `now_ts = now_ts_s if now_ts_s is not None else time.time()` (and the `:298` `now_ts_ms`
@@ -135,7 +135,7 @@ they are independent of each other and can be committed/reviewed separately.
 - **Test**: add raise-on-`None` cases to `backend_nautilus/tests/test_sweep_parity.py`.
 - **Verify**: `pytest backend_nautilus/tests/test_sweep_parity.py -v` green.
 
-### T2a.4 — `indicators/orderflow/aggressive.py` [parallel after T2a.0]
+### T2a.4 — `indicators/orderflow/aggressive.py` [parallel after T2a.0] [x]
 
 - **4 sites**: `:254,319,346,401`, all the same pattern
   `now_ts = now_ts_s if now_ts_s is not None else time.time()`. Replace each with raise-on-`None`.
@@ -143,14 +143,14 @@ they are independent of each other and can be committed/reviewed separately.
   `backend_nautilus/tests/test_aggressive_parity.py`.
 - **Verify**: `pytest backend_nautilus/tests/test_aggressive_parity.py -v` green.
 
-### T2a.5 — `indicators/orderflow/trapped.py` [parallel after T2a.0]
+### T2a.5 — `indicators/orderflow/trapped.py` [parallel after T2a.0] [x]
 
 - **1 site**: `:196`, `now_ts = now_ts_s if now_ts_s is not None else time.time()`. Replace with
   raise-on-`None`.
 - **Test**: add raise-on-`None` case to `backend_nautilus/tests/test_trapped_parity.py`.
 - **Verify**: `pytest backend_nautilus/tests/test_trapped_parity.py -v` green.
 
-### T2a.6 — `indicators/general/volume_profile.py` [parallel after T2a.0]
+### T2a.6 — `indicators/general/volume_profile.py` [parallel after T2a.0] [x]
 
 - **2 sites**: `:512` and `:931`, both `now_dt = datetime.now(timezone.utc)` reached only when the
   sim-time argument is absent (per design D2 evidence). Replace each with raise-on-missing-input
@@ -161,14 +161,14 @@ they are independent of each other and can be committed/reviewed separately.
   and the other at `:512`).
 - **Verify**: `pytest backend_nautilus/tests/test_volume_profile_parity.py -v` green.
 
-### T2a.7 — `indicators/orderflow/footprint.py` [parallel after T2a.0]
+### T2a.7 — `indicators/orderflow/footprint.py` [parallel after T2a.0] [x]
 
 - **1 site**: `:111`, `now_dt = datetime.now(timezone.utc)`. Replace with raise-on-missing-input.
   (Line `:525` is a comment only — do not touch.)
 - **Test**: add raise-on-missing-sim-time case to `backend_nautilus/tests/test_footprint_parity.py`.
 - **Verify**: `pytest backend_nautilus/tests/test_footprint_parity.py -v` green.
 
-### T2a.8 — `indicators/general/price_levels.py` [parallel after T2a.0]
+### T2a.8 — `indicators/general/price_levels.py` [parallel after T2a.0] [x]
 
 - **`initialize_from_klines` (`:154-171`, the seed-path method)**: replace the
   `ref_now = datetime.fromtimestamp(...) if last_ts else datetime.now(timezone.utc)` branch
@@ -189,7 +189,7 @@ they are independent of each other and can be committed/reviewed separately.
   - raise case for `update` when `ts_ms` is `None`/`0` and no prior state.
 - **Verify**: `pytest backend_nautilus/tests/test_price_levels_parity.py -v` green.
 
-### T2a.9 — `signals/market_mode.py` [parallel after T2a.0]
+### T2a.9 — `signals/market_mode.py` [parallel after T2a.0] [x]
 
 - **1 site**: `:82`,
   `self.mode_since = now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000`.
@@ -204,7 +204,7 @@ they are independent of each other and can be committed/reviewed separately.
 - **Verify**: `pytest backend_nautilus/tests/test_signal_parity.py -v` green; signal-path trace
   documented in the commit message or PR description.
 
-### T2a.10 — Shrink the AST scanner allowlist [depends on T2a.1–T2a.9 all landed]
+### T2a.10 — Shrink the AST scanner allowlist [depends on T2a.1–T2a.9 all landed] [x]
 
 - **File**: `backend_nautilus/tests/test_no_wall_clock_backtest_paths.py:48-60`.
 - **Remove these entries** (their only banned call was the now-removed fallback — confirmed by
@@ -229,7 +229,7 @@ they are independent of each other and can be committed/reviewed separately.
   (50k-tick bounded replay with monkeypatched `time.time`/`time.monotonic`/`datetime.now` raising,
   completes without hitting any of them).
 
-### T2a.11 — Determinism regression check [depends on T2a.1–T2a.10]
+### T2a.11 — Determinism regression check [depends on T2a.1–T2a.10] [x]
 
 - **Run**: `pytest backend/tests/test_backtest_determinism.py -v` — must stay green, byte-identical
   output, since Tier 2a only changes failure behavior on an already-dead branch.
