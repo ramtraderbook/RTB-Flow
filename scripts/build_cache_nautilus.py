@@ -398,10 +398,15 @@ def _build_chunk(
                     },
                 )
 
-                # Check if already cached and skip unless forced
-                if not args.force and storage.exists(key):
+                # Check if already cached and skip unless forced. An already-cached
+                # (and readable) day still counts toward days_cached so the CLI
+                # report matches the facade (build_nautilus_cache) and never
+                # under-reports coverage on a re-run over a partially-cached range.
+                # A corrupt-but-present file falls through to a rebuild.
+                if not args.force and storage.exists(key) and not storage._is_corrupt(storage._path_for(key)):
                     if args.verbose:
                         print(f"  [{day_str}] Already cached, skipping")
+                    result.days_cached += 1
                 else:
                     storage.save(day_cache)
                     result.days_cached += 1

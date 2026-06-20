@@ -202,7 +202,7 @@ def spot_check_day_against_fresh(
         )
 
     # ── Fresh Nautilus replay ──────────────────────────────────────────────────
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from decimal import Decimal
 
     from nautilus_trader.backtest.config import BacktestEngineConfig
@@ -229,7 +229,17 @@ def spot_check_day_against_fresh(
     plan = full_actor_plan()
 
     day_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    replay_start_ms = int(day_dt.timestamp() * 1000)
+    # The seed boundary must align with the warmup-tick-replay start, NOT the
+    # target midnight.  At build time the engine seeds klines/OI at the chunk
+    # start (== first warmup day, ``chunk[0][1]``) and replays ticks forward from
+    # there.  Anchoring the seed at the target while ALSO replaying ``warmup_days``
+    # of warmup ticks below would DOUBLE-COUNT the warmup window (klines seeded
+    # through the target AND the same days replayed as ticks), diverging from the
+    # build and producing a false ``SpotCheckError`` on a valid cache (and, in the
+    # tail, masking a real divergence with a false PASS).  ``warmup_days == 0``
+    # (cold chunk-0 day) keeps the original target-midnight boundary, matching the
+    # build's cold ``chunk[0][1]``.
+    replay_start_ms = int((day_dt - timedelta(days=warmup_days)).timestamp() * 1000)
 
     config = BacktestConfig(
         strategy_file=_strats,
@@ -278,7 +288,7 @@ def spot_check_day_against_fresh(
 
     # ── Warmup replay (seeds indicator history, same as chunk build) ───────────
     if warmup_days > 0:
-        from datetime import date as _date, timedelta
+        from datetime import date as _date
 
         target_d = _date.fromisoformat(day)
         # Replay warmup days in ascending order through the same engine so that
@@ -289,9 +299,14 @@ def spot_check_day_against_fresh(
             warmup_day_str = (target_d - timedelta(days=offset)).isoformat()
             w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
             if not w_agg_path.exists():
-                _log.debug(
+                # Promoted from debug → warning: a missing warmup parquet leaves
+                # the target day's indicators under-seeded relative to the build,
+                # which can silently turn this spot-check into a false PASS/FAIL.
+                # The operator must see it without --verbose.
+                _log.warning(
                     "Warmup day %s parquet missing — skipping "
-                    "(indicator state may be under-seeded for %s)",
+                    "(indicator state may be under-seeded for %s; spot-check result "
+                    "for this day is unreliable until the gap is filled)",
                     warmup_day_str,
                     day,
                 )

@@ -1245,7 +1245,8 @@ def main() -> None:
         from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
 
         print(f"\n[Nautilus] Cache mode: NAUTILUS-NATIVE (indicators from Nautilus actors)")
-        print(f"[Nautilus] Fidelity: same registry values as full engine replay")
+        print(f"[Nautilus] Fidelity: indicator/registry values are bit-equal to a full engine replay")
+        print(f"[Nautilus] NOTE: SCREENING only — trades/PnL are simulated from 5m OHLC bars, not tick-by-tick. Re-run finalists with a fresh replay (drop --use-nautilus-cache).")
 
         import time as _t
         t_start = _t.monotonic()

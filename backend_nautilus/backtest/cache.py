@@ -913,13 +913,10 @@ def check_nautilus_cache_coverage(
     # Check each date — use load() which returns None for missing AND stale.
     uncovered: list[str] = []
     for d in all_dates:
-        key = CacheKey(
-            date=d,
-            symbol=context.symbol,
-            code_hash=context.code_hash,
-            actor_plan_hash=context.actor_plan_hash,
-            execution_mode=context.execution_mode,
-        )
+        # from_context takes engine_order_hash EXPLICITLY from the resolved context
+        # instead of re-deriving it via the dataclass default_factory — keeps this
+        # coverage preflight in lockstep with the builder/evaluator key assembly.
+        key = CacheKey.from_context(context, date=d)
         day = storage.load(key)
         if day is None:
             uncovered.append(d)

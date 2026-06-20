@@ -255,7 +255,7 @@ def build_nautilus_cache(
     cache_dir: str | Path = NAUTILUS_CACHE_DIR,
     strategy_name: str | None = None,
     strategies_dir: str = "",
-    chunk_days: int = 15,
+    chunk_days: int = 30,
     warmup_days: int = 14,
     execution_mode: str = "compat_fixed_slippage",
     force: bool = False,
@@ -445,7 +445,11 @@ def build_nautilus_cache(
                 if is_warmup_day:
                     continue
                 key = CacheKey.from_context(context, date=day_str)
-                if not force and storage.exists(key):
+                # A corrupt-but-present artifact must NOT be mistaken for "already
+                # cached" — fall through to a rebuild instead. Mirrors the CLI skip
+                # guard (build_cache_nautilus.py) and dates_missing_in_cache(), which
+                # already pair exists() with _is_corrupt() (R3 readability primitive).
+                if not force and storage.exists(key) and not storage._is_corrupt(storage._path_for(key)):
                     if verbose:
                         print(f"  [{day_str}] Already cached, skipping")
                     report.days_cached += 1

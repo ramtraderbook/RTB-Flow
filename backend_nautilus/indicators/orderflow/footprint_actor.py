@@ -2,8 +2,9 @@
 
 Wall-clock discipline:
 - FootprintCalculator uses sim-time from trade timestamps and bar timestamps only.
-- NakedVPOCTracker.check_price has datetime.now() fallback when now_ts_ms=None.
-  Actor always passes now_ts_ms=trade_ts_ms in add_trade call (add_trade → check_price).
+- NakedVPOCTracker.check_price is fail-loud: it raises MissingSimTimeError when
+  now_ts_ms is None/<=0 (no datetime.now() fallback). Actor always passes
+  now_ts_ms=trade_ts_ms in add_trade call (add_trade → check_price).
 - NakedVPOCTracker.add_vpoc uses datetime.fromtimestamp with sim-time (from close_period).
   Actor passes period_start from bar.ts_event → sim-time correct.
 
