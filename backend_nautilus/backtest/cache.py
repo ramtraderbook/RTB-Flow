@@ -137,11 +137,12 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
 def _compute_hash_for_backend_nautilus() -> str:
     """Compute code hash from cache-relevant Nautilus indicator actors and backtest core.
 
-    Includes four specific backtest-core files in addition to the indicator
+    Includes specific backtest-core files in addition to the indicator
     directories so that changes to bar_snapshot_actor.py, engine_runner.py,
-    registry/adapter.py, or data/catalog_helpers.py invalidate the cache
-    automatically. catalog_helpers.py produces the TradeTick/Bar objects fed
-    into the replay engine, so it directly shapes the cached registry stream.
+    registry/adapter.py, data/catalog_helpers.py, or actor_planner.py invalidate
+    the cache automatically. catalog_helpers.py produces the TradeTick/Bar objects
+    fed into the replay engine, and actor_planner.py selects which value-producing
+    actors run — both directly shape the cached registry stream.
 
     Deliberately excludes the entire backtest/ dir to avoid volatile churn from
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
@@ -162,12 +163,16 @@ def _compute_hash_for_backend_nautilus() -> str:
         for py_file in sorted(directory.rglob("*.py")):
             hasher.update(py_file.read_bytes())
 
-    # Hash four specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers)
+    # Hash specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers
+    # + A1 actor_planner). actor_planner.py SELECTS which value-producing actors
+    # run for a build, so it shapes the cached registry stream and belongs in the
+    # key — same logic as bar_snapshot_actor.py.
     for specific_file in [
         project_root / "backend_nautilus" / "backtest" / "bar_snapshot_actor.py",
         project_root / "backend_nautilus" / "backtest" / "engine_runner.py",
         project_root / "backend_nautilus" / "registry" / "adapter.py",
         project_root / "backend_nautilus" / "data" / "catalog_helpers.py",
+        project_root / "backend_nautilus" / "backtest" / "actor_planner.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())

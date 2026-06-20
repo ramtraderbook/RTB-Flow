@@ -774,13 +774,11 @@ verification only)**. The automated nautilus-testnet-smoke-gate is the promotion
 
 ---
 
-### Deferred follow-up — actor_planner.py into code_hash (next deliberate rebuild)
+### actor_planner.py in code_hash (A1 — DONE)
 
 `nautilus-cache-hash-and-copy-hardening` (Change #2 of 2) added a build-time full-plan GUARD
-(`assert_full_canonical_plan`) that neutralizes the latent `actor_planner.py` `code_hash` gap WITHOUT
-bumping `code_hash` — so the existing cache stays valid and no rebuild is forced by that change.
-
-When you next run a deliberate full rebuild (after all bugs are fixed, ~26h+), ALSO append
-`actor_planner.py` to `_compute_hash_for_backend_nautilus`'s specific-files list in the same pass.
-The bump is free during a rebuild you are running anyway, and it closes the latent gap permanently.
-Values remain bit-exact (the bump invalidates files, not indicator math).
+(`assert_full_canonical_plan`) that neutralizes the latent `actor_planner.py` `code_hash` gap. The
+follow-up A1 — appending `actor_planner.py` to `_compute_hash_for_backend_nautilus`'s specific-files
+list — has now ALSO been applied (the Nautilus cache was empty, so the hash bump cost nothing). The
+latent gap is closed permanently and bit-exactly (the bump invalidates files, not indicator math).
+The next full rebuild therefore already includes `actor_planner.py` coverage out of the box.
