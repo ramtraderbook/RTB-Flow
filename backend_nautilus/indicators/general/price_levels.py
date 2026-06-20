@@ -6,6 +6,8 @@ import math
 from datetime import datetime, timezone
 from enum import Enum
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
+
 PERIODS = ["daily", "weekly", "monthly", "quarterly", "semiannual", "annual"]
 
 # Reference timeframes para confirmación de breakout por período
@@ -30,7 +32,7 @@ def _current_period_start(period: str, now: datetime) -> datetime:
 
     Args:
         period: nombre del período ('daily', 'weekly', etc.).
-        now: datetime de referencia (del exchange en backtest, datetime.now() en live).
+        now: datetime de referencia (sim-time del exchange, inyectado por el Actor en backtest y live).
     """
     if period == "daily":
         return now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -163,11 +165,18 @@ class PriceLevelTracker:
         self._high[period] = max(k["high"] for k in klines)
         self._low[period] = min(k["low"] for k in klines)
         last_ts = klines[-1].get("timestamp", 0)
-        ref_now = (
-            datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc)
-            if last_ts
-            else datetime.now(timezone.utc)
-        )
+        # Invariante de SEED (no de actor-injection): klines_1d.py siempre
+        # emite un timestamp positivo por kline real. Un timestamp 0/ausente
+        # aquí es data de seed malformada, no un gap de wiring del Actor —
+        # mismo MissingSimTimeError, distinta causa raíz.
+        if not last_ts:
+            raise MissingSimTimeError(
+                "PriceLevelTracker.initialize_from_klines() requiere que "
+                "klines[-1]['timestamp'] sea > 0. aggregate_klines_1d() "
+                "siempre emite timestamps positivos — recibir 0/ausente "
+                "indica klines de seed malformadas."
+            )
+        ref_now = datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc)
         self._period_start[period] = _current_period_start(period, ref_now)
 
     def update(self, price: float, ts_ms: float) -> dict:
@@ -176,12 +185,16 @@ class PriceLevelTracker:
         Detecta taps en niveles previous high/low y activa state machine de breakout.
         """
         self._current_price = price
-        now = (
-            datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            if ts_ms
-            else datetime.now(timezone.utc)
-        )
-        now_s = ts_ms / 1000.0 if ts_ms else 0.0
+        # Invariante de ACTOR-INJECTION: PriceLevelsActor siempre pasa ts_ms > 0
+        # desde tick.ts_event. Recibir 0/None aquí es un wiring bug del caller.
+        if not ts_ms:
+            raise MissingSimTimeError(
+                "PriceLevelTracker.update() requiere ts_ms (sim-time) > 0. "
+                "El Actor siempre lo inyecta desde tick.ts_event — recibir "
+                "0/None indica un wiring bug, no una condición de runtime válida."
+            )
+        now = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+        now_s = ts_ms / 1000.0
 
         for period in PERIODS:
             # Verificar si el período cambió

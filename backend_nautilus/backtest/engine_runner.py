@@ -801,6 +801,7 @@ def build_raw_actors_and_strategy(
     verbose: bool = False,
     actor_plan: Any = None,
     execution_mode: str | None = None,
+    cache_build: bool = False,
 ) -> tuple[list[Any], Any]:
     """Instantiate Actor/Strategy objects for a real Nautilus kernel.
 
@@ -810,7 +811,23 @@ def build_raw_actors_and_strategy(
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
     Otherwise, the full canonical set of 19 actors is used.
+
+    If `cache_build=True`, the actor plan is asserted to be the full canonical
+    19-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    set this, backtest and live do not (design D3, Tier 2b). This makes the
+    shared builder seam itself authoritative for the full-canonical-plan guard
+    in a cache-build context, in addition to the pre-call assert each cache
+    builder already performs (belt-and-suspenders).
+
+    `cache_verify.py` is intentionally excluded from `cache_build=True` — it is
+    read-only (in-memory fresh replay comparison, never writes a cache
+    artifact), same rationale as the existing comment at
+    `scripts/build_cache_nautilus.py:214-215`.
     """
+    if cache_build:
+        from backend_nautilus.backtest.cache_build_core import assert_full_canonical_plan
+
+        assert_full_canonical_plan(actor_plan)
     from backend_nautilus.indicators.general.vwap_actor import VWAPActor
     from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
     from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor

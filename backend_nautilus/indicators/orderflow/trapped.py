@@ -1,7 +1,9 @@
 """TrappedTraderDetector — Detecta zonas de traders atrapados por timeframe."""
 from __future__ import annotations
 from collections import deque
-import time
+import time  # noqa: F401 — referenced by wall-clock-leak parity tests via monkeypatch
+
+from backend_nautilus.indicators.errors import MissingSimTimeError
 
 # Local constants (drop backend.config dependency for Nautilus isolation)
 TIMEFRAMES: dict[str, int] = {
@@ -193,7 +195,13 @@ class TrappedTraderDetector:
         """
         if timeframe not in TRAPPED_SNAPSHOT_HISTORY:
             return
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "TrappedTraderDetector.snapshot_window() requiere now_ts_s "
+                "(sim-time). El Actor siempre lo inyecta desde bar.ts_event "
+                "— recibir None indica un wiring bug."
+            )
+        now_ts = now_ts_s
         if now_ts - self._last_snap_ts[timeframe] < 10:
             return  # debounce
 

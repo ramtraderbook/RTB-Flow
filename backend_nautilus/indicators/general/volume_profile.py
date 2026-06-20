@@ -13,6 +13,8 @@ import logging
 import math
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
+
+from backend_nautilus.indicators.errors import MissingSimTimeError
 from typing import Literal
 
 logger = logging.getLogger(__name__)
@@ -503,13 +505,16 @@ class NakedVPOCTracker:
         nearest = min(all_vpocs, key=lambda v: abs(current_price - v["price"]))
         distance = abs(current_price - nearest["price"])
 
-        # FIDELITY: usar now_ts_s (sim-time) si lo provee el caller.
+        # FIDELITY: requiere now_ts_s (sim-time) — el Actor siempre lo inyecta.
+        if now_ts_s is None or now_ts_s <= 0:
+            raise MissingSimTimeError(
+                "VolumeProfileCalculator.get_nearest() requiere now_ts_s "
+                "(sim-time) > 0. El Actor siempre lo inyecta desde "
+                "current_ts_ms/1000 — recibir None/0 indica un wiring bug."
+            )
         try:
             formed = datetime.fromisoformat(nearest["date_formed"].replace("Z", "+00:00"))
-            if now_ts_s is not None and now_ts_s > 0:
-                now_dt = datetime.fromtimestamp(now_ts_s, tz=timezone.utc)
-            else:
-                now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.fromtimestamp(now_ts_s, tz=timezone.utc)
             age_days = (now_dt - formed).days
         except (ValueError, TypeError):
             age_days = 0
@@ -923,12 +928,16 @@ class VolumeProfileCalculator:
         en sim 2025-01-01, leído en sim 2025-03-15, daba 500 días si el
         backtest se corría en wall 2026-05).
         """
+        if self._current_ts_ms <= 0:
+            raise MissingSimTimeError(
+                "VolumeProfileCalculator._calc_age_days() requiere "
+                "_current_ts_ms > 0 (sim-time del último trade procesado). "
+                "El Actor siempre lo inyecta vía update_trade() antes de "
+                "llamar este método — recibir <=0 indica un wiring bug."
+            )
         try:
             formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
-            if self._current_ts_ms > 0:
-                now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
-            else:
-                now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
             return (now_dt - formed).days
         except (ValueError, TypeError):
             return 0

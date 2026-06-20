@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timezone
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
+
 
 # ─── _VwapTapTracker ──────────────────────────────────────────────────────────
 
@@ -129,11 +131,13 @@ class VWAPMultiPeriod:
     def update_trade(self, trade: dict) -> None:
         """Actualiza VWAP de sesión con un trade."""
         ts_ms = trade.get("timestamp", 0)
-        now = (
-            datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            if ts_ms
-            else datetime.now(timezone.utc)
-        )
+        if not ts_ms:
+            raise MissingSimTimeError(
+                "VWAPMultiPeriod.update_trade() requiere trade['timestamp'] "
+                "(sim-time). El Actor siempre lo inyecta — recibir 0/None "
+                "indica un wiring bug, no una condición de runtime válida."
+            )
+        now = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
         price = trade["price"]
         qty = trade["quantity"]
         self._current_price = price
@@ -189,7 +193,14 @@ class VWAPMultiPeriod:
         vwap_session = self._session_pv / self._session_v if self._session_v > 0 else 0.0
         price = self._current_price
         # FIDELITY: usar sim-time del último trade en lugar de wall-clock.
-        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
+        if self._last_ts_s <= 0:
+            raise MissingSimTimeError(
+                "VWAPMultiPeriod.get_indicators() requiere que update_trade() "
+                "haya sido llamado al menos una vez con sim-time válido. El "
+                "Actor siempre llama update_trade() antes — _last_ts_s<=0 "
+                "indica un wiring bug, no una condición de runtime válida."
+            )
+        now_s = self._last_ts_s
 
         def pct_diff(vwap: float) -> float:
             """Desviación porcentual del precio vs VWAP."""

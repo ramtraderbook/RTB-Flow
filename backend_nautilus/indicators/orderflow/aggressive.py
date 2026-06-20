@@ -1,8 +1,10 @@
 """AggressiveOrderTracker — Tracking mejorado de órdenes agresivas whale/large."""
 from __future__ import annotations
 import bisect
-import time
+import time  # noqa: F401 — referenced by wall-clock-leak parity tests via monkeypatch
 from collections import deque
+
+from backend_nautilus.indicators.errors import MissingSimTimeError
 
 WHALE_THRESHOLD = 0.1   # BTC — orden whale
 LARGE_THRESHOLD = 0.01  # BTC — orden large (mínimo para trackear)
@@ -251,7 +253,13 @@ class AggressiveOrderTracker:
         if window not in SNAPSHOT_HISTORY:
             return
 
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "AggressiveOrderTracker.snapshot_rolling_window() requiere "
+                "now_ts_s (sim-time). El Actor siempre lo inyecta desde "
+                "bar.ts_event — recibir None indica un wiring bug."
+            )
+        now_ts = now_ts_s
         # Evitar duplicados si se llama dos veces en el mismo período
         if now_ts - self._last_snap_ts[window] < 10:
             return
@@ -316,7 +324,13 @@ class AggressiveOrderTracker:
 
     def detect_burst(self, now_ts_s: float | None = None) -> dict:
         """Detecta ≥5 whales en la misma dirección en <60s."""
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "AggressiveOrderTracker.detect_burst() requiere now_ts_s "
+                "(sim-time). El Actor siempre lo inyecta — recibir None "
+                "indica un wiring bug."
+            )
+        now_ts = now_ts_s
         cutoff = now_ts - BURST_WINDOW
         while self._burst_window and self._burst_window[0]["ts"] < cutoff:
             self._burst_window.popleft()
@@ -343,7 +357,13 @@ class AggressiveOrderTracker:
         get_all_indicators, este método se invoca hasta 9 veces con los mismos
         params; el cache reduce a 3 (uno por window).
         """
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "AggressiveOrderTracker._get_rolling_raw() requiere now_ts_s "
+                "(sim-time). El Actor siempre lo inyecta — recibir None "
+                "indica un wiring bug."
+            )
+        now_ts = now_ts_s
         cache_key = (seconds, int(now_ts))
         cached = self._rolling_cache.get(cache_key)
         if cached is not None:
@@ -398,7 +418,13 @@ class AggressiveOrderTracker:
           - regime: clasificación de la actividad (EXTREME/HIGH/ABOVE_AVG/NORMAL/LOW)
           - dominant: dirección dominante si hay sesgo claro (BUY/SELL/NEUTRAL)
         """
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "AggressiveOrderTracker.get_percentile_stats() requiere "
+                "now_ts_s (sim-time). El Actor siempre lo inyecta — recibir "
+                "None indica un wiring bug."
+            )
+        now_ts = now_ts_s
         result = {}
 
         window_seconds = {"5m": 300, "15m": 900, "1h": 3600}

@@ -372,6 +372,7 @@ def build_nautilus_cache(
             live_mode=False,
             verbose=verbose,
             actor_plan=plan,
+            cache_build=True,
         )
 
         engine = BacktestEngine(BacktestEngineConfig(
