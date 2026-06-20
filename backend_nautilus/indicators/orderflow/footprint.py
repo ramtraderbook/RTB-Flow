@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
+
 TIMEFRAMES: dict[str, int] = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}
 
 logger = logging.getLogger(__name__)
@@ -105,10 +107,13 @@ class NakedVPOCTracker:
 
         Retorna lista de VPOCs recién visitados.
         """
-        if now_ts_ms is not None and now_ts_ms > 0:
-            now_dt = datetime.fromtimestamp(now_ts_ms / 1000.0, tz=timezone.utc)
-        else:
-            now_dt = datetime.now(timezone.utc)
+        if now_ts_ms is None or now_ts_ms <= 0:
+            raise MissingSimTimeError(
+                "NakedVPOCTracker.check_price() requiere now_ts_ms (sim-time) "
+                "> 0. El Actor siempre lo inyecta desde tick.ts_event/bar — "
+                "recibir None/0 indica un wiring bug."
+            )
+        now_dt = datetime.fromtimestamp(now_ts_ms / 1000.0, tz=timezone.utc)
         newly_visited = []
         tfs = [timeframe] if timeframe else list(self._vpocs.keys())
         for tf in tfs:
