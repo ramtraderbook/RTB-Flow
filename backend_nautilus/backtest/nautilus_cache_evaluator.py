@@ -261,10 +261,17 @@ def _feed_snapshot(
     registry = ctx.registry
 
     # Inject non-None values into the per-strategy registry.
-    # Shallow-copy list/dict values so each context owns its own mutable
-    # container — the snapshot dict is shared across all N contexts, so
-    # storing it by reference would allow one context's mutation to silently
-    # corrupt sibling registries (ADR-2 isolation contract).
+    # One-level (shallow) copy: el snapshot dict es compartido por los N
+    # contextos del batch, así que copiar el contenedor de top-level evita que
+    # una reasignación shallow en un contexto corrompa los registries hermanos.
+    # NO se usa isolate_containers (deep recursivo) aquí: este es el READ path
+    # de screening (hot path, ~1000 estrategias × 288 snapshots × 180 días) y
+    # la evaluación de estrategias es READ-ONLY sobre el registry — no muta los
+    # contenedores anidados in-place, por lo que el bleed recursivo no es
+    # alcanzable. El aislamiento recursivo (isolate_containers) se aplica solo
+    # en el WRITE path (snapshot_copy), donde los actors SÍ mutan histories
+    # in-place durante el build y NO es hot path. (Benchmark-gated: el deep copy
+    # acá agregaba ~20h de overhead al screening — ver design ADR-5.)
     for key, value in values.items():
         if value is not None:
             try:

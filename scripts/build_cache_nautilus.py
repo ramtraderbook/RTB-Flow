@@ -186,6 +186,7 @@ def _build_chunk(
         resolve_nautilus_cache_context,
     )
     from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.cache_build_core import assert_full_canonical_plan
 
     # ── Chunk-level skip guard (WS-A.1) ──────────────────────────────────────
     # Compute save_dates and resolve the canonical cache context ABOVE the engine
@@ -209,6 +210,9 @@ def _build_chunk(
     chunk_warmup_count = len(chunk_days) - len(save_dates)
 
     plan = full_actor_plan()
+    assert_full_canonical_plan(plan)  # guard (A2): raises CacheBuildPlanError si el plan no es full-canonical
+    # cache_verify.py también llama full_actor_plan() pero es read-only (no escribe cache)
+    # — el guard se omite deliberadamente allí (ver design §4 / spec escenario read-only).
     cache_context = resolve_nautilus_cache_context(
         symbol=args.symbol,
         execution_mode="compat_fixed_slippage",

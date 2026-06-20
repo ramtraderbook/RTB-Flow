@@ -21,6 +21,50 @@ from typing import Any, Callable
 _MS_PER_DAY = 86_400_000
 
 
+# ---------------------------------------------------------------------------
+# Guard de plan canonico (Finding A — A2)
+# ---------------------------------------------------------------------------
+
+class CacheBuildPlanError(RuntimeError):
+    """Se lanza cuando un builder de cache recibe un plan de actores no-canonico.
+
+    El cache de indicadores Nautilus es FULL-CANONICAL only (los 19 actores
+    de FULL_ACTOR_ORDER, en ese orden). Conectar un plan reducido por
+    dependencias requiere un code_hash bump deliberado + full rebuild.
+    Este error expone esa wiring incorrecto antes de que se escriba o sirva
+    cualquier cache viciado.
+    """
+
+
+def assert_full_canonical_plan(plan: Any) -> None:
+    """Guard: los builders de cache DEBEN operar con el plan canonico completo.
+
+    Se llama en ambos builders inmediatamente despues de ``plan = full_actor_plan()``
+    y antes de ``build_raw_actors_and_strategy(...)``:
+    - Facade: ``nautilus_cache.py`` (despues de linea 324).
+    - CLI:    ``scripts/build_cache_nautilus.py::_build_chunk`` (despues de linea 211).
+
+    El import de ``FULL_ACTOR_ORDER`` es DEFERRED (dentro del cuerpo) para no
+    introducir imports pesados en el scope del modulo al momento de spawn de
+    ``multiprocessing.Pool`` (mismo patron que ``replay_one_day`` y ``finalize_engine``).
+
+    La comparacion es ORDER-SENSITIVE (lista, nunca set): un plan reordenado
+    correctamente LEVANTA la excepcion — belt-and-suspenders intencional con
+    ``_engine_order_hash``.
+    """
+    from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER  # noqa: PLC0415
+
+    actors = list(getattr(plan, "actors", []))
+    if actors != list(FULL_ACTOR_ORDER):
+        raise CacheBuildPlanError(
+            "Cache builder recibio un plan de actores no-canonico. El cache Nautilus "
+            "es FULL-CANONICAL only. Conectar un plan reducido requiere agregar "
+            "actor_planner.py al code_hash Y un full rebuild.\n"
+            f"  expected actors = {list(FULL_ACTOR_ORDER)}\n"
+            f"  received actors = {actors}"
+        )
+
+
 def enumerate_days(date_from: str, date_to: str) -> list[tuple[str, int]]:
     """Enumera dias UTC inclusive entre ``date_from`` y ``date_to``.
 
