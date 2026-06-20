@@ -285,7 +285,7 @@ def _build_chunk(
         registry=registry, data_dir=DATA_DIR, instrument_id=INSTRUMENT_ID,
         replay_start_ms=chunk_days[0][1], strategies_dir=STRATEGIES_DIR,
         backtest_config=config, live_mode=False, verbose=args.verbose,
-        actor_plan=plan,
+        actor_plan=plan, cache_build=True,
     )
 
     engine = BacktestEngine(BacktestEngineConfig(

@@ -248,7 +248,7 @@ fixes are in, as the closing work unit for the tier.
 
 Spec: `specs/cache-key-integrity/spec.md`. Goal G3. Risk R3.
 
-### T2b.1 — Add `cache_build` kwarg to `build_raw_actors_and_strategy()`
+### T2b.1 — Add `cache_build` kwarg to `build_raw_actors_and_strategy()` [x]
 
 - **File**: `backend_nautilus/backtest/engine_runner.py:793-813` (signature + docstring).
 - **Change**: add `cache_build: bool = False` as the last keyword parameter. Inside the function
@@ -266,7 +266,7 @@ Spec: `specs/cache-key-integrity/spec.md`. Goal G3. Risk R3.
   since `cache_build_core.py` does not import `engine_runner.py`; confirm with a quick
   `python -c "import backend_nautilus.backtest.engine_runner"` smoke check).
 
-### T2b.2 — Wire `cache_build=True` at the two existing cache builder call sites [depends on T2b.1]
+### T2b.2 — Wire `cache_build=True` at the two existing cache builder call sites [depends on T2b.1] [x]
 
 - **File 1**: `scripts/build_cache_nautilus.py:284-289` — add `cache_build=True` to the
   `build_raw_actors_and_strategy(...)` call. This builder already calls
@@ -288,7 +288,7 @@ Spec: `specs/cache-key-integrity/spec.md`. Goal G3. Risk R3.
 - **Verify**: grep confirms exactly 2 call sites now pass `cache_build=True` and the other 3
   callers (`run_backtest_nautilus.py`, `run_live_nautilus.py`, `cache_verify.py`) are unchanged.
 
-### T2b.3 — Tests for the shared-seam guard [depends on T2b.1, T2b.2]
+### T2b.3 — Tests for the shared-seam guard [depends on T2b.1, T2b.2] [x]
 
 - **File**: extend the existing actor-order/CI-gate test
   (`backend_nautilus/tests/test_actor_order_live_gate.py` or equivalent — check for the file
@@ -307,7 +307,7 @@ Spec: `specs/cache-key-integrity/spec.md`. Goal G3. Risk R3.
 - **Verify**: new tests pass; existing actor-order CI gate test from commit `b2aa411` still passes
   unmodified (no double-guard regression for `run_live_nautilus.py`).
 
-### T2b.4 — Regression check on the two existing cache builders [depends on T2b.2, T2b.3]
+### T2b.4 — Regression check on the two existing cache builders [depends on T2b.2, T2b.3] [x]
 
 - **Run**: whatever integration/smoke test currently exercises
   `scripts/build_cache_nautilus.py` and `backend_nautilus/backtest/nautilus_cache.py` end-to-end
