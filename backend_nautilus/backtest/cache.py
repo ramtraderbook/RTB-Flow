@@ -339,10 +339,12 @@ class CacheWriter:
     def snapshot(self, timestamp_ms: int) -> None:
         """Capture all indicator values from the registry at this timestamp.
 
-        Uses a one-level defensive copy (``snapshot_copy``) so mutable container
-        values (e.g. ``cvd_history_{tf}`` lists mutated in-place by actors) are
-        not shared across the day's accumulated snapshots — a later mutation
-        must not retroactively corrupt an earlier captured snapshot.
+        Uses a container-recursive defensive copy (``snapshot_copy`` →
+        ``isolate_containers``) so mutable container values, including NESTED
+        ones (e.g. ``bar_stats_{tf}_history`` = list[dict], or ``cvd_history_{tf}``
+        lists mutated in-place by actors), are not shared across the day's
+        accumulated snapshots — a later in-place mutation must not retroactively
+        corrupt an earlier captured snapshot.
         """
         values: dict[str, Any] = {}
         if hasattr(self._registry, "_values"):

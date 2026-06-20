@@ -20,7 +20,6 @@ from backend_nautilus.backtest.cache import (
     CacheStorage,
     DayCache,
     RegistrySnapshot,
-    isolate_containers,
     resolve_nautilus_cache_context,
 )
 
@@ -262,15 +261,25 @@ def _feed_snapshot(
     registry = ctx.registry
 
     # Inject non-None values into the per-strategy registry.
-    # Aplica isolate_containers para aislar recursivamente los contenedores
-    # mutables anidados (ej. bar_stats_*_history es list[dict]): el snapshot
-    # dict es compartido por todos los N contextos del batch, y sin aislamiento
-    # recursivo la mutación in-place de un dict anidado en un contexto corrompe
-    # silenciosamente los registries hermanos (ADR-2 isolation contract).
+    # One-level (shallow) copy: el snapshot dict es compartido por los N
+    # contextos del batch, así que copiar el contenedor de top-level evita que
+    # una reasignación shallow en un contexto corrompa los registries hermanos.
+    # NO se usa isolate_containers (deep recursivo) aquí: este es el READ path
+    # de screening (hot path, ~1000 estrategias × 288 snapshots × 180 días) y
+    # la evaluación de estrategias es READ-ONLY sobre el registry — no muta los
+    # contenedores anidados in-place, por lo que el bleed recursivo no es
+    # alcanzable. El aislamiento recursivo (isolate_containers) se aplica solo
+    # en el WRITE path (snapshot_copy), donde los actors SÍ mutan histories
+    # in-place durante el build y NO es hot path. (Benchmark-gated: el deep copy
+    # acá agregaba ~20h de overhead al screening — ver design ADR-5.)
     for key, value in values.items():
         if value is not None:
             try:
-                safe_value = isolate_containers(value)
+                safe_value = (
+                    list(value) if isinstance(value, list)
+                    else dict(value) if isinstance(value, dict)
+                    else value
+                )
                 registry.set(key, safe_value)
             except Exception:
                 ctx.dropped_values += 1
