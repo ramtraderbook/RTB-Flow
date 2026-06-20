@@ -30,6 +30,15 @@ data/
 !backend_nautilus/tests/fixtures/data/**
 *.csv
 
+# Built backtester cache / catalog (built locally via UI o CMD — NUNCA se commitea).
+# Los paths default ya caen bajo data/ (ignorado arriba); estos patrones son
+# defense-in-depth para que la data buildeada quede ignorada aunque un build
+# apunte dentro de backend_nautilus/data/ (que está re-incluido por la negación).
+# No tocan los fixtures .parquet de tests (esos sí se versionan).
+*.pkl.gz
+**/nautilus_indicator_cache/
+**/nautilus_catalog/
+
 # Base de datos SQLite (generada en runtime)
 *.db
 *.db-shm
