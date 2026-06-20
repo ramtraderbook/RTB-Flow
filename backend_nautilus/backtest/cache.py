@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import tempfile
@@ -491,6 +492,14 @@ class CacheStorage:
                 raise CacheInvalidSnapshotError(
                     f"snapshots[{idx}] timestamp is not numeric: {ts!r}"
                 )
+            # A non-finite timestamp (inf/nan) passes the numeric isinstance
+            # check but explodes in _build_day_cache's int(ts) (OverflowError /
+            # ValueError). Reject it here so load_strict() surfaces the named
+            # contract error instead of a raw arithmetic exception.
+            if isinstance(ts, float) and not math.isfinite(ts):
+                raise CacheInvalidSnapshotError(
+                    f"snapshots[{idx}] timestamp is not finite: {ts!r}"
+                )
             if vals is not None and not isinstance(vals, dict):
                 raise CacheInvalidSnapshotError(
                     f"snapshots[{idx}] values is not a dict: type={type(vals).__name__}"
@@ -597,7 +606,11 @@ class CacheStorage:
             return None
         # WU3 (F3): a structurally-corrupt-but-readable snapshots payload must
         # be treated as a miss, not crash the caller inside _build_day_cache.
+        # Validate structure first so load() stays consistent with _is_corrupt
+        # and load_strict() (e.g. a bool/non-finite timestamp that int() would
+        # silently coerce or blow up is rejected uniformly as a miss).
         try:
+            self._validate_snapshot_payload_structure(data)
             return self._build_day_cache(data, stored_key)
         except Exception as exc:
             _log.warning(

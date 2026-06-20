@@ -76,6 +76,9 @@ _CORRUPT_PAYLOADS = {
     "non_dict_meta": [(1_000, {"a": 1.0}, ["bad"])],    # meta not a dict
     "snapshots_not_list": {"oops": 1},                  # snapshots not a list
     "ts_not_numeric": [("not_a_ts", {"a": 1.0}, {})],   # timestamp not numeric
+    "ts_is_bool": [(True, {"a": 1.0}, {})],             # bool is not a valid ts (isinstance(True, int))
+    "ts_inf": [(float("inf"), {"a": 1.0}, {})],         # non-finite ts → int(ts) would OverflowError
+    "ts_nan": [(float("nan"), {"a": 1.0}, {})],         # non-finite ts → int(ts) would ValueError
 }
 
 
