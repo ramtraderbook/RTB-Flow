@@ -211,3 +211,47 @@ The system MUST include automated verification for the Nautilus-native cache con
 - GIVEN strict TDD is used for Slice A
 - WHEN contract tests are run
 - THEN tests MUST verify `result_class=SCREENING`, `cache_source=nautilus_native`, required coverage/key metadata, deterministic repeated cache-mode output, and distinct legacy bridge metadata
+
+### Requirement: Code Hash Must Cover All Indicator Dependencies
+
+**Specification**: The `_compute_hash_for_backend_nautilus()` function in `backend_nautilus/backtest/cache.py` must compute a deterministic hash that covers:
+
+1. **Indicator module rglob** (existing): All Python files in `indicators/{general,orderflow,technical}/`
+2. **Named files** (existing and new):
+   - Existing (5): bar_snapshot_actor, engine_runner, registry/adapter, data/catalog_helpers, actor_planner
+   - **NEW (5)**: 
+     - `indicators/base_accumulator_actor.py` — base class for 15/19 actors; changes break all dependent actors
+     - `data/klines.py` — warmup seed data feed
+     - `data/klines_1d.py` — daily aggregation seed
+     - `data/oi_lookup.py` — open-interest lookups
+     - `backtest/cache_build_core.py` — replay_one_day and chunk_with_warmup orchestration
+
+**Rationale**: 
+- `base_accumulator_actor.py` is a top-level sibling of the rglob'd `indicators/{general,orderflow,technical}/` subdirectories. Changes to its interface or behavior affect all derived actors.
+- The data/*.py modules directly feed warmup initialization. Changes here affect historical state seeding.
+- `cache_build_core.py` contains the core replay logic (replay_one_day, chunk_with_warmup). Changes to warmup policy, boundary handling, or replay orchestration invalidate prior cache artifacts.
+
+**Verification**: Hash computation remains deterministic (rglob sorted + named files appended in fixed order, no set iteration). New file list must be documented in code comments.
+
+#### Scenario: Code Hash Extended Coverage
+
+- GIVEN code changes to `indicators/base_accumulator_actor.py`, `data/{klines.py, klines_1d.py, oi_lookup.py}`, or `backtest/cache_build_core.py`
+- WHEN `_compute_hash_for_backend_nautilus()` is invoked
+- THEN the computed hash MUST change to reflect those file modifications
+- AND any cache artifact built with the prior hash MUST NOT load without explicit rebuild
+
+#### Scenario: Code Hash Mismatch Blocks Cache Load
+
+- GIVEN a cache artifact built with code hash H1
+- WHEN the code is modified (changing the hash to H2)
+- AND a cache-mode evaluation is requested with the new code
+- THEN the cache MUST NOT load; the evaluator MUST emit a clear error message and require explicit rebuild
+
+### Requirement: Hash Determinism (Clarified)
+
+Explicitly document that hash order is deterministic:
+1. `indicators/` rglob results are sorted alphabetically
+2. Named files are appended in a fixed list order, never using set iteration
+3. No random seeds or environmental variables influence hash computation
+
+Ensures reproducible caches across different machines and time periods.

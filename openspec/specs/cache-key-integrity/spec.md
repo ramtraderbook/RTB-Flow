@@ -1,0 +1,146 @@
+# Cache-Key-Integrity Specification
+
+## Purpose
+
+Enforce canonical actor plan validation at all cache boundaries, including the shared builder seam. Prevent cache building with reduced or incomplete actor plans, and ensure consistent enforcement across cache builders and paper-trading paths.
+
+## Requirements
+
+### Requirement: Cache Build Flag on Shared Builder
+
+The function `build_raw_actors_and_strategy()` in `backend_nautilus/backtest/engine_runner.py` MUST accept a `cache_build: bool = False` parameter:
+
+```python
+def build_raw_actors_and_strategy(
+    ...,
+    cache_build: bool = False,
+    ...
+) -> ActorPlan:
+    if cache_build:
+        assert_full_canonical_plan(actor_plan)
+    # ... rest of function
+```
+
+**Behavior**:
+- When `cache_build=True`: Call `assert_full_canonical_plan(actor_plan)` before returning. This ensures the full canonical actor set is present (no dependency plan reduction).
+- When `cache_build=False` (default): Skip the assertion. This allows legitimate callers (run_backtest_nautilus.py, run_live_nautilus.py, cache_verify.py) to use reduced or full plans as appropriate.
+
+**Rationale**: The cache builders must always use the full canonical actor plan. Other callers may legitimately use reduced plans (for paper-trading, backtest with specific actors, etc.). The flag allows the shared builder to enforce this distinction without branches in actor-selection logic.
+
+#### Scenario: Cache builder passes cache_build=True
+
+- GIVEN a cache builder function calls `build_raw_actors_and_strategy()`
+- WHEN it passes `cache_build=True`
+- THEN `assert_full_canonical_plan()` is invoked before actor construction
+- AND the function raises if the actor plan is not the full canonical set
+
+#### Scenario: Non-cache caller uses default cache_build=False
+
+- GIVEN `run_backtest_nautilus.py` or `run_live_nautilus.py` calls `build_raw_actors_and_strategy()`
+- WHEN it does not specify `cache_build` (using the default)
+- THEN the function accepts reduced or full plans without assertion
+- AND actor construction proceeds with the provided plan
+
+### Requirement: Cache Builders Pass cache_build=True
+
+Update all cache builder call sites to pass `cache_build=True`:
+
+1. `scripts/build_cache_nautilus.py:284-289` — incremental cache building
+2. `backend_nautilus/backtest/nautilus_cache.py:365-375` — cache load with validation
+
+**Rationale**: Only these two functions are responsible for building and validating persistent cache artifacts. They MUST use the full canonical plan.
+
+#### Scenario: build_cache_nautilus.py enforces full plan
+
+- GIVEN `build_cache_nautilus.py` calls `build_raw_actors_and_strategy()`
+- WHEN it passes `cache_build=True`
+- THEN the full canonical actor plan is required
+- AND incremental cache building fails if the plan is incomplete
+
+#### Scenario: nautilus_cache.py enforces full plan
+
+- GIVEN `nautilus_cache.py` calls `build_raw_actors_and_strategy()`
+- WHEN it passes `cache_build=True`
+- THEN the full canonical actor plan is required
+- AND cache loading fails if a prior cache was built with a reduced plan
+
+### Requirement: Other Callers Use Default cache_build=False
+
+Ensure these callers use the default `cache_build=False`:
+
+1. `run_backtest_nautilus.py:1356` — May use reduced dependency plan for specific experiment runs
+2. `run_live_nautilus.py:1451` — Uses full plan, but flag flexibility allows configuration
+3. `backend_nautilus/backtest/cache_verify.py:248` — Builds actors for in-memory fresh replay comparison (read-only, never writes cache artifact)
+
+**Rationale**: These callers have legitimate reasons to use reduced or full plans without strict canonical assertion.
+
+#### Scenario: run_backtest_nautilus.py accepts reduced plan
+
+- GIVEN `run_backtest_nautilus.py` with `--planner-mode dependency`
+- WHEN it calls `build_raw_actors_and_strategy()`
+- THEN the reduced dependency plan is accepted without assertion
+
+#### Scenario: cache_verify.py builds for comparison
+
+- GIVEN `cache_verify.py` builds actors for in-memory fresh replay
+- WHEN it calls `build_raw_actors_and_strategy()`
+- THEN no cache_build guard is enforced (read-only operation)
+- AND the fresh replay produces values for comparison against cache
+
+### Requirement: Production Caller Audit Trail
+
+Maintain awareness of all production call sites to `build_raw_actors_and_strategy()`:
+
+1. `build_cache_nautilus.py:284` — cache_build=True
+2. `nautilus_cache.py:365` — cache_build=True  
+3. `cache_verify.py:248` — cache_build=False (read-only spot-check)
+4. `run_backtest_nautilus.py:1356` — cache_build=False (reduced plan allowed)
+5. `run_live_nautilus.py:1451` — cache_build=False (live mode)
+
+**Verification**: Any new call site to `build_raw_actors_and_strategy()` MUST be reviewed to determine the correct cache_build value.
+
+#### Scenario: New caller audited for cache_build setting
+
+- GIVEN a new feature adds a call to `build_raw_actors_and_strategy()`
+- WHEN code review occurs
+- THEN the reviewer MUST confirm whether `cache_build=True` or `cache_build=False` is appropriate
+- AND the decision MUST be documented in a comment or PR description
+
+### Requirement: Test Coverage for Cache Build Guard
+
+Automated tests MUST verify the cache_build guard is correctly scoped:
+
+1. Test that `assert_full_canonical_plan()` is called when `cache_build=True`
+2. Test that `assert_full_canonical_plan()` is skipped when `cache_build=False`
+3. Test that cache builders (`build_cache_nautilus.py`, `nautilus_cache.py`) pass `cache_build=True`
+4. Test that other callers use the default or pass `cache_build=False`
+
+#### Scenario: Guard test passes full plan
+
+- GIVEN a test with `cache_build=True` and a full canonical actor plan
+- WHEN `build_raw_actors_and_strategy()` is invoked
+- THEN the function completes without raising
+
+#### Scenario: Guard test fails reduced plan
+
+- GIVEN a test with `cache_build=True` and a reduced dependency plan
+- WHEN `build_raw_actors_and_strategy()` is invoked
+- THEN `assert_full_canonical_plan()` raises with a clear error message
+
+## Non-Goals
+
+- Changing actor plan selection logic itself
+- Modifying the canonical actor set (handled by other SDD changes)
+- Adding cache_build checks to other builder functions (scope is the shared seam only)
+
+## Related Work
+
+This spec complements:
+- **nautilus-cache-contract**: Code hash covers all indicator dependencies (Tier 1)
+- **fidelity**: Wall-clock fail-loud guards in 9 calculators (Tier 2a)
+
+Together, these three specs form a three-layer cache fidelity protection:
+
+1. **Tier 1**: Code changes invalidate cache (code_hash covers all files)
+2. **Tier 2a**: Wall-clock fallbacks fail explicitly, not silently
+3. **Tier 2b**: Canonical actor plan is enforced at cache boundaries (shared seam)

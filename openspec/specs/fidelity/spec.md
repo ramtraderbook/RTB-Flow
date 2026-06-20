@@ -341,6 +341,119 @@ Any backtest result produced using an indicator cache (`cache_mode = "nautilus_n
 - WHEN the result is classified
 - THEN `result_class` is `"VALIDATED"`
 
+### Requirement: Explicit Sim-Time Validation in Calculators
+
+Each of the 9 indicator calculators (vwap, vwap_multiperiod, sweep, aggressive, trapped, volume_profile, footprint, price_levels, market_mode) MUST:
+
+1. **Validate sim-time presence**: When a calculation requires a timestamp (update, aggregation, or statistical window edge detection), the code MUST check that sim-time is present and positive.
+2. **Fail-loud in backtest/cache**: If sim-time is None or ≤0, raise `MissingSimTimeError(ValueError)`.
+3. **Context-dependent behavior**:
+   - Backtest/cache mode: Always raise (fail-loud)
+   - Live mode: Optionally use wall-clock as fallback (existing behavior preserved)
+4. **Exception placement**: Raise BEFORE any `except` block that catches `ValueError`. This prevents `MissingSimTimeError` from being silently swallowed.
+
+**Evidence for safety**: 
+- All 9 calculators are invoked via actor `on_trade_tick()` and `on_bar()` methods in both live and backtest modes.
+- These actor methods unconditionally inject `tick.ts_event` (sim-time in backtest, exchange timestamp in live).
+- The hard gate test `test_wall_clock_monkeypatch_bounded_replay()` proves the wall-clock fallback is unreached during normal operation — the test monkeypatches `time.time`, `time.monotonic`, and `datetime.now` to raise, and a 50k-tick replay passes without triggering the fallback.
+- Therefore, removing the fallback in backtest/cache DOES NOT break live operation.
+
+#### Scenario: Explicit raise on missing sim-time
+
+- GIVEN a calculator is invoked during backtest without sim-time (None or ≤0)
+- WHEN the calculator attempts an operation requiring timestamp
+- THEN it MUST raise `MissingSimTimeError`, not silently use wall-clock
+- AND the exception propagates, failing the backtest with a clear message
+
+#### Scenario: Live mode preserves fallback behavior
+
+- GIVEN a calculator operates in live mode where wall-clock is intentional
+- WHEN sim-time is absent
+- THEN the calculator MAY use `datetime.now()` as a fallback (live-only, documented behavior)
+
+### Requirement: Special Handling for Seed Paths
+
+For calculators that support `initialize_from_klines()` or similar seed paths:
+
+- Seed-path timestamps come from data (e.g., `klines_1d.py` emits `day_key * 86_400_000`), NOT from actor injection.
+- Document the **seed-path invariant** separately from the **actor-injection invariant**.
+- Example (price_levels.py):
+  - **Seed-path invariant**: `klines_1d.py` always produces positive timestamps; `_seed_from_klines()` guards `if not klines_1d: return` before calling initialize_from_klines().
+  - **Actor-injection invariant**: `PriceLevelsActor` always supplies `ts_ms > 0` during on_trade_tick.
+
+#### Scenario: Seed path with data-derived timestamp
+
+- GIVEN `klines_1d.py` provides seed data with `timestamp = day_key * 86_400_000` (always positive for realistic dates)
+- WHEN `initialize_from_klines()` is called during warmup
+- THEN the seed invariant is satisfied; the calculator does not require explicit sim-time because the timestamp originates from data
+
+### Requirement: Special Handling for Live-Only REST Helpers
+
+For calculators with live-only REST rollover or initialization helpers (e.g., vwap_multiperiod.py's `initialize()` and `update_daily()`):
+
+- These methods are OUTSIDE the actor path and are never invoked in backtest/cache.
+- They may retain `datetime.now()` as a fallback (live default).
+- Do NOT apply fail-loud guards to these paths.
+- Document which paths are in scope (actor-driven) vs. out-of-scope (live REST helpers).
+
+#### Scenario: Live REST helper retains datetime.now()
+
+- GIVEN vwap_multiperiod.py has REST init helpers (`initialize()`, `update_daily()`) for live-only rollover
+- WHEN these helpers are invoked in live mode
+- THEN they MAY use `datetime.now()` (documented live-only behavior)
+- AND they are NOT reached during backtest/cache, so no fail-loud guard is required
+
+### Requirement: Canonical Error Class
+
+Create `MissingSimTimeError(ValueError)` in `backend_nautilus/indicators/errors.py` and use consistently across all 9 calculators. Inherit from `ValueError` for compatibility (but place the raise BEFORE any `except (ValueError, TypeError)` block to avoid swallowing).
+
+#### Scenario: Exception hierarchy allows safe inheritance
+
+- GIVEN `MissingSimTimeError(ValueError)` is defined
+- WHEN a calculator raises this exception inside a try block
+- THEN the raise must occur BEFORE any existing `except (ValueError, TypeError)` handler
+- AND the exception propagates to the backtest runner with a clear message
+
+### Requirement: AST Scanner Allowlist Shrinkage
+
+The AST scanner test `test_no_wall_clock_backtest_paths.py` maintains an ALLOWLIST of files permitted to use `datetime.now()`, `time.time()`, etc. in backtest code paths.
+
+After wall-clock fail-loud changes:
+1. Remove from ALLOWLIST: vwap.py, vwap_multiperiod.py (actor paths only), sweep.py, aggressive.py, trapped.py, volume_profile.py, footprint.py, price_levels.py, market_mode.py
+2. Keep in ALLOWLIST: vwap_multiperiod.py (REST helpers), nautilus_cache.py (data path), report.py
+3. Update test assertion `test_ast_scan_covers_signal_paths()` to confirm market_mode.py is NOT in ALLOWLIST.
+
+#### Scenario: Allowlist shrinks after wall-clock removal
+
+- GIVEN an AST scan of the indicator codebase BEFORE removing wall-clock fallbacks
+- WHEN the scan is repeated AFTER fail-loud changes
+- THEN the number of allowed wall-clock call sites MUST decrease
+- AND the scanner MUST flag any future reintroduction of wall-clock calls in the now-fixed files
+
+### Requirement: Signal Evaluation Timestamp (Clarified)
+
+Document that `market_mode.py.classify(now_ms)` accepts three types of values:
+
+1. **Real timestamp (positive int/float)**: Use for normal signal evaluation (called from yaml_signal_strategy.py with bar.ts_event).
+2. **Explicit zero (falsy but not None)**: Use for bootstrap/initialization (called from nautilus_cache_evaluator.py at t=0; represents "no prior state").
+3. **None**: Invalid; raise `MissingSimTimeError`.
+
+The distinction ensures cache initialization at t=0 does not fail while normal live operation always has a real timestamp.
+
+#### Scenario: Bootstrap evaluation with explicit 0.0
+
+- GIVEN `nautilus_cache_evaluator.py` at initialization time (t=0)
+- WHEN `market_mode.py.classify(0.0)` is called
+- THEN the call succeeds (explicit 0.0 is falsy but not None; bootstrap is valid)
+- AND no exception is raised
+
+#### Scenario: Normal signal path with real timestamp
+
+- GIVEN `yaml_signal_strategy.py` evaluating signals during replay
+- WHEN `context_evaluator.py` calls `market_mode.py.classify(now_ms)` with `bar.ts_event`
+- THEN now_ms is always a positive timestamp
+- AND the evaluation succeeds without triggering the fail-loud guard
+
 ### Requirement: Fidelity Gates Run with Nautilus Venv
 
 All four fidelity gates MUST be executed using the nautilus venv Python interpreter (`C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe`). Running gates with the system default Python is prohibited because `nautilus_trader` is not installed there, causing silent collection of 0 tests and false-pass gate results.
