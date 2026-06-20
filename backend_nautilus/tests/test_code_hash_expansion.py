@@ -123,6 +123,37 @@ def test_registry_adapter_included_in_code_hash():
     )
 
 
+def test_actor_planner_included_in_code_hash():
+    """A1 (Tier 3 deferred follow-up) — Modifying actor_planner.py must change the code hash.
+
+    actor_planner.py SELECTS which value-producing actors run for a build, so it
+    shapes the cached registry stream and belongs in the cache key (same logic as
+    bar_snapshot_actor.py). The full-plan guard (assert_full_canonical_plan)
+    already blocks a pruned plan from reaching a build, but this closes the latent
+    hash gap defence-in-depth.
+    """
+    project_root = Path(__file__).resolve().parent.parent.parent
+    actor_planner_path = project_root / "backend_nautilus" / "backtest" / "actor_planner.py"
+
+    assert actor_planner_path.exists(), f"actor_planner.py not found: {actor_planner_path}"
+
+    original_content = actor_planner_path.read_bytes()
+    modified_content = original_content + b"\n# sentinel-change-for-test\n"
+    actor_planner_path.write_bytes(modified_content)
+    try:
+        h1 = _compute_hash_for_backend_nautilus()
+    finally:
+        actor_planner_path.write_bytes(original_content)
+
+    h2 = _compute_hash_for_backend_nautilus()
+
+    assert h1 != h2, (
+        "actor_planner.py change did NOT affect _compute_hash_for_backend_nautilus(). "
+        "The file must be included in the hash inputs (A1). "
+        f"h1 (with change)={h1} h2 (original)={h2}"
+    )
+
+
 def test_indicator_dir_change_still_changes_hash():
     """Regression: indicator dir changes must STILL change the hash after expansion."""
     project_root = Path(__file__).resolve().parent.parent.parent
