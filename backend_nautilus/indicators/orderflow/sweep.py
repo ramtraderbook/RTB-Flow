@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import deque
 import time
 
+from backend_nautilus.indicators.errors import MissingSimTimeError
+
 # ── Parámetros de detección ────────────────────────────────────────────────────
 SWEEP_WINDOW_MS  = 100    # ms — ventana de agrupación de trades
 SWEEP_MIN_LEVELS = 3      # niveles de precio únicos mínimos para confirmar sweep
@@ -211,7 +213,13 @@ class SweepDetector:
         if window not in SWEEP_SNAPSHOT_HISTORY:
             return
 
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "SweepDetector.snapshot_window() requiere now_ts_s (sim-time). "
+                "El Actor siempre lo inyecta desde bar.ts_event — recibir "
+                "None indica un wiring bug, no una condición de runtime válida."
+            )
+        now_ts = now_ts_s
         if now_ts - self._last_snap_ts[window] < 10:
             return  # evitar duplicados
 
@@ -295,7 +303,13 @@ class SweepDetector:
     # ── Indicadores públicos ───────────────────────────────────────────────────
 
     def get_all_indicators(self, now_ts_ms: float | None = None) -> dict:
-        now_ms = now_ts_ms if now_ts_ms is not None else time.time() * 1000
+        if now_ts_ms is None:
+            raise MissingSimTimeError(
+                "SweepDetector.get_all_indicators() requiere now_ts_ms "
+                "(sim-time). El Actor siempre lo inyecta desde tick.ts_event "
+                "— recibir None indica un wiring bug."
+            )
+        now_ms = now_ts_ms
         last   = self._last_sweep
         active = last is not None and (now_ms - self._last_sweep_ts) < SWEEP_ACTIVE_WINDOW_MS
 
