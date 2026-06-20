@@ -473,6 +473,14 @@ def build_nautilus_cache(
                         "snapshot_boundary": "5m_bar_close",
                         "warmup_days": chunk_warmup_counts[chunk_idx],
                         "chunk_days": chunk_days,
+                        # First day of the chunk that produced this cached day
+                        # (including any injected warmup prefix). The build seeds
+                        # klines/OI here and replays ticks CONTINUOUSLY from this
+                        # boundary, so the spot-check verifier must reproduce the
+                        # SAME [chunk_start_day .. day] window — a fixed
+                        # `day - warmup_days` lookback under-seeds every non
+                        # chunk-leading day.
+                        "chunk_start_day": chunk[0][0],
                         "actor_plan": context.actor_plan,
                         "cache_dir": str(cache_path),
                         "target_strategy": strategy_name,

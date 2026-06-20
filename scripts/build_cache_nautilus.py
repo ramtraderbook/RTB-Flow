@@ -392,6 +392,11 @@ def _build_chunk(
                         "snapshot_boundary": "5m_bar_close",
                         "warmup_days": chunk_warmup_count,
                         "chunk_days": args.chunk_days,
+                        # First day of the chunk (incl. injected warmup prefix).
+                        # The build seeds + replays continuously from here, so the
+                        # spot-check must replay the SAME [chunk_start_day .. day]
+                        # window. See cache_verify.spot_check_day_against_fresh.
+                        "chunk_start_day": chunk_days[0][0],
                         "actor_plan": cache_context.actor_plan,
                         "cache_dir": str(args.cache_dir),
                         "target_strategy": args.strategy,

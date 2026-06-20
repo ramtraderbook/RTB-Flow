@@ -132,25 +132,34 @@ def spot_check_day_against_fresh(
     This is the same comparison logic used by the fidelity tests — sharing one
     implementation prevents the driver and the tests from drifting apart.
 
-    Warmup-aware replay (post-fix):
-        Previously this function always ran the fresh replay for *day* alone
-        (cold window: ``[day, day]``), which caused false ``SpotCheckError``
-        for any non-cold-chunk-0 day whose cached values were computed with
-        cross-day warmup.  For example, ``imbalance_buy_percentile_5m`` is
-        ``None`` after one cold bar close but non-``None`` after N >= 2 warmup
-        bars — a cold spot-check would always mismatch a warm-built cache.
+    Chunk-start-aware replay (current):
+        The build seeds klines/OI at the chunk's first day (``chunk[0][1]``) and
+        replays ticks CONTINUOUSLY from there through the target day, so for a
+        mid-chunk day the build has already accumulated EVERY intra-chunk day
+        before it. To reproduce that exact indicator state, this function reads
+        ``day_cache.metadata["chunk_start_day"]`` (stored at build time by both
+        the facade and the CLI) and replays the SAME ``[chunk_start_day, day]``
+        window through the engine via ``cache_build_core.replay_one_day``,
+        discarding the pre-day snapshots. Only same-day snapshots are compared.
 
-        Now the function reads ``day_cache.metadata["warmup_days"]`` (stored at
-        build time by both the facade and the CLI) and replays
-        ``[day - warmup_days, day]`` through the same engine via
-        ``cache_build_core.replay_one_day``, discarding the pre-day snapshots.
-        Only same-day snapshots are compared against the cache.
+        Why not ``day - warmup_days``: ``warmup_days`` is a per-CHUNK constant
+        (e.g. 14), so a ``[day - warmup_days, day]`` lookback reproduced ONLY the
+        chunk's first save-day. Every other day was under-seeded by its position
+        within the chunk, making the fidelity gate unreliable (false PASS hiding
+        a real divergence, or false FAIL on a valid cache).
 
-        Cold chunk-0 exemption: when ``warmup_days == 0`` (the first day of
-        every range, built without any warmup prefix by ``chunk_with_warmup``
-        design), this function behaves exactly as before.  Very old caches that
-        predate the ``warmup_days`` metadata field also default to 0 (backward
-        compatible).
+        Cold chunk-0 day: ``chunk_start_day == day`` → the warmup loop is empty,
+        matching the build's cold ``chunk[0][1]``.
+
+        Missing data: a day inside ``[chunk_start_day, day)`` whose parquet is
+        absent is SKIPPED (with a visible warning), mirroring the build — which
+        also skips absent days and carries the accumulators forward. This
+        reproduces the build's own gap faithfully; a genuine divergence still
+        surfaces as a value-level mismatch in the comparison below.
+
+        Backward compatibility: caches built before ``chunk_start_day`` was
+        recorded fall back to the legacy per-chunk ``warmup_days`` lookback (only
+        reliable for chunk-leading days; a warning is logged).
 
     Args:
         cache_dir: Directory where ``CacheStorage`` files live.
@@ -190,10 +199,6 @@ def spot_check_day_against_fresh(
             day=day,
         )
 
-    # Read the exact warmup window used at build time.  Defaults to 0 for cold
-    # chunk-0 days and for very old caches that predate this metadata field.
-    warmup_days = int(day_cache.metadata.get("warmup_days", 0))
-
     agg_path = Path(data_dir) / symbol / "aggTrades" / f"{day}.parquet"
     if not agg_path.exists():
         raise SpotCheckError(
@@ -228,18 +233,46 @@ def spot_check_day_against_fresh(
     instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
     plan = full_actor_plan()
 
-    day_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    # The seed boundary must align with the warmup-tick-replay start, NOT the
-    # target midnight.  At build time the engine seeds klines/OI at the chunk
-    # start (== first warmup day, ``chunk[0][1]``) and replays ticks forward from
-    # there.  Anchoring the seed at the target while ALSO replaying ``warmup_days``
-    # of warmup ticks below would DOUBLE-COUNT the warmup window (klines seeded
-    # through the target AND the same days replayed as ticks), diverging from the
-    # build and producing a false ``SpotCheckError`` on a valid cache (and, in the
-    # tail, masking a real divergence with a false PASS).  ``warmup_days == 0``
-    # (cold chunk-0 day) keeps the original target-midnight boundary, matching the
-    # build's cold ``chunk[0][1]``.
-    replay_start_ms = int((day_dt - timedelta(days=warmup_days)).timestamp() * 1000)
+    from datetime import date as _date
+
+    target_d = _date.fromisoformat(day)
+    # Resolve the build-time chunk-start boundary. The build seeds klines/OI at
+    # the chunk's first day (``chunk[0][1]``) and replays ticks CONTINUOUSLY from
+    # there through the target day, so for a mid-chunk day the build has already
+    # accumulated every intra-chunk day before it. To reproduce that exact state,
+    # the spot-check must replay the SAME [chunk_start_day .. day] window. The
+    # previous ``day - warmup_days`` lookback used a per-chunk CONSTANT and so
+    # only reproduced the chunk's first save-day; every other day was under-seeded
+    # — making the fidelity gate unreliable (false PASS masking a real divergence,
+    # or false FAIL on a valid cache).
+    chunk_start_meta = day_cache.metadata.get("chunk_start_day")
+    if chunk_start_meta is None:
+        # Legacy fallback (caches built before chunk_start_day was recorded):
+        # reproduce only via the per-chunk warmup constant. Faithful for the
+        # chunk's first save-day only. New builds always record chunk_start_day,
+        # so this path is legacy-only.
+        _warmup_days_legacy = int(day_cache.metadata.get("warmup_days", 0))
+        chunk_start_d = target_d - timedelta(days=_warmup_days_legacy)
+        _log.warning(
+            "Cache day %s has no chunk_start_day metadata — spot-check falls back "
+            "to a %d-day lookback and is only reliable for chunk-leading days.",
+            day, _warmup_days_legacy,
+        )
+    else:
+        chunk_start_d = _date.fromisoformat(chunk_start_meta)
+        if chunk_start_d > target_d:
+            # A chunk can never start after one of its own member days.
+            raise SpotCheckError(
+                f"chunk_start_day {chunk_start_meta} is after target day {day} — "
+                "corrupt cache metadata.",
+                day=day,
+            )
+
+    replay_start_ms = int(
+        datetime(
+            chunk_start_d.year, chunk_start_d.month, chunk_start_d.day, tzinfo=timezone.utc
+        ).timestamp() * 1000
+    )
 
     config = BacktestConfig(
         strategy_file=_strats,
@@ -287,41 +320,46 @@ def spot_check_day_against_fresh(
     engine.add_strategy(strat)
 
     # ── Warmup replay (seeds indicator history, same as chunk build) ───────────
-    if warmup_days > 0:
-        from datetime import date as _date
-
-        target_d = _date.fromisoformat(day)
-        # Replay warmup days in ascending order through the same engine so that
-        # indicator accumulators carry forward into the target day's replay.
-        # replay_one_day calls snapper.clear() at the start of each day and
-        # engine.clear_data() in finally — the warmup snapshots are discarded.
-        for offset in range(warmup_days, 0, -1):
-            warmup_day_str = (target_d - timedelta(days=offset)).isoformat()
-            w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
-            if not w_agg_path.exists():
-                # Promoted from debug → warning: a missing warmup parquet leaves
-                # the target day's indicators under-seeded relative to the build,
-                # which can silently turn this spot-check into a false PASS/FAIL.
-                # The operator must see it without --verbose.
-                _log.warning(
-                    "Warmup day %s parquet missing — skipping "
-                    "(indicator state may be under-seeded for %s; spot-check result "
-                    "for this day is unreliable until the gap is filled)",
-                    warmup_day_str,
-                    day,
-                )
-                continue
-            w_df = pd.read_parquet(str(w_agg_path))
-            w_df = w_df.sort_values("timestamp").reset_index(drop=True)
-            replay_one_day(
-                engine=engine,
-                snapper=snapper,
-                instrument=instrument,
-                df=w_df,
-                trade_ticks_from_df=trade_ticks_from_df,
-                bars_from_df=bars_from_df,
+    # Replay EVERY day in [chunk_start .. day) in ascending order through the SAME
+    # engine, so indicator accumulators carry forward into the target day's replay
+    # exactly as they did at build time. replay_one_day calls snapper.clear() at
+    # the start of each day and engine.clear_data() in finally — the warmup
+    # snapshots are discarded; only the target-day snapshots survive for the
+    # comparison. For a cold chunk-0 day (chunk_start == day) this loop is empty.
+    warmup_d = chunk_start_d
+    while warmup_d < target_d:
+        warmup_day_str = warmup_d.isoformat()
+        warmup_d += timedelta(days=1)
+        w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
+        if not w_agg_path.exists():
+            # The build itself SKIPS a missing-parquet day (``continue``; the
+            # accumulators carry forward without it — see build_nautilus_cache and
+            # scripts/build_cache_nautilus.py::_build_chunk). To reproduce the
+            # build FAITHFULLY, the verifier must skip the SAME day, not fail:
+            # raising here would turn a data gap the build tolerated into a false
+            # SpotCheckError on a valid cache. Skipping does NOT hide a real
+            # divergence — if this day was actually present at build time,
+            # replaying without it under-seeds the comparison and the value-level
+            # check below raises on the resulting mismatch. Kept at WARNING (not
+            # debug) so the skipped gap is visible without --verbose.
+            _log.warning(
+                "Warmup day %s parquet missing — skipped, mirroring the build's "
+                "own skip of absent days (spot-check for %s reproduces the build's "
+                "gap; a genuine divergence still surfaces as a value mismatch).",
+                warmup_day_str, day,
             )
-            _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
+            continue
+        w_df = pd.read_parquet(str(w_agg_path))
+        w_df = w_df.sort_values("timestamp").reset_index(drop=True)
+        replay_one_day(
+            engine=engine,
+            snapper=snapper,
+            instrument=instrument,
+            df=w_df,
+            trade_ticks_from_df=trade_ticks_from_df,
+            bars_from_df=bars_from_df,
+        )
+        _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
 
     # ── Target day replay ──────────────────────────────────────────────────────
     # replay_one_day calls snapper.clear() before engine.run(), so warmup
