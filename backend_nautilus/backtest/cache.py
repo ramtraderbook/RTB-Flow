@@ -144,6 +144,19 @@ def _compute_hash_for_backend_nautilus() -> str:
     fed into the replay engine, and actor_planner.py selects which value-producing
     actors run — both directly shape the cached registry stream.
 
+    Also includes base_accumulator_actor.py, data/klines.py, data/klines_1d.py,
+    data/oi_lookup.py, and backtest/cache_build_core.py:
+    base_accumulator_actor.py is the base class of 15 of 19 actors and sits at
+    the top level of indicators/ (a sibling of the rglob'd general/orderflow/
+    technical subdirs), so it is never reached by the directory walk above; it
+    owns warmup resampling (_resample_klines) and bounded-klines loading
+    (_load_klines_bounded). data/klines.py, data/klines_1d.py, and
+    data/oi_lookup.py seed warmup state (OHLCV/OI aggregation) for VWAP,
+    vwap_multiperiod, volume_profile, price_levels, bar_stats, and the OI
+    tracker/signals. cache_build_core.py owns chunk_with_warmup() (the
+    warmup-window math) and the canonical-plan guard — all of these directly
+    shape cached or warmup-seeded published values.
+
     Deliberately excludes the entire backtest/ dir to avoid volatile churn from
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
     and metrics.py stay excluded — they act on post-evaluation fills/PnL, not on
@@ -173,6 +186,11 @@ def _compute_hash_for_backend_nautilus() -> str:
         project_root / "backend_nautilus" / "registry" / "adapter.py",
         project_root / "backend_nautilus" / "data" / "catalog_helpers.py",
         project_root / "backend_nautilus" / "backtest" / "actor_planner.py",
+        project_root / "backend_nautilus" / "indicators" / "base_accumulator_actor.py",
+        project_root / "backend_nautilus" / "data" / "klines.py",
+        project_root / "backend_nautilus" / "data" / "klines_1d.py",
+        project_root / "backend_nautilus" / "data" / "oi_lookup.py",
+        project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
