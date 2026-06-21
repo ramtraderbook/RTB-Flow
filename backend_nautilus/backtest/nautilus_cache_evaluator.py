@@ -250,7 +250,9 @@ def _feed_snapshot(
     """Apply one decoded registry snapshot to an isolated strategy context.
 
     Extracted from the per-snapshot body of evaluate_from_nautilus_cache (ADR-1).
-    Byte-identical behaviour to the original inline code — no logic changes.
+    Originally byte-identical to the inline code; now carries the frozen-ohlcv_close
+    fidelity fix (prefers live `ohlcv_5m_close` over the stale snapshot `ohlcv_close`
+    for entry/exit price — see inline comment below).
 
     Args:
         ctx:          Isolated strategy context.
@@ -284,19 +286,34 @@ def _feed_snapshot(
             except Exception:
                 ctx.dropped_values += 1
 
-    seg_close = values.get(
-        "ohlcv_close",
-        values.get(
-            "ohlcv_5m_close",
+    # FIDELITY FIX (frozen ohlcv_close): the cached snapshot's bare `ohlcv_close`
+    # is ONE 5m bar STALE because BarSnapshotActor.on_bar captures the registry
+    # BEFORE OHLCVActor.on_trade_tick republishes ohlcv_close (see
+    # ohlcv_actor.py:112-127). `ohlcv_5m_close` is published every tick and is
+    # correct in the SAME snapshot (= close of the bar that just closed), so it is
+    # the live close that fresh replay reads after the crossing tick. Prefer it for
+    # the entry/exit price so cache screening reproduces the fresh-replay entry
+    # prices. Without this, entries are booked at a frozen price and the cache
+    # PnL/WR is garbage (TP appears trivially hit).
+    live_close = values.get("ohlcv_5m_close")
+    if not (isinstance(live_close, (int, float)) and live_close > 0):
+        live_close = values.get(
+            "ohlcv_close",
             values.get("bar_stats_5m_current", {}).get("close", 0)
             if isinstance(values.get("bar_stats_5m_current"), dict)
             else 0,
-        ),
-    )
+        )
+
+    seg_close = live_close
     seg_high = values.get("ohlcv_5m_high", seg_close)
     seg_low = values.get("ohlcv_5m_low", seg_close)
 
-    if not registry.get("ohlcv_close"):
+    # Force the corrected live close into the registry so the strategy's
+    # _get_current_price() (reads registry "ohlcv_close") and the entry-price guard
+    # below both use the live price, not the frozen snapshot value.
+    if isinstance(live_close, (int, float)) and live_close > 0:
+        registry.set("ohlcv_close", live_close)
+    elif not registry.get("ohlcv_close"):
         registry.set("ohlcv_close", seg_close)
 
     ts_ms = float(ts_event_ms)
