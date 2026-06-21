@@ -228,7 +228,9 @@ RTB-Flow-v1.0/
 | Paso 10 | Producción capital real | ⏳ |
 | Paso 11 | Dashboard avanzado + multi-bot | ⏳ |
 
-**Datos descargados:** 69 días aggTrades (155M trades) + 26 días OI histórico.
+**Datos descargados:** 69 días aggTrades (155M trades) + OI histórico **feb 13 – jun 21 2026**.
+
+> **OI histórico — límite de Binance:** el endpoint `/futures/data/openInterestHist` solo sirve los **últimos ~30 días**. El OI antes de feb-13 es **irrecuperable** (pasó la ventana). Solo se acumula hacia adelante (recording diario). Consecuencia: en caches que cubran enero/principio de febrero, los indicadores de OI (oi_squeeze, OI percentil, market mode TRANSITION por OI) quedan **under-seeded** — backtestear estrategias dependientes de OI en ventanas **feb-13 en adelante**. El build NO falla, solo warnea.
 
 ---
 
