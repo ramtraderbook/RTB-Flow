@@ -414,8 +414,13 @@ class YAMLSignalStrategy(Strategy):
 
             # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
-            # so SL beats TP on the same bar — mirrors replay.py:843-852).
-            # Prices from registry ohlcv_5m_* (tick-exact, FR-PRICE-1).
+            # — mirrors replay.py:843-852). Exits are decided at 5m-bar granularity
+            # (NOT tick-by-tick); when SL and TP both fall inside the same bar, the
+            # one nearest seg_low wins. ASYMMETRY (known fidelity debt): for LONGs
+            # this means SL beats TP (conservative); for SHORTs it means TP beats SL
+            # (slightly optimistic). Acceptable for screening; tick-level fills are
+            # the planned native SimulatedExchange endpoint (Phase 5). Prices from
+            # registry ohlcv_5m_* (5m OHLC, FR-PRICE-1).
             if self._current_position is not None:
                 seg_low   = self._config.registry.get("ohlcv_5m_low")
                 seg_high  = self._config.registry.get("ohlcv_5m_high")

@@ -112,6 +112,39 @@ def _compare_snapshots_or_raise(
                 day=day,
             )
 
+        # Intra-snapshot OHLCV coherence — frozen/stale entry-price guard.
+        #
+        # The snapshot-vs-snapshot comparison above is structurally BLIND to bugs
+        # that corrupt both the cached and the fresh-replay snapshot the same way
+        # (e.g. the frozen-ohlcv_close bug, fixed 2026-06-21): both come from the
+        # same BarSnapshotActor path, so they match bit-for-bit while both wrong.
+        # This WITHIN-snapshot check compares the snapshot against an independent
+        # truth instead: `ohlcv_5m_close` is the live per-tick close the cache
+        # evaluator actually books trades at (nautilus_cache_evaluator._feed_snapshot),
+        # and for a correct 5m bar it MUST lie within [ohlcv_5m_low, ohlcv_5m_high].
+        # A frozen/stale close drifts outside the bar range and fails here. Being a
+        # within-snapshot invariant, it does NOT false-positive on the legitimate
+        # bar-vs-tick gap between cache (screening) and fresh replay.
+        #
+        # NOTE: the bare `ohlcv_close` is deliberately NOT range-checked. By the
+        # BarSnapshotActor/on_trade_tick ordering it is stored one 5m bar LAGGED
+        # (close[N] == 5m_close[N-1]); ~26% of its values fall outside the current
+        # bar range by construction. It is raw/unused for pricing — the evaluator
+        # reads ohlcv_5m_close. Do not rely on the snapshot's bare ohlcv_close.
+        c5 = cached_vals.get("ohlcv_5m_close")
+        lo5 = cached_vals.get("ohlcv_5m_low")
+        hi5 = cached_vals.get("ohlcv_5m_high")
+        if all(isinstance(x, (int, float)) for x in (c5, lo5, hi5)):
+            # 0.01 absorbs float-rounding noise; a frozen/stale close drifts by
+            # tens-to-hundreds of dollars, far beyond this.
+            if not (float(lo5) - 0.01 <= float(c5) <= float(hi5) + 0.01):
+                raise SpotCheckError(
+                    f"OHLCV coherence at snapshot[{i}] for {day}: "
+                    f"ohlcv_5m_close={c5} outside bar range [{lo5}, {hi5}] "
+                    f"(frozen/stale price?)",
+                    day=day,
+                )
+
 
 def spot_check_day_against_fresh(
     cache_dir: Path,
