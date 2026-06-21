@@ -1691,6 +1691,23 @@ class GeneratorStorage:
         )
         return run_deleted > 0
 
+    async def get_strategy_by_id(self, strategy_id: int) -> dict | None:
+        """Fetch a single generator_strategies row by primary key.
+
+        Returns a dict of all columns, or None if not found.
+        Used by the production-save gate to inspect result_class and fitness_json.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_strategies WHERE id = ?", (strategy_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cursor.description] if cursor.description else []
+            return dict(zip(cols, row))
+
     async def save_strategy_to_production(
         self, strategy_id: int, strategies_dir: str
     ) -> str:

@@ -1465,7 +1465,7 @@ export default function ConfigPanel() {
   const [activeTab, setActiveTab] = useState('auto')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [yamlErrors, setYamlErrors] = useState([])
-  const [useNautilus, setUseNautilus] = useState(false)
+  const [useNautilus, setUseNautilus] = useState(true)  // Default ON: Cribado is the standard screening path
 
   // ── Manual overrides state ────────────────────────────────────────────────
   const [overridesEnabled, setOverridesEnabled] = useState(false)
@@ -2073,7 +2073,7 @@ export default function ConfigPanel() {
             <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
               {useNautilus
                 ? 'Results tagged SCREENING — requires fresh replay to confirm edge'
-                : 'Requires pre-built Nautilus cache'}
+                : 'Legacy engine active — depth/liq_* indicators supported, no Nautilus cache needed'}
             </div>
           </div>
           <Toggle value={useNautilus} onChange={setUseNautilus} />

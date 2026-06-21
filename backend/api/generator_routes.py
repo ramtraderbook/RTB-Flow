@@ -27,6 +27,10 @@ from backend.signals.semantic_validator import load_semantic_catalog
 from backend.signals.strategy_validator import validate_strategy_dict_with_catalog
 from backend.utils.logger import get_logger
 from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
+from backend.generator.nautilus_indicator_gate import (
+    find_unsupported_nautilus_indicators,
+    build_unsupported_error_message,
+)
 
 logger = get_logger(__name__)
 
@@ -112,7 +116,7 @@ class RunBody(BaseModel):
     max_stagnation_pct: float = 30.0
     seed: int | None = None
     shuffle: bool = True
-    use_nautilus: bool = False
+    use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
 
 
 class RunManualBody(BaseModel):
@@ -125,7 +129,7 @@ class RunManualBody(BaseModel):
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
-    use_nautilus: bool = False
+    use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
 
 
 class ValidateYamlBody(BaseModel):
@@ -213,7 +217,7 @@ class LLMRunBody(BaseModel):
     """Body completo para iniciar un run LLM autónomo."""
     run_config: LLMRunConfigBody = LLMRunConfigBody()
     designer: LLMDesignerConfigBody = LLMDesignerConfigBody()
-    use_nautilus: bool = False
+    use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
 
 
 class LLMStopBody(BaseModel):
@@ -930,6 +934,25 @@ async def run_manual(body: RunManualBody) -> dict:
         venv_python = _get_nautilus_venv_python()
         _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
 
+        # Change 2: Depth/liq pre-flight gate — block MANUAL strategies with unsupported indicators
+        # before writing to DB or spawning any subprocess. NEVER silently fall back to Legacy.
+        _unsupported = find_unsupported_nautilus_indicators(body.yaml_content)
+        if _unsupported:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "NAUTILUS_UNSUPPORTED_INDICATORS",
+                    "message": build_unsupported_error_message(_unsupported),
+                    "unsupported_indicators": _unsupported,
+                    "result_class": "SCREENING",
+                    "no_fallback": True,
+                    "fix": (
+                        "Toggle the Nautilus engine OFF to use the Legacy engine, "
+                        "or remove the unsupported depth/liq_* conditions from the strategy."
+                    ),
+                },
+            )
+
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
     import dataclasses as _dc
@@ -1334,9 +1357,48 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
     """Copia el YAML de la estrategia al directorio de producción.
 
     Usa el strategies_dir configurado en el engine.
+
+    Change 3 — HARD GATE: refuses to save a SCREENING result unless it has a recorded
+    fresh Nautilus replay (promoted_to_nautilus_run_id in fitness_json).
+    SCREENING results without a validated lineage are approximate — they cannot reach
+    production without a fresh Replay Nautilus run confirming their edge.
     """
     engine = _get_engine()
     storage = _get_storage()
+
+    # Change 3: SCREENING → production hard gate
+    try:
+        row = await storage.get_strategy_by_id(strategy_id)
+    except Exception:
+        row = None
+
+    if row is not None:
+        result_class = (row.get("result_class") or "LEGACY").upper()
+        if result_class == "SCREENING":
+            fitness_json_raw = row.get("fitness_json") or "{}"
+            try:
+                fitness_json = json.loads(fitness_json_raw)
+            except Exception:
+                fitness_json = {}
+            has_validated_lineage = bool(fitness_json.get("promoted_to_nautilus_run_id"))
+            if not has_validated_lineage:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "SCREENING_PRODUCTION_GATE",
+                        "message": (
+                            "Cannot save a SCREENING result to production without a validated "
+                            "fresh Nautilus replay. SCREENING results are approximate; their "
+                            "PnL/WR cannot be trusted for production.\n\n"
+                            "Required action: click 'Validate fresh' on this strategy row to "
+                            "launch a fresh Nautilus replay (cache_mode=none). Once the replay "
+                            "completes and promotion is recorded, saving to production is allowed."
+                        ),
+                        "result_class": "SCREENING",
+                        "strategy_id": strategy_id,
+                        "action_required": "Run fresh Nautilus replay via 'Validate fresh', then save.",
+                    },
+                )
 
     try:
         path = await storage.save_strategy_to_production(

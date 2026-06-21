@@ -101,7 +101,7 @@ describe('SCREENING badge (ResultsTable)', () => {
 // ── S1: ConfigPanel Nautilus toggle → use_nautilus in run payload ─────────────
 
 describe('ConfigPanel Nautilus toggle → use_nautilus in run payload (S1)', () => {
-  it('includes use_nautilus:true in startRun payload when Nautilus engine toggled on', async () => {
+  it('toggle defaults ON; startRun includes use_nautilus:true without any user interaction', async () => {
     vi.clearAllMocks()
     // Stub fetch for any side-effect calls (e.g. data-range endpoint)
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
@@ -176,23 +176,106 @@ describe('ConfigPanel Nautilus toggle → use_nautilus in run payload (S1)', () 
 
     render(<ConfigPanel />)
 
-    // Toggle starts OFF — nautilus-toggle-row is rendered on the auto/manual tabs
-    expect(screen.getByText('NAUTILUS ENGINE: OFF')).toBeInTheDocument()
-
-    // The Toggle is the last element child of the flex row inside nautilus-toggle-row
-    const toggleRow = screen.getByTestId('nautilus-toggle-row')
-    fireEvent.click(toggleRow.firstElementChild.lastElementChild)
-
-    // Confirm the toggle is now ON
+    // Toggle now starts ON by default (Change 1: Cribado is the default engine)
     expect(screen.getByText('NAUTILUS ENGINE: ON')).toBeInTheDocument()
 
-    // Click the auto run button
+    // Click the auto run button without toggling anything — Nautilus is already ON
     fireEvent.click(screen.getByText('▶ GENERATE & BACKTEST'))
 
-    // startRun must be called with use_nautilus: true — not the legacy false default
+    // startRun must be called with use_nautilus: true by default
     await waitFor(() => {
       expect(mockStartRun).toHaveBeenCalledWith(
         expect.objectContaining({ use_nautilus: true })
+      )
+    })
+
+    vi.restoreAllMocks()
+  })
+
+  it('toggle OFF sends use_nautilus:false (Legacy path remains accessible)', async () => {
+    vi.clearAllMocks()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({}),
+    })
+
+    const mockStartRun = vi.fn()
+    const store = {
+      config: {
+        combinator: {
+          modules: ['orderflow', 'general'],
+          backtest_mode: 'precise',
+          sizing_mode: 'convergence',
+          base_pct: 5.0,
+          per_extra_optional: 2.0,
+          max_pct: 10.0,
+          fixed_usd_amount: 100.0,
+          direction: 'LONG',
+          timeframes: ['5m', '15m'],
+          allowed_market_modes: ['TRENDING_BULLISH', 'RANGE'],
+          num_indicators: [2, 3],
+          sl_range: [0.3, 0.8],
+          sl_step: 0.1,
+          tp_type: 'rr_ratio',
+          tp1_range: [2.0, 3.5],
+          tp2_range: [2.0, 3.5],
+          max_hold_range: [1200, 3600],
+          trailing_enabled: true,
+          trailing_type: 'structure',
+          max_strategies: 50,
+        },
+        date_from: '2026-01-01',
+        date_to: '2026-03-01',
+        initial_capital: 1000,
+        leverage: 5,
+        slippage_pct: 0.001,
+        taker_fee: 0.0004,
+        maker_fee: 0.0002,
+        min_profit_factor: 1.5,
+        max_drawdown_pct: -20,
+        min_trades: 20,
+        min_win_rate: 45,
+        max_consecutive_losses: 5,
+        min_avg_trade_pnl: 0,
+        max_stagnation_pct: 50,
+        shuffle: false,
+        seed: null,
+        manual_yaml: '',
+        notification_sound_enabled: false,
+        llm: { dry_run: false },
+      },
+      status: 'idle',
+      loading: false,
+      runType: 'auto',
+      setConfig: vi.fn(),
+      setCombinator: vi.fn(),
+      startRun: mockStartRun,
+      runManual: vi.fn(),
+      stopRun: vi.fn(),
+      pauseRun: vi.fn(),
+      resumeRun: vi.fn(),
+      startLLMRun: vi.fn(),
+    }
+
+    const mod = await import('../../hooks/useGenerator')
+    mod.useGeneratorStore.mockImplementation((selector) => {
+      if (typeof selector === 'function') return selector(store)
+      return store
+    })
+
+    render(<ConfigPanel />)
+
+    // Toggle starts ON — click to turn OFF (switch to Legacy)
+    expect(screen.getByText('NAUTILUS ENGINE: ON')).toBeInTheDocument()
+    const toggleRow = screen.getByTestId('nautilus-toggle-row')
+    fireEvent.click(toggleRow.firstElementChild.lastElementChild)
+    expect(screen.getByText('NAUTILUS ENGINE: OFF')).toBeInTheDocument()
+
+    // Run — should send use_nautilus:false (Legacy path)
+    fireEvent.click(screen.getByText('▶ GENERATE & BACKTEST'))
+    await waitFor(() => {
+      expect(mockStartRun).toHaveBeenCalledWith(
+        expect.objectContaining({ use_nautilus: false })
       )
     })
 

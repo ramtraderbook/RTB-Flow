@@ -28,6 +28,10 @@ import yaml
 from backend.backtest.config import BacktestConfig
 from backend.backtest.replay import BacktestReplay
 from backend.generator.fitness import FitnessEvaluator, FitnessFilters
+from backend.generator.nautilus_indicator_gate import (
+    find_unsupported_nautilus_indicators,
+    build_unsupported_error_message,
+)
 from backend.generator.llm_designer.context_manager import ContextManager
 from backend.generator.llm_designer.models import (
     DesignerConfig,
@@ -1524,6 +1528,33 @@ class StrategyIterator:
         # ── 4c. Nautilus path: batch-de-1 micro-run vía subprocess ──────────
         if self._use_nautilus:
             yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
+
+            # Change 2d: Depth/liq gate — fail the iteration loud if the LLM generated
+            # a strategy with unsupported Nautilus Cribado indicators (depth Tier 3 or
+            # liq_* Tier 2). NEVER silently produce empty/misleading Cribado results.
+            _yaml_for_gate = yaml.dump(
+                yaml_dict_local_n,
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+                width=120,
+            )
+            _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+            if _unsupported_cribado:
+                _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+                logger.warning(
+                    "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
+                    "unsupported indicators: %s",
+                    iteration, _unsupported_cribado,
+                )
+                result.error_msg = (
+                    f"NAUTILUS_UNSUPPORTED_INDICATORS: {', '.join(_unsupported_cribado)}\n"
+                    f"{_gate_msg}"
+                )
+                result.outcome = IterationOutcome.FAIL_BACKTEST
+                await self._persist_iteration(result, iteration)
+                return result
+
             await self._emit_activity(
                 run_id, iteration, "backtesting",
                 f"nautilus {self._run.date_from} → {self._run.date_to}",

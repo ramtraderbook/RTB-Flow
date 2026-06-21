@@ -1,0 +1,370 @@
+"""
+Tests for SDD change nautilus-generator-cribado-migration.
+
+Covers:
+  - Change 1: default use_nautilus=True in Pydantic models
+  - Change 2: depth/liq pre-flight gate (nautilus_indicator_gate module)
+  - Change 3: SCREENING production-save hard gate (POST /strategies/{id}/save)
+"""
+from __future__ import annotations
+
+import json
+import pytest
+import aiosqlite
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.api.generator_routes import router, set_generator_components
+from backend.generator.storage import GeneratorStorage
+from backend.generator.nautilus_indicator_gate import (
+    find_unsupported_nautilus_indicators,
+    build_unsupported_error_message,
+)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+_YAML_CLEAN = """\
+name: clean_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 100
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: general
+      indicator: price_above_vwap_session
+      operator: "=="
+      value: true
+"""
+
+_YAML_WITH_DEPTH = """\
+name: depth_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: depth
+    indicator: dom_imbalance_pct
+    operator: ">"
+    value: 40
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 100
+"""
+
+_YAML_WITH_LIQ = """\
+name: liq_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: orderflow
+    indicator: liq_cascade_active
+    operator: "=="
+    value: true
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 50
+"""
+
+_YAML_WITH_DEPTH_AND_LIQ = """\
+name: mixed_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: depth
+    indicator: walls_bid_nearest
+    operator: ">"
+    value: 0
+  - module: orderflow
+    indicator: liq_signal_5m
+    operator: "=="
+    value: true
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 50
+"""
+
+_YAML_DEPTH_IN_STOP_LOSS = """\
+name: sl_depth_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 50
+stop_loss:
+  type: below_indicator
+  module: depth
+  indicator: nearest_bid_wall
+  value: 0.1
+  offset_pct: 0.1
+"""
+
+
+# ── Change 1: Default use_nautilus=True ───────────────────────────────────────
+
+class TestDefaultUseNautilus:
+    def test_run_body_default_true(self):
+        from backend.api.generator_routes import RunBody
+        body = RunBody(mode="auto")
+        assert body.use_nautilus is True, "RunBody.use_nautilus must default to True"
+
+    def test_run_manual_body_default_true(self):
+        from backend.api.generator_routes import RunManualBody
+        body = RunManualBody(yaml_content="name: x\n")
+        assert body.use_nautilus is True, "RunManualBody.use_nautilus must default to True"
+
+    def test_llm_run_body_default_true(self):
+        from backend.api.generator_routes import LLMRunBody
+        body = LLMRunBody()
+        assert body.use_nautilus is True, "LLMRunBody.use_nautilus must default to True"
+
+    def test_can_override_to_false(self):
+        from backend.api.generator_routes import RunBody
+        body = RunBody(mode="auto", use_nautilus=False)
+        assert body.use_nautilus is False, "Legacy path must remain accessible via use_nautilus=False"
+
+
+# ── Change 2: Depth/liq gate (nautilus_indicator_gate) ───────────────────────
+
+class TestNautilusIndicatorGate:
+    """Unit tests for the find_unsupported_nautilus_indicators() utility."""
+
+    def test_clean_yaml_returns_empty(self):
+        result = find_unsupported_nautilus_indicators(_YAML_CLEAN)
+        assert result == [], f"Expected no unsupported indicators, got: {result}"
+
+    def test_depth_in_required_conditions_is_detected(self):
+        result = find_unsupported_nautilus_indicators(_YAML_WITH_DEPTH)
+        assert any("depth" in r for r in result), (
+            f"depth.dom_imbalance_pct should be detected; got: {result}"
+        )
+
+    def test_liq_in_required_conditions_is_detected(self):
+        result = find_unsupported_nautilus_indicators(_YAML_WITH_LIQ)
+        assert any("liq_" in r for r in result), (
+            f"liq_cascade_active should be detected; got: {result}"
+        )
+
+    def test_mixed_depth_and_liq_both_detected(self):
+        result = find_unsupported_nautilus_indicators(_YAML_WITH_DEPTH_AND_LIQ)
+        assert len(result) >= 2, (
+            f"Both depth and liq_* offenders should be detected; got: {result}"
+        )
+
+    def test_depth_in_stop_loss_is_detected(self):
+        result = find_unsupported_nautilus_indicators(_YAML_DEPTH_IN_STOP_LOSS)
+        assert any("depth" in r for r in result), (
+            f"depth indicator in stop_loss should be detected; got: {result}"
+        )
+
+    def test_malformed_yaml_returns_empty_not_raises(self):
+        result = find_unsupported_nautilus_indicators(":::not yaml:::")
+        assert result == [], "Malformed YAML should return empty list, not raise"
+
+    def test_empty_string_returns_empty(self):
+        result = find_unsupported_nautilus_indicators("")
+        assert result == []
+
+    def test_error_message_names_offenders(self):
+        offenders = ["depth.dom_imbalance_pct", "orderflow.liq_cascade_active"]
+        msg = build_unsupported_error_message(offenders)
+        assert "depth.dom_imbalance_pct" in msg
+        assert "orderflow.liq_cascade_active" in msg
+        assert "Toggle" in msg or "toggle" in msg
+
+    def test_orderflow_non_liq_not_detected(self):
+        yaml_ok = """\
+name: ok_strat
+required_conditions:
+  - module: orderflow
+    indicator: absorption_active_5m
+    operator: "=="
+    value: true
+"""
+        result = find_unsupported_nautilus_indicators(yaml_ok)
+        assert result == [], f"Non-liq orderflow indicators should pass; got: {result}"
+
+    def test_general_indicators_not_detected(self):
+        yaml_ok = """\
+name: general_strat
+required_conditions:
+  - module: general
+    indicator: vwap_session_above
+    operator: "=="
+    value: true
+"""
+        result = find_unsupported_nautilus_indicators(yaml_ok)
+        assert result == []
+
+
+# ── Change 3: SCREENING production-save gate ─────────────────────────────────
+# Uses inline async DB setup (matching the existing test_storage_trades.py pattern).
+
+
+class _FakeDB:
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+
+async def _open_memory_db():
+    conn = await aiosqlite.connect(":memory:")
+    await conn.execute("PRAGMA journal_mode=WAL;")
+    await conn.execute("PRAGMA foreign_keys=ON;")
+    conn.row_factory = aiosqlite.Row
+    return conn
+
+
+async def _make_test_storage_with_strategies():
+    """Create in-memory storage with three strategies for Change 3 tests."""
+    conn = await _open_memory_db()
+    storage = GeneratorStorage(_FakeDB(conn))
+    await storage.initialize()
+
+    # Run row required by FK
+    await conn.execute(
+        "INSERT INTO generator_runs (run_id, status, mode, config_json, created_at) "
+        "VALUES ('run_c3', 'completed', 'auto', '{}', '2026-01-01T00:00:00')"
+    )
+    # id=1: SCREENING without lineage
+    await conn.execute(
+        "INSERT INTO generator_strategies "
+        "(run_id, strategy_name, direction, yaml_content, passes_filters, fitness_json, "
+        "result_class, created_at) "
+        "VALUES ('run_c3', 'strat_screen', 'LONG', 'name: strat_screen\n', 1, "
+        "'{\"fitness_score\": 0.8}', 'SCREENING', '2026-01-01T00:00:00')"
+    )
+    # id=2: LEGACY (no lineage required)
+    await conn.execute(
+        "INSERT INTO generator_strategies "
+        "(run_id, strategy_name, direction, yaml_content, passes_filters, fitness_json, "
+        "result_class, created_at) "
+        "VALUES ('run_c3', 'strat_legacy', 'LONG', 'name: strat_legacy\n', 1, "
+        "'{\"fitness_score\": 0.7}', 'LEGACY', '2026-01-01T00:00:00')"
+    )
+    # id=3: SCREENING WITH validated lineage
+    await conn.execute(
+        "INSERT INTO generator_strategies "
+        "(run_id, strategy_name, direction, yaml_content, passes_filters, fitness_json, "
+        "result_class, created_at) "
+        "VALUES ('run_c3', 'strat_validated', 'LONG', 'name: strat_validated\n', 1, "
+        "'{\"fitness_score\": 0.9, \"promoted_to_nautilus_run_id\": \"nautilus_fresh_123\"}', "
+        "'SCREENING', '2026-01-01T00:00:00')"
+    )
+    await conn.commit()
+    return storage, conn
+
+
+@pytest.mark.asyncio
+async def test_get_strategy_by_id_returns_result_class():
+    """get_strategy_by_id returns a dict with result_class and fitness_json."""
+    storage, conn = await _make_test_storage_with_strategies()
+    try:
+        row = await storage.get_strategy_by_id(1)
+        assert row is not None, "Strategy id=1 should exist"
+        assert "result_class" in row, f"result_class missing from row: {row.keys()}"
+        assert "fitness_json" in row, f"fitness_json missing from row: {row.keys()}"
+        assert row["result_class"] == "SCREENING"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_screening_save_blocked_without_lineage(tmp_path):
+    """SCREENING strategy without promoted_to_nautilus_run_id → HTTP 422."""
+    import os
+    storage, conn = await _make_test_storage_with_strategies()
+
+    class _FakeEngine:
+        strategies_dir = str(tmp_path / "strategies")
+
+    app = FastAPI()
+    app.include_router(router)
+    set_generator_components(_FakeEngine(), storage, None)
+
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post("/api/generator/strategies/1/save")
+        assert resp.status_code == 422, (
+            f"Expected 422 for SCREENING without lineage, got {resp.status_code}: {resp.text}"
+        )
+        body = resp.json()
+        detail = body.get("detail", {})
+        if isinstance(detail, dict):
+            assert detail.get("error") == "SCREENING_PRODUCTION_GATE", (
+                f"Expected SCREENING_PRODUCTION_GATE error; got: {detail}"
+            )
+        else:
+            assert "SCREENING" in str(detail)
+    finally:
+        await conn.close()
+        set_generator_components(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_legacy_save_not_blocked(tmp_path):
+    """LEGACY strategy can be saved without any lineage requirement → HTTP 200."""
+    import os
+    storage, conn = await _make_test_storage_with_strategies()
+
+    _dir = str(tmp_path / "strategies_legacy")
+    os.makedirs(_dir, exist_ok=True)
+
+    class _FakeEngine:
+        pass
+    _FakeEngine.strategies_dir = _dir
+
+    app = FastAPI()
+    app.include_router(router)
+    set_generator_components(_FakeEngine(), storage, None)
+
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post("/api/generator/strategies/2/save")
+        assert resp.status_code == 200, (
+            f"LEGACY strategy save should succeed; got {resp.status_code}: {resp.text}"
+        )
+    finally:
+        await conn.close()
+        set_generator_components(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_screening_with_lineage_save_allowed(tmp_path):
+    """SCREENING strategy WITH promoted_to_nautilus_run_id → HTTP 200 (save allowed)."""
+    import os
+    storage, conn = await _make_test_storage_with_strategies()
+
+    _dir = str(tmp_path / "strategies_validated")
+    os.makedirs(_dir, exist_ok=True)
+
+    class _FakeEngine:
+        pass
+    _FakeEngine.strategies_dir = _dir
+
+    app = FastAPI()
+    app.include_router(router)
+    set_generator_components(_FakeEngine(), storage, None)
+
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post("/api/generator/strategies/3/save")
+        assert resp.status_code == 200, (
+            f"SCREENING with lineage should save; got {resp.status_code}: {resp.text}"
+        )
+    finally:
+        await conn.close()
+        set_generator_components(None, None, None)

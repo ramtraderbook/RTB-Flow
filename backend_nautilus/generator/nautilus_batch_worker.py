@@ -238,8 +238,74 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             )
             sys.exit(1)
 
-        strategy_names = [s["name"] for s in generated_strategies]
-        yaml_map = {s["name"]: s["yaml"] for s in generated_strategies}
+        # ── Change 2c: Depth/liq pre-flight gate — filter strategies with unsupported indicators ──
+        # Strategies referencing depth (Tier 3) or liq_* (Tier 2) indicators are not
+        # computable by Nautilus Cribado actors. They are skipped and recorded as
+        # SCREENING failures with a clear reason so the batch continues for valid strategies.
+        # NEVER silently produces empty/misleading signals. NEVER falls back to Legacy.
+        from backend.generator.nautilus_indicator_gate import (
+            find_unsupported_nautilus_indicators,
+            build_unsupported_error_message,
+        )
+        from backend.generator.fitness import FitnessResult as _FitnessResult
+
+        valid_strategies: list[dict] = []
+        skipped_fitness_results: list = []
+        period_days_for_skip = _count_period_days(date_from, date_to)
+
+        for s in generated_strategies:
+            _unsupported = find_unsupported_nautilus_indicators(s.get("yaml", ""))
+            if _unsupported:
+                _reason = (
+                    "NAUTILUS_UNSUPPORTED: depth/liq_* indicators not published by "
+                    f"Cribado actors — {', '.join(_unsupported)}"
+                )
+                logger.warning(
+                    "NautilusBatchWorker: skipping strategy %s — unsupported indicators: %s",
+                    s["name"], _unsupported,
+                )
+                # Create a synthetic SCREENING FitnessResult for the DB record
+                _fr = _FitnessResult(
+                    strategy_name=s["name"],
+                    net_profit=0.0,
+                    profit_factor=0.0,
+                    max_drawdown_pct=0.0,
+                    total_trades=0,
+                    win_rate=0.0,
+                    avg_trade_pnl=0.0,
+                    max_consecutive_losses=0,
+                    payout_ratio=0.0,
+                    sharpe=0.0,
+                    sortino=0.0,
+                    avg_duration_minutes=0.0,
+                    ret_dd_ratio=0.0,
+                    stagnation_pct=0.0,
+                    stability=0.0,
+                    fitness_score=0.0,
+                    passes_filters=False,
+                    filter_failures=[_reason],
+                    backtest_mode="precise",
+                    period_days=period_days_for_skip,
+                    direction="",
+                    yaml_content=s.get("yaml", ""),
+                    result_class="SCREENING",
+                )
+                skipped_fitness_results.append(_fr)
+            else:
+                valid_strategies.append(s)
+
+        if skipped_fitness_results:
+            logger.warning(
+                "NautilusBatchWorker: %d/%d strategies skipped (unsupported Cribado indicators). "
+                "Proceeding with %d valid strategies. Toggle Nautilus OFF to run skipped strategies "
+                "with the Legacy engine.",
+                len(skipped_fitness_results),
+                len(generated_strategies),
+                len(valid_strategies),
+            )
+
+        strategy_names = [s["name"] for s in valid_strategies]
+        yaml_map = {s["name"]: s["yaml"] for s in valid_strategies}
 
         # ── 2. Mark in_progress ───────────────────────────────────────────────
         _mark_run_in_progress(conn, run_id)
@@ -250,31 +316,35 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         )
         from backend_nautilus.backtest.cache import CacheMissError, CacheStaleError
 
-        # ── 4. Materialize YAMLs to tmpdir + evaluate ─────────────────────────
+        # ── 4. Materialize YAMLs to tmpdir + evaluate (only valid strategies) ─
         with tempfile.TemporaryDirectory() as tmpdir:
-            for s in generated_strategies:
+            for s in valid_strategies:
                 (Path(tmpdir) / f"{s['name']}.yaml").write_text(
                     s["yaml"], encoding="utf-8"
                 )
 
-            try:
-                batch_result = batch_evaluate_from_nautilus_cache(
-                    strategy_names=strategy_names,
-                    date_from=date_from,
-                    date_to=date_to,
-                    initial_capital=initial_capital,
-                    leverage=leverage,
-                    fees_pct=fees_pct,
-                    slippage_pct=slippage_pct,
-                    strategies_dir=tmpdir,
-                    cache_dir=cache_dir,
-                    execution_mode="compat_fixed_slippage",
-                )
-            except (CacheMissError, CacheStaleError) as exc:
-                error_msg = f"NAUTILUS_CACHE_MISSING: {exc}"
-                logger.error(error_msg)
-                _mark_run_failed(conn, run_id, error_msg)
-                sys.exit(1)
+            if strategy_names:
+                try:
+                    batch_result = batch_evaluate_from_nautilus_cache(
+                        strategy_names=strategy_names,
+                        date_from=date_from,
+                        date_to=date_to,
+                        initial_capital=initial_capital,
+                        leverage=leverage,
+                        fees_pct=fees_pct,
+                        slippage_pct=slippage_pct,
+                        strategies_dir=tmpdir,
+                        cache_dir=cache_dir,
+                        execution_mode="compat_fixed_slippage",
+                    )
+                except (CacheMissError, CacheStaleError) as exc:
+                    error_msg = f"NAUTILUS_CACHE_MISSING: {exc}"
+                    logger.error(error_msg)
+                    _mark_run_failed(conn, run_id, error_msg)
+                    sys.exit(1)
+            else:
+                # All strategies were skipped (all unsupported); no valid ones to evaluate.
+                batch_result = {}
 
         # tmpdir cleaned up; batch_result is in memory
 
@@ -306,6 +376,10 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             result.result_class = "SCREENING"
             result.yaml_content = yaml_map.get(strat_name, "")
             fitness_results.append(result)
+
+        # Merge skipped (unsupported-indicator) strategies into the results so they
+        # appear in the DB with a clear failure reason — never silently omitted.
+        fitness_results.extend(skipped_fitness_results)
 
         elapsed = time.monotonic() - t0
 
