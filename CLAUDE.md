@@ -164,6 +164,24 @@ RTB-Flow-v1.0/
 > Ver `docs/NAUTILUS_BACKTESTER_USAGE.md` para operación actual, `docs/NAUTILUS_COMPLETION_PLAN.md` para estado/blockers, y `docs/MIGRACION_NAUTILUS.md` solo como contexto histórico.
 > Ver `docs/STRATEGY_PROMOTION_WORKFLOW.md` para el ladder de promoción backtest → screening → paper → testnet → real (gates y blockers en cada paso).
 
+### Terminología canónica de backtesting (usar SIEMPRE — evita confusión)
+
+**2 MOTORES:**
+- **Motor Legacy** (`backend/`) — motor viejo, desde 0. Corre supervisor 24/7, FastAPI, AI Engine, LLM Generator. NO para estrategias nuevas. En retiro. (AI Engine, supervisor y FastAPI NO afectan fidelidad del backtest; el LLM Generator SÍ → debe usar Nautilus modo Cribado.)
+- **Motor Nautilus** (`backend_nautilus/`) — CANÓNICO. Es **UN solo motor** (NautilusTrader `BacktestEngine`) con **3 MODOS** que se eligen (NO son 3 motores — comparten todo el stack):
+
+| Modo | Qué hace | Flag | Fidelidad |
+|------|----------|------|-----------|
+| **Cribado (cache)** | Filtro rápido desde snapshots 5m. Solo "¿genera señales?"; **NUNCA confiar PnL/WR** | `--use-nautilus-cache` (+compat) | ❌ aproximado (+ BUG `ohlcv_close` congelado, ver memoria) |
+| **Replay compat** | Ticks→indicadores; fills con `TradeSimulator` (baseline) | `--execution-mode compat_fixed_slippage` | ⚠️ baseline, no fiel a real |
+| **Replay Nautilus** | Ticks→indicadores; fills del `SimulatedExchange` (default) | `nautilus_trade_fill` (default) | ✅ **el fiel a paper/real** |
+
+**Ladder:** Cribado (filtrar candidatos) → Replay Nautilus (validar PnL de finalistas) → paper → real. Replay compat = solo debug/baseline.
+
+**Nuance "usa ticks":** el Replay Nautilus usa ticks SOLO para construir indicadores (los actores procesan cada aggTrade). Los **exits (SL/TP) se deciden al cierre de vela 5m** con low/high/close — **NO tick por tick.** (Pendiente: exits no-tick es deuda de fidelidad a auditar.)
+
+**DOS `simulator.py` (no confundir):** `backend/backtest/simulator.py` = simulador del **motor Legacy**. `backend_nautilus/backtest/simulator.py` = `TradeSimulator`, un **modelo de fills DENTRO de Nautilus** (portea lógica legacy, rol compat/baseline). **`TradeSimulator` NO es el motor Legacy.**
+
 ---
 
 ## Estado del Proyecto
