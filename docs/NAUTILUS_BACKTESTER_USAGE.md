@@ -26,6 +26,29 @@ Output is saved to `results/nautilus_<timestamp>_<strategy>/`.
 
 ---
 
+## The 3 Nautilus modes (and when to use each)
+
+Nautilus is **ONE engine** (`BacktestEngine`) with **3 modes** you select via flags — they are NOT 3 engines, they share the whole stack. Canonical terminology (same as `CLAUDE.md`):
+
+| Modo | What it does | How to invoke | Fidelity | Use for |
+|------|--------------|---------------|----------|---------|
+| **Cribado** (cache) | Filters fast from cached 5m snapshots. Only answers "does it generate signals?" — **NEVER trust PnL/WR** | `--use-nautilus-cache --execution-mode compat_fixed_slippage` | ❌ approximate, screening only | Narrowing thousands of candidates |
+| **Replay compat** | Ticks→indicators; fills via `TradeSimulator` | `--execution-mode compat_fixed_slippage` (no cache) | ⚠️ baseline/debug | Parity debugging / regression baseline |
+| **Replay Nautilus** | Ticks→indicators; fills from the `SimulatedExchange` | default (`--execution-mode nautilus_trade_fill`, no cache) | ✅ **faithful to paper/real** | Confirming PnL of finalists |
+
+**Ladder (always follow this):**
+
+```
+Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  paper  →  real
+```
+
+- The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
+- **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
+
+> Nautilus does NOT run Módulo 3.2 (depth). It runs ~19 actors: 3.0 General + 3.1 OrderFlow + 3.3 Technical. Strategies depending on depth have no depth data here. See `docs/NAUTILUS_STATUS.md`.
+
+---
+
 ## Prerequisites
 
 1. **Nautilus venv** — `C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus`

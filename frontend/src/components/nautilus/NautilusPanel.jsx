@@ -855,9 +855,9 @@ export default function NautilusPanel() {
                 <select style={S.select} value={executionMode} onChange={(e) => {
                   setExecutionMode(e.target.value)
                 }} disabled={isRunning}>
-                  <option value="nautilus_trade_fill">nautilus_trade_fill (default)</option>
-                  <option value="compat_fixed_slippage">compat_fixed_slippage (fallback)</option>
-                  <option value="nautilus_l2_fill">nautilus_l2_fill</option>
+                  <option value="nautilus_trade_fill">Replay Nautilus — native fills (default, faithful to paper/real)</option>
+                  <option value="compat_fixed_slippage">Replay compat — TradeSimulator (baseline/debug)</option>
+                  <option value="nautilus_l2_fill">L2 fills (Phase 5 — not implemented)</option>
                 </select>
               </div>
               <div style={S.col}>
@@ -886,8 +886,8 @@ export default function NautilusPanel() {
                   disabled={isRunning}
                   style={S.select}
                 >
-                  <option value="none">No cache (fresh replay)</option>
-                  <option value="nautilus_native">Nautilus-native cache (SCREENING only)</option>
+                  <option value="none">No cache — fresh replay (VALIDATED path)</option>
+                  <option value="nautilus_native">Cribado — Nautilus cache (SCREENING only · never trust PnL/WR)</option>
                 </select>
               </div>
             </div>
