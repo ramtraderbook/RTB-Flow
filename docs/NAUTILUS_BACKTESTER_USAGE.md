@@ -664,8 +664,8 @@ Response metadata to inspect:
 This is a deliberate exception to the "don't modify backend/" rule. The router
 registration is wrapped in a try/except so if `backend_nautilus` is not importable
 (e.g., wrong Python env), the main backend starts normally without the Nautilus
-endpoints. `docs/MIGRACION_NAUTILUS.md` is historical; use this guide and
-`docs/NAUTILUS_COMPLETION_PLAN.md` for current operation.
+endpoints. `docs/archive/MIGRACION_NAUTILUS.md` is historical; use this guide and
+`docs/NAUTILUS_STATUS.md` for current state/roadmap/gates.
 
 ### Tests
 

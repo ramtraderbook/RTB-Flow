@@ -30,9 +30,12 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 - **Los módulos de indicadores y el Motor de Señales son AGNÓSTICOS al origen de datos.** El mismo código funciona en live y backtesting. Solo cambia de dónde vienen los datos y a dónde van las órdenes.
 - **FIDELITY backtest ↔ live/paper/real es INVIOLABLE.** Ver sección "Fidelity" más abajo. El propósito del backtester es validar estrategias que luego operarán en real. Si el backtester miente, todo lo demás es humo.
 - **El backtester debe ser DETERMINÍSTICO.** Mismo código + mismos datos + misma config → bit-exact las mismas métricas. Si dos runs idénticos divergen, hay un bug. Tests en `backend/tests/test_backtest_determinism.py`.
+- **Cribado (cache) NUNCA para PnL/WR.** El modo Cribado solo responde "¿genera señales?" (entry_times). Su PnL/WR es aproximado y hoy directamente basura por un bug de precio congelado. NUNCA rankear ni promover estrategias por el PnL/WR del Cribado.
+- **Finalistas SIEMPRE con Replay Nautilus.** Cualquier estrategia que vaya a paper/real se valida con un fresh Replay Nautilus (`nautilus_trade_fill`, fills del `SimulatedExchange`), sin flags de cache.
+- **La fidelidad se audita abriendo TRADES reales**, no solo gates/spot_check. Un gate que compara dos salidas del MISMO code path (snapshot-vs-snapshot) es ciego a los bugs de ese path. Comparar entry/exit prices trade-por-trade contra la verdad independiente.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
-- El backtester valida primero en ventanas cortas con tick-by-tick (modos `precise`/`full`), NO en rangos largos con klines (`fast`).
-- DepthHFRecorder 1s/Parquet sirve al backtest scalping. DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live.
+- **El edge se valida en dos pasos (motor Nautilus):** primero se FILTRAN candidatos con el modo **Cribado** (cache, rápido, solo "¿genera señales?") y luego se CONFIRMA el PnL de los finalistas con **Replay Nautilus** (fills del `SimulatedExchange`, fiel a paper/real). Ver "Terminología canónica de backtesting".
+- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth aún no está portado a Nautilus.)
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
 - **Nunca** usar `cat`/`grep`/`find`/`sed`/`ls`. Usar `bat`/`rg`/`fd`/`sd`/`eza` (instalar via brew si falta).
@@ -44,6 +47,8 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 El backtester existe para encontrar estrategias con edge que luego operarán **con dinero real**. Si el comportamiento del backtester diverge del de live aunque sea sutilmente, el "edge" detectado en histórico es ilusorio y el sistema entero pierde sentido. Por eso esta es la regla más importante del proyecto.
 
 ### Principios
+
+> Los ejemplos de código de abajo usan nombres del motor **Legacy** (`GeneralModule`, `process_trade_sync`, `replay._replay_precise`) a modo ilustrativo. Los **principios son universales** y el motor Nautilus los hace cumplir vía sus actores (`backend_nautilus/indicators/`) y el replay de aggTrades.
 
 1. **Una sola fuente de tiempo: sim-time del exchange.** Cualquier decisión que afecte indicadores publicados, señales generadas, throttling, ventanas o resets debe basarse en `trade["timestamp"]` (= wall-clock en live ≡ sim-clock en backtest). **Prohibido** `time.monotonic()` o `datetime.now()` en código que afecte la salida del pipeline. Helper estándar: `BaseIndicatorModule._now_ms()` — en backtest retorna sim-time, en live retorna wall-clock.
 
@@ -79,25 +84,35 @@ El backtester existe para encontrar estrategias con edge que luego operarán **c
 
 ## Arquitectura
 
+El mismo set de indicadores y el mismo Motor de Señales corren en **live** (datos por WS) y en **backtest** (datos por replay de aggTrades parquet) — son AGNÓSTICOS al origen de datos. Lo que cambia es de dónde vienen los datos y a dónde van las órdenes.
+
 ```
 BINANCE (WebSocket + REST)
     │
     ▼
-CAPA DE DATOS (backend/binance/)
+CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
     │
     ├──→ MÓDULO 3.0 — General (VWAP, VPOC, VAH/VAL, OI, Net L/S, Volume, Trade Activity)
     ├──→ MÓDULO 3.1 — Order Flow (Delta, CVD, Absorción, Imbalance, Trapped, Sweep)
-    ├──→ MÓDULO 3.2 — Profundidad (DOM, Pulling, Stacking, Walls, LTHT, Spoofing, Layering)
-    │         │
-    │         ├──→ DepthRecorder 30s/SQLite   (monitoreo live + AI Analysis Engine)
-    │         └──→ DepthHFRecorder 1s/Parquet (acumulación para backtest modo full)
-    ▼
-INDICATOR REGISTRY (~750+ indicadores; runtime General+OrderFlow ~743, Depth dinámicos)
-    ▼
-MOTOR DE SEÑALES (Paso 4) — Modo Mercado + Convergencia de Indicadores
+    ├──→ MÓDULO 3.3 — Technical (indicadores técnicos derivados; ver docs/MODULO_3_3_TECHNICAL_INDICATORS.md)
     │
-    ├──→ EJECUCIÓN LIVE (Paso 8, pendiente)
-    └──→ BACKTESTER (Paso 5) — fast | precise | full (+Módulo 3.2)
+    └──  MÓDULO 3.2 — Profundidad (DOM, Pulling, Stacking, Walls, Spoofing, Layering)
+              SOLO en motor Legacy (live + AI Engine). NO portado a Nautilus aún.
+              ├──→ DepthRecorder 30s/SQLite   (monitoreo live + AI Analysis Engine)
+              └──→ DepthHFRecorder 1s/Parquet (acumulación, modo `full` legacy)
+    ▼
+INDICATOR REGISTRY (~750+ indicadores)
+    ▼
+MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
+    │
+    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, ~19 actores (3.0+3.1+3.3, sin 3.2)
+    │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
+    │      ├─ Replay compat        → fills TradeSimulator (baseline/debug)
+    │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
+    │             └──→ Live paper / testnet / real (en progreso)
+    │
+    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + (LLM Generator, en migración)
+           Backtester fast/precise/full — en retiro, NO para estrategias nuevas
 ```
 
 ---
@@ -122,7 +137,7 @@ RTB-Flow-v1.0/
 ├── .env, requirements.txt, CLAUDE.md, README.md, pytest.ini
 ├── manual/                        # Manual técnico exhaustivo (ver "Documentación del Proyecto")
 ├── docs/                          # Docs operativas por módulo + ADR/ (ver "Documentación del Proyecto")
-├── backend/
+├── backend/                       # MOTOR LEGACY (en retiro — supervisor, FastAPI, AI Engine, LLM Generator)
 │   ├── main.py, config.py
 │   ├── binance/                   # ws_manager, rest_client, stream_parser
 │   ├── engine/                    # aggregator, delta, vwap, dom, ...
@@ -142,6 +157,13 @@ RTB-Flow-v1.0/
 │   ├── storage/                   # database.py (SQLite)
 │   ├── utils/                     # logger, formatters, indicator_scheduler
 │   └── tests/                     # pytest scope (ver sección Tests)
+├── backend_nautilus/              # MOTOR NAUTILUS (CANÓNICO — todo desarrollo nuevo)
+│   ├── indicators/                # ACTORES: general/ (3.0) + orderflow/ (3.1) + technical/ (3.3) — sin depth
+│   ├── registry/                  # adapter, bridge (Indicator Registry ↔ Nautilus)
+│   ├── backtest/                  # BacktestEngine, cache (Cribado), simulator (TradeSimulator/compat)
+│   ├── live/                      # TradingNode, FreshnessTracker, OI polling (paper/testnet/real)
+│   ├── signals/                   # YAMLSignalStrategy (Nautilus)
+│   ├── generator/, api/, utils/, tests/
 ├── frontend/src/                  # components, hooks, pages, styles
 ├── tests/                         # Tests del LLM Generator (FUERA del pytest.ini default — ver Tests)
 ├── scripts/                       # download_history, run_backtest, depth_recorder_cli, llm_generator, supervisor
@@ -161,7 +183,7 @@ RTB-Flow-v1.0/
 > **Guardrail crítico:** la migración NO se considera completa hasta que `YAMLSignalStrategy` envíe órdenes Nautilus y los fills/PnL salgan de `SimulatedExchange`/eventos Nautilus. El `TradeSimulator` actual es modo compatibilidad/paridad, no la ejecución final.
 >
 > Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
-> Ver `docs/NAUTILUS_BACKTESTER_USAGE.md` para operación actual, `docs/NAUTILUS_COMPLETION_PLAN.md` para estado/blockers, y `docs/MIGRACION_NAUTILUS.md` solo como contexto histórico.
+> Ver `docs/NAUTILUS_BACKTESTER_USAGE.md` para operación actual, `docs/NAUTILUS_STATUS.md` para estado/roadmap/gates, y `docs/archive/MIGRACION_NAUTILUS.md` solo como contexto histórico.
 > Ver `docs/STRATEGY_PROMOTION_WORKFLOW.md` para el ladder de promoción backtest → screening → paper → testnet → real (gates y blockers en cada paso).
 
 ### Terminología canónica de backtesting (usar SIEMPRE — evita confusión)
@@ -192,7 +214,7 @@ RTB-Flow-v1.0/
 | Paso 2 | Frontend React básico | ✅ |
 | Módulo 3.0/3.1/3.2 | Indicadores General/OrderFlow/Depth | ✅ |
 | Paso 4 | Motor de Señales (convergencia directa) | ✅ |
-| Paso 5 | Motor de Backtesting (fast/precise/full) | ✅ |
+| Paso 5 | Motor de Backtesting Legacy (fast/precise/full) — en retiro, ver Nautilus | ✅ |
 | Módulo AI | AI Analysis Engine | ✅ |
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
@@ -293,6 +315,8 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 ## Patrones para Tareas Comunes
 
 ### Agregar un indicador nuevo
+> **Dos motores:** los pasos de abajo son del motor **Legacy** (`backend/indicators/`). Para que un indicador esté disponible en el **backtest/live Nautilus** (canónico) hay que portarlo como **actor** en `backend_nautilus/indicators/{general|orderflow|technical}/` y registrarlo en `backend_nautilus/registry/`. Nautilus NO tiene `depth/` (Módulo 3.2 sin portar).
+
 1. Crear el calculador en `backend/indicators/{general|orderflow|depth}/<nombre>.py`.
 2. Registrarlo en el `module.py` del módulo correspondiente (instanciación + wiring de callbacks).
 3. Publicar valores via `IndicatorRegistry.set()` con keys consistentes (sufijo `_{tf}` si es por timeframe).
@@ -306,7 +330,7 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 2. Estructura v2.0: `required_conditions` (AND) + `optional_conditions` (N de M) + `position_size` + `exit_config`.
 3. Validar contra reglas R01-R08 + RA01 (ver `docs/LLM_GENERATOR.md`).
 4. Para indicadores con sufijo `_{tf}` (ej: trapped), usar `indicator: "trapped_longs_active"` con `timeframe: "4h"` — el resolver concatena.
-5. Probar primero con backtest `precise` o `full` en ventana corta.
+5. Probar con Nautilus: Cribado para ver si genera señales, luego un fresh Replay Nautilus en ventana corta para el PnL real (`scripts/run_backtest_nautilus.py`).
 
 ### Debuggear el supervisor
 - `python scripts/supervisor.py status` — estado supervisor + backend + frontend + recorder
@@ -358,28 +382,27 @@ cd frontend && npm install && npm run dev
 python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode fast
 python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode precise
 
-# Backtest (motor viejo — todas las estrategias, modes fast/precise/full, indicator cache)
-python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
-python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-03-01 --mode fast
-python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2025-03-20 --mode full
-
-# Backtest Nautilus (motor nuevo — single-strategy, solo modo precise, máxima fidelity)
-# REQUIERE .venv-nautilus (nautilus_trader instalado)
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
-    scripts/run_backtest_nautilus.py \
-    --strategy 05152026_diagnostic_vwap_tap_fidelity \
-    --from 2026-03-10 --to 2026-03-10
-# Con más opciones
+# ───── BACKTEST NAUTILUS (CANÓNICO — todo desarrollo nuevo) ─────
+# REQUIERE .venv-nautilus (nautilus_trader instalado). Único modo de --mode: precise.
+# Replay Nautilus (FIEL a paper/real, fills SimulatedExchange) — default, sin flags de cache:
 C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy momentum_long --from 2026-03-01 --to 2026-03-31 \
     --capital 1000 --leverage 5 --verbose
-# Ver referencia completa: docs/NAUTILUS_BACKTESTER_USAGE.md
-# Cache Nautilus / benchmark de screening: usar docs/NAUTILUS_BACKTESTER_USAGE.md
-# (sección "Screening Benchmark Playbook"). Toda corrida Nautilus con cache es
-# SCREENING; finalistas requieren fresh Nautilus replay sin flags de cache.
+# Cribado (cache, rápido, SOLO señales — NUNCA confiar PnL/WR):
+C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    scripts/run_backtest_nautilus.py --strategy momentum_long \
+    --from 2026-03-01 --to 2026-03-31 --use-nautilus-cache
+# Construir el cache de Cribado:
+python scripts/build_cache_nautilus.py --from 2026-01-01 --to 2026-06-30
+# --execution-mode: nautilus_trade_fill (default/canónico) | compat_fixed_slippage (baseline) | nautilus_l2_fill
+# Referencia completa + ladder de modos: docs/NAUTILUS_BACKTESTER_USAGE.md
 
-# Indicator Stream Cache (RECOMENDADO para evaluar muchas strategies)
+# ───── BACKTEST LEGACY (EN RETIRO — NO para estrategias nuevas) ─────
+# Solo para referencia histórica / componentes legacy. fast=klines aprox · precise/full=aggTrades.
+python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
+
+# Indicator Stream Cache LEGACY (motor viejo; el cache Nautilus es build_cache_nautilus.py de arriba)
 # Build incremental — idempotente, solo construye días faltantes
 # Defaults: chunks de 30 dias + warmup 14d + 8 workers (mantiene fidelity cross-day)
 python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
@@ -400,21 +423,27 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 
 ---
 
-## Backtester — Modos y Performance
+## Backtester — Modos (motor Nautilus, canónico)
 
-| Modo | `indicator_update_interval` | Datos | Uso |
-|------|----------------------------|-------|-----|
-| `fast` | 60s | klines 1m | Paneo rápido de lógica. Order Flow es aproximado (trades sintéticos). |
-| `precise` | 5s | aggTrades | Fidelity de scalping real. |
-| `full` | 5s | aggTrades + depth snapshots | Máxima precisión. Requiere data del DepthHFRecorder. |
+El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canónica de backtesting"):
 
-**ContextEvaluator caché:** primera evaluación calcula y cachea `ContextState`. Recálculo solo al cruzar boundary de vela 4H. Reduce drásticamente tiempo de backtesting.
+| Modo | Qué hace | Cómo se invoca | Fidelidad |
+|------|----------|----------------|-----------|
+| **Cribado (cache)** | Filtro rápido desde snapshots 5m. SOLO "¿genera señales?" | `--use-nautilus-cache` | ❌ aproximado — NUNCA PnL/WR |
+| **Replay compat** | Ticks→indicadores; fills con `TradeSimulator` | `--execution-mode compat_fixed_slippage` | ⚠️ baseline/debug |
+| **Replay Nautilus** | Ticks→indicadores; fills del `SimulatedExchange` | default (`nautilus_trade_fill`) | ✅ fiel a paper/real |
+
+**Ladder:** Cribado (filtrar candidatos) → Replay Nautilus (validar PnL de finalistas) → paper → real.
+
+> **Modos legacy `fast`/`precise`/`full`** (motor `backend/`, `run_backtest.py`) están **en retiro**. No usar para estrategias nuevas. Solo referencia histórica / componentes legacy.
 
 **Logs en backtest:** `signal=HOLD` → DEBUG (silencioso). `signal=LONG/SHORT` → INFO. Live mode → INFO siempre.
 
 ---
 
-## Indicator Stream Cache (CRÍTICO para hunt de edge)
+## Indicator Stream Cache — LEGACY (motor `backend/`)
+
+> ⚠️ **Esta sección es del motor Legacy** (`build_cache_incremental.py`, `data/indicator_cache/btcusdt_precise/`, `run_backtest.py`). El cache canónico para hunt de edge es el **Cribado Nautilus** (`build_cache_nautilus.py`, ver "Comandos Útiles" y `docs/NAUTILUS_BACKTESTER_USAGE.md`). Se conserva acá como referencia del motor en retiro.
 
 **Si vas a evaluar más de unas pocas strategies, usar el cache es obligatorio**. Sin él, 1000 strategies × 6 meses = ~21 días wall. Con él = ~2 horas.
 
@@ -467,9 +496,9 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- Modo `full` requiere data previa del DepthHFRecorder (acumulación día a día).
-- Modos `fast`/`precise` NO activan Módulo 3.2 (solo General + OrderFlow).
-- Modo `fast`: indicadores Order Flow son aproximaciones.
+- **Nautilus (canónico) NO corre el Módulo 3.2 Depth** — solo 3.0 General + 3.1 OrderFlow + 3.3 Technical (~19 actores). Las estrategias que dependan de profundidad no tienen esos datos en backtest/live Nautilus (portar 3.2 es deuda de largo plazo).
+- **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
+- (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.
 - OI REST tiene rate limit → no bajar de 60s.
 - Si backend crashea con HFRecorder activo, se pierde buffer en memoria (máx 1h).
@@ -487,7 +516,7 @@ Documentación profunda y completa del sistema. Cuando necesites entender CÓMO 
 
 | Archivo | Líneas | Cuándo leerlo |
 |---------|--------|---------------|
-| [`manual/INDICATOR_MODULES_3X.md`](manual/INDICATOR_MODULES_3X.md) | 4742 | Trabajar en CUALQUIER indicador de los Módulos 3.0/3.1/3.2. Es la referencia técnica completa. |
+| [`manual/INDICATOR_MODULES_3X.md`](manual/INDICATOR_MODULES_3X.md) | 4901 | Trabajar en CUALQUIER indicador de los Módulos 3.0/3.1/3.2. Es la referencia técnica completa. (Lógica de los cálculos; para portar a Nautilus, ver actores en `backend_nautilus/indicators/`.) |
 | [`manual/ENTRY_DESIGN.md`](manual/ENTRY_DESIGN.md) | 986 | Entender el motor de señales de extremo a extremo: flujo, capas, evaluación, salidas, sizing |
 | [`manual/MANUAL_YAML.md`](manual/MANUAL_YAML.md) | 1332 | Escribir/depurar un YAML de estrategia. Referencia línea por línea de cada campo |
 | [`manual/GENERATOR.md`](manual/GENERATOR.md) | 738 | Manual completo del StrategyGenerator (modos AUTO/MANUAL) |
@@ -495,6 +524,18 @@ Documentación profunda y completa del sistema. Cuando necesites entender CÓMO 
 ### `docs/` — Docs operativas por módulo
 
 Documentación más corta y específica, orientada a tareas puntuales.
+
+**Motor Nautilus (canónico) — leer ANTES de tocar backtest/live:**
+
+| Archivo | Cuándo leerlo |
+|---------|---------------|
+| [`docs/NAUTILUS_BACKTESTER_USAGE.md`](docs/NAUTILUS_BACKTESTER_USAGE.md) | **Operar el backtester Nautilus**: CLI, API/UI, cache modes (Cribado), benchmark de screening, verificación de paridad. Fuente operativa #1 |
+| [`docs/NAUTILUS_STATUS.md`](docs/NAUTILUS_STATUS.md) | **Estado real de la migración**: matriz de componentes, roadmap por fases, fidelity gates, criterios de "migration complete". Fuente de verdad única (fusiona los 3 viejos status docs) |
+| [`docs/STRATEGY_PROMOTION_WORKFLOW.md`](docs/STRATEGY_PROMOTION_WORKFLOW.md) | Ladder de promoción: backtest → Cribado → paper → testnet → real. Gates y blockers de cada paso |
+| [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`](docs/MODULO_3_3_TECHNICAL_INDICATORS.md) | Módulo 3.3 — 115 indicadores técnicos nativos de Nautilus (`TechnicalIndicatorsActor`) |
+| [`docs/DEPRECATION_BACKEND_OLD.md`](docs/DEPRECATION_BACKEND_OLD.md) | Qué del motor Legacy (`backend/`) sigue vivo y qué está en retiro |
+
+**Módulos / frontend / LLM:**
 
 | Archivo | Cuándo leerlo |
 |---------|---------------|
@@ -504,7 +545,8 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
 | [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: Tier 1 (~633 listos), Tier 2 (~139 `liq_*` necesitan recorder forward), Tier 3 (~123 depth, deuda técnica). Cómo regenerar la cobertura empírica |
-| [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **Indicator Stream Cache** (Capa 1/2/3): cómo cachear el stream de indicadores para evaluar miles de strategies sin recomputar. Build incremental, APIs Python, performance, fidelity tests. Critical para hunt de edge a escala. |
+| [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **(LEGACY)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
+| [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/SEMANTIC_CATALOG.md`](docs/SEMANTIC_CATALOG.md) | Catálogo semántico del LLM Generator |
@@ -519,7 +561,8 @@ Documentación más corta y específica, orientada a tareas puntuales.
 - ¿Vas a tocar un **indicador**? → `manual/INDICATOR_MODULES_3X.md`
 - ¿Vas a tocar el **motor de señales**? → `manual/ENTRY_DESIGN.md` + `docs/SIGNAL_ENGINE.md`
 - ¿Vas a escribir/depurar un **YAML**? → `manual/MANUAL_YAML.md`
-- ¿Vas a **backtestear muchas strategies / hunt de edge**? → `docs/INDICATOR_CACHE.md`
+- ¿Vas a **backtestear / operar el motor Nautilus (canónico)**? → `docs/NAUTILUS_BACKTESTER_USAGE.md` (+ `docs/NAUTILUS_STATUS.md` para estado)
+- ¿Vas a **hunt de edge a escala**? → Cribado Nautilus (`docs/NAUTILUS_BACKTESTER_USAGE.md`). El `docs/INDICATOR_CACHE.md` es del motor legacy
 - ¿Vas a tocar el **frontend**? → `docs/FRONTEND_STYLE_GUIDE.md` + `docs/DOM_FOOTPRINT.md`
 - ¿Vas a tocar **ORDER FLOW SNAPSHOT**? → `docs/ORDER_FLOW_SNAPSHOT.md`
 - ¿Vas a tocar el **LLM Generator**? → `manual/GENERATOR.md` + `docs/LLM_GENERATOR.md`

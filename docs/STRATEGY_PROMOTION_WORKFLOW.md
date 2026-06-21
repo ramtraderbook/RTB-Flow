@@ -114,7 +114,7 @@ claiming edge or moving to paper.
 
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Cache Modes and Trust
 Semantics" and "Screening Benchmark Playbook". Architecture context:
-`docs/NAUTILUS_NATIVE_EXECUTION_ROADMAP.md` — "Two-Lane Architecture".
+`docs/NAUTILUS_STATUS.md` — "Arquitectura de dos carriles".
 
 ---
 
@@ -333,8 +333,7 @@ while using the `--testnet-exec` path will hard-exit with code 2.
 | Doc | What it covers |
 |-----|----------------|
 | `docs/NAUTILUS_BACKTESTER_USAGE.md` | CLI reference, cache modes, screening benchmark playbook, parity verification, testnet section |
-| `docs/NAUTILUS_NATIVE_EXECUTION_ROADMAP.md` | Two-lane architecture, phase roadmap, migration-complete criteria |
-| `docs/NAUTILUS_COMPLETION_PLAN.md` | Current state, known gaps, migration blockers |
+| `docs/NAUTILUS_STATUS.md` | Status matrix, two-lane architecture, phase roadmap, fidelity gates, migration-complete criteria |
 | `openspec/specs/paper-replay-parity/spec.md` | Structural parity gate requirements and scenarios |
 | `openspec/specs/testnet-execution-safety/spec.md` | ExecutionGate, kill-switch, and safety guarantees spec |
 | `openspec/specs/execution/spec.md` | Native Nautilus execution requirements |

@@ -1,0 +1,147 @@
+# Nautilus — Estado, Roadmap y Fidelity Gates
+
+> **Doc vivo y única fuente de verdad** sobre el estado de la migración a NautilusTrader, el roadmap por fases y los fidelity gates.
+> Reemplaza y consolida a los antiguos `NAUTILUS_COMPLETION_PLAN.md`, `NAUTILUS_NATIVE_EXECUTION_ROADMAP.md` y `FIDELITY_GATES_STATUS.md` (fusionados acá el 2026-06-21 para eliminar las tres matrices de estado que driftaban entre sí).
+>
+> **Para operar** (CLI/API/UI, cache modes, benchmark de screening): `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+> **Ladder de promoción** (backtest → screening → paper → testnet → real): `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
+> **Contexto histórico de la migración**: `docs/archive/MIGRACION_NAUTILUS.md`.
+
+---
+
+## 1. Respuesta corta
+
+NautilusTrader es el **motor canónico** de RTB-Flow para backtest, paper y futura ejecución real (`backend_nautilus/`). La ejecución económica ya es **nativa por default**: `nautilus_trade_fill` envía órdenes Nautilus y los fills/PnL salen del `SimulatedExchange` y del event ledger de Nautilus. El `TradeSimulator` (`compat_fixed_slippage`) quedó como **bridge de regresión legacy/baseline**, no es la ejecución final.
+
+Lo que falta para "migration complete": ejecución en testnet con evidencia sostenida (B5), el modelo de fills L2/depth (Phase 5), y consolidar performance de screening masivo. El **Módulo 3.2 Depth NO está portado** a Nautilus (deferido a Phase 5).
+
+## 2. Por qué Nautilus (y no reescribir ni hftbacktest)
+
+| Criterio | NautilusTrader | hftbacktest |
+|----------|----------------|-------------|
+| Rol | **Backbone** — kernel, matching engine, replay, live trading | **Referencia futura** para modelado L2/queue |
+| Kernel | Rust + bindings Python, single-thread determinístico | Rust, event-driven, queue-position |
+| Paridad backtest/live | Mismo kernel, mismos adapters, mismo código de estrategia | Solo backtest; sin path de live |
+| Madurez | 7+ años, uso institucional | Más joven, research |
+| Fill model | Matching engine L1/L2/L3, latencia configurable | Queue-position-aware (superior para HFT) |
+| Decisión | **Adoptar como motor canónico** | **Estudiar su fill model en Phase 5** |
+
+Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cero** (se desperdiciaría el port de los 19 actores). El queue-position de hftbacktest se referenciará al implementar fills L2/depth (Phase 5), no como reemplazo.
+
+---
+
+## 3. Arquitectura de dos carriles (Cribado vs Validación)
+
+```text
+┌──────────────────────────── CARRIL A: CRIBADO (SCREENING) ────────────────────────────┐
+│  aggTrades → Nautilus BacktestEngine (full actor plan)                                 │
+│    → snapshot de bar/indicadores en los boundaries de la estrategia                    │
+│    → DayCache/RangeCache canónico (strict key)                                         │
+│    → evaluador batch de YAMLs sobre snapshots                                          │
+│    → label: SCREENING  ·  Uso: filtrar candidatos  ·  Confianza: SOLO señales          │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────── CARRIL B: VALIDACIÓN (FIDELITY) ──────────────────────────┐
+│  aggTrades → Nautilus BacktestEngine (full/parity actor plan)                          │
+│    → YAMLSignalStrategy → submit_order() → SimulatedExchange                           │
+│    → eventos OrderFilled / PositionOpened / PositionClosed                             │
+│    → métricas del event ledger de Nautilus                                             │
+│    → label: VALIDATED  ·  Uso: finalistas  ·  Confianza: execution-grade = la verdad   │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Regla:** los resultados del cache son SCREENING hasta que el Carril B los promueve. **Nunca** confiar el cache como prueba final de edge. (Equivale a los modos "Cribado" y "Replay Nautilus" de la terminología canónica de `CLAUDE.md`.)
+
+---
+
+## 4. Matriz de estado (verdad actual)
+
+| Componente | Estado | Notas |
+|------------|--------|-------|
+| BacktestEngine / streaming | ✅ DONE | Kernel, clock y dispatch de Nautilus |
+| 19 actores de indicadores (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; `TechnicalIndicatorsActor` = 115 keys en 5 TFs. **Sin 3.2 Depth.** |
+| `YAMLSignalStrategy` dentro de Nautilus | ✅ DONE | Evalúa señales y emite órdenes Nautilus |
+| Ejecución `nautilus_trade_fill` (NATIVA) | ✅ DONE (default, canónico) | Fills/PnL del `SimulatedExchange` + event ledger; parity CI gate activo (B1 promovido 2026-06-11) |
+| Ejecución `compat_fixed_slippage` | ✅ DONE (bridge legacy) | `TradeSimulator`; determinístico, parity-tested; solo regresión/baseline |
+| Ejecución `nautilus_l2_fill` (L2/depth) | ⏳ PENDING | Phase 5, no implementado |
+| Fidelity gates (determinism, wall-clock, clasificación) | ✅ DONE | Ver §6 |
+| Actor dependency planner | ✅ PROMOTED (guarded) | Default para VALIDATED (`--planner-mode warn`); fallback al full 19-actor plan para WARNING/`compat`; paridad byte-exact probada |
+| Cache Nautilus-native (Cribado) | ✅ DONE (screening manual/acotado) | Strict key/path, separado del legacy; validación final sigue siendo fresh replay |
+| Claridad de cache mode API/UI | ✅ DONE | `cache_mode = none \| nautilus_native \| legacy`; legacy bridge DEPRECATED |
+| Mass batch / Generator vía cache Nautilus | ✅ DONE (B3 PR1–3) | PR4 (paralelo Capa 3) deferido |
+| Paper/live same-path gate (Phase 4) | ✅ DONE (2026-06-12) | Paper usa `nautilus_trade_fill`; `test_paper_parity` + `LiveTradeRecorder` es el gate estructural |
+| Testnet automation (B4) | ✅ DONE | Checklist/gate automatizado de smoke testnet |
+| Capital real (B5) | ⛔ BLOCKED | Hasta evidencia de PnL sostenido en testnet |
+| Benchmark targets de performance | ⏳ PENDING | El playbook documenta comandos/metadata, no objetivos de velocidad |
+| Módulo 3.2 Depth en Nautilus | ⏳ PENDING (Phase 5) | DOM/Pulling/Stacking/Walls/Spoofing/Layering — hoy solo en motor legacy |
+
+---
+
+## 5. Roadmap por fases
+
+- **Phase 1 — Cutover de ejecución nativa** ✅ DONE (2026-06-05). `YAMLSignalStrategy → submit_order() → SimulatedExchange`; eventos `OrderFilled → PositionOpened → PositionClosed`.
+- **Phase 2 — Métricas del event ledger + gates de determinismo/fidelidad** ✅ DONE (2026-06-05). Determinism ×3, wall-clock leak detector, env metadata, contrato de clasificación de resultados.
+- **Phase 3 — Cache de screening + batch** — cache estricto Nautilus-native ✅ DONE para screening manual; `cache_mode` API/UI ✅; **PENDING:** mass batch evaluator a escala (3.5), integración Generator profunda (3.6), benchmark targets estables (3.7), retiro de paths de cache legacy (3.8).
+- **Phase 4 — Paper/live same-path replay gate** ✅ DONE (2026-06-12, SDD `nautilus-paper-native-same-path`). Data live grabada → replay por `BacktestEngine` reproduce señales/órdenes de paper; paper usa fills nativos.
+- **Phase 5 — L2/Depth + queue modeling** ⏳ FUTURO. Portar feed L2 del `DepthHFRecorder` → catalog Nautilus; `nautilus_l2_fill` con queue-position; latency model; funding rate de perps. Acá entra también el port del **Módulo 3.2 Depth**. Bloqueado por Phase 1–4 + disponibilidad de data de depth histórica.
+
+### Criterio de "migration complete"
+
+Se considera completa SOLO cuando TODO esto es verdad:
+1. `YAMLSignalStrategy` emite órdenes Nautilus por default. ✅
+2. Fills/PnL salen del `SimulatedExchange` / eventos Nautilus en backtest. ✅
+3. Paper/live usan el mismo path de Strategy + ejecución que el backtest. ✅ (Phase 4)
+4. El actor planner produce planes parity-equivalentes (probado por tests). ✅
+5. Performance permite validar rangos útiles sin romper fidelity. ⏳ (benchmarks pendientes)
+6. Evidencia de PnL sostenido en testnet antes de capital real (B5). ⛔
+
+---
+
+## 6. Fidelity Gates
+
+**Quick path:**
+1. `python scripts/run_fidelity_gates.py --gate-scope pr` — path rápido, blocker de PR.
+2. `python scripts/run_fidelity_gates.py --gate-scope nightly` — characterization más lento.
+3. `results/fidelity_gates_summary.json` (resultados) y, en nightly, `results/parity_characterization/<run-date>.json`.
+
+| Scope | Propósito | Semántica de bloqueo | Estado |
+|-------|-----------|----------------------|--------|
+| `pr` | Blocker rápido sobre cobertura fixture-safe | Hard-block en fallos de gate seleccionados | Activo |
+| `nightly` | Suma characterization 3 días × 2 estrategias + reporte JSON | Hard-block en paridad estructural; divergencia de PnL es diagnóstico | Activo (verificación amplia 3.4 pendiente) |
+
+**Hard-blocking vs diagnóstico:**
+- **Paridad estructural** (trade-count, secuencia de dirección, orden de timestamps, exit-reason mapeado) → **hard-blocking.**
+- **Divergencia de PnL / win-rate** → **solo diagnóstico.** `compat_fixed_slippage` y `nautilus_trade_fill` usan fill models distintos, divergen económicamente por diseño. Exigir igualdad de PnL sería un gate falso.
+- **Data nightly local faltante** → `status: "untested"`, `reason: "missing_data"`; nunca pasar en silencio.
+
+**Gates activos:** determinism ×3 · sin wall-clock leaks · env metadata (wrong-env → `untested`, no bloquea) · clasificación de resultados (`VALIDATED`/`SCREENING`/`EXPERIMENTAL`/`BLOCKED`) · split pr/nightly · compat-vs-native event sanity · **planner parity** (dependency plan == full 19-actor plan, byte-exact; probado nightly matrix + per-run guard). **Pendiente:** gate de benchmark de performance estable.
+
+> **Nota B2:** B2 es un milestone de *characterization*, NO de igualdad de PnL. La segunda estrategia de PR es `05142026_test_generator_manual_vah_position_only` (no `momentum_long`, que necesita indicadores depth/liq que precise aún no tiene). No implica readiness de B4/B5.
+
+Esquema del reporte de characterization (`results/parity_characterization/<run-date>.json`): top-level con `run_date`, `gate_scope`, `grid.{days,strategies}`, `cells[]`, `aggregate.{by_strategy,by_day,overall}`. Cada `cell` lleva `day`, `strategy`, `status`, `structural_parity.{trade_count_ok, direction_sequence_ok, timestamp_order_sane, exit_reasons_ok}` y `pnl_divergence.{median_pct, p95_pct, max_pct, sign_flip_rate}`.
+
+---
+
+## 7. Qué NO se acepta como solución final
+
+- Optimizar sacando actores "porque esta YAML no los usa" sin planner genérico + pruebas de paridad.
+- Declarar fidelity completa mientras los fills salgan de `TradeSimulator` en vez de Nautilus.
+- Ajustar indicadores para que cuadre una estrategia concreta.
+- Usar resultados de un plan minimal experimental como prueba de edge.
+- Confiar el cache (Carril A / SCREENING) como prueba final de edge.
+- Soportar multi-estrategia concurrente en un mismo backtest (divergencia documentada; lo normal es per-estrategia aislada).
+
+---
+
+## 8. Punteros a artefactos
+
+| Artefacto | Path | Propósito |
+|-----------|------|-----------|
+| Uso operativo (CLI/API/UI, cache, benchmark) | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Contrato de operación actual |
+| Ladder de promoción | `docs/STRATEGY_PROMOTION_WORKFLOW.md` | backtest → screening → paper → testnet → real |
+| Módulo 3.3 técnico | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | 115 indicadores técnicos nativos |
+| Contexto histórico de migración | `docs/archive/MIGRACION_NAUTILUS.md` | Narrativa original (superseded) |
+| Actor planner | `backend_nautilus/backtest/actor_planner.py` | Selección de actores dependency-aware |
+| YAML Strategy | `backend_nautilus/signals/yaml_signal_strategy.py` | Intérprete de estrategias |
+| Trade Simulator | `backend_nautilus/backtest/simulator.py` | Baseline compat legacy (solo regresión de backtest) |
+| Cache canónico | `backend_nautilus/backtest/cache.py` | Indicator cache strict-key |
+| Specs SDD | `openspec/specs/{execution,fidelity,indicator-cache}/spec.md` | Requisitos de ejecución/fidelity/cache |

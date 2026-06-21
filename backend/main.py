@@ -42,7 +42,7 @@ from backend.api.cache_routes import router as cache_router
 # Nautilus backtester API — registered here so the frontend can reach it at the
 # same origin/port as the rest of the backend. This is the only modification to
 # backend/ for the Nautilus frontend integration (Fase 4a exception, documented
-# in docs/MIGRACION_NAUTILUS.md).
+# in docs/archive/MIGRACION_NAUTILUS.md).
 try:
     from backend_nautilus.api.backtest_routes import router as nautilus_backtest_router
     _NAUTILUS_API_AVAILABLE = True
