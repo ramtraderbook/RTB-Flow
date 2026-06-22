@@ -422,28 +422,47 @@ class YAMLSignalStrategy(Strategy):
             # one nearest seg_low wins. ASYMMETRY (known fidelity debt): for LONGs
             # this means SL beats TP (conservative); for SHORTs it means TP beats SL
             # (slightly optimistic). Acceptable for screening; tick-level fills are
-            # the planned native SimulatedExchange endpoint (Phase 5). Prices from
-            # registry ohlcv_5m_* (5m OHLC, FR-PRICE-1).
+            # the planned native SimulatedExchange endpoint (Phase 5).
+            #
+            # FIDELITY (bar-event fix, symmetric to the ohlcv_close entry fix):
+            # prices are read directly from the `bar` event's own
+            # bar.low/high/close — NOT from registry ohlcv_5m_low/high/close.
+            # Root cause of the registry-key gap: ohlcv_5m_* are published
+            # per-tick by OHLCVActor.on_trade_tick from OHLCVCalculator's
+            # IN-PROGRESS bar. On a boundary-aligned tick (price lands exactly on
+            # the 5m boundary timestamp, ~2-3% of bars with real tick density),
+            # that tick is the FIRST tick of period N+1: it rolls the calculator
+            # to a brand-new bar BEFORE this on_bar(N) dispatch, so
+            # ohlcv_5m_low/high/close at this point already hold N+1's single-tick
+            # value, not bar N's true [low, high, close] (collapsing the exit
+            # check's view of bar N's wick range). `bar` here is the just-closed
+            # bar N's external Bar object (see catalog_helpers.py::bars_from_df,
+            # which builds high/low via max/min over the same period bucket as
+            # OHLCVCalculator._Bar.update) — timing-independent and correct
+            # regardless of when the next period's first tick arrives. Same fix
+            # family as ohlcv_close (see ohlcv_actor.py on_bar comment).
             if self._current_position is not None:
-                seg_low   = self._config.registry.get("ohlcv_5m_low")
-                seg_high  = self._config.registry.get("ohlcv_5m_high")
-                seg_close = self._config.registry.get("ohlcv_5m_close")
+                seg_low   = float(bar.low)
+                seg_high  = float(bar.high)
+                seg_close = float(bar.close)
                 ts_last   = now_ms  # ts_last = bar close timestamp
 
-                if all(v is not None for v in (seg_low, seg_high, seg_close)):
-                    for check_price, check_ts in [
-                        (float(seg_low),   ts_last),
-                        (float(seg_high),  ts_last),
-                        (float(seg_close), ts_last),
-                    ]:
-                        if self._sim is not None:
-                            self._sim.on_price_update(check_price, check_ts)
-                        if self._current_position is not None:
-                            fully_closed = self._check_exit_at_price(
-                                check_price, check_ts
-                            )
-                            if fully_closed:
-                                break
+                # bar.low/high/close are always set on a Nautilus Bar event (no
+                # None-guard needed, unlike the old registry-key read which could
+                # be unset before the first bar).
+                for check_price, check_ts in [
+                    (seg_low,   ts_last),
+                    (seg_high,  ts_last),
+                    (seg_close, ts_last),
+                ]:
+                    if self._sim is not None:
+                        self._sim.on_price_update(check_price, check_ts)
+                    if self._current_position is not None:
+                        fully_closed = self._check_exit_at_price(
+                            check_price, check_ts
+                        )
+                        if fully_closed:
+                            break
 
             self._evaluate(now_ms)
 

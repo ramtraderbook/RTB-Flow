@@ -313,6 +313,14 @@ def _feed_snapshot(
     # Coerce None to seg_close (dict.get only substitutes the default when the key
     # is ABSENT, not when it is present-but-None; a None high/low would feed the
     # exit path an invalid price). Only a valid positive value overrides seg_close.
+    #
+    # FIDELITY (bar-event fix, exit path): values["ohlcv_5m_high"/"_low"/"_close"]
+    # come from the cached snapshot, which BarSnapshotActor.on_bar now overrides
+    # with the just-closed bar's own bar.high/low/close BEFORE persisting (see
+    # bar_snapshot_actor.py) — symmetric to the ohlcv_close entry fix above. Old
+    # cache artifacts built before this fix still carry the boundary-aligned-tick
+    # desync (rolled bar N+1's first-tick value on ~2-3% of bars) and must be
+    # rebuilt to get the corrected exit-price wick range.
     _raw_high = values.get("ohlcv_5m_high")
     _raw_low = values.get("ohlcv_5m_low")
     seg_high = _raw_high if isinstance(_raw_high, (int, float)) and _raw_high > 0 else seg_close

@@ -33,6 +33,26 @@ class BarSnapshotActor(Actor):
         values = {}
         if hasattr(self._registry, '_store'):
             values = snapshot_copy(self._registry._store)
+
+        # FIDELITY (bar-event fix, symmetric to ohlcv_close): override the
+        # snapshot's ohlcv_5m_low/high/close with the just-closed bar's own
+        # bar.low/high/close BEFORE persisting to cache. Root cause: these
+        # registry keys are published per-tick by OHLCVActor.on_trade_tick from
+        # the IN-PROGRESS bar; on a boundary-aligned tick (price lands exactly
+        # on the 5m boundary, ~2-3% of bars) the calculator has already rolled
+        # to bar N+1's single-tick state by the time this on_bar(N) snapshot is
+        # captured, so the raw registry values would freeze bar N+1's first
+        # tick into the cache instead of bar N's true [low, high, close]
+        # (collapsing the wick range the cached exit path checks against).
+        # bar.low/high/close come from the same period-bucket max/min/last
+        # semantics as OHLCVCalculator (see catalog_helpers.py::bars_from_df)
+        # and are timing-independent — overriding here only affects what gets
+        # PERSISTED to cache, not the live registry consumed by other actors
+        # mid-bar.
+        values["ohlcv_5m_low"] = float(bar.low)
+        values["ohlcv_5m_high"] = float(bar.high)
+        values["ohlcv_5m_close"] = float(bar.close)
+
         self.snapshots.append({
             "ts_event_ns": bar.ts_event,
             "ts_event_ms": bar.ts_event // 1_000_000,
