@@ -30,7 +30,7 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 - **Los módulos de indicadores y el Motor de Señales son AGNÓSTICOS al origen de datos.** El mismo código funciona en live y backtesting. Solo cambia de dónde vienen los datos y a dónde van las órdenes.
 - **FIDELITY backtest ↔ live/paper/real es INVIOLABLE.** Ver sección "Fidelity" más abajo. El propósito del backtester es validar estrategias que luego operarán en real. Si el backtester miente, todo lo demás es humo.
 - **El backtester debe ser DETERMINÍSTICO.** Mismo código + mismos datos + misma config → bit-exact las mismas métricas. Si dos runs idénticos divergen, hay un bug. Tests en `backend/tests/test_backtest_determinism.py`.
-- **Cribado (cache) NUNCA para PnL/WR.** El modo Cribado solo responde "¿genera señales?" (entry_times). Su PnL/WR es aproximado y hoy directamente basura por un bug de precio congelado. NUNCA rankear ni promover estrategias por el PnL/WR del Cribado.
+- **Cribado (cache) NUNCA para PnL/WR.** El modo Cribado solo responde "¿genera señales?" (entry_times). Su PnL/WR es **aproximado** porque los exits se deciden al cierre de vela 5m (low/high/close), no tick por tick — gap by-design contra el Replay Nautilus. (El bug de precio de entrada congelado `ohlcv_close` fue arreglado el 2026-06-21, commit `8dec13f`: source fix en `ohlcv_actor.py`/`bar_snapshot_actor.py` + fallback defensivo en `nautilus_cache_evaluator.py`; caches construidos post-fix quedan limpios en origen.) NUNCA rankear ni promover estrategias por el PnL/WR del Cribado.
 - **Finalistas SIEMPRE con Replay Nautilus.** Cualquier estrategia que vaya a paper/real se valida con un fresh Replay Nautilus (`nautilus_trade_fill`, fills del `SimulatedExchange`), sin flags de cache.
 - **La fidelidad se audita abriendo TRADES reales**, no solo gates/spot_check. Un gate que compara dos salidas del MISMO code path (snapshot-vs-snapshot) es ciego a los bugs de ese path. Comparar entry/exit prices trade-por-trade contra la verdad independiente.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
@@ -194,7 +194,7 @@ RTB-Flow-v1.0/
 
 | Modo | Qué hace | Flag | Fidelidad |
 |------|----------|------|-----------|
-| **Cribado (cache)** | Filtro rápido desde snapshots 5m. Solo "¿genera señales?"; **NUNCA confiar PnL/WR** | `--use-nautilus-cache` (+compat) | ❌ aproximado (+ BUG `ohlcv_close` congelado, ver memoria) |
+| **Cribado (cache)** | Filtro rápido desde snapshots 5m. Solo "¿genera señales?"; **NUNCA confiar PnL/WR** | `--use-nautilus-cache` (+compat) | ❌ aproximado (exits al cierre de vela 5m, no tick; bug `ohlcv_close` congelado FIXED 2026-06-21 `8dec13f`) |
 | **Replay compat** | Ticks→indicadores; fills con `TradeSimulator` (baseline) | `--execution-mode compat_fixed_slippage` | ⚠️ baseline, no fiel a real |
 | **Replay Nautilus** | Ticks→indicadores; fills del `SimulatedExchange` (default) | `nautilus_trade_fill` (default) | ✅ **el fiel a paper/real** |
 
