@@ -282,7 +282,7 @@ Total: **19 indicadores**, suite ~131 tests en verde. Fase 2 tick-based completa
 
 ### Deuda técnica
 - **Multi-strategy concurrent** — divergencia en arranque de sesión documentada. Revisitar si se necesita portfolio simulation.
-- **Histórico — indicator cache para Nautilus** — esta deuda fue superseded para screening manual/acotado. Sigue pendiente la integración mass batch / Generator; ver `docs/NAUTILUS_BACKTESTER_USAGE.md` y `docs/NAUTILUS_COMPLETION_PLAN.md`.
+- **Histórico — indicator cache + Generator** — superseded (2026-06). Generator usa Cribado Nautilus por default (`use_nautilus=True`, commit `ed2ed5b`); mass batch vía `nautilus_batch_worker` (B3 PR1–3). Verdad actual: `docs/NAUTILUS_STATUS.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`. Este archivo es contexto histórico solamente.
 - **Forward-only indicators** — Funding, NetPositions, liquidations.
 
 ---

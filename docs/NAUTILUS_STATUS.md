@@ -65,9 +65,10 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Ejecución `nautilus_l2_fill` (L2/depth) | ⏳ PENDING | Phase 5, no implementado |
 | Fidelity gates (determinism, wall-clock, clasificación) | ✅ DONE | Ver §6 |
 | Actor dependency planner | ✅ PROMOTED (guarded) | Default para VALIDATED (`--planner-mode warn`); fallback al full 19-actor plan para WARNING/`compat`; paridad byte-exact probada |
-| Cache Nautilus-native (Cribado) | ✅ DONE (screening manual/acotado) | Strict key/path, separado del legacy; validación final sigue siendo fresh replay |
-| Claridad de cache mode API/UI | ✅ DONE | `cache_mode = none \| nautilus_native \| legacy`; legacy bridge DEPRECATED |
-| Mass batch / Generator vía cache Nautilus | ✅ DONE (B3 PR1–3) | PR4 (paralelo Capa 3) deferido |
+| Cache Nautilus-native (Cribado) | ✅ DONE | Strict key/path (`backend_nautilus/backtest/cache.py`); CLI `build_cache_nautilus.py` + UI CachePanel; validación final = fresh replay |
+| Claridad de cache mode API/UI | ✅ DONE | `cache_mode = none \| nautilus_native` en API Nautilus; bridge `legacy` **eliminado** (HTTP 400) |
+| Generator → Cribado Nautilus (default) | ✅ DONE (B3 + SDD-3, `ed2ed5b`) | `use_nautilus=True` default en AUTO/MANUAL/LLM; pre-flight coverage; depth/liq gate; SCREENING→VALIDATED UI + production gate |
+| Mass batch evaluator (Capa 3) | ✅ DONE (B3 PR1–3) | `nautilus_batch_worker`; PR4 (paralelo masivo) deferido |
 | Paper/live same-path gate (Phase 4) | ✅ DONE (2026-06-12) | Paper usa `nautilus_trade_fill`; `test_paper_parity` + `LiveTradeRecorder` es el gate estructural |
 | Testnet automation (B4) | ✅ DONE | Checklist/gate automatizado de smoke testnet |
 | Capital real (B5) | ⛔ BLOCKED | Hasta evidencia de PnL sostenido en testnet |
@@ -80,7 +81,7 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 
 - **Phase 1 — Cutover de ejecución nativa** ✅ DONE (2026-06-05). `YAMLSignalStrategy → submit_order() → SimulatedExchange`; eventos `OrderFilled → PositionOpened → PositionClosed`.
 - **Phase 2 — Métricas del event ledger + gates de determinismo/fidelidad** ✅ DONE (2026-06-05). Determinism ×3, wall-clock leak detector, env metadata, contrato de clasificación de resultados.
-- **Phase 3 — Cache de screening + batch** — cache estricto Nautilus-native ✅ DONE para screening manual; `cache_mode` API/UI ✅; **PENDING:** mass batch evaluator a escala (3.5), integración Generator profunda (3.6), benchmark targets estables (3.7), retiro de paths de cache legacy (3.8).
+- **Phase 3 — Cache de screening + batch** — ✅ DONE para el flujo operativo actual: cache estricto Nautilus-native, `cache_mode` API/UI, Generator (AUTO/MANUAL/LLM) con Cribado por default (`use_nautilus=True`, `ed2ed5b`), pre-flight + build UI + promoción SCREENING→VALIDATED (B3 PR1–3). **PENDING:** paralelo Capa 3 a escala (3.5 / B3 PR4), benchmark targets estables (3.7), retiro del path legacy del Generator (`use_nautilus=false` + `build_cache_incremental` del motor Legacy — 3.8).
 - **Phase 4 — Paper/live same-path replay gate** ✅ DONE (2026-06-12, SDD `nautilus-paper-native-same-path`). Data live grabada → replay por `BacktestEngine` reproduce señales/órdenes de paper; paper usa fills nativos.
 - **Phase 5 — L2/Depth + queue modeling** ⏳ FUTURO. Portar feed L2 del `DepthHFRecorder` → catalog Nautilus; `nautilus_l2_fill` con queue-position; latency model; funding rate de perps. Acá entra también el port del **Módulo 3.2 Depth**. Bloqueado por Phase 1–4 + disponibilidad de data de depth histórica.
 

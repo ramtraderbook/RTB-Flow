@@ -111,7 +111,7 @@ MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al 
     │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
     │             └──→ Live paper / testnet / real (en progreso)
     │
-    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + (LLM Generator, en migración)
+    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (default Cribado vía Nautilus; legacy solo con `use_nautilus=false`)
            Backtester fast/precise/full — en retiro, NO para estrategias nuevas
 ```
 
@@ -176,7 +176,7 @@ RTB-Flow-v1.0/
 
 ## AVISO: Arquitectura de dos motores
 
-> **backend/** — LEGACY. Motor original Python puro. Sigue activo para el supervisor 24/7, FastAPI, AI Engine y LLM Generator. NO modificar sin necesidad. Ver `docs/DEPRECATION_BACKEND_OLD.md`.
+> **backend/** — LEGACY. Motor original Python puro. Sigue activo para supervisor 24/7, FastAPI, AI Engine y rutas del Generator (código en `backend/generator/`, pero screening default = Nautilus Cribado). NO modificar sin necesidad. Ver `docs/DEPRECATION_BACKEND_OLD.md`.
 >
 > **backend_nautilus/** — CANÓNICO. Motor nuevo NautilusTrader. Backtest + live paper trading. Todo desarrollo nuevo va acá.
 >

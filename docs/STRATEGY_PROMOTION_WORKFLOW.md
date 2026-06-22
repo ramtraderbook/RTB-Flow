@@ -85,6 +85,10 @@ Expected: exit code 0, `GATE_PASS all`, `nautilus_trader_available=true`.
 **Purpose:** Fast filter over many candidate strategies before committing to
 full replays. Lane A of the two-lane architecture.
 
+**Generator (default path):** AUTO/MANUAL/LLM runs use Nautilus Cribado by default
+(`use_nautilus=true` since `ed2ed5b`). Results are `SCREENING`; promote only after
+"Validate fresh" (fresh replay → `VALIDATED` lineage). See `docs/NAUTILUS_BACKTESTER_USAGE.md` § PR3.
+
 **Rule (inviolable):** Cache-backed results are `SCREENING` only.
 A `SCREENING` result is a signal to investigate, never a promotion credential.
 

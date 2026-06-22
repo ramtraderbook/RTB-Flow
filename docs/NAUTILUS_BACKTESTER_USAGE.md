@@ -451,9 +451,9 @@ The operator run above is the only path to prove real live session == replay.
 
 ### When to use which
 
-- **Legacy Generator sweeps today** → legacy backtester + legacy indicator cache (`scripts/build_cache_incremental.py`).
-- **Nautilus bounded screening** → Nautilus-native cache (`scripts/build_cache_nautilus.py` + `--use-nautilus-cache`) and treat outputs as `SCREENING`.
-- **Validating finalists** → fresh Nautilus replay with no cache flags.
+- **Generator sweeps (default since `ed2ed5b`)** → Nautilus Cribado: `use_nautilus=true` (default ON in UI/API) + cache Nautilus-native (`scripts/build_cache_nautilus.py` or CachePanel). Outputs are `SCREENING` only.
+- **Legacy Generator opt-out** → toggle `use_nautilus=false` in ConfigPanel → legacy backtester + legacy indicator cache (`scripts/build_cache_incremental.py`). Escape hatch only; not for new strategy work.
+- **Validating finalists** → fresh Nautilus replay with no cache flags (`result_class=VALIDATED`).
 - **Debugging signal/trade parity** → Nautilus backtester with `--verbose` and, where useful, `--parity-report`.
 
 ---
