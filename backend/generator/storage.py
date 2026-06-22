@@ -962,6 +962,11 @@ class GeneratorStorage:
         trades = backtest_result.get("trades") or []
         # outcome viene explícito desde iterator._persist_iteration via backtest_result
         outcome = backtest_result.get("outcome")
+        # result_class: propagate the eval's classification (SCREENING for Nautilus
+        # Cribado runs) so the production-save gate can enforce the fresh-replay
+        # ladder. Without this, the DB default ('LEGACY') silently bypasses the gate
+        # for LLM-mode Nautilus strategies. Falls back to 'LEGACY' for legacy evals.
+        result_class_val = metrics.get("result_class") or "LEGACY"
 
         # NOTA: No usar BEGIN IMMEDIATE con aiosqlite — el primer INSERT abre
         # la transacción implícitamente. BEGIN IMMEDIATE causaría "cannot start
@@ -979,8 +984,8 @@ class GeneratorStorage:
                     iteration_number, yaml_path, backtest_duration_seconds,
                     fitness_passed, fitness_failures, exit_breakdown,
                     trade_distribution, equity_summary, llm_provider,
-                    llm_model, llm_reasoning, submission_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    llm_model, llm_reasoning, submission_source, result_class
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1017,6 +1022,7 @@ class GeneratorStorage:
                     llm_model,
                     llm_reasoning,
                     source,
+                    result_class_val,
                 ),
             ) as cur:
                 strategy_id = cur.lastrowid or 0

@@ -310,8 +310,13 @@ def _feed_snapshot(
         )
 
     seg_close = live_close
-    seg_high = values.get("ohlcv_5m_high", seg_close)
-    seg_low = values.get("ohlcv_5m_low", seg_close)
+    # Coerce None to seg_close (dict.get only substitutes the default when the key
+    # is ABSENT, not when it is present-but-None; a None high/low would feed the
+    # exit path an invalid price). Only a valid positive value overrides seg_close.
+    _raw_high = values.get("ohlcv_5m_high")
+    _raw_low = values.get("ohlcv_5m_low")
+    seg_high = _raw_high if isinstance(_raw_high, (int, float)) and _raw_high > 0 else seg_close
+    seg_low = _raw_low if isinstance(_raw_low, (int, float)) and _raw_low > 0 else seg_close
 
     # Force the corrected live close into the registry so the strategy's
     # _get_current_price() (reads registry "ohlcv_close") and the entry-price guard
@@ -388,6 +393,15 @@ def _finalize_strategy(
     metrics["final_capital"] = sim.capital if sim else initial_capital
     metrics["result_class"] = "SCREENING"
     metrics["cache_source"] = CACHE_SOURCE_NAUTILUS_NATIVE
+    # Eval integrity: surface dropped registry writes and evaluation errors into the
+    # result so a partially-crashed run is not silently ranked as a clean one. These
+    # were previously WARNING-logged only (invisible to ranking/UI/storage). A
+    # non-zero count means some snapshots were evaluated with missing values or that
+    # _evaluate() raised on some snapshots — the metrics are partial, not trustworthy
+    # for ranking. Consumers should treat eval_clean=False as a screening red flag.
+    metrics["eval_errors"] = ctx.eval_errors
+    metrics["dropped_values"] = ctx.dropped_values
+    metrics["eval_clean"] = (ctx.eval_errors == 0 and ctx.dropped_values == 0)
     metrics["cache_stats"] = _cache_stats(
         cache_dir=cache_path,
         requested_dates=requested_dates,

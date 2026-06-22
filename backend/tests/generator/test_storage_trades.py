@@ -302,6 +302,60 @@ async def test_save_llm_iteration_persists_trades():
 
 
 @pytest.mark.asyncio
+async def test_save_llm_iteration_propagates_screening_result_class():
+    """LLM Nautilus iterations must persist result_class=SCREENING from metrics.
+
+    Regression for the production-gate bypass: save_llm_iteration previously omitted
+    result_class, so the DB default ('LEGACY') let SCREENING results skip the
+    SCREENING→production gate. The eval's metrics.result_class must be propagated.
+    """
+    conn = await _open_memory_db()
+    try:
+        storage = await _make_storage(conn)
+        backtest_result = {
+            "metrics": {"total_pnl": 5.0, "result_class": "SCREENING"},
+            "equity_curve": [],
+            "trades": [],
+            "outcome": "PASS",
+        }
+        fitness_result = {"strategy_name": "llm_screen", "direction": "LONG", "passes_filters": True}
+        sid = await storage.save_llm_iteration(
+            run_id="run_screen", iteration_number=1,
+            strategy_yaml="name: llm_screen\n", yaml_content="name: llm_screen\n",
+            backtest_result=backtest_result, fitness_result=fitness_result,
+        )
+        async with conn.execute(
+            "SELECT result_class FROM generator_strategies WHERE id = ?;", (sid,)
+        ) as cur:
+            row = await cur.fetchone()
+        assert row["result_class"] == "SCREENING"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_save_llm_iteration_defaults_legacy_when_no_result_class():
+    """No result_class in metrics (legacy eval) → defaults to LEGACY (gate not applied)."""
+    conn = await _open_memory_db()
+    try:
+        storage = await _make_storage(conn)
+        backtest_result = {"metrics": {"total_pnl": 5.0}, "equity_curve": [], "trades": [], "outcome": "PASS"}
+        fitness_result = {"strategy_name": "llm_legacy", "direction": "LONG", "passes_filters": True}
+        sid = await storage.save_llm_iteration(
+            run_id="run_legacy", iteration_number=1,
+            strategy_yaml="name: llm_legacy\n", yaml_content="name: llm_legacy\n",
+            backtest_result=backtest_result, fitness_result=fitness_result,
+        )
+        async with conn.execute(
+            "SELECT result_class FROM generator_strategies WHERE id = ?;", (sid,)
+        ) as cur:
+            row = await cur.fetchone()
+        assert row["result_class"] == "LEGACY"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_save_run_persists_trades_auto_mode():
     """save_run (modo auto) persiste los trades de cada FitnessResult."""
     conn = await _open_memory_db()

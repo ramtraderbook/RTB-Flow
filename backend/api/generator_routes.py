@@ -1366,11 +1366,17 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
     engine = _get_engine()
     storage = _get_storage()
 
-    # Change 3: SCREENING → production hard gate
+    # Change 3: SCREENING → production hard gate.
+    # FAIL-CLOSED: if we cannot read the strategy row, we cannot verify it is safe
+    # to promote — refuse rather than silently skipping the gate (a swallowed read
+    # error must NOT let an unvalidated SCREENING result reach production).
     try:
         row = await storage.get_strategy_by_id(strategy_id)
-    except Exception:
-        row = None
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Cannot verify production-save gate for strategy {strategy_id}: {exc}",
+        )
 
     if row is not None:
         result_class = (row.get("result_class") or "LEGACY").upper()
