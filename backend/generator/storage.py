@@ -1353,7 +1353,7 @@ class GeneratorStorage:
             """
             SELECT id, strategy_name, direction, fitness_score, profit_factor,
                    win_rate, max_drawdown_pct, total_trades, net_profit, passes_filters,
-                   filter_failures, created_at
+                   filter_failures, created_at, result_class
             FROM generator_strategies
             WHERE run_id = ? AND passes_filters = 1
             ORDER BY fitness_score DESC
@@ -1544,7 +1544,8 @@ class GeneratorStorage:
                    iteration_number, yaml_path, backtest_duration_seconds,
                    fitness_passed, fitness_failures, exit_breakdown,
                    trade_distribution, equity_summary, llm_provider,
-                   llm_model, llm_reasoning, submission_source
+                   llm_model, llm_reasoning, submission_source,
+                   result_class, fitness_json
             FROM generator_strategies
             WHERE run_id = ?
             ORDER BY fitness_score DESC

@@ -370,9 +370,26 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         # tmpdir cleaned up; batch_result is in memory
 
         # ── 5. Evaluate fitness + tag SCREENING ───────────────────────────────
-        from backend.generator.fitness import FitnessEvaluator
+        from backend.generator.fitness import FitnessEvaluator, FitnessFilters
 
-        evaluator = FitnessEvaluator()
+        # Honor the operator's configured fitness filters (from the run config),
+        # mirroring the legacy engine (engine.py:218-228). Without this the worker
+        # used FitnessFilters() defaults and silently ignored the UI thresholds, so
+        # the Cribado screening could pass/rank strategies the operator's filters
+        # would have rejected. Each field falls back to the FitnessFilters default
+        # when absent from config.
+        _f = FitnessFilters()
+        evaluator = FitnessEvaluator(
+            filters=FitnessFilters(
+                min_profit_factor=float(config.get("min_profit_factor", _f.min_profit_factor)),
+                max_drawdown_pct=float(config.get("max_drawdown_pct", _f.max_drawdown_pct)),
+                min_trades=int(config.get("min_trades", _f.min_trades)),
+                min_win_rate=float(config.get("min_win_rate", _f.min_win_rate)),
+                max_consecutive_losses=int(config.get("max_consecutive_losses", _f.max_consecutive_losses)),
+                min_avg_trade_pnl=float(config.get("min_avg_trade_pnl", _f.min_avg_trade_pnl)),
+                max_stagnation_pct=float(config.get("max_stagnation_pct", _f.max_stagnation_pct)),
+            )
+        )
         period_days = _count_period_days(date_from, date_to)
         fitness_results = []
 
