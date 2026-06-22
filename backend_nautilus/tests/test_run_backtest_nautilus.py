@@ -8,7 +8,7 @@ Smoke tests that validate:
   5. Metrics are structurally sound (not verifying exact values).
 
 Run with nautilus venv from project root:
-    cd C:/Users/ramir/Desktop/RTB-Flow-nautilus
+    cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
     .venv-nautilus/Scripts/python.exe -m pytest \\
         backend_nautilus/tests/test_run_backtest_nautilus.py -v -s
 """
@@ -27,7 +27,7 @@ from contextlib import contextmanager
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 MASTER_ROOT   = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
-NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-nautilus")
+NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 CLI_SCRIPT    = MASTER_ROOT / "scripts" / "run_backtest_nautilus.py"
 DATA_DIR      = MASTER_ROOT / "data"
 STRAT_DIR     = MASTER_ROOT / "backend" / "signals" / "strategies"

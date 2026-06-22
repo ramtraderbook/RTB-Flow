@@ -10,7 +10,7 @@ This script is run once during T4 authoring; it is NOT part of CI.
 The produced fixture files ARE committed; this generator is not required after that.
 
 Usage:
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         scripts/gen_parity_fixture.py
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
         sys.path.remove(_p)

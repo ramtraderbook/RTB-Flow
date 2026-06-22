@@ -32,7 +32,7 @@ reads `ohlcv_close` inside its own `on_bar` and the test asserts it equals the
 just-closed bar's true close — not the previous bar's.
 
 Run via .venv-nautilus ONLY:
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         -m pytest backend_nautilus/tests/test_ohlcv_close_source_fix.py -v
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ from decimal import Decimal
 from pathlib import Path
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)

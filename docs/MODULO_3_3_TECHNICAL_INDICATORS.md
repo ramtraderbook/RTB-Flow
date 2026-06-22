@@ -185,7 +185,7 @@ El actor es **bar-only** — no está en `actors_tick`, solo en `actors_with_bar
 | `test_registry_keys_all_tfs` | Los 5 TFs publican keys después de 30 barras |
 
 ```bash
-"C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe" \
+"C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe" \
     -m pytest backend_nautilus/tests/test_technical_indicators.py -v
 ```
 

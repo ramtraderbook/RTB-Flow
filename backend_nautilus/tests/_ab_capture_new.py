@@ -35,7 +35,7 @@ Design:
   - YAMLSignalStrategy wired manually without Nautilus kernel.
 
 Run with nautilus venv from RTB-Flow-nautilus root:
-    cd C:/Users/ramir/Desktop/RTB-Flow-nautilus
+    cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
     .venv-nautilus/Scripts/python.exe backend_nautilus/tests/_ab_capture_new.py
 """
 from __future__ import annotations
@@ -52,7 +52,7 @@ logging.getLogger("backend_nautilus.indicators.orderflow.footprint").setLevel(lo
 logging.getLogger("backend_nautilus.indicators").setLevel(logging.CRITICAL)
 logging.getLogger("signals").setLevel(logging.CRITICAL)
 
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 MASTER_ROOT   = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 sys.path.insert(0, NAUTILUS_ROOT)
 os.chdir(NAUTILUS_ROOT)

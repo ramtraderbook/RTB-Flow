@@ -8,7 +8,7 @@ Nautilus Bar objects), so exit checks in Phase C will produce the same SL/TP
 triggers as master replay.py.
 
 Run:
-    cd C:/Users/ramir/Desktop/RTB-Flow-nautilus
+    cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
     .venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_ohlcv_5m_extremes.py -v
 """
 from __future__ import annotations

@@ -9,7 +9,7 @@ Tests:
 All tests use synthetic signal + position data without requiring real aggTrades.
 
 Run:
-    cd C:/Users/ramir/Desktop/RTB-Flow-nautilus
+    cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
     .venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_exit_scenarios.py -v
 """
 from __future__ import annotations

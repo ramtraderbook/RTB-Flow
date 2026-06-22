@@ -44,7 +44,7 @@ the canonical Nautilus execution path.
 
 **Run (fresh native replay — promotable):**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy <name> \
     --from YYYY-MM-DD --to YYYY-MM-DD \
@@ -55,7 +55,7 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
 
 **Run (compat baseline — also VALIDATED, promotable):**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy <name> \
     --from YYYY-MM-DD --to YYYY-MM-DD \
@@ -70,7 +70,7 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
 
 **Fidelity gates (run separately):**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_fidelity_gates.py
 ```
 Expected: exit code 0, `GATE_PASS all`, `nautilus_trader_available=true`.
@@ -95,13 +95,13 @@ A `SCREENING` result is a signal to investigate, never a promotion credential.
 **Build cache, then screen:**
 ```bash
 # Build Nautilus-native cache for the date range
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/build_cache_nautilus.py \
     --from 2026-03-10 --to 2026-03-12 \
     --chunk-days 3 --warmup-days 0
 
 # Screen with cache
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy <name> \
     --from 2026-03-10 --to 2026-03-12 \
@@ -130,7 +130,7 @@ captured live ticks back through the backtester and verify structural parity.
 
 **Run paper session:**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_live_nautilus.py --strategy <name>
 ```
 The `LiveTradeRecorder` side-car captures live TradeTicks to:
@@ -142,7 +142,7 @@ is never overwritten.
 
 **Replay the capture:**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --data-dir data/live_capture/<SESSION> \
     --from <YYYY-MM-DD> --to <YYYY-MM-DD> \
@@ -218,7 +218,7 @@ synthetic dry_run reachability + emission check.
 
 **Run:**
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_live_nautilus.py --strategy <name> --testnet-exec
 ```
 `--testnet-exec` auto-implies `--testnet`. Without the flag, the paper
@@ -232,7 +232,7 @@ harness observables; it does not perform real submission or observe real
 Nautilus/ExecutionGate lifecycle.
 
 Run the automated smoke via CI or:
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_testnet_smoke.py -q -m nautilus_testnet_smoke
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_testnet_smoke.py -q -m nautilus_testnet_smoke
 (under .venv-nautilus or GHA python with nautilus; skips green when absent).
 
 | # | Check (manual/ad-hoc real-lifecycle reference only; automated gate is synthetic dry_run reachability + emission) |

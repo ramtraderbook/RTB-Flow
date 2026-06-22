@@ -5,7 +5,7 @@ aggTrades data required.  The kernel-heavy matrix cells are exercised by
 running scripts/benchmark_nautilus_cache.py directly.
 
 Run with:
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
       -m pytest backend_nautilus/tests/test_benchmark_nautilus_cache.py -v
 
 Default system python lacks nautilus_trader and will collect 0 tests.

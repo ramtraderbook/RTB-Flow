@@ -45,7 +45,7 @@ from typing import Any
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:

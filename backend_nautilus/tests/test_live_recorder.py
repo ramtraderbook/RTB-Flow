@@ -9,7 +9,7 @@ Tests:
   6. test_reconnect_dup_dropped_by_trade_id — same trade_id → one row; same values diff id → two rows
 
 Run (must use .venv-nautilus):
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         -m pytest backend_nautilus/tests/test_live_recorder.py -v
 """
 from __future__ import annotations

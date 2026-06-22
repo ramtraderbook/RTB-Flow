@@ -12,7 +12,7 @@ For full A/B comparison with master: run _ab_capture_old.py and _ab_capture_new.
 and use _ab_compare.py. This test validates the Nautilus side is self-consistent.
 
 Run:
-    cd C:/Users/ramir/Desktop/RTB-Flow-nautilus
+    cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
     .venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_trade_parity.py -v -s
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ logging.basicConfig(level=logging.WARNING)
 logging.getLogger("backend_nautilus.indicators").setLevel(logging.CRITICAL)
 logging.getLogger("signals").setLevel(logging.CRITICAL)
 
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 MASTER_ROOT   = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 sys.path.insert(0, NAUTILUS_ROOT)
 

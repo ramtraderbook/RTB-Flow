@@ -37,7 +37,7 @@ python scripts/run_backtest_nautilus.py \
     --from 2026-01-01 --to 2026-03-01
 
 # Live paper trading
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_live_nautilus.py \
     --strategy <name> \
     --capital 500 --leverage 5

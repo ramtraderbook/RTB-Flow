@@ -40,7 +40,7 @@ PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 
 # Nautilus worktree root — only needed so nautilus_trader (installed in .venv-nautilus)
 # is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 FIDELITY_GATES_SUMMARY = os.path.join(PROJECT_ROOT, "fidelity_gates_summary.json")
 EXPECTED_FIDELITY_GATES = ["wall_clock", "determinism", "signal_parity", "trade_parity"]
 RESULT_VALIDATED = "VALIDATED"
@@ -91,7 +91,7 @@ Examples:
       --output results/my_run/
 
 NOTE: Must be run with .venv-nautilus Python:
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
       scripts/run_backtest_nautilus.py ...
         """,
     )
@@ -1165,7 +1165,7 @@ def main() -> None:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
             "Make sure you are running with the Nautilus venv:\n"
-            "  C:/Users/ramir/Desktop/RTB-Flow-nautilus/"
+            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/"
             ".venv-nautilus/Scripts/python.exe scripts/run_backtest_nautilus.py ..."
         )
         sys.exit(1)

@@ -7,7 +7,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 _SCRIPTS_DIR = os.path.join(_PROJECT_ROOT, "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 if _NAUTILUS_ROOT not in sys.path:
     sys.path.insert(0, _NAUTILUS_ROOT)
 

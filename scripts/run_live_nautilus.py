@@ -31,7 +31,7 @@ Notes:
     Set BINANCE_API_KEY / BINANCE_API_SECRET env vars or in .env for better rate limits.
   - --testnet uses Binance Futures testnet (separate keys: BINANCE_TESTNET_API_KEY).
   - Requires .venv-nautilus Python:
-      C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+      C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
           scripts/run_live_nautilus.py ...
 """
 from __future__ import annotations
@@ -53,7 +53,7 @@ from typing import Any, Optional
 # ── Path setup ─────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
 # Stop-file path: written by POST /api/nautilus/live/stop; polled by _StopFileWatcherThread.
 _STOP_FILE = os.path.join(PROJECT_ROOT, "logs", "live_paper_stop.request")
@@ -106,7 +106,7 @@ Examples:
 Stop with Ctrl+C. State saved to logs/live_paper_state.json on exit.
 
 NOTE: Must be run with .venv-nautilus Python:
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
       scripts/run_live_nautilus.py ...
         """,
     )
@@ -927,7 +927,7 @@ def main() -> None:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
             "Make sure you are running with the Nautilus venv:\n"
-            "  C:/Users/ramir/Desktop/RTB-Flow-nautilus/"
+            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/"
             ".venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py ..."
         )
         sys.exit(1)

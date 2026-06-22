@@ -23,7 +23,7 @@ Generator (T4, run once — not part of CI):
   scripts/gen_parity_fixture.py
 
 CI test runner (NOT default pytest — requires explicit path):
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
       -m pytest backend_nautilus/tests/test_paper_parity.py -v
 
 Default `pytest` (standard venv, testpaths=backend/tests) does NOT collect this file.
@@ -41,7 +41,7 @@ import pytest
 # ── Path setup (mirrors run_backtest_nautilus.py pattern) ─────────────────────
 _THIS_FILE = Path(__file__).resolve()
 PROJECT_ROOT = _THIS_FILE.parent.parent.parent  # …/RTB-Flow-v1.0
-NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-nautilus")
+NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 for _p in [str(NAUTILUS_ROOT), str(PROJECT_ROOT)]:
     if _p in sys.path:
         sys.path.remove(_p)

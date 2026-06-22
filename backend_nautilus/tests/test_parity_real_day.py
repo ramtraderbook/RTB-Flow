@@ -39,7 +39,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
 MASTER_STRATEGIES_DIR = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies"
 DIAGNOSTIC_YAML = "05152026_diagnostic_vwap_tap_fidelity"
 
-WORKTREE_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-nautilus")
+WORKTREE_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 MASTER_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 
 

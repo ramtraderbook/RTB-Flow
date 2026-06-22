@@ -33,7 +33,7 @@ logging.basicConfig(level=logging.WARNING)
 logging.getLogger("backend_nautilus").setLevel(logging.CRITICAL)
 logging.getLogger("signals").setLevel(logging.CRITICAL)
 
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 MASTER_ROOT   = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 sys.path.insert(0, NAUTILUS_ROOT)
 os.chdir(NAUTILUS_ROOT)

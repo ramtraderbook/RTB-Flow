@@ -52,13 +52,15 @@ router = APIRouter(prefix="/api/nautilus/backtest")
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
-# Nautilus venv Python — must have nautilus_trader installed.
-# Fallback: current Python (will fail at import time with a clear message).
-_NAUTILUS_VENV_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
-_NAUTILUS_PYTHON_WIN = f"{_NAUTILUS_VENV_ROOT}/.venv-nautilus/Scripts/python.exe"
-_NAUTILUS_PYTHON_UNIX = f"{_NAUTILUS_VENV_ROOT}/.venv-nautilus/bin/python"
-
 _PROJECT_ROOT = Path(__file__).parent.parent.parent  # RTB-Flow-v1.0/
+
+# Nautilus venv Python — must have nautilus_trader installed. The venv is
+# self-contained INSIDE the project root (.venv-nautilus/), so the project is
+# portable: moving/cloning the repo keeps the path valid. An optional env var
+# RTB_NAUTILUS_PYTHON overrides it for non-standard setups.
+# Fallback: current Python (will fail at import time with a clear message).
+_NAUTILUS_PYTHON_WIN = str(_PROJECT_ROOT / ".venv-nautilus" / "Scripts" / "python.exe")
+_NAUTILUS_PYTHON_UNIX = str(_PROJECT_ROOT / ".venv-nautilus" / "bin" / "python")
 
 _STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
 _DATA_DIR = _PROJECT_ROOT / "data"
@@ -78,7 +80,14 @@ _PLANNER_MODES = {"strict", "warn", "compat"}
 
 
 def _resolve_nautilus_python() -> str:
-    """Return path to Nautilus venv Python, fallback to current interpreter."""
+    """Return path to Nautilus venv Python, fallback to current interpreter.
+
+    Resolution order: RTB_NAUTILUS_PYTHON env override → in-root .venv-nautilus
+    (Windows then POSIX) → current interpreter.
+    """
+    override = os.environ.get("RTB_NAUTILUS_PYTHON")
+    if override and os.path.exists(override):
+        return override
     if os.path.exists(_NAUTILUS_PYTHON_WIN):
         return _NAUTILUS_PYTHON_WIN
     if os.path.exists(_NAUTILUS_PYTHON_UNIX):

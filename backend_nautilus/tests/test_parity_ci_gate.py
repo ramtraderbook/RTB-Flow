@@ -41,7 +41,7 @@ from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 PROJECT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 CLI_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "run_backtest_nautilus.py")
 
 

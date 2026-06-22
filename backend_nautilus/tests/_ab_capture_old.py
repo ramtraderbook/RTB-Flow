@@ -5,7 +5,7 @@ Captures LONG/SHORT signals -> _signals_old.json (same directory as this file).
 
 Run with SYSTEM python from RTB-Flow-v1.0:
     cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
-    python C:/Users/ramir/Desktop/RTB-Flow-nautilus/backend_nautilus/tests/_ab_capture_old.py
+    python C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend_nautilus/tests/_ab_capture_old.py
 """
 from __future__ import annotations
 

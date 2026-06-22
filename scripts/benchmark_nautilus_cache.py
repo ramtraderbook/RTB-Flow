@@ -15,7 +15,7 @@ All cache-backed results are SCREENING only.
 Finalists MUST be re-validated with a fresh Nautilus replay (no cache flags).
 
 Usage (requires .venv-nautilus):
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         scripts/benchmark_nautilus_cache.py \\
         [--json-out results/benchmark.json] \\
         [--skip-fresh-replay] \\
@@ -38,7 +38,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p not in sys.path:
@@ -489,7 +489,7 @@ def main() -> None:
         print(
             "ERROR: nautilus_trader not importable.\n"
             "Run with the .venv-nautilus interpreter:\n"
-            f"  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe "
+            f"  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe "
             f"scripts/benchmark_nautilus_cache.py ...",
             file=sys.stderr,
         )

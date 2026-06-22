@@ -15,7 +15,7 @@
 
 ```bash
 # Run from the Nautilus venv (required — legacy venv does not have nautilus_trader)
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy 05152026_diagnostic_vwap_tap_fidelity \
     --from 2026-03-10 \
@@ -51,7 +51,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 
 ## Prerequisites
 
-1. **Nautilus venv** — `C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus`
+1. **Nautilus venv** — `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus`
    (has `nautilus_trader==1.227.0` installed).
 2. **aggTrades parquet files** for the requested date range in
    `data/btcusdt/aggTrades/YYYY-MM-DD.parquet`.
@@ -222,22 +222,22 @@ Rules:
 
 ```bash
 # Default: run all available cells + speedup vs fresh replay
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/benchmark_nautilus_cache.py \
   [--json-out results/benchmark.json] \
   [--skip-fresh-replay]
 
 # Re-run after rebuilding cache to get updated targets
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/build_cache_nautilus.py --from 2026-03-10 --to 2026-03-12 --warmup-days 0
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/benchmark_nautilus_cache.py --json-out results/benchmark.json
 ```
 
 ### 1. Fidelity gates
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/run_fidelity_gates.py
 ```
 
@@ -251,7 +251,7 @@ Expected:
 ### 2. Native cache build dry-run
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/build_cache_nautilus.py \
   --from 2026-03-10 --to 2026-03-12 \
   --chunk-days 3 --warmup-days 0 \
@@ -267,7 +267,7 @@ Expected:
 ### 3. Native cache build for screening
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/build_cache_nautilus.py \
   --from 2026-03-10 --to 2026-03-12 \
   --chunk-days 3 --warmup-days 0
@@ -288,7 +288,7 @@ The build produces valid `nautilus_native` cache entries consumable by `--use-na
 ### 4. Native cache evaluation (`SCREENING`)
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/run_backtest_nautilus.py \
   --strategy 05152026_diagnostic_vwap_tap_fidelity \
   --from 2026-03-10 --to 2026-03-12 \
@@ -306,7 +306,7 @@ Expected:
 ### 5. Fresh compat replay (`VALIDATED` baseline)
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/run_backtest_nautilus.py \
   --strategy 05152026_diagnostic_vwap_tap_fidelity \
   --from 2026-03-10 --to 2026-03-10 \
@@ -324,7 +324,7 @@ Expected:
 ### 6. Fresh native replay (`VALIDATED` or `EXPERIMENTAL` depending gates)
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/run_backtest_nautilus.py \
   --strategy 05152026_diagnostic_vwap_tap_fidelity \
   --from 2026-03-10 --to 2026-03-10 \
@@ -346,7 +346,7 @@ Expected:
 Quick/cache gate:
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest \
   backend_nautilus/tests/test_cache_contract.py \
   backend_nautilus/tests/test_cache_parity.py::test_cache_roundtrip_preserves_snapshots_with_strict_tolerance \
   backend_nautilus/tests/test_cache_parity.py::test_cache_reader_matches_fresh_snapshot_replay_at_1e10 \
@@ -357,7 +357,7 @@ C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m py
 Long/on-demand gate:
 
 ```bash
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe -m pytest \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest \
   backend_nautilus/tests/test_backtest_determinism.py -q --tb=short
 ```
 
@@ -379,7 +379,7 @@ The CI gate `backend_nautilus/tests/test_paper_parity.py` proves the comparison 
 1. **Run a paper session** via `scripts/run_live_nautilus.py`:
 
    ```bash
-   C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+   C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
        scripts/run_live_nautilus.py --strategy <strategy_name>
    ```
 
@@ -392,7 +392,7 @@ The CI gate `backend_nautilus/tests/test_paper_parity.py` proves the comparison 
 2. **Replay that capture** through the backtester, pointing `--data-dir` at the live-capture session:
 
    ```bash
-   C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+   C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
        scripts/run_backtest_nautilus.py \
        --data-dir data/live_capture/<SESSION> \
        --from <YYYY-MM-DD> --to <YYYY-MM-DD> \
@@ -517,7 +517,7 @@ If source parquet changes, conversion re-runs automatically for that day.
 
 You are using the wrong Python. Run with:
 ```
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe ...
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe ...
 ```
 
 ### `Error: strategy 'X' not found`

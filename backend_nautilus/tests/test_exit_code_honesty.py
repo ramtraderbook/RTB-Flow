@@ -23,7 +23,7 @@ import pytest
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_NAUTILUS_PYTHON = "C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe"
+_NAUTILUS_PYTHON = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe"
 _BUILD_SCRIPT = str(_PROJECT_ROOT / "scripts" / "build_cache_nautilus.py")
 
 
@@ -40,7 +40,7 @@ def _run_build_script_with_patched_chunk(tmp_path: Path, extra_args: list[str] |
     wrapper = textwrap.dedent(f"""\
         import sys
         sys.path.insert(0, r"{_PROJECT_ROOT}")
-        sys.path.insert(0, r"C:/Users/ramir/Desktop/RTB-Flow-nautilus")
+        sys.path.insert(0, r"C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 
         import scripts.build_cache_nautilus as m
 
@@ -109,7 +109,7 @@ def test_sequential_exits_0_on_success(tmp_path):
     wrapper = textwrap.dedent(f"""\
         import sys
         sys.path.insert(0, r"{_PROJECT_ROOT}")
-        sys.path.insert(0, r"C:/Users/ramir/Desktop/RTB-Flow-nautilus")
+        sys.path.insert(0, r"C:/Users/ramir/Desktop/RTB-Flow-v1.0")
 
         import scripts.build_cache_nautilus as m
 

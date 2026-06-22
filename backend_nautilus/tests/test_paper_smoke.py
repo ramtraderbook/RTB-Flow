@@ -8,7 +8,7 @@ RED before Phase 2 implementation (snapshot still reads sim.capital → exceptio
 stale default when _sim is None). GREEN after Phase 2 migration.
 
 Run via .venv-nautilus ONLY:
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
         -m pytest backend_nautilus/tests/test_paper_smoke.py -v
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ import pytest
 
 # Resolve project root so backend_nautilus is importable regardless of cwd.
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)

@@ -387,12 +387,12 @@ python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode prec
 # ───── BACKTEST NAUTILUS (CANÓNICO — todo desarrollo nuevo) ─────
 # REQUIERE .venv-nautilus (nautilus_trader instalado). Único modo de --mode: precise.
 # Replay Nautilus (FIEL a paper/real, fills SimulatedExchange) — default, sin flags de cache:
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy momentum_long --from 2026-03-01 --to 2026-03-31 \
     --capital 1000 --leverage 5 --verbose
 # Cribado (cache, rápido, SOLO señales — NUNCA confiar PnL/WR):
-C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py --strategy momentum_long \
     --from 2026-03-01 --to 2026-03-31 --use-nautilus-cache
 # Construir el cache de Cribado:

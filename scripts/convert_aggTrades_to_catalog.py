@@ -29,7 +29,7 @@ from pathlib import Path
 # ── Path setup ─────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
@@ -170,7 +170,7 @@ def main() -> None:
         print(f"Error: cannot import required modules: {exc}")
         print(
             "Run with Nautilus venv:\n"
-            "  C:/Users/ramir/Desktop/RTB-Flow-nautilus/"
+            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/"
             ".venv-nautilus/Scripts/python.exe scripts/convert_aggTrades_to_catalog.py ..."
         )
         sys.exit(1)

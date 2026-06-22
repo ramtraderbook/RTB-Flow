@@ -32,7 +32,7 @@ import pytest
 # ── Config ────────────────────────────────────────────────────────────────────
 
 VENV_PYTHON = Path(
-    "C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe"
+    "C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe"
 )
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = str(PROJECT_ROOT / "scripts" / "build_cache_nautilus.py")

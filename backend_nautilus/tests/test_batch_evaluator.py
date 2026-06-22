@@ -1,7 +1,7 @@
 """Batch Nautilus-native cache evaluator tests (SDD-2, phases 1-3).
 
 Run with:
-  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \
+  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
       -m pytest backend_nautilus/tests/test_batch_evaluator.py -v
 
 Default system python lacks nautilus_trader and collects 0 tests.

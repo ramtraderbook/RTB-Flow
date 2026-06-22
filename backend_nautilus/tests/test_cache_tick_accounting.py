@@ -174,7 +174,7 @@ def test_warmup_day_success_still_counts_ticks(tmp_path):
     from pathlib import Path
 
     project_root = Path(__file__).resolve().parent.parent.parent
-    nautilus_root = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+    nautilus_root = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
     for p in [str(nautilus_root), str(project_root)]:
         if p not in sys.path:
             sys.path.insert(0, p)

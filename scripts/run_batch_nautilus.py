@@ -5,13 +5,13 @@ Evaluates N strategies over a shared DayCache range (single load per day).
 All results are labeled SCREENING — finalists require fresh Nautilus replay.
 
 Usage:
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         scripts/run_batch_nautilus.py \\
         --strategy-list momentum_long absorption_fade_long \\
         --from 2026-01-01 --to 2026-01-07
 
     # Verbose output with custom capital
-    C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe \\
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         scripts/run_batch_nautilus.py \\
         --strategy-list momentum_long absorption_fade_long institutional_divergence_long \\
         --from 2026-01-01 --to 2026-01-31 \\
@@ -33,7 +33,7 @@ from pathlib import Path
 # ── Path setup ─────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
@@ -48,7 +48,7 @@ except ImportError:
     print(
         "ERROR: nautilus_trader not importable.\n"
         "Run with the .venv-nautilus interpreter:\n"
-        "  C:/Users/ramir/Desktop/RTB-Flow-nautilus/.venv-nautilus/Scripts/python.exe "
+        "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe "
         "scripts/run_batch_nautilus.py ...",
         file=sys.stderr,
     )
