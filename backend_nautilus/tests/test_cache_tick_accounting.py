@@ -164,3 +164,76 @@ def test_cli_counts_ticks_after_outcome_ok_check() -> None:
         "CLI tick accounting must come AFTER the outcome.ok failure check so a "
         "failed day does not inflate total_ticks (F4)."
     )
+
+
+def test_warmup_day_success_still_counts_ticks(tmp_path):
+    """A warmup day whose replay succeeds must still contribute ticks to
+    total_ticks — F4 excludes only FAILED days, not warmup days."""
+    import argparse
+    import sys
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parent.parent.parent
+    nautilus_root = "C:/Users/ramir/Desktop/RTB-Flow-nautilus"
+    for p in [str(nautilus_root), str(project_root)]:
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    symbol = "btcusdt"
+
+    _write_minimal_parquet(data_dir / symbol / "aggTrades" / "2026-03-10.parquet", rows=4)
+    _write_minimal_parquet(data_dir / symbol / "aggTrades" / "2026-03-11.parquet", rows=6)
+
+    fake_engine = MagicMock()
+    fake_snapper = MagicMock()
+    fake_snapper.snapshots = []
+
+    args = argparse.Namespace(
+        date_from="2026-03-11",
+        date_to="2026-03-11",
+        strategy=None,
+        symbol=symbol,
+        data_dir=str(data_dir),
+        strategies_dir=str(project_root / "backend" / "signals" / "strategies"),
+        cache_dir=str(cache_dir),
+        chunk_days=30,
+        warmup_days=1,
+        workers=1,
+        verbose=False,
+        dry_run=False,
+        force=True,
+    )
+    chunk = [
+        ("2026-03-10", 1_710_028_800_000),
+        ("2026-03-11", 1_710_115_200_000),
+    ]
+
+    with (
+        patch(
+            "backend_nautilus.backtest.engine_runner.build_raw_actors_and_strategy",
+            return_value=([], MagicMock()),
+        ),
+        patch("backend_nautilus.backtest.bar_snapshot_actor.BarSnapshotActor", return_value=fake_snapper),
+        patch("nautilus_trader.backtest.engine.BacktestEngine", return_value=fake_engine),
+        patch(
+            "backend_nautilus.data.catalog_helpers.trade_ticks_from_df", return_value=[],
+        ),
+        patch(
+            "backend_nautilus.data.catalog_helpers.bars_from_df", return_value=[],
+        ),
+        patch(
+            "scripts.build_cache_nautilus.replay_one_day",
+            side_effect=lambda **kwargs: ReplayDayOutcome(ok=True, ticks=len(kwargs["df"])),
+        ),
+    ):
+        from scripts.build_cache_nautilus import _build_chunk
+
+        result = _build_chunk(chunk, "2026-03-11", args)
+
+    assert result.days_cached == 1
+    assert result.total_ticks == 10, (
+        "Warmup (4) + requested (6) successful replays must both count toward total_ticks; "
+        f"got {result.total_ticks}"
+    )
