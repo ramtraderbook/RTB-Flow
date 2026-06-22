@@ -861,6 +861,11 @@ class StrategyIterator:
 
         # GOTCHA: worker lee fees_pct como PORCENTAJE (0.055 = 0.00055 * 100).
         # NO pasar taker_fee directamente (fracción); multiplicar * 100.
+        # Forward the operator's LLM fitness_targets to the Cribado worker so the
+        # micro-run applies the SAME thresholds the LLM loop uses (self._fitness_eval),
+        # instead of FitnessFilters() defaults. fitness_targets is nested in the LLM
+        # config; flatten it to the 7 top-level keys the worker reads (_build_fitness_filters).
+        _ff = _make_fitness_filters(self._run)
         config_dict = {
             "date_from": self._run.date_from,
             "date_to": self._run.date_to,
@@ -868,6 +873,13 @@ class StrategyIterator:
             "leverage": self._run.leverage,
             "slippage_pct": self._run.slippage_pct,
             "fees_pct": self._run.taker_fee * 100,
+            "min_profit_factor": _ff.min_profit_factor,
+            "max_drawdown_pct": _ff.max_drawdown_pct,
+            "min_trades": _ff.min_trades,
+            "min_win_rate": _ff.min_win_rate,
+            "max_consecutive_losses": _ff.max_consecutive_losses,
+            "min_avg_trade_pnl": _ff.min_avg_trade_pnl,
+            "max_stagnation_pct": _ff.max_stagnation_pct,
             "generated_strategies": [
                 {"name": strategy_name, "yaml": yaml_content_local}
             ],

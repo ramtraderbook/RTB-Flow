@@ -980,6 +980,17 @@ async def run_manual(body: RunManualBody) -> dict:
         "fees_pct": body.taker_fee * 100,
         "maker_fee": body.maker_fee,
         "combinator": _dc.asdict(config.combinator),
+        # Manual = single strategy: forward the SAME permissive filters the legacy
+        # manual path uses (_manual_body_to_generator_config) so the Cribado worker
+        # shows the one strategy's metrics instead of demoting it with FitnessFilters()
+        # defaults (PF>=1.0, trades>=30, ...) it never set. Mirrors the AUTO forward (JD R5).
+        "min_profit_factor": 0.0,
+        "max_drawdown_pct": 100.0,
+        "min_trades": 0,
+        "min_win_rate": 0.0,
+        "max_consecutive_losses": 9999,
+        "min_avg_trade_pnl": -9999.0,
+        "max_stagnation_pct": 100.0,
     }
     # SCREENING metadata + generated_strategies for Nautilus worker (single YAML from manual input)
     if body.use_nautilus:
