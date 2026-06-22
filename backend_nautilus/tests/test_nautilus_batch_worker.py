@@ -380,3 +380,52 @@ def test_eval_integrity_noop_when_eval_clean_absent():
     _apply_eval_integrity(r, {"total_pnl": 5.0})
     assert r.passes_filters is True
     assert r.fitness_score == 0.7
+
+
+# ─── fitness filter propagation (JD R5: route → config_json → worker) ──────────
+
+from backend_nautilus.generator.nautilus_batch_worker import _build_fitness_filters
+
+
+def test_build_fitness_filters_honors_config_values():
+    """Non-default operator thresholds in config_json must reach FitnessFilters.
+
+    This is the end-to-end consumer assertion the prior no-op fix lacked: a config
+    carrying operator filters (as the AUTO route now forwards) must produce matching
+    non-default filters, NOT silently fall back to defaults.
+    """
+    cfg = {
+        "min_profit_factor": 2.5,
+        "max_drawdown_pct": 8.0,
+        "min_trades": 50,
+        "min_win_rate": 55.0,
+        "max_consecutive_losses": 6,
+        "min_avg_trade_pnl": 1.5,
+        "max_stagnation_pct": 20.0,
+    }
+    f = _build_fitness_filters(cfg)
+    assert f.min_profit_factor == 2.5
+    assert f.max_drawdown_pct == 8.0
+    assert f.min_trades == 50
+    assert f.min_win_rate == 55.0
+    assert f.max_consecutive_losses == 6
+    assert f.min_avg_trade_pnl == 1.5
+    assert f.max_stagnation_pct == 20.0
+
+
+def test_build_fitness_filters_defaults_when_absent():
+    """Empty config → FitnessFilters defaults (legacy/back-compat, no crash)."""
+    from backend.generator.fitness import FitnessFilters
+    d = FitnessFilters()
+    f = _build_fitness_filters({})
+    assert f.min_profit_factor == d.min_profit_factor
+    assert f.min_trades == d.min_trades
+
+
+def test_build_fitness_filters_null_safe():
+    """Explicit JSON null must fall back to default, not crash float(None)."""
+    from backend.generator.fitness import FitnessFilters
+    d = FitnessFilters()
+    f = _build_fitness_filters({"min_profit_factor": None, "min_trades": None})
+    assert f.min_profit_factor == d.min_profit_factor
+    assert f.min_trades == d.min_trades

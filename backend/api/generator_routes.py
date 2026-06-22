@@ -771,6 +771,16 @@ async def start_run(body: RunBody) -> dict:
             "fees_pct": body.taker_fee * 100,
             "maker_fee": body.maker_fee,
             "combinator": _dc.asdict(config.combinator),
+            # Operator fitness filters — forwarded to the Nautilus worker so Cribado
+            # screening applies the SAME thresholds as the legacy engine (the worker
+            # reads these top-level keys; without them it silently used defaults).
+            "min_profit_factor": body.min_profit_factor,
+            "max_drawdown_pct": body.max_drawdown_pct,
+            "min_trades": body.min_trades,
+            "min_win_rate": body.min_win_rate,
+            "max_consecutive_losses": body.max_consecutive_losses,
+            "min_avg_trade_pnl": body.min_avg_trade_pnl,
+            "max_stagnation_pct": body.max_stagnation_pct,
             # SCREENING metadata — inviolable contract for any cache-backed dispatch.
             "result_class": "SCREENING",
             "cache_mode": "nautilus_native",

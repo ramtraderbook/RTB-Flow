@@ -180,6 +180,32 @@ def _adapt_metrics(metrics: dict) -> dict:
     return metrics
 
 
+def _build_fitness_filters(config: dict):
+    """Build FitnessFilters from the run config, mirroring the legacy engine
+    (engine.py:218-228). Reads the operator's configured thresholds the route
+    forwards into config_json; each field falls back to the FitnessFilters default
+    when absent OR null (so the Cribado screening applies the SAME filters as legacy,
+    instead of silently using defaults — JD R5).
+    """
+    from backend.generator.fitness import FitnessFilters
+
+    f = FitnessFilters()
+
+    def num(key: str, default, cast):
+        v = config.get(key)
+        return cast(v) if v is not None else default
+
+    return FitnessFilters(
+        min_profit_factor=num("min_profit_factor", f.min_profit_factor, float),
+        max_drawdown_pct=num("max_drawdown_pct", f.max_drawdown_pct, float),
+        min_trades=num("min_trades", f.min_trades, int),
+        min_win_rate=num("min_win_rate", f.min_win_rate, float),
+        max_consecutive_losses=num("max_consecutive_losses", f.max_consecutive_losses, int),
+        min_avg_trade_pnl=num("min_avg_trade_pnl", f.min_avg_trade_pnl, float),
+        max_stagnation_pct=num("max_stagnation_pct", f.max_stagnation_pct, float),
+    )
+
+
 def _apply_eval_integrity(result, metrics: dict) -> None:
     """Demote a result whose cache eval was not clean (in place).
 
@@ -370,26 +396,13 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         # tmpdir cleaned up; batch_result is in memory
 
         # ── 5. Evaluate fitness + tag SCREENING ───────────────────────────────
-        from backend.generator.fitness import FitnessEvaluator, FitnessFilters
+        from backend.generator.fitness import FitnessEvaluator
 
-        # Honor the operator's configured fitness filters (from the run config),
-        # mirroring the legacy engine (engine.py:218-228). Without this the worker
-        # used FitnessFilters() defaults and silently ignored the UI thresholds, so
-        # the Cribado screening could pass/rank strategies the operator's filters
-        # would have rejected. Each field falls back to the FitnessFilters default
-        # when absent from config.
-        _f = FitnessFilters()
-        evaluator = FitnessEvaluator(
-            filters=FitnessFilters(
-                min_profit_factor=float(config.get("min_profit_factor", _f.min_profit_factor)),
-                max_drawdown_pct=float(config.get("max_drawdown_pct", _f.max_drawdown_pct)),
-                min_trades=int(config.get("min_trades", _f.min_trades)),
-                min_win_rate=float(config.get("min_win_rate", _f.min_win_rate)),
-                max_consecutive_losses=int(config.get("max_consecutive_losses", _f.max_consecutive_losses)),
-                min_avg_trade_pnl=float(config.get("min_avg_trade_pnl", _f.min_avg_trade_pnl)),
-                max_stagnation_pct=float(config.get("max_stagnation_pct", _f.max_stagnation_pct)),
-            )
-        )
+        # Honor the operator's configured fitness filters (forwarded by the route into
+        # config_json). Without this the worker silently used FitnessFilters() defaults,
+        # so the Cribado screening could pass/rank strategies the operator's filters
+        # would reject. See _build_fitness_filters.
+        evaluator = FitnessEvaluator(filters=_build_fitness_filters(config))
         period_days = _count_period_days(date_from, date_to)
         fitness_results = []
 
