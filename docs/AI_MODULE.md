@@ -306,7 +306,7 @@ col3.scrollTo(panel-cvd) + highlight azul 1.8s
 Ramiro verifica directamente en el panel CVD
 ```
 
-**Nota v2.1:** Los claims en `evidence_blocks` son descriptivos del indicador, no extraídos del texto de Claude mediante NLP. Eso queda pendiente para v2.1.
+**v2.1 (activo):** Los claims se extraen del texto de Claude (PASOS 1–4 + RESUMEN) y se cruzan con el snapshot. Solo aparecen chips para indicadores mencionados explícitamente. Si no hay matches, fallback v2.0 (snapshot) con `parse_warning` tipo `evidence_fallback`.
 
 ---
 

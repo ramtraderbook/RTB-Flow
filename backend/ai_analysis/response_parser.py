@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.ai_analysis.claim_extractor import extract_evidence_blocks_from_text
+
 # ── Constantes Twitter ───────────────────────────────────────────────────────
 # Twitter cuenta caracteres según el estándar de ponderación:
 # - URLs (http/https) → siempre 23 chars (t.co wrapping)
@@ -361,11 +363,10 @@ def _extract_tf_from_volume_key(raw_key: str) -> tuple[str, str, str]:
 class AnalysisResponseParser:
     """Parsea el texto completo de Claude en secciones para el frontend.
 
-    Fase 4 — Evidence blocks (trazabilidad semi-automática):
-    Construye `evidence_blocks` a partir del snapshot de indicadores enviados
-    a Claude. No intenta extraer claims del texto libre (eso es v2.1).
-    En su lugar, mapea cada indicador con valor no-None a su sección frontend
-    y genera un bloque descriptivo por indicador significativo.
+    Evidence blocks v2.1 — Trazabilidad desde el texto de Claude:
+    Escanea PASOS 1–4 + RESUMEN y genera chips solo para indicadores que Claude
+    mencionó explícitamente, cruzados con el snapshot. Si no hay matches, cae
+    al modo v2.0 (snapshot) con un parse_warning.
 
     Si alguna sección no se detecta, retorna string vacío para ese campo.
     El raw completo siempre está disponible como fallback.
@@ -397,8 +398,10 @@ class AnalysisResponseParser:
         sections = self._extract_sections(raw_text)
         tweets = self._extract_tweets(sections.get("step5", ""))
         executive = self._extract_executive(sections.get("step4", ""), sections.get("summary", ""))
-        evidence_blocks = self._build_evidence_blocks(snapshot or {})
-        parse_warnings = self._build_parse_warnings(sections, tweets)
+        evidence_blocks, evidence_warnings = self._build_evidence_blocks(
+            raw_text, sections, snapshot or {},
+        )
+        parse_warnings = self._build_parse_warnings(sections, tweets) + evidence_warnings
 
         return {
             "raw": raw_text,
@@ -467,17 +470,42 @@ class AnalysisResponseParser:
 
     # ── Evidence blocks ───────────────────────────────────────────────────
 
-    def _build_evidence_blocks(self, snapshot: dict) -> list[dict]:
-        """Construye la lista de evidence_blocks a partir del snapshot.
+    def _build_evidence_blocks(
+        self,
+        raw_text: str,
+        sections: dict,
+        snapshot: dict,
+    ) -> tuple[list[dict], list[dict]]:
+        """Construye evidence_blocks: v2.1 (texto) con fallback v2.0 (snapshot)."""
+        analysis_text = "\n".join(
+            sections.get(k, "") for k in ("step1", "step2", "step3", "step4", "summary")
+        )
+        if not analysis_text.strip():
+            analysis_text = raw_text
 
-        Estrategia v2.0 (semi-automática):
-        - Itera los indicadores del snapshot que tienen valor != None
-        - Los mapea a su sección frontend usando _INDICATOR_META
-        - Filtra indicadores de metadata y los poco relevantes (OHLCV abiertos, etc.)
-        - Genera un bloque por indicador con claim descriptivo y valor
+        blocks = extract_evidence_blocks_from_text(
+            analysis_text,
+            snapshot,
+            resolve_indicator=self._resolve_indicator,
+            format_value=self._format_value,
+        )
+        if blocks:
+            return blocks, []
 
-        No extrae claims del texto de Claude (eso es v2.1 con NLP).
-        """
+        warnings: list[dict] = []
+        if snapshot and analysis_text.strip():
+            warnings.append({
+                "type": "evidence_fallback",
+                "message": (
+                    "No se detectaron menciones de indicadores en el texto del análisis. "
+                    "Se usó el modo snapshot (v2.0) como respaldo."
+                ),
+                "detail": {"mode": "snapshot_v2_0"},
+            })
+        return self._build_evidence_blocks_from_snapshot(snapshot), warnings
+
+    def _build_evidence_blocks_from_snapshot(self, snapshot: dict) -> list[dict]:
+        """Fallback v2.0: lista indicadores del snapshot con claim descriptivo."""
         if not snapshot:
             return []
 
@@ -528,6 +556,7 @@ class AnalysisResponseParser:
                 "timeframe": tf,
                 "verifiable": verifiable,
                 "frontend_section": section,
+                "source": "snapshot_v2_0",
             })
 
         return blocks

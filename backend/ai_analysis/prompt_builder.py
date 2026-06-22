@@ -44,6 +44,12 @@ Los separadores ━━━ del resumen ejecutivo sí están permitidos.
 El objetivo es que cualquier tweet se pueda copiar y pegar directamente a
 Twitter/X o Telegram sin necesitar ningún ajuste posterior.
 
+REGLA 4 — TRAZABILIDAD DE INDICADORES (evidence chips)
+Cuando afirmes algo basado en datos concretos, menciona explícitamente el
+indicador y su timeframe en el texto (ej: "CVD 4H", "OI diario", "absorción 1H",
+"VPOC", "DOM", "VWAP semanal", "divergencia CVD"). Esto permite verificar cada
+afirmación en el dashboard con un click.
+
 ════════════════════════════════════════════
 PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN
 ════════════════════════════════════════════
