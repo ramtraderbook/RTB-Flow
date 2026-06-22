@@ -286,22 +286,27 @@ def _feed_snapshot(
             except Exception:
                 ctx.dropped_values += 1
 
-    # FIDELITY FIX (frozen ohlcv_close): the cached snapshot's bare `ohlcv_close`
-    # is ONE 5m bar STALE because BarSnapshotActor.on_bar captures the registry
-    # BEFORE OHLCVActor.on_trade_tick republishes ohlcv_close (see
-    # ohlcv_actor.py:112-127). `ohlcv_5m_close` is published every tick and is
-    # correct in the SAME snapshot (= close of the bar that just closed), so it is
-    # the live close that fresh replay reads after the crossing tick. Prefer it for
-    # the entry/exit price so cache screening reproduces the fresh-replay entry
-    # prices. Without this, entries are booked at a frozen price and the cache
-    # PnL/WR is garbage (TP appears trivially hit).
-    live_close = values.get("ohlcv_5m_close")
+    # FIDELITY (source fix applied): OHLCVActor.on_bar now publishes ohlcv_close
+    # from the just-closed bar BEFORE BarSnapshotActor captures the registry (both
+    # fire in registration order within the same on_bar dispatch cycle — see
+    # ohlcv_actor.py). The cached snapshot's `ohlcv_close` is therefore already the
+    # correct just-closed value, matching fresh replay's entry price exactly.
+    #
+    # `ohlcv_5m_close` is kept as a defensive fallback only — it is published on
+    # every tick (not just at bar close) and is numerically equal to ohlcv_close
+    # at a 5m boundary, so preferring it when ohlcv_close is missing/invalid is
+    # safe and costs nothing. This is NOT a workaround for a known bug anymore;
+    # rebuild the cache after this fix lands so stored snapshots carry the
+    # corrected ohlcv_close (old cache artifacts built before the source fix still
+    # carry the stale value and must not be trusted for PnL/WR until rebuilt).
+    live_close = values.get("ohlcv_close")
     if not (isinstance(live_close, (int, float)) and live_close > 0):
-        live_close = values.get(
-            "ohlcv_close",
+        live_close = values.get("ohlcv_5m_close")
+    if not (isinstance(live_close, (int, float)) and live_close > 0):
+        live_close = (
             values.get("bar_stats_5m_current", {}).get("close", 0)
             if isinstance(values.get("bar_stats_5m_current"), dict)
-            else 0,
+            else 0
         )
 
     seg_close = live_close

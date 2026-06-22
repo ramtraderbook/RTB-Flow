@@ -109,22 +109,13 @@ class OHLCVActor(BaseAccumulatorActor):
             for key, value in indicators.items():
                 self._registry.set(key, value)
 
-        # Detect bar closes: if history grew, a bar was closed by this tick.
-        # Publish ohlcv_close from the just-closed bar (FIDELITY: master sets
-        # ohlcv_close in on_period_close_sync when a period closes; in the Nautilus
-        # harness on_bar fires BEFORE on_trade_tick so we must publish here instead).
+        # Track history length per TF (used only to detect growth for diagnostics;
+        # ohlcv_close itself is published in on_bar — see below).
         for tf in TIMEFRAMES:
             hist = self._ohlcv_calc._history.get(tf)
             if hist is None:
                 continue
-            new_len = len(hist)
-            if new_len > self._history_len[tf]:
-                # A new bar was just closed — publish its close as ohlcv_close
-                closed_bar = hist[-1]
-                close_val = closed_bar.get("close")
-                if close_val is not None and close_val > 0:
-                    self._registry.set("ohlcv_close", close_val)
-                self._history_len[tf] = new_len
+            self._history_len[tf] = len(hist)
 
     # ------------------------------------------------------------------
     # Bar handler — detect bar close, publish snapshot
@@ -139,6 +130,20 @@ class OHLCVActor(BaseAccumulatorActor):
         closed = self._ohlcv_calc.on_period_close(tf)
         if closed is None:
             return
+
+        # FIDELITY (source fix): publish ohlcv_close from the just-closed bar HERE,
+        # in on_bar, BEFORE the strategy reads it. Nautilus dispatches on_bar in
+        # actor registration order (see test_actor_order_c1.py) and only fires
+        # on_bar for a real bar after every constituent tick has already been
+        # delivered via on_trade_tick — so OHLCVCalculator._history already
+        # contains the just-closed bar by the time this runs. OHLCVActor is
+        # registered before YAMLSignalStrategy in every builder (engine_runner,
+        # nautilus_cache.py, cache_verify.py, run_live_nautilus.py), so this value
+        # is visible to the strategy's on_bar in the SAME dispatch cycle —
+        # eliminating the previous one-bar entry-price lag.
+        close_val = closed.get("close")
+        if close_val is not None and close_val > 0:
+            self._registry.set("ohlcv_close", close_val)
 
         snapshot = OHLCVSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

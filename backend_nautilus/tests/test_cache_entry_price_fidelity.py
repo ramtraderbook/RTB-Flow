@@ -1,12 +1,19 @@
-"""Regression: cache evaluator must use the LIVE close, not the frozen one.
+"""Regression: cache evaluator must use the correct just-closed price.
 
-Root cause (fixed in nautilus_cache_evaluator._feed_snapshot): the cached
-snapshot's bare `ohlcv_close` is one 5m bar STALE because BarSnapshotActor.on_bar
-captures the registry BEFORE OHLCVActor.on_trade_tick republishes ohlcv_close
-(ohlcv_actor.py:112-127). `ohlcv_5m_close` is published every tick and is correct
-in the SAME snapshot. Before the fix, every cache trade entered at a frozen price
-→ garbage PnL/WR. These tests assert the entry/exit price the strategy sees is the
-live `ohlcv_5m_close`, not the stale `ohlcv_close`.
+History: the original bug was that `ohlcv_close` was never published in
+OHLCVActor.on_bar, only republished one tick later in on_trade_tick — so any
+snapshot captured at on_bar time (BarSnapshotActor) carried a value one 5m bar
+STALE. The SOURCE was fixed in OHLCVActor.on_bar (see ohlcv_actor.py): it now
+publishes ohlcv_close from the just-closed bar directly, before
+BarSnapshotActor captures the registry in the same dispatch cycle. As a result
+`ohlcv_close` in a snapshot is now the correct just-closed price and is
+preferred; `ohlcv_5m_close` remains a defensive fallback only (see
+_feed_snapshot in nautilus_cache_evaluator.py).
+
+These tests assert _feed_snapshot prefers a valid `ohlcv_close`, and falls back
+to `ohlcv_5m_close` only when `ohlcv_close` is missing/invalid — never the
+other way around (no more silent preference for a tick-published key over the
+bar-published one, which would mask the source fix and reintroduce confusion).
 
 Fast unit tests driving _feed_snapshot with minimal fakes — no engine, no replay.
 """
@@ -16,7 +23,7 @@ from backend_nautilus.backtest.nautilus_cache_evaluator import (
     _feed_snapshot,
 )
 
-# A frozen snapshot value (the bug) vs the live per-tick close (the truth).
+# Two distinct numeric values used to prove which key _feed_snapshot picks.
 _FROZEN_CLOSE = 68_394.1
 _LIVE_CLOSE = 68_592.42
 
@@ -71,43 +78,47 @@ class _PositionStrategy:
 
 
 def _snapshot():
-    """Snapshot mirroring the bug: frozen ohlcv_close, correct live 5m keys."""
+    """Post-source-fix snapshot: ohlcv_close is the correct just-closed price;
+    ohlcv_5m_close differs only to prove which key _feed_snapshot picks."""
     return {
-        "ohlcv_close": _FROZEN_CLOSE,        # stale snapshot value (the bug)
-        "ohlcv_5m_close": _LIVE_CLOSE,       # live, correct close
+        "ohlcv_close": _LIVE_CLOSE,           # bar-published, now correct (preferred)
+        "ohlcv_5m_close": _FROZEN_CLOSE,      # fallback-only key, deliberately different
         "ohlcv_5m_high": _LIVE_CLOSE + 10.0,
         "ohlcv_5m_low": _LIVE_CLOSE - 10.0,
     }
 
 
-def test_entry_price_uses_live_close_not_frozen():
+def test_entry_price_prefers_valid_ohlcv_close():
     ctx = StrategyContext(registry=_WorkingRegistry(), bridge=None, strategy=_NoPositionStrategy())
     _feed_snapshot(ctx, _snapshot(), 1_710_000_000_000)
-    # _get_current_price() reads registry["ohlcv_close"]; it must be the live close.
+    # _get_current_price() reads registry["ohlcv_close"]; the bar-published value
+    # (now correct after the source fix) must win over the fallback-only key.
     assert ctx.registry.get("ohlcv_close") == _LIVE_CLOSE
     assert ctx.registry.get("ohlcv_close") != _FROZEN_CLOSE
 
 
-def test_exit_path_uses_live_close_not_frozen():
+def test_exit_path_uses_preferred_close():
     strat = _PositionStrategy()
     ctx = StrategyContext(registry=_WorkingRegistry(), bridge=None, strategy=strat)
     _feed_snapshot(ctx, _snapshot(), 1_710_000_000_000)
-    # Exit path walks (seg_low, seg_high, seg_close); seg_close must be live.
+    # Exit path walks (seg_low, seg_high, seg_close); seg_close must be the
+    # preferred (bar-published) value, not the fallback-only key.
     assert _LIVE_CLOSE in strat.prices_seen
     assert _FROZEN_CLOSE not in strat.prices_seen
 
 
-def test_falls_back_to_snapshot_close_when_5m_missing():
-    # When ohlcv_5m_close is absent, behaviour falls back to the snapshot close
-    # (old behaviour preserved — no crash, no regression for legacy snapshots).
+def test_falls_back_to_5m_close_when_ohlcv_close_missing():
+    # When ohlcv_close is absent (e.g. legacy cache artifact built before the
+    # source fix shipped, or a snapshot before any bar has closed), fall back
+    # to ohlcv_5m_close — no crash, no regression for legacy snapshots.
     ctx = StrategyContext(registry=_WorkingRegistry(), bridge=None, strategy=_NoPositionStrategy())
-    _feed_snapshot(ctx, {"ohlcv_close": _FROZEN_CLOSE}, 1_710_000_000_000)
-    assert ctx.registry.get("ohlcv_close") == _FROZEN_CLOSE
+    _feed_snapshot(ctx, {"ohlcv_5m_close": _LIVE_CLOSE}, 1_710_000_000_000)
+    assert ctx.registry.get("ohlcv_close") == _LIVE_CLOSE
 
 
-def test_invalid_5m_close_falls_back_to_snapshot_close():
-    # A non-positive / non-numeric 5m close must not be used as the price.
+def test_invalid_ohlcv_close_falls_back_to_5m_close():
+    # A non-positive / non-numeric ohlcv_close must not be used as the price.
     ctx = StrategyContext(registry=_WorkingRegistry(), bridge=None, strategy=_NoPositionStrategy())
-    snap = {"ohlcv_close": _FROZEN_CLOSE, "ohlcv_5m_close": 0.0}
+    snap = {"ohlcv_close": 0.0, "ohlcv_5m_close": _LIVE_CLOSE}
     _feed_snapshot(ctx, snap, 1_710_000_000_000)
-    assert ctx.registry.get("ohlcv_close") == _FROZEN_CLOSE
+    assert ctx.registry.get("ohlcv_close") == _LIVE_CLOSE

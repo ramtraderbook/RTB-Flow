@@ -403,8 +403,11 @@ class YAMLSignalStrategy(Strategy):
 
         if bar.bar_type == self._bar_type_5m:
             # Evaluate at the close of each 5-min segment.
-            # Guards: ohlcv_close must be set (Actors fire on_bar before strategy →
-            # OHLCVActor has already published ohlcv_close for this bar).
+            # Guards: ohlcv_close must be set. OHLCVActor is registered before this
+            # strategy in every builder, and Nautilus dispatches on_bar in
+            # registration order, so OHLCVActor.on_bar has already published the
+            # just-closed bar's ohlcv_close (set there, see ohlcv_actor.py) by the
+            # time this fires for the SAME bar.
             price = self._config.registry.get("ohlcv_close")
             if price is None or not isinstance(price, (int, float)) or price <= 0:
                 # ohlcv_close not yet available (should not happen after first bar,
