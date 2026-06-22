@@ -25,6 +25,37 @@ const ddColor = (v) => {
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
 }
 
+// ── Eval integrity ─────────────────────────────────────────────────────────────
+// A SCREENING result whose cache eval was not clean (eval_errors / dropped_values)
+// carries PARTIAL metrics: PF/WR/MaxDD/RET-DD/STAG are unreliable. The backend
+// already de-ranks the row (fitness_score=0, passes_filters=0) and records a
+// `eval_not_clean(...)` entry in filter_failures. Detect it so the UI can flag the
+// headline metrics instead of showing partial numbers as if they were trustworthy.
+
+const parseFailures = (raw) => {
+  if (Array.isArray(raw)) return raw
+  if (typeof raw === 'string' && raw) {
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+  return []
+}
+
+const isEvalNotClean = (s) =>
+  parseFailures(s?.filter_failures).some(
+    (f) => typeof f === 'string' && f.startsWith('eval_not_clean'),
+  )
+
+// Style + render wrapper for a metric cell whose value is unreliable (partial eval).
+const partialCellStyle = { color: '#6b7280', textDecoration: 'line-through', opacity: 0.7 }
+const PARTIAL_TITLE =
+  'Eval no limpia (eval_errors/dropped_values): métricas PARCIALES, no confiables. ' +
+  'La fila ya está de-rankeada (fitness 0). Re-evaluar con un Replay Nautilus fresco.'
+
 // ── Columnas ──────────────────────────────────────────────────────────────────
 
 const COLUMNS = [
@@ -387,6 +418,7 @@ export default function ResultsTable() {
               {sorted.map((s, idx) => {
                 const isExpanded = expandedId === (s.id ?? idx)
                 const rowId = s.id ?? idx
+                const partialEval = isEvalNotClean(s)
                 return [
                   <tr
                     key={`row-${rowId}`}
@@ -430,6 +462,27 @@ export default function ResultsTable() {
                           SCREENING
                         </span>
                       )}
+                      {partialEval && (
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '0px 4px',
+                            borderRadius: 2,
+                            background: '#7f1d1d44',
+                            border: '1px solid #ef444488',
+                            color: '#f87171',
+                            fontSize: 9,
+                            fontWeight: 'bold',
+                            whiteSpace: 'nowrap',
+                            marginTop: 2,
+                            marginLeft: 4,
+                            letterSpacing: '0.04em',
+                          }}
+                          title={PARTIAL_TITLE}
+                        >
+                          PARTIAL
+                        </span>
+                      )}
                     </td>
 
                     {/* Dirección */}
@@ -440,17 +493,17 @@ export default function ResultsTable() {
                     </td>
 
                     {/* PF */}
-                    <td style={{ ...S.td, color: pfColor(s.profit_factor) }}>
+                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: pfColor(s.profit_factor) }} title={partialEval ? PARTIAL_TITLE : undefined}>
                       {fmt(s.profit_factor)}
                     </td>
 
                     {/* WR% */}
-                    <td style={{ ...S.td, color: wrColor(s.win_rate) }}>
+                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: wrColor(s.win_rate) }} title={partialEval ? PARTIAL_TITLE : undefined}>
                       {fmtPct(s.win_rate)}
                     </td>
 
                     {/* MaxDD% */}
-                    <td style={{ ...S.td, color: ddColor(s.max_drawdown_pct) }}>
+                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: ddColor(s.max_drawdown_pct) }} title={partialEval ? PARTIAL_TITLE : undefined}>
                       {fmt(s.max_drawdown_pct, 1)}%
                     </td>
 
@@ -460,12 +513,12 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Ret/DD */}
-                    <td style={{ ...S.td, color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' }}>
+                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' }} title={partialEval ? PARTIAL_TITLE : undefined}>
                       {fmt(s.ret_dd_ratio)}
                     </td>
 
                     {/* Stag% */}
-                    <td style={{ ...S.td, color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' }}>
+                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' }} title={partialEval ? PARTIAL_TITLE : undefined}>
                       {fmtPct(s.stagnation_pct)}
                     </td>
 
