@@ -375,6 +375,19 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             # Inviolable: every Nautilus result is SCREENING
             result.result_class = "SCREENING"
             result.yaml_content = yaml_map.get(strat_name, "")
+
+            # Enforce eval integrity: if _feed_snapshot recorded evaluation errors or
+            # dropped registry writes, the metrics are PARTIAL — a strategy that
+            # crashed on some snapshots must not be ranked/passed as if it were clean.
+            # eval_clean is surfaced by the cache evaluator (_finalize_strategy).
+            if metrics.get("eval_clean") is False:
+                _ev = int(metrics.get("eval_errors") or 0)
+                _dv = int(metrics.get("dropped_values") or 0)
+                result.passes_filters = False
+                reason = f"eval_not_clean(eval_errors={_ev},dropped_values={_dv})"
+                if reason not in (result.filter_failures or []):
+                    result.filter_failures = list(result.filter_failures or []) + [reason]
+
             fitness_results.append(result)
 
         # Merge skipped (unsupported-indicator) strategies into the results so they

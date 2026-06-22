@@ -1032,6 +1032,11 @@ class StrategyIterator:
             "sortino_ratio": 0.0,
             "avg_duration_seconds": float(row.get("avg_duration_minutes") or 0.0) * 60.0,
             "max_consecutive_losses": int(row.get("max_consecutive_losses") or 0),
+            # Propagate result_class (e.g. SCREENING for Nautilus Cribado micro-runs)
+            # so save_llm_iteration tags the persisted row correctly and the
+            # SCREENING→production gate actually fires for the LLM auto path. Without
+            # this the key is dropped here and the row defaults to LEGACY (gate bypass).
+            "result_class": row.get("result_class") or "LEGACY",
         }
 
         try:
