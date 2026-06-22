@@ -337,3 +337,46 @@ def test_worker_screening_tag_inviolable(tmp_path):
         "result_class must be SCREENING even when strategy fails filters"
     )
     assert rows[0]["passes_filters"] == 0, "Strategy with bad metrics should fail filters"
+
+
+# ─── eval-integrity enforcement (JD R3: E1 + W2) ──────────────────────────────
+
+import types as _types
+from backend_nautilus.generator.nautilus_batch_worker import _apply_eval_integrity
+
+
+def _fake_result(fitness_score=0.9, passes_filters=True, filter_failures=None):
+    return _types.SimpleNamespace(
+        fitness_score=fitness_score,
+        passes_filters=passes_filters,
+        filter_failures=list(filter_failures or []),
+    )
+
+
+def test_eval_integrity_demotes_unclean_eval():
+    """eval_clean=False → passes_filters False, fitness_score zeroed, reason recorded.
+
+    fitness_score must be zeroed because results rank ORDER BY fitness_score DESC;
+    leaving a high score would surface a crashed/partial eval at the top.
+    """
+    r = _fake_result(fitness_score=0.95, passes_filters=True)
+    _apply_eval_integrity(r, {"eval_clean": False, "eval_errors": 3, "dropped_values": 7})
+    assert r.passes_filters is False
+    assert r.fitness_score == 0.0
+    assert any("eval_not_clean(eval_errors=3,dropped_values=7)" == f for f in r.filter_failures)
+
+
+def test_eval_integrity_noop_when_clean():
+    r = _fake_result(fitness_score=0.8, passes_filters=True)
+    _apply_eval_integrity(r, {"eval_clean": True, "eval_errors": 0, "dropped_values": 0})
+    assert r.passes_filters is True
+    assert r.fitness_score == 0.8
+    assert r.filter_failures == []
+
+
+def test_eval_integrity_noop_when_eval_clean_absent():
+    """Legacy/clean metrics without eval_clean key must be untouched (not demoted)."""
+    r = _fake_result(fitness_score=0.7, passes_filters=True)
+    _apply_eval_integrity(r, {"total_pnl": 5.0})
+    assert r.passes_filters is True
+    assert r.fitness_score == 0.7
