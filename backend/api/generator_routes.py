@@ -1566,6 +1566,40 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             },
         )
 
+    # WINDOW GATE: the run validates THIS strategy's exact YAML, but does it validate
+    # it over the SAME date window the strategy was screened on? A fresh replay of the
+    # right strategy on a DIFFERENT period is validating a different thing. Compare the
+    # fresh run's window against the screening run's config window (exact string match,
+    # robust — the legit UI flow launches the fresh run with the screening run's own
+    # dates). FAIL CLOSED if either window is missing.
+    # SCOPE: only the date window is bound here. capital/leverage/fees/slippage are NOT
+    # bound — the UI fresh-launch falls back to silent defaults for those and fees carry
+    # a fraction-vs-percent units mismatch, so binding them risks false-negatives that
+    # would re-block legitimate promotions. Tracked as follow-up hardening.
+    run_from = state.get("date_from")
+    run_to = state.get("date_to")
+    screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
+    screen_from = screen_cfg.get("date_from")
+    screen_to = screen_cfg.get("date_to")
+    if not run_from or not run_to or not screen_from or not screen_to or \
+            run_from != screen_from or run_to != screen_to:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "PROMOTION_WINDOW_MISMATCH",
+                "message": (
+                    f"Run '{body.nautilus_run_id}' is VALIDATED for THIS strategy but over a "
+                    f"different date window ({run_from}→{run_to}) than the screening "
+                    f"({screen_from}→{screen_to}). The validated run must cover the same period "
+                    "the strategy was screened on. Re-run 'Validate fresh' from this strategy row."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+                "run_window": [run_from, run_to],
+                "screening_window": [screen_from, screen_to],
+            },
+        )
+
     try:
         await storage.record_strategy_promotion(strategy_id, body.nautilus_run_id)
     except Exception as exc:

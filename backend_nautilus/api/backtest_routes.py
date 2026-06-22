@@ -833,6 +833,10 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
         "result_class": result_class,
         "strategy": run.strategy,
         "yaml_fingerprint": yaml_fingerprint,
+        # Date window the run actually executed — used by the promotion window gate to
+        # verify the fresh replay validated the SAME period the screening was run on.
+        "date_from": run.date_from,
+        "date_to": run.date_to,
     }
 
 

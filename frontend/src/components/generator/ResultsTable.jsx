@@ -266,8 +266,14 @@ export default function ResultsTable() {
       // 1. Fetch run meta for dates/capital (generator_runs has direct cols + config_json)
       const runResp = await fetch(`/api/generator/runs/${selectedRunId}`)
       const run = runResp.ok ? await runResp.json() : {}
-      const dateFrom = run.date_from || '2026-03-10'
-      const dateTo = run.date_to || '2026-03-12'
+      // The fresh replay MUST cover the same window the strategy was screened on, or the
+      // server window gate (PROMOTION_WINDOW_MISMATCH) rejects it. Fail loudly instead of
+      // silently defaulting to an arbitrary window that validates the wrong period.
+      const dateFrom = run.date_from
+      const dateTo = run.date_to
+      if (!dateFrom || !dateTo) {
+        throw new Error('Run has no date window; cannot launch a faithful fresh replay')
+      }
       const capital = run.initial_capital != null ? run.initial_capital : 500
       const lev = run.leverage != null ? run.leverage : 5
 
@@ -303,19 +309,52 @@ export default function ResultsTable() {
         throw new Error((launchData.detail && (launchData.detail.message || JSON.stringify(launchData.detail))) || 'Nautilus fresh launch failed')
       }
       const freshRunId = launchData.run_id || launchData.id
-
-      // 4. Record lineage metadata (promoted_to) on the screening record
-      if (freshRunId) {
-        await fetch(`/api/generator/strategies/${strategy.id}/promote`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nautilus_run_id: freshRunId }),
-        }).catch(() => {})
+      if (!freshRunId) {
+        throw new Error('Fresh launch returned no run_id')
       }
 
-      // 5. Feedback + refresh (lineage visible on re-expand via detail.fitness_json)
+      // 4. Poll the fresh run to completion BEFORE promoting. The promote gate requires
+      //    status=done + VALIDATED; calling it while the run is still 'running' always
+      //    422s. Poll status every 3s up to ~6min, then promote. (Previous bug: promoted
+      //    immediately and swallowed the 422 → no promotion was ever recorded.)
+      setPromotingId(strategy.id)
+      const POLL_MS = 3000
+      const MAX_POLLS = 120 // ~6 minutes
+      let finalStatus = null
+      for (let i = 0; i < MAX_POLLS; i++) {
+        let st = {}
+        try {
+          const stResp = await fetch(`/api/nautilus/backtest/runs/${freshRunId}/status`)
+          st = stResp.ok ? await stResp.json() : {}
+        } catch {
+          st = {} // transient fetch error — fall through to the inter-poll wait
+        }
+        if (st.status === 'done') { finalStatus = 'done'; break }
+        if (st.status === 'error') {
+          throw new Error(`Fresh replay failed: ${st.error_msg || 'unknown error'}`)
+        }
+        await new Promise((r) => setTimeout(r, POLL_MS))
+      }
+      if (finalStatus !== 'done') {
+        throw new Error(`Fresh replay did not finish in time (run ${freshRunId} still running). Reload the run and retry promotion once it completes.`)
+      }
+
+      // 5. Run finished — record lineage. Surface a 422 from the gate instead of
+      //    swallowing it, so a non-VALIDATED / mismatched run is visible to the user.
+      const promoteResp = await fetch(`/api/generator/strategies/${strategy.id}/promote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nautilus_run_id: freshRunId }),
+      })
+      if (!promoteResp.ok) {
+        const errData = await promoteResp.json().catch(() => ({}))
+        const msg = (errData.detail && (errData.detail.message || JSON.stringify(errData.detail))) || `Promotion rejected (HTTP ${promoteResp.status})`
+        throw new Error(msg)
+      }
+
+      // 6. Feedback + refresh (lineage visible on re-expand via detail.fitness_json)
       // eslint-disable-next-line no-alert
-      alert(`Fresh validation launched: ${freshRunId || 'n/a'}\nCheck Nautilus panel for result_class (VALIDATED if gates pass).\nReload run to refresh results.`)
+      alert(`Promoted: strategy validated by fresh Replay Nautilus (run ${freshRunId}) and lineage recorded.\nReload run to see VALIDATED.`)
       if (loadRun && selectedRunId) {
         await loadRun(selectedRunId)
       }

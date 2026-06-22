@@ -46,12 +46,14 @@ async def _open_memory_db() -> aiosqlite.Connection:
 
 
 async def _insert_run(conn: Any, run_id: str) -> None:
+    # config_json carries the screening date window; the promotion window gate compares
+    # it against the fresh run's window (must match).
     await conn.execute(
         """
         INSERT INTO generator_runs (run_id, status, mode, config_json, created_at)
-        VALUES (?, 'completed', 'auto', '{}', '2026-01-01T00:00:00+00:00')
+        VALUES (?, 'completed', 'auto', ?, '2026-01-01T00:00:00+00:00')
         """,
-        (run_id,),
+        (run_id, '{"date_from": "2026-01-01", "date_to": "2026-03-10"}'),
     )
     await conn.commit()
 
@@ -104,6 +106,9 @@ _VALID_STATE = {
     "result_class": "VALIDATED",
     "strategy": "strat_test",
     "yaml_fingerprint": _fp(_ROW_YAML),
+    # Fresh run window — must match the screening run's config window (see _insert_run).
+    "date_from": "2026-01-01",
+    "date_to": "2026-03-10",
 }
 
 
@@ -302,6 +307,36 @@ async def test_promote_rejected_when_yaml_identity_mismatches():
     detail = resp.json()["detail"]
     assert detail["error"] == "PROMOTION_IDENTITY_MISMATCH"
     assert detail["reason"] == "yaml_fingerprint_mismatch"
+
+    # Lineage must NOT have been recorded.
+    row = await storage.get_strategy_by_id(strat_id)
+    import json as _json
+    fitness = _json.loads(row["fitness_json"] or "{}")
+    assert fitness.get("promoted_to_nautilus_run_id") is None
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_window_mismatches():
+    """A VALIDATED run of THIS strategy but over a different date window is rejected."""
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    # Identity matches, but the run validated a different period than the screening.
+    state = dict(_VALID_STATE, date_from="2026-04-01", date_to="2026-04-30")
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_wrong_window"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_WINDOW_MISMATCH"
+    assert detail["run_window"] == ["2026-04-01", "2026-04-30"]
+    assert detail["screening_window"] == ["2026-01-01", "2026-03-10"]
 
     # Lineage must NOT have been recorded.
     row = await storage.get_strategy_by_id(strat_id)

@@ -766,6 +766,25 @@ class GeneratorStorage:
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
 
+    async def get_run_config_dict(self, run_id: str) -> dict[str, Any]:
+        """Devuelve el config_json parseado de un run, o {} si no existe/ilegible.
+
+        Usado por el gate de promoción (window binding) para leer la ventana de fechas
+        con la que se cribó la estrategia y compararla contra el run fresco.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT config_json FROM generator_runs WHERE run_id = ?", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or not row[0]:
+            return {}
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return {}
+
     async def merge_run_config_json(self, run_id: str, patch: dict[str, Any]) -> None:
         """Fusiona campos en config_json de un run existente."""
         conn = self._db._conn
