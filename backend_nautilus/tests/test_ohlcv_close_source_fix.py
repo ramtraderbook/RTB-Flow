@@ -299,3 +299,63 @@ class TestOHLCVCloseSourceFix:
                 f"same just-closed bar — bar-published and tick-published "
                 f"keys disagree"
             )
+
+    def test_ohlcv_close_non_boundary_aligned_ticks(self) -> None:
+        """THE REALISTIC BUG CASE: ticks are NOT boundary-aligned.
+
+        The existing tests use tick_interval_ms=1_000 (300 ticks/5m = 1 tick/s),
+        which makes the first tick of period N+1 land EXACTLY at the period
+        boundary. Nautilus sort_data() then places that tick before (or at the
+        same ns as) the bar event, causing OHLCVCalculator._history to already
+        contain bar N when on_bar fires — masking the bug for on_period_close.
+
+        This test uses tick_interval_ms=61_000 (61s between ticks, no tick ever
+        lands on the 300s/5m boundary). The bar event fires at 300s; the next
+        tick arrives at 305s — strictly AFTER the bar event. At on_bar time,
+        on_period_close("5m") returns None (first bar) or bar N-1 (stale). The
+        old on_period_close code failed here. The fix uses bar.close directly.
+
+        Layout with 61s ticks (period boundary = 300,000ms):
+          bar 0: ticks at 0s, 61s, 122s, 183s, 244s (last before boundary)
+          bar event 0: fires at 300s
+          bar 1: ticks at 305s, 366s, 427s, 488s, 549s
+          bar event 1: fires at 600s
+          next tick at 610s (makes bar 1 full; triggers bar 2 start in calculator)
+        """
+        # 11 ticks: 0..610s with 61s spacing
+        # period 0: ticks 0-4 (0s..244s)
+        # period 1: ticks 5-9 (305s..549s)
+        # period 2: tick 10 (610s) — forces bar 1 into _history via on_trade_tick
+        n_ticks = 11
+        engine, ohlcv_actor, probe, prices = _build_engine(
+            n_ticks=n_ticks, tick_interval_ms=61_000
+        )
+        engine.run()
+        engine.dispose()
+
+        # We expect at least 1 closed bar (bar 0 close at 300s boundary).
+        # Both bar 0 and bar 1 should close because tick 10 at 610s pushes
+        # bar 1 to history, and bar 1's bar event fires at 600s (before 610s).
+        assert len(probe.observed_ohlcv_close_at_bar_close) >= 1, (
+            f"Expected at least 1 bar close with 61s ticks, got "
+            f"{len(probe.observed_ohlcv_close_at_bar_close)}. "
+            "Check that _build_5m_bars includes the partial bucket or that "
+            "the non-boundary-aligned tick feed produced valid full periods."
+        )
+
+        for i, (observed, bar_close) in enumerate(
+            zip(probe.observed_ohlcv_close_at_bar_close, probe.observed_bar_close_price)
+        ):
+            assert observed is not None, (
+                f"bar close #{i} (non-boundary-aligned, 61s ticks): "
+                "ohlcv_close was None inside on_bar — the fix did not publish "
+                "from bar.close before the downstream actor's on_bar fired. "
+                "This is the exact failure mode of the on_period_close approach "
+                "(returns None at bar 0's first close since history is empty)."
+            )
+            assert abs(float(observed) - float(bar_close)) < 1e-9, (
+                f"bar close #{i} (non-boundary-aligned, 61s ticks): "
+                f"ohlcv_close={observed!r}, bar.close={bar_close!r}. "
+                "Mismatch: the stale on_period_close value (previous bar or None) "
+                "was used instead of bar.close. Regression in the bar-event fix."
+            )

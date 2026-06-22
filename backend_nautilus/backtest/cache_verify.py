@@ -126,11 +126,15 @@ def _compare_snapshots_or_raise(
         # within-snapshot invariant, it does NOT false-positive on the legitimate
         # bar-vs-tick gap between cache (screening) and fresh replay.
         #
-        # NOTE: the bare `ohlcv_close` is deliberately NOT range-checked. By the
-        # BarSnapshotActor/on_trade_tick ordering it is stored one 5m bar LAGGED
-        # (close[N] == 5m_close[N-1]); ~26% of its values fall outside the current
-        # bar range by construction. It is raw/unused for pricing — the evaluator
-        # reads ohlcv_5m_close. Do not rely on the snapshot's bare ohlcv_close.
+        # NOTE: the bare `ohlcv_close` is deliberately NOT range-checked here.
+        # After the bar-event fix (2026-06-21) ohlcv_close is written in
+        # OHLCVActor.on_bar from bar.close (the just-closed bar N's price).
+        # BarSnapshotActor fires after OHLCVActor in the same on_bar cycle, so
+        # snapshots built after the fix carry the correct ohlcv_close. However,
+        # ohlcv_5m_close is the per-tick key and is always available even during
+        # warmup; the coherence range-check below uses it as the more robust
+        # invariant. Checking ohlcv_close separately would add noise without
+        # catching bugs that ohlcv_5m_close already catches.
         c5 = cached_vals.get("ohlcv_5m_close")
         lo5 = cached_vals.get("ohlcv_5m_low")
         hi5 = cached_vals.get("ohlcv_5m_high")

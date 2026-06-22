@@ -127,23 +127,40 @@ class OHLCVActor(BaseAccumulatorActor):
         if tf is None:
             return
 
+        # FIDELITY (bar-event fix): publish ohlcv_close from the Nautilus Bar
+        # event's own `bar.close` field — NOT from OHLCVCalculator.on_period_close().
+        #
+        # Root cause of the previous regression: on_period_close() returns
+        # _history[-1], but _history only gains bar N when the first tick of
+        # period N+1 arrives via on_trade_tick (see ohlcv.py:69-71). In the
+        # common production case the next-period tick arrives AFTER the bar event
+        # (the bar event fires at ts_event = period_end, which is strictly before
+        # any tick with ts_event > period_end). Therefore on_period_close() at
+        # on_bar time returns bar N-1 (one bar stale) or None — wrong.
+        #
+        # bar.close is ALWAYS the just-closed bar N's true close price, assembled
+        # by bars_from_df (catalog_helpers.py:101-106) from the same aggTrades as
+        # OHLCVCalculator, using the identical period boundary formula and
+        # last-price semantics. It is timing-independent: it carries the correct
+        # value regardless of when the next-period tick arrives.
+        #
+        # Nautilus dispatches on_bar in actor registration order (see
+        # test_actor_order_c1.py). OHLCVActor is registered before
+        # YAMLSignalStrategy in every builder, so this write is visible to the
+        # strategy's on_bar within the SAME dispatch cycle — zero lag.
+        bar_close_val = float(bar.close)
+        if bar_close_val > 0:
+            self._registry.set("ohlcv_close", bar_close_val)
+
+        # OHLCVSnapshot carries the full bar dict (open/high/low/close/volume)
+        # and is published for downstream consumers. It still uses on_period_close
+        # because the Nautilus Bar object does not carry all six OHLCV fields in
+        # the same dict format. In the common case this snapshot data lags one bar
+        # relative to the bar event, but ohlcv_close (the entry price) is already
+        # correctly published above from bar.close before this point.
         closed = self._ohlcv_calc.on_period_close(tf)
         if closed is None:
             return
-
-        # FIDELITY (source fix): publish ohlcv_close from the just-closed bar HERE,
-        # in on_bar, BEFORE the strategy reads it. Nautilus dispatches on_bar in
-        # actor registration order (see test_actor_order_c1.py) and only fires
-        # on_bar for a real bar after every constituent tick has already been
-        # delivered via on_trade_tick — so OHLCVCalculator._history already
-        # contains the just-closed bar by the time this runs. OHLCVActor is
-        # registered before YAMLSignalStrategy in every builder (engine_runner,
-        # nautilus_cache.py, cache_verify.py, run_live_nautilus.py), so this value
-        # is visible to the strategy's on_bar in the SAME dispatch cycle —
-        # eliminating the previous one-bar entry-price lag.
-        close_val = closed.get("close")
-        if close_val is not None and close_val > 0:
-            self._registry.set("ohlcv_close", close_val)
 
         snapshot = OHLCVSnapshot(
             instrument_id=INSTRUMENT_ID_STR,
