@@ -755,6 +755,31 @@ async def get_run_status(run_id: str, response: Response) -> dict:
     return out
 
 
+def yaml_identity_fingerprint(yaml_text: str) -> Optional[str]:
+    """Stable identity hash of a strategy YAML, robust to formatting differences.
+
+    Parses to a dict and hashes a canonical (sorted-keys) JSON serialization, so
+    whitespace / key-order / re-serialization differences do NOT change the
+    fingerprint (avoids false-negatives when the same strategy is compared across
+    the screening row's stored yaml_content and the fresh run's written YAML file).
+    Returns None if the YAML is empty or unparseable.
+    """
+    if not yaml_text or not yaml_text.strip():
+        return None
+    try:
+        import hashlib
+        import json as _json
+        import yaml as _yaml
+
+        data = _yaml.safe_load(yaml_text)
+        if data is None:
+            return None
+        canonical = _json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except Exception:
+        return None
+
+
 def get_run_validation_state(run_id: str) -> Optional[dict]:
     """Return the validation-relevant state of a run, or None if not found.
 
@@ -765,9 +790,14 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
     written to disk after the backtest subprocess finishes.
 
     Returns:
-        {status, cache_mode, execution_mode, result_class} or None if the
-        run_id is unknown (e.g. evicted by _prune_runs or after a restart —
-        the in-memory _RUNS store does not survive process restarts).
+        {status, cache_mode, execution_mode, result_class, strategy,
+         yaml_fingerprint} or None if the run_id is unknown (e.g. evicted by
+        _prune_runs or after a restart — _RUNS does not survive process restarts).
+        yaml_fingerprint is the identity hash of the YAML the run actually executed
+        (read from the inline YAML file the run wrote to out_dir, when available),
+        used by the promotion identity gate to verify the run corresponds to the
+        strategy being promoted. None when the run ran a named strategy (no inline
+        YAML) or the file is unavailable.
     """
     run = _RUNS.get(run_id)
     if run is None:
@@ -783,11 +813,26 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
             # Result files missing/corrupt — treat as unverifiable, not VALIDATED.
             result_class = None
 
+    # Identity: fingerprint the YAML this run actually executed. Inline runs (the
+    # "Validate fresh" flow) write {strategy_name}.yaml into out_dir before launch.
+    yaml_fingerprint = None
+    if run.out_dir is not None:
+        try:
+            inline_path = run.out_dir / f"{run.strategy}.yaml"
+            if inline_path.is_file():
+                yaml_fingerprint = yaml_identity_fingerprint(
+                    inline_path.read_text(encoding="utf-8")
+                )
+        except Exception:
+            yaml_fingerprint = None
+
     return {
         "status": run.status,
         "cache_mode": run.cache_mode,
         "execution_mode": run.execution_mode,
         "result_class": result_class,
+        "strategy": run.strategy,
+        "yaml_fingerprint": yaml_fingerprint,
     }
 
 

@@ -1514,6 +1514,47 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
         )
 
     storage = _get_storage()
+
+    # IDENTITY GATE: the run is VALIDATED, but is it a validation of THIS strategy?
+    # Without this, a VALIDATED run for strategy A could unlock production for an
+    # unrelated SCREENING strategy B ("validate A, promote B"). Compare the YAML the
+    # run executed against the YAML of the strategy row being promoted, via a
+    # formatting-robust fingerprint (the "Validate fresh" flow launches the fresh run
+    # with the row's own yaml_content, so a legitimate promotion matches exactly).
+    # FAIL CLOSED if identity can't be established on either side.
+    try:
+        strat_row = await storage.get_strategy_by_id(strategy_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Cannot verify promotion identity for strategy {strategy_id}: {exc}",
+        )
+    row_fp = None
+    if strat_row is not None:
+        from backend_nautilus.api.backtest_routes import yaml_identity_fingerprint
+        row_fp = yaml_identity_fingerprint(strat_row.get("yaml_content") or "")
+    run_fp = state.get("yaml_fingerprint")
+    if not row_fp or not run_fp or row_fp != run_fp:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "PROMOTION_IDENTITY_MISMATCH",
+                "message": (
+                    f"Run '{body.nautilus_run_id}' is VALIDATED but does not match the "
+                    f"strategy being promoted (id={strategy_id}). The validated run must be a "
+                    "fresh replay of THIS strategy's exact YAML. Re-run 'Validate fresh' on "
+                    "this strategy row and promote the run it launches."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+                "reason": (
+                    "row_yaml_unreadable" if not row_fp
+                    else "run_yaml_unavailable" if not run_fp
+                    else "yaml_fingerprint_mismatch"
+                ),
+            },
+        )
+
     try:
         await storage.record_strategy_promotion(strategy_id, body.nautilus_run_id)
     except Exception as exc:

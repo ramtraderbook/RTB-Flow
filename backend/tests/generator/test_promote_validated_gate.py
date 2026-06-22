@@ -85,11 +85,25 @@ def _make_app(storage: Any) -> FastAPI:
     return app
 
 
+# The strategy rows inserted by _insert_strategy use this exact yaml_content; the
+# identity gate fingerprints it on both sides, so a VALID run state must carry the
+# matching fingerprint to pass (a legitimate "Validate fresh" run launches the row's
+# own YAML, so they match).
+_ROW_YAML = "name: test\n"
+
+
+def _fp(yaml_text: str):
+    from backend_nautilus.api.backtest_routes import yaml_identity_fingerprint
+    return yaml_identity_fingerprint(yaml_text)
+
+
 _VALID_STATE = {
     "status": "done",
     "cache_mode": "none",
     "execution_mode": "nautilus_trade_fill",
     "result_class": "VALIDATED",
+    "strategy": "strat_test",
+    "yaml_fingerprint": _fp(_ROW_YAML),
 }
 
 
@@ -262,5 +276,59 @@ async def test_promote_allowed_when_all_conditions_hold():
 
     fitness = _json.loads(row["fitness_json"] or "{}")
     assert fitness.get("promoted_to_nautilus_run_id") == "run_validated_001"
+
+    await conn.close()
+
+
+# ── Tests: identity gate (validate A, promote B) ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_yaml_identity_mismatches():
+    """A VALIDATED run for a DIFFERENT strategy (different YAML) must be rejected."""
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    # Run is fully VALIDATED but ran a different YAML → fingerprint mismatch.
+    state = dict(_VALID_STATE, yaml_fingerprint=_fp("name: a_DIFFERENT_strategy\n"))
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_for_other_strategy"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_IDENTITY_MISMATCH"
+    assert detail["reason"] == "yaml_fingerprint_mismatch"
+
+    # Lineage must NOT have been recorded.
+    row = await storage.get_strategy_by_id(strat_id)
+    import json as _json
+    fitness = _json.loads(row["fitness_json"] or "{}")
+    assert fitness.get("promoted_to_nautilus_run_id") is None
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_run_yaml_unavailable():
+    """A VALIDATED run with no recorded YAML (named-strategy run) fails closed."""
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    state = dict(_VALID_STATE, yaml_fingerprint=None)
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_no_yaml"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_IDENTITY_MISMATCH"
+    assert detail["reason"] == "run_yaml_unavailable"
 
     await conn.close()
