@@ -1433,7 +1433,76 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     visible on re-load / expand (in fitness_json.promoted_to_nautilus_run_id).
     Enforces the promotion ladder: SCREENING rows are the only ones that should
     ever call this; fresh replay is the gate to VALIDATED.
+
+    HARD GATE: before recording lineage, verifies the referenced run_id is a
+    fresh replay that genuinely validated (status=done, cache_mode=none,
+    execution_mode=nautilus_trade_fill, result_class=VALIDATED). Without this,
+    a still-running / errored / cache-based / non-canonical / non-validated run
+    could unlock production for a SCREENING strategy. FAIL CLOSED on any
+    ambiguity (run not found, engine unavailable, fields missing).
     """
+    try:
+        from backend_nautilus.api.backtest_routes import get_run_validation_state
+    except ImportError:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "NAUTILUS_ENGINE_UNAVAILABLE",
+                "message": (
+                    "Cannot verify promotion: Nautilus engine (backend_nautilus) is not "
+                    "importable. Re-run the fresh Nautilus replay and retry promotion once "
+                    "the engine is available."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+            },
+        )
+
+    state = get_run_validation_state(body.nautilus_run_id)
+    if state is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "PROMOTION_RUN_NOT_FOUND",
+                "message": (
+                    f"Run '{body.nautilus_run_id}' was not found (it may have been evicted "
+                    "or the backend restarted). Re-run the fresh Nautilus replay and retry "
+                    "promotion immediately after it completes."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+            },
+        )
+
+    failed_condition = None
+    if state["status"] != "done":
+        failed_condition = f"status={state['status']!r} (expected 'done')"
+    elif state["cache_mode"] != "none":
+        failed_condition = f"cache_mode={state['cache_mode']!r} (expected 'none' — fresh replay, not Cribado/cache)"
+    elif state["execution_mode"] != "nautilus_trade_fill":
+        failed_condition = (
+            f"execution_mode={state['execution_mode']!r} "
+            "(expected 'nautilus_trade_fill' — the canonical SimulatedExchange path)"
+        )
+    elif state["result_class"] != "VALIDATED":
+        failed_condition = f"result_class={state['result_class']!r} (expected 'VALIDATED')"
+
+    if failed_condition is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "PROMOTION_RUN_NOT_VALIDATED",
+                "message": (
+                    f"Run '{body.nautilus_run_id}' did not pass validation: {failed_condition}. "
+                    "Only a fresh Replay Nautilus run that completed and passed gates as "
+                    "VALIDATED can unlock production promotion."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+                "failed_condition": failed_condition,
+            },
+        )
+
     storage = _get_storage()
     try:
         await storage.record_strategy_promotion(strategy_id, body.nautilus_run_id)

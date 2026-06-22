@@ -1,0 +1,266 @@
+"""
+Tests for the SCREENING -> VALIDATED promotion gate (POST /strategies/{id}/promote).
+
+Covers backend/api/generator_routes.py::record_fresh_promotion — the hard gate
+that must verify a fresh Nautilus replay run genuinely validated (status=done,
+cache_mode=none, execution_mode=nautilus_trade_fill, result_class=VALIDATED)
+before recording promotion lineage into fitness_json. Without this gate, a
+still-running / errored / cache-based / non-canonical / non-validated run could
+unlock production for a SCREENING strategy result.
+"""
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import aiosqlite
+from fastapi.testclient import TestClient
+from fastapi import FastAPI
+
+from backend.api.generator_routes import router, set_generator_components
+from backend.generator.storage import GeneratorStorage
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+class _FakeDB:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+
+async def _make_storage(conn: Any) -> GeneratorStorage:
+    db = _FakeDB(conn)
+    storage = GeneratorStorage(db)  # type: ignore[arg-type]
+    await storage.initialize()
+    return storage
+
+
+async def _open_memory_db() -> aiosqlite.Connection:
+    conn = await aiosqlite.connect(":memory:")
+    await conn.execute("PRAGMA journal_mode=WAL;")
+    await conn.execute("PRAGMA foreign_keys=ON;")
+    conn.row_factory = aiosqlite.Row
+    return conn
+
+
+async def _insert_run(conn: Any, run_id: str) -> None:
+    await conn.execute(
+        """
+        INSERT INTO generator_runs (run_id, status, mode, config_json, created_at)
+        VALUES (?, 'completed', 'auto', '{}', '2026-01-01T00:00:00+00:00')
+        """,
+        (run_id,),
+    )
+    await conn.commit()
+
+
+async def _insert_strategy(conn: Any, run_id: str, name: str = "test_strat") -> int:
+    cur = await conn.execute(
+        """
+        INSERT INTO generator_strategies (
+            run_id, strategy_name, direction, yaml_content,
+            passes_filters, created_at
+        ) VALUES (?, ?, 'LONG', 'name: test\n', 1, '2026-01-01T00:00:00+00:00')
+        """,
+        (run_id, name),
+    )
+    await conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+async def _setup_storage_with_strategy() -> tuple[GeneratorStorage, Any, int]:
+    conn = await _open_memory_db()
+    storage = await _make_storage(conn)
+    await _insert_run(conn, "run_test_001")
+    strat_id = await _insert_strategy(conn, "run_test_001", "strat_test")
+    return storage, conn, strat_id
+
+
+def _make_app(storage: Any) -> FastAPI:
+    app = FastAPI()
+    app.include_router(router)
+    set_generator_components(engine=None, storage=storage, ws_manager=None)
+    return app
+
+
+_VALID_STATE = {
+    "status": "done",
+    "cache_mode": "none",
+    "execution_mode": "nautilus_trade_fill",
+    "result_class": "VALIDATED",
+}
+
+
+def _patched_accessor(return_value):
+    """Patch the accessor at the import site used inside record_fresh_promotion."""
+    return patch(
+        "backend_nautilus.api.backtest_routes.get_run_validation_state",
+        return_value=return_value,
+    )
+
+
+# ── Tests: rejection cases ───────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_status_not_done():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    state = dict(_VALID_STATE, status="running")
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_abc"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
+    assert "status" in detail["failed_condition"]
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_cache_mode_not_none():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    state = dict(_VALID_STATE, cache_mode="nautilus_native")
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_abc"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
+    assert "cache_mode" in detail["failed_condition"]
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_execution_mode_not_canonical():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    state = dict(_VALID_STATE, execution_mode="compat_fixed_slippage")
+    with _patched_accessor(state):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_abc"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
+    assert "execution_mode" in detail["failed_condition"]
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_result_class_not_validated():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    for bad_result_class in ("SCREENING", "EXPERIMENTAL", "BLOCKED", None):
+        state = dict(_VALID_STATE, result_class=bad_result_class)
+        with _patched_accessor(state):
+            resp = client.post(
+                f"/api/generator/strategies/{strat_id}/promote",
+                json={"nautilus_run_id": "run_abc"},
+            )
+
+        assert resp.status_code == 422, f"expected 422 for result_class={bad_result_class!r}"
+        detail = resp.json()["detail"]
+        assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
+        assert "result_class" in detail["failed_condition"]
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_run_id_not_found():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    with _patched_accessor(None):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_nonexistent"},
+        )
+
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert detail["error"] == "PROMOTION_RUN_NOT_FOUND"
+
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_promote_rejected_when_engine_unavailable():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    # Force the inline `from backend_nautilus.api.backtest_routes import
+    # get_run_validation_state` inside record_fresh_promotion to raise
+    # ImportError, simulating the engine not being installed/importable.
+    import sys
+
+    original = sys.modules.pop("backend_nautilus.api.backtest_routes", None)
+    try:
+        with patch.dict(sys.modules, {"backend_nautilus.api.backtest_routes": None}):
+            resp = client.post(
+                f"/api/generator/strategies/{strat_id}/promote",
+                json={"nautilus_run_id": "run_abc"},
+            )
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert detail["error"] == "NAUTILUS_ENGINE_UNAVAILABLE"
+    finally:
+        if original is not None:
+            sys.modules["backend_nautilus.api.backtest_routes"] = original
+
+    await conn.close()
+
+
+# ── Tests: allowed case ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_promote_allowed_when_all_conditions_hold():
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    app = _make_app(storage)
+    client = TestClient(app)
+
+    with _patched_accessor(dict(_VALID_STATE)):
+        resp = client.post(
+            f"/api/generator/strategies/{strat_id}/promote",
+            json={"nautilus_run_id": "run_validated_001"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "recorded"
+    assert body["promoted_to"] == "run_validated_001"
+
+    # Verify lineage was actually persisted into fitness_json.
+    row = await storage.get_strategy_by_id(strat_id)
+    import json as _json
+
+    fitness = _json.loads(row["fitness_json"] or "{}")
+    assert fitness.get("promoted_to_nautilus_run_id") == "run_validated_001"
+
+    await conn.close()

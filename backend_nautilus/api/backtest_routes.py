@@ -755,6 +755,42 @@ async def get_run_status(run_id: str, response: Response) -> dict:
     return out
 
 
+def get_run_validation_state(run_id: str) -> Optional[dict]:
+    """Return the validation-relevant state of a run, or None if not found.
+
+    Used by the promotion gate (backend/api/generator_routes.py) to verify a
+    fresh replay run genuinely validated before recording promotion lineage.
+    Reads result_class from metrics.json on disk (same as GET /result) rather
+    than caching it on the in-memory run object, since result_class is only
+    written to disk after the backtest subprocess finishes.
+
+    Returns:
+        {status, cache_mode, execution_mode, result_class} or None if the
+        run_id is unknown (e.g. evicted by _prune_runs or after a restart —
+        the in-memory _RUNS store does not survive process restarts).
+    """
+    run = _RUNS.get(run_id)
+    if run is None:
+        return None
+
+    result_class = None
+    if run.status == "done":
+        try:
+            result = _load_result(run)
+            metrics = result.get("metrics") or {}
+            result_class = metrics.get("result_class")
+        except Exception:
+            # Result files missing/corrupt — treat as unverifiable, not VALIDATED.
+            result_class = None
+
+    return {
+        "status": run.status,
+        "cache_mode": run.cache_mode,
+        "execution_mode": run.execution_mode,
+        "result_class": result_class,
+    }
+
+
 @router.get("/runs/{run_id}/result")
 async def get_run_result(run_id: str, response: Response) -> dict:
     """Return full result (trades, metrics, equity_curve, report_text).
