@@ -313,10 +313,21 @@ def _parse_progress_from_log(log_path: Path, total_days: int) -> tuple[float, st
         # Base progress from completed day summaries (ground truth)
         base_pct = (completed / total_days) * 100.0 if completed > 0 else 0.0
 
-        # Running bonus: small fraction while processing current day
         if current_day > completed:
+            # Intra-day interpolation: estimate how far into the current day we are
+            # from the ts of the last native-entry log line (entries span the whole
+            # UTC day). Without this the bar appears frozen at base_pct for the whole
+            # duration of a tick-dense day. The fraction is capped at <1 day so it
+            # can never overtake the next completed-day ground truth.
             one_day_slice = 100.0 / total_days
-            running_bonus = min(5.0, one_day_slice * 0.15)
+            intraday_frac = 0.15  # fallback when no ts available
+            entry_ts = re.findall(r"native entry submitted.*?ts=(\d{13})", content)
+            if entry_ts:
+                last_ts_ms = int(entry_ts[-1])
+                # ms since UTC midnight of the day / ms-in-a-day → [0, 1)
+                day_start_ms = (last_ts_ms // 86_400_000) * 86_400_000
+                intraday_frac = max(0.0, min(0.95, (last_ts_ms - day_start_ms) / 86_400_000))
+            running_bonus = one_day_slice * intraday_frac
             progress = min(99.0, base_pct + running_bonus)
             status = f"Processing day {current_day} of {total_days} ({current_date})"
         else:

@@ -1005,8 +1005,11 @@ export default function NautilusPanel() {
                   </span>
                 )}
                 {validationStatus && (
-                  <span style={S.tag(validationStatus === 'VALIDATED' ? 'ok' : 'warn')}>
-                    {validationStatus}
+                  <span
+                    style={S.tag(validationStatus === 'VALIDATED' ? 'info' : 'warn')}
+                    title="Actor plan completeness (full/dependency plan, no approximated indicators). This is about the indicator PLAN, NOT the result's trust level — see the result_class badge for that."
+                  >
+                    {`PLAN: ${validationStatus === 'VALIDATED' ? 'COMPLETE' : validationStatus}`}
                   </span>
                 )}
                 {cacheBadge && <span style={S.tag('info')} title={cacheTooltip}>{cacheBadge}</span>}
