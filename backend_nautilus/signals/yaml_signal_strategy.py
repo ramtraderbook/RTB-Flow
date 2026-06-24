@@ -308,6 +308,57 @@ class YAMLSignalStrategy(Strategy):
             len(self._sim.trade_history) if self._sim is not None else len(self.native_trade_history),
         )
 
+    def reconcile_flat_restart(self, persisted_capital: Optional[float] = None) -> None:
+        """Apply the A+C invariant for a flat-restart reconciliation outcome.
+
+        Called by the startup reconciliation step (position-reconciliation spec)
+        for the flat-restart and anomaly policies. Forces the strategy state to
+        match a flat exchange: ``_current_position``, ``_pending_native_exit``,
+        ``_pending_native_exit_reason``, and ``_native_open_trade`` are all reset
+        to None/closed, regardless of what was persisted on disk.
+
+        If a ``_native_open_trade`` row was carried (should not normally happen
+        before the first evaluation, but defensive), it is closed with
+        ``status="ABANDONED_ON_RESTART"`` so the promotion ledger reader excludes
+        it from PnL/WR stats. ``persisted_capital`` (realized equity only) is
+        applied to ``_native_current_equity`` if provided — no unrealized PnL
+        from the abandoned position is credited.
+
+        No wall-clock dependency: this is a one-shot state-assignment driven by
+        the reconciliation policy decision made by the caller, not a timed check.
+        """
+        if self._native_open_trade is not None:
+            self._native_open_trade["status"] = "ABANDONED_ON_RESTART"
+            self._native_open_trade["exit_reason"] = "reconciliation_flat_restart"
+            self._native_ledger.record_trade(dict(self._native_open_trade))
+            self._native_open_trade = None
+        self._current_position = None
+        self._pending_native_exit = None
+        self._pending_native_exit_reason = None
+        if persisted_capital is not None:
+            self._native_current_equity = float(persisted_capital)
+
+    def reconcile_resume(self, position_data: dict) -> None:
+        """Apply the A+C invariant for a resume reconciliation outcome.
+
+        Sets ``_current_position`` from the persisted position payload while
+        leaving ``_pending_native_exit`` as None — per the position-reconciliation
+        spec, no exit can be in-flight at startup (any prior in-flight exit was
+        settled externally during the downtime, since the Sandbox exchange
+        itself never persists state across process restarts).
+        """
+        self._current_position = OpenPosition(
+            strategy_name=str(position_data.get("strategy_name", "")),
+            direction=str(position_data.get("side", position_data.get("direction", "LONG"))),
+            entry_price=float(position_data.get("entry_price", 0.0)),
+            entry_time_ms=float(position_data.get("entry_time_ms", 0.0)),
+            initial_sl=float(position_data.get("initial_sl", 0.0)),
+            current_sl=float(position_data.get("current_sl", position_data.get("initial_sl", 0.0))),
+            tp1_price=float(position_data.get("tp1_price", 0.0)),
+        )
+        self._pending_native_exit = None
+        self._pending_native_exit_reason = None
+
     def native_trades_for_metrics(self) -> List[dict]:
         """Return JSON-safe native trades in report/metrics-friendly shape.
 
@@ -477,8 +528,15 @@ class YAMLSignalStrategy(Strategy):
         Price is read from the registry (ohlcv_close → ohlcv_4h_close fallback),
         NOT from tick.price (master engine.py:774-780).
         """
-        # FR-POS-1: position gate — no new signals while position is open
-        if self._current_position is not None:
+        # FR-POS-1: position gate — no new signals while position is open OR a
+        # native exit is in-flight (the asynchronous fill has not yet been
+        # confirmed by on_position_closed). Single code path for backtest and
+        # live — no if backtest_mode: branch, no wall-clock dependency.
+        if self._current_position is not None or self._pending_native_exit is not None:
+            if self._current_position is None and self._pending_native_exit is not None:
+                logger.debug(
+                    "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
+                )
             return
 
         # Price from registry (FR — PRICE SOURCE rule)
@@ -496,7 +554,8 @@ class YAMLSignalStrategy(Strategy):
         # CAPA 2: per-strategy triggers
         for name, strategy in self._strategies.items():
             # FR-POS-2: in-loop break if position opened by a previous strategy
-            if self._current_position is not None:
+            # OR a native exit submitted by a previous strategy is in-flight.
+            if self._current_position is not None or self._pending_native_exit is not None:
                 break
             if not strategy.enabled:
                 continue

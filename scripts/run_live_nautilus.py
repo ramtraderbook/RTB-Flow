@@ -223,6 +223,129 @@ def _load_state(state_file: str, default_capital: float) -> dict:
     return {"capital": default_capital, "position": None, "strategy": ""}
 
 
+def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capital: float) -> dict:
+    """Read crash-recovery state, preferring the 500ms snapshot over the stale-flat file.
+
+    `live_paper_state.json` (state_file) is written only at graceful shutdown
+    (`_save_state`, in the `finally` block) — on a crash it carries no open
+    position. `live_state_snapshot.json` (snapshot_file) is written every 500ms
+    by `_PublisherThread` and DOES carry `position` continuously, making it the
+    REQUIRED source for crash-recovery reconciliation (position-reconciliation
+    spec — "Reconciliation Runs Before Signal Evaluation on Every Startup").
+
+    Preference order: snapshot_file if present and readable (most recent state,
+    survives a crash) → state_file (graceful-shutdown fallback) → defaults.
+    """
+    log = logging.getLogger(__name__)
+    if os.path.exists(snapshot_file):
+        try:
+            with open(snapshot_file, encoding="utf-8") as f:
+                snap = json.load(f)
+            capital = float(snap.get("capital", default_capital))
+            position = snap.get("position", None)
+            log.info(
+                "Loaded crash-recovery state from snapshot: capital=%.2f position=%s",
+                capital, position,
+            )
+            return {"capital": capital, "position": position, "strategy": snap.get("strategy", "")}
+        except Exception as exc:
+            log.warning(
+                "Could not load crash-recovery state from %s: %s — falling back to %s",
+                snapshot_file, exc, state_file,
+            )
+    return _load_state(state_file, default_capital)
+
+
+def _reconcile_paper_state(
+    strategy: Any,
+    persisted_state: dict,
+    portfolio_position: Optional[dict] = None,
+) -> dict:
+    """Reconcile persisted paper state against the Nautilus portfolio state.
+
+    Implements position-reconciliation spec § "Explicit Policy for Each
+    Reconciliation Outcome — No Silent Divergence" (4 cases) and § "Reconciliation
+    Leaves Re-Entry Gate State Consistent (A+C Invariant)".
+
+    `portfolio_position` is the live portfolio's position view at this point in
+    startup. In production this parameter is always `None` (flat) for the
+    Sandbox `SimulatedExchange`: it always boots FLAT (fresh exchange,
+    `starting_balances`, no position persistence across process restarts —
+    ADR-C). The parameter exists (rather than hardcoding flat) so the four
+    reconciliation cases are independently testable and so a future non-Sandbox
+    exec client (testnet/real) can supply a real portfolio read without
+    changing this function's contract.
+
+    `resume_tracking` is intentionally NOT offered as a configurable policy for
+    the Sandbox path: a resumed position would be a phantom with no backing
+    Nautilus `Position` object, so reduce-only exit orders would have nothing
+    to reduce and capital/PnL accounting would silently diverge from the
+    exchange — exactly the failure mode this reconciliation step exists to
+    prevent. The "resume" branch below only fires when `portfolio_position` is
+    explicitly supplied and matches — which cannot happen against a real
+    Sandbox boot, but is exercised by tests to prove the branch logic is sound
+    for a future non-Sandbox exec client.
+
+    Returns a dict describing the reconciliation outcome for the next snapshot
+    write (`reconciliation` field).
+    """
+    log = logging.getLogger(__name__)
+    persisted_position = persisted_state.get("position")
+    persisted_capital = persisted_state.get("capital")
+    portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+
+    if persisted_position is None and portfolio_position is None:
+        # Case 1: no persisted state / flat, portfolio flat — fresh start, no-op.
+        log.info("reconciliation: fresh start — no prior state")
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        outcome_name = "fresh_start"
+    elif persisted_position is not None and portfolio_position is not None:
+        # Case 2: persisted matches portfolio — resume tracking.
+        log.info("reconciliation: resume open position — persisted matches portfolio")
+        strategy.reconcile_resume(portfolio_position)
+        outcome_name = "resume"
+    elif persisted_position is not None and portfolio_position is None:
+        # Case 3: persisted open, portfolio flat — flat-restart (the only safe
+        # policy against a Sandbox that cannot back a phantom position).
+        log.warning(
+            "reconciliation: MISMATCH — persisted=%s, portfolio=FLAT — "
+            "applying policy: flat_restart",
+            persisted_position,
+        )
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        outcome_name = "flat_restart"
+    else:
+        # Case 4: no persisted state, portfolio shows open — anomaly. Safe
+        # policy applied (flat-restart); never silently adopt the unexpected
+        # portfolio position as authoritative.
+        log.warning(
+            "reconciliation: ANOMALY — no persisted state, portfolio shows open — "
+            "applying policy: flat_restart"
+        )
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        outcome_name = "flat_restart"
+
+    outcome = {
+        "outcome": outcome_name,
+        "persisted_position": persisted_position,
+        "portfolio": portfolio_state,
+    }
+
+    # A+C invariant: for flat outcomes the strategy MUST be flat; for resume,
+    # _current_position is set but _pending_native_exit must still be None.
+    assert strategy._pending_native_exit is None
+    assert strategy._pending_native_exit_reason is None
+    if outcome_name != "resume":
+        assert strategy._current_position is None
+        assert strategy._native_open_trade is None
+
+    log.info(
+        "reconciliation decision: outcome=%s persisted=%s portfolio=%s",
+        outcome["outcome"], outcome["persisted_position"], outcome["portfolio"],
+    )
+    return outcome
+
+
 def _save_state(state_file: str, strategy: str, capital: float, position: Any) -> None:
     """Persist paper state to disk (best-effort)."""
     state = {
@@ -282,6 +405,7 @@ class _PublisherThread(threading.Thread):
         args: argparse.Namespace,
         start_ts: float,
         initial_capital: float,
+        reconciliation: Optional[dict] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         self._strategy = strategy
@@ -294,6 +418,9 @@ class _PublisherThread(threading.Thread):
         self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
         self._ohlc_5m_buffer: list[dict] = []   # ring buffer of 5m OHLC bars
         self._last_ohlc_close: Optional[float] = None  # track close changes for bar detection
+        # Reconciliation outcome (position-reconciliation spec § "Snapshot field").
+        # Surfaced once in every snapshot write following startup reconciliation.
+        self._reconciliation: Optional[dict] = reconciliation
 
     @staticmethod
     def _rolling_metrics(trade_history: list) -> dict:
@@ -593,6 +720,7 @@ class _PublisherThread(threading.Thread):
             "heartbeat_ts": now_ms,
             "uptime_s": uptime_s,
             "pid": os.getpid(),  # for orphan detection after backend restart
+            "reconciliation": self._reconciliation,
         }
 
     def run(self) -> None:
@@ -884,7 +1012,14 @@ def main() -> None:
         )
 
     # ── Paper state ────────────────────────────────────────────────────────────
-    paper_state = _load_state(args.state_file, args.capital)
+    # Crash-recovery state source: the 500ms live_state_snapshot.json carries
+    # `position` continuously and is the REQUIRED source for reconciliation
+    # (position-reconciliation spec). live_paper_state.json (state_file) is the
+    # graceful-shutdown fallback only — it is stale-flat after a crash.
+    _snapshot_file_for_recovery = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
+    paper_state = _read_crash_recovery_state(
+        args.state_file, _snapshot_file_for_recovery, args.capital
+    )
     initial_capital = paper_state["capital"]
 
     log.info(
@@ -1234,6 +1369,18 @@ def main() -> None:
         node.trader.add_actor(actor)
     node.trader.add_strategy(strategy_inst)
 
+    # ── Position reconciliation (position-reconciliation spec, A+C invariant) ─
+    # MUST run before any signal evaluation. node.run() (below) blocks on the
+    # main thread and only THEN dispatches strategy events (on_start → bars →
+    # _evaluate), so calling this here — after add_strategy, before node.run() —
+    # satisfies "reconciliation completes before _evaluate is scheduled or
+    # invoked for the first bar". portfolio_position=None: the Sandbox
+    # SimulatedExchange always boots flat (ADR-C) — no live portfolio query is
+    # possible before the kernel starts processing events.
+    reconciliation_result = _reconcile_paper_state(
+        strategy_inst, paper_state, portfolio_position=None
+    )
+
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
     # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/
     # for post-session replay-parity verification. NEVER writes to data/btcusdt/aggTrades/.
@@ -1265,7 +1412,10 @@ def main() -> None:
 
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
     _start_ts = time.time()
-    publisher = _PublisherThread(strategy_inst, registry, args, _start_ts, initial_capital)
+    publisher = _PublisherThread(
+        strategy_inst, registry, args, _start_ts, initial_capital,
+        reconciliation=reconciliation_result,
+    )
     publisher.start()
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
