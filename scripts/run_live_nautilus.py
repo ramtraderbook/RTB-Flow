@@ -55,8 +55,9 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
 
-# Stop-file path: written by POST /api/nautilus/live/stop; polled by _StopFileWatcherThread.
-_STOP_FILE = os.path.join(PROJECT_ROOT, "logs", "live_paper_stop.request")
+# Stop-file paths are resolved per-session in _resolve_session_paths().
+# When --session-id is absent, the legacy singleton path (logs/live_paper_stop.request)
+# is returned so FastAPI /live/stop keeps working unchanged (backward-compat, PSA-0 option a).
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
@@ -178,6 +179,20 @@ NOTE: Must be run with .venv-nautilus Python:
             "compat_fixed_slippage is legacy/compat-only bridge retained for backtest regression baselines."
         ),
     )
+    parser.add_argument(
+        "--session-id",
+        default=None,
+        dest="session_id",
+        help=(
+            "Unique session identifier for per-session file isolation. "
+            "When given, node state/snapshot/stop files are stored under "
+            "logs/sessions/<session-id>/ instead of the legacy singleton paths. "
+            "Use this when running more than one strategy node concurrently to avoid "
+            "file collisions. When absent, the legacy singleton paths are used "
+            "(backward-compatible: FastAPI /live/stop and /live/state keep working). "
+            "The generic trading supervisor (PR2b) always passes --session-id."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -197,6 +212,45 @@ def _find_strategy_file(strategies_dir: str, name: str) -> str:
     print(f"Error: strategy '{name}' not found in {strategies_dir}")
     print(f"Available: {available}")
     sys.exit(1)
+
+
+# ── Per-session path resolution ────────────────────────────────────────────────
+
+def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str]:
+    """Resolve per-session IO file paths from CLI args.
+
+    Backward-compat policy (option a):
+    - When --session-id is NOT given: return the legacy singleton paths so existing
+      FastAPI readers (live_routes.py), the POST /live/stop stop-file mechanism, and
+      single-node setups continue to work without changes.
+    - When --session-id IS given: return per-session paths under
+      logs/sessions/<session-id>/ so N nodes for different strategies can run
+      concurrently without colliding on the same files.
+
+    Returns:
+        (state_file, snapshot_file, snapshot_file_tmp, stop_file)
+    """
+    if args.session_id is None:
+        # Legacy singleton paths — backward compat for single-session FastAPI use.
+        state_file = os.path.join(PROJECT_ROOT, "logs", "live_paper_state.json")
+        snapshot_file = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
+        snapshot_file_tmp = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json.tmp")
+        stop_file = os.path.join(PROJECT_ROOT, "logs", "live_paper_stop.request")
+    else:
+        # Per-session directory — isolates concurrent nodes.
+        session_dir = os.path.join(PROJECT_ROOT, "logs", "sessions", args.session_id)
+        state_file = os.path.join(session_dir, "state.json")
+        snapshot_file = os.path.join(session_dir, "snapshot.json")
+        snapshot_file_tmp = os.path.join(session_dir, "snapshot.json.tmp")
+        stop_file = os.path.join(session_dir, "stop.request")
+
+    # Override state_file with explicit --state-file arg if the user passed one.
+    # (--state-file still works for manual overrides regardless of --session-id.)
+    _default_state = os.path.join(PROJECT_ROOT, "logs", "live_paper_state.json")
+    if hasattr(args, "state_file") and args.state_file != _default_state:
+        state_file = args.state_file
+
+    return state_file, snapshot_file, snapshot_file_tmp, stop_file
 
 
 # ── State persistence ──────────────────────────────────────────────────────────
@@ -388,8 +442,9 @@ class _PublisherThread(threading.Thread):
     (TradeSimulator has no persistent equity curve) and an OHLC ring buffer (5m bars).
     """
 
-    _SNAPSHOT_FILE_TMP = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json.tmp")
-    _SNAPSHOT_FILE = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
+    # Snapshot file paths are now per-session instance attributes (set in __init__).
+    # The class-level constants below are REMOVED — they were hardcoded singletons that
+    # prevented running more than one strategy node concurrently (PSA-0).
     _MAX_EQUITY_POINTS = 500
     _MAX_TRADE_HISTORY = 2000   # safety cap — all trades up to this limit
     _MAX_SIGNAL_LOG = 200       # last N signals with full evaluation
@@ -418,6 +473,8 @@ class _PublisherThread(threading.Thread):
         args: argparse.Namespace,
         start_ts: float,
         initial_capital: float,
+        snapshot_file: str,
+        snapshot_file_tmp: str,
         reconciliation: Optional[dict] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
@@ -426,6 +483,10 @@ class _PublisherThread(threading.Thread):
         self._args = args
         self._start_ts = start_ts
         self._initial_capital = initial_capital
+        # Per-session snapshot paths (PSA-0): no longer class constants.
+        # Each node instance resolves its own paths via _resolve_session_paths().
+        self._SNAPSHOT_FILE = snapshot_file
+        self._SNAPSHOT_FILE_TMP = snapshot_file_tmp
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.publisher")
         self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
@@ -733,6 +794,7 @@ class _PublisherThread(threading.Thread):
             "heartbeat_ts": now_ms,
             "uptime_s": uptime_s,
             "pid": os.getpid(),  # for orphan detection after backend restart
+            "session_id": getattr(self._args, "session_id", None),
             "reconciliation": self._reconciliation,
         }
 
@@ -1024,14 +1086,22 @@ def main() -> None:
             "TESTNET_" if args.testnet else "",
         )
 
+    # ── Per-session IO path resolution (PSA-0) ─────────────────────────────────
+    # Resolves per-session or legacy singleton file paths based on --session-id.
+    # All subsequent IO threads and helpers use these resolved values — not hardcoded paths.
+    _state_file, _snapshot_file, _snapshot_file_tmp, _stop_file = _resolve_session_paths(args)
+    log.info(
+        "Session paths — state=%s snapshot=%s stop=%s session_id=%s",
+        _state_file, _snapshot_file, _stop_file, args.session_id or "(singleton/legacy)",
+    )
+
     # ── Paper state ────────────────────────────────────────────────────────────
-    # Crash-recovery state source: the 500ms live_state_snapshot.json carries
-    # `position` continuously and is the REQUIRED source for reconciliation
-    # (position-reconciliation spec). live_paper_state.json (state_file) is the
-    # graceful-shutdown fallback only — it is stale-flat after a crash.
-    _snapshot_file_for_recovery = os.path.join(PROJECT_ROOT, "logs", "live_state_snapshot.json")
+    # Crash-recovery state source: snapshot_file carries `position` continuously
+    # (written every 500ms by _PublisherThread, atomic os.replace) and is the
+    # REQUIRED source for reconciliation (position-reconciliation spec).
+    # state_file (graceful-shutdown fallback) is stale-flat after a crash.
     paper_state = _read_crash_recovery_state(
-        args.state_file, _snapshot_file_for_recovery, args.capital
+        _state_file, _snapshot_file, args.capital
     )
     initial_capital = paper_state["capital"]
 
@@ -1427,6 +1497,8 @@ def main() -> None:
     _start_ts = time.time()
     publisher = _PublisherThread(
         strategy_inst, registry, args, _start_ts, initial_capital,
+        snapshot_file=_snapshot_file,
+        snapshot_file_tmp=_snapshot_file_tmp,
         reconciliation=reconciliation_result,
     )
     publisher.start()
@@ -1445,10 +1517,10 @@ def main() -> None:
     # Only a file written AFTER this process starts is a valid stop signal.
     # Stale files from a previous session (e.g., crash without cleanup) are deleted
     # here so the new session does not shut down immediately.
-    if os.path.exists(_STOP_FILE):
+    if os.path.exists(_stop_file):
         try:
-            os.remove(_STOP_FILE)
-            log.info("Deleted pre-existing stop-file at boot: %s", _STOP_FILE)
+            os.remove(_stop_file)
+            log.info("Deleted pre-existing stop-file at boot: %s", _stop_file)
         except Exception as _exc:
             log.warning("Could not delete pre-existing stop-file at boot: %s", _exc)
 
@@ -1456,7 +1528,7 @@ def main() -> None:
     # Started BEFORE node.run() so it can detect a stop-file written by
     # POST /api/nautilus/live/stop during or after session initialization.
     # node.stop() is called by the watcher on detection — it unblocks node.run().
-    stop_watcher = _StopFileWatcherThread(node, _STOP_FILE, _shutdown_requested)
+    stop_watcher = _StopFileWatcherThread(node, _stop_file, _shutdown_requested)
     stop_watcher.start()
 
     # ── Run ────────────────────────────────────────────────────────────────────
@@ -1479,8 +1551,8 @@ def main() -> None:
         stop_watcher.stop()
         # Remove stop-file if still present (graceful exit — task 3.4 / spec lifecycle).
         try:
-            if os.path.exists(_STOP_FILE):
-                os.remove(_STOP_FILE)
+            if os.path.exists(_stop_file):
+                os.remove(_stop_file)
                 log.info("Stop-file removed on graceful exit.")
         except Exception as _exc:
             log.warning("Could not remove stop-file on exit: %s", _exc)
@@ -1537,7 +1609,7 @@ def main() -> None:
             final_capital = initial_capital
             position_data = None
 
-        _save_state(args.state_file, args.strategy, final_capital, position_data)
+        _save_state(_state_file, args.strategy, final_capital, position_data)
 
         # Flush LiveTradeRecorder before dispose — ensures in-memory buffer is written
         # to parquet even on SIGINT paths where on_stop() may not have been called yet.
