@@ -1008,8 +1008,13 @@ class YAMLSignalStrategy(Strategy):
             )
             self._record_native_equity_snapshot(position)
             self._native_open_trade = None
-            self._pending_native_exit_reason = None
-            self._pending_native_exit = None
+
+        # The re-entry gate flag is about flat-confirmation, independent of
+        # whether a ledger row exists to close. ALWAYS clear it here so the
+        # gate cannot wedge permanently in paths (e.g. resume -> exit) where
+        # _current_position is set without a corresponding _native_open_trade.
+        self._pending_native_exit_reason = None
+        self._pending_native_exit = None
 
     def _native_exit_time(self, position: dict) -> Any:
         candidates = [

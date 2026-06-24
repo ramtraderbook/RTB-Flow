@@ -333,11 +333,24 @@ def _reconcile_paper_state(
 
     # A+C invariant: for flat outcomes the strategy MUST be flat; for resume,
     # _current_position is set but _pending_native_exit must still be None.
-    assert strategy._pending_native_exit is None
-    assert strategy._pending_native_exit_reason is None
+    # NOTE: this is enforced with an explicit RuntimeError (not `assert`) because
+    # this is a fidelity-critical unattended node that may run under `python -O`,
+    # which silently strips bare asserts — defense-in-depth must not vanish.
+    violations: list[str] = []
+    if strategy._pending_native_exit is not None:
+        violations.append("_pending_native_exit is not None")
+    if strategy._pending_native_exit_reason is not None:
+        violations.append("_pending_native_exit_reason is not None")
     if outcome_name != "resume":
-        assert strategy._current_position is None
-        assert strategy._native_open_trade is None
+        if strategy._current_position is not None:
+            violations.append("_current_position is not None")
+        if strategy._native_open_trade is not None:
+            violations.append("_native_open_trade is not None")
+    if violations:
+        raise RuntimeError(
+            f"A+C reconciliation invariant violated for outcome={outcome_name!r}: "
+            f"{'; '.join(violations)}"
+        )
 
     log.info(
         "reconciliation decision: outcome=%s persisted=%s portfolio=%s",

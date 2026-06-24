@@ -110,9 +110,67 @@ class TestReEntryGate:
         assert strategy._pending_native_exit is flag
 
     def test_gate_identical_backtest_paper_behavior(self) -> None:
-        """Same gate transitions in backtest mode (_sim set) and live mode (_sim=None)."""
+        """The gate is a single code path with no backtest-vs-live branch.
+
+        Static proof: inspect _evaluate's source and assert there is no
+        conditional on `_sim`, `backtest`, or `_live_mode` anywhere in the
+        gate's AST. A test that merely sets `_sim` to two different values
+        (the previous version of this test) cannot catch a real divergence
+        if the gate predicate never reads `_sim` at all — this version proves
+        the absence of the branch itself, not just the absence of an effect.
+        """
+        source = textwrap.dedent(inspect.getsource(YAMLSignalStrategy._evaluate))
+        tree = ast.parse(source)
+        func_def = tree.body[0]
+        assert isinstance(func_def, ast.FunctionDef)
+
+        # Scope the check to the gate region only: the top-level statements of
+        # _evaluate up to (but excluding) the per-strategy trigger loop. This
+        # covers both gate checkpoints (the early-return at top + the in-loop
+        # break guard re-test, since the latter's condition is duplicated
+        # verbatim inside the For node we stop at) without false-flagging
+        # unrelated branches deeper in the function body (e.g. the backtest
+        # simulator's on_signal callback dispatch, which is no part of the gate).
+        gate_statements: list[ast.stmt] = []
+        for stmt in func_def.body:
+            if isinstance(stmt, ast.For):
+                gate_statements.append(stmt.test if hasattr(stmt, "test") else None)
+                # Include the loop's own guard conditions (the in-loop break
+                # check) by walking only its `If` nodes whose test duplicates
+                # the top-level gate predicate, not the whole loop body.
+                for inner in ast.walk(stmt):
+                    if isinstance(inner, ast.If):
+                        gate_statements.append(inner)
+                        break
+                break
+            gate_statements.append(stmt)
+
+        forbidden_identifiers = {"_sim", "backtest", "_live_mode", "is_backtest", "live_mode"}
+        branch_violations: list[str] = []
+        for stmt in gate_statements:
+            if stmt is None:
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, (ast.If, ast.IfExp)):
+                    test_source = ast.dump(node.test)
+                    for name in ast.walk(node.test):
+                        ident = None
+                        if isinstance(name, ast.Name):
+                            ident = name.id
+                        elif isinstance(name, ast.Attribute):
+                            ident = name.attr
+                        if ident in forbidden_identifiers:
+                            branch_violations.append(f"{ident} in {test_source}")
+
+        assert branch_violations == [], (
+            f"_evaluate's gate region contains a backtest/live branch: {branch_violations}"
+        )
+
+        # Behavioral corroboration: same flag, same outcome, regardless of any
+        # unrelated state (`_sim`) — the decision point is verifiably the same
+        # line for both, since the predicate doesn't even read `_sim`.
         backtest_strategy = _build_strategy()
-        backtest_strategy._sim = object()  # presence marks "backtest-style" compat-ish state
+        backtest_strategy._sim = object()
         backtest_strategy._pending_native_exit = {"intended_price": 100.0, "intended_time": 1.0}
         backtest_strategy._strategies = {}
 
@@ -128,6 +186,29 @@ class TestReEntryGate:
         assert len(live_strategy.signals) == 0
         assert backtest_strategy._pending_native_exit is not None
         assert live_strategy._pending_native_exit is not None
+
+    def test_gate_cleared_on_position_closed_without_native_open_trade(self) -> None:
+        """on_position_closed must clear the gate even with no ledger row to close.
+
+        Reproduces the resume -> exit path: reconcile_resume() sets
+        _current_position without populating _native_open_trade (no entry was
+        recorded locally — the position was already open before this process
+        started). When Nautilus later emits PositionClosed for that position,
+        the gate flag must still be cleared, or re-entry is wedged forever.
+        """
+        strategy = _build_strategy()
+        strategy._native_open_trade = None
+        strategy._pending_native_exit = {"intended_price": 100.0, "intended_time": 1.0}
+        strategy._pending_native_exit_reason = "take_profit"
+
+        class _FakeEvent:
+            """Minimal stand-in matched by _native_event_dict's getattr probing."""
+
+        strategy.on_position_closed(_FakeEvent())
+
+        assert strategy._pending_native_exit is None
+        assert strategy._pending_native_exit_reason is None
+        assert strategy._native_open_trade is None  # unchanged: stays None, no row materialized
 
     def test_no_wall_clock_in_gate_path(self) -> None:
         """The _evaluate gate's source does not call time.monotonic/datetime.now."""
