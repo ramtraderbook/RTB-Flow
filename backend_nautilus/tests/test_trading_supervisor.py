@@ -1,0 +1,796 @@
+"""Tests for scripts/trading_supervisor.py — PR2b.
+
+Change: nautilus-paper-unattended
+
+MUST run under .venv-nautilus:
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
+        -m pytest backend_nautilus/tests/test_trading_supervisor.py -v
+
+Collection isolation: pytest.ini sets testpaths = backend/tests, so this
+file (under backend_nautilus/tests/) is NOT collected by a bare ``pytest``
+run — no conftest exclusion needed.
+
+Design notes
+------------
+- All tests use injected ``spawn_fn`` and ``read_snapshot_fn`` — no real
+  ``subprocess.Popen`` calls, no file I/O for heartbeats in most tests.
+- Time is passed explicitly as a float to ``tick(now)`` and ``start(now)``
+  — no wall-clock sleeps.
+- The ``gaveup.json`` halt tests use ``tmp_path`` to isolate disk writes.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+from typing import Any, Optional
+from unittest.mock import MagicMock
+
+import pytest
+
+import scripts.trading_supervisor as ts
+from scripts.trading_supervisor import (
+    BACKOFF_SEQUENCE,
+    CEILING_WINDOW_S,
+    DEFAULT_VENV_PYTHON,
+    HEARTBEAT_STALE_S,
+    MAX_RESTARTS,
+    STABLE_RESET_S,
+    STARTUP_GRACE_S,
+    NodeSpec,
+    NodeState,
+    NodeSupervisor,
+    TradingSupervisor,
+    _parse_node_arg,
+    _load_config,
+)
+
+PROJECT_ROOT = ts.PROJECT_ROOT
+
+
+# ── Shared helpers ────────────────────────────────────────────────────────────
+
+def _make_spec(
+    name: str = "test_node",
+    strategy: str = "test_strategy",
+    session_id: str = "test_session",
+    venv_python: str = "/fake/venv/python",
+    extra_args: Optional[list[str]] = None,
+) -> NodeSpec:
+    return NodeSpec(
+        name=name,
+        strategy=strategy,
+        session_id=session_id,
+        venv_python=venv_python,
+        extra_args=extra_args or [],
+    )
+
+
+def _make_proc(*, poll_return: Optional[int] = None) -> MagicMock:
+    """Mock process.  poll_return=None → alive; integer → exited with that code."""
+    proc = MagicMock()
+    proc.poll.return_value = poll_return
+    proc.kill = MagicMock()
+    return proc
+
+
+def _make_node(
+    spec: Optional[NodeSpec] = None,
+    *,
+    proc: Optional[MagicMock] = None,
+    heartbeat_ts: Optional[float] = "missing",  # "missing" = return None from snapshot
+    spawn_fn: Optional[Any] = None,
+    read_snapshot_fn: Optional[Any] = None,
+    project_root: str = PROJECT_ROOT,
+) -> tuple[NodeSupervisor, MagicMock]:
+    """Build a NodeSupervisor with mock spawn + snapshot.  Returns (node, proc)."""
+    _spec = spec or _make_spec()
+    _proc = proc if proc is not None else _make_proc()
+
+    _spawn_fn = spawn_fn if spawn_fn is not None else (lambda cmd: _proc)
+
+    if read_snapshot_fn is not None:
+        _read_snap_fn = read_snapshot_fn
+    elif heartbeat_ts == "missing":
+        _read_snap_fn = lambda path: None
+    else:
+        _read_snap_fn = lambda path: {"heartbeat_ts": heartbeat_ts}
+
+    node = NodeSupervisor(
+        _spec,
+        project_root,
+        spawn_fn=_spawn_fn,
+        read_snapshot_fn=_read_snap_fn,
+    )
+    return node, _proc
+
+
+# ── 1. No nautilus_trader import ──────────────────────────────────────────────
+
+
+class TestNoNautilusImport:
+    """trading_supervisor must be importable without nautilus_trader."""
+
+    def test_no_nautilus_trader_in_source(self) -> None:
+        """The module source must not import from nautilus_trader."""
+        import inspect
+
+        source = inspect.getsource(ts)
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("nautilus_trader"), (
+                        f"Found forbidden import: {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and node.module.startswith("nautilus_trader"):
+                    pytest.fail(
+                        f"Found forbidden from-import: from {node.module} import ..."
+                    )
+
+    def test_module_importable_without_nautilus_venv(self) -> None:
+        """The module's top-level namespace must have no nautilus_trader attributes."""
+        attrs = dir(ts)
+        for attr in attrs:
+            assert not attr.startswith("nautilus"), (
+                f"Unexpected nautilus attribute at module top-level: {attr}"
+            )
+
+
+# ── 2. Command construction ───────────────────────────────────────────────────
+
+
+class TestCommandConstruction:
+    def test_venv_python_in_cmd(self) -> None:
+        """The venv python from NodeSpec is the first element of the command."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(venv_python="/my/venv/python")
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        assert len(spawned_cmds) == 1
+        assert spawned_cmds[0][0] == "/my/venv/python"
+
+    def test_session_id_passed_to_node(self) -> None:
+        """``--session-id <id>`` appears in the command."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(session_id="my_session_42")
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "--session-id" in joined
+        assert "my_session_42" in joined
+
+    def test_compat_slippage_never_in_cmd(self) -> None:
+        """compat_fixed_slippage must NEVER appear in the spawned command."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec()
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "compat_fixed_slippage" not in joined
+
+    def test_compat_slippage_stripped_from_extra_args(self) -> None:
+        """If extra_args contains --execution-mode compat_fixed_slippage, it is removed."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(
+            extra_args=["--execution-mode", "compat_fixed_slippage"]
+        )
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "compat_fixed_slippage" not in joined
+
+    def test_strategy_name_in_cmd(self) -> None:
+        """``--strategy <name>`` appears in the command."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(strategy="momentum_long")
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "--strategy" in joined
+        assert "momentum_long" in joined
+
+    def test_extra_args_forwarded(self) -> None:
+        """Safe extra_args (not compat) are forwarded to the child command."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(extra_args=["--capital", "500", "--leverage", "10"])
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "--capital" in joined
+        assert "500" in joined
+
+
+# ── 3. Hard crash → restart after backoff[0] ─────────────────────────────────
+
+
+class TestHardCrash:
+    def test_hard_crash_detected(self) -> None:
+        """child.poll() not None + no stop-file → state becomes RESTARTING."""
+        proc = _make_proc(poll_return=1)
+        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node.start(now=0.0)
+
+        node.tick(now=35.0)  # after grace period (30s), poll returns non-None
+        assert node.state == NodeState.RESTARTING
+
+    def test_hard_crash_restarts_after_backoff(self) -> None:
+        """After crash + backoff[0] delay, tick spawns the child again."""
+        spawn_count = [0]
+
+        def counting_spawn(cmd: list[str]) -> MagicMock:
+            spawn_count[0] += 1
+            return _make_proc(poll_return=None)  # next proc is alive
+
+        proc = _make_proc(poll_return=1)  # first proc: dead
+        node, _ = _make_node(
+            proc=proc,
+            heartbeat_ts=None,
+            spawn_fn=lambda cmd: proc if spawn_count[0] == 0 else _make_proc(),
+        )
+        # Patch spawn_fn after construction to count restarts
+        calls: list[list[str]] = []
+
+        def tracked_spawn(cmd: list[str]) -> MagicMock:
+            calls.append(cmd)
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = tracked_spawn
+        node.start(now=0.0)  # first spawn: calls tracked_spawn
+        calls.clear()  # reset after initial start
+
+        # First proc is dead
+        node._process = _make_proc(poll_return=1)
+        node.tick(now=35.0)  # crash detected → RESTARTING, backoff=5s
+
+        assert node.state == NodeState.RESTARTING
+        assert node._restart_due_at == pytest.approx(35.0 + BACKOFF_SEQUENCE[0])
+
+        # Before delay elapses
+        node.tick(now=35.0 + BACKOFF_SEQUENCE[0] - 1.0)
+        assert node.state == NodeState.RESTARTING
+        assert len(calls) == 0  # no restart yet
+
+        # After delay elapses → restart fired
+        node.tick(now=35.0 + BACKOFF_SEQUENCE[0] + 1.0)
+        assert node.state == NodeState.STARTING
+        assert len(calls) == 1
+
+    def test_exit_code_recorded(self) -> None:
+        """Exit code of crashed process is recorded in _crash_exit_codes."""
+        proc = _make_proc(poll_return=42)
+        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node.start(now=0.0)
+        node.tick(now=35.0)
+
+        assert node._crash_exit_codes == [42]
+
+
+# ── 4. Hang detection ─────────────────────────────────────────────────────────
+
+
+class TestHangDetection:
+    def test_hang_stale_heartbeat_kills_and_restarts(self) -> None:
+        """Stale heartbeat > HEARTBEAT_STALE_S → kill child and enter RESTARTING."""
+        proc = _make_proc(poll_return=None)  # alive
+        spawn_time = 0.0
+        # Heartbeat written at spawn_time; tick at spawn_time + HEARTBEAT_STALE_S + 1
+        # so age = HEARTBEAT_STALE_S + 1 > threshold.  Since first_heartbeat_seen=True,
+        # the startup grace check is bypassed.
+        stale_ts = spawn_time
+        now_crash = spawn_time + HEARTBEAT_STALE_S + 1.0
+
+        def stale_snapshot(path: str) -> dict:
+            return {"heartbeat_ts": stale_ts}
+
+        node, _ = _make_node(
+            proc=proc,
+            read_snapshot_fn=stale_snapshot,
+        )
+        node.start(now=spawn_time)
+        # Manually set first_heartbeat_seen so we skip startup grace path
+        node._first_heartbeat_seen = True
+        node.tick(now=now_crash)
+
+        proc.kill.assert_called_once()
+        assert node.state == NodeState.RESTARTING
+
+    def test_startup_grace_respected(self) -> None:
+        """Within STARTUP_GRACE_S, missing snapshot does NOT trigger hang detection."""
+        proc = _make_proc(poll_return=None)  # alive
+        node, _ = _make_node(proc=proc, heartbeat_ts=None)  # no snapshot
+        node.start(now=0.0)
+
+        # Within grace period
+        node.tick(now=STARTUP_GRACE_S - 1.0)
+        assert node.state == NodeState.STARTING  # still starting, not crashed
+        proc.kill.assert_not_called()
+
+    def test_hang_after_grace_expired_no_snapshot(self) -> None:
+        """Missing snapshot after grace period expires → crash detected."""
+        proc = _make_proc(poll_return=None)  # alive
+        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node.start(now=0.0)
+
+        node.tick(now=STARTUP_GRACE_S + 1.0)
+        assert node.state == NodeState.RESTARTING
+
+
+# ── 5. Per-node stop-file ─────────────────────────────────────────────────────
+
+
+class TestStopFile:
+    def test_stop_file_prevents_restart(self, tmp_path: Any) -> None:
+        """When stop.request exists, node enters STOPPED and is not restarted."""
+        session_id = "stopped_session"
+        session_dir = tmp_path / "logs" / "sessions" / session_id
+        session_dir.mkdir(parents=True)
+        (session_dir / "stop.request").touch()
+
+        spec = _make_spec(session_id=session_id)
+        node, proc = _make_node(spec, heartbeat_ts=1000.0, project_root=str(tmp_path))
+        node.start(now=0.0)
+
+        # node is alive; fresh heartbeat; but stop-file exists
+        node._read_snapshot_fn = lambda path: {"heartbeat_ts": 1.0}  # almost stale but...
+        # actually let's set it so we hit stop-file check before crash check
+        node._process = _make_proc(poll_return=None)  # alive
+
+        node.tick(now=2.0)
+        assert node.state == NodeState.STOPPED
+
+    def test_other_nodes_unaffected_by_stop_file(self, tmp_path: Any) -> None:
+        """Stop-file on node A does not affect node B."""
+        # Node A: has stop-file
+        sid_a = "session_a"
+        (tmp_path / "logs" / "sessions" / sid_a).mkdir(parents=True)
+        (tmp_path / "logs" / "sessions" / sid_a / "stop.request").touch()
+
+        # Node B: healthy
+        sid_b = "session_b"
+        (tmp_path / "logs" / "sessions" / sid_b).mkdir(parents=True)
+
+        spec_a = _make_spec(name="a", session_id=sid_a)
+        spec_b = _make_spec(name="b", session_id=sid_b)
+
+        node_a, _ = _make_node(spec_a, heartbeat_ts=None, project_root=str(tmp_path))
+        node_a.start(now=0.0)
+        node_a._process = _make_proc(poll_return=None)
+
+        now = 1.0
+        node_b, _ = _make_node(spec_b, project_root=str(tmp_path))
+        node_b._read_snapshot_fn = lambda path: {"heartbeat_ts": now - 1.0}
+        node_b.start(now=0.0)
+        node_b._process = _make_proc(poll_return=None)
+
+        node_a.tick(now=now)
+        node_b.tick(now=now)
+
+        assert node_a.state == NodeState.STOPPED
+        assert node_b.state in (NodeState.STARTING, NodeState.RUNNING)
+
+
+# ── 6. Per-node backoff sequence ──────────────────────────────────────────────
+
+
+class TestBackoffSequence:
+    def _crash_node(self, node: NodeSupervisor, now: float) -> float:
+        """Inject a hard crash and return the now+backoff time."""
+        node._process = _make_proc(poll_return=1)
+        node.tick(now=now)
+        assert node.state == NodeState.RESTARTING
+        return node._restart_due_at  # type: ignore[return-value]
+
+    def _restart_node(self, node: NodeSupervisor, due_at: float) -> None:
+        """Fire the restart by ticking past due_at."""
+        node.tick(now=due_at + 0.1)
+        assert node.state == NodeState.STARTING
+        # Manually replace proc so next crash works
+        node._process = None
+
+    def test_backoff_sequence_5_15_45_120_300(self) -> None:
+        """Each crash advances the backoff to the next entry in BACKOFF_SEQUENCE."""
+        node, _ = _make_node(heartbeat_ts=None)
+        base = 100.0
+        spawn_count = [0]
+
+        # Separate spawn function so restarts succeed
+        def spawn(cmd: list[str]) -> MagicMock:
+            spawn_count[0] += 1
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        node.start(now=base)
+        assert node.state == NodeState.STARTING
+
+        expected_delays = list(BACKOFF_SEQUENCE)
+        t = base + STARTUP_GRACE_S + 1.0  # past grace
+
+        for idx, expected_delay in enumerate(expected_delays[:-1]):  # stop before ceiling
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            assert node.state == NodeState.RESTARTING
+            due = node._restart_due_at
+            assert due == pytest.approx(t + expected_delay, abs=0.1), (
+                f"Crash {idx + 1}: expected backoff {expected_delay}, "
+                f"got {due - t:.1f}"
+            )
+            # Fire restart
+            t = due + 0.1
+            node.tick(now=t)
+            assert node.state == NodeState.STARTING
+            t += 0.1
+
+    def test_backoff_capped_at_300(self) -> None:
+        """After exhausting the sequence, backoff stays at the last value (300 s)."""
+        node, _ = _make_node(heartbeat_ts=None)
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        # Exhaust the sequence (4 crashes so we hit index 4, which is BACKOFF_SEQUENCE[4]=300)
+        t = base + STARTUP_GRACE_S + 1.0
+        for _ in range(len(BACKOFF_SEQUENCE) - 1):  # 4 crashes → index reaches 4
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            assert node.state == NodeState.RESTARTING
+            t = node._restart_due_at + 0.1  # type: ignore[operator]
+            node.tick(now=t)
+            assert node.state == NodeState.STARTING
+            t += 0.1
+
+        # 5th crash → would HALT (ceiling=5); so do 4 then check cap before ceiling
+        # Actually at index=4, next delay = BACKOFF_SEQUENCE[4] = 300.
+        # Let's verify the backoff index is capped:
+        # After 4 crashes, backoff_index should be min(4, 4) = 4
+        assert node._backoff_index == len(BACKOFF_SEQUENCE) - 1
+
+
+# ── 7. Per-node stable-window reset ──────────────────────────────────────────
+
+
+class TestStableWindowReset:
+    def test_stable_120s_resets_backoff(self) -> None:
+        """After 120 s of fresh heartbeats, backoff_index and crash_timestamps reset."""
+        node, _ = _make_node(heartbeat_ts=None)
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        # Cause one crash to advance backoff_index to 1
+        node._process = _make_proc(poll_return=1)
+        node.tick(now=base + STARTUP_GRACE_S + 1.0)
+        assert node.state == NodeState.RESTARTING
+        assert node._backoff_index == 1
+
+        # Fire restart
+        due = node._restart_due_at
+        node.tick(now=due + 0.1)  # type: ignore[operator]
+        assert node.state == NodeState.STARTING
+
+        # Simulate stable heartbeats for STABLE_RESET_S
+        stable_start = due + 0.1
+        node._first_heartbeat_seen = True  # skip startup grace path
+        node._state = NodeState.RUNNING
+
+        fresh_ts = stable_start  # heartbeat always "just now"
+        node._process = _make_proc(poll_return=None)  # still alive
+
+        # Tick at stable_start → starts stable window
+        node._read_snapshot_fn = lambda path: {"heartbeat_ts": stable_start}
+        node.tick(now=stable_start)
+        assert node._stable_since == pytest.approx(stable_start)
+
+        # Tick just before STABLE_RESET_S
+        node._read_snapshot_fn = lambda path: {"heartbeat_ts": stable_start + STABLE_RESET_S - 1.0}
+        node.tick(now=stable_start + STABLE_RESET_S - 1.0)
+        assert node._backoff_index == 1  # not yet reset
+
+        # Tick at STABLE_RESET_S → reset triggered
+        node._read_snapshot_fn = lambda path: {
+            "heartbeat_ts": stable_start + STABLE_RESET_S
+        }
+        node.tick(now=stable_start + STABLE_RESET_S)
+        assert node._backoff_index == 0
+        assert node._crash_timestamps == []
+
+
+# ── 8. Per-node ceiling → HALTED, others keep running ─────────────────────────
+
+
+class TestCeilingAndHalt:
+    def test_ceiling_halts_node(self, tmp_path: Any) -> None:
+        """After MAX_RESTARTS crashes in the window, node enters HALTED."""
+        session_id = "ceiling_session"
+        node_spec = _make_spec(session_id=session_id)
+        node, _ = _make_node(node_spec, heartbeat_ts=None, project_root=str(tmp_path))
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        t = base + STARTUP_GRACE_S + 1.0
+        for i in range(MAX_RESTARTS):
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                assert node.state == NodeState.RESTARTING, (
+                    f"Expected RESTARTING after crash {i + 1}"
+                )
+                t = node._restart_due_at + 0.1  # type: ignore[operator]
+                node.tick(now=t)
+                assert node.state == NodeState.STARTING
+                t += 0.1
+            else:
+                # Last crash → HALTED
+                assert node.state == NodeState.HALTED
+
+    def test_gaveup_json_written_on_halt(self, tmp_path: Any) -> None:
+        """gaveup.json is written in logs/sessions/<id>/ when a node halts."""
+        session_id = "gaveup_session"
+        node_spec = _make_spec(session_id=session_id)
+        node, _ = _make_node(node_spec, heartbeat_ts=None, project_root=str(tmp_path))
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        t = base + STARTUP_GRACE_S + 1.0
+        for i in range(MAX_RESTARTS):
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                t = node._restart_due_at + 0.1  # type: ignore[operator]
+                node.tick(now=t)
+                t += 0.1
+
+        assert node.state == NodeState.HALTED
+        gaveup_path = tmp_path / "logs" / "sessions" / session_id / "gaveup.json"
+        assert gaveup_path.exists(), "gaveup.json not written"
+        data = json.loads(gaveup_path.read_text(encoding="utf-8"))
+        assert data["node"] == node_spec.name
+        assert data["restarts"] == MAX_RESTARTS
+        assert "halted_at" in data
+
+    def test_other_nodes_keep_running_when_one_halts(self, tmp_path: Any) -> None:
+        """Halting one node does NOT affect sibling nodes."""
+        # Node A will be driven to HALTED
+        sid_a = "halted_node"
+        spec_a = _make_spec(name="a", session_id=sid_a)
+        node_a, _ = _make_node(spec_a, heartbeat_ts=None, project_root=str(tmp_path))
+
+        def spawn_a(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node_a._spawn_fn = spawn_a
+
+        # Node B: healthy throughout
+        sid_b = "healthy_node"
+        spec_b = _make_spec(name="b", session_id=sid_b)
+        t_ref = 0.0
+        node_b, _ = _make_node(spec_b, project_root=str(tmp_path))
+        node_b._read_snapshot_fn = lambda path: {"heartbeat_ts": t_ref}
+        node_b._spawn_fn = lambda cmd: _make_proc(poll_return=None)
+
+        base = 0.0
+        node_a.start(now=base)
+        node_b.start(now=base)
+        node_b._first_heartbeat_seen = True
+        node_b._state = NodeState.RUNNING
+        node_b._process = _make_proc(poll_return=None)
+
+        # Drive node_a to HALTED
+        t = base + STARTUP_GRACE_S + 1.0
+        for i in range(MAX_RESTARTS):
+            node_a._process = _make_proc(poll_return=1)
+            node_a.tick(now=t)
+            t_ref = t  # keep node_b heartbeat fresh
+            node_b.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                assert node_a.state == NodeState.RESTARTING
+                t = node_a._restart_due_at + 0.1  # type: ignore[operator]
+                node_a.tick(now=t)
+                node_b.tick(now=t)
+                t += 0.1
+
+        assert node_a.state == NodeState.HALTED
+        assert node_b.state == NodeState.RUNNING  # unaffected
+
+    def test_supervisor_does_not_exit_while_one_node_runs(self, tmp_path: Any) -> None:
+        """TradingSupervisor.all_terminal() is False while any node is still RUNNING."""
+        sid_a = "halted_a"
+        spec_a = _make_spec(name="a", session_id=sid_a)
+        node_a, _ = _make_node(spec_a, heartbeat_ts=None, project_root=str(tmp_path))
+        node_a._spawn_fn = lambda cmd: _make_proc(poll_return=None)
+
+        spec_b = _make_spec(name="b", session_id="running_b")
+        node_b, _ = _make_node(spec_b, project_root=str(tmp_path))
+        node_b._read_snapshot_fn = lambda path: {"heartbeat_ts": 0.0}
+        node_b._spawn_fn = lambda cmd: _make_proc(poll_return=None)
+
+        sup = TradingSupervisor([node_a, node_b])
+        base = 0.0
+        sup.start_all(now=base)
+        node_b._first_heartbeat_seen = True
+        node_b._state = NodeState.RUNNING
+        node_b._process = _make_proc(poll_return=None)
+
+        # Drive node_a to HALTED
+        t = base + STARTUP_GRACE_S + 1.0
+        for i in range(MAX_RESTARTS):
+            node_a._process = _make_proc(poll_return=1)
+            node_a.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                t = node_a._restart_due_at + 0.1  # type: ignore[operator]
+                node_a.tick(now=t)
+                t += 0.1
+
+        assert node_a.state == NodeState.HALTED
+        assert not sup.all_terminal()  # node_b still RUNNING
+
+
+# ── 9. N-node isolation test ──────────────────────────────────────────────────
+
+
+class TestNNodeIsolation:
+    def test_one_crash_restarts_in_isolation(self) -> None:
+        """One node crash + restart cycle does NOT affect sibling nodes."""
+        proc_a = _make_proc(poll_return=None)  # alive throughout
+        proc_b = _make_proc(poll_return=None)  # will crash once
+
+        # Node A: healthy; fresh heartbeat at all times
+        def snap_a(path: str) -> dict:
+            return {"heartbeat_ts": current_now[0] - 1.0}
+
+        # Node B: first alive, then crash
+        def spawn_b(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        current_now: list[float] = [0.0]
+
+        spec_a = _make_spec(name="a", session_id="sid_a")
+        node_a, _ = _make_node(spec_a, read_snapshot_fn=snap_a)
+        node_a._spawn_fn = lambda cmd: proc_a
+
+        spec_b = _make_spec(name="b", session_id="sid_b")
+        node_b, _ = _make_node(spec_b, heartbeat_ts=None)
+        node_b._spawn_fn = spawn_b
+
+        sup = TradingSupervisor([node_a, node_b])
+        base = 0.0
+        sup.start_all(now=base)
+        node_a._first_heartbeat_seen = True
+        node_a._state = NodeState.RUNNING
+        node_a._process = proc_a
+
+        # Tick both: A healthy, B in STARTING (within grace)
+        current_now[0] = base + 5.0
+        sup.tick_all(now=current_now[0])
+        assert node_a.state == NodeState.RUNNING
+        assert node_b.state == NodeState.STARTING
+
+        # Crash node B
+        node_b._process = _make_proc(poll_return=1)
+        current_now[0] = base + STARTUP_GRACE_S + 1.0
+        sup.tick_all(now=current_now[0])
+
+        # A is RUNNING, B is RESTARTING — isolation confirmed
+        assert node_a.state == NodeState.RUNNING
+        assert node_b.state == NodeState.RESTARTING
+
+        # Fire B restart
+        current_now[0] = node_b._restart_due_at + 0.1  # type: ignore[operator]
+        sup.tick_all(now=current_now[0])
+
+        # A still RUNNING; B back to STARTING
+        assert node_a.state == NodeState.RUNNING
+        assert node_b.state == NodeState.STARTING
+
+
+# ── 10. CLI and config parsing ────────────────────────────────────────────────
+
+
+class TestCLIParsing:
+    def test_parse_node_arg_strategy_only(self) -> None:
+        """--node strategy=foo sets name=foo, session_id=foo."""
+        spec = _parse_node_arg("strategy=foo")
+        assert spec.strategy == "foo"
+        assert spec.name == "foo"
+        assert spec.session_id == "foo"
+
+    def test_parse_node_arg_full(self) -> None:
+        """--node with strategy, session_id, name, and arg."""
+        spec = _parse_node_arg(
+            "strategy=momentum_long,session_id=ml_01,name=ml,arg=--capital,arg=500"
+        )
+        assert spec.strategy == "momentum_long"
+        assert spec.session_id == "ml_01"
+        assert spec.name == "ml"
+        assert spec.extra_args == ["--capital", "500"]
+
+    def test_parse_node_arg_missing_strategy_raises(self) -> None:
+        """--node without strategy= raises ValueError."""
+        with pytest.raises(ValueError, match="strategy"):
+            _parse_node_arg("session_id=only")
+
+    def test_load_config_json(self, tmp_path: Any) -> None:
+        """_load_config parses a JSON file with a 'nodes' list."""
+        config = {
+            "nodes": [
+                {"strategy": "squeeze", "session_id": "sq_01", "extra_args": []},
+                {"strategy": "absorption", "extra_args": ["--capital", "1000"]},
+            ]
+        }
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps(config), encoding="utf-8")
+
+        specs = _load_config(str(p))
+        assert len(specs) == 2
+        assert specs[0].strategy == "squeeze"
+        assert specs[0].session_id == "sq_01"
+        assert specs[1].strategy == "absorption"
+        assert specs[1].session_id == "absorption"  # defaulted to strategy
+        assert specs[1].extra_args == ["--capital", "1000"]
+
+    def test_load_config_yaml(self, tmp_path: Any) -> None:
+        """_load_config parses a YAML file (if PyYAML available, else skip)."""
+        yaml = pytest.importorskip("yaml")
+        config_yaml = "nodes:\n  - strategy: momentum_long\n    session_id: ml_001\n"
+        p = tmp_path / "nodes.yaml"
+        p.write_text(config_yaml, encoding="utf-8")
+
+        specs = _load_config(str(p))
+        assert len(specs) == 1
+        assert specs[0].strategy == "momentum_long"
+        assert specs[0].session_id == "ml_001"

@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Generic multi-node trading supervisor for RTB-Flow.
+
+Manages N long-running strategy nodes as OS processes (one per strategy).
+Per-process crash isolation: one node crashing / restarting / halting does
+NOT affect the others.
+
+No ``nautilus_trader`` imports — this module runs under system Python,
+independent of the ``.venv-nautilus`` virtual environment. Only the spawned
+child processes use that venv.
+
+Config / CLI
+------------
+Nodes can be declared via repeated ``--node`` flags OR a ``--config``
+YAML / JSON file.
+
+``--node`` flag format::
+
+    --node strategy=<name>[,session_id=<id>][,name=<label>][,arg=<extra>]
+
+    # Repeat for N nodes:
+    python scripts/trading_supervisor.py \\
+        --node strategy=momentum_long,session_id=ml_001 \\
+        --node strategy=squeeze_breakout,session_id=sb_001,arg=--capital,arg=500
+
+``--config`` file format (YAML example)::
+
+    nodes:
+      - name: "momentum_long"          # optional — defaults to strategy
+        strategy: "momentum_long"
+        session_id: "ml_001"           # optional — defaults to strategy
+        extra_args: []                 # optional
+      - name: "squeeze_breakout"
+        strategy: "squeeze_breakout"
+        session_id: "sb_001"
+        extra_args: ["--capital", "500"]
+
+JSON format uses the same ``{"nodes": [...]}`` structure.
+
+Real-trading forward-path
+--------------------------
+The supervisor is execution-agnostic.  A node spec may include extra_args
+such as ``--testnet-exec`` (or future real flags) — these are forwarded
+as-is.  Real execution (Step 5) is BLOCKED in the current build; only
+paper nodes are expected.  ``--execution-mode compat_fixed_slippage`` is
+NEVER forwarded (fidelity constraint).
+
+Supervision behaviour
+---------------------
+- Hard crash: ``child.poll() is not None`` AND stop-file absent → restart.
+- Hang: child alive but per-session ``snapshot.json`` ``heartbeat_ts``
+  older than ``HEARTBEAT_STALE_S`` (45 s, WS-independent) → kill + restart.
+  A startup grace period (``STARTUP_GRACE_S``) avoids killing a node that
+  has not yet written its first snapshot.
+- Stop-file: ``logs/sessions/<id>/stop.request`` present → mark STOPPED,
+  no restart (intentional stop).
+- Backoff: 5 → 15 → 45 → 120 → cap 300 s per node, reset after
+  ``STABLE_RESET_S`` (120 s) of fresh heartbeats.
+- Ceiling: ``MAX_RESTARTS`` (5) crashes within ``CEILING_WINDOW_S``
+  (1800 s) → node HALTED, ``gaveup.json`` written.  Other nodes continue.
+  Supervisor exits only when ALL nodes are STOPPED or HALTED.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import platform
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, List, Optional
+
+# ── Project root ──────────────────────────────────────────────────────────────
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+
+# ── Default venv Python ───────────────────────────────────────────────────────
+if platform.system() == "Windows":
+    DEFAULT_VENV_PYTHON: str = os.path.join(
+        PROJECT_ROOT, ".venv-nautilus", "Scripts", "python.exe"
+    )
+else:
+    DEFAULT_VENV_PYTHON = os.path.join(
+        PROJECT_ROOT, ".venv-nautilus", "bin", "python"
+    )
+
+# ── Supervision constants ─────────────────────────────────────────────────────
+HEARTBEAT_STALE_S: float = 45.0    # seconds before heartbeat is considered stale
+STARTUP_GRACE_S: float = 30.0      # grace period after spawn for first snapshot write
+STABLE_RESET_S: float = 120.0      # stable-heartbeat window to reset backoff + ceiling
+MAX_RESTARTS: int = 5               # max crashes in ceiling window before HALT
+CEILING_WINDOW_S: float = 1800.0   # 30-minute rolling window for restart ceiling
+BACKOFF_SEQUENCE: list[float] = [5.0, 15.0, 45.0, 120.0, 300.0]
+TICK_INTERVAL_S: float = 5.0       # seconds between main-loop ticks
+
+
+# ── Node lifecycle state ──────────────────────────────────────────────────────
+class NodeState(Enum):
+    STARTING = "STARTING"      # spawned; waiting for first heartbeat
+    RUNNING = "RUNNING"        # healthy; heartbeat fresh
+    RESTARTING = "RESTARTING"  # waiting for backoff delay before next spawn
+    STOPPED = "STOPPED"        # intentional stop via stop-file; no restart
+    HALTED = "HALTED"          # ceiling exceeded; no restart; other nodes unaffected
+
+
+# ── Node specification ────────────────────────────────────────────────────────
+@dataclass
+class NodeSpec:
+    """Declaration of a single supervised trading node."""
+
+    name: str
+    strategy: str
+    session_id: str
+    venv_python: str = field(default_factory=lambda: DEFAULT_VENV_PYTHON)
+    extra_args: list[str] = field(default_factory=list)
+
+
+# ── Per-node supervisor ───────────────────────────────────────────────────────
+class NodeSupervisor:
+    """Manages the lifecycle of one trading node process.
+
+    Each instance is fully independent: crashes, restarts, halts here do
+    NOT propagate to sibling ``NodeSupervisor`` instances — that is the
+    central per-process isolation guarantee.
+
+    Parameters
+    ----------
+    spec:
+        Node specification (name, strategy, session_id, venv_python, extra_args).
+    project_root:
+        Absolute path to the project root (used to resolve session file paths).
+    spawn_fn:
+        ``Callable[[list[str]], process-like]``.  Defaults to
+        ``subprocess.Popen``.  Override in tests to inject mock processes.
+    read_snapshot_fn:
+        ``Callable[[str], dict | None]``.  Receives the snapshot file path;
+        returns the parsed JSON dict or ``None`` on missing / parse error.
+        Override in tests to inject fake heartbeats.
+    """
+
+    def __init__(
+        self,
+        spec: NodeSpec,
+        project_root: str,
+        *,
+        spawn_fn: Optional[Callable[[list[str]], Any]] = None,
+        read_snapshot_fn: Optional[Callable[[str], Optional[dict]]] = None,
+    ) -> None:
+        self.spec = spec
+        self._project_root = project_root
+        self._spawn_fn = spawn_fn if spawn_fn is not None else self._default_spawn
+        self._read_snapshot_fn = (
+            read_snapshot_fn if read_snapshot_fn is not None
+            else self._default_read_snapshot
+        )
+
+        # Per-session file paths (layout from PR2a)
+        self._session_dir = os.path.join(
+            project_root, "logs", "sessions", spec.session_id
+        )
+        self._snapshot_file = os.path.join(self._session_dir, "snapshot.json")
+        self._stop_file = os.path.join(self._session_dir, "stop.request")
+        self._gaveup_file = os.path.join(self._session_dir, "gaveup.json")
+
+        # Process handle
+        self._process: Optional[Any] = None
+
+        # State machine
+        self._state = NodeState.STARTING
+
+        # Restart / backoff tracking
+        self._spawn_time: float = 0.0
+        self._restart_due_at: Optional[float] = None
+        self._backoff_index: int = 0
+        self._crash_timestamps: list[float] = []
+        self._crash_exit_codes: list[Optional[int]] = []
+
+        # Stable-window tracking
+        self._stable_since: Optional[float] = None
+        self._first_heartbeat_seen: bool = False
+
+        self._log = logging.getLogger(f"trading_supervisor.node.{spec.name}")
+
+    # ── Public properties ─────────────────────────────────────────────────────
+
+    @property
+    def state(self) -> NodeState:
+        """Current lifecycle state of this node."""
+        return self._state
+
+    @property
+    def name(self) -> str:
+        """Node label (spec.name)."""
+        return self.spec.name
+
+    # ── Command construction ──────────────────────────────────────────────────
+
+    def _build_cmd(self) -> list[str]:
+        """Build the command to spawn the node.
+
+        Fidelity guard: ``--execution-mode compat_fixed_slippage`` is
+        NEVER included — the supervisor blocks it even if passed in
+        ``extra_args``.  The child process always uses the default
+        ``nautilus_trade_fill`` path.
+        """
+        cmd: list[str] = [
+            self.spec.venv_python,
+            os.path.join(self._project_root, "scripts", "run_live_nautilus.py"),
+            "--strategy", self.spec.strategy,
+            "--session-id", self.spec.session_id,
+        ]
+        # Forward extra_args with fidelity guard (skip compat flag + its value)
+        skip_next = False
+        for idx, arg in enumerate(self.spec.extra_args):
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == "--execution-mode":
+                next_val = (
+                    self.spec.extra_args[idx + 1]
+                    if idx + 1 < len(self.spec.extra_args)
+                    else ""
+                )
+                if next_val == "compat_fixed_slippage":
+                    self._log.warning(
+                        "[%s] FIDELITY GUARD: blocked --execution-mode "
+                        "compat_fixed_slippage from extra_args",
+                        self.spec.name,
+                    )
+                    skip_next = True
+                    continue
+            cmd.append(arg)
+        return cmd
+
+    # ── Spawn ─────────────────────────────────────────────────────────────────
+
+    def _default_spawn(self, cmd: list[str]) -> Any:
+        """Production spawn: Popen with inherited stdout/stderr."""
+        return subprocess.Popen(cmd, cwd=self._project_root)
+
+    def start(self, now: float) -> None:
+        """Spawn the node process and enter STARTING state."""
+        cmd = self._build_cmd()
+        self._log.info("[%s] spawn: %s", self.spec.name, " ".join(cmd))
+        self._process = self._spawn_fn(cmd)
+        self._spawn_time = now
+        self._state = NodeState.STARTING
+        self._first_heartbeat_seen = False
+        self._stable_since = None
+        self._restart_due_at = None
+
+    # ── Snapshot reading ──────────────────────────────────────────────────────
+
+    def _default_read_snapshot(self, snapshot_path: str) -> Optional[dict]:
+        """Read per-session snapshot.json from disk."""
+        if not os.path.exists(snapshot_path):
+            return None
+        try:
+            with open(snapshot_path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return None
+
+    def _get_heartbeat_ts(self) -> Optional[float]:
+        """Return ``heartbeat_ts`` from the per-session snapshot, or ``None``."""
+        snap = self._read_snapshot_fn(self._snapshot_file)
+        if snap is None:
+            return None
+        ts = snap.get("heartbeat_ts")
+        return float(ts) if ts is not None else None
+
+    # ── Stop-file check ───────────────────────────────────────────────────────
+
+    def _stop_file_exists(self) -> bool:
+        return os.path.exists(self._stop_file)
+
+    # ── Crash / halt handling ─────────────────────────────────────────────────
+
+    def _on_crash(self, now: float, exit_code: Optional[int] = None) -> None:
+        """Handle a detected crash: kill if still alive, then restart or halt."""
+        # Kill child if still alive (hang / hard crash detected after poll)
+        if self._process is not None and self._process.poll() is None:
+            try:
+                self._process.kill()
+                self._log.warning("[%s] killed hung process", self.spec.name)
+            except Exception as exc:
+                self._log.warning("[%s] kill failed: %s", self.spec.name, exc)
+
+        # Rolling-window ceiling accounting
+        self._crash_timestamps = [
+            t for t in self._crash_timestamps if (now - t) <= CEILING_WINDOW_S
+        ]
+        self._crash_timestamps.append(now)
+        self._crash_exit_codes.append(exit_code)
+
+        self._log.error(
+            "[%s] crash detected (exit_code=%s) — crashes in window: %d / %d",
+            self.spec.name,
+            exit_code,
+            len(self._crash_timestamps),
+            MAX_RESTARTS,
+        )
+
+        if len(self._crash_timestamps) >= MAX_RESTARTS:
+            self._halt(now)
+            return
+
+        # Schedule per-node restart with exponential backoff
+        delay = BACKOFF_SEQUENCE[min(self._backoff_index, len(BACKOFF_SEQUENCE) - 1)]
+        self._backoff_index = min(self._backoff_index + 1, len(BACKOFF_SEQUENCE) - 1)
+        self._restart_due_at = now + delay
+        self._state = NodeState.RESTARTING
+        self._stable_since = None
+        self._first_heartbeat_seen = False
+        self._log.warning(
+            "[%s] restart scheduled in %.0f s (backoff index=%d / cap=%.0f s)",
+            self.spec.name,
+            delay,
+            self._backoff_index - 1,
+            BACKOFF_SEQUENCE[-1],
+        )
+
+    def _halt(self, now: float) -> None:
+        """Enter HALTED state: write gaveup.json, log CRITICAL, stop supervising."""
+        self._state = NodeState.HALTED
+        last_exit = self._crash_exit_codes[-1] if self._crash_exit_codes else None
+        payload = {
+            "node": self.spec.name,
+            "strategy": self.spec.strategy,
+            "session_id": self.spec.session_id,
+            "restarts": len(self._crash_timestamps),
+            "timestamps": list(self._crash_timestamps),
+            "last_exit_code": last_exit,
+            "halted_at": now,
+        }
+        try:
+            os.makedirs(self._session_dir, exist_ok=True)
+            with open(self._gaveup_file, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+        except Exception as exc:
+            self._log.error(
+                "[%s] could not write gaveup.json: %s", self.spec.name, exc
+            )
+        self._log.critical(
+            "[%s] HALTED — exceeded %d crashes in %.0f s window.  "
+            "Details: %s.  Other nodes continue.",
+            self.spec.name,
+            MAX_RESTARTS,
+            CEILING_WINDOW_S,
+            self._gaveup_file,
+        )
+
+    # ── Stable-window reset ───────────────────────────────────────────────────
+
+    def _update_on_fresh_heartbeat(self, now: float) -> None:
+        """Update state machine on a fresh (non-stale) heartbeat."""
+        if not self._first_heartbeat_seen:
+            self._first_heartbeat_seen = True
+            self._log.info("[%s] first heartbeat received", self.spec.name)
+        if self._state == NodeState.STARTING:
+            self._state = NodeState.RUNNING
+
+        # Stable-window tracking
+        if self._stable_since is None:
+            self._stable_since = now
+        elif (now - self._stable_since) >= STABLE_RESET_S:
+            if self._backoff_index > 0 or self._crash_timestamps:
+                self._log.info(
+                    "[%s] stable for %.0f s — resetting backoff and crash counter",
+                    self.spec.name,
+                    now - self._stable_since,
+                )
+                self._backoff_index = 0
+                self._crash_timestamps = []
+                self._crash_exit_codes = []
+            self._stable_since = now  # slide window to avoid repeated resets
+
+    # ── Main tick ─────────────────────────────────────────────────────────────
+
+    def tick(self, now: float) -> None:
+        """Single supervision step for this node.
+
+        Must be called periodically (every ``TICK_INTERVAL_S`` seconds by the
+        outer loop).  Advances the state machine: checks stop-file, hard crash,
+        hang, backoff expiry, stable reset.
+
+        Parameters
+        ----------
+        now:
+            Current wall-clock time (seconds since epoch).  Accepting ``now``
+            as a parameter makes this testable without injecting ``time.time``.
+        """
+        # ── Terminal states — nothing to do ──────────────────────────────────
+        if self._state in (NodeState.HALTED, NodeState.STOPPED):
+            return
+
+        # ── Waiting for backoff delay to elapse ──────────────────────────────
+        if self._state == NodeState.RESTARTING:
+            if self._restart_due_at is not None and now >= self._restart_due_at:
+                self._log.info(
+                    "[%s] backoff elapsed — spawning restart", self.spec.name
+                )
+                self.start(now)
+            return  # don't check crash/hang while waiting for backoff
+
+        # ── Intentional stop-file ─────────────────────────────────────────────
+        if self._stop_file_exists():
+            self._log.info(
+                "[%s] stop.request detected — marking STOPPED; no restart",
+                self.spec.name,
+            )
+            self._state = NodeState.STOPPED
+            return
+
+        # ── Hard crash: process has exited without stop-file ─────────────────
+        if self._process is not None and self._process.poll() is not None:
+            exit_code = self._process.poll()
+            self._log.error(
+                "[%s] hard crash — process exited with code %s",
+                self.spec.name,
+                exit_code,
+            )
+            self._on_crash(now, exit_code=exit_code)
+            return
+
+        # ── Hang check: child alive, check heartbeat freshness ───────────────
+        heartbeat_ts = self._get_heartbeat_ts()
+
+        if heartbeat_ts is None:
+            if not self._first_heartbeat_seen:
+                # Startup grace: allow time for node to write its first snapshot
+                elapsed = now - self._spawn_time
+                if elapsed < STARTUP_GRACE_S:
+                    return  # still within grace period — wait
+                # Grace expired without a snapshot → treat as hang
+                self._log.error(
+                    "[%s] hang — no snapshot after %.0f s (grace=%.0f s)",
+                    self.spec.name,
+                    elapsed,
+                    STARTUP_GRACE_S,
+                )
+            else:
+                # Had heartbeats before; snapshot now missing → hang
+                self._log.error(
+                    "[%s] hang — snapshot disappeared after initial heartbeat",
+                    self.spec.name,
+                )
+            self._on_crash(now)
+            return
+
+        age = now - heartbeat_ts
+        if age > HEARTBEAT_STALE_S:
+            self._log.error(
+                "[%s] hang — heartbeat stale %.1f s > %.0f s threshold; killing",
+                self.spec.name,
+                age,
+                HEARTBEAT_STALE_S,
+            )
+            self._on_crash(now)
+            return
+
+        # ── All checks passed: fresh heartbeat ───────────────────────────────
+        self._update_on_fresh_heartbeat(now)
+
+
+# ── Multi-node trading supervisor ─────────────────────────────────────────────
+class TradingSupervisor:
+    """Orchestrates a list of ``NodeSupervisor`` instances.
+
+    Per-process isolation guarantee: one node HALTED or STOPPED does not
+    affect siblings.  The supervisor loop exits only when ALL nodes are
+    in a terminal state (STOPPED or HALTED).
+
+    Parameters
+    ----------
+    node_supervisors:
+        Pre-built list of ``NodeSupervisor`` instances.
+    """
+
+    def __init__(self, node_supervisors: list[NodeSupervisor]) -> None:
+        self._supervisors = node_supervisors
+        self._log = logging.getLogger("trading_supervisor")
+
+    @classmethod
+    def create(
+        cls,
+        specs: list[NodeSpec],
+        project_root: str,
+        *,
+        spawn_fn: Optional[Callable[[list[str]], Any]] = None,
+        read_snapshot_fn: Optional[Callable[[str], Optional[dict]]] = None,
+    ) -> "TradingSupervisor":
+        """Factory: build a TradingSupervisor from node specs.
+
+        Parameters
+        ----------
+        specs:
+            List of ``NodeSpec`` declarations.
+        project_root:
+            Absolute path to the project root.
+        spawn_fn / read_snapshot_fn:
+            Shared overrides for all nodes (primarily for testing).
+            In production, leave as ``None`` to use real subprocess / disk IO.
+        """
+        supervisors = [
+            NodeSupervisor(
+                spec,
+                project_root,
+                spawn_fn=spawn_fn,
+                read_snapshot_fn=read_snapshot_fn,
+            )
+            for spec in specs
+        ]
+        return cls(supervisors)
+
+    # ── Accessor ──────────────────────────────────────────────────────────────
+
+    @property
+    def nodes(self) -> list[NodeSupervisor]:
+        """All managed NodeSupervisor instances."""
+        return self._supervisors
+
+    # ── Lifecycle helpers ─────────────────────────────────────────────────────
+
+    def start_all(self, now: float) -> None:
+        """Spawn all node processes."""
+        for ns in self._supervisors:
+            ns.start(now)
+
+    def tick_all(self, now: float) -> None:
+        """Run one supervision tick for every node (per-process isolated)."""
+        for ns in self._supervisors:
+            ns.tick(now)
+
+    def all_terminal(self) -> bool:
+        """Return True when all nodes are STOPPED or HALTED."""
+        return all(
+            ns.state in (NodeState.HALTED, NodeState.STOPPED)
+            for ns in self._supervisors
+        )
+
+    # ── Main blocking loop ────────────────────────────────────────────────────
+
+    def run(self) -> None:
+        """Block until all nodes are terminal (STOPPED or HALTED).
+
+        Sets up file + stdout logging, starts all nodes, then ticks every
+        ``TICK_INTERVAL_S`` seconds.  Handles ``KeyboardInterrupt`` gracefully.
+        """
+        _setup_logging(PROJECT_ROOT)
+        now = time.time()
+        self._log.info(
+            "Trading supervisor starting — %d node(s): %s",
+            len(self._supervisors),
+            ", ".join(ns.name for ns in self._supervisors),
+        )
+        self.start_all(now)
+        try:
+            while not self.all_terminal():
+                time.sleep(TICK_INTERVAL_S)
+                now = time.time()
+                self.tick_all(now)
+        except KeyboardInterrupt:
+            self._log.info("Supervisor interrupted by user — killing live processes")
+            for ns in self._supervisors:
+                if (
+                    ns._process is not None
+                    and ns._process.poll() is None
+                ):
+                    try:
+                        ns._process.kill()
+                    except Exception:
+                        pass
+        self._log.info(
+            "Supervisor exiting — final states: %s",
+            {ns.name: ns.state.value for ns in self._supervisors},
+        )
+
+
+# ── Logging setup ─────────────────────────────────────────────────────────────
+
+def _setup_logging(project_root: str) -> None:
+    """Configure root logger to file + stdout with ISO timestamps."""
+    log_dir = os.path.join(project_root, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, "trading_supervisor.log")
+    fmt = "%(asctime)s [%(name)s] %(levelname)s %(message)s"
+    datefmt = "%Y-%m-%dT%H:%M:%S"
+    handlers: list[logging.Handler] = [
+        logging.FileHandler(log_file, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ]
+    logging.basicConfig(level=logging.INFO, format=fmt, datefmt=datefmt, handlers=handlers)
+
+
+# ── CLI parsing helpers ───────────────────────────────────────────────────────
+
+def _parse_node_arg(node_str: str) -> NodeSpec:
+    """Parse a single ``--node`` CLI flag value into a ``NodeSpec``.
+
+    Format: ``strategy=<name>[,session_id=<id>][,name=<label>][,arg=<extra>]``
+
+    ``arg=`` pairs accumulate into ``extra_args`` in order.
+    """
+    parts = node_str.split(",")
+    kv: dict[str, str] = {}
+    extra_args: list[str] = []
+    for part in parts:
+        if "=" in part:
+            k, _, v = part.partition("=")
+            k = k.strip()
+            if k == "arg":
+                extra_args.append(v)
+            else:
+                kv[k] = v.strip()
+    strategy = kv.get("strategy") or kv.get("name", "")
+    if not strategy:
+        raise ValueError(
+            f"--node value must include strategy=<name>: got '{node_str}'"
+        )
+    name = kv.get("name", strategy)
+    session_id = kv.get("session_id", strategy)
+    venv_python = kv.get("venv_python", DEFAULT_VENV_PYTHON)
+    return NodeSpec(
+        name=name,
+        strategy=strategy,
+        session_id=session_id,
+        venv_python=venv_python,
+        extra_args=extra_args,
+    )
+
+
+def _load_config(config_path: str) -> list[NodeSpec]:
+    """Load node specs from a YAML or JSON file.
+
+    Tries ``yaml.safe_load`` (if PyYAML is available), falls back to JSON.
+    Expected structure::
+
+        nodes:
+          - strategy: "my_strategy"
+            session_id: "my_session"    # optional
+            name: "label"               # optional
+            extra_args: []              # optional
+    """
+    with open(config_path, encoding="utf-8") as fh:
+        content = fh.read()
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(content)
+    except ImportError:
+        data = json.loads(content)
+
+    specs: list[NodeSpec] = []
+    for item in data.get("nodes", []):
+        strategy = item["strategy"]
+        name = item.get("name", strategy)
+        session_id = item.get("session_id", strategy)
+        venv_python = item.get("venv_python", DEFAULT_VENV_PYTHON)
+        extra_args = item.get("extra_args", [])
+        specs.append(
+            NodeSpec(
+                name=name,
+                strategy=strategy,
+                session_id=session_id,
+                venv_python=venv_python,
+                extra_args=extra_args,
+            )
+        )
+    return specs
+
+
+# ── Entrypoint ────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    """CLI entrypoint."""
+    parser = argparse.ArgumentParser(
+        description="RTB-Flow generic multi-node trading supervisor.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument(
+        "--node",
+        action="append",
+        dest="nodes",
+        default=[],
+        metavar="strategy=<name>[,session_id=<id>][,arg=...]",
+        help=(
+            "Declare a node. Repeat for N nodes. "
+            "Format: strategy=<name>[,session_id=<id>][,name=<label>][,arg=<extra_arg>]"
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Path to a YAML or JSON file with a 'nodes' list.",
+    )
+    args = parser.parse_args()
+
+    specs: list[NodeSpec] = []
+    if args.config:
+        specs.extend(_load_config(args.config))
+    for node_str in (args.nodes or []):
+        specs.append(_parse_node_arg(node_str))
+
+    if not specs:
+        parser.error(
+            "No nodes declared.  Use --node strategy=<name> or --config <file>."
+        )
+
+    supervisor = TradingSupervisor.create(specs, PROJECT_ROOT)
+    supervisor.run()
+
+
+if __name__ == "__main__":
+    main()
