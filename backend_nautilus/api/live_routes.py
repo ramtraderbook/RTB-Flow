@@ -221,7 +221,7 @@ def _discover_sessions() -> list:
                 "strategy": snapshot.get("strategy", session_id),
                 "status": status,
                 "heartbeat_ts": snapshot.get("heartbeat_ts"),
-                "fresh": fresh,
+                "fresh": fresh and not halted,
                 "capital": snapshot.get("capital"),
                 "pnl_pct": snapshot.get("pnl_pct"),
                 "position": snapshot.get("position"),
@@ -373,7 +373,20 @@ async def get_session_state(session_id: str) -> dict:
             return _OFFLINE_RESPONSE
         return snapshot
 
+    # Validate session_id: must match the bare-name regex used for strategy names.
+    # This rejects leading dots, path separators, percent-encoded sequences, spaces,
+    # and any char outside [A-Za-z0-9_.-].  The regex intentionally mirrors
+    # _STRATEGY_NAME_RE (which guards /start) to enforce a consistent naming contract.
+    if not _STRATEGY_NAME_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+
     snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
+
+    # Defense-in-depth: even if the regex charset were widened in the future, ensure
+    # the resolved path stays inside the sessions directory.
+    if not snap_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+
     snapshot = _read_snapshot(snap_path)
     if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot, snap_path):
         return _OFFLINE_RESPONSE

@@ -354,3 +354,65 @@ def test_snapshot_is_fresh_with_explicit_path(tmp_path):
     snap_file.write_text(json.dumps({"status": "running"}), encoding="utf-8")
     # No heartbeat_ts → falls back to file mtime (just written = fresh)
     assert mod._snapshot_is_fresh({"status": "running"}, snap_file) is True
+
+
+# ── FIX 1: path traversal guard in get_session_state ─────────────────────────
+
+@pytest.mark.parametrize("bad_id", [
+    "%2e%2e",           # URL-encoded ".." — Starlette decodes to "..", fails regex
+    "%2e%2e%5c%2e%2e",  # encoded "..\..": no "/" so routing reaches handler; "%" fails regex
+    ".hidden",          # leading dot — not [A-Za-z0-9], fails regex
+    "foo%5C..",         # backslash variant encoded — "%" fails regex
+])
+def test_get_session_state_rejects_traversal_ids(client, bad_id):
+    """GET /sessions/{id}/state returns 400 for path traversal candidate IDs."""
+    resp = client.get(f"/api/nautilus/live/sessions/{bad_id}/state")
+    assert resp.status_code == 400, (
+        f"Expected 400 for id={bad_id!r}, got {resp.status_code}"
+    )
+
+
+def test_get_session_state_traversal_valid_id_not_rejected(client, tmp_path):
+    """A correctly-formed session_id still gets its snapshot (no regression)."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "momentum_long_20260624_120000"
+    snap_path = sessions_dir / session_id / "snapshot.json"
+    _write_json(snap_path, _fresh_snapshot("momentum_long", capital=999.0))
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.get(f"/api/nautilus/live/sessions/{session_id}/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["capital"] == 999.0
+
+
+# ── FIX 2: halted sessions must report fresh=false ───────────────────────────
+
+def test_list_sessions_halted_reports_fresh_false(client, tmp_path):
+    """A halted session (gaveup.json present) always reports fresh=false
+    even when the snapshot heartbeat_ts is current."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "halted_fresh_session"
+    snap_path = session_dir / "snapshot.json"
+    # Snapshot looks alive (fresh heartbeat)
+    _write_json(snap_path, _fresh_snapshot("scalp_v2"))
+    # But gaveup marker is present
+    (session_dir / "gaveup.json").write_text(
+        json.dumps({"reason": "max_restarts_exceeded"}), encoding="utf-8"
+    )
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    entry = data[0]
+    assert entry["status"] == "halted"
+    assert entry["fresh"] is False, (
+        "halted session must report fresh=false, got fresh=true"
+    )

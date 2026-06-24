@@ -67,6 +67,11 @@ export default function useNautilusSessions() {
           if (!mountedRef.current) return
           setIsLoading(false)
           applySessions(Array.isArray(data) ? data : [])
+        } else {
+          // HTTP error (e.g. 500) — unblock the loading state; keep stale sessions
+          if (mountedRef.current) {
+            setIsLoading(false)
+          }
         }
       } catch {
         // Network error — keep stale data, do not reset isLoading if already loaded
