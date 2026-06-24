@@ -492,7 +492,12 @@ class TestBackoffSequence:
 
 class TestStableWindowReset:
     def test_stable_120s_resets_backoff(self) -> None:
-        """After 120 s of fresh heartbeats, backoff_index and crash_timestamps reset."""
+        """After 120 s of fresh heartbeats, backoff_index and crash_timestamps reset.
+
+        Heartbeat values in snapshots are in MILLISECONDS (as written by the
+        real publisher).  _get_heartbeat_ts divides by 1000 before comparing
+        against _spawn_time and ``now`` (both in seconds).
+        """
         node, _ = _make_node(heartbeat_ts=None)
 
         def spawn(cmd: list[str]) -> MagicMock:
@@ -513,27 +518,28 @@ class TestStableWindowReset:
         node.tick(now=due + 0.1)  # type: ignore[operator]
         assert node.state == NodeState.STARTING
 
-        # Simulate stable heartbeats for STABLE_RESET_S
+        # Simulate stable heartbeats for STABLE_RESET_S.
+        # Store heartbeat_ts in MILLISECONDS (publisher format).
         stable_start = due + 0.1
         node._first_heartbeat_seen = True  # skip startup grace path
         node._state = NodeState.RUNNING
-
-        fresh_ts = stable_start  # heartbeat always "just now"
         node._process = _make_proc(poll_return=None)  # still alive
 
         # Tick at stable_start → starts stable window
-        node._read_snapshot_fn = lambda path: {"heartbeat_ts": stable_start}
+        node._read_snapshot_fn = lambda path: {"heartbeat_ts": stable_start * 1000}
         node.tick(now=stable_start)
         assert node._stable_since == pytest.approx(stable_start)
 
         # Tick just before STABLE_RESET_S
-        node._read_snapshot_fn = lambda path: {"heartbeat_ts": stable_start + STABLE_RESET_S - 1.0}
+        node._read_snapshot_fn = lambda path: {
+            "heartbeat_ts": (stable_start + STABLE_RESET_S - 1.0) * 1000
+        }
         node.tick(now=stable_start + STABLE_RESET_S - 1.0)
         assert node._backoff_index == 1  # not yet reset
 
         # Tick at STABLE_RESET_S → reset triggered
         node._read_snapshot_fn = lambda path: {
-            "heartbeat_ts": stable_start + STABLE_RESET_S
+            "heartbeat_ts": (stable_start + STABLE_RESET_S) * 1000
         }
         node.tick(now=stable_start + STABLE_RESET_S)
         assert node._backoff_index == 0
@@ -620,7 +626,7 @@ class TestCeilingAndHalt:
         spec_b = _make_spec(name="b", session_id=sid_b)
         t_ref = 0.0
         node_b, _ = _make_node(spec_b, project_root=str(tmp_path))
-        node_b._read_snapshot_fn = lambda path: {"heartbeat_ts": t_ref}
+        node_b._read_snapshot_fn = lambda path: {"heartbeat_ts": t_ref * 1000}
         node_b._spawn_fn = lambda cmd: _make_proc(poll_return=None)
 
         base = 0.0
@@ -888,12 +894,18 @@ class TestStaleLeftoverHeartbeat:
     """
 
     def test_leftover_heartbeat_does_not_kill_during_grace(self) -> None:
-        """heartbeat_ts < spawn_time is ignored; node stays in STARTING during grace."""
+        """heartbeat_ts < spawn_time is ignored; node stays in STARTING during grace.
+
+        The snapshot stores heartbeat_ts in MILLISECONDS.  The leftover is from
+        the previous session, so its ms value converts to a second value that
+        is still < spawn_time (seconds).
+        """
         proc = _make_proc(poll_return=None)  # alive
         spawn_time = 1000.0
-        old_heartbeat = spawn_time - 10.0  # belongs to previous session
+        # Leftover: belongs to previous session — in ms, converts to < spawn_time
+        old_heartbeat_ms = (spawn_time - 10.0) * 1000  # 990_000 ms → 990.0 s < 1000.0
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat)
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms)
         node.start(now=spawn_time)
 
         node.tick(now=spawn_time + STARTUP_GRACE_S - 1.0)
@@ -904,9 +916,10 @@ class TestStaleLeftoverHeartbeat:
         """After grace expires with only a leftover heartbeat, treated as hang."""
         proc = _make_proc(poll_return=None)  # alive
         spawn_time = 1000.0
-        old_heartbeat = spawn_time - 10.0  # previous session's heartbeat
+        # Leftover in ms: converts to previous session's timestamp in seconds
+        old_heartbeat_ms = (spawn_time - 10.0) * 1000
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat)
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms)
         node.start(now=spawn_time)
 
         # Grace expired and still no fresh heartbeat from this process
@@ -914,14 +927,19 @@ class TestStaleLeftoverHeartbeat:
         assert node.state == NodeState.RESTARTING
 
     def test_fresh_session_heartbeat_restores_normal_liveness(self) -> None:
-        """Once heartbeat_ts >= spawn_time, node transitions to RUNNING normally."""
+        """Once heartbeat_ts (in ms) converts to >= spawn_time (s), node goes RUNNING.
+
+        The snapshot must store ms values.  The leftover is < spawn_time after
+        ms→s conversion; the fresh heartbeat is >= spawn_time after conversion.
+        """
         proc = _make_proc(poll_return=None)
         spawn_time = 1000.0
-        current_ts = [spawn_time - 10.0]  # start with leftover
+        # Start with a leftover (ms → s is still < spawn_time)
+        current_ts_ms = [(spawn_time - 10.0) * 1000]  # 990_000 ms → 990.0 s
 
         node, _ = _make_node(
             proc=proc,
-            read_snapshot_fn=lambda p: {"heartbeat_ts": current_ts[0]},
+            read_snapshot_fn=lambda p: {"heartbeat_ts": current_ts_ms[0]},
         )
         node.start(now=spawn_time)
 
@@ -929,25 +947,207 @@ class TestStaleLeftoverHeartbeat:
         node.tick(now=spawn_time + STARTUP_GRACE_S - 5.0)
         assert node.state == NodeState.STARTING
 
-        # Fresh heartbeat from this process appears
-        fresh_ts = spawn_time + STARTUP_GRACE_S - 4.0  # >= spawn_time
-        current_ts[0] = fresh_ts
+        # Fresh heartbeat from THIS process: ms value converts to >= spawn_time
+        fresh_ts_ms = (spawn_time + STARTUP_GRACE_S - 4.0) * 1000  # 1026_000 ms → 1026.0 s
+        current_ts_ms[0] = fresh_ts_ms
         node.tick(now=spawn_time + STARTUP_GRACE_S - 3.0)
         assert node.state == NodeState.RUNNING
 
     def test_genuinely_stale_fresh_session_heartbeat_detected_as_hang(self) -> None:
-        """A heartbeat_ts >= spawn_time but older than HEARTBEAT_STALE_S IS a hang."""
+        """A heartbeat from THIS session (ms→s >= spawn_time) but age > STALE_S → hang.
+
+        Heartbeat in snapshot is in MILLISECONDS.  After ms→s conversion the
+        value must be >= spawn_time (so it is NOT treated as a leftover) but
+        the age must exceed HEARTBEAT_STALE_S.
+        """
         proc = _make_proc(poll_return=None)
         spawn_time = 1000.0
-        # Heartbeat from THIS session (>= spawn_time) but written long ago
-        fresh_session_hb = spawn_time + 1.0
+        # Heartbeat from THIS session: ms value converts to 1001.0 s >= spawn_time=1000.0
+        fresh_session_hb_ms = (spawn_time + 1.0) * 1000  # 1001_000 ms → 1001.0 s
+        fresh_session_hb_s = spawn_time + 1.0             # 1001.0 s (for now_check calc)
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=fresh_session_hb)
+        node, _ = _make_node(proc=proc, heartbeat_ts=fresh_session_hb_ms)
         node.start(now=spawn_time)
         node._first_heartbeat_seen = True  # pretend first HB was seen
         node._state = NodeState.RUNNING
 
         # Tick at a time where age = HEARTBEAT_STALE_S + 1 → real hang
-        now_check = fresh_session_hb + HEARTBEAT_STALE_S + 1.0
+        now_check = fresh_session_hb_s + HEARTBEAT_STALE_S + 1.0
         node.tick(now=now_check)
         assert node.state == NodeState.RESTARTING
+
+
+# ── 13. FIX 1 (JD-R1): heartbeat ms-scale unit tests ─────────────────────────
+
+
+class TestHeartbeatMsConversion:
+    """Verify _get_heartbeat_ts converts ms→s correctly with realistic ms values.
+
+    The real publisher writes ``heartbeat_ts = int(time.time() * 1000)``, so
+    values look like 1_750_000_000_000 (≈ year 2025).  All comparisons in
+    ``tick()`` use wall-clock seconds, so the conversion must be exact.
+    """
+
+    def test_fresh_ms_heartbeat_within_stale_window_not_stale(self) -> None:
+        """A fresh ms heartbeat written 1 s ago is NOT detected as stale."""
+        proc = _make_proc(poll_return=None)
+        now_s = 1_750_000_000.0           # realistic wall-clock seconds
+        spawn_time = now_s - 10.0         # spawned 10 s ago
+
+        # Heartbeat written 1 s ago — within the stale window
+        hb_ms = (now_s - 1.0) * 1000     # realistic ms timestamp
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node.start(now=spawn_time)
+        node._first_heartbeat_seen = True
+        node._state = NodeState.RUNNING
+
+        node.tick(now=now_s)
+        assert node.state == NodeState.RUNNING
+        proc.kill.assert_not_called()
+
+    def test_ms_heartbeat_older_than_stale_threshold_triggers_hang(self) -> None:
+        """An ms heartbeat older than HEARTBEAT_STALE_S → hang → kill + restart."""
+        proc = _make_proc(poll_return=None)
+        now_s = 1_750_000_000.0
+        spawn_time = now_s - 100.0        # spawned 100 s ago
+
+        # Heartbeat written HEARTBEAT_STALE_S + 5 seconds ago → stale
+        hb_ms = (now_s - HEARTBEAT_STALE_S - 5.0) * 1000
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node.start(now=spawn_time)
+        node._first_heartbeat_seen = True
+        node._state = NodeState.RUNNING
+
+        node.tick(now=now_s)
+
+        proc.kill.assert_called_once()
+        assert node.state == NodeState.RESTARTING
+
+    def test_leftover_ms_heartbeat_from_before_spawn_treated_as_absent(self) -> None:
+        """A leftover ms heartbeat from the previous session is treated as absent.
+
+        This means startup-grace applies (not the stale-hang path) so the new
+        process is NOT killed on the first tick.
+        """
+        proc = _make_proc(poll_return=None)
+        now_s = 1_750_000_000.0
+        spawn_time = now_s               # just spawned
+
+        # Leftover: written 60 s before this process spawned
+        hb_ms = (spawn_time - 60.0) * 1000   # ms → s is 60 s before spawn_time
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node.start(now=spawn_time)
+
+        # First tick within startup grace — leftover must not trigger a kill
+        node.tick(now=spawn_time + 5.0)
+        assert node.state == NodeState.STARTING   # grace period active
+        proc.kill.assert_not_called()
+
+
+# ── 14. FIX 4 (JD-R1): single-token compat bypass guard ─────────────────────
+
+
+class TestCompatSingleTokenGuard:
+    """FIX 4: --execution-mode=compat_fixed_slippage (single-token form) must
+    be stripped from extra_args just like the two-token form.
+    """
+
+    def test_single_token_compat_stripped(self) -> None:
+        """--execution-mode=compat_fixed_slippage is never forwarded to the child."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(extra_args=["--execution-mode=compat_fixed_slippage"])
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "compat_fixed_slippage" not in joined
+
+    def test_two_token_compat_still_stripped(self) -> None:
+        """The original two-token form still works (regression guard)."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(extra_args=["--execution-mode", "compat_fixed_slippage"])
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "compat_fixed_slippage" not in joined
+
+    def test_other_execution_mode_single_token_passes_through(self) -> None:
+        """--execution-mode=nautilus_l2_fill (not compat) is forwarded unchanged."""
+        spawned_cmds: list[list[str]] = []
+
+        def capture_spawn(cmd: list[str]) -> MagicMock:
+            spawned_cmds.append(cmd)
+            return _make_proc()
+
+        spec = _make_spec(extra_args=["--execution-mode=nautilus_l2_fill"])
+        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node.start(0.0)
+
+        joined = " ".join(spawned_cmds[0])
+        assert "--execution-mode=nautilus_l2_fill" in joined
+
+
+# ── 15. FIX 5 (JD-R1): bootstrap isolation in start_all ────────────────────
+
+
+class TestBootstrapIsolation:
+    """FIX 5: a non-spawn exception escaping start() must not prevent siblings
+    from starting.  start_all wraps each ns.start() in its own try/except.
+    """
+
+    def test_start_raising_unexpectedly_siblings_still_start(self) -> None:
+        """If one node's start() raises outside the spawn try/except, siblings start."""
+        started = []
+
+        class BootstrapBadNode(NodeSupervisor):
+            def start(self, now: float) -> None:
+                raise RuntimeError("unexpected bootstrap error escaping start()")
+
+        class GoodNode(NodeSupervisor):
+            def start(self, now: float) -> None:
+                started.append(self.spec.name)
+
+        spec_bad = _make_spec(name="bad_bs", session_id="sid_bad_bs")
+        spec_good = _make_spec(name="good_bs", session_id="sid_good_bs")
+
+        bad_node = BootstrapBadNode(spec_bad, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        good_node = GoodNode(spec_good, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+
+        sup = TradingSupervisor([bad_node, good_node])
+        # Must not raise despite bad_node.start() raising
+        sup.start_all(now=0.0)
+
+        assert "good_bs" in started, (
+            "good node was not started — bootstrap isolation broken"
+        )
+
+    def test_start_all_does_not_propagate_exception(self) -> None:
+        """start_all itself must not raise even when a node's start() raises."""
+        class AlwaysRaisesNode(NodeSupervisor):
+            def start(self, now: float) -> None:
+                raise ValueError("always bad")
+
+        spec = _make_spec(name="always_bad", session_id="sid_always_bad")
+        node = AlwaysRaisesNode(spec, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        sup = TradingSupervisor([node])
+
+        try:
+            sup.start_all(now=0.0)
+        except Exception as exc:
+            pytest.fail(
+                f"start_all raised unexpectedly: {type(exc).__name__}: {exc}"
+            )

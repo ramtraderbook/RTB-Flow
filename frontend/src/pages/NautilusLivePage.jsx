@@ -48,10 +48,18 @@ export default function NautilusLivePage() {
   const showSelector = sessions.length >= 2
 
   // Determine the sessionId to pass to the panel.
-  // null            → panel uses legacy WS hook (existing single-session flow)
-  // "_legacy"       → panel uses the per-session REST hook for the legacy snapshot
-  // "<id>"          → panel polls /sessions/<id>/state
-  const panelSessionId = showSelector ? selectedId : null
+  //
+  // Route to the per-session REST hook whenever the effective selected session
+  // is a real per-session (supervised) node, regardless of whether the
+  // selector is currently shown.  This fixes the single-node case: when
+  // exactly one non-_legacy session is discovered, panelSessionId must be
+  // that session's id so the panel polls /sessions/<id>/state instead of
+  // falling through to the legacy singleton snapshot (which is empty for a
+  // supervised node that writes to logs/sessions/<id>/).
+  //
+  // null        → panel uses legacy WS hook (zero sessions, or _legacy)
+  // "<real-id>" → panel polls /sessions/<id>/state
+  const panelSessionId = (selectedId && selectedId !== '_legacy') ? selectedId : null
 
   return (
     <div>

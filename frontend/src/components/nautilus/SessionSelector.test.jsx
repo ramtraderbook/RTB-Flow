@@ -210,14 +210,43 @@ describe('NautilusLivePage', () => {
     expect(screen.queryByText('RUNNING')).not.toBeInTheDocument()
   })
 
-  it('passes null sessionId to panel when single session (legacy WS flow)', () => {
+  it('passes the real sessionId to panel when single per-session node (not _legacy)', () => {
+    // FIX 2: a single supervised node must route to the per-session REST hook,
+    // not fall back to null (which would poll the legacy singleton snapshot).
     vi.mocked(useNautilusSessions).mockReturnValue({
-      sessions: [RUNNING_SESSION],
+      sessions: [RUNNING_SESSION],  // session_id: 'momentum_long_20260623'
       isLoading: false,
     })
     render(<NautilusLivePage />)
     const panel = screen.getByTestId('panel-stub')
-    // null sessionId → panel uses legacy WS hook
+    expect(panel.getAttribute('data-session-id')).toBe(RUNNING_SESSION.session_id)
+  })
+
+  it('passes null to panel when single session is _legacy (uses legacy WS hook)', () => {
+    // A _legacy session must still route through the legacy WS path (null sessionId).
+    const legacySession = {
+      session_id: '_legacy',
+      strategy: 'legacy',
+      status: 'running',
+      heartbeat_ts: Date.now(),
+      fresh: true,
+      capital: 1000.0,
+      pnl_pct: 0.0,
+      position: null,
+    }
+    vi.mocked(useNautilusSessions).mockReturnValue({
+      sessions: [legacySession],
+      isLoading: false,
+    })
+    render(<NautilusLivePage />)
+    const panel = screen.getByTestId('panel-stub')
+    expect(panel.getAttribute('data-session-id')).toBe('null')
+  })
+
+  it('passes null to panel when there are zero sessions', () => {
+    vi.mocked(useNautilusSessions).mockReturnValue({ sessions: [], isLoading: false })
+    render(<NautilusLivePage />)
+    const panel = screen.getByTestId('panel-stub')
     expect(panel.getAttribute('data-session-id')).toBe('null')
   })
 

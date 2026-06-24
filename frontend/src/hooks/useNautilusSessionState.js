@@ -60,13 +60,21 @@ export default function useNautilusSessionState(sessionId) {
   }, [flushPending])
 
   useEffect(() => {
-    mountedRef.current = true
+    // Per-effect cancellation flag.  Each effect instance gets its own `active`
+    // so that an in-flight fetch started for session A cannot apply its result
+    // after the effect has been cleaned up and a new effect for session B has
+    // already started.  The shared `mountedRef` is kept only as a secondary
+    // guard inside `applySnapshot` / `flushPending` to prevent setState after
+    // full component unmount — it is NOT relied upon here for the session-switch
+    // race because cleanup sets it false then the new effect immediately resets
+    // it to true, allowing the stale fetch to slip through.
+    let active = true
 
     // No sessionId → reset to offline immediately
     if (!sessionId) {
       setState(null)
       setIsConnected(false)
-      return
+      return () => { active = false }
     }
 
     let intervalId = null
@@ -76,18 +84,19 @@ export default function useNautilusSessionState(sessionId) {
         const resp = await fetch(
           `${BASE_URL}/api/nautilus/live/sessions/${encodeURIComponent(sessionId)}/state`,
         )
-        if (!mountedRef.current) return
+        if (!active) return
         if (resp.ok) {
           const data = await resp.json()
-          if (!mountedRef.current) return
+          if (!active) return
           setIsConnected(true)
           applySnapshot(data)
         } else {
+          if (!active) return
           setIsConnected(false)
           applySnapshot(null)
         }
       } catch {
-        if (mountedRef.current) {
+        if (active) {
           setIsConnected(false)
           applySnapshot(null)
         }
@@ -98,7 +107,7 @@ export default function useNautilusSessionState(sessionId) {
     intervalId = setInterval(fetchState, POLL_MS)
 
     return () => {
-      mountedRef.current = false
+      active = false
       if (intervalId) clearInterval(intervalId)
       if (throttleTimer.current) clearTimeout(throttleTimer.current)
     }

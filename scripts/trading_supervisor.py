@@ -213,13 +213,18 @@ class NodeSupervisor:
             "--strategy", self.spec.strategy,
             "--session-id", self.spec.session_id,
         ]
-        # Forward extra_args with fidelity guard (skip compat flag + its value)
+        # Forward extra_args with fidelity guard (skip compat flag + its value).
+        # Handles both two-token form (``--execution-mode compat_fixed_slippage``)
+        # and single-token form (``--execution-mode=compat_fixed_slippage``).
+        # Other ``--execution-mode=<value>`` tokens (e.g. ``nautilus_l2_fill``)
+        # are forwarded unchanged.
         skip_next = False
         for idx, arg in enumerate(self.spec.extra_args):
             if skip_next:
                 skip_next = False
                 continue
             if arg == "--execution-mode":
+                # Two-token form: --execution-mode compat_fixed_slippage
                 next_val = (
                     self.spec.extra_args[idx + 1]
                     if idx + 1 < len(self.spec.extra_args)
@@ -233,6 +238,17 @@ class NodeSupervisor:
                     )
                     skip_next = True
                     continue
+            elif arg.startswith("--execution-mode="):
+                # Single-token form: --execution-mode=compat_fixed_slippage
+                _val = arg.split("=", 1)[1]
+                if _val == "compat_fixed_slippage":
+                    self._log.warning(
+                        "[%s] FIDELITY GUARD: blocked --execution-mode="
+                        "compat_fixed_slippage from extra_args",
+                        self.spec.name,
+                    )
+                    continue  # drop; do not append
+                # Other --execution-mode=<X> values pass through below
             cmd.append(arg)
         return cmd
 
@@ -286,12 +302,26 @@ class NodeSupervisor:
             return None
 
     def _get_heartbeat_ts(self) -> Optional[float]:
-        """Return ``heartbeat_ts`` from the per-session snapshot, or ``None``."""
+        """Return ``heartbeat_ts`` from the per-session snapshot in SECONDS, or ``None``.
+
+        The publisher (run_live_nautilus.py) writes ``heartbeat_ts`` in
+        milliseconds (``int(time.time() * 1000)``).  This method converts to
+        seconds so the result shares the same unit as ``_spawn_time`` and the
+        ``now`` parameter passed to ``tick()`` (both wall-clock seconds via
+        ``time.time()``).  Without this conversion the leftover-heartbeat guard
+        (``heartbeat_ts < _spawn_time``) and the age comparison
+        (``now - heartbeat_ts``) both produce wildly wrong results.
+        """
         snap = self._read_snapshot_fn(self._snapshot_file)
         if snap is None:
             return None
         ts = snap.get("heartbeat_ts")
-        return float(ts) if ts is not None else None
+        if ts is None:
+            return None
+        try:
+            return float(ts) / 1000.0
+        except (TypeError, ValueError):
+            return None
 
     # ── Stop-file check ───────────────────────────────────────────────────────
 
@@ -558,9 +588,26 @@ class TradingSupervisor:
     # ── Lifecycle helpers ─────────────────────────────────────────────────────
 
     def start_all(self, now: float) -> None:
-        """Spawn all node processes."""
+        """Spawn all node processes.
+
+        Each ``NodeSupervisor.start()`` call is guarded by a try/except so that
+        a non-spawn bootstrap error in one node (e.g. an unexpected exception
+        in ``_build_cmd`` or pre-spawn state setup) cannot prevent sibling
+        nodes from starting.  Spawn errors raised *inside* ``start()`` are
+        already caught there; this guard covers exceptions that escape
+        ``start()`` entirely.
+        """
         for ns in self._supervisors:
-            ns.start(now)
+            try:
+                ns.start(now)
+            except Exception as exc:
+                self._log.error(
+                    "[%s] unexpected bootstrap error in start_all — "
+                    "siblings continue: %s: %s",
+                    ns.name,
+                    type(exc).__name__,
+                    exc,
+                )
 
     def tick_all(self, now: float) -> None:
         """Run one supervision tick for every node (per-process isolated).
