@@ -243,15 +243,35 @@ class NodeSupervisor:
         return subprocess.Popen(cmd, cwd=self._project_root)
 
     def start(self, now: float) -> None:
-        """Spawn the node process and enter STARTING state."""
+        """Spawn the node process and enter STARTING state.
+
+        If ``spawn_fn`` raises (e.g. ``FileNotFoundError`` for a bad venv path,
+        ``PermissionError``, or any ``OSError``), the exception is caught here,
+        ``_process`` is set to ``None``, and the node is routed through the
+        normal crash path (``_on_crash``) so it enters RESTARTING (with
+        per-node backoff) or HALTED (if the ceiling is hit).  The caller — and
+        all sibling nodes — are never exposed to the exception.
+        """
         cmd = self._build_cmd()
         self._log.info("[%s] spawn: %s", self.spec.name, " ".join(cmd))
-        self._process = self._spawn_fn(cmd)
+        # Reset state before attempt so _on_crash has a consistent baseline.
         self._spawn_time = now
         self._state = NodeState.STARTING
         self._first_heartbeat_seen = False
         self._stable_since = None
         self._restart_due_at = None
+        try:
+            self._process = self._spawn_fn(cmd)
+        except Exception as exc:
+            self._log.error(
+                "[%s] spawn failed (%s: %s) — routing through crash path; "
+                "siblings unaffected",
+                self.spec.name,
+                type(exc).__name__,
+                exc,
+            )
+            self._process = None
+            self._on_crash(now, exit_code=-1)
 
     # ── Snapshot reading ──────────────────────────────────────────────────────
 
@@ -430,6 +450,17 @@ class NodeSupervisor:
         # ── Hang check: child alive, check heartbeat freshness ───────────────
         heartbeat_ts = self._get_heartbeat_ts()
 
+        # Treat a heartbeat that predates this process's spawn_time as absent.
+        # On auto-restart a leftover snapshot.json from the previous session
+        # carries an old heartbeat_ts.  If we accepted it, the node would be
+        # killed within the first tick because age > HEARTBEAT_STALE_S —
+        # creating a restart-kill loop before the new process can write its
+        # first snapshot.  The spawn-time comparison is race-free: no new
+        # process can write a heartbeat_ts equal to or after _spawn_time until
+        # it actually starts up.
+        if heartbeat_ts is not None and heartbeat_ts < self._spawn_time:
+            heartbeat_ts = None  # leftover from previous session — ignore
+
         if heartbeat_ts is None:
             if not self._first_heartbeat_seen:
                 # Startup grace: allow time for node to write its first snapshot
@@ -532,9 +563,25 @@ class TradingSupervisor:
             ns.start(now)
 
     def tick_all(self, now: float) -> None:
-        """Run one supervision tick for every node (per-process isolated)."""
+        """Run one supervision tick for every node (per-process isolated).
+
+        Each per-node ``tick()`` is guarded by a try/except so that an
+        unexpected exception in one node's tick never prevents sibling nodes
+        from being ticked.  This is belt-and-suspenders alongside the
+        spawn-exception handling in ``NodeSupervisor.start()``; together they
+        guarantee that no single node can bring down the supervision loop.
+        """
         for ns in self._supervisors:
-            ns.tick(now)
+            try:
+                ns.tick(now)
+            except Exception as exc:
+                self._log.error(
+                    "[%s] unexpected exception in tick — skipping to protect "
+                    "sibling nodes: %s: %s",
+                    ns.name,
+                    type(exc).__name__,
+                    exc,
+                )
 
     def all_terminal(self) -> bool:
         """Return True when all nodes are STOPPED or HALTED."""

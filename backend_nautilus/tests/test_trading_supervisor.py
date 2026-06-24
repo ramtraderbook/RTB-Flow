@@ -794,3 +794,160 @@ class TestCLIParsing:
         assert len(specs) == 1
         assert specs[0].strategy == "momentum_long"
         assert specs[0].session_id == "ml_001"
+
+
+# ── 11. FIX 1: spawn exception isolation ──────────────────────────────────────
+
+
+class TestSpawnExceptionIsolation:
+    """FIX 1: spawn failures must be caught and routed through crash path.
+
+    The supervision loop for all sibling nodes must continue even when one
+    node's spawn_fn raises (FileNotFoundError, PermissionError, OSError).
+    """
+
+    def test_spawn_filenotfound_does_not_raise(self) -> None:
+        """spawn_fn raising FileNotFoundError must not propagate out of start()."""
+        def bad_spawn(cmd: list[str]) -> Any:
+            raise FileNotFoundError("fake venv python not found")
+
+        spec = _make_spec(name="bad_node", session_id="sid_bad_fnf")
+        node = NodeSupervisor(spec, PROJECT_ROOT, spawn_fn=bad_spawn)
+        # Must not raise; crash path must have been entered
+        node.start(now=0.0)
+        assert node.state in (NodeState.RESTARTING, NodeState.HALTED)
+
+    def test_spawn_oserror_routes_to_restarting(self) -> None:
+        """spawn_fn raising OSError routes node to RESTARTING on first failure."""
+        def bad_spawn(cmd: list[str]) -> Any:
+            raise OSError("permission denied")
+
+        spec = _make_spec(name="bad_node", session_id="sid_bad_oserr")
+        node = NodeSupervisor(spec, PROJECT_ROOT, spawn_fn=bad_spawn)
+        node.start(now=0.0)
+        assert node.state == NodeState.RESTARTING
+        assert node._restart_due_at is not None
+
+    def test_spawn_failure_sibling_nodes_keep_running(self) -> None:
+        """spawn_fn raising for one node must not prevent sibling nodes from spawning."""
+        def bad_spawn(cmd: list[str]) -> Any:
+            raise FileNotFoundError("bad venv path")
+
+        good_proc = _make_proc(poll_return=None)
+
+        spec_bad = _make_spec(name="bad", session_id="sid_bad_sib")
+        spec_good = _make_spec(name="good", session_id="sid_good_sib")
+
+        node_bad = NodeSupervisor(spec_bad, PROJECT_ROOT, spawn_fn=bad_spawn)
+        node_good, _ = _make_node(spec_good, proc=good_proc)
+
+        sup = TradingSupervisor([node_bad, node_good])
+        # start_all must not raise even though bad node's spawn raises
+        sup.start_all(now=0.0)
+
+        assert node_bad.state in (NodeState.RESTARTING, NodeState.HALTED)
+        # good node spawned successfully → STARTING
+        assert node_good.state == NodeState.STARTING
+
+    def test_tick_exception_does_not_stop_sibling_ticks(self) -> None:
+        """Unexpected exception inside one node's tick() must not prevent sibling ticks."""
+        good_tick_called = [False]
+
+        class GoodNode(NodeSupervisor):
+            def tick(self, now: float) -> None:
+                good_tick_called[0] = True
+
+        class BadNode(NodeSupervisor):
+            def tick(self, now: float) -> None:
+                raise RuntimeError("unexpected bug in tick")
+
+        spec_bad = _make_spec(name="bad_tick", session_id="sid_bad_tick")
+        spec_good = _make_spec(name="good_tick", session_id="sid_good_tick")
+
+        bad_node = BadNode(spec_bad, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        good_node = GoodNode(spec_good, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+
+        sup = TradingSupervisor([bad_node, good_node])
+        # tick_all must not raise despite bad_node.tick() raising
+        sup.tick_all(now=10.0)
+
+        assert good_tick_called[0], (
+            "good node's tick was not called — sibling isolation broken by exception"
+        )
+
+
+# ── 12. FIX 2: stale leftover snapshot heartbeat on restart ──────────────────
+
+
+class TestStaleLeftoverHeartbeat:
+    """FIX 2: heartbeat_ts that predates _spawn_time is a leftover from the
+    previous session and must be treated as 'no heartbeat yet from THIS process'.
+
+    This prevents a restart-kill loop when auto-restart finds a stale
+    snapshot.json from the previous session.
+    """
+
+    def test_leftover_heartbeat_does_not_kill_during_grace(self) -> None:
+        """heartbeat_ts < spawn_time is ignored; node stays in STARTING during grace."""
+        proc = _make_proc(poll_return=None)  # alive
+        spawn_time = 1000.0
+        old_heartbeat = spawn_time - 10.0  # belongs to previous session
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat)
+        node.start(now=spawn_time)
+
+        node.tick(now=spawn_time + STARTUP_GRACE_S - 1.0)
+        assert node.state == NodeState.STARTING
+        proc.kill.assert_not_called()
+
+    def test_leftover_heartbeat_triggers_hang_after_grace_expires(self) -> None:
+        """After grace expires with only a leftover heartbeat, treated as hang."""
+        proc = _make_proc(poll_return=None)  # alive
+        spawn_time = 1000.0
+        old_heartbeat = spawn_time - 10.0  # previous session's heartbeat
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat)
+        node.start(now=spawn_time)
+
+        # Grace expired and still no fresh heartbeat from this process
+        node.tick(now=spawn_time + STARTUP_GRACE_S + 1.0)
+        assert node.state == NodeState.RESTARTING
+
+    def test_fresh_session_heartbeat_restores_normal_liveness(self) -> None:
+        """Once heartbeat_ts >= spawn_time, node transitions to RUNNING normally."""
+        proc = _make_proc(poll_return=None)
+        spawn_time = 1000.0
+        current_ts = [spawn_time - 10.0]  # start with leftover
+
+        node, _ = _make_node(
+            proc=proc,
+            read_snapshot_fn=lambda p: {"heartbeat_ts": current_ts[0]},
+        )
+        node.start(now=spawn_time)
+
+        # Within grace with leftover: stays STARTING
+        node.tick(now=spawn_time + STARTUP_GRACE_S - 5.0)
+        assert node.state == NodeState.STARTING
+
+        # Fresh heartbeat from this process appears
+        fresh_ts = spawn_time + STARTUP_GRACE_S - 4.0  # >= spawn_time
+        current_ts[0] = fresh_ts
+        node.tick(now=spawn_time + STARTUP_GRACE_S - 3.0)
+        assert node.state == NodeState.RUNNING
+
+    def test_genuinely_stale_fresh_session_heartbeat_detected_as_hang(self) -> None:
+        """A heartbeat_ts >= spawn_time but older than HEARTBEAT_STALE_S IS a hang."""
+        proc = _make_proc(poll_return=None)
+        spawn_time = 1000.0
+        # Heartbeat from THIS session (>= spawn_time) but written long ago
+        fresh_session_hb = spawn_time + 1.0
+
+        node, _ = _make_node(proc=proc, heartbeat_ts=fresh_session_hb)
+        node.start(now=spawn_time)
+        node._first_heartbeat_seen = True  # pretend first HB was seen
+        node._state = NodeState.RUNNING
+
+        # Tick at a time where age = HEARTBEAT_STALE_S + 1 → real hang
+        now_check = fresh_session_hb + HEARTBEAT_STALE_S + 1.0
+        node.tick(now=now_check)
+        assert node.state == NodeState.RESTARTING
