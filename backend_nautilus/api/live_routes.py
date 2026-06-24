@@ -27,6 +27,10 @@ Routes:
       Write the stop-file (logs/live_paper_stop.request). The runner's
       _StopFileWatcherThread detects it and triggers node.stop() for graceful
       shutdown (node.stop -> _save_state -> recorder.flush -> dispose).
+      NOTE: targets the legacy singleton stop-file only. A node launched with
+      --session-id watches logs/sessions/<id>/stop.request instead, so it is
+      NOT stoppable via this endpoint — the trading supervisor (PR2b) owns
+      per-session stop signalling.
 
 Path resolution uses Path(__file__).parent to anchor to the project root
 regardless of cwd at uvicorn launch — same pattern as backtest_routes.py.

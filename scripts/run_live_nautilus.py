@@ -249,6 +249,14 @@ def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str
     _default_state = os.path.join(PROJECT_ROOT, "logs", "live_paper_state.json")
     if hasattr(args, "state_file") and args.state_file != _default_state:
         state_file = args.state_file
+        if getattr(args, "session_id", None):
+            # Split-brain: state lives outside the session dir while snapshot/stop
+            # stay inside it. The supervisor (PR2b) never combines these flags.
+            logging.getLogger(__name__).warning(
+                "--state-file overrides the per-session state path while --session-id "
+                "keeps snapshot/stop in logs/sessions/%s — these paths now diverge.",
+                args.session_id,
+            )
 
     return state_file, snapshot_file, snapshot_file_tmp, stop_file
 
