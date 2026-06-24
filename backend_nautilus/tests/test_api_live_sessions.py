@@ -1,0 +1,356 @@
+"""Tests for the multi-session discovery endpoints added in PR2c.
+
+Tests run without the Nautilus venv — validates session discovery, per-session
+state serving, halted detection, and freshness logic.
+
+Run:
+    pytest backend_nautilus/tests/test_api_live_sessions.py -v
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+# Skip when FastAPI is unavailable (e.g. in the Nautilus-only venv).
+pytest.importorskip("fastapi")
+
+
+# ── Build a minimal FastAPI test app ──────────────────────────────────────────
+
+def _make_test_app():
+    from fastapi import FastAPI
+    from backend_nautilus.api.live_routes import router
+    app = FastAPI()
+    app.include_router(router)
+    return app
+
+
+@pytest.fixture
+def client():
+    from fastapi.testclient import TestClient
+    app = _make_test_app()
+    with TestClient(app) as c:
+        yield c
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+def _fresh_snapshot(strategy: str = "test_strategy", capital: float = 1000.0) -> dict:
+    """Return a snapshot dict with a current heartbeat_ts (looks live)."""
+    return {
+        "status": "running",
+        "strategy": strategy,
+        "capital": capital,
+        "pnl_pct": 0.5,
+        "position": None,
+        "heartbeat_ts": int(time.time() * 1000),
+    }
+
+
+def _stale_snapshot(strategy: str = "old_strategy") -> dict:
+    """Return a snapshot dict with an old heartbeat_ts (orphan/dead session)."""
+    return {
+        "status": "running",
+        "strategy": strategy,
+        "capital": 500.0,
+        "pnl_pct": -0.2,
+        "position": None,
+        "heartbeat_ts": 1748000000000,  # far in the past
+    }
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+# ── GET /api/nautilus/live/sessions — empty ───────────────────────────────────
+
+def test_list_sessions_empty_when_no_sessions(client, tmp_path):
+    """Returns an empty list when no sessions dir and no legacy snapshot exist."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"  # does not exist
+    legacy_file = tmp_path / "nonexistent_snapshot.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
+# ── GET /api/nautilus/live/sessions — per-session running ────────────────────
+
+def test_list_sessions_includes_running_per_session(client, tmp_path):
+    """A per-session snapshot with a fresh heartbeat is listed as running."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    snap_path = sessions_dir / "momentum_long_20260623_091500" / "snapshot.json"
+    _write_json(snap_path, _fresh_snapshot("momentum_long"))
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    s = data[0]
+    assert s["session_id"] == "momentum_long_20260623_091500"
+    assert s["strategy"] == "momentum_long"
+    assert s["status"] == "running"
+    assert s["fresh"] is True
+    assert s["capital"] == 1000.0
+
+
+# ── GET /api/nautilus/live/sessions — per-session offline (stale) ─────────────
+
+def test_list_sessions_marks_stale_session_as_offline(client, tmp_path):
+    """A per-session snapshot with an old heartbeat is listed as offline."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    snap_path = sessions_dir / "dead_session_001" / "snapshot.json"
+    _write_json(snap_path, _stale_snapshot("absorption_fade"))
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["status"] == "offline"
+    assert data[0]["fresh"] is False
+
+
+# ── GET /api/nautilus/live/sessions — halted (gaveup.json present) ────────────
+
+def test_list_sessions_marks_halted_when_gaveup_present(client, tmp_path):
+    """A session with gaveup.json is listed as halted regardless of snapshot freshness."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "exhausted_session"
+    snap_path = session_dir / "snapshot.json"
+    _write_json(snap_path, _fresh_snapshot("scalp_v1"))
+    # Create gaveup marker
+    (session_dir / "gaveup.json").write_text(
+        json.dumps({"reason": "max_restarts_exceeded"}), encoding="utf-8"
+    )
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["status"] == "halted"
+    assert data[0]["session_id"] == "exhausted_session"
+
+
+# ── GET /api/nautilus/live/sessions — legacy singleton included ───────────────
+
+def test_list_sessions_includes_legacy_singleton(client, tmp_path):
+    """The legacy singleton (API-launched via /start) is included as session_id='_legacy'."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"  # no per-session dirs
+    legacy_file = tmp_path / "live_state_snapshot.json"
+    _write_json(legacy_file, _fresh_snapshot("squeeze_breakout", 2000.0))
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    data = resp.json()
+    assert len(data) == 1
+    s = data[0]
+    assert s["session_id"] == "_legacy"
+    assert s["strategy"] == "squeeze_breakout"
+    assert s["status"] == "running"
+    assert s["capital"] == 2000.0
+
+
+# ── GET /api/nautilus/live/sessions — both sources ────────────────────────────
+
+def test_list_sessions_combines_both_sources(client, tmp_path):
+    """Both per-session and legacy snapshot are returned when both exist."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    snap_path = sessions_dir / "momentum_long_001" / "snapshot.json"
+    _write_json(snap_path, _fresh_snapshot("momentum_long"))
+
+    legacy_file = tmp_path / "live_state_snapshot.json"
+    _write_json(legacy_file, _fresh_snapshot("squeeze_breakout"))
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    data = resp.json()
+    assert len(data) == 2
+    ids = {s["session_id"] for s in data}
+    assert "_legacy" in ids
+    assert "momentum_long_001" in ids
+
+
+# ── GET /api/nautilus/live/sessions/{id}/state — legacy ──────────────────────
+
+def test_get_session_state_legacy_returns_snapshot(client, tmp_path):
+    """GET /sessions/_legacy/state reads the singleton snapshot."""
+    import backend_nautilus.api.live_routes as mod
+    legacy_file = tmp_path / "live_state_snapshot.json"
+    snap = _fresh_snapshot("momentum_long", capital=1500.0)
+    _write_json(legacy_file, snap)
+
+    with patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions/_legacy/state")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "running"
+    assert data["capital"] == 1500.0
+
+
+def test_get_session_state_legacy_offline_when_stale(client, tmp_path):
+    """GET /sessions/_legacy/state returns offline when legacy snapshot is stale."""
+    import backend_nautilus.api.live_routes as mod
+    legacy_file = tmp_path / "live_state_snapshot.json"
+    _write_json(legacy_file, _stale_snapshot())
+
+    with patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions/_legacy/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "offline"
+
+
+def test_get_session_state_legacy_offline_when_missing(client, tmp_path):
+    """GET /sessions/_legacy/state returns offline when legacy file does not exist."""
+    import backend_nautilus.api.live_routes as mod
+    legacy_file = tmp_path / "no_such_file.json"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions/_legacy/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "offline"
+
+
+# ── GET /api/nautilus/live/sessions/{id}/state — per-session ─────────────────
+
+def test_get_session_state_per_session_returns_snapshot(client, tmp_path):
+    """GET /sessions/{id}/state returns the per-session snapshot."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "momentum_long_20260623_091500"
+    snap_path = sessions_dir / session_id / "snapshot.json"
+    snap = _fresh_snapshot("momentum_long", capital=777.0)
+    _write_json(snap_path, snap)
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.get(f"/api/nautilus/live/sessions/{session_id}/state")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "running"
+    assert data["capital"] == 777.0
+
+
+def test_get_session_state_per_session_offline_when_stale(client, tmp_path):
+    """GET /sessions/{id}/state returns offline when the per-session snapshot is stale."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "old_session_999"
+    snap_path = sessions_dir / session_id / "snapshot.json"
+    _write_json(snap_path, _stale_snapshot())
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.get(f"/api/nautilus/live/sessions/{session_id}/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "offline"
+
+
+def test_get_session_state_per_session_offline_when_missing(client, tmp_path):
+    """GET /sessions/{id}/state returns offline when the session directory is absent."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"  # empty dir
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.get("/api/nautilus/live/sessions/nonexistent_session/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "offline"
+
+
+# ── Router structure ──────────────────────────────────────────────────────────
+
+def test_router_has_sessions_list_route():
+    """live_routes exposes GET /api/nautilus/live/sessions."""
+    from backend_nautilus.api import live_routes
+    paths = [r.path for r in live_routes.router.routes]
+    assert "/api/nautilus/live/sessions" in paths
+
+
+def test_router_has_session_state_route():
+    """live_routes exposes GET /api/nautilus/live/sessions/{session_id}/state."""
+    from backend_nautilus.api import live_routes
+    paths = [r.path for r in live_routes.router.routes]
+    assert "/api/nautilus/live/sessions/{session_id}/state" in paths
+
+
+# ── Backward compatibility: existing /live/state unaffected ──────────────────
+
+def test_existing_live_state_still_works(client, tmp_path):
+    """GET /api/nautilus/live/state continues to work after PR2c changes."""
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "live_state_snapshot.json"
+    _write_json(snap_file, _fresh_snapshot("existing_strategy", capital=888.0))
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.get("/api/nautilus/live/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "running"
+    assert resp.json()["capital"] == 888.0
+
+
+# ── _read_snapshot path parameter ─────────────────────────────────────────────
+
+def test_read_snapshot_with_explicit_path(tmp_path):
+    """_read_snapshot(path) reads the specified file, not the global _SNAPSHOT_FILE."""
+    import backend_nautilus.api.live_routes as mod
+    custom_path = tmp_path / "custom_snapshot.json"
+    payload = {"status": "running", "capital": 42.0, "heartbeat_ts": int(time.time() * 1000)}
+    custom_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = mod._read_snapshot(custom_path)
+    assert result["capital"] == 42.0
+    assert result["status"] == "running"
+
+
+def test_read_snapshot_without_path_uses_default(tmp_path):
+    """_read_snapshot() without path falls back to _SNAPSHOT_FILE."""
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "fallback.json"
+    snap_file.write_text(json.dumps({"status": "offline"}), encoding="utf-8")
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        result = mod._read_snapshot()
+    assert result["status"] == "offline"
+
+
+# ── _snapshot_is_fresh path parameter ────────────────────────────────────────
+
+def test_snapshot_is_fresh_with_explicit_path(tmp_path):
+    """_snapshot_is_fresh uses the supplied path for the mtime fallback."""
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "fresh_snapshot.json"
+    snap_file.write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    # No heartbeat_ts → falls back to file mtime (just written = fresh)
+    assert mod._snapshot_is_fresh({"status": "running"}, snap_file) is True

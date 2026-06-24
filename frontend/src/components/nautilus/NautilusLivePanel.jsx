@@ -14,6 +14,7 @@
  */
 import { useMemo, useState, useEffect, useRef } from 'react'
 import useNautilusLive from '../../hooks/useNautilusLive'
+import useNautilusSessionState from '../../hooks/useNautilusSessionState'
 import EquityCurveChart from '../generator/EquityCurveChart'
 import RollingMetricsBar from './RollingMetricsBar'
 import TradesDetailTable from './TradesDetailTable'
@@ -353,8 +354,22 @@ function BottomTabs({ state }) {
 
 // ── NautilusLivePanel ──────────────────────────────────────────────────────────
 
-export default function NautilusLivePanel() {
-  const { state, isConnected } = useNautilusLive()
+/**
+ * @param {Object}      props
+ * @param {string|null} [props.sessionId=null]
+ *   When null or "_legacy", uses the existing WebSocket hook (backward-compat).
+ *   When set to a per-session ID (PR2b), polls the REST per-session endpoint instead.
+ */
+export default function NautilusLivePanel({ sessionId = null }) {
+  // Both hooks are ALWAYS called (React rules of hooks). The active one is
+  // selected below based on sessionId so the caller can control the data source.
+  const liveHook = useNautilusLive()
+  // Pass null to the session hook when not needed — it short-circuits and returns
+  // { state: null, isConnected: false } without any fetch.
+  const perSessionId = sessionId && sessionId !== '_legacy' ? sessionId : null
+  const sessionHook = useNautilusSessionState(perSessionId)
+
+  const { state, isConnected } = perSessionId ? sessionHook : liveHook
   const isRunning = isConnected && state && state.status === 'running'
 
   return (

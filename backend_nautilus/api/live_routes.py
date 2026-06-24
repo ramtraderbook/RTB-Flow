@@ -5,6 +5,17 @@ Routes:
       Returns current live_state_snapshot.json or {"status": "offline"} if the
       motor is not running (file absent or unreadable).
 
+- GET  /api/nautilus/live/sessions
+      Discover all running/halted sessions: scans logs/sessions/*/snapshot.json
+      (per-session, PR2b) AND the legacy singleton snapshot (id="_legacy").
+      Returns a lightweight list: session_id, strategy, status, heartbeat_ts,
+      fresh, capital, pnl_pct, position.
+
+- GET  /api/nautilus/live/sessions/{session_id}/state
+      Full snapshot for one session. For session_id="_legacy" reads the
+      singleton. Mirrors the shape of /live/state so NautilusLivePanel renders
+      unchanged.
+
 - WS   /ws/nautilus/live
       WebSocket: polls the snapshot file every 500ms, pushes updates when the
       file mtime changes. Handles WebSocketDisconnect and asyncio.CancelledError
@@ -67,6 +78,7 @@ _SNAPSHOT_FILE = _PROJECT_ROOT / "logs" / "live_state_snapshot.json"
 _STOP_FILE = _PROJECT_ROOT / "logs" / "live_paper_stop.request"
 _SESSION_LOG = _PROJECT_ROOT / "logs" / "live_paper_session.log"
 _STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
+_SESSIONS_DIR = _PROJECT_ROOT / "logs" / "sessions"  # per-session dirs (PR2b)
 _POLL_INTERVAL_S = 0.5
 _HEARTBEAT_STALE_S = 6.0  # seconds; publisher writes every 0.5s, so 6s detects dead orphan
 
@@ -105,27 +117,38 @@ class StartPaperBody(BaseModel):
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _read_snapshot() -> dict:
-    """Read and parse the snapshot file. Returns offline sentinel on any error."""
+def _get_mtime(path: Path) -> float:
+    """Return file mtime in seconds, or 0.0 if file absent/unreadable."""
     try:
-        if not _SNAPSHOT_FILE.exists():
-            return _OFFLINE_RESPONSE
-        with open(_SNAPSHOT_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as exc:
-        logger.debug("Could not read live snapshot: %s", exc)
-        return _OFFLINE_RESPONSE
-
-
-def _snapshot_mtime() -> float:
-    """Return file mtime or 0 if file absent."""
-    try:
-        return os.path.getmtime(_SNAPSHOT_FILE)
+        return os.path.getmtime(path)
     except OSError:
         return 0.0
 
 
-def _snapshot_is_fresh(snapshot: dict) -> bool:
+def _read_snapshot(path: Optional[Path] = None) -> dict:
+    """Read and parse a snapshot file. Returns offline sentinel on any error.
+
+    Args:
+        path: Snapshot file to read. Defaults to the legacy singleton
+              ``_SNAPSHOT_FILE`` when None.
+    """
+    p = path if path is not None else _SNAPSHOT_FILE
+    try:
+        if not p.exists():
+            return _OFFLINE_RESPONSE
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.debug("Could not read snapshot at %s: %s", p, exc)
+        return _OFFLINE_RESPONSE
+
+
+def _snapshot_mtime() -> float:
+    """Return legacy singleton snapshot mtime (backward-compat for WS endpoint)."""
+    return _get_mtime(_SNAPSHOT_FILE)
+
+
+def _snapshot_is_fresh(snapshot: dict, path: Optional[Path] = None) -> bool:
     """Return True only if the snapshot is a RUNNING session with a recent heartbeat.
 
     A snapshot file persists on disk after a session dies (crash, kill, or a
@@ -139,6 +162,11 @@ def _snapshot_is_fresh(snapshot: dict) -> bool:
 
     Heartbeat source preference: explicit ``heartbeat_ts`` field (sim/wall ms);
     falls back to the file mtime when the field is absent.
+
+    Args:
+        snapshot: Parsed snapshot dict.
+        path: Snapshot file path used for the mtime fallback. Defaults to the
+              legacy singleton ``_SNAPSHOT_FILE`` when None.
     """
     if snapshot.get("status") != "running":
         return False
@@ -149,8 +177,73 @@ def _snapshot_is_fresh(snapshot: dict) -> bool:
         except (TypeError, ValueError):
             pass
     # Fallback: no heartbeat field — use file mtime as the freshness signal.
-    mtime = _snapshot_mtime()
+    p = path if path is not None else _SNAPSHOT_FILE
+    mtime = _get_mtime(p)
     return mtime > 0.0 and (time.time() - mtime) < _HEARTBEAT_STALE_S
+
+
+def _discover_sessions() -> list:
+    """Discover all tracked sessions and return lightweight summary dicts.
+
+    Scans two sources:
+    1. ``logs/sessions/*/snapshot.json`` — per-session nodes (PR2b trading supervisor).
+       A ``gaveup.json`` sibling marks a node that hit its restart ceiling (halted).
+    2. ``logs/live_state_snapshot.json`` — legacy singleton (API-launched via /start).
+       Exposed as session_id="_legacy".
+
+    Both sources are included when present so the frontend can show all running
+    nodes regardless of how they were started.
+
+    Returns a list of dicts:
+        {session_id, strategy, status ("running"|"halted"|"offline"),
+         heartbeat_ts, fresh, capital, pnl_pct, position}
+    """
+    sessions = []
+
+    # 1. Per-session snapshots (PR2b: logs/sessions/<id>/snapshot.json)
+    if _SESSIONS_DIR.exists():
+        for snap_path in sorted(_SESSIONS_DIR.glob("*/snapshot.json")):
+            session_id = snap_path.parent.name
+            gaveup_path = snap_path.parent / "gaveup.json"
+            snapshot = _read_snapshot(snap_path)
+            fresh = _snapshot_is_fresh(snapshot, snap_path)
+            halted = gaveup_path.exists()
+
+            if halted:
+                status = "halted"
+            elif fresh:
+                status = "running"
+            else:
+                status = "offline"
+
+            sessions.append({
+                "session_id": session_id,
+                "strategy": snapshot.get("strategy", session_id),
+                "status": status,
+                "heartbeat_ts": snapshot.get("heartbeat_ts"),
+                "fresh": fresh,
+                "capital": snapshot.get("capital"),
+                "pnl_pct": snapshot.get("pnl_pct"),
+                "position": snapshot.get("position"),
+            })
+
+    # 2. Legacy singleton (logs/live_state_snapshot.json) → id="_legacy"
+    if _SNAPSHOT_FILE.exists():
+        snapshot = _read_snapshot()
+        fresh = _snapshot_is_fresh(snapshot)
+        status = "running" if fresh else "offline"
+        sessions.append({
+            "session_id": "_legacy",
+            "strategy": snapshot.get("strategy", "legacy"),
+            "status": status,
+            "heartbeat_ts": snapshot.get("heartbeat_ts"),
+            "fresh": fresh,
+            "capital": snapshot.get("capital"),
+            "pnl_pct": snapshot.get("pnl_pct"),
+            "position": snapshot.get("position"),
+        })
+
+    return sessions
 
 
 def _get_paper_venv_python() -> str:
@@ -243,6 +336,46 @@ async def get_live_state() -> dict:
     """
     snapshot = _read_snapshot()
     if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot):
+        return _OFFLINE_RESPONSE
+    return snapshot
+
+
+@router.get("/api/nautilus/live/sessions")
+async def list_sessions() -> list:
+    """Discover all tracked sessions and return lightweight summaries.
+
+    Scans both per-session snapshot dirs (PR2b) and the legacy singleton
+    (API-launched via /start). Each entry carries:
+        session_id, strategy, status ("running"|"halted"|"offline"),
+        heartbeat_ts, fresh (bool), capital, pnl_pct, position (or null).
+
+    Intended for a ≤4 Hz poll from the frontend session selector.
+    """
+    return _discover_sessions()
+
+
+@router.get("/api/nautilus/live/sessions/{session_id}/state")
+async def get_session_state(session_id: str) -> dict:
+    """Return the full snapshot for one session.
+
+    Mirrors the shape of GET /api/nautilus/live/state so the existing
+    NautilusLivePanel can render the per-session detail unchanged.
+
+    Args:
+        session_id: A per-session ID (e.g. "momentum_long_20260623_091500") or
+                    "_legacy" for the API-launched singleton snapshot.
+
+    Returns {"status": "offline"} when the snapshot is absent or stale.
+    """
+    if session_id == "_legacy":
+        snapshot = _read_snapshot()
+        if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot):
+            return _OFFLINE_RESPONSE
+        return snapshot
+
+    snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
+    snapshot = _read_snapshot(snap_path)
+    if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot, snap_path):
         return _OFFLINE_RESPONSE
     return snapshot
 

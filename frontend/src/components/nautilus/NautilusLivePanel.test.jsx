@@ -29,10 +29,15 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import NautilusLivePanel from './NautilusLivePanel'
 import useNautilusLive from '../../hooks/useNautilusLive'
+import useNautilusSessionState from '../../hooks/useNautilusSessionState'
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
 vi.mock('../../hooks/useNautilusLive', () => ({
+  default: vi.fn(() => ({ state: null, isConnected: false })),
+}))
+
+vi.mock('../../hooks/useNautilusSessionState', () => ({
   default: vi.fn(() => ({ state: null, isConnected: false })),
 }))
 
@@ -89,6 +94,10 @@ const OFFLINE_STATE = { status: 'offline' }
 
 function setHook(state, isConnected) {
   vi.mocked(useNautilusLive).mockReturnValue({ state, isConnected })
+}
+
+function setSessionHook(state, isConnected) {
+  vi.mocked(useNautilusSessionState).mockReturnValue({ state, isConnected })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -206,5 +215,50 @@ describe('NautilusLivePanel', () => {
       expect(screen.getByTestId('signal-log-stub')).toBeInTheDocument()
       expect(screen.queryByTestId('trades-table-stub')).not.toBeInTheDocument()
     })
+  })
+})
+
+// ── sessionId prop — data source selection (PR2c) ─────────────────────────────
+
+describe('NautilusLivePanel — sessionId prop', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+    vi.mocked(useNautilusSessionState).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('uses the WS hook when no sessionId is given (default null → legacy flow)', () => {
+    setHook(RUNNING_STATE, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    // session hook always called but with null → no poll
+    expect(vi.mocked(useNautilusSessionState)).toHaveBeenCalledWith(null)
+  })
+
+  it('uses the WS hook when sessionId is "_legacy"', () => {
+    setHook(RUNNING_STATE, true)
+    render(<NautilusLivePanel sessionId="_legacy" />)
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    // _legacy → perSessionId = null → session hook gets null
+    expect(vi.mocked(useNautilusSessionState)).toHaveBeenCalledWith(null)
+  })
+
+  it('uses the per-session hook when sessionId is a real ID', () => {
+    setSessionHook(RUNNING_STATE, true)
+    render(<NautilusLivePanel sessionId="momentum_long_001" />)
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    expect(vi.mocked(useNautilusSessionState)).toHaveBeenCalledWith('momentum_long_001')
+  })
+
+  it('shows waiting placeholder when per-session hook returns null state', () => {
+    setSessionHook(null, true)
+    render(<NautilusLivePanel sessionId="some_session" />)
+    expect(screen.getByText('Waiting for engine data...')).toBeInTheDocument()
+  })
+
+  it('shows CONNECTING when WS hook disconnected and no sessionId', () => {
+    setHook(null, false)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText('CONNECTING...')).toBeInTheDocument()
   })
 })
