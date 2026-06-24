@@ -122,25 +122,159 @@ Semantics" and "Screening Benchmark Playbook". Architecture context:
 
 ---
 
-## Step 3 — Paper (Live Data, Native Fills)
+## Step 3 — Paper (Live Data, Native Fills, Unattended)
 
 **Purpose:** Run the strategy against real live market data, fills via
 Nautilus `SimulatedExchange` (same engine as backtest). Then replay the
 captured live ticks back through the backtester and verify structural parity.
 
-**Run paper session:**
+### Two-supervisor model
+
+Two independent supervisors run concurrently during unattended paper trading:
+
+| Supervisor | Script | What it manages | Runs under |
+|---|---|---|---|
+| **Supervisor A** (infra) | `scripts/supervisor.py` | backend, frontend, depth-recorder — 24/7 infrastructure | system Python |
+| **Trading supervisor** | `scripts/trading_supervisor.py` | Strategy nodes (one OS process per strategy) | system Python; spawns children under `.venv-nautilus` |
+
+They are completely independent. A crash in a strategy node never affects Supervisor A, and vice versa.
+
+### Running N strategies in paper (unattended)
+
+**Single strategy (manual, one terminal):**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
-    scripts/run_live_nautilus.py --strategy <name>
+    scripts/run_live_nautilus.py --strategy <name> --session-id <id>
 ```
+
+**Multiple strategies (unattended, via trading supervisor):**
+```bash
+# Inline --node flags (repeat for each strategy)
+python scripts/trading_supervisor.py \
+    --node strategy=momentum_long,session_id=ml_001 \
+    --node strategy=squeeze_breakout,session_id=sb_001
+
+# Or with a YAML config file
+python scripts/trading_supervisor.py --config logs/paper_nodes.yaml
+```
+
+Config file format (`logs/paper_nodes.yaml`):
+```yaml
+nodes:
+  - strategy: "momentum_long"
+    session_id: "ml_001"
+  - strategy: "squeeze_breakout"
+    session_id: "sb_001"
+    extra_args: ["--capital", "500"]
+```
+
+The supervisor runs under system Python (no `nautilus_trader` import). It spawns each node with
+`.venv-nautilus`. Logs to `logs/trading_supervisor.log`.
+
+### Per-session file layout
+
+Each node with a `--session-id` writes its files to an isolated directory:
+
+```
+logs/sessions/<session-id>/
+    state.json        # persisted capital + position (written on graceful shutdown)
+    snapshot.json     # live state snapshot written every 500 ms (heartbeat, capital, position, trades)
+    stop.request      # create this file to request a graceful stop for this node only
+    gaveup.json       # written when the ceiling is hit (5 crashes / 30 min)
+```
+
+**Backward-compat:** a node started without `--session-id` uses the legacy singleton paths
+(`logs/live_paper_state.json`, `logs/live_state_snapshot.json`, `logs/live_paper_stop.request`)
+so the existing FastAPI single-session API keeps working.
+
+### Stopping nodes
+
+| Goal | Action |
+|---|---|
+| Stop one node gracefully | `echo "" > logs/sessions/<id>/stop.request` (or `New-Item logs/sessions/<id>/stop.request` on PowerShell) |
+| Stop the legacy singleton node | `POST /api/nautilus/live/stop` (FastAPI) or create `logs/live_paper_stop.request` |
+| Stop all nodes immediately | Ctrl+C the trading supervisor process |
+
+A node that detects `stop.request` performs a graceful shutdown (saves state, flushes recorder, disposes node) and does NOT restart. The supervisor marks it `STOPPED`.
+
+### Crash detection and restart behavior
+
+The trading supervisor monitors each node independently:
+
+| Event | Detection | Action |
+|---|---|---|
+| Hard crash | `process.poll() is not None` + no stop-file | restart with exponential backoff (5s → 15s → 45s → 120s → cap 300s) |
+| Hang | `snapshot.json heartbeat_ts` stale > 45 s (WS-independent) | kill process + restart with backoff |
+| Intentional stop | `stop.request` file present | mark `STOPPED`, never restart |
+| Ceiling hit | 5 crashes in 30-minute rolling window | mark node `HALTED`, write `gaveup.json`, other nodes continue |
+
+The heartbeat staleness threshold (45 s) measures process liveness, not WS connectivity. The
+`_PublisherThread` writes `snapshot.json` every 500 ms regardless of WebSocket state, so a WS
+reconnect (5–60 s) never triggers a false restart.
+
+**When `gaveup.json` is present**, the node has exceeded its restart ceiling. The file contains
+the strategy name, session ID, restart timestamps, and exit codes. Inspect it before re-enabling
+the node. Other strategy nodes continue running unaffected.
+
+### Multi-session live view (FastAPI + UI)
+
+`GET /api/nautilus/live/sessions` — discover all running / halted sessions by scanning
+`logs/sessions/*/snapshot.json` and the legacy singleton. Returns a lightweight list
+(session_id, strategy, status, heartbeat_ts, capital, pnl_pct, position).
+
+`GET /api/nautilus/live/sessions/{session_id}/state` — full snapshot for one session.
+`session_id=_legacy` returns the singleton snapshot.
+
+The frontend `SessionSelector` component lists all sessions; selecting one shows its live detail
+panel. The single-session view is unchanged when no per-session nodes are running.
+
+### Position reconciliation on restart (flat-restart policy)
+
+On every startup (including auto-restarts after a crash), the strategy runs an explicit
+reconciliation step before the first `_evaluate()` call:
+
+1. Read crash-recovery state from `snapshot.json` (written every 500 ms — survives crashes).
+   Fall back to `state.json` (graceful-shutdown only — stale-flat after a crash).
+2. Query the Nautilus portfolio (always **flat** — Sandbox `SimulatedExchange` boots flat with fresh
+   `starting_balances`; position state does not survive a process restart).
+3. Apply policy:
+
+| Persisted position | Portfolio | Policy | Result |
+|---|---|---|---|
+| None | Flat | fresh start | no-op |
+| Non-None | Flat (mismatch) | **flat-restart** | `ABANDONED_ON_RESTART` ledger marker, capital preserved, all state flags cleared |
+| None | Open (anomaly) | flat-restart (safe) | same as above |
+| Non-None | Matches portfolio | resume | position tracking resumed (not reachable in production Sandbox) |
+
+**Why flat-restart is the only safe policy:** the Sandbox cannot back a phantom position (it has
+no persistence). A resumed position would produce inert reduce-only exit orders and silent PnL
+divergence — the exact failure this step exists to prevent.
+
+The `reconciliation` field in the next `snapshot.json` write records the outcome.
+`ABANDONED_ON_RESTART` trades are excluded from promotion statistics.
+
+**Capital continuity:** the persisted *realized* capital is preserved across restarts. Unrealized
+PnL of an abandoned position is never credited.
+
+### Exit-order rejection handling (A')
+
+If a live exit order is rejected or denied (e.g., `demo-fapi.binance.com` rejects `reduce_only`
+exits), the strategy re-asserts `close_all_positions` up to `_MAX_EXIT_REJECTION_RETRIES = 3`
+times. After the ceiling: a `CRITICAL` log is emitted and the pending-exit flag is left set (the
+position state remains honest — no silent clear). The strategy stops trading until an operator
+intervenes.
+
+**Operators should watch for `CRITICAL` log lines containing "exit rejection ceiling"** — they
+indicate a position may be open with no active exit order. This mechanism is a no-op in backtest
+(proven by determinism tests).
+
+### Replay the capture (paper/replay parity gate)
+
 The `LiveTradeRecorder` side-car captures live TradeTicks to:
 ```
 data/live_capture/<SESSION>/btcusdt/aggTrades/YYYY-MM-DD.parquet
 ```
-This path is separate from `data/btcusdt/aggTrades/` (canonical history) and
-is never overwritten.
 
-**Replay the capture:**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
