@@ -88,6 +88,11 @@ _5M_AGG = BarAggregation.MINUTE
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
+# Número máximo de re-intentos de cierre tras rechazo/denegación de orden de salida.
+# Tras agotar este límite se emite CRITICAL y el flag se mantiene activo (la posición
+# sigue abierta) para que un supervisor/operador pueda actuar manualmente.
+_MAX_EXIT_REJECTION_RETRIES: int = 3
+
 
 @dataclass
 class YAMLSignalStrategyConfig:
@@ -187,6 +192,9 @@ class YAMLSignalStrategy(Strategy):
         self._pending_native_exit: Optional[dict] = None
         self._native_submitted_client_ids: set[str] = set()
         self.native_orphan_fills: List[dict] = []
+        # Contador de re-intentos de cierre por rechazo/denegación de orden de salida.
+        # Se resetea en on_position_closed y _record_native_partial_close.
+        self._native_exit_rejection_count: int = 0
         # Per-position baseline for cumulative realized_pnl delta tracking (FIX 2).
         # NautilusTrader Position.realized_pnl is CUMULATIVE for the position
         # lifecycle; we apply the delta each time instead of the raw value so
@@ -987,6 +995,8 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade = remaining_trade
         self._pending_native_exit_reason = None
         self._pending_native_exit = None
+        # Resetear el contador de reintentos: cierre parcial confirmado.
+        self._native_exit_rejection_count = 0
 
     def on_position_closed(self, event: Any) -> None:
         """Record Nautilus PositionClosed events and close the native ledger row."""
@@ -1015,6 +1025,79 @@ class YAMLSignalStrategy(Strategy):
         # _current_position is set without a corresponding _native_open_trade.
         self._pending_native_exit_reason = None
         self._pending_native_exit = None
+        # Resetear el contador de reintentos: posición confirmada como cerrada.
+        self._native_exit_rejection_count = 0
+
+    # ── Native exit order rejection / denial (ADR-A') ────────────────────────
+
+    # Alias de clase para que los tests puedan acceder al límite sin acoplar a un literal.
+    _MAX_EXIT_REJECTION_RETRIES: int = _MAX_EXIT_REJECTION_RETRIES
+
+    def on_order_rejected(self, event: Any) -> None:
+        """Maneja OrderRejected de Nautilus para órdenes de salida en vuelo.
+
+        Si hay una orden de salida en vuelo (``_pending_native_exit`` set), re-afirma
+        el cierre con ``close_all_positions``. El flag se mantiene activo hasta que
+        ``on_position_closed`` confirme el cierre.
+        Máximo ``_MAX_EXIT_REJECTION_RETRIES`` re-intentos; tras agotarse, emite CRITICAL.
+        Sin wall-clock, sin rama backtest/live — código único.
+        """
+        reason = getattr(event, "reason", "unknown")
+        self._handle_exit_rejection("rejected", reason)
+
+    def on_order_denied(self, event: Any) -> None:
+        """Maneja OrderDenied de Nautilus para órdenes de salida en vuelo.
+
+        Idéntica semántica a ``on_order_rejected``. Algunos exchanges emiten Denied
+        (validación pre-submit) en lugar de Rejected (respuesta de venue).
+        """
+        reason = getattr(event, "reason", "unknown")
+        self._handle_exit_rejection("denied", reason)
+
+    def _handle_exit_rejection(self, rejection_type: str, reason: Any) -> None:
+        """Lógica común para rechazo/denegación de orden de salida nativa.
+
+        Mecanismo primario (event-driven, sin wall-clock):
+          - Si no hay salida en vuelo: no-op seguro.
+          - Dentro del límite de reintentos: re-afirmar close_all_positions + WARNING.
+          - Tras agotar reintentos: CRITICAL (la posición sigue abierta, el flag se
+            mantiene para que el supervisor/operador pueda actuar). NO silenciar.
+
+        La posición SIGUE ABIERTA cuando se llama a este método — nunca se limpia
+        ``_pending_native_exit`` aquí. Sólo ``on_position_closed`` y
+        ``_record_native_partial_close`` son los sitios de limpieza legítimos.
+        """
+        if self._pending_native_exit is None:
+            logger.debug(
+                "[native] on_order_%s (reason=%s): no pending native exit, ignoring",
+                rejection_type,
+                reason,
+            )
+            return
+
+        self._native_exit_rejection_count += 1
+
+        if self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES:
+            logger.critical(
+                "[native] exit order %s (reason=%s) — retry ceiling %d exhausted; "
+                "position remains open, _pending_native_exit stays set. "
+                "Manual intervention required.",
+                rejection_type,
+                reason,
+                self._MAX_EXIT_REJECTION_RETRIES,
+            )
+            return
+
+        logger.warning(
+            "[native] exit order %s (reason=%s) — re-asserting close_all_positions "
+            "(attempt %d/%d)",
+            rejection_type,
+            reason,
+            self._native_exit_rejection_count,
+            self._MAX_EXIT_REJECTION_RETRIES,
+        )
+        if self._instrument_id is not None:
+            self.close_all_positions(self._instrument_id)
 
     def _native_exit_time(self, position: dict) -> Any:
         candidates = [
