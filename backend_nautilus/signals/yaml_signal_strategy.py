@@ -147,6 +147,8 @@ class YAMLSignalStrategy(Strategy):
         self._last_signal_time: Dict[str, float] = {}
         self._daily_count: Dict[str, int] = {}
         self._last_eval_ms: float = 0.0
+        self._last_bar_close_price: Optional[float] = None
+        self._last_bar_close_ms: float = 0.0
         self._last_day: int = -1  # UTC day index for daily reset
 
         # Context state
@@ -342,6 +344,14 @@ class YAMLSignalStrategy(Strategy):
                         type(exc).__name__,
                         exc,
                     )
+        # ── Native END_OF_DATA synthetic close (NED-1, NED-2) ────────────────
+        # Runs for the native lane (_sim is None) regardless of whether
+        # _current_position is still set.  After close_all_positions, if
+        # Nautilus did not fire on_position_closed (replay ended), reconcile
+        # the native ledger so the final open trade is properly closed for
+        # parity.  The gate inside the helper enforces all safety conditions.
+        if self._sim is None:
+            self._force_close_native_end_of_data_if_backtest()
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),
@@ -530,6 +540,11 @@ class YAMLSignalStrategy(Strategy):
                 # but guard defensively — mirrors master's startup behavior).
                 return
             self._last_eval_ms = now_ms
+            # Track last bar close for deterministic END_OF_DATA synthetic close.
+            # This intentionally runs after the ohlcv_close startup guard; if the
+            # first bar is skipped, the synthetic-close helper falls back safely.
+            self._last_bar_close_price = float(bar.close)
+            self._last_bar_close_ms = float(now_ms)
 
             # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
@@ -595,9 +610,16 @@ class YAMLSignalStrategy(Strategy):
         """
         # FR-POS-1: position gate — no new signals while position is open OR a
         # native exit is in-flight (the asynchronous fill has not yet been
-        # confirmed by on_position_closed). Single code path for backtest and
-        # live — no if backtest_mode: branch, no wall-clock dependency.
-        if self._current_position is not None or self._pending_native_exit is not None:
+        # confirmed by on_position_closed). In backtest mode, native fills are
+        # synchronous (Nautilus BacktestEngine processes fills inline during
+        # close_all_positions), so _pending_native_exit alone does NOT block
+        # re-entry — only _current_position gates. In live mode, both gates
+        # are active because fills are truly asynchronous.
+        position_gate_blocked = self._current_position is not None
+        if self._config.live_mode:
+            position_gate_blocked = position_gate_blocked or self._pending_native_exit is not None
+
+        if position_gate_blocked:
             if self._current_position is None and self._pending_native_exit is not None:
                 logger.debug(
                     "_evaluate blocked: native exit in-flight (_pending_native_exit set)"
@@ -620,7 +642,13 @@ class YAMLSignalStrategy(Strategy):
         for name, strategy in self._strategies.items():
             # FR-POS-2: in-loop break if position opened by a previous strategy
             # OR a native exit submitted by a previous strategy is in-flight.
-            if self._current_position is not None or self._pending_native_exit is not None:
+            # In backtest mode, native fills are synchronous — only
+            # _current_position gates; _pending_native_exit stays set for the
+            # ledger update and must NOT block same-bar re-entry.
+            in_loop_blocked = self._current_position is not None
+            if self._config.live_mode:
+                in_loop_blocked = in_loop_blocked or self._pending_native_exit is not None
+            if in_loop_blocked:
                 break
             if not strategy.enabled:
                 continue
@@ -851,6 +879,15 @@ class YAMLSignalStrategy(Strategy):
                     exc,
                 )
                 return False
+            # In backtest mode, Nautilus BacktestEngine fills exit orders
+            # synchronously within close_all_positions.  Clear _current_position
+            # immediately so _evaluate can fire a re-entry in the same bar
+            # (matching compat lane behavior).  _pending_native_exit stays set
+            # for the ledger update in on_position_closed.
+            # In live mode, the fill is truly async — keep _current_position
+            # set until on_position_closed confirms.
+            if not self._config.live_mode:
+                self._process_exit_inline(exit_signal)
             return True
 
         from nautilus_trader.model.enums import OrderSide
@@ -1542,6 +1579,76 @@ class YAMLSignalStrategy(Strategy):
         if price and isinstance(price, (int, float)) and price > 0:
             return float(price)
         return None
+
+    def _force_close_native_end_of_data_if_backtest(self) -> bool:
+        """Synthetically close the native ledger OPEN row at replay end.
+
+        **Backtest-only**: this method MUST NOT execute when ``live_mode=True``.
+        Live, paper, and testnet runtimes SHALL NOT synthesize ledger closes;
+        the real exchange owns position closure.
+
+        **Sim-time determinism (NED-5)**: the close price and timestamp are
+        derived from ``_last_bar_close_price`` / ``_last_bar_close_ms`` (set in
+        ``on_bar`` 5m branch).  Fallback to ``_get_current_price()`` and
+        ``_last_eval_ms``, both sim-derived.  No wall-clock
+        (``time.time``, ``datetime.now``, ``time.monotonic``) is ever used.
+
+        **Ledger contract**: mutates the existing ``_native_open_trade`` dict
+        already present in ``native_trade_history`` in-place — does NOT append a
+        second trade row.  Sets ``exit_time``, ``exit_price``,
+        ``exit_reason=\"END_OF_DATA\"``, ``status=\"CLOSED\"``,
+        ``exit_source=\"native_end_of_data_synthetic\"``.  Resets
+        ``_native_open_trade``, ``_current_position``,
+        ``_pending_native_exit``, and ``_pending_native_exit_reason`` to None
+        so no duplicate close is recorded if Nautilus later emits
+        ``on_position_closed``.
+
+        **No realized PnL**: synthetic END_OF_DATA close has no Nautilus
+        ``PositionClosed`` realized PnL event.  Equity/PnL are intentionally
+        NOT recorded here — ``exit_source=\"native_end_of_data_synthetic\"``
+        marks the trade for ledger auditing to exclude it from PnL stats.
+
+        Returns:
+            True if a synthetic close was recorded, False if the gate rejected.
+        """
+        # ── 5-condition gate (NED-2) ────────────────────────────────────────
+        if not (
+            self._sim is None
+            and self._config.execution_mode == "nautilus_trade_fill"
+            and not self._config.live_mode
+            and self._native_open_trade is not None
+            and self._native_open_trade.get("status") == "OPEN"
+        ):
+            return False
+
+        # ── Resolve exit price (NED-5: sim-derived, never wall-clock) ───────
+        exit_price = self._last_bar_close_price
+        if exit_price is None or exit_price <= 0:
+            try:
+                exit_price = self._get_current_price()
+            except Exception:
+                exit_price = None
+        if exit_price is None or exit_price <= 0:
+            exit_price = 0.0
+
+        exit_time = self._last_bar_close_ms
+        if exit_time <= 0:
+            exit_time = self._last_eval_ms
+
+        # ── Mutate existing OPEN row in-place (NED-1) ──────────────────────
+        self._native_open_trade["exit_time"] = exit_time
+        self._native_open_trade["exit_price"] = exit_price
+        self._native_open_trade["exit_reason"] = "END_OF_DATA"
+        self._native_open_trade["status"] = "CLOSED"
+        self._native_open_trade["exit_source"] = "native_end_of_data_synthetic"
+
+        # ── Reset tracking state (prevent duplicate close) ─────────────────
+        self._native_open_trade = None
+        self._current_position = None
+        self._pending_native_exit = None
+        self._pending_native_exit_reason = None
+
+        return True
 
     def _check_cooldown(self, strategy_name: str, cooldown_s: int, now_ms: float) -> bool:
         last = self._last_signal_time.get(strategy_name, 0)

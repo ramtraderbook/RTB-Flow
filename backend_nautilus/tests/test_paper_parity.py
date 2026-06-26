@@ -128,9 +128,18 @@ def _load_expected() -> list[dict[str, Any]]:
         return json.load(f)
 
 
-def _bar_index(entry_time_ms: int) -> int:
-    """Convert entry_time in ms to 5m bar index."""
-    return int(entry_time_ms) // 300_000
+def _bar_index(entry_time_val: Any) -> int:
+    """Convert entry_time to 5m bar index. Handles both ms and ns formats.
+
+    Compat lane exports entry_time in milliseconds (TradeSimulator convention).
+    Native lane exports entry_time in nanoseconds (Nautilus event convention).
+    Normalize both to the same unit before computing the bar index.
+    """
+    raw = int(entry_time_val)
+    # Values > 10^13 are nanoseconds (e.g. 1781078700000000000); convert to ms.
+    if raw > 10_000_000_000_000:
+        raw = raw // 1_000_000
+    return raw // 300_000
 
 
 # ── Main parity gate ───────────────────────────────────────────────────────────
@@ -398,15 +407,6 @@ def test_native_parity_produces_valid_trades():
 
 # ── PR3-1.2: Dual-path structural parity (compat vs native) ──────────────────
 
-@pytest.mark.xfail(
-    reason=(
-        "Native lane (nautilus_trade_fill) produces 2 trades vs compat's 3. "
-        "The compat path force-closes at end-of-data via TradeSimulator, "
-        "producing an END_OF_DATA trade; the native lane's on_stop() "
-        "close_all_positions behavior differs. This is a real fidelity gap "
-        "to investigate — not a test bug. Gate is in place to catch regressions."
-    )
-)
 def test_native_compat_structural_parity():
     """Compat and native lanes produce structurally equivalent trade sequences.
 
@@ -487,3 +487,295 @@ def test_parity_tests_not_collected_by_default_pytest():
     except ValueError:
         # relative_to raises ValueError when paths don't share a prefix — expected
         pass  # This file is NOT under backend/tests/ → isolation intact
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# repair-nautilus-native-end-of-data-close — unit tests for synthetic close gate
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _make_native_strategy_for_end_of_data_test(
+    live_mode: bool = False,
+    execution_mode: str = "nautilus_trade_fill",
+    with_open_trade: bool = True,
+) -> Any:
+    """Build a native YAMLSignalStrategy and seed internal state for END_OF_DATA tests.
+
+    Uses the existing build_raw_actors_and_strategy path. After construction,
+    manually seeds _native_open_trade / _last_bar_close_price state so the
+    _force_close_native_end_of_data_if_backtest helper can be tested in isolation
+    without running a full backtest replay.
+    """
+    import pandas as pd
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    registry = RegistryAdapter()
+
+    df_trades = pd.read_parquet(
+        str(LIVE_CAPTURE_DIR / "btcusdt" / "aggTrades" / "2026-06-10.parquet")
+    )
+    replay_start_ms = int(df_trades["timestamp"].iloc[0])
+
+    config = BacktestConfig(
+        strategy_file=str(STRATEGIES_DIR / "parity_test.yaml"),
+        strategy_name="parity_test",
+        date_from="2026-06-10",
+        date_to="2026-06-10",
+        mode="precise",
+        execution_mode=execution_mode,
+        initial_capital=500.0,
+        leverage=5,
+    )
+
+    _actors, strategy = build_raw_actors_and_strategy(
+        registry=registry,
+        data_dir=LIVE_CAPTURE_DIR,
+        instrument_id=instrument_id,
+        replay_start_ms=replay_start_ms,
+        strategies_dir=str(STRATEGIES_DIR),
+        backtest_config=config,
+        live_mode=live_mode,
+        verbose=False,
+        actor_plan=full_actor_plan(),
+        execution_mode=execution_mode,
+    )
+
+    if with_open_trade:
+        # Seed a synthetic OPEN native trade row directly in the ledger
+        seed_trade = {
+            "id": 1,
+            "strategy_name": "parity_test",
+            "entry_time": 1749526200000000000,
+            "entry_price": 85000.0,
+            "entry_intended_price": 85000.0,
+            "entry_quantity": 0.029,
+            "entry_fee": 1.36,
+            "entry_side": "BUY",
+            "convergence_score": 3,
+            "market_mode": "TRENDING_BULLISH",
+            "status": "OPEN",
+            "source": "unit_test_seed",
+        }
+        strategy.native_trade_history.append(seed_trade)
+        strategy._native_open_trade = seed_trade
+
+    # Seed last bar close tracking for deterministic exit price
+    strategy._last_bar_close_price = 85200.0
+    strategy._last_bar_close_ms = 1749526500000.0
+
+    return strategy
+
+
+# ── Synthetic close: gate rejects when disabled ───────────────────────────────
+
+def test_native_end_of_data_gate_rejects_live_mode():
+    """NED-2: live_mode=True must reject synthetic close.
+
+    The gate MUST NOT execute when live_mode is True. Live, paper, and testnet
+    runtimes SHALL NOT synthesize ledger closes.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=True,
+        execution_mode="nautilus_trade_fill",
+    )
+    assert strategy._native_open_trade is not None
+    assert strategy._native_open_trade["status"] == "OPEN"
+
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    assert result is False, "Gate must return False in live mode"
+    assert strategy._native_open_trade["status"] == "OPEN", (
+        "Native open trade must remain OPEN in live mode"
+    )
+    assert "exit_reason" not in strategy._native_open_trade
+
+
+def test_native_end_of_data_gate_rejects_compat_mode():
+    """Gate must reject when execution_mode != nautilus_trade_fill."""
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="compat_fixed_slippage",
+    )
+    # compat path uses _sim; ensure it's not None (true compat path)
+    # But our builder sets _sim=None for nautilus_trade_fill and not-None for compat.
+    # Force _sim to non-None to match real compat behavior.
+    strategy._sim = object()  # non-None = compat path active
+
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    assert result is False, "Gate must reject when _sim is not None (compat path)"
+
+
+def test_native_end_of_data_gate_rejects_no_open_trade():
+    """Gate must reject when _native_open_trade is None."""
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+        with_open_trade=False,  # no seed
+    )
+    # Explicitly clear
+    strategy._native_open_trade = None
+
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    assert result is False, "Gate must reject when no open trade exists"
+
+
+def test_native_end_of_data_gate_rejects_already_closed():
+    """Gate must reject when _native_open_trade status is already CLOSED."""
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+    )
+    strategy._native_open_trade["status"] = "CLOSED"
+
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    assert result is False, "Gate must reject when trade is already CLOSED"
+
+
+# ── Synthetic close: successful execution ─────────────────────────────────────
+
+def test_native_end_of_data_synthetic_close_mutates_ledger():
+    """NED-1: Native backtest synthetic close mutates existing OPEN row to CLOSED.
+
+    When all gate conditions pass:
+    - _sim is None (native mode)
+    - execution_mode == 'nautilus_trade_fill'
+    - not live_mode
+    - _native_open_trade is not None
+    - status == 'OPEN'
+
+    The existing OPEN row in native_trade_history must be mutated in-place with
+    exit_time, exit_price, exit_reason='END_OF_DATA', status='CLOSED',
+    exit_source='native_end_of_data_synthetic'. No second trade is appended.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+    )
+    original_length = len(strategy.native_trade_history)
+
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    assert result is True, "Gate must return True on successful synthetic close"
+
+    # The mutated row must still be the same list element (in-place mutate, no append)
+    assert len(strategy.native_trade_history) == original_length, (
+        "No new trade row must be appended — mutate existing OPEN row in-place"
+    )
+
+    closed_trade = strategy.native_trade_history[0]
+    assert closed_trade["status"] == "CLOSED"
+    assert closed_trade["exit_reason"] == "END_OF_DATA"
+    assert closed_trade["exit_source"] == "native_end_of_data_synthetic"
+    assert closed_trade["exit_price"] == 85200.0, (
+        "Exit price must be _last_bar_close_price, not wall-clock"
+    )
+    # Verify exit_time is set (derived from _last_bar_close_ms)
+    assert closed_trade.get("exit_time") is not None
+
+
+def test_native_end_of_data_resets_tracking_state():
+    """After synthetic close, _native_open_trade and related state must be reset.
+
+    Ensures no duplicate close is recorded if Nautilus later emits
+    on_position_closed for a position that has already been reconciled.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+    )
+    # Set up pending native exit to verify it's cleared too
+    strategy._pending_native_exit = {"reason": "test"}
+    strategy._pending_native_exit_reason = "test_reason"
+    strategy._current_position = object()  # non-None sentinel
+
+    strategy._force_close_native_end_of_data_if_backtest()
+
+    assert strategy._native_open_trade is None, (
+        "_native_open_trade must be None after synthetic close"
+    )
+    assert strategy._current_position is None, (
+        "_current_position must be None after synthetic close"
+    )
+    assert strategy._pending_native_exit is None, (
+        "_pending_native_exit must be None after synthetic close"
+    )
+    assert strategy._pending_native_exit_reason is None, (
+        "_pending_native_exit_reason must be None after synthetic close"
+    )
+
+
+# ── Deterministic sim-time ────────────────────────────────────────────────────
+
+def test_native_end_of_data_price_is_sim_derived():
+    """NED-5: Exit price must be derived from _last_bar_close_price (sim-time).
+
+    No wall-clock source is used. The price must match the last known bar close,
+    which is deterministic for a given data replay.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+    )
+    expected_price = 85200.0
+    strategy._last_bar_close_price = expected_price
+
+    strategy._force_close_native_end_of_data_if_backtest()
+    closed_trade = strategy.native_trade_history[0]
+    assert closed_trade["exit_price"] == expected_price, (
+        f"Exit price {closed_trade['exit_price']} must equal "
+        f"_last_bar_close_price {expected_price} (sim-derived)"
+    )
+
+
+def test_native_end_of_data_falls_back_to_current_price():
+    """When _last_bar_close_price is None, fallback to _get_current_price().
+
+    Both sources are sim-derived; never wall-clock.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=False,
+        execution_mode="nautilus_trade_fill",
+    )
+    strategy._last_bar_close_price = None  # simulate no bar close yet
+    # _get_current_price would be called — in unit test context it may return None.
+    # The gate should still succeed, setting exit_price to whatever fallback gives.
+    result = strategy._force_close_native_end_of_data_if_backtest()
+    # The call should succeed (gate passes) even if price is 0.0 from fallback
+    assert result is True
+    closed_trade = strategy.native_trade_history[0]
+    # Price may be 0.0 if _get_current_price() returns None, but must not crash
+    assert "exit_price" in closed_trade
+
+
+# ── Live-mode guard: full on_stop integration ─────────────────────────────────
+
+def test_native_end_of_data_not_recorded_in_live_mode():
+    """NED-2 integration: on_stop() must not synthesize END_OF_DATA in live mode.
+
+    When live_mode=True, the synthetic close gate in on_stop() must prevent any
+    END_OF_DATA ledger mutation. The open native trade row must remain OPEN.
+    """
+    strategy = _make_native_strategy_for_end_of_data_test(
+        live_mode=True,
+        execution_mode="nautilus_trade_fill",
+    )
+    # Simulate that on_stop is called in live mode.
+    # Native lane: _sim is None, _current_position is set.
+    strategy._sim = None
+    strategy._current_position = object()  # simulate open position
+    strategy._instrument_id = None  # prevent actual close_all_positions call
+
+    # Call on_stop — the native branch should run but the synthetic close gate
+    # must reject because live_mode=True.
+    strategy.on_stop()
+
+    assert strategy._native_open_trade is not None, (
+        "Native open trade must NOT be mutated in live mode on_stop"
+    )
+    assert strategy._native_open_trade["status"] == "OPEN", (
+        "Trade status must remain OPEN — no synthetic END_OF_DATA in live mode"
+    )
