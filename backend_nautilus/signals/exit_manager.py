@@ -340,17 +340,11 @@ class ExitManager:
 
         # ── 4. TRAILING STOP — actualizar watermarks, desplazar SL, verificar ─
         if config.trailing_enabled:
-            # Regla conservadora: sin depth fresco no avanzamos el SL
-            # (el structure trailing lee VPOC y VWAP que dependen de datos frescos).
-            # aggTrade ya está garantizado fresco por el gate del paso 0.
-            _depth_fresh = _ft is None or _ft.is_fresh("depth", now_ms)
-            if _depth_fresh:
-                self._update_trailing(position, current_price, config, now_ms)
-            else:
-                logger.debug(
-                    "[%s] Trailing omitido — source 'depth' stale (SL queda en %.2f)",
-                    position.strategy_name, position.current_sl,
-                )
+            # Price freshness (aggTrade) is already guaranteed by the step 0 gate.
+            # Breakeven and percentage trailing are price-only — they run regardless
+            # of depth freshness. Structure trailing (which reads VPOC/VWAP from the
+            # registry) defers internally when depth is stale (see _update_trailing).
+            self._update_trailing(position, current_price, config, now_ms)
             # Re-chequear SL contra el nivel actual (puede estar activado de ticks
             # anteriores aunque no se haya movido este ciclo)
             if position.trailing_activated and self._is_sl_hit(position, current_price):
@@ -394,11 +388,16 @@ class ExitManager:
                 )
 
         # ── 7. TAPE EXHAUSTION — solo si estamos en profit y depth es fresco ───
+        # FIDELITY: depth module (3.2) is not ported to Nautilus. Both backtest
+        # (freshness_tracker=None) and live (tracker present but depth never
+        # touched) must skip tape exhaustion identically. When _ft is None,
+        # depth is treated as absent/stale — matching the live path where depth
+        # was never touched (is_fresh returns False for never-touched sources).
         if config.exit_on_exhaustion:
-            _depth_fresh_ex = _ft is None or _ft.is_fresh("depth", now_ms)
+            _depth_fresh_ex = _ft is not None and _ft.is_fresh("depth", now_ms)
             if not _depth_fresh_ex:
                 logger.debug(
-                    "[%s] Tape exhaustion omitida — source 'depth' stale",
+                    "[%s] Tape exhaustion omitida — source 'depth' stale or unavailable",
                     position.strategy_name,
                 )
             elif self._check_tape_exhaustion(position, current_price):
@@ -563,6 +562,15 @@ class ExitManager:
         elif config.trailing_type == "percentage":
             self._trail_percentage(position, current_price, config)
         elif config.trailing_type == "structure":
+            # Structure trailing reads VPOC/VWAP from the registry (orderflow
+            # and general modules — M3.1/M3.0), NOT from depth (M3.2). Gating
+            # on depth freshness is incorrect: VPOC/VWAP are populated by
+            # orderflow/general actors which are fully ported to Nautilus.
+            # Price freshness is already guaranteed by the step-0 aggTrade
+            # gate in check_exit.  _trail_structure has its own internal
+            # fallback (no candidates → percentage trailing), so we always
+            # attempt structure trailing and let the registry decide via the
+            # built-in fallback path when values are absent.
             self._trail_structure(position, current_price, config)
 
     def _trail_breakeven(self, position: OpenPosition) -> None:

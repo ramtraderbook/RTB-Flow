@@ -609,16 +609,15 @@ class YAMLSignalStrategy(Strategy):
         NOT from tick.price (master engine.py:774-780).
         """
         # FR-POS-1: position gate — no new signals while position is open OR a
-        # native exit is in-flight (the asynchronous fill has not yet been
-        # confirmed by on_position_closed). In backtest mode, native fills are
-        # synchronous (Nautilus BacktestEngine processes fills inline during
-        # close_all_positions), so _pending_native_exit alone does NOT block
-        # re-entry — only _current_position gates. In live mode, both gates
-        # are active because fills are truly asynchronous.
-        position_gate_blocked = self._current_position is not None
-        if self._config.live_mode:
-            position_gate_blocked = position_gate_blocked or self._pending_native_exit is not None
-
+        # native exit is in-flight.  Mode-agnostic: the same two conditions
+        # gate backtest and paper/live identically.  In backtest, the
+        # synchronous-close path clears _pending_native_exit inside
+        # _process_exit_inline after close_all_positions() succeeds so the
+        # gate permits same-bar re-entry.
+        position_gate_blocked = (
+            self._current_position is not None
+            or self._pending_native_exit is not None
+        )
         if position_gate_blocked:
             if self._current_position is None and self._pending_native_exit is not None:
                 logger.debug(
@@ -642,12 +641,11 @@ class YAMLSignalStrategy(Strategy):
         for name, strategy in self._strategies.items():
             # FR-POS-2: in-loop break if position opened by a previous strategy
             # OR a native exit submitted by a previous strategy is in-flight.
-            # In backtest mode, native fills are synchronous — only
-            # _current_position gates; _pending_native_exit stays set for the
-            # ledger update and must NOT block same-bar re-entry.
-            in_loop_blocked = self._current_position is not None
-            if self._config.live_mode:
-                in_loop_blocked = in_loop_blocked or self._pending_native_exit is not None
+            # Mode-agnostic: same predicate as the top gate.
+            in_loop_blocked = (
+                self._current_position is not None
+                or self._pending_native_exit is not None
+            )
             if in_loop_blocked:
                 break
             if not strategy.enabled:
@@ -740,6 +738,11 @@ class YAMLSignalStrategy(Strategy):
         Mirrors engine.py::_process_exit logic:
           - Full close (close_pct >= 100): _current_position = None
           - Partial (TP1): remaining_pct reduced, tp1_hit = True
+
+        On a full close, ``_pending_native_exit`` is also cleared so the
+        unified re-entry gate (``_current_position OR _pending_native_exit``)
+        permits same-bar re-entry in backtest mode.  ``_pending_native_exit_reason``
+        is preserved — ``on_position_closed`` consumes it for the ledger entry.
         """
         pos = self._current_position
         if pos is None:
@@ -747,6 +750,11 @@ class YAMLSignalStrategy(Strategy):
 
         if exit_signal.close_pct >= 100.0:
             self._current_position = None
+            # Clear the gate flag so the mode-agnostic check
+            #   _current_position OR _pending_native_exit
+            # does not wedge same-bar re-entry in backtest.
+            # Keep _pending_native_exit_reason for on_position_closed.
+            self._pending_native_exit = None
         else:
             pos.remaining_pct = max(0.0, pos.remaining_pct - exit_signal.close_pct)
             if exit_signal.reason == "take_profit_1":
@@ -817,7 +825,20 @@ class YAMLSignalStrategy(Strategy):
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
         # Keep order quantity precision instrument-compatible until we move this
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
-        qty = Quantity.from_str(f"{qty_value:.3f}")
+        #
+        # P0-3 guard: tiny quantities like 0.0002 round to "0.000" which
+        # Nautilus rejects.  Reject the order cleanly instead of crashing.
+        qty = self._safe_native_quantity(qty_value)
+        if qty is None:
+            logger.warning(
+                "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
+                "Releasing position lock.",
+                sig.strategy_name,
+                qty_value,
+            )
+            self._current_position = None
+            self._pending_native_entry = None
+            return False
 
         try:
             order = self.order_factory.market(
@@ -899,6 +920,31 @@ class YAMLSignalStrategy(Strategy):
 
         side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
         base_qty = self._native_open_trade_quantity()
+        if base_qty <= 0:
+            logger.critical(
+                "[native] partial exit requested without quantity basis; "
+                "manual intervention required."
+            )
+            return False
+
+        partial_qty = max(base_qty * (close_pct / 100.0), 0.0)
+
+        # P0-3 guard: tiny quantities like 0.0002 round to "0.000" which
+        # Nautilus rejects.  Reject cleanly instead of crashing.
+        # VALIDATE BEFORE setting _pending_native_exit so a zero/invalid
+        # rounded quantity does NOT wedge the re-entry gate permanently
+        # (FR-POS-1, _evaluate checks _pending_native_exit).
+        qty = self._safe_native_quantity(partial_qty)
+        if qty is None:
+            logger.warning(
+                "[native] Partial exit rejected: rounded qty zero (raw=%.6f base=%.6f pct=%.1f).",
+                partial_qty,
+                base_qty,
+                close_pct,
+            )
+            return False
+
+        # ── Quantity validated — set pending state ──────────────────────────
         self._pending_native_exit_reason = exit_signal.reason
         self._pending_native_exit = {
             "reason": exit_signal.reason,
@@ -907,18 +953,10 @@ class YAMLSignalStrategy(Strategy):
             "intended_time": now_ms,
             "close_pct": exit_signal.close_pct,
             "direction": pos.direction,
+            "quantity": partial_qty,
         }
-        if base_qty <= 0:
-            logger.critical(
-                "[native] partial exit requested without quantity basis; "
-                "manual intervention required, pending gate preserved."
-            )
-            return False
 
-        partial_qty = max(base_qty * (close_pct / 100.0), 0.0)
-        self._pending_native_exit["quantity"] = partial_qty
         try:
-            qty = Quantity.from_str(f"{partial_qty:.3f}")
             order = self.order_factory.market(
                 instrument_id=self._instrument_id,
                 order_side=side,
@@ -1324,8 +1362,18 @@ class YAMLSignalStrategy(Strategy):
             )
             return
 
+        # P0-3 guard: tiny quantities like 0.0002 round to "0.000" which
+        # Nautilus rejects.  Reject cleanly instead of crashing.
+        qty = self._safe_native_quantity(qty_value)
+        if qty is None:
+            logger.critical(
+                "[native] Partial exit resubmit rejected: rounded qty zero (raw=%.6f); "
+                "pending gate preserved. Manual intervention required.",
+                qty_value,
+            )
+            return
+
         try:
-            qty = Quantity.from_str(f"{qty_value:.3f}")
             order = self.order_factory.market(
                 instrument_id=self._instrument_id,
                 order_side=side,
@@ -1519,6 +1567,33 @@ class YAMLSignalStrategy(Strategy):
                 return value
         return None
 
+    @staticmethod
+    def _safe_native_quantity(qty_value: float) -> Optional[Any]:
+        """Round quantity to instrument precision (3 dp) and guard against zero.
+
+        Tiny quantities like 0.0002 round to ``"0.000"``, producing a zero
+        ``Quantity`` that Nautilus rejects.  This helper returns ``None``
+        when the rounded value is non-positive so callers can reject the order
+        cleanly instead of submitting an invalid zero-quantity order.
+
+        Returns:
+            ``Quantity`` if the rounded value is positive, ``None`` otherwise.
+        """
+        from nautilus_trader.model.objects import Quantity
+        if qty_value <= 0.0:
+            return None
+        rounded_str = f"{qty_value:.3f}"
+        try:
+            rounded_float = float(rounded_str)
+        except (TypeError, ValueError):
+            return None
+        if rounded_float <= 0.0:
+            return None
+        try:
+            return Quantity.from_str(rounded_str)
+        except Exception:
+            return None
+
     def _native_open_trade_quantity(self) -> float:
         trade = self._native_open_trade or {}
         for key in ("entry_quantity", "exit_fill_quantity"):
@@ -1571,7 +1646,12 @@ class YAMLSignalStrategy(Strategy):
         """Read price from registry (ohlcv_close → ohlcv_4h_close fallback).
 
         Replicates master engine.py:774-780. tick.price is NEVER used here.
+
+        Returns None safely when the bridge has not been wired (kernel-free
+        unit-test / pre-on_start harness, or bridge cleaned up on shutdown).
         """
+        if self._bridge is None:
+            return None
         price = self._bridge.get("general", "ohlcv_close")
         if price and isinstance(price, (int, float)) and price > 0:
             return float(price)

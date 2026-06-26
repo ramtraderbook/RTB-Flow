@@ -41,7 +41,7 @@ import pytest
 # ── Path setup (mirrors run_backtest_nautilus.py pattern) ─────────────────────
 _THIS_FILE = Path(__file__).resolve()
 PROJECT_ROOT = _THIS_FILE.parent.parent.parent  # …/RTB-Flow-v1.0
-NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
+NAUTILUS_ROOT = PROJECT_ROOT
 for _p in [str(NAUTILUS_ROOT), str(PROJECT_ROOT)]:
     if _p in sys.path:
         sys.path.remove(_p)
@@ -144,8 +144,16 @@ def _bar_index(entry_time_val: Any) -> int:
 
 # ── Main parity gate ───────────────────────────────────────────────────────────
 
-def test_paper_replay_parity():
-    """Structural parity gate: replay produces same trade_count / direction / exit_reason / bar-window."""
+def test_compat_replay_parity():
+    """Structural parity gate (COMPAT lane — NOT the canonical native promotion gate).
+
+    Verifies that the compat-fixed-slippage replay produces the same trade_count /
+    direction / exit_reason / bar-window as the frozen expected_trades.json baseline.
+
+    The CANONICAL promotion gate is test_native_compat_structural_parity (PR3-1.2),
+    which compares native nautilus_trade_fill against compat.  This test is the
+    compat-only baseline and MUST NOT be confused with the native promotion gate.
+    """
     actual = _run_replay_on_fixture()
     expected = _load_expected()
 

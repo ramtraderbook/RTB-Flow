@@ -230,6 +230,33 @@ class TestReEntryGate:
 
         assert forbidden_calls == [], f"Wall-clock calls found in _evaluate: {forbidden_calls}"
 
+    def test_get_current_price_returns_none_when_bridge_is_none(self) -> None:
+        """_get_current_price() safely returns None when bridge is not wired.
+
+        Kernel-free unit tests and pre-on_start harnesses set _bridge=None.
+        The method must not crash with AttributeError.
+        """
+        strategy = _build_strategy()
+        assert strategy._bridge is None, "Bridge must be None before on_start()"
+
+        price = strategy._get_current_price()
+        assert price is None, (
+            f"_get_current_price() must return None when bridge is None, got {price}"
+        )
+
+    def test_get_current_price_uses_bridge_when_wired(self) -> None:
+        """_get_current_price() delegates to the bridge when wired."""
+        from unittest.mock import MagicMock
+
+        strategy = _build_strategy()
+        mock_bridge = MagicMock()
+        mock_bridge.get.return_value = 94_500.0
+        strategy._bridge = mock_bridge
+
+        price = strategy._get_current_price()
+        assert price == 94_500.0
+        mock_bridge.get.assert_called_with("general", "ohlcv_close")
+
 
 
 
@@ -593,12 +620,13 @@ class TestExitManagerFreshnessWiring:
 
 
 class TestExitManagerStaleDepth:
-    """PR3-3.2: ExitManager defers trailing/tape when depth is stale.
+    """PR3-3.2: ExitManager scopes depth freshness to depth exits.
 
     When FreshnessTracker reports 'depth' as stale, ExitManager.check_exit()
-    must NOT advance the trailing stop (watermarks unchanged) and must NOT
-    evaluate tape exhaustion.  Context invalidation still fires because it
-    depends on ContextState (already computed at 4H bar close), not live depth.
+    must keep price-only trailing active (breakeven/percentage and structure's
+    percentage fallback) but must NOT evaluate depth-dependent tape exhaustion.
+    Context invalidation still fires because it depends on ContextState
+    (already computed at 4H bar close), not live depth.
     """
 
     def _make_position(self, direction: str = "LONG", *, tp_disabled: bool = False) -> "OpenPosition":
@@ -632,57 +660,211 @@ class TestExitManagerStaleDepth:
         pos.lowest_price = 99_500.0
         return pos
 
-    def test_stale_depth_defers_trailing_sl_update(self) -> None:
-        """Stale depth → _update_trailing() is NOT called, SL unchanged.
+    def test_stale_depth_allows_breakeven_trailing(self) -> None:
+        """Breakeven trailing runs with stale depth — price-only, no depth needed.
 
-        When depth is stale, the trailing block is skipped entirely, so the
-        stop-loss stays at its current level and watermarks are not refreshed.
+        When depth is stale, breakeven trailing (which only uses entry_price and
+        current_sl) must still advance the SL. Only structure trailing requires
+        fresh depth (it reads VPOC/VWAP from the registry).
         """
         from unittest.mock import MagicMock
 
-        from backend_nautilus.signals.exit_manager import ExitManager, OpenPosition
+        from backend_nautilus.signals.exit_manager import ExitManager
         from backend_nautilus.signals.freshness import FreshnessTracker
         from backend_nautilus.signals.context_state import ContextState
 
         ft = FreshnessTracker()
-        # Touch aggTrade as fresh so we pass the price-freshness gate (step 0).
-        # Leave depth untouched → is_fresh("depth", now_ms) returns False.
         ft.touch("aggTrade", 1_700_000_000_000.0)
+        # depth NEVER touched → is_fresh("depth") returns False (stale)
 
         registry = MagicMock()
         registry.get.return_value = None
-        bridge = registry  # mock bridge for registry lookups
+        bridge = registry
 
         em = ExitManager(registry=bridge, freshness_tracker=ft)
-        pos = self._make_position("LONG")
-        old_sl = pos.current_sl
-        old_highest = pos.highest_price
+        # tp_disabled=True so TP1 doesn't pre-empt the trailing check
+        pos = self._make_position("LONG", tp_disabled=True)
+        old_sl = pos.current_sl  # 99_000
 
         ctx = ContextState()
         ctx.market_mode = "TRENDING_BULLISH"
 
-        # Current price is HIGHER than highest_price — trailing WOULD advance
-        # the SL if depth were fresh.  Because depth IS stale, trailing is skipped.
+        # entry=100_000, SL=99_000 → risk=1_000. RR=(105_000-100_000)/1_000=5.0≥0.5
+        # Breakeven: new_sl = max(entry, current_sl) = max(100_000, 99_000) = 100_000
         result = em.check_exit(
             position=pos,
-            current_price=102_000.0,
+            current_price=105_000.0,
             context=ctx,
-            now_ms=1_700_000_000_016.0,  # 16 ms after last touch → aggTrade fresh, depth stale
+            now_ms=1_700_000_000_016.0,
         )
 
-        # SL must NOT have moved (trailing skipped due to stale depth)
-        assert pos.current_sl == old_sl, (
-            f"Stale depth must NOT advance trailing SL. "
-            f"Expected SL={old_sl}, got {pos.current_sl}"
+        # Breakeven trailing must advance SL despite stale depth (price-only)
+        assert pos.current_sl > old_sl, (
+            f"Breakeven trailing must advance SL with stale depth. "
+            f"old_sl={old_sl}, new_sl={pos.current_sl}"
         )
-        # Watermark must NOT have been updated
-        assert pos.highest_price == old_highest, (
-            "Stale depth must NOT update highest_price watermark"
+        assert pos.current_sl == 100_000.0, (
+            f"Breakeven trailing: expected SL=100_000 (entry), got {pos.current_sl}"
         )
-        # No exit signal (price hasn't crossed original SL)
-        # result may be None (no exit triggered) or a context invalidation exit
-        # depending on context. Either is acceptable — the key assertion is that
-        # trailing did NOT fire and SL is unchanged.
+        # No exit signal expected at 105_000 > SL=100_000 (LONG, SL is below price)
+        # context allows LONG direction
+        assert result is None or result.reason == "max_hold_time", (
+            f"Unexpected exit: {result.reason if result else None}"
+        )
+
+    def test_stale_depth_falls_back_to_percentage_for_structure_trailing(self) -> None:
+        """Structure trailing uses VPOC/VWAP when available, falls back to percentage when absent.
+
+        Structure trailing reads VPOC/VWAP from the registry (orderflow/general
+        modules), NOT from depth. The depth freshness gate was REMOVED
+        (FIDELITY fix): structure trailing always attempts to use registry
+        values. When the registry has VPOC/VWAP, they are used. When the
+        registry returns None, the built-in fallback to percentage trailing
+        kicks in. This test verifies: with registry values available, structure
+        trailing advances the SL using those levels regardless of depth state.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+        from backend_nautilus.signals.models import ExitConfig
+
+        ft = FreshnessTracker()
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+        # depth stale — but structure trailing reads VPOC/VWAP from orderflow/general,
+        # NOT from depth. The depth freshness gate was removed.
+
+        registry = MagicMock()
+        # Provide VPOC/VWAP values that will advance the SL via structure trailing
+        registry.get.return_value = 101_000.0  # plausible VPOC/VWAP level
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+
+        cfg = ExitConfig(
+            trailing_enabled=True,
+            trailing_type="structure",
+            trailing_pct=2.0,
+            trailing_activation_rr=0.5,
+            trailing_use_vpoc=True,
+            trailing_offset_pct=0.1,
+            exit_on_exhaustion=False,
+            exit_on_context_invalidation=True,
+        )
+        pos = OpenPosition(
+            strategy_name="test_structure_stale",
+            direction="LONG",
+            entry_price=100_000.0,
+            entry_time_ms=1_700_000_000_000.0,
+            initial_sl=99_000.0,
+            current_sl=99_000.0,
+            tp1_price=0.0,  # disabled so TP1 doesn't pre-empt
+            exit_config=cfg,
+        )
+        pos.highest_price = 101_000.0
+        pos.lowest_price = 99_500.0
+        old_sl = pos.current_sl
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=105_000.0,
+            context=ctx,
+            now_ms=1_700_000_000_016.0,
+        )
+
+        # Structure trailing must advance the SL using the available VPOC/VWAP
+        # values from the registry. The depth freshness gate was removed —
+        # VPOC/VWAP come from orderflow/general, not depth.
+        assert pos.current_sl > old_sl, (
+            f"Structure trailing must advance SL with available registry values. "
+            f"old_sl={old_sl}, new_sl={pos.current_sl}"
+        )
+        # VPOC_5m raw=101000, offset=0.1% of entry(100000)=100
+        # adjusted = 101000 - 100 = 100900 (for LONG)
+        assert pos.current_sl == 100_900.0, (
+            f"Structure trailing: expected SL=100_900 (VPOC 101000 - offset 100), "
+            f"got {pos.current_sl}"
+        )
+
+    def test_stale_depth_keeps_structure_trailing_price_fallback(self) -> None:
+        """Stale depth → structure trailing still advances SL via available registry values.
+
+        Structure levels are populated by orderflow/general actors, not depth.
+        The depth freshness gate was removed — structure trailing always reads
+        the registry. When values are absent (None), the built-in fallback to
+        percentage trailing kicks in. When values are present, structure
+        trailing uses them regardless of depth state.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+        from backend_nautilus.signals.models import ExitConfig
+
+        ft = FreshnessTracker()
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+
+        # No VPOC/VWAP available → structure trailing falls back to percentage
+        registry = MagicMock()
+        registry.get.return_value = None
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+
+        cfg = ExitConfig(
+            trailing_enabled=True,
+            trailing_type="structure",
+            trailing_pct=2.0,
+            trailing_activation_rr=0.5,
+            trailing_use_vpoc=True,
+            trailing_offset_pct=0.1,
+            exit_on_exhaustion=False,
+            exit_on_context_invalidation=True,
+        )
+        pos = OpenPosition(
+            strategy_name="test_stale_depth",
+            direction="LONG",
+            entry_price=100_000.0,
+            entry_time_ms=1_700_000_000_000.0,
+            initial_sl=99_000.0,
+            current_sl=99_000.0,
+            tp1_price=0.0,
+            exit_config=cfg,
+        )
+        pos.highest_price = 101_000.0
+        pos.lowest_price = 99_500.0
+        old_sl = pos.current_sl
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        em.check_exit(
+            position=pos,
+            current_price=105_000.0,
+            context=ctx,
+            now_ms=1_700_000_000_016.0,
+        )
+
+        # Structure trailing: no registry values → built-in fallback to percentage.
+        # Percentage trailing: highest_price=105000 (updated from current_price=105000
+        # before structure-specific logic), pct=2% → 105000 * 0.98 = 102900.
+        assert pos.current_sl > old_sl, (
+            f"Structure trailing must preserve percentage fallback when no candidates. "
+            f"old_sl={old_sl}, new_sl={pos.current_sl}"
+        )
+        assert pos.current_sl == 102_900.0
+        # Watermark is updated in _update_trailing BEFORE the structure-specific
+        # logic — this is correct because watermarks are purely price-derived and
+        # don't need depth data.
+        assert pos.highest_price == 105_000.0, (
+            f"Watermarks should update even with stale depth (price-only). "
+            f"Expected 105_000, got {pos.highest_price}"
+        )
 
     def test_stale_depth_defers_tape_exhaustion(self) -> None:
         """Stale depth → tape exhaustion check skipped regardless of registry value.
@@ -870,40 +1052,132 @@ class TestExitManagerStaleDepth:
                 f"Stale aggTrade must NOT produce tape_exhaustion exit. Got {result.reason}"
             )
 
-    def test_freshness_tracker_none_skips_all_freshness_checks(self) -> None:
-        """freshness_tracker=None (backtest) → all exits evaluate normally.
+    def test_freshness_tracker_none_treated_as_depth_unavailable(self) -> None:
+        """freshness_tracker=None (backtest) → depth-dependent exits skipped.
 
-        This is the backtest invariant: no freshness tracker means no
-        staleness checks — every exit mechanism evaluates as if data is live.
-        TP1 disabled so tape exhaustion (priority 7) is reached.
+        FIDELITY: Nautilus does not have the depth module (3.2) ported.
+        In live mode, the FreshnessTracker is present but depth is never
+        touched → is_fresh("depth") returns False.  In backtest,
+        freshness_tracker=None must produce the SAME outcome: tape
+        exhaustion (a depth-dependent exit) is skipped identically.
+
+        This test replaces the old "backtest invariant" test (which
+        asserted that None meant "all fresh") with a parity assertion:
+        both backtest and live paths skip tape exhaustion when depth
+        inputs are absent.  Structure trailing still works because it
+        reads VPOC/VWAP from orderflow/general (M3.1/M3.0), not depth.
         """
         from unittest.mock import MagicMock
 
         from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
         from backend_nautilus.signals.context_state import ContextState
 
         registry = MagicMock()
         registry.get.return_value = "ABOVE"
         bridge = registry
 
-        em = ExitManager(registry=bridge, freshness_tracker=None)  # backtest path
-        pos = self._make_position("LONG", tp_disabled=True)
-        pos.highest_price = 103_000.0
+        # ── Backtest path: freshness_tracker=None ──────────────────────────
+        em_bt = ExitManager(registry=bridge, freshness_tracker=None)
+        pos_bt = self._make_position("LONG", tp_disabled=True)
+        pos_bt.highest_price = 103_000.0
 
-        ctx = ContextState()
-        ctx.market_mode = "TRENDING_BULLISH"
+        ctx_bt = ContextState()
+        ctx_bt.market_mode = "TRENDING_BULLISH"
 
-        result = em.check_exit(
-            position=pos,
-            current_price=103_000.0,  # in profit
-            context=ctx,
-            now_ms=1_700_000_000_000.0,  # arbitrary — freshness skipped
+        result_bt = em_bt.check_exit(
+            position=pos_bt,
+            current_price=103_000.0,
+            context=ctx_bt,
+            now_ms=1_700_000_000_000.0,
         )
 
-        # With freshness_tracker=None, tape_exhaustion must evaluate normally
-        assert result is not None, (
-            "Backtest path (ft=None): exhaustion=ABOVE + in profit must produce exit"
+        # ── Live path: tracker present, depth NOT touched (stale) ──────────
+        ft_live = FreshnessTracker()
+        ft_live.touch("aggTrade", 1_700_000_000_000.0)
+        # depth NEVER touched → is_fresh("depth") returns False
+
+        em_live = ExitManager(registry=bridge, freshness_tracker=ft_live)
+        pos_live = self._make_position("LONG", tp_disabled=True)
+        pos_live.highest_price = 103_000.0
+
+        ctx_live = ContextState()
+        ctx_live.market_mode = "TRENDING_BULLISH"
+
+        result_live = em_live.check_exit(
+            position=pos_live,
+            current_price=103_000.0,
+            context=ctx_live,
+            now_ms=1_700_000_000_001.0,
         )
-        assert result.reason == "tape_exhaustion", (
-            f"Backtest path: expected 'tape_exhaustion', got '{result.reason}'"
+
+        # ── Parity: both paths must produce the SAME exit reason ───────────
+        bt_reason = result_bt.reason if result_bt is not None else None
+        live_reason = result_live.reason if result_live is not None else None
+
+        # Neither path must produce tape_exhaustion (depth unavailable/absent)
+        assert bt_reason != "tape_exhaustion", (
+            f"Backtest path (ft=None) must NOT produce tape_exhaustion with depth absent. "
+            f"Got reason={bt_reason}"
         )
+        assert live_reason != "tape_exhaustion", (
+            f"Live path (depth never touched) must NOT produce tape_exhaustion. "
+            f"Got reason={live_reason}"
+        )
+        # Both paths must agree on the outcome
+        assert bt_reason == live_reason, (
+            f"Fidelity violation: backtest and live diverge on exit reason. "
+            f"backtest={bt_reason}, live={live_reason}"
+        )
+
+
+# ── P0-3: Rounded native quantities cannot become zero ──────────────────────
+
+class TestSafeNativeQuantity:
+    """P0-3: _safe_native_quantity must reject values that round to zero at 3 dp."""
+
+    def test_normal_quantity_passes(self):
+        """A normal size quantity (e.g. 0.001) must produce a Quantity."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(0.001)
+        assert qty is not None, "0.001 must produce a valid Quantity"
+
+    def test_tiny_quantity_rejected(self):
+        """0.0002 rounds to '0.000' → must return None."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(0.0002)
+        assert qty is None, "0.0002 rounds to zero → must be rejected"
+
+    def test_zero_rejected(self):
+        """Exact zero must return None."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(0.0)
+        assert qty is None, "0.0 must be rejected"
+
+    def test_negative_rejected(self):
+        """Negative input must return None."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(-0.001)
+        assert qty is None, "Negative quantity must be rejected"
+
+    def test_small_but_valid_passes(self):
+        """0.005 rounds to '0.005' → valid Quantity."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(0.005)
+        assert qty is not None, "0.005 must produce a valid Quantity"
+
+    def test_just_above_rounding_threshold_passes(self):
+        """0.0005 rounds to '0.001' (banker's rounding → '0.000' in Python)
+        → verify the exact boundary."""
+        strategy = _build_strategy()
+        # Python's round(0.0005, 3) = 0.0 due to banker's rounding; this would be zero
+        # But f"{0.0005:.3f}" = "0.001" (format rounds half-up)
+        qty = strategy._safe_native_quantity(0.0005)
+        # f"{0.0005:.3f}" is "0.001" in Python → valid
+        assert qty is not None, "0.0005 formatted as '0.001' must be valid"
+
+    def test_very_large_quantity_passes(self):
+        """A large quantity like 10.0 must produce a valid Quantity."""
+        strategy = _build_strategy()
+        qty = strategy._safe_native_quantity(10.0)
+        assert qty is not None, "10.0 must produce a valid Quantity"

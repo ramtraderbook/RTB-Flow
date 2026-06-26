@@ -55,7 +55,7 @@ class LiveConfig:
     # Strategy
     strategy_name: str = ""
     strategies_dir: str = ""
-    data_dir: str = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data"
+    data_dir: str = "data"  # Relative to project root; resolved at use-site.
 
     # Paper trading simulation
     capital: float = 500.0

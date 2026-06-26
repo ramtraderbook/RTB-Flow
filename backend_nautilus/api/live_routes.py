@@ -35,13 +35,17 @@ Routes:
       (nautilus-paper-native-same-path). The flag appears in argv, ps, and logs.
 
 - POST /api/nautilus/live/stop
-      Write the stop-file (logs/live_paper_stop.request). The runner's
-      _StopFileWatcherThread detects it and triggers node.stop() for graceful
-      shutdown (node.stop -> _save_state -> recorder.flush -> dispose).
-      NOTE: targets the legacy singleton stop-file only. A node launched with
-      --session-id watches logs/sessions/<id>/stop.request instead, so it is
-      NOT stoppable via this endpoint — the trading supervisor (PR2b) owns
-      per-session stop signalling.
+      Write the stop-file to request graceful shutdown of a running session.
+      Two modes:
+      1. Per-session (``session_id`` given, not ``"_legacy"``):
+         Writes ``logs/sessions/<session_id>/stop.request``. Any session with
+         evidence (directory/snapshot/gaveup/heartbeat) is stoppable — not only
+         fresh ones — so hung/wedged/starting nodes can be stopped.
+      2. Legacy singleton (``session_id`` absent or ``"_legacy"``):
+         Writes ``logs/live_paper_stop.request``.
+      The runner's _StopFileWatcherThread detects the file within ~1s and
+      triggers node.stop() for graceful shutdown (node.stop → _save_state →
+      recorder.flush → dispose).
 
 Path resolution uses Path(__file__).parent to anchor to the project root
 regardless of cwd at uvicorn launch — same pattern as backtest_routes.py.
@@ -51,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -82,6 +87,11 @@ _SESSIONS_DIR = _PROJECT_ROOT / "logs" / "sessions"  # per-session dirs (PR2b)
 _POLL_INTERVAL_S = 0.5
 _HEARTBEAT_STALE_S = 6.0  # seconds; publisher writes every 0.5s, so 6s detects dead orphan
 
+# ── Start-guard lock — prevents concurrent /start calls from spawning duplicate
+# singleton processes.  Per-session start (future) would use a different lock or
+# keyed lock; this protects the module-level _paper_process state machine.
+_start_lock = asyncio.Lock()
+
 _OFFLINE_RESPONSE = {"status": "offline"}
 
 # ── Module-level session state (single-session guard) ─────────────────────────
@@ -91,6 +101,7 @@ _OFFLINE_RESPONSE = {"status": "offline"}
 _paper_process: Optional[subprocess.Popen] = None
 _paper_pid: Optional[int] = None
 _paper_strategy: Optional[str] = None
+_paper_session_id: Optional[str] = None
 _paper_started_ts: Optional[float] = None
 
 
@@ -112,6 +123,25 @@ class StartPaperBody(BaseModel):
                 "strategy must be a bare YAML name "
                 "([A-Za-z0-9_.-], no path separators or spaces)"
             )
+        return v
+
+    @field_validator("capital")
+    @classmethod
+    def _validate_capital(cls, v: Optional[float]) -> Optional[float]:
+        """Reject non-positive or non-finite capital (NaN, inf, ≤0 when provided)."""
+        if v is not None:
+            if not math.isfinite(v):
+                raise ValueError("capital must be a finite number (not NaN or inf)")
+            if v <= 0:
+                raise ValueError("capital must be positive (> 0)")
+        return v
+
+    @field_validator("leverage")
+    @classmethod
+    def _validate_leverage(cls, v: Optional[int]) -> Optional[int]:
+        """Reject leverage outside Binance USDT-M futures range (1-125)."""
+        if v is not None and not (1 <= v <= 125):
+            raise ValueError("leverage must be between 1 and 125")
         return v
 
 
@@ -148,17 +178,29 @@ def _snapshot_mtime() -> float:
     return _get_mtime(_SNAPSHOT_FILE)
 
 
+# Status values that represent an actively-publishing session (publisher is
+# writing heartbeats).  "exit_wedged" means the exit path is jammed but the
+# node is still alive — heartbeat is fresh, indicators update, snapshot is
+# current.  Treating it as "offline" hides the wedge from the operator.
+_ALIVE_STATUSES = frozenset({"running", "exit_wedged"})
+
+
 def _snapshot_is_fresh(snapshot: dict, path: Optional[Path] = None) -> bool:
-    """Return True only if the snapshot is a RUNNING session with a recent heartbeat.
+    """Return True only if the snapshot is a LIVE session with a recent heartbeat.
 
     A snapshot file persists on disk after a session dies (crash, kill, or a
     shutdown that did not flip status to "offline"). Without a freshness check
     the consumer paths (WS, /state) would serve that orphan file as if it were
     live — showing frozen data behind a green LIVE badge. We treat a snapshot as
     live only when:
-      - status == "running", AND
+      - status is one of ``_ALIVE_STATUSES`` (``"running"``, ``"exit_wedged"``), AND
       - the heartbeat is recent (publisher writes every ~0.5s; > _HEARTBEAT_STALE_S
         without an update means the session is dead/stalled).
+
+    ``"exit_wedged"`` is a degraded-but-alive state: the publisher still writes
+    heartbeats, indicators keep updating, and the snapshot is current — but
+    native exit orders are failing.  The operator must be alerted, not shown
+    "offline" (which would hide the wedge).
 
     Heartbeat source preference: explicit ``heartbeat_ts`` field (sim/wall ms);
     falls back to the file mtime when the field is absent.
@@ -168,7 +210,7 @@ def _snapshot_is_fresh(snapshot: dict, path: Optional[Path] = None) -> bool:
         path: Snapshot file path used for the mtime fallback. Defaults to the
               legacy singleton ``_SNAPSHOT_FILE`` when None.
     """
-    if snapshot.get("status") != "running":
+    if snapshot.get("status") not in _ALIVE_STATUSES:
         return False
     hb = snapshot.get("heartbeat_ts")
     if hb is not None:
@@ -220,7 +262,10 @@ def _discover_sessions() -> list:
             if halted:
                 status = "halted"
             elif fresh:
-                status = "running"
+                # Preserve the publisher's declared status so "exit_wedged" is
+                # surfaced to the operator instead of being masked as "running".
+                declared = snapshot.get("status")
+                status = declared if declared in _ALIVE_STATUSES else "running"
             else:
                 status = "offline"
 
@@ -239,7 +284,13 @@ def _discover_sessions() -> list:
     if _SNAPSHOT_FILE.exists():
         snapshot = _read_snapshot()
         fresh = _snapshot_is_fresh(snapshot)
-        status = "running" if fresh else "offline"
+        # Preserve the publisher's declared status so "exit_wedged" is
+        # surfaced to the operator instead of being masked as "running".
+        if fresh:
+            declared = snapshot.get("status")
+            status = declared if declared in _ALIVE_STATUSES else "running"
+        else:
+            status = "offline"
         sessions.append({
             "session_id": "_legacy",
             "strategy": snapshot.get("strategy", "legacy"),
@@ -299,6 +350,7 @@ def _session_is_live() -> bool:
 
     # Snapshot check: orphan session running after backend restart. Reuses the
     # shared freshness rule so start-guard and serve-paths never disagree.
+    # _snapshot_is_fresh now accepts "running" and "exit_wedged" as alive statuses.
     try:
         if _snapshot_is_fresh(_read_snapshot()):
             return True
@@ -314,23 +366,40 @@ async def _watch_paper_process(proc: subprocess.Popen) -> None:
     Launched as an asyncio task by /start. Blocks on proc.wait() in a thread
     pool so the event loop is not blocked. After exit, clears all session state
     and removes any leftover stop-file (idempotent).
+
+    SAFETY: The watcher only clears globals if the watched process (``proc``)
+    still matches the current ``_paper_process``.  If a NEW /start was issued
+    while this watcher was still awaiting the old process, the globals now
+    belong to the new process and this stale watcher MUST NOT touch them.
+    Likewise, the stop-file is only unlinked when the watched process is still
+    the current one — otherwise the new session's stop-file could be deleted
+    by the old watcher's finally block.
     """
-    global _paper_process, _paper_pid, _paper_strategy, _paper_started_ts
+    global _paper_process, _paper_pid, _paper_strategy, _paper_session_id, _paper_started_ts
     try:
         await asyncio.to_thread(proc.wait)
     except Exception as exc:
         logger.debug("Paper process watcher error: %s", exc)
     finally:
-        _paper_process = None
-        _paper_pid = None
-        _paper_strategy = None
-        _paper_started_ts = None
-        try:
-            if _STOP_FILE.exists():
-                _STOP_FILE.unlink()
-        except Exception:
-            pass
-        logger.info("Paper session ended — module state cleared.")
+        if _paper_process is proc:
+            _paper_process = None
+            _paper_pid = None
+            _paper_strategy = None
+            _paper_session_id = None
+            _paper_started_ts = None
+            try:
+                if _STOP_FILE.exists():
+                    _STOP_FILE.unlink()
+            except Exception:
+                pass
+            logger.info("Paper session ended — module state cleared.")
+        else:
+            logger.debug(
+                "Paper process watcher: proc %s is no longer the current process "
+                "(current pid=%s); skipping state clear.",
+                proc.pid,
+                _paper_pid,
+            )
 
 
 # ── REST endpoints ─────────────────────────────────────────────────────────────
@@ -339,11 +408,13 @@ async def _watch_paper_process(proc: subprocess.Popen) -> None:
 async def get_live_state() -> dict:
     """Return the latest live engine snapshot, or {"status": "offline"}.
 
-    A stale/orphan snapshot (status "running" but heartbeat too old) is reported
-    as offline so the UI never shows frozen data behind a live badge.
+    A stale/orphan snapshot (status "running" or "exit_wedged" but heartbeat too
+    old) is reported as offline so the UI never shows frozen data behind a live
+    badge.  A fresh "exit_wedged" snapshot is returned as-is — the consumer
+    should alert on the status field.
     """
     snapshot = _read_snapshot()
-    if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot):
+    if snapshot.get("status") in _ALIVE_STATUSES and not _snapshot_is_fresh(snapshot):
         return _OFFLINE_RESPONSE
     return snapshot
 
@@ -377,7 +448,7 @@ async def get_session_state(session_id: str) -> dict:
     """
     if session_id == "_legacy":
         snapshot = _read_snapshot()
-        if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot):
+        if snapshot.get("status") in _ALIVE_STATUSES and not _snapshot_is_fresh(snapshot):
             return _OFFLINE_RESPONSE
         return snapshot
 
@@ -396,7 +467,7 @@ async def get_session_state(session_id: str) -> dict:
         raise HTTPException(status_code=400, detail="invalid session_id")
 
     snapshot = _read_snapshot(snap_path)
-    if snapshot.get("status") == "running" and not _snapshot_is_fresh(snapshot, snap_path):
+    if snapshot.get("status") in _ALIVE_STATUSES and not _snapshot_is_fresh(snapshot, snap_path):
         return _OFFLINE_RESPONSE
     return snapshot
 
@@ -429,17 +500,48 @@ async def start_paper_session(body: StartPaperBody) -> dict:
     No branch in this function may add testnet flags.
 
     Sequence:
+      1. Acquire start lock (prevents concurrent /start from spawning duplicates).
+      2. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
+      3. Single-session guard (HTTP 409 if already live).
+      4. Delete stale stop-file — only AFTER the 409 guard, so a /stop racing a
+         /start cannot have its stop-file wiped while a session keeps running.
+      5. Build args (paper-only, no testnet flags).
+      6. Popen with dedicated log file.
+      7. Store session state; launch watcher task.
+
+    Returns: {status: "started", pid: int, strategy: str}
+    """
+    global _paper_process, _paper_pid, _paper_strategy, _paper_session_id, _paper_started_ts
+
+    # 1. Acquire async lock — serialises concurrent /start calls to prevent
+    #    interleaved _session_is_live() checks from BOTH seeing "no session"
+    #    and spawning duplicate processes (start-race).
+    async with _start_lock:
+        return await _start_paper_session_locked(body)
+
+
+async def _start_paper_session_locked(body: StartPaperBody) -> dict:
+    """Core start logic — called under _start_lock to serialise concurrent /start calls.
+
+    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet or
+    --testnet-exec. This is the ONLY place args are constructed for the runner.
+    No branch in this function may add testnet flags.
+
+    Sequence (under lock):
       1. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
       2. Single-session guard (HTTP 409 if already live).
       3. Delete stale stop-file — only AFTER the 409 guard, so a /stop racing a
          /start cannot have its stop-file wiped while a session keeps running.
       4. Build args (paper-only, no testnet flags).
-      5. Popen with dedicated log file.
-      6. Store session state; launch watcher task.
+      5. Capture stop-cleanup cutoff timestamp — AFTER stale cleanup, BEFORE Popen.
+         Passed to child via RTB_STOP_CLEANUP_CUTOFF_TS so a /stop issued immediately
+         after /start returns is not deleted as stale during child boot cleanup.
+      6. Popen with dedicated log file.
+      7. Store session state; launch watcher task.
 
     Returns: {status: "started", pid: int, strategy: str}
     """
-    global _paper_process, _paper_pid, _paper_strategy, _paper_started_ts
+    global _paper_process, _paper_pid, _paper_strategy, _paper_session_id, _paper_started_ts
 
     # 1. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
     venv_python = _get_paper_venv_python()
@@ -482,7 +584,15 @@ async def start_paper_session(body: StartPaperBody) -> dict:
         cmd += ["--leverage", str(body.leverage)]
     cmd += ["--execution-mode", "nautilus_trade_fill"]
 
-    # 5. Open dedicated session log and spawn
+    # 5. Capture stop-cleanup cutoff timestamp BEFORE spawn.
+    # This timestamp is passed to the child so it can distinguish a legitimate
+    # stop-file (created by a /stop call after /start returns) from a stale
+    # orphan left by a prior crashed process.  Any stop-file with mtime >= this
+    # cutoff survives child boot cleanup.  Captured AFTER stale-stop cleanup
+    # (step 3) so a leftover file from a prior crash is already gone.
+    _stop_cleanup_cutoff_ts = time.time()
+
+    # 6. Open dedicated session log and spawn
     _SESSION_LOG.parent.mkdir(parents=True, exist_ok=True)
     try:
         fh = open(str(_SESSION_LOG), "w", encoding="utf-8", buffering=1)
@@ -495,6 +605,10 @@ async def start_paper_session(body: StartPaperBody) -> dict:
             cwd=str(_PROJECT_ROOT),
             stdout=fh if fh is not None else subprocess.DEVNULL,
             stderr=fh if fh is not None else subprocess.DEVNULL,
+            env={
+                **os.environ,
+                "RTB_STOP_CLEANUP_CUTOFF_TS": str(_stop_cleanup_cutoff_ts),
+            },
         )
         if fh is not None:
             fh.close()
@@ -507,10 +621,11 @@ async def start_paper_session(body: StartPaperBody) -> dict:
         logger.error("Failed to spawn paper session: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to spawn paper session: {exc}")
 
-    # 6. Store session state and launch background watcher task
+    # 7. Store session state and launch background watcher task
     _paper_process = proc
     _paper_pid = proc.pid
     _paper_strategy = body.strategy
+    _paper_session_id = None  # API /start uses legacy singleton path (no --session-id)
     _paper_started_ts = time.time()
 
     asyncio.create_task(_watch_paper_process(proc))
@@ -524,28 +639,84 @@ async def start_paper_session(body: StartPaperBody) -> dict:
 
 
 @router.post("/api/nautilus/live/stop")
-async def stop_paper_session() -> dict:
-    """Write the stop-file to request graceful shutdown of the running paper session.
+async def stop_paper_session(session_id: Optional[str] = None) -> dict:
+    """Write the stop-file to request graceful shutdown of a running session.
+
+    Two modes:
+    1. **Per-session** (``session_id`` given, not ``"_legacy"``):
+       Writes ``logs/sessions/<session_id>/stop.request``.
+       The runner's _StopFileWatcherThread polls this file every ~1s and
+       triggers node.stop() when it appears.  Only the session matching
+       ``session_id`` is affected; sibling sessions are untouched.
+    2. **Legacy singleton** (``session_id`` absent or ``"_legacy"``):
+       Writes ``logs/live_paper_stop.request``.
+       Backward-compatible with the single-node /start path.  Only the
+       legacy singleton runner watches this file.
 
     The runner's _StopFileWatcherThread detects the file within ~1s and calls
     node.stop(), which unblocks node.run() and triggers the existing finally
     sequence (node.stop -> _save_state -> recorder.flush -> dispose).
 
-    Idempotent: returns {status: "not_running"} with HTTP 200 if no session is active.
-    Does NOT hard-kill the process — graceful shutdown is always used.
+    Idempotent: returns {status: "not_running"} with HTTP 200 if no matching
+    session is active.  Does NOT hard-kill the process — graceful shutdown is
+    always used.
     """
-    if not _session_is_live():
-        return {"status": "not_running"}
+    # Determine target stop-file based on session_id.
+    if session_id is not None and session_id != "_legacy":
+        # Validate session_id against the same bare-name contract as /start and
+        # /sessions/{session_id}/state.  Rejects traversal, spaces, and control chars.
+        if not _STRATEGY_NAME_RE.match(session_id):
+            raise HTTPException(status_code=400, detail="invalid session_id")
+
+        stop_path = _SESSIONS_DIR / session_id / "stop.request"
+
+        # Defense-in-depth: ensure the resolved path stays inside sessions root.
+        if not stop_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+            raise HTTPException(status_code=400, detail="invalid session_id")
+
+        # Per-session stop: write stop.request when ANY reasonable evidence
+        # exists for this session (directory, snapshot, gaveup, heartbeat, or
+        # process metadata).  A starting/stale/hung node must be stoppable —
+        # restricting to only "fresh" sessions would leave wedged nodes
+        # unstoppable.  The stop-file is idempotent; if the session has already
+        # exited the file is a harmless no-op.
+        #
+        # P1-1: during startup the publisher may not have created the session
+        # directory yet (first snapshot write creates it).  A per-session
+        # session_id that passes validation is always stoppable — the stop-file
+        # is harmless for non-existent sessions.  Only known-current session
+        # metadata or an existing session marker (directory, gaveup, snapshot)
+        # gates the write, preventing spurious dir creation for bogus ids.
+        session_dir = _SESSIONS_DIR / session_id
+        _already_exists = session_dir.exists()
+        _matches_current = (
+            _paper_session_id is not None
+            and _paper_pid is not None
+            and session_id == _paper_session_id
+        )
+        if not _already_exists and not _matches_current:
+            return {"status": "not_running", "session_id": session_id}
+    else:
+        # Legacy singleton mode — backward-compatible.
+        stop_path = _STOP_FILE
+        if not _session_is_live():
+            return {"status": "not_running"}
 
     try:
-        _STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _STOP_FILE.write_text("stop", encoding="utf-8")
-        logger.info("Stop-file written — paper session graceful shutdown requested.")
+        stop_path.parent.mkdir(parents=True, exist_ok=True)
+        stop_path.write_text("stop", encoding="utf-8")
+        logger.info(
+            "Stop-file written — %s graceful shutdown requested.",
+            stop_path,
+        )
     except Exception as exc:
         logger.error("Could not write stop-file: %s", exc)
         raise HTTPException(status_code=500, detail=f"Could not write stop-file: {exc}")
 
-    return {"status": "stop_requested"}
+    result = {"status": "stop_requested"}
+    if session_id is not None:
+        result["session_id"] = session_id
+    return result
 
 
 # ── WebSocket endpoint ─────────────────────────────────────────────────────────
@@ -598,9 +769,12 @@ async def ws_live(websocket: WebSocket) -> None:
                     await websocket.send_json({"type": "offline"})
                 continue
 
-            # Fresh running snapshot — push on file change or offline→running flip.
-            if file_changed or last_status != "running":
-                last_status = "running"
+            # Fresh alive snapshot (running or exit_wedged) — push on file
+            # change or status transition.  Surface the real publisher-declared
+            # status so the consumer sees "exit_wedged" vs "running".
+            declared = snapshot.get("status", "running")
+            if file_changed or last_status != declared:
+                last_status = declared
                 await websocket.send_json({"type": "snapshot", "data": snapshot})
 
     except WebSocketDisconnect:

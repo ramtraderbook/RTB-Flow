@@ -9,6 +9,7 @@ Run:
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -187,3 +188,320 @@ def test_list_strategies_returns_bare_names(client, tmp_path):
             "runner would construct '{name}.yaml' which does not exist"
         )
     assert set(names) == {"momentum_long", "absorption_fade"}
+
+
+# ── Capital validation — non-finite, zero, negative ─────────────────────────
+
+class TestCapitalValidation:
+    """Pydantic model-level tests for StartPaperBody.capital validation."""
+
+    @staticmethod
+    def _make_body(capital=None, strategy="test_strat"):
+        from backend_nautilus.api.live_routes import StartPaperBody
+        return StartPaperBody(strategy=strategy, capital=capital)
+
+    def test_capital_nan_rejected(self):
+        """NaN capital must be rejected with a validation error."""
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            self._make_body(capital=float("nan"))
+
+    def test_capital_pos_inf_rejected(self):
+        """+inf capital must be rejected with a validation error."""
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            self._make_body(capital=float("inf"))
+
+    def test_capital_neg_inf_rejected(self):
+        """-inf capital must be rejected with a validation error."""
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            self._make_body(capital=float("-inf"))
+
+    def test_capital_zero_rejected(self):
+        """Zero capital must be rejected."""
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            self._make_body(capital=0.0)
+
+    def test_capital_negative_rejected(self):
+        """Negative capital must be rejected."""
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            self._make_body(capital=-1.0)
+
+    def test_capital_none_accepted(self):
+        """None capital is accepted (optional field)."""
+        body = self._make_body(capital=None)
+        assert body.capital is None
+
+    def test_capital_positive_accepted(self):
+        """Positive capital is accepted."""
+        body = self._make_body(capital=500.0)
+        assert body.capital == 500.0
+
+
+# ── Leverage validation ────────────────────────────────────────────────────
+
+def test_leverage_out_of_range_rejected():
+    """Leverage outside 1-125 must be rejected."""
+    from pydantic import ValidationError
+    from backend_nautilus.api.live_routes import StartPaperBody
+    for bad in (0, -1, 126, 200):
+        with pytest.raises(ValidationError):
+            StartPaperBody(strategy="test", leverage=bad)
+
+
+def test_leverage_in_range_accepted():
+    """Leverage 1-125 is accepted."""
+    from backend_nautilus.api.live_routes import StartPaperBody
+    for good in (1, 10, 125):
+        body = StartPaperBody(strategy="test", leverage=good)
+        assert body.leverage == good
+
+
+# ── _discover_sessions: legacy exit_wedged status preserved ────────────────
+
+def test_discover_sessions_legacy_exit_wedged_preserved(tmp_path):
+    """REGRESSION: _discover_sessions must surface exit_wedged for legacy singleton,
+    not mask it as 'running'."""
+    import backend_nautilus.api.live_routes as mod
+
+    now_ms = int(time.time() * 1000)
+    snapshot = {
+        "status": "exit_wedged",
+        "strategy": "momentum_long",
+        "heartbeat_ts": now_ms,
+        "capital": 1000.0,
+    }
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(exist_ok=True)
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        sessions = mod._discover_sessions()
+
+    legacy = [s for s in sessions if s["session_id"] == "_legacy"]
+    assert len(legacy) == 1, "Legacy singleton must be present"
+    assert legacy[0]["status"] == "exit_wedged", (
+        f"Expected 'exit_wedged', got '{legacy[0]['status']}' — "
+        "legacy branch must preserve snapshot status"
+    )
+    assert legacy[0]["fresh"] is True, (
+        "exit_wedged with fresh heartbeat must report fresh=true"
+    )
+
+
+def test_discover_sessions_legacy_offline_when_no_file(tmp_path):
+    """When the legacy snapshot file does not exist, _discover_sessions
+    must not include the _legacy entry (no phantom sessions)."""
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(exist_ok=True)
+
+    with patch.object(mod, "_SNAPSHOT_FILE", tmp_path / "nonexistent.json"), \
+         patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        sessions = mod._discover_sessions()
+
+    legacy = [s for s in sessions if s["session_id"] == "_legacy"]
+    assert len(legacy) == 0, (
+        "Legacy entry must not appear when snapshot file is absent"
+    )
+
+
+# ── P0-2: watcher race — old watcher does not clear newer process globals ─────
+
+def test_watcher_does_not_clear_newer_process_globals():
+    """P0-2: old watcher must not clear globals of a new process.
+
+    When a new /start is issued while an old watcher is still awaiting the
+    previous process, the old watcher's finally block must detect that
+    ``_paper_process`` no longer points to the watched process and skip
+    clearing the globals — otherwise it would wipe the new session's state.
+    """
+    import asyncio
+    import subprocess
+    from unittest.mock import patch
+
+    import backend_nautilus.api.live_routes as mod
+
+    # Simulate: new process started, globals point to new proc
+    fake_new = subprocess.Popen(["python", "-c", "import time; time.sleep(0.1)"])
+    fake_new_pid = fake_new.pid
+    fake_old = subprocess.Popen(["python", "-c", "import time; time.sleep(0.1)"])
+    fake_old.wait()  # old process already exited
+
+    try:
+        # Set module globals to new process BEFORE calling watcher
+        with patch.object(mod, "_paper_process", fake_new), \
+             patch.object(mod, "_paper_pid", fake_new_pid), \
+             patch.object(mod, "_paper_strategy", "new_strat"), \
+             patch.object(mod, "_paper_started_ts", 1000.0):
+            # Run watcher for the OLD process — it must NOT clear the globals
+            # because _paper_process is now the new process, not the old one.
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(mod._watch_paper_process(fake_old))
+            finally:
+                loop.close()
+
+            # Assert INSIDE the patch — globals must still point to new process
+            assert mod._paper_process is fake_new, (
+                "Old watcher cleared _paper_process even though a newer process was active"
+            )
+            assert mod._paper_strategy == "new_strat", (
+                "Old watcher cleared _paper_strategy of a newer process"
+            )
+            assert mod._paper_pid == fake_new_pid, (
+                "Old watcher cleared _paper_pid of a newer process"
+            )
+    finally:
+        fake_new.terminate()
+        fake_new.wait()
+
+
+# ── P0-1: per-session /stop during startup ─────────────────────────────────────
+
+def test_per_session_stop_during_startup_creates_dir(client, tmp_path):
+    """P1-1: per-session stop works for a just-started session before publisher
+    creates the session directory."""
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    # No session directory exists yet (simulates startup before first snapshot)
+    session_id = "test_strat_20260626_120000"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_paper_strategy", "test_strat"), \
+         patch.object(mod, "_paper_session_id", session_id), \
+         patch.object(mod, "_paper_pid", 12345):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            params={"session_id": session_id},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "stop_requested", (
+        f"Expected stop_requested, got {data}"
+    )
+    stop_path = sessions_dir / session_id / "stop.request"
+    assert stop_path.exists(), (
+        "stop.request must be created when session_id matches current strategy "
+        "even though the session directory did not exist before"
+    )
+
+
+def test_per_session_stop_bogus_id_no_current_session(client, tmp_path):
+    """P1-1: per-session stop for a bogus session_id with no matching current
+    session must return not_running without creating directories."""
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    session_id = "nonexistent_bogus_999"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_paper_strategy", None), \
+         patch.object(mod, "_paper_pid", None):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            params={"session_id": session_id},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "not_running", (
+        f"Expected not_running for bogus id, got {data}"
+    )
+    # Must not create arbitrary dirs for bogus IDs
+    assert not (sessions_dir / session_id).exists(), (
+        "Must NOT create directory for bogus session ID"
+    )
+
+
+# ── P1-2: hardcoded paths no longer contain local user path ───────────────────
+
+def test_live_config_data_dir_is_relative():
+    """P1-2: LiveConfig default data_dir must be a relative path (not hardcoded
+    absolute user path)."""
+    from backend_nautilus.live.config import LiveConfig
+    cfg = LiveConfig()
+    assert "C:/Users/" not in str(cfg.data_dir), (
+        f"data_dir must not contain hardcoded user path: {cfg.data_dir!r}"
+    )
+    # Must be a simple relative path, not an absolute one
+    import os
+    assert not os.path.isabs(str(cfg.data_dir)), (
+        f"data_dir must be relative, got absolute: {cfg.data_dir!r}"
+    )
+
+
+# ── Rapid Start→Stop cutoff: RTB_STOP_CLEANUP_CUTOFF_TS passed to child ────────
+
+def test_start_passes_stop_cleanup_cutoff_to_child(tmp_path):
+    """/start must pass RTB_STOP_CLEANUP_CUTOFF_TS via env so the child
+    can distinguish a legitimate stop request (created after /start returns)
+    from a stale orphan from a prior crashed process.
+
+    The cutoff is captured AFTER stale-stop cleanup and BEFORE Popen,
+    guaranteeing that any stop-file created by a /stop call issued after
+    /start returns has mtime >= cutoff and survives child boot cleanup.
+    """
+    import os
+    import subprocess
+    import time
+    from unittest.mock import patch, MagicMock
+
+    import backend_nautilus.api.live_routes as mod
+    from backend_nautilus.api.live_routes import StartPaperBody
+
+    # Capture the env dict passed to Popen
+    _captured_env: dict = {}
+    _orig_popen = subprocess.Popen
+
+    def _fake_popen(cmd, **kwargs):
+        nonlocal _captured_env
+        _captured_env = dict(kwargs.get("env", {}))
+        # Return a mock process that looks alive
+        proc = MagicMock()
+        proc.pid = 99999
+        proc.poll.return_value = None
+        return proc
+
+    body = StartPaperBody(strategy="momentum_long")
+    _session_log = tmp_path / "live_paper_session.log"
+
+    with patch.object(mod, "_session_is_live", return_value=False), \
+         patch.object(mod, "_get_paper_venv_python", return_value="python"), \
+         patch.object(mod, "_SESSION_LOG", _session_log), \
+         patch.object(mod, "_STOP_FILE", MagicMock()), \
+         patch("subprocess.Popen", _fake_popen), \
+         patch.object(mod, "asyncio") as mock_asyncio:
+        # Call the locked start logic synchronously
+        import asyncio
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(mod._start_paper_session_locked(body))
+        finally:
+            loop.close()
+
+    assert "RTB_STOP_CLEANUP_CUTOFF_TS" in _captured_env, (
+        "RTB_STOP_CLEANUP_CUTOFF_TS must be passed to child subprocess"
+    )
+    cutoff_val = _captured_env["RTB_STOP_CLEANUP_CUTOFF_TS"]
+    # Must be a valid float timestamp string
+    cutoff_float = float(cutoff_val)
+    now = time.time()
+    # Cutoff must be within the last few seconds (captured right before Popen)
+    assert 0 < cutoff_float <= now, (
+        f"cutoff_ts={cutoff_val!r} must be a positive timestamp <= now ({now})"
+    )
+    # It must be recent — no more than 5s old (test runs fast)
+    assert now - cutoff_float < 5.0, (
+        f"cutoff_ts={cutoff_val!r} is too old (>{5}s ago); "
+        "it must be captured immediately before Popen"
+    )

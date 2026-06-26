@@ -31,7 +31,7 @@ Notes:
     Set BINANCE_API_KEY / BINANCE_API_SECRET env vars or in .env for better rate limits.
   - --testnet uses Binance Futures testnet (separate keys: BINANCE_TESTNET_API_KEY).
   - Requires .venv-nautilus Python:
-      C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
+      <project-root>/.venv-nautilus/Scripts/python.exe \\
           scripts/run_live_nautilus.py ...
 """
 from __future__ import annotations
@@ -56,7 +56,7 @@ from typing import Any, Optional
 # ── Path setup ─────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+NAUTILUS_ROOT = PROJECT_ROOT
 
 # Stop-file paths are resolved per-session in _resolve_session_paths().
 # When --session-id is absent, the legacy singleton path (logs/live_paper_stop.request)
@@ -110,7 +110,7 @@ Examples:
 Stop with Ctrl+C. State saved to logs/live_paper_state.json on exit.
 
 NOTE: Must be run with .venv-nautilus Python:
-  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
+  <project-root>/.venv-nautilus/Scripts/python.exe \\
       scripts/run_live_nautilus.py ...
         """,
     )
@@ -1231,9 +1231,71 @@ class _StopFileWatcherThread(threading.Thread):
         self._watcher_stop.set()
 
 
+# ── Stop-file cleanup helpers (extracted for testability) ──────────────────
+
+
+def _resolve_stop_cleanup_cutoff(boot_ts: float) -> float:
+    """Return the authoritative cutoff for stale stop-file detection.
+
+    When the parent (API /live/start) passes RTB_STOP_CLEANUP_CUTOFF_TS via
+    environment, that value is used — it was captured after stale-stop
+    cleanup and before subprocess.Popen, so any stop-file created by a /stop
+    call issued after /start returns has mtime >= cutoff and survives child
+    boot cleanup.
+
+    Falls back to *boot_ts* for standalone/manual runs where no parent
+    cutoff is available.
+
+    An env value that is missing, non-finite, non-positive, or unparseable
+    falls back to *boot_ts* (defense-in-depth against corrupted env).
+    """
+    raw = os.environ.get("RTB_STOP_CLEANUP_CUTOFF_TS")
+    if raw is not None:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed) and parsed > 0:
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return float(boot_ts)
+
+
+def _should_delete_stale_stop_file(stop_file_path: str, cutoff: float) -> Optional[bool]:
+    """Decide whether a pre-existing stop-file is stale and should be deleted.
+
+    Returns:
+      - ``True``:  file exists AND ``mtime < cutoff`` → stale, should delete.
+      - ``False``: file exists AND ``mtime >= cutoff`` → fresh, should preserve.
+      - ``None``:  file does not exist or mtime is unreadable.
+    """
+    if not os.path.exists(stop_file_path):
+        return None
+    try:
+        mtime = os.path.getmtime(stop_file_path)
+    except OSError:
+        return None
+    return mtime < cutoff
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
+    # ── Process-start timestamp — captured as early as possible ──────────────
+    # Used for stale stop-file cleanup when no parent-provided cutoff is available
+    # (standalone/manual runs).  When the process is spawned by the API (/live/start),
+    # the parent passes RTB_STOP_CLEANUP_CUTOFF_TS via env — a timestamp captured
+    # AFTER stale-stop cleanup and BEFORE subprocess.Popen.  That cutoff is
+    # authoritative because it guarantees any stop-file created by a /stop call
+    # issued after /start returns has mtime >= cutoff and survives cleanup.
+    _boot_ts = time.time()
+
+    # ── Parent-provided stop-cleanup cutoff (API-spawned processes only) ────
+    # When set and valid, this replaces _boot_ts for stale stop-file detection.
+    # Prevents the race where /stop creates a stop-file after Popen but before
+    # the child captures _boot_ts — the stop-file mtime would be < _boot_ts
+    # and the child would delete it as "stale", losing the stop request.
+    _stop_cleanup_cutoff = _resolve_stop_cleanup_cutoff(_boot_ts)
+
     _load_dotenv(PROJECT_ROOT)
     args = parse_args()
 
@@ -1358,8 +1420,7 @@ def main() -> None:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
             "Make sure you are running with the Nautilus venv:\n"
-            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/"
-            ".venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py ..."
+            "  <project-root>/.venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py ..."
         )
         sys.exit(1)
 
@@ -1706,7 +1767,52 @@ def main() -> None:
     else:
         log.warning("OITrackerActor not found in actors list — OI REST polling disabled.")
 
+    # ── Boot: delete any stale pre-existing stop-file ─────────────────────────
+    # Must run BEFORE the publisher starts (so the node never advertises as
+    # stoppable with a stale stop-file still present) and AFTER the node is
+    # built (so the stop-file path is resolved).
+    #
+    # Cutoff selection: when the parent (API /live/start) passed
+    # RTB_STOP_CLEANUP_CUTOFF_TS, use that — it was captured after stale-stop
+    # cleanup and before Popen, so any stop-file created by a /stop call after
+    # /start returns has mtime >= cutoff and survives.  Fall back to _boot_ts
+    # for standalone/manual runs where no parent cutoff is available.
+    _cleanup_cutoff = _stop_cleanup_cutoff  # already resolved: env override or _boot_ts fallback
+    _should_delete = _should_delete_stale_stop_file(_stop_file, _cleanup_cutoff)
+    if _should_delete is True:
+        try:
+            _stale_mtime = os.path.getmtime(_stop_file)
+            os.remove(_stop_file)
+            log.info(
+                "Deleted stale pre-existing stop-file at boot (mtime=%.1f < cutoff=%.1f): %s",
+                _stale_mtime, _cleanup_cutoff, _stop_file,
+            )
+        except Exception as _exc:
+            log.warning("Could not delete pre-existing stop-file at boot: %s", _exc)
+    elif _should_delete is False:
+        try:
+            _stale_mtime = os.path.getmtime(_stop_file)
+            log.info(
+                "Preserving stop-file created during boot (mtime=%.1f >= cutoff=%.1f): %s",
+                _stale_mtime, _cleanup_cutoff, _stop_file,
+            )
+        except Exception as _exc:
+            log.warning("Could not inspect pre-existing stop-file at boot: %s", _exc)
+
+    # ── Shutdown coordination ──────────────────────────────────────────────────
+    # MUST be initialized BEFORE the stop-file watcher so it sees a real Event object.
+    _shutdown_requested = threading.Event()
+
+    # ── Stop-file watcher ──────────────────────────────────────────────────────
+    # Started BEFORE node.run() so it can detect a stop-file written by
+    # POST /api/nautilus/live/stop during or after session initialization.
+    # node.stop() is called by the watcher on detection — it unblocks node.run().
+    stop_watcher = _StopFileWatcherThread(node, _stop_file, _shutdown_requested)
+    stop_watcher.start()
+
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
+    # Started AFTER stale-stop cleanup so the node never advertises as stoppable
+    # while a stale stop-file from a prior run is still on disk.
     _start_ts = time.time()
     publisher = _PublisherThread(
         strategy_inst, registry, args, _start_ts, initial_capital,
@@ -1717,29 +1823,10 @@ def main() -> None:
     publisher.start()
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
-    _shutdown_requested = threading.Event()
     _handle_signal = _build_signal_handler(node, _shutdown_requested, log)
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
-
-    # ── Boot: delete any pre-existing stop-file ────────────────────────────────
-    # Only a file written AFTER this process starts is a valid stop signal.
-    # Stale files from a previous session (e.g., crash without cleanup) are deleted
-    # here so the new session does not shut down immediately.
-    if os.path.exists(_stop_file):
-        try:
-            os.remove(_stop_file)
-            log.info("Deleted pre-existing stop-file at boot: %s", _stop_file)
-        except Exception as _exc:
-            log.warning("Could not delete pre-existing stop-file at boot: %s", _exc)
-
-    # ── Stop-file watcher ──────────────────────────────────────────────────────
-    # Started BEFORE node.run() so it can detect a stop-file written by
-    # POST /api/nautilus/live/stop during or after session initialization.
-    # node.stop() is called by the watcher on detection — it unblocks node.run().
-    stop_watcher = _StopFileWatcherThread(node, _stop_file, _shutdown_requested)
-    stop_watcher.start()
 
     # ── Run ────────────────────────────────────────────────────────────────────
     log.info(

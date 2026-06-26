@@ -496,12 +496,11 @@ class TestInitialPartialExitSubmission:
             now_ms=1_000.0,
         )
 
-        assert strategy._pending_native_exit is not None
-        assert strategy._pending_native_exit_reason == "take_profit_1"
-        assert strategy._pending_native_exit["reason"] == "take_profit_1"
-        assert strategy._pending_native_exit["close_pct"] == 50.0
-        assert "quantity" not in strategy._pending_native_exit
-        assert any("pending gate preserved" in message for message in fake_logger.critical_messages)
+        # F2 fix: validate-before-state — _pending_native_exit is NOT set
+        # when quantity basis is unavailable (prevents permanent gate wedge).
+        assert strategy._pending_native_exit is None
+        assert strategy._pending_native_exit_reason is None
+        assert any("quantity basis" in message for message in fake_logger.critical_messages)
 
     def test_check_exit_partial_submit_failure_does_not_mutate_inline(
         self,
@@ -944,7 +943,7 @@ class TestFullExitCloseFailures:
         assert strategy._pending_native_exit_reason == "take_profit"
         assert any("Manual intervention required" in message for message in fake_logger.critical_messages)
 
-    def test_check_exit_full_close_success_preserves_position_until_confirmation(self) -> None:
+    def test_check_exit_full_close_success_clears_gate_preserves_reason(self) -> None:
         strategy = _build_strategy()
         strategy._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
         strategy._current_position = _open_position("LONG")
@@ -958,5 +957,11 @@ class TestFullExitCloseFailures:
 
         assert result is True
         assert len(close_calls) == 1
-        assert strategy._current_position is not None
-        assert strategy._pending_native_exit is not None
+        # Backtest synchronous close: _process_exit_inline clears both gate
+        # flags (_current_position + _pending_native_exit) so the unified
+        # mode-agnostic gate permits same-bar re-entry.
+        # _pending_native_exit_reason is preserved for on_position_closed
+        # ledger entry.
+        assert strategy._current_position is None
+        assert strategy._pending_native_exit is None
+        assert strategy._pending_native_exit_reason == "take_profit"

@@ -312,7 +312,17 @@ class NodeSupervisor:
         normal crash path (``_on_crash``) so it enters RESTARTING (with
         per-node backoff) or HALTED (if the ceiling is hit).  The caller — and
         all sibling nodes — are never exposed to the exception.
+
+        The per-session directory is created BEFORE the child process is spawned.
+        This ensures that a /stop issued immediately after spawn (before the
+        child writes its first snapshot) finds the session directory as evidence
+        and can write the stop.request file. Without this, a stop during
+        supervised-node startup would return ``not_running`` and be lost.
         """
+        # Create the per-session directory BEFORE spawn so the API /stop endpoint
+        # can find this session even before the child writes its first snapshot.
+        os.makedirs(self._session_dir, exist_ok=True)
+
         cmd = self._build_cmd()
         self._log.info("[%s] spawn: %s", self.spec.name, " ".join(cmd))
         # Reset state before attempt so _on_crash has a consistent baseline.
@@ -370,6 +380,13 @@ class NodeSupervisor:
             return float(ts) / 1000.0
         except (TypeError, ValueError):
             return None
+
+    def _snapshot_status(self) -> Optional[str]:
+        """Return the publisher-declared status from the snapshot, or ``None``."""
+        snap = self._read_snapshot_fn(self._snapshot_file)
+        if snap is None:
+            return None
+        return snap.get("status")
 
     # ── Stop-file check ───────────────────────────────────────────────────────
 
@@ -637,6 +654,16 @@ class NodeSupervisor:
             return
 
         # ── All checks passed: fresh heartbeat ───────────────────────────────
+        # Surface exit-wedge alert: publisher heartbeat is alive but native exit
+        # orders are jammed.  The operator MUST be alerted — supervisor does NOT
+        # auto-kill (kill could orphan an open exchange position).
+        declared_status = self._snapshot_status()
+        if declared_status == "exit_wedged":
+            self._log.warning(
+                "[%s] EXIT_WEDGED — node heartbeat is alive but native exit "
+                "rejections exceeded ceiling; operator intervention required",
+                self.spec.name,
+            )
         self._update_on_fresh_heartbeat(now)
 
 

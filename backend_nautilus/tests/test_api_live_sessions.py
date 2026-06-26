@@ -131,8 +131,8 @@ def test_list_sessions_marks_stale_session_as_offline(client, tmp_path):
 
 # ── GET /api/nautilus/live/sessions — halted (gaveup.json present) ────────────
 
-def test_list_sessions_marks_halted_when_gaveup_present(client, tmp_path):
-    """A session with gaveup.json is listed as halted regardless of snapshot freshness."""
+def test_list_sessions_fresh_snapshot_wins_over_stale_gaveup(client, tmp_path):
+    """A fresh snapshot wins over a stale gaveup marker from a prior run."""
     import backend_nautilus.api.live_routes as mod
     sessions_dir = tmp_path / "sessions"
     session_dir = sessions_dir / "exhausted_session"
@@ -150,7 +150,8 @@ def test_list_sessions_marks_halted_when_gaveup_present(client, tmp_path):
 
     data = resp.json()
     assert len(data) == 1
-    assert data[0]["status"] == "halted"
+    assert data[0]["status"] == "running"
+    assert data[0]["fresh"] is True
     assert data[0]["session_id"] == "exhausted_session"
 
 
@@ -443,9 +444,8 @@ def test_get_session_state_traversal_valid_id_not_rejected(client, tmp_path):
 
 # ── FIX 2: halted sessions must report fresh=false ───────────────────────────
 
-def test_list_sessions_halted_reports_fresh_false(client, tmp_path):
-    """A halted session (gaveup.json present) always reports fresh=false
-    even when the snapshot heartbeat_ts is current."""
+def test_list_sessions_fresh_running_snapshot_reports_fresh_true_with_gaveup(client, tmp_path):
+    """A fresh running snapshot is authoritative over a stale gaveup marker."""
     import backend_nautilus.api.live_routes as mod
     sessions_dir = tmp_path / "sessions"
     session_dir = sessions_dir / "halted_fresh_session"
@@ -466,7 +466,158 @@ def test_list_sessions_halted_reports_fresh_false(client, tmp_path):
     data = resp.json()
     assert len(data) == 1
     entry = data[0]
-    assert entry["status"] == "halted"
-    assert entry["fresh"] is False, (
-        "halted session must report fresh=false, got fresh=true"
+    assert entry["status"] == "running"
+    assert entry["fresh"] is True
+
+
+# ── exit_wedged status surfaced for per-session nodes ─────────────────────
+
+def test_list_sessions_per_session_exit_wedged_preserved(client, tmp_path):
+    """A per-session snapshot with status 'exit_wedged' must NOT be masked as 'running'."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "momentum_long_20260623_091500"
+    snap_path = session_dir / "snapshot.json"
+    now_ms = int(time.time() * 1000)
+    _write_json(snap_path, {
+        "status": "exit_wedged",
+        "strategy": "momentum_long",
+        "heartbeat_ts": now_ms,
+        "capital": 1000.0,
+    })
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    session = data[0]
+    assert session["status"] == "exit_wedged", (
+        f"Expected 'exit_wedged', got '{session['status']}' — "
+        "exit_wedged must be surfaced to operator"
+    )
+    assert session["fresh"] is True, (
+        "exit_wedged with fresh heartbeat must report fresh=true"
+    )
+
+
+def test_list_sessions_per_session_fresh_exit_wedged_wins_over_gaveup(client, tmp_path):
+    """A fresh exit_wedged snapshot must win over a stale gaveup.json (restarted session)."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "restarted_wedged"
+    now_ms = int(time.time() * 1000)
+    _write_json(session_dir / "snapshot.json", {
+        "status": "exit_wedged",
+        "strategy": "momentum_long",
+        "heartbeat_ts": now_ms,
+        "capital": 1000.0,
+    })
+    _write_json(session_dir / "gaveup.json", {
+        "strategy": "momentum_long", "session_id": "restarted_wedged", "last_exit_code": 1,
+    })
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["session_id"] == "restarted_wedged"
+    assert data[0]["status"] == "exit_wedged", (
+        "Fresh exit_wedged must win over stale gaveup — not masked as halted"
+    )
+
+
+# ── POST /api/nautilus/live/stop — per-session ─────────────────────────────
+
+def test_stop_per_session_with_stale_snapshot_writes_stop_file(client, tmp_path):
+    """A per-session node with a stale/orphan snapshot (not fresh) must still be
+    stoppable: stop.request is written when the session directory exists."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "dead_session_001"
+    session_dir = sessions_dir / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    stop_path = session_dir / "stop.request"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            params={"session_id": session_id},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "stop_requested", (
+        f"Expected stop_requested, got {data}"
+    )
+    assert data["session_id"] == session_id
+    assert stop_path.exists(), (
+        "stop.request must be written when session dir exists, "
+        "even if snapshot is stale/missing"
+    )
+
+
+def test_stop_per_session_no_evidence_returns_not_running(client, tmp_path):
+    """When no session directory exists at all, stop returns not_running."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    # sessions_dir exists but has no child dir for this session_id
+    sessions_dir.mkdir(exist_ok=True)
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            params={"session_id": "nonexistent_session"},
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "not_running", (
+        f"Expected not_running, got {data}"
+    )
+    assert data["session_id"] == "nonexistent_session"
+
+
+@pytest.mark.parametrize("bad_id", [
+    "%2e%2e",       # URL-encoded ".." — fails regex
+    ".hidden",      # leading dot — not [A-Za-z0-9]
+    "foo%5C..",     # backslash variant — % fails regex
+    "foo bar",      # space — fails regex
+])
+def test_stop_rejects_invalid_session_id(client, bad_id):
+    """POST /stop with an invalid session_id must return 400."""
+    resp = client.post("/api/nautilus/live/stop", params={"session_id": bad_id})
+    assert resp.status_code == 400, (
+        f"Expected 400 for id={bad_id!r}, got {resp.status_code}"
+    )
+
+
+def test_stop_per_session_with_gaveup_only_writes_stop_file(client, tmp_path):
+    """A session with only gaveup.json (no snapshot) must still be stoppable."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "gaveup_only_stop"
+    session_dir = sessions_dir / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(session_dir / "gaveup.json", {
+        "strategy": "scalp_v1", "session_id": session_id, "reason": "max_restarts",
+    })
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            params={"session_id": session_id},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "stop_requested"
+    assert (session_dir / "stop.request").exists(), (
+        "stop.request must be written when gaveup-only session dir exists"
     )
