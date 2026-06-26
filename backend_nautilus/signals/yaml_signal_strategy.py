@@ -39,6 +39,7 @@ Execution modes:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -307,9 +308,35 @@ class YAMLSignalStrategy(Strategy):
                 "YAMLSignalStrategy on_stop: force_close_all @ %.2f", close_price
             )
         elif self._sim is None and self._current_position is not None and self._instrument_id is not None:
-            self._pending_native_exit_reason = "end_of_data_force_close"
-            self.close_all_positions(self._instrument_id)
-            self._current_position = None  # reflect flat state in saved session snapshot
+            if self._pending_native_exit is not None:
+                logger.warning(
+                    "[native] on_stop preserving existing pending native exit (%s); "
+                    "force-close submit skipped to avoid corrupting pending intent.",
+                    self._pending_native_exit.get("reason"),
+                )
+            else:
+                self._pending_native_exit_reason = "end_of_data_force_close"
+                try:
+                    intended_price = self._get_current_price()
+                except Exception:
+                    intended_price = None
+                self._pending_native_exit = {
+                    "reason": "end_of_data_force_close",
+                    "intended_price": intended_price,
+                    "exit_price": None,
+                    "intended_time": self._last_eval_ms,
+                    "close_pct": 100.0,
+                    "source": "on_stop",
+                }
+                try:
+                    self.close_all_positions(self._instrument_id)
+                except Exception as exc:
+                    logger.critical(
+                        "[native] on_stop close_all_positions failed: %s: %s; "
+                        "pending gate preserved. Manual intervention required.",
+                        type(exc).__name__,
+                        exc,
+                    )
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),
@@ -346,6 +373,16 @@ class YAMLSignalStrategy(Strategy):
         if persisted_capital is not None:
             self._native_current_equity = float(persisted_capital)
 
+    @staticmethod
+    def _finite_resume_float(value: Any, default: float) -> float:
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        if not math.isfinite(result):
+            return float(default)
+        return result
+
     def reconcile_resume(self, position_data: dict) -> None:
         """Apply the A+C invariant for a resume reconciliation outcome.
 
@@ -355,14 +392,29 @@ class YAMLSignalStrategy(Strategy):
         settled externally during the downtime, since the Sandbox exchange
         itself never persists state across process restarts).
         """
+        entry_price = self._finite_resume_float(position_data.get("entry_price", 0.0), 0.0)
+        initial_sl = self._finite_resume_float(position_data.get("initial_sl", 0.0), 0.0)
+        tp2_raw = position_data.get("tp2_price")
         self._current_position = OpenPosition(
             strategy_name=str(position_data.get("strategy_name", "")),
             direction=str(position_data.get("side", position_data.get("direction", "LONG"))),
-            entry_price=float(position_data.get("entry_price", 0.0)),
-            entry_time_ms=float(position_data.get("entry_time_ms", 0.0)),
-            initial_sl=float(position_data.get("initial_sl", 0.0)),
-            current_sl=float(position_data.get("current_sl", position_data.get("initial_sl", 0.0))),
-            tp1_price=float(position_data.get("tp1_price", 0.0)),
+            entry_price=entry_price,
+            entry_time_ms=self._finite_resume_float(position_data.get("entry_time_ms", 0.0), 0.0),
+            initial_sl=initial_sl,
+            current_sl=self._finite_resume_float(position_data.get("current_sl", initial_sl), initial_sl),
+            tp1_price=self._finite_resume_float(position_data.get("tp1_price", 0.0), 0.0),
+            tp2_price=(
+                self._finite_resume_float(tp2_raw, 0.0)
+                if tp2_raw is not None
+                else None
+            ),
+            position_size_pct=self._finite_resume_float(position_data.get("position_size_pct", 100.0), 100.0),
+            convergence_score=int(position_data.get("convergence_score", 0)),
+            trailing_activated=bool(position_data.get("trailing_activated", False)),
+            highest_price=self._finite_resume_float(position_data.get("highest_price", entry_price), entry_price),
+            lowest_price=self._finite_resume_float(position_data.get("lowest_price", entry_price), entry_price),
+            tp1_hit=bool(position_data.get("tp1_hit", False)),
+            remaining_pct=self._finite_resume_float(position_data.get("remaining_pct", 100.0), 100.0),
         )
         self._pending_native_exit = None
         self._pending_native_exit_reason = None
@@ -628,6 +680,8 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None:
             return False
+        if self._sim is None and self._pending_native_exit is not None:
+            return False
 
         pos.update_extremes(price)
         exit_sig = self._exit_manager.check_exit(
@@ -641,10 +695,11 @@ class YAMLSignalStrategy(Strategy):
 
         if self._sim is not None:
             self._sim.on_exit_signal(exit_sig, price, timestamp)
-        else:
-            self._submit_native_exit(exit_sig, price, timestamp)
-        self._process_exit_inline(exit_sig)
-        return exit_sig.close_pct >= 100.0
+            self._process_exit_inline(exit_sig)
+            return exit_sig.close_pct >= 100.0
+
+        exit_submitted = self._submit_native_exit(exit_sig, price, timestamp)
+        return bool(exit_submitted and exit_sig.close_pct >= 100.0)
 
     def _process_exit_inline(self, exit_signal: ExitSignal) -> None:
         """Update position state after an exit (FR-POS-3, sync, no DB/callbacks).
@@ -731,16 +786,31 @@ class YAMLSignalStrategy(Strategy):
         # through instrument.make_qty/portfolio-backed sizing in the next slice.
         qty = Quantity.from_str(f"{qty_value:.3f}")
 
-        order = self.order_factory.market(
-            instrument_id=self._instrument_id,
-            order_side=side,
-            quantity=qty,
-        )
-        self._record_submitted_client_order_id(order)
-        self.submit_order(order)
+        try:
+            order = self.order_factory.market(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+            )
+            self._record_submitted_client_order_id(order)
+            self.submit_order(order)
+        except Exception as exc:
+            logger.warning(
+                "[native][%s] Entry submit failed (%s: %s); rolling back tentative state",
+                sig.strategy_name,
+                type(exc).__name__,
+                exc,
+            )
+            self._rollback_tentative_native_entry()
+            return False
         return True
 
-    def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> None:
+    def _rollback_tentative_native_entry(self) -> None:
+        """Clear tentative native entry state after submit failure/rejection."""
+        self._current_position = None
+        self._pending_native_entry = None
+
+    def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
         # ExecutionGate check (WU 4.5): top of exit, before close_all_positions or submit.
         # None default → backtest/paper paths unchanged.
@@ -754,8 +824,39 @@ class YAMLSignalStrategy(Strategy):
         #   can always be flattened regardless of gate state.
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
-            return
+            return False
 
+        close_pct = float(exit_signal.close_pct or 100.0)
+        if close_pct >= 100.0:
+            self._pending_native_exit_reason = exit_signal.reason
+            self._pending_native_exit = {
+                "reason": exit_signal.reason,
+                "intended_price": price,
+                "exit_price": exit_signal.exit_price,
+                "intended_time": now_ms,
+                "close_pct": exit_signal.close_pct,
+            }
+            try:
+                self.close_all_positions(self._instrument_id)
+            except Exception as exc:
+                logger.critical(
+                    "[native] full exit close_all_positions initial call failed: %s: %s; "
+                    "pending gate preserved. Manual intervention required.",
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+            return True
+
+        from nautilus_trader.model.enums import OrderSide
+        from nautilus_trader.model.objects import Quantity
+
+        pos = self._current_position
+        if pos is None:
+            return False
+
+        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+        base_qty = self._native_open_trade_quantity()
         self._pending_native_exit_reason = exit_signal.reason
         self._pending_native_exit = {
             "reason": exit_signal.reason,
@@ -763,36 +864,36 @@ class YAMLSignalStrategy(Strategy):
             "exit_price": exit_signal.exit_price,
             "intended_time": now_ms,
             "close_pct": exit_signal.close_pct,
+            "direction": pos.direction,
         }
-        close_pct = float(exit_signal.close_pct or 100.0)
-        if close_pct >= 100.0:
-            self.close_all_positions(self._instrument_id)
-            return
-
-        from nautilus_trader.model.enums import OrderSide
-        from nautilus_trader.model.objects import Quantity
-
-        pos = self._current_position
-        if pos is None:
-            return
-
-        side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
-        base_qty = self._native_open_trade_quantity()
         if base_qty <= 0:
-            # Fallback to full close if quantity basis is unavailable.
-            self.close_all_positions(self._instrument_id)
-            return
+            logger.critical(
+                "[native] partial exit requested without quantity basis; "
+                "manual intervention required, pending gate preserved."
+            )
+            return False
 
         partial_qty = max(base_qty * (close_pct / 100.0), 0.0)
-        qty = Quantity.from_str(f"{partial_qty:.3f}")
-        order = self.order_factory.market(
-            instrument_id=self._instrument_id,
-            order_side=side,
-            quantity=qty,
-            reduce_only=True,
-        )
-        self._record_submitted_client_order_id(order)
-        self.submit_order(order)
+        self._pending_native_exit["quantity"] = partial_qty
+        try:
+            qty = Quantity.from_str(f"{partial_qty:.3f}")
+            order = self.order_factory.market(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+                reduce_only=True,
+            )
+            self._record_submitted_client_order_id(order)
+            self.submit_order(order)
+        except Exception as exc:
+            logger.critical(
+                "[native] partial exit order initial submission failed: %s: %s; "
+                "pending gate preserved. Manual intervention required.",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        return True
 
     def _native_entry_quantity(self, sig: Signal, price: float) -> float:
         """Calculate native order quantity using rolling equity as capital base.
@@ -993,10 +1094,25 @@ class YAMLSignalStrategy(Strategy):
 
         self._native_ledger.record_trade(remaining_trade)
         self._native_open_trade = remaining_trade
+        self._apply_confirmed_native_partial_exit_to_position()
         self._pending_native_exit_reason = None
         self._pending_native_exit = None
         # Resetear el contador de reintentos: cierre parcial confirmado.
         self._native_exit_rejection_count = 0
+
+
+    def _apply_confirmed_native_partial_exit_to_position(self) -> None:
+        """Apply confirmed Nautilus partial-close intent to logical position state."""
+        pos = self._current_position
+        pending = self._pending_native_exit or {}
+        if pos is None:
+            return
+        close_pct = self._native_float(pending.get("close_pct"))
+        if close_pct <= 0.0 or close_pct >= 100.0:
+            return
+        pos.remaining_pct = max(0.0, pos.remaining_pct - close_pct)
+        if pending.get("reason") == "take_profit_1":
+            pos.tp1_hit = True
 
     def on_position_closed(self, event: Any) -> None:
         """Record Nautilus PositionClosed events and close the native ledger row."""
@@ -1018,6 +1134,8 @@ class YAMLSignalStrategy(Strategy):
             )
             self._record_native_equity_snapshot(position)
             self._native_open_trade = None
+
+        self._current_position = None
 
         # The re-entry gate flag is about flat-confirmation, independent of
         # whether a ledger row exists to close. ALWAYS clear it here so the
@@ -1068,6 +1186,14 @@ class YAMLSignalStrategy(Strategy):
         ``_record_native_partial_close`` son los sitios de limpieza legítimos.
         """
         if self._pending_native_exit is None:
+            if self._pending_native_entry is not None:
+                logger.warning(
+                    "[native] entry order %s (reason=%s); rolling back tentative state",
+                    rejection_type,
+                    reason,
+                )
+                self._rollback_tentative_native_entry()
+                return
             logger.debug(
                 "[native] on_order_%s (reason=%s): no pending native exit, ignoring",
                 rejection_type,
@@ -1096,8 +1222,71 @@ class YAMLSignalStrategy(Strategy):
             self._native_exit_rejection_count,
             self._MAX_EXIT_REJECTION_RETRIES,
         )
-        if self._instrument_id is not None:
-            self.close_all_positions(self._instrument_id)
+        close_pct = float(self._pending_native_exit.get("close_pct") or 100.0)
+        if close_pct < 100.0:
+            self._resubmit_pending_partial_exit(rejection_type, reason)
+        elif self._instrument_id is not None:
+            try:
+                self.close_all_positions(self._instrument_id)
+            except Exception as exc:
+                logger.critical(
+                    "[native] full exit order %s (reason=%s) retry failed during close_all_positions: "
+                    "%s: %s; pending gate preserved. Manual intervention required.",
+                    rejection_type,
+                    reason,
+                    type(exc).__name__,
+                    exc,
+                )
+
+    def _resubmit_pending_partial_exit(self, rejection_type: str, reason: Any) -> None:
+        """Retry the same bounded reduce-only partial exit intent."""
+        pending = self._pending_native_exit
+        if pending is None or self._instrument_id is None:
+            return
+
+        from nautilus_trader.model.enums import OrderSide
+        from nautilus_trader.model.objects import Quantity
+
+        direction = pending.get("direction")
+        if direction is None and self._current_position is not None:
+            direction = self._current_position.direction
+        side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+
+        qty_value = self._native_float(pending.get("quantity"))
+        if qty_value <= 0.0:
+            close_pct = float(pending.get("close_pct") or 100.0)
+            base_qty = self._native_open_trade_quantity()
+            qty_value = max(base_qty * (close_pct / 100.0), 0.0)
+            pending["quantity"] = qty_value
+        if qty_value <= 0.0:
+            logger.critical(
+                "[native] partial exit order %s (reason=%s) cannot be retried: "
+                "quantity basis unavailable; pending gate preserved. Manual intervention required.",
+                rejection_type,
+                reason,
+            )
+            return
+
+        try:
+            qty = Quantity.from_str(f"{qty_value:.3f}")
+            order = self.order_factory.market(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+                reduce_only=True,
+            )
+            self._record_submitted_client_order_id(order)
+            self.submit_order(order)
+        except Exception as exc:
+            logger.critical(
+                "[native] partial exit order %s (reason=%s) retry failed during submission: "
+                "%s: %s; pending gate preserved. Manual intervention required.",
+                rejection_type,
+                reason,
+                type(exc).__name__,
+                exc,
+            )
+            return
 
     def _native_exit_time(self, position: dict) -> Any:
         candidates = [

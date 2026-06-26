@@ -12,6 +12,8 @@ Collection isolation: pytest.ini sets testpaths = backend/tests, so this file
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 
 import pytest
@@ -236,3 +238,356 @@ class TestACCrashRecoveryReadsPerSessionSnapshot:
 
         assert result_a["capital"] == pytest.approx(1000.0)
         assert result_b["capital"] == pytest.approx(2000.0)
+
+    def test_offline_snapshot_without_position_falls_back_to_state_position(self, tmp_path) -> None:
+        session_dir = tmp_path / "logs" / "sessions" / "test_session"
+        session_dir.mkdir(parents=True)
+        snapshot_path = session_dir / "snapshot.json"
+        state_path = session_dir / "state.json"
+        snapshot_path.write_text(
+            json.dumps({"status": "offline", "capital": 500.0, "strategy": "offline_strategy"}),
+            encoding="utf-8",
+        )
+        state_path.write_text(
+            json.dumps({
+                "capital": 1234.56,
+                "strategy": "state_strategy",
+                "position": {"side": "LONG", "entry_price": 50000.0},
+            }),
+            encoding="utf-8",
+        )
+
+        result = rln._read_crash_recovery_state(
+            str(state_path),
+            str(snapshot_path),
+            default_capital=500.0,
+        )
+
+        assert result["capital"] == pytest.approx(1234.56)
+        assert result["strategy"] == "state_strategy"
+        assert result["position"] == {"side": "LONG", "entry_price": 50000.0}
+
+
+class TestSessionIdContainment:
+    @pytest.mark.parametrize("bad_session_id", ["../escape", "..\\escape", "/absolute", "", ".", "..", "nested/session"])
+    def test_invalid_session_id_rejected_before_path_resolution(self, bad_session_id: str) -> None:
+        """Runtime must reject malformed or escaping session ids before write paths exist."""
+        args = _make_args(session_id=bad_session_id)
+
+        with pytest.raises(ValueError, match="session_id"):
+            rln._resolve_session_paths(args)
+
+    def test_valid_session_id_paths_remain_contained(self) -> None:
+        """Valid IDs resolve under logs/sessions/<id> only."""
+        args = _make_args(session_id="valid-session_01.abc")
+        paths = rln._resolve_session_paths(args)
+        session_root = os.path.realpath(os.path.join(_PROJECT_ROOT, "logs", "sessions"))
+
+        for path in paths:
+            assert os.path.commonpath([session_root, os.path.realpath(path)]) == session_root
+
+
+class TestAtomicPaperStateWrites:
+    def test_atomic_write_json_keeps_previous_valid_json_if_replace_fails(self, tmp_path, monkeypatch) -> None:
+        """Atomic writer leaves old JSON readable when final replace is interrupted."""
+        target = tmp_path / "state.json"
+        target.write_text(json.dumps({"version": "old"}), encoding="utf-8")
+
+        def fail_replace(src: str, dst: str) -> None:
+            raise OSError("simulated replace failure")
+
+        monkeypatch.setattr(rln.os, "replace", fail_replace)
+
+        with pytest.raises(OSError, match="simulated replace failure"):
+            rln._atomic_write_json(str(target), {"version": "new"})
+
+        assert json.loads(target.read_text(encoding="utf-8")) == {"version": "old"}
+
+    def test_save_state_uses_atomic_json_writer(self, tmp_path, monkeypatch) -> None:
+        """_save_state must delegate the final write to the atomic JSON writer."""
+        calls: list[tuple[str, dict]] = []
+
+        def fake_atomic_write(path: str, payload: dict) -> None:
+            calls.append((path, payload))
+
+        monkeypatch.setattr(rln, "_atomic_write_json", fake_atomic_write)
+        target = tmp_path / "state.json"
+
+        rln._save_state(str(target), "paper_strategy", 1234.56789, {"side": "LONG"})
+
+        assert calls[0][0] == str(target)
+        assert calls[0][1]["strategy"] == "paper_strategy"
+        assert calls[0][1]["capital"] == 1234.5679
+        assert calls[0][1]["position"] == {"side": "LONG"}
+
+
+# ---------------------------------------------------------------------------
+# Test _sanitize_finite — non-finite JSON sanitizer (Phase 6)
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeFiniteUnit:
+    """Unit tests for _sanitize_finite() recursive sanitizer."""
+
+    def test_nan_in_top_level_dict_becomes_none(self) -> None:
+        """NaN at top-level dict value is replaced with None."""
+        obj = {"a": float("nan"), "b": 42}
+        result = rln._sanitize_finite(obj)
+        assert result["a"] is None
+        assert result["b"] == 42
+
+    def test_infinity_in_top_level_dict_becomes_none(self) -> None:
+        """Infinity at top-level dict value is replaced with None."""
+        obj = {"x": float("inf"), "y": 3.14}
+        result = rln._sanitize_finite(obj)
+        assert result["x"] is None
+        assert result["y"] == 3.14
+
+    def test_neg_infinity_in_top_level_dict_becomes_none(self) -> None:
+        """-Infinity at top-level dict value is replaced with None."""
+        obj = {"x": float("-inf"), "y": 3.14}
+        result = rln._sanitize_finite(obj)
+        assert result["x"] is None
+        assert result["y"] == 3.14
+
+    def test_nan_in_nested_dict_becomes_none(self) -> None:
+        """NaN deep inside a nested dict is replaced with None."""
+        obj = {"level1": {"level2": {"value": float("nan"), "ok": True}}}
+        result = rln._sanitize_finite(obj)
+        assert result["level1"]["level2"]["value"] is None
+        assert result["level1"]["level2"]["ok"] is True
+
+    def test_nan_in_list_becomes_none(self) -> None:
+        """NaN inside a list is replaced with None."""
+        obj = {"scores": [1.0, float("nan"), 2.0, float("inf")]}
+        result = rln._sanitize_finite(obj)
+        assert result["scores"] == [1.0, None, 2.0, None]
+
+    def test_nan_in_nested_list_of_dicts(self) -> None:
+        """NaN inside nested list-of-dicts is replaced with None."""
+        obj = {
+            "trades": [
+                {"id": 1, "pnl": float("nan")},
+                {"id": 2, "pnl": float("inf")},
+                {"id": 3, "pnl": 150.0},
+            ]
+        }
+        result = rln._sanitize_finite(obj)
+        assert result["trades"][0]["pnl"] is None
+        assert result["trades"][1]["pnl"] is None
+        assert result["trades"][2]["pnl"] == 150.0
+
+    def test_all_finite_values_unchanged(self) -> None:
+        """When all values are finite, the sanitizer is a no-op (returns equal structure)."""
+        obj = {
+            "capital": 1234.56,
+            "pnl": -50.0,
+            "name": "test",
+            "active": True,
+            "nullable": None,
+            "nested": {"x": 1.0, "y": 2.0},
+            "list": [1, 2, 3],
+        }
+        result = rln._sanitize_finite(obj)
+        # Bit-identical after sanitization (modulo allow_nan behavior at serialization time)
+        assert result == obj
+
+    def test_primitives_pass_through(self) -> None:
+        """Strings, ints, bools, None pass through unchanged."""
+        assert rln._sanitize_finite("hello") == "hello"
+        assert rln._sanitize_finite(42) == 42
+        assert rln._sanitize_finite(True) is True
+        assert rln._sanitize_finite(None) is None
+
+    def test_nan_float_directly_sanitized(self) -> None:
+        """A bare NaN float (not in container) is sanitized to None."""
+        result = rln._sanitize_finite(float("nan"))
+        assert result is None
+
+    def test_inf_float_directly_sanitized(self) -> None:
+        """A bare Infinity float (not in container) is sanitized to None."""
+        result = rln._sanitize_finite(float("inf"))
+        assert result is None
+
+    def test_serializable_after_sanitization(self) -> None:
+        """Sanitized output must be serializable with allow_nan=False."""
+        obj = {
+            "capital": float("nan"),
+            "equity": [float("inf"), 100.0, float("-inf")],
+            "indicators": {"rsi": float("nan"), "vwap": 95000.0},
+        }
+        sanitized = rln._sanitize_finite(obj)
+        # Round-trip through json.dumps with allow_nan=False must NOT raise
+        import json
+        dumped = json.dumps(sanitized, allow_nan=False)
+        reloaded = json.loads(dumped)
+        assert reloaded["capital"] is None
+        assert reloaded["equity"] == [None, 100.0, None]
+        assert reloaded["indicators"]["rsi"] is None
+        assert reloaded["indicators"]["vwap"] == 95000.0
+
+
+class TestSanitizeFiniteIntegration:
+    """Integration tests: verify snapshot/trade/indicator/equity fields are sanitized."""
+
+    def test_snapshot_capital_nan_sanitized_before_write(self, tmp_path) -> None:
+        """_atomic_write_json must succeed even when snapshot capital is NaN."""
+        payload = {
+            "status": "running",
+            "capital": float("nan"),
+            "pnl_total": float("nan"),
+            "pnl_pct": float("inf"),
+            "initial_capital": 500.0,
+        }
+        unsanitized_target = tmp_path / "unsanitized.json"
+        # Without sanitization, allow_nan=False should reject
+        with pytest.raises(ValueError, match="Out of range float values"):
+            rln._atomic_write_json(str(unsanitized_target), payload)
+        # With sanitization, write must succeed
+        sanitized = rln._sanitize_finite(payload)
+        target = tmp_path / "sanitized.json"
+        rln._atomic_write_json(str(target), sanitized)
+        reloaded = json.loads(target.read_text(encoding="utf-8"))
+        assert reloaded["capital"] is None
+        assert reloaded["pnl_total"] is None
+        assert reloaded["pnl_pct"] is None
+        assert reloaded["initial_capital"] == 500.0
+
+    def test_trade_record_nan_pnl_sanitized(self) -> None:
+        """Trade record with NaN pnl_net is sanitized to None."""
+        trade = {
+            "id": 1,
+            "pnl_net": float("nan"),
+            "pnl_gross": float("inf"),
+            "pnl_pct": float("-inf"),
+            "entry_price": 95000.0,
+        }
+        sanitized = rln._sanitize_finite(trade)
+        assert sanitized["pnl_net"] is None
+        assert sanitized["pnl_gross"] is None
+        assert sanitized["pnl_pct"] is None
+        assert sanitized["entry_price"] == 95000.0
+
+    def test_indicator_rolling_metric_nan_sanitized(self) -> None:
+        """Indicator dict with NaN values is sanitized to None."""
+        indicators = {
+            "rsi_5m": float("nan"),
+            "cvd_15m": float("inf"),
+            "vwap_weekly": 95200.0,
+            "vpoc_4h": None,
+        }
+        sanitized = rln._sanitize_finite(indicators)
+        assert sanitized["rsi_5m"] is None
+        assert sanitized["cvd_15m"] is None
+        assert sanitized["vwap_weekly"] == 95200.0
+        assert sanitized["vpoc_4h"] is None
+
+    def test_equity_history_nan_sanitized(self) -> None:
+        """Equity history list with NaN entries is sanitized."""
+        equity = [[1000, float("nan")], [2000, 1050.0], [3000, float("inf")]]
+        sanitized = rln._sanitize_finite(equity)
+        assert sanitized[0][1] is None
+        assert sanitized[1][1] == 1050.0
+        assert sanitized[2][1] is None
+
+    def test_persisted_capital_nan_replaced_with_default(self) -> None:
+        """When persisted capital is NaN, _finite_float_or_default returns the default."""
+        result = rln._finite_float_or_default(float("nan"), 500.0)
+        assert result == 500.0
+
+    def test_persisted_capital_inf_replaced_with_default(self) -> None:
+        """When persisted capital is Infinity, _finite_float_or_default returns the default."""
+        result = rln._finite_float_or_default(float("inf"), 500.0)
+        assert result == 500.0
+
+    def test_persisted_capital_valid_unchanged(self) -> None:
+        """When persisted capital is finite, _finite_float_or_default returns it."""
+        result = rln._finite_float_or_default(1234.56, 500.0)
+        assert result == 1234.56
+
+    def test_ohlc_buffer_nan_sanitized(self) -> None:
+        """OHLC buffer bar with NaN close is sanitized."""
+        ohlc = [
+            {"ts_ms": 1000, "open": 95000.0, "high": 95100.0, "low": 94900.0, "close": float("nan")},
+            {"ts_ms": 2000, "open": 95100.0, "high": 95200.0, "low": 95000.0, "close": 95150.0},
+        ]
+        sanitized = rln._sanitize_finite(ohlc)
+        assert sanitized[0]["close"] is None
+        assert sanitized[1]["close"] == 95150.0
+
+    def test_save_state_capital_nan_sanitized(self, tmp_path, monkeypatch) -> None:
+        """_save_state with NaN capital sanitizes before atomic write."""
+        calls: list[dict] = []
+
+        def fake_atomic_write(path: str, payload: dict) -> None:
+            calls.append(payload)
+
+        monkeypatch.setattr(rln, "_atomic_write_json", fake_atomic_write)
+        target = tmp_path / "state.json"
+
+        rln._save_state(str(target), "test", float("nan"), {"side": "LONG"})
+
+        # round(math.nan, 4) is still NaN — after _sanitize_finite, it becomes None.
+        # _sanitize_finite is now called inside _save_state before _atomic_write_json.
+        assert calls[0]["capital"] is None
+
+    def test_rolling_metrics_nan_entries_sanitized(self) -> None:
+        """Rolling metrics dict with NaN values is sanitized."""
+        metrics = {
+            "drawdown_max_pct": float("nan"),
+            "win_rate": float("inf"),
+            "profit_factor": 1.5,
+            "avg_duration_s": 120.0,
+        }
+        sanitized = rln._sanitize_finite(metrics)
+        assert sanitized["drawdown_max_pct"] is None
+        assert sanitized["win_rate"] is None
+        assert sanitized["profit_factor"] == 1.5
+        assert sanitized["avg_duration_s"] == 120.0
+
+
+class TestAtomicWriteJson:
+    def test_atomic_write_uses_unique_temp_and_does_not_clobber_existing_tmp(self, tmp_path) -> None:
+        target = tmp_path / "state.json"
+        legacy_tmp = tmp_path / f".state.json.{os.getpid()}.tmp"
+        legacy_tmp.write_text("do-not-clobber", encoding="utf-8")
+
+        rln._atomic_write_json(str(target), {"ok": True})
+
+        assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+        assert legacy_tmp.read_text(encoding="utf-8") == "do-not-clobber"
+
+    def test_atomic_write_rejects_non_finite_json_numbers(self, tmp_path) -> None:
+        target = tmp_path / "state.json"
+
+        with pytest.raises(ValueError, match="Out of range float values"):
+            rln._atomic_write_json(str(target), {"lowest_price": math.inf})
+
+        assert not target.exists()
+
+
+class TestOpenPositionSerialization:
+    def test_missing_or_non_finite_extremes_fall_back_to_entry_price(self) -> None:
+        pos = argparse.Namespace(
+            strategy_name="paper_strategy",
+            direction="LONG",
+            entry_price=50_000.0,
+            entry_time_ms=1_000.0,
+            initial_sl=49_000.0,
+            current_sl=49_000.0,
+            tp1_price=51_000.0,
+            tp2_price=None,
+            position_size_pct=100.0,
+            convergence_score=8,
+            trailing_activated=False,
+            highest_price=math.inf,
+            lowest_price=math.inf,
+            tp1_hit=False,
+            remaining_pct=100.0,
+        )
+
+        payload = rln._serialize_open_position(pos)
+
+        assert payload["highest_price"] == pytest.approx(50_000.0)
+        assert payload["lowest_price"] == pytest.approx(50_000.0)
+        json.dumps(payload, allow_nan=False)

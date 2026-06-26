@@ -39,10 +39,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import logging
+import math
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -216,6 +219,159 @@ def _find_strategy_file(strategies_dir: str, name: str) -> str:
 
 # ── Per-session path resolution ────────────────────────────────────────────────
 
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_session_id(session_id: str) -> str:
+    """Return a safe bare session id or raise before path construction."""
+    sid = str(session_id or "")
+    if (
+        not _SESSION_ID_RE.fullmatch(sid)
+        or sid in {".", ".."}
+        or "/" in sid
+        or "\\" in sid
+        or os.path.isabs(sid)
+    ):
+        raise ValueError(f"invalid session_id: {session_id!r}")
+    return sid
+
+
+def _contained_child_path(root: str, *parts: str) -> str:
+    """Resolve a child path and ensure it remains below root."""
+    root_real = os.path.realpath(root)
+    child = os.path.realpath(os.path.join(root_real, *parts))
+    if os.path.commonpath([root_real, child]) != root_real:
+        raise ValueError(f"session_id path escapes session root: {child}")
+    return child
+
+
+def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> None:
+    """Write JSON via a unique same-directory temp file + os.replace."""
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            delete=False,
+            dir=directory,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        ) as f:
+            tmp_path = f.name
+            json.dump(payload, f, indent=indent, default=str, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+
+
+def _finite_float_or_default(value: Any, default: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(result):
+        return float(default)
+    return result
+
+
+def _sanitize_finite(obj: Any, _path: str = "") -> Any:
+    """Recursively replace NaN/Infinity/-Infinity with None.
+
+    Walks dicts (by key) and lists (by index). Logs a WARNING with the
+    key path when a non-finite value is replaced.
+
+    All finite numbers, strings, bools, and None pass through unchanged.
+    The output is safe to pass to json.dumps(..., allow_nan=False).
+
+    Args:
+        obj: The object to sanitize (dict, list, float, or scalar).
+        _path: Internal accumulator for logging the key path to the
+               non-finite value. Callers should omit this argument.
+
+    Returns:
+        A structurally identical copy with non-finite floats replaced by None.
+    """
+    log = logging.getLogger("live.sanitizer")
+    if isinstance(obj, dict):
+        result: dict = {}
+        for key, value in obj.items():
+            child_path = f"{_path}.{key}" if _path else str(key)
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    log.warning("Non-finite value sanitized: path=%s value=%r", child_path, value)
+                    result[key] = None
+                else:
+                    result[key] = value
+            elif isinstance(value, (dict, list)):
+                result[key] = _sanitize_finite(value, child_path)
+            else:
+                result[key] = value
+        return result
+    if isinstance(obj, list):
+        result = []
+        for idx, value in enumerate(obj):
+            child_path = f"{_path}[{idx}]"
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    log.warning("Non-finite value sanitized: path=%s value=%r", child_path, value)
+                    result.append(None)
+                else:
+                    result.append(value)
+            elif isinstance(value, (dict, list)):
+                result.append(_sanitize_finite(value, child_path))
+            else:
+                result.append(value)
+        return result
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            log.warning("Non-finite value sanitized: path=<root> value=%r", obj)
+            return None
+        return obj
+    return obj
+
+
+def _serialize_open_position(pos: Any) -> dict:
+    """Serialize OpenPosition management state without pending exchange orders."""
+    direction = str(getattr(pos, "direction", getattr(pos, "side", "")) or "")
+    entry_price = _finite_float_or_default(getattr(pos, "entry_price", 0.0), 0.0)
+    initial_sl = _finite_float_or_default(getattr(pos, "initial_sl", 0.0), 0.0)
+    payload = {
+        "strategy_name": str(getattr(pos, "strategy_name", "")),
+        "side": direction,
+        "direction": direction,
+        "entry_price": entry_price,
+        "entry_time_ms": _finite_float_or_default(getattr(pos, "entry_time_ms", 0.0), 0.0),
+        "initial_sl": initial_sl,
+        "current_sl": _finite_float_or_default(getattr(pos, "current_sl", initial_sl), initial_sl),
+        "tp1_price": _finite_float_or_default(getattr(pos, "tp1_price", 0.0), 0.0),
+        "tp2_price": getattr(pos, "tp2_price", None),
+        "position_size_pct": _finite_float_or_default(getattr(pos, "position_size_pct", 0.0), 0.0),
+        "convergence_score": int(getattr(pos, "convergence_score", 0)),
+        "trailing_activated": bool(getattr(pos, "trailing_activated", False)),
+        "highest_price": _finite_float_or_default(getattr(pos, "highest_price", entry_price), entry_price),
+        "lowest_price": _finite_float_or_default(getattr(pos, "lowest_price", entry_price), entry_price),
+        "tp1_hit": bool(getattr(pos, "tp1_hit", False)),
+        "remaining_pct": _finite_float_or_default(getattr(pos, "remaining_pct", 100.0), 100.0),
+    }
+    if payload["tp2_price"] is not None:
+        payload["tp2_price"] = _finite_float_or_default(payload["tp2_price"], 0.0)
+    size_usdt = getattr(pos, "size_usdt", None)
+    if size_usdt is not None:
+        payload["size_usdt"] = _finite_float_or_default(size_usdt, 0.0)
+    return payload
+
 def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str]:
     """Resolve per-session IO file paths from CLI args.
 
@@ -238,7 +394,9 @@ def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str
         stop_file = os.path.join(PROJECT_ROOT, "logs", "live_paper_stop.request")
     else:
         # Per-session directory — isolates concurrent nodes.
-        session_dir = os.path.join(PROJECT_ROOT, "logs", "sessions", args.session_id)
+        session_id = _validate_session_id(args.session_id)
+        sessions_root = os.path.join(PROJECT_ROOT, "logs", "sessions")
+        session_dir = _contained_child_path(sessions_root, session_id)
         state_file = os.path.join(session_dir, "state.json")
         snapshot_file = os.path.join(session_dir, "snapshot.json")
         snapshot_file_tmp = os.path.join(session_dir, "snapshot.json.tmp")
@@ -269,7 +427,9 @@ def _load_state(state_file: str, default_capital: float) -> dict:
         try:
             with open(state_file, encoding="utf-8") as f:
                 state = json.load(f)
-            capital = float(state.get("capital", default_capital))
+            # Phase 6: sanitize persisted capital — Python json.load() preserves
+            # NaN/Infinity, but they are not valid JSON and must not propagate.
+            capital = _finite_float_or_default(state.get("capital", default_capital), default_capital)
             position = state.get("position", None)
             strategy = state.get("strategy", "")
             logger = logging.getLogger(__name__)
@@ -303,8 +463,15 @@ def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capi
         try:
             with open(snapshot_file, encoding="utf-8") as f:
                 snap = json.load(f)
-            capital = float(snap.get("capital", default_capital))
+            # Phase 6: sanitize persisted capital — json.load() preserves NaN/Infinity.
+            capital = _finite_float_or_default(snap.get("capital", default_capital), default_capital)
             position = snap.get("position", None)
+            if snap.get("status") == "offline" and position is None:
+                log.info(
+                    "Offline snapshot has no position; falling back to persisted state file %s",
+                    state_file,
+                )
+                return _load_state(state_file, default_capital)
             log.info(
                 "Loaded crash-recovery state from snapshot: capital=%.2f position=%s",
                 capital, position,
@@ -423,16 +590,16 @@ def _reconcile_paper_state(
 
 def _save_state(state_file: str, strategy: str, capital: float, position: Any) -> None:
     """Persist paper state to disk (best-effort)."""
-    state = {
+    # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
+    # so we sanitize the whole state dict before the atomic write.
+    state = _sanitize_finite({
         "strategy": strategy,
         "capital": round(capital, 4),
         "position": position,
         "saved_at": datetime.now(timezone.utc).isoformat(),
-    }
+    })
     try:
-        os.makedirs(os.path.dirname(state_file), exist_ok=True)
-        with open(state_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, default=str)
+        _atomic_write_json(state_file, state)
         logging.getLogger(__name__).info(
             "Paper state saved: capital=%.2f position=%s", capital, position
         )
@@ -691,27 +858,24 @@ class _PublisherThread(threading.Thread):
         try:
             pos = getattr(self._strategy, "_current_position", None)
             if pos is not None:
-                side = str(getattr(pos, "side", "LONG"))
-                entry_price = float(getattr(pos, "entry_price", 0.0))
-                size_usdt = float(getattr(pos, "size_usdt", 0.0))
-                entry_time_ms = float(getattr(pos, "entry_time_ms", 0.0))
+                position_data = _serialize_open_position(pos)
+                side = str(position_data.get("side") or "LONG")
+                entry_price = _finite_float_or_default(position_data.get("entry_price"), 0.0)
+                size_usdt = _finite_float_or_default(position_data.get("size_usdt"), 0.0)
                 try:
-                    price_now = float(self._registry.get("ohlcv_close") or 0.0)
+                    price_now = _finite_float_or_default(self._registry.get("ohlcv_close"), 0.0)
                     if price_now and entry_price:
                         direction = 1.0 if side.upper() == "LONG" else -1.0
                         qty = size_usdt / entry_price
-                        unrealized_pnl = round(qty * (price_now - entry_price) * direction, 4)
+                        unrealized_pnl = _finite_float_or_default(
+                            round(qty * (price_now - entry_price) * direction, 4),
+                            0.0,
+                        )
                     else:
                         unrealized_pnl = 0.0
                 except Exception:
                     unrealized_pnl = 0.0
-                position_data = {
-                    "side": side,
-                    "entry_price": entry_price,
-                    "size_usdt": size_usdt,
-                    "entry_time_ms": entry_time_ms,
-                    "unrealized_pnl": unrealized_pnl,
-                }
+                position_data["unrealized_pnl"] = unrealized_pnl
         except Exception:
             position_data = None
 
@@ -780,7 +944,7 @@ class _PublisherThread(threading.Thread):
         # Rolling metrics computed from trade history
         rolling_metrics = self._rolling_metrics(trade_history)
 
-        return {
+        snapshot = {
             "status": "running",
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",
@@ -805,16 +969,17 @@ class _PublisherThread(threading.Thread):
             "session_id": getattr(self._args, "session_id", None),
             "reconciliation": self._reconciliation,
         }
+        # Phase 6: sanitize non-finite values before JSON serialization.
+        # _atomic_write_json uses allow_nan=False as final defense; this
+        # sanitizer prevents NaN/Infinity/-Infinity from reaching it.
+        return _sanitize_finite(snapshot)
 
     def run(self) -> None:
         os.makedirs(os.path.dirname(self._SNAPSHOT_FILE), exist_ok=True)
         while not self._stop_event.wait(self._INTERVAL_S):
             try:
                 snapshot = self._build_snapshot()
-                payload = json.dumps(snapshot, default=str)
-                with open(self._SNAPSHOT_FILE_TMP, "w", encoding="utf-8") as f:
-                    f.write(payload)
-                os.replace(self._SNAPSHOT_FILE_TMP, self._SNAPSHOT_FILE)
+                _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
             except Exception as exc:
                 self._log.debug("Publisher error: %s", exc)
 
@@ -822,16 +987,14 @@ class _PublisherThread(threading.Thread):
         """Signal stop and write offline status."""
         self._stop_event.set()
         try:
-            offline = json.dumps({
+            offline = {
                 "status": "offline",
                 "strategy": self._args.strategy,
                 "heartbeat_ts": int(time.time() * 1000),
                 "uptime_s": int(time.time() - self._start_ts),
                 "pid": os.getpid(),  # for orphan detection after backend restart
-            })
-            with open(self._SNAPSHOT_FILE_TMP, "w", encoding="utf-8") as f:
-                f.write(offline)
-            os.replace(self._SNAPSHOT_FILE_TMP, self._SNAPSHOT_FILE)
+            }
+            _atomic_write_json(self._SNAPSHOT_FILE, offline, indent=None)
         except Exception:
             pass
 
@@ -1607,12 +1770,7 @@ def main() -> None:
             position_data = None
             pos = getattr(strategy_inst, "_current_position", None)
             if pos is not None:
-                position_data = {
-                    "side": str(getattr(pos, "side", "")),
-                    "entry_price": float(getattr(pos, "entry_price", 0.0)),
-                    "size": float(getattr(pos, "size_usdt", 0.0)),
-                    "entry_time_ms": float(getattr(pos, "entry_time_ms", 0.0)),
-                }
+                position_data = _serialize_open_position(pos)
         except Exception:
             final_capital = initial_capital
             position_data = None

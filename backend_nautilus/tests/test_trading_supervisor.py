@@ -358,7 +358,7 @@ class TestHangDetection:
 
 class TestStopFile:
     def test_stop_file_prevents_restart(self, tmp_path: Any) -> None:
-        """When stop.request exists, node enters STOPPED and is not restarted."""
+        """When stop.request exists, live nodes enter STOPPING and are not restarted."""
         session_id = "stopped_session"
         session_dir = tmp_path / "logs" / "sessions" / session_id
         session_dir.mkdir(parents=True)
@@ -374,7 +374,7 @@ class TestStopFile:
         node._process = _make_proc(poll_return=None)  # alive
 
         node.tick(now=2.0)
-        assert node.state == NodeState.STOPPED
+        assert node.state == NodeState.STOPPING
 
     def test_other_nodes_unaffected_by_stop_file(self, tmp_path: Any) -> None:
         """Stop-file on node A does not affect node B."""
@@ -403,8 +403,71 @@ class TestStopFile:
         node_a.tick(now=now)
         node_b.tick(now=now)
 
-        assert node_a.state == NodeState.STOPPED
+        assert node_a.state == NodeState.STOPPING
         assert node_b.state in (NodeState.STARTING, NodeState.RUNNING)
+
+    def test_stopping_child_exit_after_stop_file_removed_marks_stopped(self, tmp_path: Any) -> None:
+        session_id = "stopping_removed_stop_file"
+        session_dir = tmp_path / "logs" / "sessions" / session_id
+        session_dir.mkdir(parents=True)
+        stop_file = session_dir / "stop.request"
+        stop_file.touch()
+
+        spec = _make_spec(session_id=session_id)
+        node, _ = _make_node(spec, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+        node.start(now=100.0)
+        node._process = _make_proc(poll_return=None)
+        node.tick(now=101.0)
+        assert node.state == NodeState.STOPPING
+
+        stop_file.unlink()
+        node._process = _make_proc(poll_return=0)
+        node.tick(now=102.0)
+
+        assert node.state == NodeState.STOPPED
+        assert node._restart_due_at is None
+
+    def test_stopping_live_child_after_stop_file_removed_keeps_waiting_then_kills(self, tmp_path: Any) -> None:
+        session_id = "stopping_removed_live_child"
+        session_dir = tmp_path / "logs" / "sessions" / session_id
+        session_dir.mkdir(parents=True)
+        stop_file = session_dir / "stop.request"
+        stop_file.touch()
+
+        spec = _make_spec(session_id=session_id)
+        proc = _make_proc(poll_return=None)
+        node, _ = _make_node(spec, proc=proc, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+        node.start(now=100.0)
+        node.tick(now=101.0)
+        assert node.state == NodeState.STOPPING
+
+        stop_file.unlink()
+        node.tick(now=102.0)
+        assert node.state == NodeState.STOPPING
+        assert node._restart_due_at is None
+        proc.kill.assert_not_called()
+
+        node.tick(now=101.0 + ts.GRACEFUL_STOP_TIMEOUT_S + 0.1)
+        assert node.state == NodeState.STOPPING
+        proc.kill.assert_called_once()
+
+    def test_successful_new_spawn_clears_stale_gaveup_json(self, tmp_path: Any) -> None:
+        session_id = "stale_gaveup_session"
+        session_dir = tmp_path / "logs" / "sessions" / session_id
+        session_dir.mkdir(parents=True)
+        gaveup = session_dir / "gaveup.json"
+        gaveup.write_text(json.dumps({"status": "halted"}), encoding="utf-8")
+
+        node, _ = _make_node(
+            _make_spec(session_id=session_id),
+            heartbeat_ts=1_000_000.0,
+            project_root=str(tmp_path),
+        )
+
+        node.start(now=100.0)
+
+        assert not gaveup.exists()
+        assert node.state == NodeState.STARTING
 
 
 # ── 6. Per-node backoff sequence ──────────────────────────────────────────────
@@ -1151,3 +1214,125 @@ class TestBootstrapIsolation:
             pytest.fail(
                 f"start_all raised unexpectedly: {type(exc).__name__}: {exc}"
             )
+
+
+class TestSupervisorSessionContainment:
+    @pytest.mark.parametrize("bad_session_id", ["../escape", "..\\escape", "/absolute", "", ".", "..", "nested/session"])
+    def test_invalid_session_id_rejected_before_supervisor_write_paths(self, bad_session_id: str, tmp_path: Any) -> None:
+        """Supervisor must reject malformed or escaping session ids before path use."""
+        spec = _make_spec(session_id=bad_session_id)
+
+        with pytest.raises(ValueError, match="session_id"):
+            NodeSupervisor(spec, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
+
+    def test_halt_writes_gaveup_json_atomically(self, tmp_path: Any, monkeypatch: Any) -> None:
+        """gaveup.json writes should use the same atomic JSON contract."""
+        calls: list[tuple[str, dict]] = []
+
+        def fake_atomic_write(path: str, payload: dict) -> None:
+            calls.append((path, payload))
+
+        monkeypatch.setattr(ts, "_atomic_write_json", fake_atomic_write)
+        spec = _make_spec(name="halt_me", strategy="paper", session_id="safe_session")
+        node = NodeSupervisor(spec, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
+        node._crash_timestamps = [1.0, 2.0]
+        node._crash_exit_codes = [1, 2]
+
+        node._halt(now=3.0)
+
+        assert calls[0][0].endswith(os.path.join("logs", "sessions", "safe_session", "gaveup.json"))
+        assert calls[0][1]["session_id"] == "safe_session"
+        assert calls[0][1]["last_exit_code"] == 2
+
+
+class TestGracefulKeyboardInterrupt:
+    def test_keyboard_interrupt_writes_stop_requests_before_kill(self, tmp_path: Any, monkeypatch: Any) -> None:
+        """Ctrl+C should request per-session stops and avoid kill when nodes stop within the bounded wait."""
+        spec_a = _make_spec(name="node_a", session_id="sid_a")
+        spec_b = _make_spec(name="node_b", session_id="sid_b")
+        proc_a = _make_proc(poll_return=None)
+        proc_b = _make_proc(poll_return=None)
+        proc_a.poll.side_effect = [None, 0, 0]
+        proc_b.poll.side_effect = [None, 0, 0]
+        node_a, _ = _make_node(spec_a, proc=proc_a, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+        node_b, _ = _make_node(spec_b, proc=proc_b, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+        supervisor = TradingSupervisor([node_a, node_b])
+
+        times = iter([100.0, 100.0, 100.5])
+        monkeypatch.setattr(ts.time, "time", lambda: next(times, 100.5))
+
+        interrupted = False
+
+        def interrupt_once(seconds: float) -> None:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(ts.time, "sleep", interrupt_once)
+        monkeypatch.setattr(ts, "_setup_logging", lambda project_root: None)
+
+        supervisor.run()
+
+        assert (tmp_path / "logs" / "sessions" / "sid_a" / "stop.request").read_text(encoding="utf-8") == "stop\n"
+        assert (tmp_path / "logs" / "sessions" / "sid_b" / "stop.request").read_text(encoding="utf-8") == "stop\n"
+        proc_a.kill.assert_not_called()
+        proc_b.kill.assert_not_called()
+        assert node_a.state == NodeState.STOPPED
+        assert node_b.state == NodeState.STOPPED
+
+    def test_stop_requested_live_child_is_not_terminal_and_is_killed_after_timeout(self, tmp_path: Any, monkeypatch: Any) -> None:
+        """A live child with stop.request remains non-terminal until poll() confirms exit."""
+        spec = _make_spec(name="node_a", session_id="sid_a")
+        proc = _make_proc(poll_return=None)
+        node, _ = _make_node(spec, proc=proc, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+        supervisor = TradingSupervisor([node])
+
+        node.start(100.0)
+        supervisor.request_stop_all()
+        node.tick(100.0)
+
+        assert node.state == NodeState.STOPPING
+        assert supervisor.all_terminal() is False
+
+        monkeypatch.setattr(ts.time, "time", lambda: 100.0)
+        supervisor.wait_for_graceful_stop(timeout_s=0.0)
+        supervisor.kill_live_processes()
+
+        proc.kill.assert_called_once()
+        assert node.state == NodeState.STOPPING
+
+
+class TestStopRequestDuringNormalLoop:
+    def test_stopping_child_is_killed_after_grace_timeout_during_tick(self, tmp_path: Any) -> None:
+        spec = _make_spec(name="node_a", session_id="sid_a")
+        proc = _make_proc(poll_return=None)
+        node, _ = _make_node(spec, proc=proc, heartbeat_ts=1_000_000.0, project_root=str(tmp_path))
+
+        node.start(100.0)
+        node.request_stop()
+        node.tick(100.0)
+        node.tick(100.0 + ts.GRACEFUL_STOP_TIMEOUT_S + 0.1)
+
+        assert node.state == NodeState.STOPPING
+        proc.kill.assert_called_once()
+
+    def test_stop_request_during_restarting_backoff_prevents_restart(self, tmp_path: Any) -> None:
+        spec = _make_spec(name="node_a", session_id="sid_a")
+        spawn_calls: list[list[str]] = []
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            spawn_calls.append(cmd)
+            return _make_proc(poll_return=1)
+
+        node, _ = _make_node(spec, proc=None, heartbeat_ts="missing", project_root=str(tmp_path), spawn_fn=spawn)
+        node.start(100.0)
+        node.tick(101.0)
+        assert node.state == NodeState.RESTARTING
+        assert len(spawn_calls) == 1
+
+        node.request_stop()
+        node.tick(100.0 + BACKOFF_SEQUENCE[0] + 1.0)
+
+        assert node.state == NodeState.STOPPED
+        assert len(spawn_calls) == 1

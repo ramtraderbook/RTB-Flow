@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import logging
 import os
 import platform
@@ -73,6 +74,46 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, List, Optional
+
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_session_id(session_id: str) -> str:
+    """Return a safe bare session id or raise before path construction."""
+    sid = str(session_id or "")
+    if (
+        not _SESSION_ID_RE.fullmatch(sid)
+        or sid in {".", ".."}
+        or "/" in sid
+        or "\\" in sid
+        or os.path.isabs(sid)
+    ):
+        raise ValueError(f"invalid session_id: {session_id!r}")
+    return sid
+
+
+def _contained_child_path(root: str, *parts: str) -> str:
+    """Resolve a child path and ensure it remains below root."""
+    root_real = os.path.realpath(root)
+    child = os.path.realpath(os.path.join(root_real, *parts))
+    if os.path.commonpath([root_real, child]) != root_real:
+        raise ValueError(f"session_id path escapes session root: {child}")
+    return child
+
+
+def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> None:
+    """Write JSON via same-directory temp file + os.replace."""
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, f".{os.path.basename(target)}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=indent)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, target)
 
 # ── Project root ──────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -96,6 +137,8 @@ MAX_RESTARTS: int = 5               # max crashes in ceiling window before HALT
 CEILING_WINDOW_S: float = 1800.0   # 30-minute rolling window for restart ceiling
 BACKOFF_SEQUENCE: list[float] = [5.0, 15.0, 45.0, 120.0, 300.0]
 TICK_INTERVAL_S: float = 5.0       # seconds between main-loop ticks
+GRACEFUL_STOP_TIMEOUT_S: float = 10.0
+GRACEFUL_STOP_POLL_S: float = 0.5
 
 
 # ── Node lifecycle state ──────────────────────────────────────────────────────
@@ -103,7 +146,8 @@ class NodeState(Enum):
     STARTING = "STARTING"      # spawned; waiting for first heartbeat
     RUNNING = "RUNNING"        # healthy; heartbeat fresh
     RESTARTING = "RESTARTING"  # waiting for backoff delay before next spawn
-    STOPPED = "STOPPED"        # intentional stop via stop-file; no restart
+    STOPPING = "STOPPING"      # stop-file seen; waiting for process exit
+    STOPPED = "STOPPED"        # intentional stop via stop-file; process exited
     HALTED = "HALTED"          # ceiling exceeded; no restart; other nodes unaffected
 
 
@@ -159,9 +203,9 @@ class NodeSupervisor:
         )
 
         # Per-session file paths (layout from PR2a)
-        self._session_dir = os.path.join(
-            project_root, "logs", "sessions", spec.session_id
-        )
+        session_id = _validate_session_id(spec.session_id)
+        sessions_root = os.path.join(project_root, "logs", "sessions")
+        self._session_dir = _contained_child_path(sessions_root, session_id)
         self._snapshot_file = os.path.join(self._session_dir, "snapshot.json")
         self._stop_file = os.path.join(self._session_dir, "stop.request")
         self._gaveup_file = os.path.join(self._session_dir, "gaveup.json")
@@ -182,6 +226,7 @@ class NodeSupervisor:
         # Stable-window tracking
         self._stable_since: Optional[float] = None
         self._first_heartbeat_seen: bool = False
+        self._stopping_since: Optional[float] = None
 
         self._log = logging.getLogger(f"trading_supervisor.node.{spec.name}")
 
@@ -276,6 +321,7 @@ class NodeSupervisor:
         self._first_heartbeat_seen = False
         self._stable_since = None
         self._restart_due_at = None
+        self._stopping_since = None
         try:
             self._process = self._spawn_fn(cmd)
         except Exception as exc:
@@ -288,6 +334,8 @@ class NodeSupervisor:
             )
             self._process = None
             self._on_crash(now, exit_code=-1)
+            return
+        self._clear_stale_gaveup()
 
     # ── Snapshot reading ──────────────────────────────────────────────────────
 
@@ -327,6 +375,28 @@ class NodeSupervisor:
 
     def _stop_file_exists(self) -> bool:
         return os.path.exists(self._stop_file)
+
+    def _clear_stale_gaveup(self) -> None:
+        """Remove stale halt marker after a successful new child spawn."""
+        try:
+            if os.path.exists(self._gaveup_file):
+                os.unlink(self._gaveup_file)
+                self._log.info(
+                    "[%s] cleared stale gaveup.json after successful spawn",
+                    self.spec.name,
+                )
+        except Exception as exc:
+            self._log.warning(
+                "[%s] could not clear stale gaveup.json after spawn: %s",
+                self.spec.name,
+                exc,
+            )
+
+    def request_stop(self) -> None:
+        """Request graceful shutdown via the per-session stop file."""
+        os.makedirs(self._session_dir, exist_ok=True)
+        with open(self._stop_file, "w", encoding="utf-8") as fh:
+            fh.write("stop\n")
 
     # ── Crash / halt handling ─────────────────────────────────────────────────
 
@@ -388,9 +458,7 @@ class NodeSupervisor:
             "halted_at": now,
         }
         try:
-            os.makedirs(self._session_dir, exist_ok=True)
-            with open(self._gaveup_file, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2)
+            _atomic_write_json(self._gaveup_file, payload)
         except Exception as exc:
             self._log.error(
                 "[%s] could not write gaveup.json: %s", self.spec.name, exc
@@ -448,6 +516,59 @@ class NodeSupervisor:
         if self._state in (NodeState.HALTED, NodeState.STOPPED):
             return
 
+        # ── Intentional stop-file ─────────────────────────────────────────────
+        if self._stop_file_exists():
+            if self._process is None or self._process.poll() is not None:
+                self._log.info(
+                    "[%s] stop.request detected and process exited — marking STOPPED; no restart",
+                    self.spec.name,
+                )
+                self._state = NodeState.STOPPED
+                self._stopping_since = None
+            else:
+                if self._state != NodeState.STOPPING:
+                    self._log.info(
+                        "[%s] stop.request detected — waiting for process exit",
+                        self.spec.name,
+                    )
+                    self._stopping_since = now
+                elif self._stopping_since is None:
+                    self._stopping_since = now
+                self._state = NodeState.STOPPING
+                if (now - self._stopping_since) >= GRACEFUL_STOP_TIMEOUT_S:
+                    try:
+                        self._process.kill()
+                        self._log.warning(
+                            "[%s] graceful stop timeout exceeded — killed live process",
+                            self.spec.name,
+                        )
+                    except Exception as exc:
+                        self._log.warning("[%s] stop-timeout kill failed: %s", self.spec.name, exc)
+            return
+
+        # ── STOPPING remains intentional even if child removed stop.request ─────
+        if self._state == NodeState.STOPPING:
+            if self._process is None or self._process.poll() is not None:
+                self._log.info(
+                    "[%s] stopping process exited after stop.request removal — marking STOPPED; no restart",
+                    self.spec.name,
+                )
+                self._state = NodeState.STOPPED
+                self._stopping_since = None
+            else:
+                if self._stopping_since is None:
+                    self._stopping_since = now
+                if (now - self._stopping_since) >= GRACEFUL_STOP_TIMEOUT_S:
+                    try:
+                        self._process.kill()
+                        self._log.warning(
+                            "[%s] graceful stop timeout exceeded after stop.request removal — killed live process",
+                            self.spec.name,
+                        )
+                    except Exception as exc:
+                        self._log.warning("[%s] stop-timeout kill failed: %s", self.spec.name, exc)
+            return
+
         # ── Waiting for backoff delay to elapse ──────────────────────────────
         if self._state == NodeState.RESTARTING:
             if self._restart_due_at is not None and now >= self._restart_due_at:
@@ -456,15 +577,6 @@ class NodeSupervisor:
                 )
                 self.start(now)
             return  # don't check crash/hang while waiting for backoff
-
-        # ── Intentional stop-file ─────────────────────────────────────────────
-        if self._stop_file_exists():
-            self._log.info(
-                "[%s] stop.request detected — marking STOPPED; no restart",
-                self.spec.name,
-            )
-            self._state = NodeState.STOPPED
-            return
 
         # ── Hard crash: process has exited without stop-file ─────────────────
         if self._process is not None and self._process.poll() is not None:
@@ -637,6 +749,41 @@ class TradingSupervisor:
             for ns in self._supervisors
         )
 
+    def request_stop_all(self) -> None:
+        """Write stop.request for every live supervised node."""
+        for ns in self._supervisors:
+            if ns.state in (NodeState.HALTED, NodeState.STOPPED):
+                continue
+            try:
+                ns.request_stop()
+            except Exception as exc:
+                self._log.warning(
+                    "[%s] stop.request write failed: %s", ns.name, exc
+                )
+
+    def wait_for_graceful_stop(self, timeout_s: float = GRACEFUL_STOP_TIMEOUT_S) -> None:
+        """Poll nodes for a bounded window after stop.request before kill fallback."""
+        deadline = time.time() + timeout_s
+        while True:
+            now = time.time()
+            self.tick_all(now)
+            if self.all_terminal() or now >= deadline:
+                return
+            time.sleep(min(GRACEFUL_STOP_POLL_S, max(deadline - now, 0.0)))
+
+    def kill_live_processes(self) -> None:
+        """Kill only still-live survivor processes after graceful stop timeout."""
+        for ns in self._supervisors:
+            if (
+                ns._process is not None
+                and ns._process.poll() is None
+                and ns.state != NodeState.HALTED
+            ):
+                try:
+                    ns._process.kill()
+                except Exception:
+                    pass
+
     # ── Main blocking loop ────────────────────────────────────────────────────
 
     def run(self) -> None:
@@ -659,16 +806,12 @@ class TradingSupervisor:
                 now = time.time()
                 self.tick_all(now)
         except KeyboardInterrupt:
-            self._log.info("Supervisor interrupted by user — killing live processes")
-            for ns in self._supervisors:
-                if (
-                    ns._process is not None
-                    and ns._process.poll() is None
-                ):
-                    try:
-                        ns._process.kill()
-                    except Exception:
-                        pass
+            self._log.info(
+                "Supervisor interrupted by user — requesting graceful per-session stops"
+            )
+            self.request_stop_all()
+            self.wait_for_graceful_stop()
+            self.kill_live_processes()
         self._log.info(
             "Supervisor exiting — final states: %s",
             {ns.name: ns.state.value for ns in self._supervisors},

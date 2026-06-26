@@ -200,14 +200,22 @@ def _discover_sessions() -> list:
     """
     sessions = []
 
-    # 1. Per-session snapshots (PR2b: logs/sessions/<id>/snapshot.json)
+    # 1. Per-session snapshots / halt markers (PR2b: logs/sessions/<id>/...)
     if _SESSIONS_DIR.exists():
-        for snap_path in sorted(_SESSIONS_DIR.glob("*/snapshot.json")):
-            session_id = snap_path.parent.name
-            gaveup_path = snap_path.parent / "gaveup.json"
+        session_dirs = {
+            path.parent
+            for path in list(_SESSIONS_DIR.glob("*/snapshot.json"))
+            + list(_SESSIONS_DIR.glob("*/gaveup.json"))
+        }
+        for session_dir in sorted(session_dirs):
+            session_id = session_dir.name
+            snap_path = session_dir / "snapshot.json"
+            gaveup_path = session_dir / "gaveup.json"
             snapshot = _read_snapshot(snap_path)
+            gaveup = _read_snapshot(gaveup_path) if gaveup_path.exists() else {}
             fresh = _snapshot_is_fresh(snapshot, snap_path)
-            halted = gaveup_path.exists()
+            # A fresh running snapshot from a new spawn wins over an old halt marker.
+            halted = gaveup_path.exists() and not fresh
 
             if halted:
                 status = "halted"
@@ -217,8 +225,8 @@ def _discover_sessions() -> list:
                 status = "offline"
 
             sessions.append({
-                "session_id": session_id,
-                "strategy": snapshot.get("strategy", session_id),
+                "session_id": str(gaveup.get("session_id") or session_id),
+                "strategy": snapshot.get("strategy") or gaveup.get("strategy") or session_id,
                 "status": status,
                 "heartbeat_ts": snapshot.get("heartbeat_ts"),
                 "fresh": fresh and not halted,

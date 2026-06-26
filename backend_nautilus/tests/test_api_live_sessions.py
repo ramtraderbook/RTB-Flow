@@ -154,6 +154,60 @@ def test_list_sessions_marks_halted_when_gaveup_present(client, tmp_path):
     assert data[0]["session_id"] == "exhausted_session"
 
 
+def test_list_sessions_includes_gaveup_only_halted_session(client, tmp_path):
+    """A gaveup.json marker without snapshot.json must still be visible as halted."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "gaveup_only_session"
+    _write_json(
+        session_dir / "gaveup.json",
+        {"strategy": "paper_recovery", "session_id": "gaveup_only_session", "last_exit_code": 1},
+    )
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["session_id"] == "gaveup_only_session"
+    assert data[0]["strategy"] == "paper_recovery"
+    assert data[0]["status"] == "halted"
+    assert data[0]["fresh"] is False
+
+
+def test_list_sessions_fresh_snapshot_wins_over_stale_gaveup(client, tmp_path):
+    """A successful restarted session must not stay halted due to stale gaveup.json."""
+    import time
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "restarted_session"
+    now_ms = int(time.time() * 1000)
+    _write_json(
+        session_dir / "snapshot.json",
+        {"strategy": "paper_recovery", "status": "running", "heartbeat_ts": now_ms},
+    )
+    _write_json(
+        session_dir / "gaveup.json",
+        {"strategy": "paper_recovery", "session_id": "restarted_session", "last_exit_code": 1},
+    )
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["session_id"] == "restarted_session"
+    assert data[0]["status"] == "running"
+    assert data[0]["fresh"] is True
+
+
 # ── GET /api/nautilus/live/sessions — legacy singleton included ───────────────
 
 def test_list_sessions_includes_legacy_singleton(client, tmp_path):

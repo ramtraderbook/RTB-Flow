@@ -25,6 +25,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
 )
 
 import scripts.run_live_nautilus as run_live_nautilus
+from backend_nautilus.signals.exit_manager import OpenPosition
 
 
 def _build_strategy(initial_capital: float = 1_000.0, leverage: int = 5) -> YAMLSignalStrategy:
@@ -228,6 +229,97 @@ class TestReEntryGate:
                     forbidden_calls.append(name)
 
         assert forbidden_calls == [], f"Wall-clock calls found in _evaluate: {forbidden_calls}"
+
+
+
+
+class TestOpenPositionStateSerialization:
+    def test_open_position_serialization_preserves_management_fields(self) -> None:
+        """State payload must preserve all management fields needed after resume."""
+        pos = OpenPosition(
+            strategy_name="vwap_tap",
+            direction="LONG",
+            entry_price=50_000.0,
+            entry_time_ms=1_700_000_000_000.0,
+            initial_sl=49_500.0,
+            current_sl=50_250.0,
+            tp1_price=51_000.0,
+            tp2_price=52_000.0,
+            position_size_pct=25.0,
+            convergence_score=7,
+            trailing_activated=True,
+            highest_price=51_250.0,
+            lowest_price=49_900.0,
+            tp1_hit=True,
+            remaining_pct=50.0,
+        )
+        pos.size_usdt = 125.0
+
+        payload = run_live_nautilus._serialize_open_position(pos)
+
+        assert payload == {
+            "strategy_name": "vwap_tap",
+            "side": "LONG",
+            "direction": "LONG",
+            "entry_price": 50_000.0,
+            "entry_time_ms": 1_700_000_000_000.0,
+            "initial_sl": 49_500.0,
+            "current_sl": 50_250.0,
+            "tp1_price": 51_000.0,
+            "tp2_price": 52_000.0,
+            "position_size_pct": 25.0,
+            "convergence_score": 7,
+            "trailing_activated": True,
+            "highest_price": 51_250.0,
+            "lowest_price": 49_900.0,
+            "tp1_hit": True,
+            "remaining_pct": 50.0,
+            "size_usdt": 125.0,
+        }
+
+    def test_reconcile_resume_restores_management_state_but_not_pending_exit(self) -> None:
+        """Resume restores OpenPosition management fields only, not exchange intent."""
+        strategy = _build_strategy()
+        strategy._pending_native_exit = {"reason": "take_profit_1"}
+        strategy._pending_native_exit_reason = "take_profit_1"
+        position_payload = {
+            "strategy_name": "vwap_tap",
+            "direction": "SHORT",
+            "entry_price": 50_000.0,
+            "entry_time_ms": 1_700_000_000_000.0,
+            "initial_sl": 50_500.0,
+            "current_sl": 49_750.0,
+            "tp1_price": 49_000.0,
+            "tp2_price": 48_000.0,
+            "position_size_pct": 30.0,
+            "convergence_score": 8,
+            "trailing_activated": True,
+            "highest_price": 50_100.0,
+            "lowest_price": 48_900.0,
+            "tp1_hit": True,
+            "remaining_pct": 40.0,
+        }
+
+        run_live_nautilus._reconcile_paper_state(
+            strategy,
+            {"capital": 1_000.0, "position": position_payload},
+            portfolio_position=position_payload,
+        )
+
+        pos = strategy._current_position
+        assert pos is not None
+        assert pos.direction == "SHORT"
+        assert pos.entry_price == 50_000.0
+        assert pos.current_sl == 49_750.0
+        assert pos.tp2_price == 48_000.0
+        assert pos.position_size_pct == 30.0
+        assert pos.convergence_score == 8
+        assert pos.trailing_activated is True
+        assert pos.lowest_price == 48_900.0
+        assert pos.tp1_hit is True
+        assert pos.remaining_pct == 40.0
+        assert strategy._pending_native_exit is None
+        assert strategy._pending_native_exit_reason is None
 
 
 # ── Stream C: position reconciliation ───────────────────────────────────────
