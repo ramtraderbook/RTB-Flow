@@ -81,7 +81,7 @@ def _make_node(
     heartbeat_ts: Optional[float] = "missing",  # "missing" = return None from snapshot
     spawn_fn: Optional[Any] = None,
     read_snapshot_fn: Optional[Any] = None,
-    project_root: str = PROJECT_ROOT,
+    project_root: str,
 ) -> tuple[NodeSupervisor, MagicMock]:
     """Build a NodeSupervisor with mock spawn + snapshot.  Returns (node, proc)."""
     _spec = spec or _make_spec()
@@ -142,7 +142,7 @@ class TestNoNautilusImport:
 
 
 class TestCommandConstruction:
-    def test_venv_python_in_cmd(self) -> None:
+    def test_venv_python_in_cmd(self, tmp_path: Any) -> None:
         """The venv python from NodeSpec is the first element of the command."""
         spawned_cmds: list[list[str]] = []
 
@@ -151,13 +151,15 @@ class TestCommandConstruction:
             return _make_proc()
 
         spec = _make_spec(venv_python="/my/venv/python")
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         assert len(spawned_cmds) == 1
         assert spawned_cmds[0][0] == "/my/venv/python"
+        # Startup marker: session dir created under tmp_path, not real PROJECT_ROOT
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_session_id_passed_to_node(self) -> None:
+    def test_session_id_passed_to_node(self, tmp_path: Any) -> None:
         """``--session-id <id>`` appears in the command."""
         spawned_cmds: list[list[str]] = []
 
@@ -166,14 +168,15 @@ class TestCommandConstruction:
             return _make_proc()
 
         spec = _make_spec(session_id="my_session_42")
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "--session-id" in joined
         assert "my_session_42" in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_compat_slippage_never_in_cmd(self) -> None:
+    def test_compat_slippage_never_in_cmd(self, tmp_path: Any) -> None:
         """compat_fixed_slippage must NEVER appear in the spawned command."""
         spawned_cmds: list[list[str]] = []
 
@@ -182,13 +185,14 @@ class TestCommandConstruction:
             return _make_proc()
 
         spec = _make_spec()
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "compat_fixed_slippage" not in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_compat_slippage_stripped_from_extra_args(self) -> None:
+    def test_compat_slippage_stripped_from_extra_args(self, tmp_path: Any) -> None:
         """If extra_args contains --execution-mode compat_fixed_slippage, it is removed."""
         spawned_cmds: list[list[str]] = []
 
@@ -199,13 +203,14 @@ class TestCommandConstruction:
         spec = _make_spec(
             extra_args=["--execution-mode", "compat_fixed_slippage"]
         )
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "compat_fixed_slippage" not in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_strategy_name_in_cmd(self) -> None:
+    def test_strategy_name_in_cmd(self, tmp_path: Any) -> None:
         """``--strategy <name>`` appears in the command."""
         spawned_cmds: list[list[str]] = []
 
@@ -214,14 +219,15 @@ class TestCommandConstruction:
             return _make_proc()
 
         spec = _make_spec(strategy="momentum_long")
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "--strategy" in joined
         assert "momentum_long" in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_extra_args_forwarded(self) -> None:
+    def test_extra_args_forwarded(self, tmp_path: Any) -> None:
         """Safe extra_args (not compat) are forwarded to the child command."""
         spawned_cmds: list[list[str]] = []
 
@@ -230,28 +236,30 @@ class TestCommandConstruction:
             return _make_proc()
 
         spec = _make_spec(extra_args=["--capital", "500", "--leverage", "10"])
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "--capital" in joined
         assert "500" in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
 
 # ── 3. Hard crash → restart after backoff[0] ─────────────────────────────────
 
 
 class TestHardCrash:
-    def test_hard_crash_detected(self) -> None:
+    def test_hard_crash_detected(self, tmp_path: Any) -> None:
         """child.poll() not None + no stop-file → state becomes RESTARTING."""
         proc = _make_proc(poll_return=1)
-        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node, _ = _make_node(proc=proc, heartbeat_ts=None, project_root=str(tmp_path))
         node.start(now=0.0)
 
         node.tick(now=35.0)  # after grace period (30s), poll returns non-None
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_hard_crash_restarts_after_backoff(self) -> None:
+    def test_hard_crash_restarts_after_backoff(self, tmp_path: Any) -> None:
         """After crash + backoff[0] delay, tick spawns the child again."""
         spawn_count = [0]
 
@@ -264,6 +272,7 @@ class TestHardCrash:
             proc=proc,
             heartbeat_ts=None,
             spawn_fn=lambda cmd: proc if spawn_count[0] == 0 else _make_proc(),
+            project_root=str(tmp_path),
         )
         # Patch spawn_fn after construction to count restarts
         calls: list[list[str]] = []
@@ -292,22 +301,24 @@ class TestHardCrash:
         node.tick(now=35.0 + BACKOFF_SEQUENCE[0] + 1.0)
         assert node.state == NodeState.STARTING
         assert len(calls) == 1
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_exit_code_recorded(self) -> None:
+    def test_exit_code_recorded(self, tmp_path: Any) -> None:
         """Exit code of crashed process is recorded in _crash_exit_codes."""
         proc = _make_proc(poll_return=42)
-        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node, _ = _make_node(proc=proc, heartbeat_ts=None, project_root=str(tmp_path))
         node.start(now=0.0)
         node.tick(now=35.0)
 
         assert node._crash_exit_codes == [42]
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
 
 # ── 4. Hang detection ─────────────────────────────────────────────────────────
 
 
 class TestHangDetection:
-    def test_hang_stale_heartbeat_kills_and_restarts(self) -> None:
+    def test_hang_stale_heartbeat_kills_and_restarts(self, tmp_path: Any) -> None:
         """Stale heartbeat > HEARTBEAT_STALE_S → kill child and enter RESTARTING."""
         proc = _make_proc(poll_return=None)  # alive
         spawn_time = 0.0
@@ -323,6 +334,7 @@ class TestHangDetection:
         node, _ = _make_node(
             proc=proc,
             read_snapshot_fn=stale_snapshot,
+            project_root=str(tmp_path),
         )
         node.start(now=spawn_time)
         # Manually set first_heartbeat_seen so we skip startup grace path
@@ -331,26 +343,29 @@ class TestHangDetection:
 
         proc.kill.assert_called_once()
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_startup_grace_respected(self) -> None:
+    def test_startup_grace_respected(self, tmp_path: Any) -> None:
         """Within STARTUP_GRACE_S, missing snapshot does NOT trigger hang detection."""
         proc = _make_proc(poll_return=None)  # alive
-        node, _ = _make_node(proc=proc, heartbeat_ts=None)  # no snapshot
+        node, _ = _make_node(proc=proc, heartbeat_ts=None, project_root=str(tmp_path))  # no snapshot
         node.start(now=0.0)
 
         # Within grace period
         node.tick(now=STARTUP_GRACE_S - 1.0)
         assert node.state == NodeState.STARTING  # still starting, not crashed
         proc.kill.assert_not_called()
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_hang_after_grace_expired_no_snapshot(self) -> None:
+    def test_hang_after_grace_expired_no_snapshot(self, tmp_path: Any) -> None:
         """Missing snapshot after grace period expires → crash detected."""
         proc = _make_proc(poll_return=None)  # alive
-        node, _ = _make_node(proc=proc, heartbeat_ts=None)
+        node, _ = _make_node(proc=proc, heartbeat_ts=None, project_root=str(tmp_path))
         node.start(now=0.0)
 
         node.tick(now=STARTUP_GRACE_S + 1.0)
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
 
 # ── 5. Per-node stop-file ─────────────────────────────────────────────────────
@@ -488,9 +503,9 @@ class TestBackoffSequence:
         # Manually replace proc so next crash works
         node._process = None
 
-    def test_backoff_sequence_5_15_45_120_300(self) -> None:
+    def test_backoff_sequence_5_15_45_120_300(self, tmp_path: Any) -> None:
         """Each crash advances the backoff to the next entry in BACKOFF_SEQUENCE."""
-        node, _ = _make_node(heartbeat_ts=None)
+        node, _ = _make_node(heartbeat_ts=None, project_root=str(tmp_path))
         base = 100.0
         spawn_count = [0]
 
@@ -502,6 +517,7 @@ class TestBackoffSequence:
         node._spawn_fn = spawn
         node.start(now=base)
         assert node.state == NodeState.STARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
         expected_delays = list(BACKOFF_SEQUENCE)
         t = base + STARTUP_GRACE_S + 1.0  # past grace
@@ -521,9 +537,9 @@ class TestBackoffSequence:
             assert node.state == NodeState.STARTING
             t += 0.1
 
-    def test_backoff_capped_at_300(self) -> None:
+    def test_backoff_capped_at_300(self, tmp_path: Any) -> None:
         """After exhausting the sequence, backoff stays at the last value (300 s)."""
-        node, _ = _make_node(heartbeat_ts=None)
+        node, _ = _make_node(heartbeat_ts=None, project_root=str(tmp_path))
 
         def spawn(cmd: list[str]) -> MagicMock:
             return _make_proc(poll_return=None)
@@ -531,6 +547,7 @@ class TestBackoffSequence:
         node._spawn_fn = spawn
         base = 0.0
         node.start(now=base)
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
         # Exhaust the sequence (4 crashes so we hit index 4, which is BACKOFF_SEQUENCE[4]=300)
         t = base + STARTUP_GRACE_S + 1.0
@@ -554,14 +571,14 @@ class TestBackoffSequence:
 
 
 class TestStableWindowReset:
-    def test_stable_120s_resets_backoff(self) -> None:
+    def test_stable_120s_resets_backoff(self, tmp_path: Any) -> None:
         """After 120 s of fresh heartbeats, backoff_index and crash_timestamps reset.
 
         Heartbeat values in snapshots are in MILLISECONDS (as written by the
         real publisher).  _get_heartbeat_ts divides by 1000 before comparing
         against _spawn_time and ``now`` (both in seconds).
         """
-        node, _ = _make_node(heartbeat_ts=None)
+        node, _ = _make_node(heartbeat_ts=None, project_root=str(tmp_path))
 
         def spawn(cmd: list[str]) -> MagicMock:
             return _make_proc(poll_return=None)
@@ -569,6 +586,7 @@ class TestStableWindowReset:
         node._spawn_fn = spawn
         base = 0.0
         node.start(now=base)
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
         # Cause one crash to advance backoff_index to 1
         node._process = _make_proc(poll_return=1)
@@ -753,7 +771,7 @@ class TestCeilingAndHalt:
 
 
 class TestNNodeIsolation:
-    def test_one_crash_restarts_in_isolation(self) -> None:
+    def test_one_crash_restarts_in_isolation(self, tmp_path: Any) -> None:
         """One node crash + restart cycle does NOT affect sibling nodes."""
         proc_a = _make_proc(poll_return=None)  # alive throughout
         proc_b = _make_proc(poll_return=None)  # will crash once
@@ -769,16 +787,18 @@ class TestNNodeIsolation:
         current_now: list[float] = [0.0]
 
         spec_a = _make_spec(name="a", session_id="sid_a")
-        node_a, _ = _make_node(spec_a, read_snapshot_fn=snap_a)
+        node_a, _ = _make_node(spec_a, read_snapshot_fn=snap_a, project_root=str(tmp_path))
         node_a._spawn_fn = lambda cmd: proc_a
 
         spec_b = _make_spec(name="b", session_id="sid_b")
-        node_b, _ = _make_node(spec_b, heartbeat_ts=None)
+        node_b, _ = _make_node(spec_b, heartbeat_ts=None, project_root=str(tmp_path))
         node_b._spawn_fn = spawn_b
 
         sup = TradingSupervisor([node_a, node_b])
         base = 0.0
         sup.start_all(now=base)
+        assert (tmp_path / "logs" / "sessions" / "sid_a").is_dir()
+        assert (tmp_path / "logs" / "sessions" / "sid_b").is_dir()
         node_a._first_heartbeat_seen = True
         node_a._state = NodeState.RUNNING
         node_a._process = proc_a
@@ -865,6 +885,206 @@ class TestCLIParsing:
         assert specs[0].session_id == "ml_001"
 
 
+# ── 10b. P1 config validation — explicit operator-friendly errors ──────────────
+
+
+class TestConfigValidation:
+    """P1 hardening: _load_config raises explicit, operator-friendly errors."""
+
+    def test_missing_pyyaml_with_yaml_extension(self, tmp_path: Any, monkeypatch: Any) -> None:
+        """.yaml extension + PyYAML unavailable → ImportError (never falls back to JSON)."""
+        import builtins
+        _orig_import = builtins.__import__
+
+        def _block_yaml(name, *args, **kwargs):
+            if name == "yaml":
+                raise ImportError("No module named yaml")
+            return _orig_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _block_yaml)
+
+        p = tmp_path / "nodes.yaml"
+        p.write_text("nodes:\n  - strategy: foo\n", encoding="utf-8")
+
+        with pytest.raises(ImportError, match="PyYAML is required"):
+            _load_config(str(p))
+
+    def test_malformed_json(self, tmp_path: Any) -> None:
+        """Malformed JSON → JSONDecodeError includes path."""
+        p = tmp_path / "nodes.json"
+        p.write_text("{nodes: [", encoding="utf-8")  # invalid JSON
+
+        with pytest.raises(json.JSONDecodeError, match="Failed to parse JSON"):
+            _load_config(str(p))
+
+    def test_malformed_yaml(self, tmp_path: Any) -> None:
+        """Malformed YAML → ValueError includes path and format."""
+        yaml = pytest.importorskip("yaml")
+        p = tmp_path / "nodes.yaml"
+        p.write_text("nodes:\n  -: strategy: foo\n", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="Failed to parse YAML"):
+            _load_config(str(p))
+
+    def test_root_not_a_mapping(self, tmp_path: Any) -> None:
+        """Root must be a mapping/object, not a list or scalar."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps(["not", "a", "mapping"]), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="root must be a mapping"):
+            _load_config(str(p))
+
+    def test_missing_nodes_key(self, tmp_path: Any) -> None:
+        """Root mapping must contain a 'nodes' key."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps({"not_nodes": []}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="missing required 'nodes'"):
+            _load_config(str(p))
+
+    def test_nodes_not_a_list(self, tmp_path: Any) -> None:
+        """'nodes' must be a list, not a scalar or dict."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps({"nodes": "not_a_list"}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="'nodes' must be a list"):
+            _load_config(str(p))
+
+    def test_node_not_a_mapping(self, tmp_path: Any) -> None:
+        """Each node entry must be a mapping/object."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps({"nodes": ["not_a_mapping"]}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match=r"nodes\[0\] must be a mapping"):
+            _load_config(str(p))
+
+    def test_node_missing_strategy(self, tmp_path: Any) -> None:
+        """Node without 'strategy' raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps({"nodes": [{"session_id": "s1"}]}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="missing or invalid.*strategy"):
+            _load_config(str(p))
+
+    def test_node_empty_strategy(self, tmp_path: Any) -> None:
+        """Node with empty string strategy raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(json.dumps({"nodes": [{"strategy": ""}]}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="missing or invalid.*strategy"):
+            _load_config(str(p))
+
+    def test_extra_args_not_a_list(self, tmp_path: Any) -> None:
+        """Optional 'extra_args' must be a list if present."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "extra_args": "not_a_list"}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'extra_args' must be a list"):
+            _load_config(str(p))
+
+    def test_extra_args_element_not_a_string(self, tmp_path: Any) -> None:
+        """extra_args containing a non-string element raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "extra_args": ["--capital", 42]}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="extra_args.*must be a string"):
+            _load_config(str(p))
+
+    def test_invalid_name_type(self, tmp_path: Any) -> None:
+        """name field explicitly set to a non-string raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "name": 123}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'name'.*non-empty string"):
+            _load_config(str(p))
+
+    def test_invalid_session_id_type(self, tmp_path: Any) -> None:
+        """session_id field explicitly set to a non-string raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "session_id": 999}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'session_id'.*non-empty string"):
+            _load_config(str(p))
+
+    def test_invalid_venv_python_type(self, tmp_path: Any) -> None:
+        """venv_python field explicitly set to a non-string raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "venv_python": ["not", "a", "string"]}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'venv_python'.*non-empty string"):
+            _load_config(str(p))
+
+    def test_empty_name_rejected(self, tmp_path: Any) -> None:
+        """name field explicitly set to empty string raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "name": ""}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'name'.*non-empty string"):
+            _load_config(str(p))
+
+    def test_empty_session_id_rejected(self, tmp_path: Any) -> None:
+        """session_id field explicitly set to empty string raises ValueError."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [{"strategy": "s", "session_id": "  "}]
+            }),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="'session_id'.*non-empty string"):
+            _load_config(str(p))
+
+    def test_happy_path_still_works(self, tmp_path: Any) -> None:
+        """Existing valid configs still parse correctly."""
+        p = tmp_path / "nodes.json"
+        p.write_text(
+            json.dumps({
+                "nodes": [
+                    {"strategy": "squeeze", "session_id": "sq_01"},
+                    {"strategy": "absorption", "extra_args": ["--capital", "1000"]},
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        specs = _load_config(str(p))
+        assert len(specs) == 2
+        assert specs[0].strategy == "squeeze"
+        assert specs[1].strategy == "absorption"
+        assert specs[1].extra_args == ["--capital", "1000"]
+
+
 # ── 11. FIX 1: spawn exception isolation ──────────────────────────────────────
 
 
@@ -875,29 +1095,32 @@ class TestSpawnExceptionIsolation:
     node's spawn_fn raises (FileNotFoundError, PermissionError, OSError).
     """
 
-    def test_spawn_filenotfound_does_not_raise(self) -> None:
+    def test_spawn_filenotfound_does_not_raise(self, tmp_path: Any) -> None:
         """spawn_fn raising FileNotFoundError must not propagate out of start()."""
         def bad_spawn(cmd: list[str]) -> Any:
             raise FileNotFoundError("fake venv python not found")
 
         spec = _make_spec(name="bad_node", session_id="sid_bad_fnf")
-        node = NodeSupervisor(spec, PROJECT_ROOT, spawn_fn=bad_spawn)
+        node = NodeSupervisor(spec, str(tmp_path), spawn_fn=bad_spawn)
         # Must not raise; crash path must have been entered
         node.start(now=0.0)
         assert node.state in (NodeState.RESTARTING, NodeState.HALTED)
+        # Session dir still created (os.makedirs before spawn)
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_spawn_oserror_routes_to_restarting(self) -> None:
+    def test_spawn_oserror_routes_to_restarting(self, tmp_path: Any) -> None:
         """spawn_fn raising OSError routes node to RESTARTING on first failure."""
         def bad_spawn(cmd: list[str]) -> Any:
             raise OSError("permission denied")
 
         spec = _make_spec(name="bad_node", session_id="sid_bad_oserr")
-        node = NodeSupervisor(spec, PROJECT_ROOT, spawn_fn=bad_spawn)
+        node = NodeSupervisor(spec, str(tmp_path), spawn_fn=bad_spawn)
         node.start(now=0.0)
         assert node.state == NodeState.RESTARTING
         assert node._restart_due_at is not None
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_spawn_failure_sibling_nodes_keep_running(self) -> None:
+    def test_spawn_failure_sibling_nodes_keep_running(self, tmp_path: Any) -> None:
         """spawn_fn raising for one node must not prevent sibling nodes from spawning."""
         def bad_spawn(cmd: list[str]) -> Any:
             raise FileNotFoundError("bad venv path")
@@ -907,8 +1130,8 @@ class TestSpawnExceptionIsolation:
         spec_bad = _make_spec(name="bad", session_id="sid_bad_sib")
         spec_good = _make_spec(name="good", session_id="sid_good_sib")
 
-        node_bad = NodeSupervisor(spec_bad, PROJECT_ROOT, spawn_fn=bad_spawn)
-        node_good, _ = _make_node(spec_good, proc=good_proc)
+        node_bad = NodeSupervisor(spec_bad, str(tmp_path), spawn_fn=bad_spawn)
+        node_good, _ = _make_node(spec_good, proc=good_proc, project_root=str(tmp_path))
 
         sup = TradingSupervisor([node_bad, node_good])
         # start_all must not raise even though bad node's spawn raises
@@ -917,8 +1140,9 @@ class TestSpawnExceptionIsolation:
         assert node_bad.state in (NodeState.RESTARTING, NodeState.HALTED)
         # good node spawned successfully → STARTING
         assert node_good.state == NodeState.STARTING
+        assert (tmp_path / "logs" / "sessions" / spec_good.session_id).is_dir()
 
-    def test_tick_exception_does_not_stop_sibling_ticks(self) -> None:
+    def test_tick_exception_does_not_stop_sibling_ticks(self, tmp_path: Any) -> None:
         """Unexpected exception inside one node's tick() must not prevent sibling ticks."""
         good_tick_called = [False]
 
@@ -933,8 +1157,8 @@ class TestSpawnExceptionIsolation:
         spec_bad = _make_spec(name="bad_tick", session_id="sid_bad_tick")
         spec_good = _make_spec(name="good_tick", session_id="sid_good_tick")
 
-        bad_node = BadNode(spec_bad, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
-        good_node = GoodNode(spec_good, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        bad_node = BadNode(spec_bad, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
+        good_node = GoodNode(spec_good, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
 
         sup = TradingSupervisor([bad_node, good_node])
         # tick_all must not raise despite bad_node.tick() raising
@@ -956,7 +1180,7 @@ class TestStaleLeftoverHeartbeat:
     snapshot.json from the previous session.
     """
 
-    def test_leftover_heartbeat_does_not_kill_during_grace(self) -> None:
+    def test_leftover_heartbeat_does_not_kill_during_grace(self, tmp_path: Any) -> None:
         """heartbeat_ts < spawn_time is ignored; node stays in STARTING during grace.
 
         The snapshot stores heartbeat_ts in MILLISECONDS.  The leftover is from
@@ -968,28 +1192,30 @@ class TestStaleLeftoverHeartbeat:
         # Leftover: belongs to previous session — in ms, converts to < spawn_time
         old_heartbeat_ms = (spawn_time - 10.0) * 1000  # 990_000 ms → 990.0 s < 1000.0
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
 
         node.tick(now=spawn_time + STARTUP_GRACE_S - 1.0)
         assert node.state == NodeState.STARTING
         proc.kill.assert_not_called()
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_leftover_heartbeat_triggers_hang_after_grace_expires(self) -> None:
+    def test_leftover_heartbeat_triggers_hang_after_grace_expires(self, tmp_path: Any) -> None:
         """After grace expires with only a leftover heartbeat, treated as hang."""
         proc = _make_proc(poll_return=None)  # alive
         spawn_time = 1000.0
         # Leftover in ms: converts to previous session's timestamp in seconds
         old_heartbeat_ms = (spawn_time - 10.0) * 1000
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=old_heartbeat_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
 
         # Grace expired and still no fresh heartbeat from this process
         node.tick(now=spawn_time + STARTUP_GRACE_S + 1.0)
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_fresh_session_heartbeat_restores_normal_liveness(self) -> None:
+    def test_fresh_session_heartbeat_restores_normal_liveness(self, tmp_path: Any) -> None:
         """Once heartbeat_ts (in ms) converts to >= spawn_time (s), node goes RUNNING.
 
         The snapshot must store ms values.  The leftover is < spawn_time after
@@ -1003,6 +1229,7 @@ class TestStaleLeftoverHeartbeat:
         node, _ = _make_node(
             proc=proc,
             read_snapshot_fn=lambda p: {"heartbeat_ts": current_ts_ms[0]},
+            project_root=str(tmp_path),
         )
         node.start(now=spawn_time)
 
@@ -1015,8 +1242,9 @@ class TestStaleLeftoverHeartbeat:
         current_ts_ms[0] = fresh_ts_ms
         node.tick(now=spawn_time + STARTUP_GRACE_S - 3.0)
         assert node.state == NodeState.RUNNING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_genuinely_stale_fresh_session_heartbeat_detected_as_hang(self) -> None:
+    def test_genuinely_stale_fresh_session_heartbeat_detected_as_hang(self, tmp_path: Any) -> None:
         """A heartbeat from THIS session (ms→s >= spawn_time) but age > STALE_S → hang.
 
         Heartbeat in snapshot is in MILLISECONDS.  After ms→s conversion the
@@ -1029,7 +1257,7 @@ class TestStaleLeftoverHeartbeat:
         fresh_session_hb_ms = (spawn_time + 1.0) * 1000  # 1001_000 ms → 1001.0 s
         fresh_session_hb_s = spawn_time + 1.0             # 1001.0 s (for now_check calc)
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=fresh_session_hb_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=fresh_session_hb_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
         node._first_heartbeat_seen = True  # pretend first HB was seen
         node._state = NodeState.RUNNING
@@ -1038,6 +1266,7 @@ class TestStaleLeftoverHeartbeat:
         now_check = fresh_session_hb_s + HEARTBEAT_STALE_S + 1.0
         node.tick(now=now_check)
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
 
 # ── 13. FIX 1 (JD-R1): heartbeat ms-scale unit tests ─────────────────────────
@@ -1051,7 +1280,7 @@ class TestHeartbeatMsConversion:
     ``tick()`` use wall-clock seconds, so the conversion must be exact.
     """
 
-    def test_fresh_ms_heartbeat_within_stale_window_not_stale(self) -> None:
+    def test_fresh_ms_heartbeat_within_stale_window_not_stale(self, tmp_path: Any) -> None:
         """A fresh ms heartbeat written 1 s ago is NOT detected as stale."""
         proc = _make_proc(poll_return=None)
         now_s = 1_750_000_000.0           # realistic wall-clock seconds
@@ -1060,7 +1289,7 @@ class TestHeartbeatMsConversion:
         # Heartbeat written 1 s ago — within the stale window
         hb_ms = (now_s - 1.0) * 1000     # realistic ms timestamp
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
         node._first_heartbeat_seen = True
         node._state = NodeState.RUNNING
@@ -1068,8 +1297,9 @@ class TestHeartbeatMsConversion:
         node.tick(now=now_s)
         assert node.state == NodeState.RUNNING
         proc.kill.assert_not_called()
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_ms_heartbeat_older_than_stale_threshold_triggers_hang(self) -> None:
+    def test_ms_heartbeat_older_than_stale_threshold_triggers_hang(self, tmp_path: Any) -> None:
         """An ms heartbeat older than HEARTBEAT_STALE_S → hang → kill + restart."""
         proc = _make_proc(poll_return=None)
         now_s = 1_750_000_000.0
@@ -1078,7 +1308,7 @@ class TestHeartbeatMsConversion:
         # Heartbeat written HEARTBEAT_STALE_S + 5 seconds ago → stale
         hb_ms = (now_s - HEARTBEAT_STALE_S - 5.0) * 1000
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
         node._first_heartbeat_seen = True
         node._state = NodeState.RUNNING
@@ -1087,8 +1317,9 @@ class TestHeartbeatMsConversion:
 
         proc.kill.assert_called_once()
         assert node.state == NodeState.RESTARTING
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
-    def test_leftover_ms_heartbeat_from_before_spawn_treated_as_absent(self) -> None:
+    def test_leftover_ms_heartbeat_from_before_spawn_treated_as_absent(self, tmp_path: Any) -> None:
         """A leftover ms heartbeat from the previous session is treated as absent.
 
         This means startup-grace applies (not the stale-hang path) so the new
@@ -1101,13 +1332,14 @@ class TestHeartbeatMsConversion:
         # Leftover: written 60 s before this process spawned
         hb_ms = (spawn_time - 60.0) * 1000   # ms → s is 60 s before spawn_time
 
-        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms)
+        node, _ = _make_node(proc=proc, heartbeat_ts=hb_ms, project_root=str(tmp_path))
         node.start(now=spawn_time)
 
         # First tick within startup grace — leftover must not trigger a kill
         node.tick(now=spawn_time + 5.0)
         assert node.state == NodeState.STARTING   # grace period active
         proc.kill.assert_not_called()
+        assert (tmp_path / "logs" / "sessions" / node.spec.session_id).is_dir()
 
 
 # ── 14. FIX 4 (JD-R1): single-token compat bypass guard ─────────────────────
@@ -1118,7 +1350,7 @@ class TestCompatSingleTokenGuard:
     be stripped from extra_args just like the two-token form.
     """
 
-    def test_single_token_compat_stripped(self) -> None:
+    def test_single_token_compat_stripped(self, tmp_path: Any) -> None:
         """--execution-mode=compat_fixed_slippage is never forwarded to the child."""
         spawned_cmds: list[list[str]] = []
 
@@ -1127,13 +1359,14 @@ class TestCompatSingleTokenGuard:
             return _make_proc()
 
         spec = _make_spec(extra_args=["--execution-mode=compat_fixed_slippage"])
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "compat_fixed_slippage" not in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_two_token_compat_still_stripped(self) -> None:
+    def test_two_token_compat_still_stripped(self, tmp_path: Any) -> None:
         """The original two-token form still works (regression guard)."""
         spawned_cmds: list[list[str]] = []
 
@@ -1142,13 +1375,14 @@ class TestCompatSingleTokenGuard:
             return _make_proc()
 
         spec = _make_spec(extra_args=["--execution-mode", "compat_fixed_slippage"])
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "compat_fixed_slippage" not in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
-    def test_other_execution_mode_single_token_passes_through(self) -> None:
+    def test_other_execution_mode_single_token_passes_through(self, tmp_path: Any) -> None:
         """--execution-mode=nautilus_l2_fill (not compat) is forwarded unchanged."""
         spawned_cmds: list[list[str]] = []
 
@@ -1157,11 +1391,12 @@ class TestCompatSingleTokenGuard:
             return _make_proc()
 
         spec = _make_spec(extra_args=["--execution-mode=nautilus_l2_fill"])
-        node, _ = _make_node(spec, spawn_fn=capture_spawn)
+        node, _ = _make_node(spec, spawn_fn=capture_spawn, project_root=str(tmp_path))
         node.start(0.0)
 
         joined = " ".join(spawned_cmds[0])
         assert "--execution-mode=nautilus_l2_fill" in joined
+        assert (tmp_path / "logs" / "sessions" / spec.session_id).is_dir()
 
 
 # ── 15. FIX 5 (JD-R1): bootstrap isolation in start_all ────────────────────
@@ -1172,7 +1407,7 @@ class TestBootstrapIsolation:
     from starting.  start_all wraps each ns.start() in its own try/except.
     """
 
-    def test_start_raising_unexpectedly_siblings_still_start(self) -> None:
+    def test_start_raising_unexpectedly_siblings_still_start(self, tmp_path: Any) -> None:
         """If one node's start() raises outside the spawn try/except, siblings start."""
         started = []
 
@@ -1187,8 +1422,8 @@ class TestBootstrapIsolation:
         spec_bad = _make_spec(name="bad_bs", session_id="sid_bad_bs")
         spec_good = _make_spec(name="good_bs", session_id="sid_good_bs")
 
-        bad_node = BootstrapBadNode(spec_bad, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
-        good_node = GoodNode(spec_good, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        bad_node = BootstrapBadNode(spec_bad, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
+        good_node = GoodNode(spec_good, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
 
         sup = TradingSupervisor([bad_node, good_node])
         # Must not raise despite bad_node.start() raising
@@ -1198,14 +1433,14 @@ class TestBootstrapIsolation:
             "good node was not started — bootstrap isolation broken"
         )
 
-    def test_start_all_does_not_propagate_exception(self) -> None:
+    def test_start_all_does_not_propagate_exception(self, tmp_path: Any) -> None:
         """start_all itself must not raise even when a node's start() raises."""
         class AlwaysRaisesNode(NodeSupervisor):
             def start(self, now: float) -> None:
                 raise ValueError("always bad")
 
         spec = _make_spec(name="always_bad", session_id="sid_always_bad")
-        node = AlwaysRaisesNode(spec, PROJECT_ROOT, spawn_fn=lambda cmd: _make_proc())
+        node = AlwaysRaisesNode(spec, str(tmp_path), spawn_fn=lambda cmd: _make_proc())
         sup = TradingSupervisor([node])
 
         try:

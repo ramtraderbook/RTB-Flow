@@ -901,7 +901,6 @@ def _parse_node_arg(node_str: str) -> NodeSpec:
 def _load_config(config_path: str) -> list[NodeSpec]:
     """Load node specs from a YAML or JSON file.
 
-    Tries ``yaml.safe_load`` (if PyYAML is available), falls back to JSON.
     Expected structure::
 
         nodes:
@@ -909,30 +908,116 @@ def _load_config(config_path: str) -> list[NodeSpec]:
             session_id: "my_session"    # optional
             name: "label"               # optional
             extra_args: []              # optional
+
+    Raises explicit, operator-friendly errors for:
+    - Missing PyYAML on .yaml/.yml files (never falls back to JSON silently).
+    - Parse failures (includes path and format).
+    - Root is not a mapping/object.
+    - Missing or non-list ``nodes`` key.
+    - Node entry is not a mapping/object.
+    - Node missing or invalid ``strategy`` (must be a non-empty string).
+    - Optional ``extra_args`` is not a list when present.
     """
+    ext = os.path.splitext(config_path)[1].lower()
+
     with open(config_path, encoding="utf-8") as fh:
         content = fh.read()
-    try:
-        import yaml  # type: ignore
 
-        data = yaml.safe_load(content)
-    except ImportError:
-        data = json.loads(content)
+    if ext in (".yaml", ".yml"):
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            raise ImportError(
+                f"PyYAML is required to read YAML supervisor config "
+                f"'{config_path}'. Install it with: pip install pyyaml"
+            )
+        try:
+            data = yaml.safe_load(content)
+        except Exception as exc:
+            raise ValueError(
+                f"Failed to parse YAML config '{config_path}': {exc}"
+            ) from exc
+    else:
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise json.JSONDecodeError(
+                f"Failed to parse JSON config '{config_path}': {exc.msg}",
+                exc.doc,
+                exc.pos,
+            ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Config '{config_path}' root must be a mapping/object, "
+            f"got {type(data).__name__}"
+        )
+
+    nodes_list = data.get("nodes")
+    if nodes_list is None:
+        raise ValueError(
+            f"Config '{config_path}' is missing required 'nodes' key"
+        )
+    if not isinstance(nodes_list, list):
+        raise ValueError(
+            f"Config '{config_path}': 'nodes' must be a list, "
+            f"got {type(nodes_list).__name__}"
+        )
 
     specs: list[NodeSpec] = []
-    for item in data.get("nodes", []):
-        strategy = item["strategy"]
+    for idx, item in enumerate(nodes_list):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Config '{config_path}': nodes[{idx}] must be a "
+                f"mapping/object, got {type(item).__name__}"
+            )
+
+        strategy = item.get("strategy")
+        if not strategy or not isinstance(strategy, str) or not strategy.strip():
+            raise ValueError(
+                f"Config '{config_path}': nodes[{idx}] missing or invalid "
+                f"'strategy' field (must be a non-empty string)"
+            )
+
         name = item.get("name", strategy)
         session_id = item.get("session_id", strategy)
         venv_python = item.get("venv_python", DEFAULT_VENV_PYTHON)
+
         extra_args = item.get("extra_args", [])
+        if not isinstance(extra_args, list):
+            raise ValueError(
+                f"Config '{config_path}': nodes[{idx}] 'extra_args' "
+                f"must be a list, got {type(extra_args).__name__}"
+            )
+        # P2: validate extra_args elements are all strings
+        for arg_idx, arg in enumerate(extra_args):
+            if not isinstance(arg, str):
+                raise ValueError(
+                    f"Config '{config_path}': nodes[{idx}] 'extra_args' "
+                    f"[{arg_idx}] must be a string, got {type(arg).__name__}"
+                )
+
+        # P2: validate optional fields are non-empty strings when explicitly provided.
+        # name and session_id default to strategy (already validated).
+        # venv_python defaults to DEFAULT_VENV_PYTHON (always a valid string).
+        for _field, _value in [
+            ("name", name),
+            ("session_id", session_id),
+            ("venv_python", venv_python),
+        ]:
+            if not isinstance(_value, str) or not _value.strip():
+                raise ValueError(
+                    f"Config '{config_path}': nodes[{idx}] '{_field}' field "
+                    f"must be a non-empty string, got {_value!r}"
+                )
+
         specs.append(
             NodeSpec(
                 name=name,
                 strategy=strategy,
                 session_id=session_id,
                 venv_python=venv_python,
-                extra_args=extra_args,
+                extra_args=extra_args if isinstance(extra_args, list) else [],
             )
         )
     return specs

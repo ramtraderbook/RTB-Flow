@@ -46,6 +46,12 @@ logger = logging.getLogger(__name__)
 # Canonical BTCUSDT perpetual instrument ID
 _INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
+# Project root — anchored to this module's location so the canonical
+# aggTrades path guard is independent of the process working directory.
+_PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
 # DataLoader-compatible column names — MUST NOT change without updating DataLoader
 _COLUMNS = ["timestamp", "price", "quantity", "is_buyer_maker"]
 _DTYPES: dict[str, str] = {
@@ -106,12 +112,35 @@ class LiveTradeRecorder(Actor):
         self._flush_pending = threading.Event()
 
         # FIX 5: runtime guard — capture_dir must never resolve to canonical aggTrades path
-        abs_capture = os.path.abspath(self._capture_dir)
-        canonical = os.path.abspath(os.path.join("data", self._symbol, "aggTrades"))
-        if abs_capture == canonical or abs_capture.startswith(canonical + os.sep):
+        # Anchored to _PROJECT_ROOT, not process cwd, so the guard is correct
+        # regardless of which directory the caller runs from.
+        #
+        # P2 hardening: use realpath (resolve symlinks/junctions), normcase
+        # (case-insensitive on Windows), and commonpath for robust descendant
+        # detection. Prevents bypass via case differences or symlink-ish paths
+        # while preserving cross-platform behavior.
+        _abs_capture = os.path.normcase(os.path.realpath(self._capture_dir))
+        _canonical = os.path.normcase(os.path.realpath(
+            os.path.join(_PROJECT_ROOT, "data", self._symbol, "aggTrades")
+        ))
+        if _abs_capture == _canonical:
             raise ValueError(
-                f"capture_dir {abs_capture!r} resolves to or is inside the canonical "
-                f"aggTrades directory {canonical!r}. "
+                f"capture_dir {_abs_capture!r} resolves to the canonical "
+                f"aggTrades directory {_canonical!r}. "
+                "This would clobber real trading history. Set a distinct capture_root / session_id."
+            )
+        # Detect descendant paths via commonpath (handles edge cases that
+        # string-based startswith would miss: case differences, symlinks).
+        # Only catch ValueError from commonpath itself (different drives).
+        try:
+            _common = os.path.commonpath([_abs_capture, _canonical])
+        except ValueError:
+            # Paths on different drives (Windows) — cannot conflict
+            _common = None
+        if _common is not None and _common == _canonical:
+            raise ValueError(
+                f"capture_dir {_abs_capture!r} is inside the canonical "
+                f"aggTrades directory {_canonical!r}. "
                 "This would clobber real trading history. Set a distinct capture_root / session_id."
             )
 

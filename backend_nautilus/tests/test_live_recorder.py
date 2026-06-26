@@ -353,12 +353,123 @@ def test_canonical_dir_raises_value_error(tmp_path):
     This hardens the INVIOLABLE invariant that the recorder never clobbers
     the canonical data/btcusdt/aggTrades/ directory.
 
-    Misconfiguration: capture_root=".", session_id="data" →
-    _capture_dir = ./data/btcusdt/aggTrades → abspath == data/btcusdt/aggTrades (canonical).
+    After P2 hardening: canonical path is anchored to _PROJECT_ROOT, so
+    capture_root=_PROJECT_ROOT + session_id="data" → direct collision.
     """
+    import backend_nautilus.live.live_recorder as ltr
+
     with pytest.raises(ValueError, match="canonical"):
         LiveTradeRecorder(
-            capture_root=".",
+            capture_root=ltr._PROJECT_ROOT,
             symbol="btcusdt",
-            session_id="data",  # ./data/btcusdt/aggTrades == canonical path
+            session_id="data",  # → _PROJECT_ROOT/data/btcusdt/aggTrades == canonical
+        )
+
+
+# ---------------------------------------------------------------------------
+# T1.10 — P2: canonical guard is cwd-independent
+# ---------------------------------------------------------------------------
+
+def test_canonical_dir_guarded_regardless_of_cwd(tmp_path, monkeypatch):
+    """The canonical path guard works even when cwd differs from project root.
+
+    Before the P2 hardening, the canonical path was resolved relative to cwd
+    (``os.path.join("data", ...)``).  If the class was reused from a different
+    cwd, the guard could silently fail to detect a collision.
+
+    After hardening, the canonical path is anchored to _PROJECT_ROOT.
+    The guard must fire even when the process cwd is somewhere else.
+    """
+    import backend_nautilus.live.live_recorder as ltr
+
+    # Change cwd to a temp directory far from the project root
+    monkeypatch.chdir(tmp_path)
+
+    # Same collision scenario as above — must still be rejected
+    with pytest.raises(ValueError, match="canonical"):
+        LiveTradeRecorder(
+            capture_root=ltr._PROJECT_ROOT,
+            symbol="btcusdt",
+            session_id="data",
+        )
+
+
+# ---------------------------------------------------------------------------
+# T1.11 — P2: descendant path under canonical dir is rejected
+# ---------------------------------------------------------------------------
+
+def test_descendant_under_canonical_dir_raises_value_error(tmp_path, monkeypatch):
+    """Constructor raises ValueError when capture_dir is a strict descendant
+    of the canonical aggTrades directory.
+
+    The pre-P2 string-based ``startswith(canonical + os.sep)`` check was
+    fragile against case differences and symlink-ish paths.  The hardened
+    guard uses ``realpath``, ``normcase``, and ``commonpath`` to catch
+    descendants robustly.
+    """
+    import backend_nautilus.live.live_recorder as ltr
+
+    # Redirect _PROJECT_ROOT to a tmp_path we control so we can create
+    # a canonical-like directory and a capture_dir nested inside it.
+    monkeypatch.setattr(ltr, "_PROJECT_ROOT", str(tmp_path))
+
+    # canonical = tmp_path / data / btcusdt / aggTrades
+    canonical = os.path.join(str(tmp_path), "data", "btcusdt", "aggTrades")
+    os.makedirs(canonical, exist_ok=True)
+
+    # capture_root is a subdirectory INSIDE canonical
+    evil_base = os.path.join(canonical, "evil_subdir")
+    os.makedirs(evil_base, exist_ok=True)
+
+    # _capture_dir = evil_base / session_id / btcusdt / aggTrades
+    #               = canonical / evil_subdir / session_id / btcusdt / aggTrades
+    # commonpath(_capture_dir, canonical) = canonical  →  descendant detected
+    with pytest.raises(ValueError, match="inside the canonical"):
+        LiveTradeRecorder(
+            capture_root=evil_base,
+            symbol="btcusdt",
+            session_id="test_descendant",
+        )
+
+
+# ---------------------------------------------------------------------------
+# T1.12 — P2: canonical guard rejects case-differing path on Windows
+# ---------------------------------------------------------------------------
+
+def test_canonical_guard_case_insensitive_on_windows(tmp_path, monkeypatch):
+    """On Windows, differently-cased paths to the canonical dir are rejected
+    via ``os.path.normcase`` applied after ``realpath``.
+
+    Because the Windows filesystem is case-insensitive, the same directory
+    can be referenced with different casing.  The guard must detect the
+    collision regardless of the casing used on the capture_root.
+    """
+    import platform
+    import backend_nautilus.live.live_recorder as ltr
+
+    if platform.system() != "Windows":
+        pytest.skip("case-insensitive guard test only meaningful on Windows")
+
+    monkeypatch.setattr(ltr, "_PROJECT_ROOT", str(tmp_path))
+
+    # Create the canonical directory with normal (lowercase) casing
+    canonical = os.path.join(str(tmp_path), "data", "btcusdt", "aggTrades")
+    os.makedirs(canonical, exist_ok=True)
+
+    # Build the same path but with "DATA" instead of "data".
+    # On Windows this refers to the SAME directory — the filesystem
+    # is case-insensitive.
+    alt_data_root = os.path.join(str(tmp_path), "DATA")
+    alt_canonical = os.path.join(alt_data_root, "btcusdt", "aggTrades")
+
+    # capture_root = alt_canonical (which on disk IS canonical).
+    # _capture_dir = alt_canonical / session_id / btcusdt / aggTrades
+    #   = canonical / session_id / btcusdt / aggTrades
+    # realpath resolves alt_canonical prefix → canonical.
+    # normcase lowercases everything → commonpath detects descendant.
+    with pytest.raises(ValueError, match="canonical"):
+        LiveTradeRecorder(
+            capture_root=alt_canonical,
+            symbol="btcusdt",
+            session_id="test_case",
         )

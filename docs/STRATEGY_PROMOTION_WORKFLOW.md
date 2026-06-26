@@ -187,6 +187,11 @@ logs/sessions/<session-id>/
 (`logs/live_paper_state.json`, `logs/live_state_snapshot.json`, `logs/live_paper_stop.request`)
 so the existing FastAPI single-session API keeps working.
 
+Multi-session paper detail (heartbeats, state, trades) uses REST polling endpoints on each
+node's snapshot; `/ws/nautilus/live` is the legacy singleton WebSocket and does not carry
+per-session data.  For multi-node paper, use the per-session REST API or the supervisor
+CLI (`scripts/trading_supervisor.py status`).
+
 ### Stopping nodes
 
 | Goal | Action |
