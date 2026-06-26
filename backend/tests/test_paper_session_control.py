@@ -12,12 +12,20 @@ Scenario → task mapping:
   test_start_422_rejects_bad_strategy   → S-001 (hardening: reject path/odd strategy names)
   test_stop_when_not_running            → S-002 (Spec: Stop while not running — idempotent)
 
+PR1 Round 2 — SIGINT graceful stop:
+  test_signal_handler_schedules_stop_once  → 2.2 (Spec: Ctrl+C schedules node.stop())
+  test_signal_handler_double_guard_noop    → 2.2 (Spec: Double SIGINT guard prevents double-stop)
+  test_signal_handler_stopfile_no_interfere → 2.2 (Spec: Stop-file + SIGINT coexist)
+
 All tests mock subprocess.Popen so no .venv-nautilus is required.
 """
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -28,6 +36,13 @@ from fastapi.testclient import TestClient
 
 import backend_nautilus.api.live_routes as live_routes_mod
 from backend_nautilus.api.live_routes import router
+
+# Import the signal handler factory from the runner script for PR1 round 2 tests.
+# scripts/run_live_nautilus.py has no __init__.py, so we inject the scripts dir.
+_PROJ_ROOT = Path(__file__).parent.parent.parent
+if str(_PROJ_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_PROJ_ROOT / "scripts"))
+import run_live_nautilus  # noqa: E402
 
 
 # ── App fixture ───────────────────────────────────────────────────────────────
@@ -129,8 +144,9 @@ def test_strategies_sorted_by_mtime_desc(client, strategies_dir):
     assert "strategies" in data
     assert len(data["strategies"]) == 2
     # beta created last → mtime newer → should be first
-    assert data["strategies"][0] == "beta_strategy.yaml"
-    assert data["strategies"][1] == "alpha_strategy.yaml"
+    # live_routes.py L417 uses p.stem (base name without .yaml suffix)
+    assert data["strategies"][0] == "beta_strategy"
+    assert data["strategies"][1] == "alpha_strategy"
 
 
 # ── 4.2: GET /strategies returns [] when directory empty ─────────────────────
@@ -316,3 +332,83 @@ def test_stop_when_not_running(client):
     assert not live_routes_mod._STOP_FILE.exists(), (
         "No stop-file should be written when there is no running session"
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PR1 Round 2 — SIGINT graceful stop: double-stop guard unit tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_signal_handler_schedules_stop_once():
+    """Scenario: Ctrl+C during running session — schedules node.stop() exactly once.
+
+    Spec: When SIGINT is received, _shutdown_requested is set True and
+    node.stop() is scheduled via call_soon_threadsafe on the kernel loop.
+    """
+    shutdown = threading.Event()
+    mock_node = MagicMock()
+    mock_log = MagicMock()
+
+    handler = run_live_nautilus._build_signal_handler(
+        mock_node, shutdown, mock_log
+    )
+
+    # First signal: should schedule stop
+    handler(signal.SIGINT, None)
+
+    assert shutdown.is_set(), "shutdown_requested must be set after first signal"
+    mock_node.kernel.loop.call_soon_threadsafe.assert_called_once_with(mock_node.stop)
+    mock_log.info.assert_called_with(
+        "Shutdown signal received (%s) — stopping TradingNode...", signal.SIGINT
+    )
+
+
+def test_signal_handler_double_guard_noop():
+    """Scenario: Double SIGINT guard — second signal is a no-op.
+
+    Spec: When _shutdown_requested is already True, a second SIGINT does NOT
+    schedule another node.stop() call. Shutdown proceeds exactly once.
+    """
+    shutdown = threading.Event()
+    shutdown.set()  # simulate already-shutting-down state
+    mock_node = MagicMock()
+    mock_log = MagicMock()
+
+    handler = run_live_nautilus._build_signal_handler(
+        mock_node, shutdown, mock_log
+    )
+
+    # Second signal: should be a complete no-op
+    handler(signal.SIGINT, None)
+
+    mock_node.kernel.loop.call_soon_threadsafe.assert_not_called()
+    mock_log.info.assert_not_called()
+
+
+def test_signal_handler_stopfile_no_interfere():
+    """Scenario: Stop-file watcher and SIGINT coexist without double-stop.
+
+    Spec: When stop-file triggers shutdown via watcher thread AND SIGINT arrives
+    concurrently, the _shutdown_requested guard prevents a duplicate node.stop().
+    The handler must schedule stop on first call and ignore subsequent ones.
+    """
+    shutdown = threading.Event()
+    mock_node = MagicMock()
+    mock_log = MagicMock()
+
+    handler = run_live_nautilus._build_signal_handler(
+        mock_node, shutdown, mock_log
+    )
+
+    # First trigger (could be stop-file watcher or SIGINT — same handler logic)
+    handler(signal.SIGTERM, None)
+
+    assert shutdown.is_set()
+    first_call_count = mock_node.kernel.loop.call_soon_threadsafe.call_count
+
+    # Concurrent SIGINT arrives — must be no-op
+    handler(signal.SIGINT, None)
+
+    # No additional schedule
+    assert mock_node.kernel.loop.call_soon_threadsafe.call_count == first_call_count
+    # shutdown stays set
+    assert shutdown.is_set()

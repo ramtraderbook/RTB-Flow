@@ -1676,10 +1676,7 @@ def main() -> None:
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
     _shutdown_requested = threading.Event()
-
-    def _handle_signal(signum, frame) -> None:
-        log.info("Shutdown signal received (%s) — stopping TradingNode...", signum)
-        _shutdown_requested.set()
+    _handle_signal = _build_signal_handler(node, _shutdown_requested, log)
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -1744,13 +1741,17 @@ def main() -> None:
         # If the stop-file watcher already triggered node.stop() (it scheduled it on
         # the loop thread, which is what unblocked node.run()), do NOT call it again —
         # a second node.stop() would re-run kernel.stop_async() → on_stop() twice.
-        if not stop_watcher.fired.is_set():
+        # Likewise, if SIGINT/SIGTERM already scheduled node.stop() via
+        # _build_signal_handler (which set _shutdown_requested before scheduling),
+        # skip the duplicate.  The _shutdown_requested Event covers BOTH paths,
+        # whereas stop_watcher.fired only covers the watcher.
+        if not _shutdown_requested.is_set():
             try:
                 node.stop()
             except Exception:
                 pass
         else:
-            log.info("node.stop() already triggered by stop-file watcher; skipping duplicate.")
+            log.info("node.stop() already triggered by shutdown signal; skipping duplicate.")
 
         # Save paper state AFTER node.stop() (on_stop has fired, updating equity)
         # but BEFORE node.dispose() — on Windows, node.dispose() can hang (asyncio
@@ -1852,6 +1853,35 @@ def _build_actors_and_strategy(
         actor_plan=None,              # live always builds all 19 actors; no dep-plan pruning
         execution_mode=execution_mode,  # from live_config.execution_mode (CLI or default)
     )
+
+
+# ── Signal handler factory (testable, module-level) ────────────────────────────
+
+def _build_signal_handler(
+    node: Any,
+    shutdown_requested: threading.Event,
+    log: logging.Logger,
+):
+    """Build a SIGINT/SIGTERM handler that schedules graceful stop once.
+
+    Returns a callable suitable for signal.signal() that:
+    - Early-returns if shutdown_requested is already set (double-stop guard).
+    - Otherwise sets shutdown_requested and schedules node.stop() on the
+      kernel event loop via call_soon_threadsafe so the event loop wakes and
+      node.run() unblocks (matching _StopFileWatcherThread behaviour).
+
+    The guard is essential: without it, concurrent SIGINT + stop-file watcher
+    detection or a second Ctrl+C would schedule node.stop() twice, triggering
+    a double on_stop() → double position close / corrupted state.
+    """
+    def handler(signum: int, frame: Any) -> None:
+        if shutdown_requested.is_set():
+            return  # already shutting down — double-stop guard
+        shutdown_requested.set()
+        log.info("Shutdown signal received (%s) — stopping TradingNode...", signum)
+        node.kernel.loop.call_soon_threadsafe(node.stop)
+
+    return handler
 
 
 if __name__ == "__main__":
