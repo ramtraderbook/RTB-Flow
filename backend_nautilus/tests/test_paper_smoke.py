@@ -111,6 +111,8 @@ class TestPublisherSnapshotNativePath:
             args=args,
             start_ts=time.time(),
             initial_capital=initial_capital,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
         )
 
     def test_capital_sourced_from_native_equity_when_sim_is_none(self) -> None:
@@ -209,6 +211,8 @@ class TestMoneyStringRegression:
             args=args,
             start_ts=time.time(),
             initial_capital=initial_capital,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
         )
 
     def test_event_value_returns_float_for_money_like_object(self) -> None:
@@ -313,3 +317,266 @@ class TestMoneyStringRegression:
             "native_trades_for_metrics()"
         )
         assert snapshot["trade_history"][0]["pnl_net"] == pytest.approx(94.445, rel=1e-4)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PR2: Paper Execution Snapshot — native unrealized_pnl + exit_wedged status
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestPR2SnapshotFidelity:
+    """PR2: Native unrealized PnL from entry_quantity + exit_wedged snapshot status.
+
+    TDD Cycle: RED first — current _build_snapshot() uses absent size_usdt,
+    producing 0.0 unrealized_pnl regardless of native quantity.
+    """
+
+    def _make_publisher(self, strategy, initial_capital: float = 10_000.0) -> _PublisherThread:
+        from unittest.mock import MagicMock
+
+        registry = MagicMock()
+        registry.get.return_value = None
+        args = _make_args()
+        return _PublisherThread(
+            strategy=strategy,
+            registry=registry,
+            args=args,
+            start_ts=time.time(),
+            initial_capital=initial_capital,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
+        )
+
+    def _make_mock_strategy_with_native_trade(
+        self,
+        *,
+        sim_none: bool = True,
+        native_equity: float = 10_300.0,
+        trades: list | None = None,
+        native_open_trade: dict | None = None,
+        current_position: Any = None,
+        is_exit_wedged: bool = False,
+    ) -> Any:
+        """Build a strategy mock with native trade + wedge state for PnL/status tests."""
+        if trades is None:
+            trades = [{
+                "id": 1, "strategy_name": "test_paper",
+                "direction": "LONG",
+                "entry_time": 1_700_000_000_000_000_000,
+                "exit_time": 1_700_000_100_000_000_000,
+                "entry_price": 50_000.0, "exit_price": 51_000.0,
+                "exit_reason": "tp1", "pnl_net": 94.445,
+                "position_size_usdt": 250.0, "leverage": 5,
+                "capital_at_entry": 10_000.0,
+            }]
+
+        def _native_trades_for_metrics():
+            return list(trades)
+
+        def _native_open_trade_qty():
+            if native_open_trade is not None:
+                return float(native_open_trade.get("entry_quantity", 0.0))
+            return 0.0
+
+        strategy = SimpleNamespace(
+            _sim=None if sim_none else SimpleNamespace(capital=10_000.0, trade_history=[]),
+            _native_current_equity=native_equity,
+            native_trade_history=list(trades),
+            native_trades_for_metrics=_native_trades_for_metrics,
+            _native_open_trade=native_open_trade,
+            _native_open_trade_quantity=_native_open_trade_qty,
+            _current_position=current_position,
+            is_exit_wedged=lambda: is_exit_wedged,
+            signals=[],
+        )
+        return strategy
+
+    # ── Task 1.1: is_exit_wedged() accessor on YAMLSignalStrategy ──────────
+
+    def test_is_exit_wedged_true_when_count_exceeds_retries(self) -> None:
+        """is_exit_wedged() must return True when count > _MAX_EXIT_REJECTION_RETRIES."""
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        # Create minimal instance bypassing Nautilus kernel requirements.
+        # YAMLSignalStrategy.__new__ is required because its base Strategy is
+        # a Rust-backed C extension type that rejects object.__new__.
+        strategy = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+        strategy._native_exit_rejection_count = 5
+        strategy._MAX_EXIT_REJECTION_RETRIES = 3
+        assert strategy.is_exit_wedged() is True, (
+            "is_exit_wedged() must return True when count (5) exceeds retries (3)"
+        )
+
+    def test_is_exit_wedged_false_when_below_or_equal_retries(self) -> None:
+        """is_exit_wedged() must return False when count ≤ _MAX_EXIT_REJECTION_RETRIES."""
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        strategy = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+        strategy._native_exit_rejection_count = 2
+        strategy._MAX_EXIT_REJECTION_RETRIES = 3
+        assert strategy.is_exit_wedged() is False, (
+            "is_exit_wedged() must return False when count (2) ≤ retries (3)"
+        )
+
+    def test_is_exit_wedged_false_when_zero(self) -> None:
+        """is_exit_wedged() returns False when count is 0 (normal operation)."""
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        strategy = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+        strategy._native_exit_rejection_count = 0
+        strategy._MAX_EXIT_REJECTION_RETRIES = 3
+        assert strategy.is_exit_wedged() is False, (
+            "is_exit_wedged() must return False during normal operation (count=0)"
+        )
+
+    def test_is_exit_wedged_false_at_exact_retry_limit(self) -> None:
+        """is_exit_wedged() returns False when count equals _MAX_EXIT_REJECTION_RETRIES.
+
+        Design gate: strictly greater, not ≥.  Count == retries means the last
+        retry is still in-flight — the wedge fires on the next rejection beyond
+        the ceiling.
+        """
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        strategy = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+        strategy._native_exit_rejection_count = 3
+        strategy._MAX_EXIT_REJECTION_RETRIES = 3
+        assert strategy.is_exit_wedged() is False, (
+            "is_exit_wedged() must return False at exact limit (3==3) — wedge is strictly >, not ≥"
+        )
+
+    # ── Task 2.1: Native unrealized PnL from entry_quantity ─────────────────
+
+    def test_unrealized_pnl_positive_long_from_native_quantity(self) -> None:
+        """PR2-2.1: unrealized_pnl positive when mark > entry for long position.
+
+        Formula: qty × (mark − entry) × direction.
+        Input:  qty=0.05, entry=100_000, mark=101_000, direction=LONG(+1)
+        Expect: ≈ +50.0 USDT
+        """
+        from unittest.mock import MagicMock
+
+        native_open_trade = {
+            "entry_price": 100_000.0,
+            "entry_quantity": 0.05,
+            "entry_side": "BUY",
+            "status": "OPEN",
+        }
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade=native_open_trade,
+            current_position=pos,
+            native_equity=10_300.0,
+        )
+        publisher = self._make_publisher(strategy)
+        publisher._registry.get = MagicMock(return_value=101_000.0)
+
+        snapshot = publisher._build_snapshot()
+
+        pos_data = snapshot["position"]
+        assert pos_data is not None, "position must not be None"
+        assert pos_data["unrealized_pnl"] == pytest.approx(50.0, rel=0.01), (
+            f"Expected ≈50.0, got {pos_data.get('unrealized_pnl')}"
+        )
+
+    def test_unrealized_pnl_negative_long_from_native_quantity(self) -> None:
+        """PR2-2.1: unrealized_pnl negative when mark < entry for long position.
+
+        Input:  qty=0.05, entry=100_000, mark=99_000, direction=LONG(+1)
+        Expect: ≈ −50.0 USDT
+        """
+        from unittest.mock import MagicMock
+
+        native_open_trade = {
+            "entry_price": 100_000.0,
+            "entry_quantity": 0.05,
+            "entry_side": "BUY",
+            "status": "OPEN",
+        }
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade=native_open_trade,
+            current_position=pos,
+            native_equity=9_700.0,
+        )
+        publisher = self._make_publisher(strategy)
+        publisher._registry.get = MagicMock(return_value=99_000.0)
+
+        snapshot = publisher._build_snapshot()
+
+        pos_data = snapshot["position"]
+        assert pos_data is not None
+        assert pos_data["unrealized_pnl"] == pytest.approx(-50.0, rel=0.01), (
+            f"Expected ≈-50.0, got {pos_data.get('unrealized_pnl')}"
+        )
+
+    def test_unrealized_pnl_zero_when_no_open_trade(self) -> None:
+        """PR2-3.2: unrealized_pnl is 0.0 when no _native_open_trade and no size_usdt.
+
+        Current path: size_usdt absent → qty=0 → pnl=0. Native path: no trade → qty=0 → pnl=0.
+        Both must produce 0.0.
+        """
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade=None,
+            current_position=pos,
+            native_equity=10_000.0,
+        )
+        publisher = self._make_publisher(strategy)
+
+        snapshot = publisher._build_snapshot()
+
+        pos_data = snapshot["position"]
+        assert pos_data is not None
+        assert pos_data["unrealized_pnl"] == pytest.approx(0.0), (
+            f"Expected 0.0 with no native trade, got {pos_data.get('unrealized_pnl')}"
+        )
+
+    # ── Task 2.2: exit_wedged status in snapshot ────────────────────────────
+
+    def test_exit_wedged_status_in_snapshot(self) -> None:
+        """PR2-2.2: snapshot status is 'exit_wedged' when is_exit_wedged() returns True."""
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade={"entry_price": 100_000.0, "entry_quantity": 0.05},
+            current_position=pos,
+            is_exit_wedged=True,
+        )
+        publisher = self._make_publisher(strategy)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["status"] == "exit_wedged", (
+            f"Expected 'exit_wedged', got '{snapshot['status']}'"
+        )
+
+    def test_status_running_when_not_wedged(self) -> None:
+        """PR2-2.2: snapshot status is 'running' when is_exit_wedged() returns False."""
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade={"entry_price": 100_000.0, "entry_quantity": 0.05},
+            current_position=pos,
+            is_exit_wedged=False,
+        )
+        publisher = self._make_publisher(strategy)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["status"] == "running", (
+            f"Expected 'running', got '{snapshot['status']}'"
+        )

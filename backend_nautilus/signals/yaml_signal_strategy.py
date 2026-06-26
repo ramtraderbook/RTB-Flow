@@ -1151,6 +1151,21 @@ class YAMLSignalStrategy(Strategy):
     # Alias de clase para que los tests puedan acceder al límite sin acoplar a un literal.
     _MAX_EXIT_REJECTION_RETRIES: int = _MAX_EXIT_REJECTION_RETRIES
 
+    # ── Exit wedge visibility (PR2 paper-execution snapshot) ─────────────────
+
+    def is_exit_wedged(self) -> bool:
+        """Return True when native exit rejection retries have exceeded the ceiling.
+
+        This is a read-only accessor for external observability (snapshot,
+        supervisor, frontend).  The wedge fires on *strictly greater than*
+        ``_MAX_EXIT_REJECTION_RETRIES`` — with equality the last retry is still
+        in-flight and the next rejection will trigger the critical log + wedge.
+
+        Returns:
+            True if ``_native_exit_rejection_count > _MAX_EXIT_REJECTION_RETRIES``.
+        """
+        return self._native_exit_rejection_count > self._MAX_EXIT_REJECTION_RETRIES
+
     def on_order_rejected(self, event: Any) -> None:
         """Maneja OrderRejected de Nautilus para órdenes de salida en vuelo.
 

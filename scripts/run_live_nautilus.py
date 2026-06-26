@@ -861,16 +861,48 @@ class _PublisherThread(threading.Thread):
                 position_data = _serialize_open_position(pos)
                 side = str(position_data.get("side") or "LONG")
                 entry_price = _finite_float_or_default(position_data.get("entry_price"), 0.0)
-                size_usdt = _finite_float_or_default(position_data.get("size_usdt"), 0.0)
                 try:
                     price_now = _finite_float_or_default(self._registry.get("ohlcv_close"), 0.0)
                     if price_now and entry_price:
                         direction = 1.0 if side.upper() == "LONG" else -1.0
-                        qty = size_usdt / entry_price
-                        unrealized_pnl = _finite_float_or_default(
-                            round(qty * (price_now - entry_price) * direction, 4),
-                            0.0,
-                        )
+                        # PR2: prefer native open-trade entry_quantity (authoritative
+                        # for nautilus_trade_fill path) over absent size_usdt.
+                        native_qty = 0.0
+                        try:
+                            native_qty = float(
+                                getattr(self._strategy, "_native_open_trade_quantity", lambda: 0.0)()
+                            )
+                        except Exception:
+                            native_qty = 0.0
+                        if native_qty > 0:
+                            # Authoritative path: native-ledger entry quantity.
+                            # Optionally override entry_price from the native trade row
+                            # if it differs from the position serialization.
+                            native_entry = None
+                            try:
+                                native_trade = getattr(self._strategy, "_native_open_trade", None)
+                                if native_trade is not None:
+                                    native_entry = native_trade.get("entry_price")
+                                    if native_entry is not None:
+                                        native_entry = float(native_entry)
+                            except Exception:
+                                native_entry = None
+                            if native_entry is not None and native_entry > 0:
+                                entry_price = native_entry
+                            unrealized_pnl = _finite_float_or_default(
+                                round(native_qty * (price_now - entry_price) * direction, 4),
+                                0.0,
+                            )
+                        else:
+                            # Fallback: use size_usdt / entry_price (compat path).
+                            size_usdt = _finite_float_or_default(
+                                position_data.get("size_usdt"), 0.0
+                            )
+                            qty = size_usdt / entry_price if size_usdt else 0.0
+                            unrealized_pnl = _finite_float_or_default(
+                                round(qty * (price_now - entry_price) * direction, 4),
+                                0.0,
+                            )
                     else:
                         unrealized_pnl = 0.0
                 except Exception:
@@ -944,8 +976,18 @@ class _PublisherThread(threading.Thread):
         # Rolling metrics computed from trade history
         rolling_metrics = self._rolling_metrics(trade_history)
 
+        # PR2: surface exit-wedge visibility in snapshot status.
+        # When native exit rejection retries exceed the ceiling, report
+        # "exit_wedged" so consumers (frontend, supervisor) can alert.
+        _status = "running"
+        try:
+            if getattr(self._strategy, "is_exit_wedged", lambda: False)():
+                _status = "exit_wedged"
+        except Exception:
+            pass
+
         snapshot = {
-            "status": "running",
+            "status": _status,
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",
             "mode": "testnet" if self._args.testnet else "mainnet",
