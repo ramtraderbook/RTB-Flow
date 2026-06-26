@@ -457,3 +457,453 @@ class TestPositionReconciliation:
         )
 
         assert strategy._native_current_equity == 980.0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PR3: ExitManager Freshness Wiring + Stale-Depth Tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestExitManagerFreshnessWiring:
+    """PR3-3.1: ExitManager receives FreshnessTracker in live mode only.
+
+    Strategy with live_mode=True + execution_mode='nautilus_trade_fill'
+    must wire the FreshnessTracker into ExitManager. Backtest path
+    (live_mode=False) must pass None to preserve deterministic replay.
+    """
+
+    def test_exit_manager_stores_freshness_tracker_when_provided(self) -> None:
+        """ExitManager(freshness_tracker=ft) → _freshness_tracker is the same object."""
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.registry.bridge import RegistryBridge
+        from backend_nautilus.registry.adapter import RegistryAdapter
+
+        ft = FreshnessTracker()
+        bridge = RegistryBridge(RegistryAdapter(), mode="precise")
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+
+        assert em._freshness_tracker is ft, (
+            "ExitManager must store the FreshnessTracker passed to __init__"
+        )
+        assert em._freshness_tracker is not None
+
+    def test_exit_manager_stores_none_when_not_provided(self) -> None:
+        """ExitManager(freshness_tracker=None) → _freshness_tracker is None (backtest)."""
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.registry.bridge import RegistryBridge
+        from backend_nautilus.registry.adapter import RegistryAdapter
+
+        bridge = RegistryBridge(RegistryAdapter(), mode="precise")
+        em = ExitManager(registry=bridge, freshness_tracker=None)
+
+        assert em._freshness_tracker is None, (
+            "ExitManager must store None when no freshness_tracker provided (backtest path)"
+        )
+
+    def test_strategy_on_start_passes_freshness_tracker_in_native_live_path(self) -> None:
+        """on_start() nautilus_trade_fill path: freshness_tracker passed when live_mode.
+
+        AST-level verification: the else branch (nautilus_trade_fill, L284-292)
+        must call ExitManager(... freshness_tracker=self._freshness_tracker ...),
+        NOT freshness_tracker=None when cfg.live_mode is True.
+
+        RED until PR3 2.1 is implemented — currently the line passes None unconditionally.
+        """
+        import ast
+        import inspect
+        import textwrap
+
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        source = textwrap.dedent(inspect.getsource(YAMLSignalStrategy.on_start))
+        tree = ast.parse(source)
+
+        # Find the else branch (nautilus_trade_fill) → look for ExitManager(...)
+        # where freshness_tracker is passed as self._freshness_tracker
+        found_native_freshness = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                func_name = None
+                if isinstance(func, ast.Name):
+                    func_name = func.id
+                elif isinstance(func, ast.Attribute):
+                    func_name = func.attr
+                if func_name != "ExitManager":
+                    continue
+                for kw in node.keywords:
+                    if kw.arg == "freshness_tracker":
+                        val = kw.value
+                        if isinstance(val, ast.Attribute) and val.attr == "_freshness_tracker":
+                            found_native_freshness = True
+                            break
+
+        assert found_native_freshness, (
+            "on_start() nautilus_trade_fill path must pass "
+            "freshness_tracker=self._freshness_tracker to ExitManager, not None. "
+            "Backtest path (compat) may still pass None."
+        )
+
+    def test_strategy_on_start_passes_none_in_compat_path(self) -> None:
+        """on_start() compat path: freshness_tracker=None is correct for compat_fixed_slippage.
+
+        The compat path (L274-283) must keep freshness_tracker=None because
+        ExitManager freshness checks are not needed for compat/TradeSimulator.
+        """
+        import ast
+        import inspect
+        import textwrap
+
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        source = textwrap.dedent(inspect.getsource(YAMLSignalStrategy.on_start))
+        tree = ast.parse(source)
+
+        # Find first ExitManager call (should be compat path with freshness_tracker=None)
+        compat_uses_none = False
+        exit_manager_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                func_name = None
+                if isinstance(func, ast.Name):
+                    func_name = func.id
+                elif isinstance(func, ast.Attribute):
+                    func_name = func.attr
+                if func_name != "ExitManager":
+                    continue
+                exit_manager_calls.append(node)
+
+        # At least one ExitManager call (compat path) must pass freshness_tracker=None.
+        # This test guards against accidentally wiring freshness into compat path.
+        assert len(exit_manager_calls) >= 1, "Expected at least one ExitManager call in on_start()"
+        for call in exit_manager_calls:
+            for kw in call.keywords:
+                if kw.arg == "freshness_tracker" and isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    compat_uses_none = True
+                    break
+            if compat_uses_none:
+                break
+
+        assert compat_uses_none, (
+            "on_start() compat path must keep freshness_tracker=None. "
+            "Wiring freshness into compat would add unnecessary live checks."
+        )
+
+
+class TestExitManagerStaleDepth:
+    """PR3-3.2: ExitManager defers trailing/tape when depth is stale.
+
+    When FreshnessTracker reports 'depth' as stale, ExitManager.check_exit()
+    must NOT advance the trailing stop (watermarks unchanged) and must NOT
+    evaluate tape exhaustion.  Context invalidation still fires because it
+    depends on ContextState (already computed at 4H bar close), not live depth.
+    """
+
+    def _make_position(self, direction: str = "LONG", *, tp_disabled: bool = False) -> "OpenPosition":
+        """Build an OpenPosition with config enabling trailing + exhaustion.
+
+        When tp_disabled=True, TP1 is set to 0.0 so it never fires (avoids
+        TP1 pre-empting trailing/tape-exhaustion tests).
+        """
+        from backend_nautilus.signals.exit_manager import OpenPosition
+        from backend_nautilus.signals.models import ExitConfig
+
+        cfg = ExitConfig(
+            trailing_enabled=True,
+            trailing_type="breakeven",
+            trailing_pct=2.0,
+            trailing_activation_rr=0.5,
+            exit_on_exhaustion=True,
+            exit_on_context_invalidation=True,
+        )
+        pos = OpenPosition(
+            strategy_name="test_stale_depth",
+            direction=direction,
+            entry_price=100_000.0,
+            entry_time_ms=1_700_000_000_000.0,
+            initial_sl=99_000.0,
+            current_sl=99_000.0,
+            tp1_price=0.0 if tp_disabled else 102_000.0,
+            exit_config=cfg,
+        )
+        pos.highest_price = 101_000.0  # simulate favorable movement
+        pos.lowest_price = 99_500.0
+        return pos
+
+    def test_stale_depth_defers_trailing_sl_update(self) -> None:
+        """Stale depth → _update_trailing() is NOT called, SL unchanged.
+
+        When depth is stale, the trailing block is skipped entirely, so the
+        stop-loss stays at its current level and watermarks are not refreshed.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager, OpenPosition
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+
+        ft = FreshnessTracker()
+        # Touch aggTrade as fresh so we pass the price-freshness gate (step 0).
+        # Leave depth untouched → is_fresh("depth", now_ms) returns False.
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+
+        registry = MagicMock()
+        registry.get.return_value = None
+        bridge = registry  # mock bridge for registry lookups
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+        pos = self._make_position("LONG")
+        old_sl = pos.current_sl
+        old_highest = pos.highest_price
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        # Current price is HIGHER than highest_price — trailing WOULD advance
+        # the SL if depth were fresh.  Because depth IS stale, trailing is skipped.
+        result = em.check_exit(
+            position=pos,
+            current_price=102_000.0,
+            context=ctx,
+            now_ms=1_700_000_000_016.0,  # 16 ms after last touch → aggTrade fresh, depth stale
+        )
+
+        # SL must NOT have moved (trailing skipped due to stale depth)
+        assert pos.current_sl == old_sl, (
+            f"Stale depth must NOT advance trailing SL. "
+            f"Expected SL={old_sl}, got {pos.current_sl}"
+        )
+        # Watermark must NOT have been updated
+        assert pos.highest_price == old_highest, (
+            "Stale depth must NOT update highest_price watermark"
+        )
+        # No exit signal (price hasn't crossed original SL)
+        # result may be None (no exit triggered) or a context invalidation exit
+        # depending on context. Either is acceptable — the key assertion is that
+        # trailing did NOT fire and SL is unchanged.
+
+    def test_stale_depth_defers_tape_exhaustion(self) -> None:
+        """Stale depth → tape exhaustion check skipped regardless of registry value.
+
+        Even if the registry reports exhaustion_signal="ABOVE" (which would
+        normally trigger a tape-exhaustion exit for a LONG in profit), stale
+        depth causes the check to be skipped.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+
+        ft = FreshnessTracker()
+        # aggTrade fresh, depth stale (never touched)
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+
+        registry = MagicMock()
+        # exhaustion_signal="ABOVE" would normally trigger tape_exhaustion for LONG in profit
+        registry.get.return_value = "ABOVE"
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+        pos = self._make_position("LONG")
+        # Price well above entry → in profit → exhaustion would fire if depth were fresh
+        pos.highest_price = 103_000.0
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=103_000.0,
+            context=ctx,
+            now_ms=1_700_000_000_016.0,
+        )
+
+        # Result must NOT be a tape_exhaustion exit — depth is stale
+        if result is not None:
+            assert result.reason != "tape_exhaustion", (
+                f"Stale depth must NOT produce tape_exhaustion exit. "
+                f"Got reason={result.reason}"
+            )
+
+    def test_fresh_depth_evaluates_trailing_normally(self) -> None:
+        """Fresh depth → _update_trailing() advances SL when conditions are met.
+
+        Both aggTrade and depth are fresh → trailing stop moves as expected.
+        Uses breakeven trailing: SL moves from 99_000 → 100_000 (entry_price).
+        TP1 disabled so it does not pre-empt the trailing check.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+
+        ft = FreshnessTracker()
+        # Both aggTrade and depth are fresh
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+        ft.touch("depth", 1_700_000_000_000.0)
+
+        registry = MagicMock()
+        registry.get.return_value = None
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+        pos = self._make_position("LONG", tp_disabled=True)
+        # entry=100_000, SL=99_000 → risk=1_000.
+        # current_rr = (105_000 - 100_000) / 1_000 = 5.0 ≥ 0.5 → trailing activates.
+        # breakeven: new_sl = max(entry, current_sl) = max(100_000, 99_000) = 100_000.
+        old_sl = pos.current_sl
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=105_000.0,
+            context=ctx,
+            now_ms=1_700_000_000_001.0,
+        )
+
+        # SL must have advanced (trailing active, fresh depth, breakeven → 100_000)
+        assert pos.current_sl > old_sl, (
+            f"Fresh depth must advance trailing SL. "
+            f"old_sl={old_sl}, new_sl={pos.current_sl}"
+        )
+        # Watermark must be updated
+        assert pos.highest_price == 105_000.0, (
+            "Fresh depth must update highest_price watermark"
+        )
+        # trailing must be activated
+        assert pos.trailing_activated is True, (
+            "Trailing must be activated when RR ≥ activation threshold"
+        )
+
+    def test_fresh_depth_evaluates_tape_exhaustion_normally(self) -> None:
+        """Fresh depth → tape exhaustion fires when registry reports exhaustion in profit.
+
+        TP1 disabled so it does not pre-empt the tape exhaustion check (priority 7).
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+
+        ft = FreshnessTracker()
+        ft.touch("aggTrade", 1_700_000_000_000.0)
+        ft.touch("depth", 1_700_000_000_000.0)
+
+        registry = MagicMock()
+        registry.get.return_value = "ABOVE"  # triggers tape exhaustion for LONG
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+        pos = self._make_position("LONG", tp_disabled=True)
+        pos.highest_price = 103_000.0
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=103_000.0,  # in profit for LONG
+            context=ctx,
+            now_ms=1_700_000_000_001.0,
+        )
+
+        # Must produce a tape_exhaustion exit — depth fresh, exhaustion active, in profit
+        assert result is not None, (
+            "Fresh depth + exhaustion=ABOVE + in profit must produce an exit signal"
+        )
+        assert result.reason == "tape_exhaustion", (
+            f"Expected 'tape_exhaustion', got '{result.reason}'"
+        )
+
+    def test_stale_agg_trade_blocks_price_dependent_exits(self) -> None:
+        """Stale aggTrade → only context_invalidation exits are possible.
+
+        When aggTrade is stale, price cannot be trusted. Only
+        context_invalidation (which reads ContextState, not price) can fire.
+        SL/TP/trailing/tape must all be skipped.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.freshness import FreshnessTracker
+        from backend_nautilus.signals.context_state import ContextState
+
+        ft = FreshnessTracker()
+        # aggTrade stale (age > 30s threshold)
+        ft.touch("aggTrade", 1_700_000_000_000.0 - 60_000)  # 60s ago → stale
+        ft.touch("depth", 1_700_000_000_000.0)
+
+        registry = MagicMock()
+        registry.get.return_value = "ABOVE"
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=ft)
+        pos = self._make_position("LONG")
+        pos.current_sl = 104_000.0  # SL above current price → would hit if price trusted
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=103_000.0,  # below SL → would trigger stop_loss normally
+            context=ctx,
+            now_ms=1_700_000_000_000.0,
+        )
+
+        # Must NOT be a stop_loss exit — aggTrade is stale
+        if result is not None:
+            assert result.reason != "stop_loss", (
+                f"Stale aggTrade must NOT produce stop_loss exit. Got {result.reason}"
+            )
+            assert result.reason != "trailing_stop", (
+                f"Stale aggTrade must NOT produce trailing_stop exit. Got {result.reason}"
+            )
+            assert result.reason != "tape_exhaustion", (
+                f"Stale aggTrade must NOT produce tape_exhaustion exit. Got {result.reason}"
+            )
+
+    def test_freshness_tracker_none_skips_all_freshness_checks(self) -> None:
+        """freshness_tracker=None (backtest) → all exits evaluate normally.
+
+        This is the backtest invariant: no freshness tracker means no
+        staleness checks — every exit mechanism evaluates as if data is live.
+        TP1 disabled so tape exhaustion (priority 7) is reached.
+        """
+        from unittest.mock import MagicMock
+
+        from backend_nautilus.signals.exit_manager import ExitManager
+        from backend_nautilus.signals.context_state import ContextState
+
+        registry = MagicMock()
+        registry.get.return_value = "ABOVE"
+        bridge = registry
+
+        em = ExitManager(registry=bridge, freshness_tracker=None)  # backtest path
+        pos = self._make_position("LONG", tp_disabled=True)
+        pos.highest_price = 103_000.0
+
+        ctx = ContextState()
+        ctx.market_mode = "TRENDING_BULLISH"
+
+        result = em.check_exit(
+            position=pos,
+            current_price=103_000.0,  # in profit
+            context=ctx,
+            now_ms=1_700_000_000_000.0,  # arbitrary — freshness skipped
+        )
+
+        # With freshness_tracker=None, tape_exhaustion must evaluate normally
+        assert result is not None, (
+            "Backtest path (ft=None): exhaustion=ABOVE + in profit must produce exit"
+        )
+        assert result.reason == "tape_exhaustion", (
+            f"Backtest path: expected 'tape_exhaustion', got '{result.reason}'"
+        )

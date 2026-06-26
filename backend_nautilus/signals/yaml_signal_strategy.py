@@ -287,8 +287,13 @@ class YAMLSignalStrategy(Strategy):
             # Nautilus handles entry fills (MarketOrder via submit_order) and the
             # native event ledger records order/position callbacks. Full exit and
             # PnL extraction are still future slices.
+            #
+            # PR3-2.1: Pass self._freshness_tracker (not None) so ExitManager can
+            # defer trailing/tape when depth is stale in live mode. In backtest,
+            # self._freshness_tracker is already None (set at line 227), preserving
+            # deterministic replay — freshness checks are skipped when tracker is None.
             self._sim = None
-            self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=None)
+            self._exit_manager = ExitManager(registry=self._bridge, freshness_tracker=self._freshness_tracker)
             self._exit_manager._backtest_mode = _bt_flag
 
         logger.info(
