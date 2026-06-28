@@ -1,8 +1,13 @@
 """Configuración global del backend RTB-Flow v1.0."""
 
+import logging
 import os
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Standard-library logger (avoids importing backend.utils.logger this early and
+# risking a circular import — config is loaded before most of the backend).
+_config_logger = logging.getLogger(__name__)
 
 from backend.runtime_limits import (
     DEPTH_FRESHNESS_MAX_AGE,
@@ -214,10 +219,22 @@ def _resolve_nautilus_venv_path() -> str:
     )
     for candidate in candidates:
         if os.path.isfile(candidate):
+            if configured:
+                # An explicit path was set but does not exist; we are overriding
+                # it with the auto-detected repo venv. Surface this — a user who
+                # intentionally pointed at a non-standard venv must know it was
+                # ignored (the two venvs have different installed packages).
+                _config_logger.warning(
+                    "NAUTILUS_VENV_PATH '%s' not found; using auto-detected repo venv '%s'",
+                    configured, candidate,
+                )
             return candidate
 
-    # Neither an existing explicit path nor an auto-detected venv: keep the
-    # configured value (may be empty) so the caller's validation reports it.
+    # Neither an existing explicit path nor an auto-detected venv resolved.
+    # Returns the configured value AS-IS — which may be empty OR a stale,
+    # non-existent path. It is intentionally returned truthy when non-empty so
+    # the caller's error message can show what was attempted. Callers MUST
+    # validate existence with os.path.isfile, never treat truthiness as "valid".
     return configured
 
 
