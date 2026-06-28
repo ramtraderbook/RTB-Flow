@@ -44,7 +44,10 @@ export default function Header() {
     const marketFresh = connected && marketAgeMs <= MARKET_DATA_STALE_TIMEOUT
 
     if (!connected) {
-      return { label: 'WS OFFLINE', color: '#ef4444', dot: '#ef4444', detail: 'Sin conexión al backend' }
+      // `connected` is the live-data WebSocket only. REST (generator, backtest,
+      // config, etc.) is independent and may be fully operational while this is
+      // down — so do NOT claim the whole backend is unreachable.
+      return { label: 'WS OFFLINE', color: '#ef4444', dot: '#ef4444', detail: 'Datos en vivo (WS) desconectados · REST operativo' }
     }
     if (!marketFresh && !heartbeatFresh) {
       return {
