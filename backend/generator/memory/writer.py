@@ -75,6 +75,12 @@ class MemoryEntry:
     backtest_mode: str | None = None
     """Modo de backtest: 'fast' | 'precise' | 'full'."""
 
+    result_class: str | None = None
+    """Origen de las métricas de validation: 'SCREENING' = Cribado Nautilus
+    (PnL/WR APROXIMADOS, exits al cierre de vela 5m — NO edge validado, requiere
+    Replay Nautilus fresco antes de paper/real); 'VALIDATED' = replay fiel.
+    None = entrada legacy anterior a este campo (tratar como no-validada)."""
+
 
 @dataclass
 class NearMissEntry:

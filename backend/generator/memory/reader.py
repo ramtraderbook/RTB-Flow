@@ -112,21 +112,43 @@ class MemoryReader:
         if not entries:
             return ""
 
+        def _rc(entry: dict) -> str:
+            return (
+                entry.get("result_class")
+                or (entry.get("validation") or {}).get("result_class")
+                or "UNKNOWN"
+            )
+
+        # SCREENING (and untagged legacy) entries carry APPROXIMATE Cribado PnL/WR,
+        # not validated edge. Never present them to the LLM as "edge validado".
+        any_screening = any(_rc(e) != "VALIDATED" for e in entries)
+
         lines = [
-            "## Estrategias con edge validado en runs anteriores",
+            "## Estrategias que pasaron evaluación en runs anteriores",
             "",
-            "Estas estrategias YA pasaron fitness gates en backtests previos. ",
-            "Considéralas como referencia. Podés replicar EXACTAMENTE una de ellas, ",
-            "o explorar variantes (mismo trigger con distinta geometría, mismo patrón con otro indicador de la misma familia).",
+            "Estas estrategias pasaron los fitness gates en backtests previos. ",
+            "Considéralas como referencia: podés replicar una o explorar variantes ",
+            "(mismo trigger con distinta geometría, mismo patrón con otro indicador de la familia).",
             "",
-            "**NO copies pasivamente**: el período de evaluación de este run puede ser distinto. ",
-            "Pero estos triggers/patrones tienen edge medido — preferilos sobre triggers sin historia validada.",
+        ]
+        if any_screening:
+            lines += [
+                "**ATENCIÓN — métricas de SCREENING (Cribado):** las marcadas `[SCREENING]` ",
+                "tienen PnL/WR APROXIMADOS (exits al cierre de vela 5m, no tick-by-tick). ",
+                "NO son edge validado: son candidatas de screening que deben confirmarse con un ",
+                "Replay Nautilus fresco. Usalas como pista de qué triggers/patrones generaron ",
+                "señales, NO como prueba de rentabilidad.",
+                "",
+            ]
+        lines += [
+            "**NO copies pasivamente**: el período de evaluación de este run puede ser distinto.",
             "",
         ]
         for i, e in enumerate(entries, 1):
             val = e.get("validation") or {}
             geo = e.get("geometry") or {}
-            lines.append(f"### Winner #{i}: `{e.get('strategy_name', '?')}`")
+            rc = _rc(e)
+            lines.append(f"### #{i}: `{e.get('strategy_name', '?')}` [{rc}]")
             lines.append(f"- **Pattern:** {e.get('pattern', '?')}")
             lines.append(f"- **Direction:** {e.get('direction', '?')}")
             lines.append(f"- **Primary trigger:** `{e.get('primary_trigger', '?')}`")
@@ -138,9 +160,10 @@ class MemoryReader:
                 f"trailing={geo.get('trailing_enabled')} | "
                 f"ctx_inval={geo.get('context_invalidation')}"
             )
+            metrics_label = "Validation" if rc == "VALIDATED" else "Screening (Cribado · APROX, no validado)"
             lines.append(
-                f"- **Validation:** PF={val.get('pf'):.2f} | "
-                f"WR={val.get('win_rate'):.1f}% | "
+                f"- **{metrics_label}:** PF={float(val.get('pf') or 0.0):.2f} | "
+                f"WR={float(val.get('win_rate') or 0.0):.1f}% | "
                 f"trades={val.get('total_trades')} | "
                 f"period={val.get('period_from')} → {val.get('period_to')} | "
                 f"mode={val.get('backtest_mode')}"

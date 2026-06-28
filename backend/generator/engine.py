@@ -489,7 +489,9 @@ class GeneratorEngine:
         designer_config: DesignerConfig,
         storage: GeneratorStorage,
         output_dir: str = "results",
-        use_nautilus: bool = False,
+        # Nautilus Cribado is the canonical engine (mirrors the API/UI default);
+        # Legacy BacktestReplay only when a caller explicitly passes False.
+        use_nautilus: bool = True,
     ) -> LoopSummary:
         """Ejecuta un run LLM autónomo vía StrategyIterator.
 

@@ -218,7 +218,9 @@ class StrategyIterator:
         storage: GeneratorStorage,
         provider: LLMProvider | None = None,
         indicator_registry: "IndicatorRegistry | None" = None,
-        use_nautilus: bool = False,
+        # Nautilus Cribado is the canonical engine (mirrors API/UI default);
+        # Legacy BacktestReplay only when a caller explicitly passes False.
+        use_nautilus: bool = True,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
@@ -2485,11 +2487,19 @@ class StrategyIterator:
             return
 
         metrics = result.backtest_metrics or {}
+        # Source of the metrics: a Nautilus Cribado run produces SCREENING
+        # (approximate PnL/WR) — NOT validated edge. This must be recorded so the
+        # winners memory does not present screening metrics as ground truth.
+        result_class = (
+            metrics.get("result_class")
+            or ("SCREENING" if self._use_nautilus else "LEGACY")
+        )
         entry_id = f"{result.strategy_name}_{self._run.run_id}_iter{result.iteration}"
         validation = {
             "period_from": self._run.date_from,
             "period_to": self._run.date_to,
             "backtest_mode": self._run.backtest_mode,
+            "result_class": result_class,
             "pf": float(metrics.get("profit_factor", 0.0)),
             "win_rate": float(metrics.get("win_rate", 0.0)),
             "total_trades": int(metrics.get("total_trades", 0)),
@@ -2517,6 +2527,8 @@ class StrategyIterator:
             full_yaml=result.yaml_content,
             tags=list(yaml_dict.get("tags") or []),
             archetype=_archetype,
+            backtest_mode=self._run.backtest_mode,
+            result_class=result_class,
         )
 
         writer = MemoryWriter()
