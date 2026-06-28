@@ -638,7 +638,12 @@ async def _run_llm_in_background(run_config, designer_config, run_id: str) -> No
     storage = _storage
 
     try:
-        summary = await engine.run_llm(run_config, designer_config, storage)
+        # NOTE: this in-process path is currently unused (the live route spawns a
+        # subprocess worker). It has no Nautilus venv/cache preflight, so it pins
+        # use_nautilus=False to keep its original Legacy intent and avoid a surprise
+        # Nautilus run (now the default) without preflight if ever revived. Wire the
+        # preflight before enabling Nautilus here.
+        summary = await engine.run_llm(run_config, designer_config, storage, use_nautilus=False)
 
         # Calcular stop_reason y status final (usados tanto en DB como en WS)
         stop_reason_val = summary.stop_reason.value if summary.stop_reason else None

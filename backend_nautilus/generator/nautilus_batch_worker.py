@@ -24,6 +24,8 @@ import sqlite3
 import sys
 import tempfile
 import time
+
+import yaml
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -101,6 +103,17 @@ def _save_results(
 
     for r in fitness_results:
         fitness_d = r.to_dict()
+        # Direction must reflect the strategy YAML. The synthetic skipped-strategy
+        # FitnessResult (and the screening eval path) leave r.direction empty;
+        # derive it from the YAML so SHORT strategies are NOT silently stored —
+        # and aggregated — as LONG in generator_strategies.
+        _direction = (getattr(r, "direction", "") or "").strip().upper()
+        if not _direction:
+            try:
+                _yd = yaml.safe_load(getattr(r, "yaml_content", "") or "") or {}
+                _direction = str(_yd.get("direction", "")).strip().upper()
+            except Exception:
+                _direction = ""
         conn.execute(
             """
             INSERT INTO generator_strategies (
@@ -115,7 +128,7 @@ def _save_results(
             (
                 run_id,
                 r.strategy_name,
-                getattr(r, "direction", ""),
+                _direction,
                 getattr(r, "yaml_content", ""),
                 r.fitness_score,
                 r.profit_factor,

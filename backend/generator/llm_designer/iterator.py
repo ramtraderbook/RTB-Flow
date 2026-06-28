@@ -2488,12 +2488,10 @@ class StrategyIterator:
 
         metrics = result.backtest_metrics or {}
         # Source of the metrics: a Nautilus Cribado run produces SCREENING
-        # (approximate PnL/WR) — NOT validated edge. This must be recorded so the
-        # winners memory does not present screening metrics as ground truth.
-        result_class = (
-            metrics.get("result_class")
-            or ("SCREENING" if self._use_nautilus else "LEGACY")
-        )
+        # (approximate PnL/WR) — NOT validated edge. Derived from the engine in
+        # use (result.backtest_metrics does not carry result_class). This must be
+        # recorded so the winners memory never presents screening as ground truth.
+        result_class = "SCREENING" if self._use_nautilus else "LEGACY"
         entry_id = f"{result.strategy_name}_{self._run.run_id}_iter{result.iteration}"
         validation = {
             "period_from": self._run.date_from,

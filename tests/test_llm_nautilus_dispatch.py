@@ -307,6 +307,25 @@ def test_adapter_maps_fields_including_sortino_zero():
     assert abs(fitness_ns.fitness_score - 0.72) < 1e-9
     assert fitness_ns.passes_filters is True
     assert fitness_ns.filter_failures == []
+    # Row had no 'direction' → adapter falls back to LONG (legacy behavior).
+    assert fitness_ns.direction == "LONG"
+
+
+def test_adapter_carries_direction_from_row():
+    """_fitness_row_to_iteration_result must propagate the row's direction so a
+    SHORT Cribado strategy is not silently adapted to LONG. The real source of
+    direction is the generator_strategies row written by the batch worker (which
+    now derives it from the YAML); here we assert the adapter honors it."""
+    iterator = _make_iterator()
+    row = {
+        "net_profit": 10.0, "total_trades": 5, "profit_factor": 1.2,
+        "win_rate": 60.0, "max_drawdown_pct": 3.0, "sharpe": 0.5,
+        "avg_duration_minutes": 12.0, "max_consecutive_losses": 1,
+        "fitness_score": 0.4, "passes_filters": 1, "filter_failures": "[]",
+        "direction": "SHORT",
+    }
+    _, fitness_ns = iterator._fitness_row_to_iteration_result(row)
+    assert fitness_ns.direction == "SHORT"
 
 
 # ── S4: feedback metrics shape matches _summarize_metrics_for_feedback ────────
