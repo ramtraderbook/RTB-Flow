@@ -751,7 +751,40 @@ const LLM_MODULE_OPTIONS = [
   { value: 'depth', label: 'Depth' },
 ]
 
-function LLMConfigSection() {
+// Reusable Nautilus engine toggle — shown in AUTO/MANUAL and LLM modes so the
+// selected backtest engine is always visible and switchable, not just in AUTO/MANUAL.
+function NautilusEngineToggle({ value, onChange }) {
+  return (
+    <div
+      data-testid="nautilus-toggle-row"
+      style={{
+        background: '#0f172a',
+        border: `1px solid ${value ? '#f59e0b' : '#374151'}`,
+        borderRadius: 6,
+        padding: '8px 10px',
+        marginBottom: 8,
+        transition: 'border-color 0.2s',
+      }}
+      title="Evaluate strategies using the Nautilus engine (screening mode). Requires a pre-built Nautilus indicator cache."
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div>
+          <div style={{ color: value ? '#fbbf24' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
+            NAUTILUS ENGINE: {value ? 'ON' : 'OFF'}
+          </div>
+          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
+            {value
+              ? 'Results tagged SCREENING — requires fresh replay to confirm edge'
+              : 'Legacy engine active — depth/liq_* indicators supported, no Nautilus cache needed'}
+          </div>
+        </div>
+        <Toggle value={value} onChange={onChange} />
+      </div>
+    </div>
+  )
+}
+
+function LLMConfigSection({ useNautilus, setUseNautilus }) {
   const llm = useGeneratorStore((s) => s.config.llm)
   const setLLMConfig = useGeneratorStore((s) => s.setLLMConfig)
   const llmProviders = useGeneratorStore((s) => s.llmProviders)
@@ -892,6 +925,8 @@ function LLMConfigSection() {
 
   return (
     <div>
+      {/* Engine selector — same toggle as AUTO/MANUAL so LLM runs can pick/see the engine */}
+      <NautilusEngineToggle value={useNautilus} onChange={setUseNautilus} />
       {/* Provider + Model */}
       <div style={S.section}>MODELO LLM</div>
       <div style={S.row}>
@@ -1538,7 +1573,7 @@ export default function ConfigPanel() {
     if (config.notification_sound_enabled) primeGeneratorDoneSound()
 
     if (activeTab === 'llm') {
-      await startLLMRun()
+      await startLLMRun(useNautilus)
     } else if (activeTab === 'manual') {
       // Si los overrides están habilitados, parchamos el YAML antes de enviarlo.
       // No mutamos el textarea — el YAML enviado al backend es el parchado, no el visual.
@@ -2042,7 +2077,7 @@ export default function ConfigPanel() {
       )}
 
       {/* ── Tab: LLM ──────────────────────────────────────────────── */}
-      {activeTab === 'llm' && <LLMConfigSection />}
+      {activeTab === 'llm' && <LLMConfigSection useNautilus={useNautilus} setUseNautilus={setUseNautilus} />}
 
       {/* ── Sección común: Backtest Config (solo auto/manual) ────────── */}
       {activeTab !== 'llm' && (<div>
@@ -2053,32 +2088,7 @@ export default function ConfigPanel() {
       />
 
       {/* Nautilus engine toggle */}
-      <div
-        data-testid="nautilus-toggle-row"
-        style={{
-          background: '#0f172a',
-          border: `1px solid ${useNautilus ? '#f59e0b' : '#374151'}`,
-          borderRadius: 6,
-          padding: '8px 10px',
-          marginBottom: 8,
-          transition: 'border-color 0.2s',
-        }}
-        title="Evaluate strategies using the Nautilus engine (screening mode). Requires a pre-built Nautilus indicator cache."
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <div>
-            <div style={{ color: useNautilus ? '#fbbf24' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
-              NAUTILUS ENGINE: {useNautilus ? 'ON' : 'OFF'}
-            </div>
-            <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
-              {useNautilus
-                ? 'Results tagged SCREENING — requires fresh replay to confirm edge'
-                : 'Legacy engine active — depth/liq_* indicators supported, no Nautilus cache needed'}
-            </div>
-          </div>
-          <Toggle value={useNautilus} onChange={setUseNautilus} />
-        </div>
-      </div>
+      <NautilusEngineToggle value={useNautilus} onChange={setUseNautilus} />
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>

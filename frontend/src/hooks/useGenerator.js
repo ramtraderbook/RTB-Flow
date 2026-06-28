@@ -610,7 +610,7 @@ export const useGeneratorStore = create((set, get) => ({
     }
   },
 
-  startLLMRun: async () => {
+  startLLMRun: async (useNautilus = true) => {
     const { config } = get()
     const llm = config.llm
 
@@ -674,6 +674,9 @@ export const useGeneratorStore = create((set, get) => ({
           patience: llm.no_improvement_patience,
           dry_run: llm.dry_run,
         },
+        // Engine selection: mirrors AUTO/MANUAL. When ON, the LLM loop screens
+        // each iteration through the Nautilus Cribado worker (use_nautilus=true).
+        use_nautilus: useNautilus,
       }
       const res = await fetch(`${API}/llm/runs`, {
         method: 'POST',
