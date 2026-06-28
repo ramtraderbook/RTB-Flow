@@ -47,7 +47,7 @@ export default function Header() {
       // `connected` is the live-data WebSocket only. REST (generator, backtest,
       // config, etc.) is independent and may be fully operational while this is
       // down — so do NOT claim the whole backend is unreachable.
-      return { label: 'WS OFFLINE', color: '#ef4444', dot: '#ef4444', detail: 'Datos en vivo (WS) desconectados · REST operativo' }
+      return { label: 'WS OFFLINE', color: '#ef4444', dot: '#ef4444', detail: 'Datos en vivo (WS) desconectados · REST independiente' }
     }
     if (!marketFresh && !heartbeatFresh) {
       return {
