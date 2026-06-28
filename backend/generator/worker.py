@@ -159,12 +159,19 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
 
         # 4. Reconstruir DesignerConfig desde config_json
         from backend.generator.llm_designer.models import DesignerConfig
+        # Defaults set before the try so a corrupt config_json never leaves
+        # use_nautilus undefined (would NameError at the run_llm call below).
+        # Nautilus is the default engine (mirrors the API/UI default).
+        use_nautilus = True
+        designer_payload = {}
         try:
             config_payload = json.loads(row.get("config_json") or "{}")
-            use_nautilus = bool(config_payload.get("use_nautilus", False))
+            use_nautilus = bool(config_payload.get("use_nautilus", True))
             designer_payload = config_payload.get("designer", {})
         except Exception:
-            designer_payload = {}
+            logger.warning(
+                "config_json ilegible para run %s — usando defaults (use_nautilus=True)", run_id
+            )
 
         designer_config = DesignerConfig(
             provider=designer_payload.get("provider", "anthropic"),

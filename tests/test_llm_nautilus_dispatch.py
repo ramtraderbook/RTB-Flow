@@ -372,6 +372,7 @@ def test_persist_iteration_nautilus_namespace_does_not_swallow():
         fitness_score=0.2012,
         passes_filters=False,
         filter_failures=["pf<1"],
+        direction="SHORT",
     )
     metrics = {
         "total_trades": 42,
@@ -418,6 +419,13 @@ def test_persist_iteration_nautilus_namespace_does_not_swallow():
     assert fp["net_profit"] == -13.5          # mapped from metrics['total_pnl']
     assert fp["sharpe"] == -0.4               # mapped from metrics['sharpe_ratio']
     assert abs(fp["avg_duration_minutes"] - 30.0) < 1e-9  # 1800s / 60
+    assert fp["max_drawdown_pct"] == 7.2
+    assert fp["max_consecutive_losses"] == 5
+    assert fp["passes_filters"] is False
+    # direction must propagate from the namespace, NOT default to LONG.
+    assert fp["direction"] == "SHORT"
+    # SCREENING classification must reach save_llm_iteration so the production gate fires.
+    assert kwargs["backtest_result"]["metrics"]["result_class"] == "SCREENING"
     # Terminal outcome propagates so the row leaves 'backtesting'.
     assert kwargs["backtest_result"]["outcome"] == "fail_fitness"
 

@@ -63,7 +63,9 @@ async def main():
     )
     
     engine = GeneratorEngine(indicator_registry=registry)
-    summary = await engine.run_llm(run_config, designer_config, storage)
+    # Nautilus Cribado is the canonical engine; the verification script must
+    # exercise it, not the Legacy BacktestReplay default.
+    summary = await engine.run_llm(run_config, designer_config, storage, use_nautilus=True)
     print(f"Summary: {summary}")
     await db.close()
 

@@ -1061,6 +1061,11 @@ class StrategyIterator:
             fitness_score=float(row.get("fitness_score") or 0.0),
             passes_filters=bool(row.get("passes_filters")),
             filter_failures=filter_failures,
+            # Carry the strategy direction from the Cribado micro-run row so the
+            # terminal persist does not fall back to save_llm_iteration's "LONG"
+            # default — that silently mislabels SHORT strategies and corrupts the
+            # by_direction aggregation.
+            direction=str(row.get("direction") or "LONG"),
         )
 
         return metrics, fitness_ns
@@ -2647,6 +2652,7 @@ class StrategyIterator:
                         "fitness_score": getattr(fitness_result, "fitness_score", result.fitness_score),
                         "passes_filters": getattr(fitness_result, "passes_filters", result.passed),
                         "filter_failures": getattr(fitness_result, "filter_failures", result.filter_failures),
+                        "direction": getattr(fitness_result, "direction", ""),
                         "profit_factor": _m.get("profit_factor"),
                         "win_rate": _m.get("win_rate"),
                         "max_drawdown_pct": _m.get("max_drawdown_pct"),

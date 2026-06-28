@@ -1773,6 +1773,10 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     # venv isolation from backend_nautilus is mandatory.
     if body.use_nautilus:
         _get_nautilus_venv_python()
+        # Same cache-coverage preflight as AUTO/MANUAL: fail loud (HTTP 400 with
+        # missing_dates + build_command) BEFORE spawning the worker, instead of
+        # letting every iteration die with NAUTILUS_CACHE_MISSING deep in the loop.
+        _ensure_nautilus_cache_coverage_or_400(run_config.date_from, run_config.date_to)
 
     # Validar antes de persistir
     errors = run_config.validate()

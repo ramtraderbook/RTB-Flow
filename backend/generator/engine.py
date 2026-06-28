@@ -541,6 +541,9 @@ class GeneratorEngine:
             use_nautilus=use_nautilus,
         )
         self._current_iterator = iterator
+        # Running cumulative passed counter for per-iteration WS progress, so the
+        # UI shows accumulated passed/failed (not 0/1 for the current iteration).
+        self._llm_passed_running = 0
 
         # 5. Registrar puente progreso iterator → engine
         #    Si el StrategyIterator expone register_iteration_callback, usarlo.
@@ -852,13 +855,19 @@ class GeneratorEngine:
         else:
             status = "backtesting"   # failed también cuenta como iteración procesada
 
+        # Accumulate passed across iterations so the WS progress carries running
+        # totals (matches the final emit's passed=summary.passed_count semantics).
+        if iter_result.passed:
+            self._llm_passed_running = getattr(self, "_llm_passed_running", 0) + 1
+        passed_running = getattr(self, "_llm_passed_running", 0)
+
         await self._notify_progress(GeneratorProgress(
             run_id=run_id,
             status=status,
             total_strategies=run_config.max_iterations,
             tested=tested,
-            passed=1 if iter_result.passed else 0,   # solo esta iteración — acumulado lo lleva el caller
-            failed=0 if iter_result.passed else 1,
+            passed=passed_running,
+            failed=max(tested - passed_running, 0),
             current_strategy=iter_result.strategy_name or f"iter_{iter_result.iteration}",
             elapsed_seconds=elapsed,
             estimated_remaining_seconds=remaining,
