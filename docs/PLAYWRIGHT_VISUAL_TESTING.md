@@ -4,6 +4,11 @@ Smoke test visual end-to-end del frontend (páginas `/`, `/nautilus`, `/nautilus
 
 ## Setup
 
+> **Trust gate**: The `--app-dir <ROOT_DIR>` flag is REQUIRED for the supervisor
+> trust model (`scripts/supervisor.py`). Without it, the backend cannot be
+> identified as project-owned and the supervisor will refuse to manage it.
+> See `docs/SUPERVISOR_DATA_SAFETY_CONTRACT.md` for the full trust gate invariant.
+
 ### Opción A — Playwright Python (uso directo desde scripts)
 Ya instalado en `.venv-nautilus`:
 ```bash
@@ -27,8 +32,8 @@ Referencia: <https://github.com/microsoft/playwright-mcp>
 
 Requiere los 3 procesos arriba:
 ```bash
-# Terminal 1
-python -m uvicorn backend.main:app --port 8000 --log-level warning
+# Terminal 1 — REQUIRES absolute --app-dir <ROOT_DIR> marker for supervisor trust gate
+python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --port 8000 --log-level warning
 
 # Terminal 2
 .venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py \
@@ -40,6 +45,8 @@ cd frontend && npm run dev
 # Cuando todo esté listo, en otra terminal:
 .venv-nautilus/Scripts/python.exe backend_nautilus/tests/_playwright_visual_smoke.py
 ```
+
+Replace `<ROOT_DIR_ABSOLUTE>` with the absolute local path to this repo. In PowerShell you can use `$(Get-Location).Path` if you are already at the repo root.
 
 Output esperado:
 - 20/20 checks PASS

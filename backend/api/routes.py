@@ -24,6 +24,22 @@ router = APIRouter(prefix="/api")
 _app_state: Any = None
 
 
+def _depth_hf_status_is_unsafe_stopped(status: dict[str, Any] | None) -> bool:
+    """True when the recorder is stopped but still unsafe to treat as inactive."""
+    if not status or status.get("running", True):
+        return False
+    pending_buffer_count = status.get("pending_buffer_count", 0) or 0
+    return any(
+        (
+            bool(status.get("stop_failed")),
+            status.get("status") == "stop_failed",
+            bool(status.get("writer_lock")),
+            bool(status.get("dirty_buffer")),
+            pending_buffer_count > 0,
+        )
+    )
+
+
 def set_app_state(state: Any) -> None:
     """Inyecta la referencia al estado global.
 
@@ -1367,9 +1383,23 @@ async def stop_depth_hf_recorder() -> dict:
     if not _app_state or not _app_state.depth_hf_recorder:
         raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
     hf = _app_state.depth_hf_recorder
-    if not hf._running:
+    status = hf.get_status()
+    unsafe_stopped = _depth_hf_status_is_unsafe_stopped(status)
+    if not hf._running and not unsafe_stopped:
         raise HTTPException(status_code=409, detail="El recorder no está activo")
-    return await hf.stop()
+    if not hf._running and unsafe_stopped and not status.get("stop_failed") and status.get("status") != "stop_failed":
+        raise HTTPException(
+            status_code=500,
+            detail={
+                **status,
+                "status": "stop_unsafe",
+                "reason": "inactive_but_unsafe",
+            },
+        )
+    result = await hf.stop()
+    if result.get("status") != "stopped":
+        raise HTTPException(status_code=500, detail=result)
+    return result
 
 
 @router.get("/recorder/depth-hf/status")

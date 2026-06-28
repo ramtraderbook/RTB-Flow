@@ -375,7 +375,10 @@ python scripts/supervisor.py log --lines 100
 python scripts/supervisor.py stop               # flush recorder + kill todo
 
 # Backend manual
-python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --host 0.0.0.0 --port 8000 --reload
+
+# `<ROOT_DIR_ABSOLUTE>` debe ser la ruta absoluta local del repo; el trust gate
+# del supervisor no acepta `--app-dir .`.
 
 # Frontend manual
 cd frontend && npm install && npm run dev

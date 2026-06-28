@@ -209,8 +209,10 @@ python scripts/supervisor.py stop
 ### Backend manual
 
 ```bash
-python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --host 0.0.0.0 --port 8000 --reload
 ```
+
+`<ROOT_DIR_ABSOLUTE>` MUST be the absolute local path to this repo. The supervisor trust gate does not accept `--app-dir .`.
 
 ### Frontend manual
 

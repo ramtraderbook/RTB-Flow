@@ -9,6 +9,7 @@ import zipfile
 
 import httpx
 import pandas as pd
+import pyarrow.parquet as pq
 
 BASE_URL = "https://fapi.binance.com"
 DATA_VISION_URL = "https://data.binance.vision"
@@ -55,17 +56,17 @@ class DataDownloader:
                     "[Día %d/%d] %s — klines_1m", idx, total_days, date_str
                 )
 
-                if os.path.exists(out_path):
-                    self.logger.info("  Existe, saltando.")
+                klines_expected_cols = ["open_time", "close_time", "open", "high", "low", "close", "volume"]
+                if self._validate_parquet(out_path, klines_expected_cols):
+                    self.logger.info("  Existe (válido), saltando.")
                     days_skipped += 1
                     continue
+                elif os.path.exists(out_path):
+                    self.logger.warning(
+                        "  Archivo existe pero corrupto/inválido — redescarando %s", date_str
+                    )
 
-                start_ts = int(
-                    datetime.datetime.combine(date, datetime.time.min).timestamp() * 1000
-                )
-                end_ts = int(
-                    datetime.datetime.combine(date, datetime.time.max).timestamp() * 1000
-                )
+                start_ts, end_ts = DataDownloader._utc_day_bounds(date)
 
                 rows: list[list] = []
                 try:
@@ -117,7 +118,7 @@ class DataDownloader:
                 for col in ("open_time", "close_time", "trades"):
                     df[col] = df[col].astype("int64")
 
-                df.to_parquet(out_path, index=False)
+                self._write_parquet_atomic(df, out_path)
                 days_downloaded += 1
                 total_rows += len(df)
                 self.logger.info("  Guardado: %d filas → %s", len(df), out_path)
@@ -162,10 +163,15 @@ class DataDownloader:
                     "[Dia %d/%d] %s — aggTrades (data.binance.vision)", idx, total_days, date_str
                 )
 
-                if os.path.exists(out_path):
-                    self.logger.info("  Existe, saltando.")
+                agg_expected_cols = ["timestamp", "price", "quantity", "is_buyer_maker"]
+                if self._validate_parquet(out_path, agg_expected_cols):
+                    self.logger.info("  Existe (válido), saltando.")
                     days_skipped += 1
                     continue
+                elif os.path.exists(out_path):
+                    self.logger.warning(
+                        "  Archivo existe pero corrupto/inválido — redescarando %s", date_str
+                    )
 
                 zip_name = f"{self.symbol}-aggTrades-{date_str}.zip"
                 url = (
@@ -220,7 +226,7 @@ class DataDownloader:
                 df.sort_values("timestamp", inplace=True)
                 df.reset_index(drop=True, inplace=True)
 
-                df.to_parquet(out_path, index=False)
+                self._write_parquet_atomic(df, out_path)
                 days_downloaded += 1
                 total_trades += len(df)
                 self.logger.info("  Guardado: %d trades -> %s", len(df), out_path)
@@ -259,17 +265,17 @@ class DataDownloader:
                     "[Día %d/%d] %s — oi_history", idx, total_days, date_str
                 )
 
-                if os.path.exists(out_path):
-                    self.logger.info("  Existe, saltando.")
+                oi_expected_cols = ["timestamp", "sum_open_interest"]
+                if self._validate_parquet(out_path, oi_expected_cols):
+                    self.logger.info("  Existe (válido), saltando.")
                     days_skipped += 1
                     continue
+                elif os.path.exists(out_path):
+                    self.logger.warning(
+                        "  Archivo existe pero corrupto/inválido — redescarando %s", date_str
+                    )
 
-                start_ts = int(
-                    datetime.datetime.combine(date, datetime.time.min).timestamp() * 1000
-                )
-                end_ts = int(
-                    datetime.datetime.combine(date, datetime.time.max).timestamp() * 1000
-                )
+                start_ts, end_ts = DataDownloader._utc_day_bounds(date)
 
                 all_records: list[dict] = []
                 try:
@@ -317,7 +323,7 @@ class DataDownloader:
                 df.sort_values("timestamp", inplace=True)
                 df.reset_index(drop=True, inplace=True)
 
-                df.to_parquet(out_path, index=False)
+                self._write_parquet_atomic(df, out_path)
                 days_downloaded += 1
                 total_rows += len(df)
                 self.logger.info("  Guardado: %d filas → %s", len(df), out_path)
@@ -366,6 +372,80 @@ class DataDownloader:
             "estimated_size_mb": round(total_days * size_per_day_mb, 2),
             "estimated_time_seconds": round(total_days * time_per_day_s, 1),
         }
+
+    # ------------------------------------------------------------------
+    # UTC day-window helper
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _utc_day_bounds(date: datetime.date) -> tuple[int, int]:
+        """Return UTC midnight start and end timestamps in milliseconds for a given date.
+
+        The boundaries are timezone-aware and always use UTC regardless of the
+        host machine's local timezone. This prevents data corruption when the
+        downloader runs on a machine set to a non-UTC timezone.
+
+        Args:
+            date: A date object (e.g., datetime.date(2026, 3, 15)).
+
+        Returns:
+            (start_ms, end_ms) where start_ms is 00:00:00.000 UTC and
+            end_ms is 23:59:59.999 UTC, both as int64 milliseconds.
+        """
+        start_dt = datetime.datetime.combine(
+            date, datetime.time.min, tzinfo=datetime.timezone.utc
+        )
+        end_dt = datetime.datetime.combine(
+            date, datetime.time.max, tzinfo=datetime.timezone.utc
+        )
+        start_ms = int(start_dt.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
+        return start_ms, end_ms
+
+    # ------------------------------------------------------------------
+    # Parquet validation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_parquet(path: str, expected_columns: list[str]) -> bool:
+        """Validate that an existing Parquet file is readable and has expected schema.
+
+        Returns True if the file is valid and can be safely reused.
+        Returns False if the file is missing, corrupt, empty, or missing columns.
+        """
+        if not os.path.exists(path):
+            return False
+        try:
+            parquet_file = pq.ParquetFile(path)
+        except Exception:
+            return False
+        metadata = parquet_file.metadata
+        if metadata is None or metadata.num_rows <= 0:
+            return False
+        schema_names = parquet_file.schema.names
+        for col in expected_columns:
+            if col not in schema_names:
+                return False
+        return True
+
+    @staticmethod
+    def _write_parquet_atomic(df: pd.DataFrame, final_path: str) -> None:
+        """Write DataFrame to a temp file and atomically replace the target path."""
+        import tempfile
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            suffix=".parquet", dir=os.path.dirname(final_path)
+        )
+        os.close(tmp_fd)
+        try:
+            df.to_parquet(tmp_path, index=False)
+            os.replace(tmp_path, final_path)
+        except Exception:
+            # Clean up temp file on failure
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # ------------------------------------------------------------------
     # Helper

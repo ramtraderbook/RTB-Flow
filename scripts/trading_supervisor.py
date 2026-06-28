@@ -49,7 +49,8 @@ Supervision behaviour
 ---------------------
 - Hard crash: ``child.poll() is not None`` AND stop-file absent → restart.
 - Hang: child alive but per-session ``snapshot.json`` ``heartbeat_ts``
-  older than ``HEARTBEAT_STALE_S`` (45 s, WS-independent) → kill + restart.
+  older than ``HEARTBEAT_STALE_S`` (imported from
+  ``backend_nautilus.heartbeat_contract``, WS-independent) → kill + restart.
   A startup grace period (``STARTUP_GRACE_S``) avoids killing a node that
   has not yet written its first snapshot.
 - Stop-file: ``logs/sessions/<id>/stop.request`` present → mark STOPPED,
@@ -74,6 +75,8 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, List, Optional
+
+from backend_nautilus.heartbeat_contract import HEARTBEAT_STALE_S
 
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -130,7 +133,7 @@ else:
     )
 
 # ── Supervision constants ─────────────────────────────────────────────────────
-HEARTBEAT_STALE_S: float = 45.0    # seconds before heartbeat is considered stale
+# HEARTBEAT_STALE_S imported from backend_nautilus.heartbeat_contract (shared constant)
 STARTUP_GRACE_S: float = 30.0      # grace period after spawn for first snapshot write
 STABLE_RESET_S: float = 120.0      # stable-heartbeat window to reset backoff + ceiling
 MAX_RESTARTS: int = 5               # max crashes in ceiling window before HALT

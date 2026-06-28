@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -26,6 +27,7 @@ ALL_COLS = (
     + _BID_PRICE_COLS + _BID_QTY_COLS
     + _ASK_PRICE_COLS + _ASK_QTY_COLS
 )
+WRITER_MARKER_CORRUPT_GRACE_S = 5.0
 
 
 class DepthHFRecorder:
@@ -74,6 +76,8 @@ class DepthHFRecorder:
         # Sin esto, los dos tasks pueden correr en paralelo sobre el mismo
         # Parquet diario (read-modify-write) y pisarse mutuamente.
         self._flush_lock: asyncio.Lock = asyncio.Lock()
+        self._inflight_executor_futures: set[asyncio.Future] = set()
+        self._stop_failure: dict | None = None
 
     # ── Setup ─────────────────────────────────────────────────────────────
 
@@ -86,6 +90,40 @@ class DepthHFRecorder:
     def set_price(self, price: float) -> None:
         """Actualiza el mark_price actual (llamar desde _on_mark_price)."""
         self._mark_price = price
+
+    def _normalize_writer_marker_metadata(self, metadata: object) -> tuple[dict | None, int | None]:
+        """Validate writer-marker metadata shape and coerce PID safely."""
+        if not isinstance(metadata, dict):
+            return None, None
+        raw_pid = metadata.get("pid")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            return metadata, None
+        if pid <= 0:
+            return metadata, None
+        return metadata, pid
+
+    def _create_writer_marker(self, marker_path: str, json_module) -> None:
+        """Create the atomic single-writer marker for the current process."""
+        fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json_module.dump({
+                "pid": os.getpid(),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            }, f)
+
+    def _replace_stale_writer_marker(self, marker_path: str, json_module) -> bool:
+        """Remove a stale/malformed marker and try to acquire a fresh one."""
+        try:
+            os.remove(marker_path)
+        except OSError:
+            pass
+        try:
+            self._create_writer_marker(marker_path, json_module)
+            return True
+        except FileExistsError:
+            return False
 
     # ── Callbacks del stream ───────────────────────────────────────────────
 
@@ -165,7 +203,7 @@ class DepthHFRecorder:
 
     # ── Flush a disco ──────────────────────────────────────────────────────
 
-    async def _flush_async(self) -> None:
+    async def _flush_async(self, *, raise_on_error: bool = False) -> None:
         """Mueve el buffer actual a disco serializando los dos paths de flush.
 
         Patrón write-then-clear:
@@ -183,9 +221,8 @@ class DepthHFRecorder:
                 return
             buf = self._buffer.copy()
             written = len(buf)
-            loop = asyncio.get_event_loop()
             try:
-                await loop.run_in_executor(None, self._write_parquet, buf)
+                await self._run_write_parquet_in_executor(buf)
             except Exception as exc:
                 # NO limpiar el buffer: las filas siguen pendientes para el
                 # próximo intento de flush. Sin esto perdíamos datos en silencio.
@@ -193,26 +230,54 @@ class DepthHFRecorder:
                     "DepthHFRecorder error en flush (%d snapshots quedan en buffer): %s",
                     len(self._buffer), exc,
                 )
+                if raise_on_error:
+                    raise
                 return
             # Éxito: descartar SOLO las filas que efectivamente se escribieron,
             # preservando las que llegaron al buffer durante el await.
             del self._buffer[:written]
 
+    async def _run_write_parquet_in_executor(self, rows: list[dict]) -> None:
+        """Await executor writes without releasing flush protection on cancellation."""
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, self._write_parquet, rows)
+        self._inflight_executor_futures.add(future)
+        try:
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                await asyncio.shield(future)
+                return
+        finally:
+            self._inflight_executor_futures.discard(future)
+
     def _write_parquet(self, rows: list[dict]) -> None:
-        """Escribe/append filas a los archivos Parquet diarios."""
+        """Escribe/append filas a los archivos Parquet diarios.
+
+        Nunca sobreescribe un Parquet existente si falla la lectura.
+        Si el existente está corrupto, escribe los nuevos datos en un archivo
+        sidecar de recuperación para no perder el historial anterior.
+
+        Todas las escrituras usan temp file + atomic replace.
+        """
+        import tempfile
+
         # Agrupar por fecha UTC
         by_date: dict[str, list[dict]] = defaultdict(list)
         for row in rows:
-            date_str = datetime.fromtimestamp(row["timestamp"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+            date_str = datetime.fromtimestamp(
+                row["timestamp"] / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
             by_date[date_str].append(row)
+
+        dtype_map = {
+            "timestamp": "int64",
+            "mark_price": "float64",
+            **{c: "float64" for c in _BID_PRICE_COLS + _BID_QTY_COLS + _ASK_PRICE_COLS + _ASK_QTY_COLS},
+        }
 
         for date_str, date_rows in by_date.items():
             path = os.path.join(self._depth_dir, f"{date_str}.parquet")
-            dtype_map = {
-                "timestamp": "int64",
-                "mark_price": "float64",
-                **{c: "float64" for c in _BID_PRICE_COLS + _BID_QTY_COLS + _ASK_PRICE_COLS + _ASK_QTY_COLS},
-            }
             new_df = pd.DataFrame(date_rows, columns=ALL_COLS).astype(dtype_map)
 
             if os.path.exists(path):
@@ -223,20 +288,166 @@ class DepthHFRecorder:
                     combined.sort_values("timestamp", inplace=True)
                     combined.reset_index(drop=True, inplace=True)
                 except Exception as exc:
-                    logger.warning("Error leyendo Parquet existente %s: %s — sobreescribiendo", path, exc)
-                    combined = new_df
+                    # NEVER overwrite: preserve existing data, write new batch
+                    # to a sidecar recovery file. The existing file may still
+                    # be recoverable manually.
+                    # Use time_ns() to avoid second-resolution collisions when
+                    # two flushes hit the same corrupt date within the same second.
+                    recovery_ns = time.time_ns()
+                    sidecar = os.path.join(
+                        self._depth_dir,
+                        f"{date_str}.recovery_{recovery_ns}.parquet",
+                    )
+                    # If the sidecar path already exists (extremely rare nanos
+                    # collision), append a sequence suffix to avoid overwrite.
+                    if os.path.exists(sidecar):
+                        for seq in range(1, 1000):
+                            alt = os.path.join(
+                                self._depth_dir,
+                                f"{date_str}.recovery_{recovery_ns}_{seq}.parquet",
+                            )
+                            if not os.path.exists(alt):
+                                sidecar = alt
+                                break
+                    logger.error(
+                        "Error leyendo Parquet existente %s: %s — "
+                        "NO se sobreescribe. Nuevos datos en sidecar: %s",
+                        path, exc, sidecar,
+                    )
+                    # Write sidecar with temp file + atomic replace
+                    fd, tmp = tempfile.mkstemp(
+                        suffix=".parquet", dir=self._depth_dir
+                    )
+                    os.close(fd)
+                    try:
+                        new_df.to_parquet(tmp, compression="snappy", index=False)
+                        os.replace(tmp, sidecar)
+                    except Exception:
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                        raise
+                    logger.debug(
+                        "DepthHFRecorder: %d snapshots en sidecar %s (día %s, original corrupto)",
+                        len(new_df), os.path.basename(sidecar), date_str,
+                    )
+                    continue
             else:
                 combined = new_df
 
-            combined.to_parquet(path, compression="snappy", index=False)
-            logger.debug("DepthHFRecorder: %d snapshots en %s", len(combined), date_str)
+            # Atomic write via temp file
+            fd, tmp = tempfile.mkstemp(suffix=".parquet", dir=self._depth_dir)
+            os.close(fd)
+            try:
+                combined.to_parquet(tmp, compression="snappy", index=False)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            logger.debug(
+                "DepthHFRecorder: %d snapshots en %s", len(combined), date_str
+            )
 
     # ── Control (start / stop / shutdown) ─────────────────────────────────
 
     async def start(self) -> bool:
-        """Inicia grabación. Retorna False si ya estaba activo."""
+        """Inicia grabación. Retorna False si ya estaba activo o marker ocupado.
+
+        Acquires an atomic single-writer marker via os.O_CREAT|O_EXCL in
+        depth_snapshots/.writer_lock.  If the marker already exists and the
+        holder PID is alive, the start is rejected — only one DepthHFRecorder
+        may write to the output directory at a time.
+        """
+        import json as _json
+
         if self._running:
             return False
+
+        # Ensure the output directory exists before trying to create the marker
+        os.makedirs(self._depth_dir, exist_ok=True)
+
+        # ── Acquire writer marker ──────────────────────────────────────────
+        marker_path = self._writer_marker_path
+        try:
+            self._create_writer_marker(marker_path, _json)
+        except FileExistsError:
+            # Marker exists — check if holder is still alive
+            try:
+                with open(marker_path, encoding="utf-8") as mf:
+                    raw_existing = _json.loads(mf.read())
+                existing, holder_pid = self._normalize_writer_marker_metadata(raw_existing)
+                if holder_pid is not None:
+                    # Check if holder PID is alive (cross-platform via tasklist/ps)
+                    try:
+                        import subprocess as _sp
+                        result = _sp.run(
+                            ["tasklist", "/FI", f"PID eq {holder_pid}", "/NH"],
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        pid_alive = str(holder_pid) in result.stdout
+                    except Exception:
+                        pid_alive = False
+
+                    if pid_alive:
+                        logger.error(
+                            "DepthHFRecorder: writer marker ocupado por PID %d (vivo desde %s). "
+                            "Otra instancia del recorder ya está grabando. start() rechazado.",
+                            holder_pid, (existing or {}).get("started_at", "desconocido"),
+                        )
+                        return False
+                    else:
+                        logger.warning(
+                            "DepthHFRecorder: writer marker stale (PID %d muerto) — "
+                            "removiendo y adquiriendo nuevo",
+                            holder_pid,
+                        )
+                        if not self._replace_stale_writer_marker(marker_path, _json):
+                            logger.error(
+                                "DepthHFRecorder: writer marker re-adquirido por otro proceso "
+                                "tras limpiar marker stale. start() rechazado."
+                            )
+                            return False
+                else:
+                    if self._marker_is_fresh(marker_path):
+                        logger.warning(
+                            "DepthHFRecorder: writer marker parcial/corrupto pero fresco — "
+                            "preservando y rechazando start() para no interferir con un writer activo"
+                        )
+                        return False
+                    logger.warning("DepthHFRecorder: writer marker corrupto (sin PID) — removiendo")
+                    if not self._replace_stale_writer_marker(marker_path, _json):
+                        logger.error(
+                            "DepthHFRecorder: writer marker re-adquirido por otro proceso "
+                            "tras limpiar marker corrupto. start() rechazado."
+                        )
+                        return False
+            except (OSError, ValueError, KeyError):
+                if self._marker_is_fresh(marker_path):
+                    logger.warning(
+                        "DepthHFRecorder: writer marker parcial/corrupto pero fresco — "
+                        "preservando y rechazando start() para no interferir con un writer activo"
+                    )
+                    return False
+                logger.warning("DepthHFRecorder: writer marker corrupto — removiendo")
+                if not self._replace_stale_writer_marker(marker_path, _json):
+                    logger.error(
+                        "DepthHFRecorder: writer marker re-adquirido por otro proceso "
+                        "tras limpiar marker corrupto. start() rechazado."
+                    )
+                    return False
+
+        logger.info(
+            "DepthHFRecorder: writer marker adquirido (PID %d)",
+            os.getpid(),
+        )
+
+        # ── Log recovery sidecars (never auto-merge) ───────────────────────
+        self._log_recovery_sidecars()
+
         self._running = True
         self._recording_since = datetime.now(timezone.utc)
         self._session_snapshots = 0
@@ -247,28 +458,48 @@ class DepthHFRecorder:
         return True
 
     async def stop(self) -> dict:
-        """Detiene grabación, flush del buffer. Retorna resumen de sesión."""
-        if not self._running:
+        """Detiene grabación, flush del buffer, libera writer marker. Retorna resumen de sesión."""
+        if not self._running and not self._stop_failure:
             return {"status": "already_stopped"}
         self._running = False
 
-        # Cancelar tasks de flush en vuelo para evitar escrituras concurrentes
-        # con el flush final que ejecutamos a continuación.
-        for task in (self._flush_task, self._periodic_flush_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        # IMPORTANTE: no cancelar flushes en vuelo.  Si el task ya entró a
+        # run_in_executor(), cancelar el Task NO detiene el thread pool write y
+        # libera el lock demasiado pronto, habilitando un segundo read-modify-
+        # write concurrente sobre el mismo Parquet diario.  Primero esperamos a
+        # que terminen, recién después hacemos el flush final del buffer.
+        await self._drain_flush_tasks()
         self._flush_task = None
         self._periodic_flush_task = None
 
-        await self._flush_async()
+        try:
+            await self._flush_async(raise_on_error=True)
+        except Exception as exc:
+            pending_buffer_count = len(self._buffer)
+            self._stop_failure = {
+                "status": "stop_failed",
+                "reason": "final_flush_failed",
+                "error": str(exc),
+                "buffered_snapshots": pending_buffer_count,
+                "dirty_buffer": pending_buffer_count > 0,
+                "pending_buffer_count": pending_buffer_count,
+                "writer_lock_released": False,
+            }
+            logger.error(
+                "DepthHFRecorder stop falló: el flush final no persistió %d snapshots pendientes: %s",
+                pending_buffer_count,
+                exc,
+            )
+            return dict(self._stop_failure)
         duration_min = 0.0
         if self._recording_since:
             duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
         info = self.get_data_info()
+
+        # ── Release writer marker ──────────────────────────────────────────
+        self._release_writer_marker()
+        self._stop_failure = None
+
         summary = {
             "status": "stopped",
             "session_duration_minutes": round(duration_min, 1),
@@ -285,20 +516,67 @@ class DepthHFRecorder:
         )
         return summary
 
+    def _release_writer_marker(self) -> None:
+        """Release the single-writer marker on orderly stop."""
+        marker_path = self._writer_marker_path
+        if os.path.exists(marker_path):
+            try:
+                with open(marker_path, encoding="utf-8") as fh:
+                    raw_marker_data = json.load(fh)
+                marker_data, marker_pid = self._normalize_writer_marker_metadata(raw_marker_data)
+                if marker_pid is None:
+                    logger.warning(
+                        "DepthHFRecorder: writer marker preservado — metadata inválida o PID no entero"
+                    )
+                    return
+                if marker_pid != os.getpid():
+                    logger.warning(
+                        "DepthHFRecorder: writer marker preservado — pertenece al PID %d, no al actual %d",
+                        marker_pid,
+                        os.getpid(),
+                    )
+                    return
+                os.remove(marker_path)
+                logger.debug("DepthHFRecorder: writer marker liberado")
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                logger.warning(
+                    "DepthHFRecorder: no se pudo verificar/liberar writer marker — %s",
+                    exc,
+                )
+
+    def _marker_is_fresh(self, marker_path: str) -> bool:
+        """True when a partial/corrupt marker may still be mid-write by a live owner."""
+        try:
+            age_s = max(0.0, time.time() - os.path.getmtime(marker_path))
+        except OSError:
+            return False
+        return age_s < WRITER_MARKER_CORRUPT_GRACE_S
+
+    async def _drain_flush_tasks(self) -> None:
+        """Wait for any in-flight flush task before issuing another flush."""
+        current = asyncio.current_task()
+        for task in (self._flush_task, self._periodic_flush_task):
+            if task is None or task.done() or task is current:
+                continue
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("DepthHFRecorder: flush task falló durante el drenaje — %s", exc)
+
+        if self._inflight_executor_futures:
+            pending = tuple(self._inflight_executor_futures)
+            await asyncio.gather(*(asyncio.shield(future) for future in pending), return_exceptions=True)
+
     async def shutdown(self) -> None:
         """Flush de seguridad al cerrar el backend."""
         if self._running:
-            # stop() ya cancela tasks en vuelo y hace flush final
+            # stop() ya drena tasks en vuelo y hace flush final
             await self.stop()
         else:
-            # Ya detenido: cancelar cualquier task residual y flushear buffer
-            for task in (self._flush_task, self._periodic_flush_task):
-                if task is not None and not task.done():
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+            # Ya detenido: primero drenar cualquier flush residual, luego buffer.
+            await self._drain_flush_tasks()
             self._flush_task = None
             self._periodic_flush_task = None
             if self._buffer:
@@ -325,7 +603,7 @@ class DepthHFRecorder:
             return {"deleted_files": 0, "freed_mb": 0.0, "remaining_files": 0}
 
         for fname in sorted(os.listdir(depth_dir)):
-            if not fname.endswith(".parquet"):
+            if not self._is_canonical_day_parquet(fname):
                 continue
             date_str = fname.replace(".parquet", "")
             fpath = os.path.join(depth_dir, fname)
@@ -346,19 +624,54 @@ class DepthHFRecorder:
     # ── Status / Info ──────────────────────────────────────────────────────
 
     def get_status(self) -> dict:
-        """Estado completo: sesión actual + datos acumulados en disco."""
+        """Estado completo: sesión actual + datos acumulados en disco + writer lock + sidecars."""
         duration_min = 0.0
         if self._running and self._recording_since:
             duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
 
         info = self.get_data_info()
+
+        # ── Writer lock ────────────────────────────────────────────────────
+        writer_lock = os.path.exists(self._writer_marker_path)
+        pending_buffer_count = len(self._buffer)
+        stop_failed = self._stop_failure is not None
+        status = "running" if self._running else ("stop_failed" if stop_failed else "stopped")
+
+        # ── Recovery sidecars (never auto-merged) ──────────────────────────
+        recovery_sidecars: list[dict] = []
+        if os.path.isdir(self._depth_dir):
+            for fname in sorted(os.listdir(self._depth_dir)):
+                if "recovery_" not in fname or not fname.endswith(".parquet"):
+                    continue
+                fpath = os.path.join(self._depth_dir, fname)
+                fsize = os.path.getsize(fpath)
+                try:
+                    df = pd.read_parquet(fpath, columns=["timestamp"])
+                    n_rows = len(df)
+                except Exception:
+                    n_rows = 0
+                recovery_sidecars.append({
+                    "path": fname,
+                    "size_mb": round(fsize / 1024 / 1024, 2),
+                    "rows": n_rows,
+                })
+
         return {
+            "status": status,
             "running": self._running,
+            "stop_failed": stop_failed,
+            "stop_failure_reason": (self._stop_failure or {}).get("reason"),
+            "stop_failure_error": (self._stop_failure or {}).get("error"),
             "recording_since": (
                 self._recording_since.isoformat() if (self._running and self._recording_since) else None
             ),
             "current_session_snapshots": self._session_snapshots if self._running else 0,
             "current_session_duration_minutes": round(duration_min, 1),
+            "writer_lock": writer_lock,
+            "dirty_buffer": pending_buffer_count > 0,
+            "pending_buffer_count": pending_buffer_count,
+            "recovery_sidecars_count": len(recovery_sidecars),
+            "recovery_sidecars": recovery_sidecars,
             **info,
         }
 
@@ -371,7 +684,7 @@ class DepthHFRecorder:
 
         if os.path.isdir(depth_dir):
             for fname in sorted(os.listdir(depth_dir)):
-                if not fname.endswith(".parquet"):
+                if not self._is_canonical_day_parquet(fname):
                     continue
                 fpath = os.path.join(depth_dir, fname)
                 fsize = os.path.getsize(fpath)
@@ -404,3 +717,45 @@ class DepthHFRecorder:
     @property
     def _depth_dir(self) -> str:
         return os.path.join(self._data_dir, self._symbol, "depth_snapshots")
+
+    @property
+    def _writer_marker_path(self) -> str:
+        """Path to the atomic single-writer marker in depth_snapshots/."""
+        return os.path.join(self._depth_dir, ".writer_lock")
+
+    def _log_recovery_sidecars(self) -> None:
+        """Log existing recovery sidecar files on session start.  NEVER auto-merge.
+
+        Sidecars are created when _write_parquet encounters a corrupt existing
+        Parquet and writes new data to a .recovery_*.parquet instead of
+        overwriting.  The operator must review and manually resolve them.
+        """
+        if not os.path.isdir(self._depth_dir):
+            return
+        sidecars_found = 0
+        for fname in sorted(os.listdir(self._depth_dir)):
+            if "recovery_" not in fname or not fname.endswith(".parquet"):
+                continue
+            fpath = os.path.join(self._depth_dir, fname)
+            fsize = os.path.getsize(fpath)
+            try:
+                df = pd.read_parquet(fpath, columns=["timestamp"])
+                n_rows = len(df)
+            except Exception:
+                n_rows = 0
+            logger.warning(
+                "DepthHFRecorder: recovery sidecar encontrado — %s (%.1f MB, %d filas). "
+                "Revisar y eliminar manualmente. NO se auto-mergea.",
+                fname, fsize / 1024 / 1024, n_rows,
+            )
+            sidecars_found += 1
+        if sidecars_found:
+            logger.warning(
+                "DepthHFRecorder: %d recovery sidecar(s) pendientes de revisión manual",
+                sidecars_found,
+            )
+
+    @staticmethod
+    def _is_canonical_day_parquet(fname: str) -> bool:
+        """Return True only for canonical YYYY-MM-DD.parquet day files."""
+        return fname.endswith(".parquet") and ".recovery_" not in fname

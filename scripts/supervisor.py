@@ -28,8 +28,10 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 # ── Forzar UTF-8 en stdout/stderr (Windows) ────────────────────────────────
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -72,6 +74,14 @@ PORT_KILL_WAIT_S = 3         # espera tras matar proceso en puerto 8000
 # responde a tiempo. Valor 2 = 2 ciclos × 30s = 60s de tolerancia mínima.
 RECORDER_RESTART_CONSECUTIVE_FAILS = 2
 
+# ── No-response backoff ──────────────────────────────────────────────────────
+# When the backend stops responding entirely (health check returns None), the
+# supervisor applies exponential backoff before declaring it dead.
+# This distinguishes transient load (busy) from genuine crashes (dead).
+NO_RESPONSE_BACKOFF_BASE_S = 5        # base backoff on first no-response
+NO_RESPONSE_BACKOFF_CEILING_S = 90    # after this many seconds, declare dead
+WRITER_MARKER_CORRUPT_GRACE_S = 5.0   # preserve fresh partial marker writes
+
 # Windows process creation flags
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -80,6 +90,22 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 # Cada vez que se lanza uvicorn o npm, el handle anterior se cierra primero.
 _backend_log_handle: "io.TextIOWrapper | None" = None
 _frontend_log_handle: "io.TextIOWrapper | None" = None
+
+# ── Trust model ───────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class BackendTrust:
+    """Trust status of the port-8000 backend occupant.
+
+    Replaces scattered tuple-return trust checks with a single typed contract.
+    All control-plane paths (restart, stop, flush, recorder, health) MUST gate
+    through this model before acting on the port-8000 occupant.
+    """
+
+    status: Literal["free", "trusted", "untrusted"]
+    pid: int | None
+    reason: str
+
 
 # ── Logger (módulo-nivel, handlers añadidos sólo en foreground start) ───────
 logger = logging.getLogger("supervisor")
@@ -121,7 +147,10 @@ def _load_state() -> dict:
                 if ts > window_start
             ]
             state.setdefault("hot_path_degraded_count", 0)
+            state.setdefault("backend_no_response_count", 0)
+            state.setdefault("recorder_status_timeout_count", 0)
             state.setdefault("recorder_not_running_count", 0)
+            state.setdefault("last_restart_reason", None)
             return state
         except Exception:
             pass
@@ -132,11 +161,14 @@ def _load_state() -> dict:
         "frontend_pid": None,
         "restart_count": 0,
         "last_restart": None,
+        "last_restart_reason": None,
         "restart_timestamps": [],
         "hot_path_degraded_count": 0,
+        "backend_no_response_count": 0,
         "cooldown_count": 0,
         "in_cooldown": False,
         "cooldown_until": None,
+        "recorder_status_timeout_count": 0,
         "recorder_not_running_count": 0,
     }
 
@@ -195,6 +227,52 @@ def _post(path: str, timeout: float = 15.0) -> tuple[int, dict | None]:
         return 0, None
 
 
+def _trusted_get(
+    path: str,
+    timeout: float = HEALTH_TIMEOUT_S,
+    *,
+    expected_pid: int | None = None,
+) -> dict | None:
+    """GET only when port 8000 is currently owned by a trusted backend PID."""
+    trust = _get_backend_trust()
+    if trust.status != "trusted" or trust.pid is None:
+        if trust.status == "free":
+            logger.debug("Skipping GET %s because port 8000 is free", path)
+        return None
+    if expected_pid is not None and trust.pid != expected_pid:
+        logger.debug(
+            "Skipping GET %s because trusted port-8000 PID %d != expected PID %d",
+            path,
+            trust.pid,
+            expected_pid,
+        )
+        return None
+    return _get(path, timeout=timeout)
+
+
+def _trusted_post(
+    path: str,
+    timeout: float = 15.0,
+    *,
+    expected_pid: int | None = None,
+) -> tuple[int, dict | None]:
+    """POST only when port 8000 is currently owned by a trusted backend PID."""
+    trust = _get_backend_trust()
+    if trust.status != "trusted" or trust.pid is None:
+        if trust.status == "free":
+            logger.debug("Skipping POST %s because port 8000 is free", path)
+        return 0, None
+    if expected_pid is not None and trust.pid != expected_pid:
+        logger.debug(
+            "Skipping POST %s because trusted port-8000 PID %d != expected PID %d",
+            path,
+            trust.pid,
+            expected_pid,
+        )
+        return 0, None
+    return _post(path, timeout=timeout)
+
+
 # ── Process helpers ──────────────────────────────────────────────────────────
 def _pid_alive(pid: int) -> bool:
     """Verifica si un PID está vivo en Windows."""
@@ -220,42 +298,133 @@ def _kill_pid(pid: int) -> None:
         logger.debug("taskkill falló para PID %d: %s", pid, exc)
 
 
+def _get_process_info(pid: int) -> dict | None:
+    """Return Win32_Process metadata for a PID, or None when unavailable."""
+    if pid <= 0:
+        return None
+    ps_script = (
+        f'Get-CimInstance Win32_Process -Filter "ProcessId = {pid}" '
+        "| Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = (result.stdout or "").strip()
+        if not out:
+            return None
+        data = json.loads(out)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.debug("Get-CimInstance falló para PID %d: %s", pid, exc)
+        return None
+
+
+def _normalize_process_text(value: str) -> str:
+    return value.replace("/", "\\").lower()
+
+
+def _process_command_mentions_path(command_line: str, path: Path) -> bool:
+    normalized_path = _normalize_process_text(str(path))
+    normalized_cmd = _normalize_process_text(command_line)
+    if not normalized_path:
+        return False
+
+    start = 0
+    while True:
+        match_idx = normalized_cmd.find(normalized_path, start)
+        if match_idx < 0:
+            return False
+
+        before_ok = match_idx == 0 or normalized_cmd[match_idx - 1] in {'"', "'", ' ', '='}
+        after_idx = match_idx + len(normalized_path)
+        after_ok = after_idx == len(normalized_cmd) or normalized_cmd[after_idx] in {'\\', '"', "'", ' ', '='}
+        if before_ok and after_ok:
+            return True
+
+        start = match_idx + 1
+
+
+def _is_pid_trusted_frontend(pid: int, supervisor_pid: int | None = None) -> bool:
+    """Validate that a PID still looks like this repo's tracked frontend process."""
+    info = _get_process_info(pid)
+    if not info:
+        return False
+    command_line = str(info.get("CommandLine") or "")
+    normalized_cmd = _normalize_process_text(command_line)
+    if "npm" not in normalized_cmd and "vite" not in normalized_cmd:
+        return False
+    if _process_command_mentions_path(command_line, FRONTEND_DIR):
+        return True
+    if supervisor_pid is None:
+        return False
+    try:
+        parent_pid = int(info.get("ParentProcessId", 0))
+    except (TypeError, ValueError):
+        return False
+    return parent_pid == supervisor_pid and _is_pid_trusted_supervisor(supervisor_pid)
+
+
+def _is_pid_trusted_supervisor(pid: int) -> bool:
+    """Validate that a PID still looks like this repo's supervisor script."""
+    info = _get_process_info(pid)
+    if not info:
+        return False
+    command_line = str(info.get("CommandLine") or "")
+    normalized_cmd = _normalize_process_text(command_line)
+    script_path = _normalize_process_text(str(Path(__file__).resolve()))
+    if script_path in normalized_cmd:
+        return True
+    return "scripts\\supervisor.py" in normalized_cmd and _process_command_mentions_path(command_line, ROOT_DIR)
+
+
 def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
-    """Detecta TODOS los python.exe corriendo `uvicorn backend.main:app`.
+    """Detecta TODOS los python.exe corriendo ``uvicorn backend.main:app``
+    DENTRO de este proyecto.
 
     Resuelve el problema del "doble backend": cuando una sesión anterior dejó
     un python.exe corriendo el uvicorn pero perdió el puerto 8000 (porque otra
     instancia se lo tomó), su DepthRecorder sigue grabando snapshots a la misma
     DB en paralelo. El supervisor solo mira el puerto, así que no lo detecta.
 
+    La detección usa dos criterios, ambos boundary-safe para evitar falsos
+    positivos con clones/siblings del repositorio (ej. RTB-Flow-v1.0-clone):
+
+    1. **PRIMARY** — Marcador ``--app-dir <ROOT_DIR>`` en CommandLine.
+       Inyectado explícitamente por ``_start_uvicorn()``. La coincidencia usa
+       regex con ``[regex]::Escape`` para exigir que ROOT_DIR aparezca como
+       valor completo del flag, no como substring. Cubre tanto python de venv
+       como python de sistema (donde ExecutablePath está fuera de ROOT_DIR).
+
+    2. **SECONDARY** — ExecutablePath bajo ROOT_DIR (boundary-safe prefix).
+       Usa ``-like '{ROOT_DIR}\\*'`` que exige el separador ``\\`` inmediatamente
+       después de ROOT_DIR, impidiendo que ``RTB-Flow-v1.0-clone`` matchee.
+
     Args:
         exclude_pid: opcionalmente excluye un PID (típicamente el propio del
                      supervisor, para no auto-matarse).
 
     Returns:
-        Lista de PIDs de procesos uvicorn backend.main encontrados.
+        Lista de PIDs de procesos uvicorn backend.main:app encontrados.
     """
     pids: list[int] = []
-    # Usamos PowerShell + Get-CimInstance porque `wmic` está deprecado en Win11.
-    # El output viene como JSON: lista (o objeto) con {ProcessId, CommandLine}.
-    ps_script = (
-        "Get-CimInstance Win32_Process -Filter "
-        "\"Name='python.exe' OR Name='python3.exe' OR Name='pythonw.exe'\" "
-        "| Where-Object { $_.CommandLine -like '*uvicorn*' "
-        "-and $_.CommandLine -like '*backend.main*' } "
-        "| Select-Object ProcessId,CommandLine "
-        "| ConvertTo-Json -Compress"
-    )
+    ps_args, ps_env = _build_find_rtb_backend_ps_invocation(str(ROOT_DIR))
     try:
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
-            capture_output=True, text=True, timeout=20,
+            ps_args,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=ps_env,
         )
         out = (result.stdout or "").strip()
         if not out:
             return pids
         data = json.loads(out)
-        # ConvertTo-Json devuelve objeto si es 1 resultado, lista si son varios
         items = data if isinstance(data, list) else [data]
         for item in items:
             if not isinstance(item, dict):
@@ -269,6 +438,47 @@ def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
     except Exception as exc:
         logger.debug("Get-CimInstance falló detectando uvicorn: %s", exc)
     return pids
+
+
+def _build_find_rtb_backend_ps_invocation(root_dir: str) -> tuple[list[str], dict[str, str]]:
+    """Build the PowerShell invocation without interpolating ROOT_DIR into source."""
+    ps_script = (
+        "$rootDir = $env:RTB_ROOT_DIR; "
+        "if ([string]::IsNullOrWhiteSpace($rootDir)) { exit 0 }; "
+        "$rootEscaped = [regex]::Escape($rootDir); "
+        "$rootLiteral = $rootDir.Replace('[', '[[]').Replace(']', '[]]'); "
+        "$rootPrefix = $rootLiteral.TrimEnd('\\') + '\\\\*'; "
+        "$appDirPattern = \"--app-dir\\s+`\"?\" + $rootEscaped + \"`\"?(?:\\s|`$)\"; "
+        "Get-CimInstance Win32_Process -Filter "
+        "\"Name='python.exe' OR Name='python3.exe' OR Name='pythonw.exe'\" "
+        "| Where-Object { "
+        "$_.CommandLine -like '*uvicorn*' "
+        "-and $_.CommandLine -like '*backend.main:app*' "
+        "-and ("
+        "  ($_.CommandLine -match $appDirPattern) "
+        "-or "
+        "  ($_.ExecutablePath -ne $null -and $_.ExecutablePath -like $rootPrefix)"
+        ") } "
+        "| Select-Object ProcessId,CommandLine "
+        "| ConvertTo-Json -Compress"
+    )
+    env = os.environ.copy()
+    env["RTB_ROOT_DIR"] = root_dir
+    return ["powershell", "-NoProfile", "-Command", ps_script], env
+
+
+def _is_pid_trusted_backend(pid: int) -> bool:
+    """Check if the given PID belongs to a project-owned uvicorn backend.
+
+    Uses ``_find_rtb_backend_pids()`` which verifies either:
+      - ``--app-dir <ROOT_DIR>`` marker in CommandLine (primary), or
+      - ExecutablePath under ROOT_DIR, boundary-safe prefix (secondary).
+
+    Returns:
+        True if the PID is trusted/project-owned and safe to manage/kill.
+    """
+    trusted_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
+    return pid in trusted_pids
 
 
 def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
@@ -292,14 +502,17 @@ def _get_pid_from_port(port: int) -> int | None:
             capture_output=True, text=True, timeout=10,
         )
         for line in result.stdout.splitlines():
-            if f":{port}" in line and "LISTENING" in line:
+            if "LISTENING" in line:
                 parts = line.split()
-                if parts:
+                if len(parts) >= 5:
+                    local_addr = parts[1]
                     try:
-                        pid = int(parts[-1])
-                        if pid > 4:
-                            return pid
-                    except ValueError:
+                        local_port = int(local_addr.rsplit(":", 1)[-1])
+                        if local_port == port:
+                            pid = int(parts[-1])
+                            if pid > 4:
+                                return pid
+                    except (ValueError, IndexError):
                         pass
     except Exception as exc:
         logger.debug("netstat falló buscando puerto %d: %s", port, exc)
@@ -314,13 +527,133 @@ def _kill_port(port: int) -> int | None:
     return pid
 
 
-def _record_successful_restart(state: dict) -> None:
-    """Actualiza el estado del supervisor tras un reinicio exitoso del backend."""
+def _is_port_8000_trusted() -> tuple[bool, int | None]:
+    """Determine whether port 8000 is occupied by a trusted project backend.
+
+    Used to gate ALL recorder control-plane calls (start/stop/status) — a
+    sibling/clone RTB backend on port 8000 must never have its recorder
+    started, stopped, or polled by this supervisor.
+
+    Returns:
+        (True, None) if port is free (no untrusted occupant).
+        (True, pid) if port is occupied by a trusted backend.
+        (False, pid) if port is occupied by an untrusted process.
+    """
+    port_pid = _get_pid_from_port(8000)
+    if port_pid is None:
+        return True, None
+    if _is_pid_trusted_backend(port_pid):
+        return True, port_pid
+    return False, port_pid
+
+
+def _should_query_trusted_backend(trusted: bool, occupant: int | None) -> bool:
+    """HTTP control-plane calls require a trusted PID, not merely a free port."""
+    return trusted and occupant is not None
+
+
+def _normalize_writer_marker_metadata(metadata: object) -> tuple[dict | None, int | None]:
+    """Validate writer-marker metadata shape and coerce PID safely."""
+    if not isinstance(metadata, dict):
+        return None, None
+    raw_pid = metadata.get("pid")
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return metadata, None
+    if pid <= 0:
+        return metadata, None
+    return metadata, pid
+
+
+def _get_backend_trust() -> BackendTrust:
+    """Return the BackendTrust status for port 8000.
+
+    Consolidated trust helper — all control-plane paths (restart, stop,
+    flush, recorder, health) MUST gate through this function before acting
+    on the port-8000 occupant.  Uses the boundary-safe ``--app-dir`` marker
+    via ``_is_pid_trusted_backend()``.
+
+    Returns:
+        BackendTrust(status="free") — port is unoccupied.
+        BackendTrust(status="trusted") — port occupied by project-owned backend.
+        BackendTrust(status="untrusted") — port occupied by a non-project process.
+    """
+    port_pid = _get_pid_from_port(8000)
+    if port_pid is None:
+        return BackendTrust(status="free", pid=None, reason="port 8000 is free")
+    if _is_pid_trusted_backend(port_pid):
+        return BackendTrust(
+            status="trusted",
+            pid=port_pid,
+            reason="project-owned uvicorn backend",
+        )
+    trust = BackendTrust(
+        status="untrusted",
+        pid=port_pid,
+        reason="port 8000 occupied by a process that is not project-owned",
+    )
+    logger.error(
+        "Trust gate blocked: reason=untrusted_occupant pid=%d detail=%s — waiting for operator; no control-plane action will be taken.",
+        port_pid,
+        trust.reason,
+    )
+    return trust
+
+
+def _safe_kill_port_8000(state: dict) -> int | None:
+    """Kills the process on port 8000 ONLY if it belongs to this project.
+
+    ALWAYS revalidates project trust via _is_pid_trusted_backend() before
+    any kill, even when port_pid matches state["backend_pid"].  PID reuse
+    by the OS can cause a stale tracked_pid to point to an unrelated
+    process — killing without revalidation would be collateral damage.
+
+    If the tracked_pid is stale (alive but no longer trusted), the state
+    reference is cleared so downstream code does not try to manage it.
+
+    Returns:
+        PID of killed process, or None if no kill was performed
+        (port was free, or occupant was untrusted).
+    """
+    port_pid = _get_pid_from_port(8000)
+    if port_pid is None:
+        return None
+
+    # Always revalidate trust — never skip because of a stale tracked_pid
+    is_trusted = _is_pid_trusted_backend(port_pid)
+    if is_trusted:
+        _kill_pid(port_pid)
+        return port_pid
+
+    # Clear stale tracked PID if it matches the untrusted occupant
+    tracked_pid = state.get("backend_pid")
+    if port_pid == tracked_pid:
+        logger.warning(
+            "Puerto 8000 PID %d coincide con el PID rastreado pero YA NO pertenece "
+            "al proyecto (posible reutilización de PID). Limpiando referencia sin matar.",
+            port_pid,
+        )
+        state["backend_pid"] = None
+
+    # Untrusted process on our port — do NOT kill
+    logger.error(
+        "⚠️  Puerto 8000 ocupado por PID %d que NO pertenece a este proyecto "
+        "(RTB-Flow-v1.0 en %s). NO se va a matar. Liberá el puerto manualmente.",
+        port_pid, ROOT_DIR,
+    )
+    return None
+
+
+def _record_restart_attempt(state: dict, reason: str | None = None) -> None:
+    """Actualiza el estado del supervisor tras un intento de reinicio del backend."""
     state["restart_count"] = state.get("restart_count", 0) + 1
     timestamps = state.get("restart_timestamps", [])
     timestamps = timestamps + [time.time()]
     state["restart_timestamps"] = timestamps
     state["last_restart"] = _now_iso()
+    if reason is not None:
+        state["last_restart_reason"] = reason
     _save_state(state)
 
 
@@ -339,14 +672,17 @@ def _rotate_backend_log() -> None:
     if BACKEND_LOG_PATH.stat().st_size < BACKEND_LOG_MAX_BYTES:
         return
     # Rotar backups (del más antiguo al más reciente)
-    for i in range(BACKEND_LOG_BACKUPS, 0, -1):
-        src = BACKEND_LOG_PATH.with_suffix(f".log.{i}")
-        dst = BACKEND_LOG_PATH.with_suffix(f".log.{i + 1}")
-        if src.exists():
-            if i == BACKEND_LOG_BACKUPS:
-                src.unlink()   # borrar el más antiguo
-            else:
-                src.rename(dst)
+    try:
+        for i in range(BACKEND_LOG_BACKUPS, 0, -1):
+            src = BACKEND_LOG_PATH.with_suffix(f".log.{i}")
+            dst = BACKEND_LOG_PATH.with_suffix(f".log.{i + 1}")
+            if src.exists():
+                if i == BACKEND_LOG_BACKUPS:
+                    src.unlink()   # borrar el más antiguo
+                else:
+                    src.rename(dst)
+    except Exception as exc:
+        logger.warning("Error rotando backups antiguos de backend.log: %s", exc)
     # Mover .log → .log.1
     backup = BACKEND_LOG_PATH.with_suffix(".log.1")
     try:
@@ -377,9 +713,15 @@ def _start_uvicorn() -> subprocess.Popen:
     _rotate_backend_log()
 
     _backend_log_handle = open(BACKEND_LOG_PATH, "a", encoding="utf-8")
+    # ``--app-dir`` es un marcador de identidad de proyecto inyectado en la
+    # línea de comandos.  Sirve para que ``_find_rtb_backend_pids()`` pueda
+    # detectar de forma inequívoca los backends que pertenecen a ESTE proyecto,
+    # incluso cuando el python.exe del sistema tiene ExecutablePath fuera de
+    # ROOT_DIR.  uvicorn >=0.19.0 lo soporta; requerimos >=0.27.0.
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "backend.main:app",
+            "--app-dir", str(ROOT_DIR),
             "--host", "0.0.0.0", "--port", "8000",
         ],
         cwd=str(ROOT_DIR),
@@ -431,24 +773,58 @@ def _start_frontend() -> subprocess.Popen | None:
 
 
 # ── Core supervisor logic ────────────────────────────────────────────────────
-def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S) -> bool:
-    """Polling hasta que el backend responda en /health o se agote el tiempo.
+def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S, backend_pid: int | None = None) -> bool:
+    """Polling until the backend responds with ``healthy: true`` or deadline expires.
 
-    Usa /health/hot-path (200 = backend listo) en lugar de un endpoint de módulo
-    específico para no confundir "recorder activo" con "backend levantado".
+    Uses /health/hot-path.  Requires ``healthy: true`` in the response body —
+    a bare HTTP 200 or a degraded response (``healthy: false``, missing key)
+    is NOT sufficient.  This prevents the supervisor from declaring the backend
+    ready before all critical subsystems (WS, indicator scheduler, recorder) are
+    initialised.
     """
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        if _get("/health/hot-path") is not None:
+        if backend_pid and not _pid_alive(backend_pid):
+            logger.error("El proceso uvicorn (PID %d) terminó inesperadamente", backend_pid)
+            return False
+        if backend_pid is not None:
+            trust = _get_backend_trust()
+            if trust.status != "trusted" or trust.pid != backend_pid:
+                time.sleep(2)
+                continue
+        data = _get("/health/hot-path")
+        if data is not None and data.get("healthy", False):
             return True
         time.sleep(2)
     return False
 
 
+def _get_hot_path_if_trusted(timeout: float = HEALTH_TIMEOUT_S) -> tuple[BackendTrust, dict | None]:
+    """Trust-gate the hot-path query so untrusted occupants receive no HTTP calls."""
+    trust = _get_backend_trust()
+    if trust.status != "trusted" or trust.pid is None:
+        return trust, None
+    return trust, _get("/health/hot-path", timeout=timeout)
+
+
 def _ensure_recorder(state: dict) -> bool:
-    """Inicia el HFRecorder si no está corriendo. Reintenta hasta RECORDER_RETRY_COUNT veces."""
+    """Inicia el HFRecorder si no está corriendo. Reintenta hasta RECORDER_RETRY_COUNT veces.
+
+    Gated behind _is_port_8000_trusted(): never starts or polls a recorder
+    on an untrusted sibling/clone backend occupying port 8000.
+    """
+    trusted, occupant = _is_port_8000_trusted()
+    if not _should_query_trusted_backend(trusted, occupant):
+        if occupant is not None:
+            logger.warning(
+                "HFRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
+                "proyecto (%s). Omitiendo inicio/control del recorder.",
+                occupant, ROOT_DIR,
+            )
+        return False
+
     for attempt in range(1, RECORDER_RETRY_COUNT + 1):
-        data = _get("/recorder/depth-hf/status")
+        data = _trusted_get("/recorder/depth-hf/status")
         if data is None:
             logger.warning(
                 "HFRecorder: backend no disponible (intento %d/%d)", attempt, RECORDER_RETRY_COUNT
@@ -462,7 +838,7 @@ def _ensure_recorder(state: dict) -> bool:
                 logger.info("HFRecorder: ya está grabando")
             return True
 
-        code, _ = _post("/recorder/depth-hf/start")
+        code, _ = _trusted_post("/recorder/depth-hf/start")
         if code == 200:
             logger.info("HFRecorder: iniciado exitosamente")
             return True
@@ -488,8 +864,16 @@ def _ensure_frontend(state: dict) -> None:
     """
     existing_pid = _get_pid_from_port(5173)
     if existing_pid:
-        state["frontend_pid"] = existing_pid
-        logger.info("Frontend: ya corriendo en puerto 5173 (PID %d) — no se arranca de nuevo", existing_pid)
+        tracked_pid = state.get("frontend_pid")
+        if tracked_pid and tracked_pid == existing_pid and _pid_alive(existing_pid):
+            state["frontend_pid"] = existing_pid
+            logger.info("Frontend: ya corriendo en puerto 5173 (PID %d) — no se arranca de nuevo", existing_pid)
+        else:
+            state["frontend_pid"] = None
+            logger.warning(
+                "Frontend: puerto 5173 ocupado por PID %d no rastreado por este supervisor — no se va a adoptar ni matar.",
+                existing_pid,
+            )
         return
 
     logger.info("Frontend: arrancando npm run dev (logs en %s)...", FRONTEND_LOG_PATH.name)
@@ -502,20 +886,59 @@ def _ensure_frontend(state: dict) -> None:
         logger.warning("Frontend: no se pudo arrancar (no crítico — backend y recorder siguen activos)")
 
 
-def _restart_backend(state: dict) -> bool:
-    """Ciclo completo: matar → esperar → lanzar → verificar. Retorna True si el backend responde."""
+def _restart_backend(state: dict, initial_startup: bool = False, reason: str | None = None) -> bool:
+    """Ciclo completo: flush recorder → matar → esperar → lanzar → verificar.
+
+    Args:
+        state: Estado del supervisor (mutado in-place).
+        initial_startup: Si es True, NO se incrementan los contadores de
+            reinicio ni se registra timestamp para el cooldown. Solo debe
+            usarse en el arranque inicial del supervisor, no en reinicios
+            por degradación/fallo.
+
+    Retorna True si el backend responde."""
     logger.info("Iniciando secuencia de reinicio del backend...")
 
-    # Matar proceso en el puerto 8000
-    killed_pid = _kill_port(8000)
-    if killed_pid:
-        logger.info("Proceso en puerto 8000 (PID %d) terminado", killed_pid)
+    if not initial_startup and reason is not None:
+        state["last_restart_reason"] = reason
+        _save_state(state)
 
-    # También matar el PID rastreado si es diferente
+    trust = _get_backend_trust()
     tracked_pid = state.get("backend_pid")
+    tracked_backend_active = bool(
+        tracked_pid and _pid_alive(tracked_pid) and _is_pid_trusted_backend(tracked_pid)
+    )
+    orphan_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
+    needs_confirm_stop = (
+        trust.status != "free"
+        or tracked_backend_active
+        or bool(orphan_backend_pids)
+    )
+
+    # ── confirm_stop: flush del HFRecorder + confirmar detenido antes de matar ──
+    if needs_confirm_stop and not confirm_stop(state, max_wait_s=15.0):
+        logger.error(
+            "confirm_stop no confirmó un estado seguro del recorder — abortando reinicio destructivo del backend"
+        )
+        return False
+
+    # Matar proceso en el puerto 8000 — solo si pertenece a este proyecto
+    killed_pid = _safe_kill_port_8000(state)
+    if killed_pid:
+        logger.info("Proceso del proyecto en puerto 8000 (PID %d) terminado", killed_pid)
+
+    # También matar el PID rastreado si es diferente — pero solo si es de confianza
     if tracked_pid and tracked_pid != killed_pid and _pid_alive(tracked_pid):
-        _kill_pid(tracked_pid)
-        logger.info("Proceso backend rastreado (PID %d) terminado", tracked_pid)
+        if _is_pid_trusted_backend(tracked_pid):
+            _kill_pid(tracked_pid)
+            logger.info("Proceso backend rastreado (PID %d) terminado", tracked_pid)
+        else:
+            logger.warning(
+                "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
+                "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
+                tracked_pid,
+            )
+            state["backend_pid"] = None
 
     # Cazar uvicorn huérfanos (procesos zombie que perdieron el puerto pero siguen
     # corriendo el DepthRecorder y corrompiendo la DB con escrituras paralelas).
@@ -532,10 +955,20 @@ def _restart_backend(state: dict) -> bool:
     proc = _start_uvicorn()
     state["backend_pid"] = proc.pid
     logger.info("Uvicorn lanzado (PID %d)", proc.pid)
+    if not initial_startup:
+        if reason is None:
+            _record_restart_attempt(state)
+        else:
+            _record_restart_attempt(state, reason=reason)
 
     # Esperar a que responda
-    if not _wait_for_backend(BACKEND_STARTUP_WAIT_S):
+    if not _wait_for_backend(BACKEND_STARTUP_WAIT_S, backend_pid=proc.pid):
         logger.error("Backend no respondió en %ds — reinicio fallido", BACKEND_STARTUP_WAIT_S)
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         state["backend_pid"] = None
         return False
 
@@ -594,13 +1027,28 @@ def _check_and_update_cooldown(state: dict) -> tuple[bool, float]:
 
 
 def _log_periodic_status(state: dict) -> None:
-    """Log de estado compacto cada STATUS_LOG_INTERVAL_S segundos."""
-    data = _get("/recorder/depth-hf/status", timeout=10)
+    """Log de estado compacto cada STATUS_LOG_INTERVAL_S segundos.
+
+    Recorder status poll is gated behind _is_port_8000_trusted() to avoid
+    querying a recorder on an untrusted sibling/clone backend.
+    """
+    trusted, occupant = _is_port_8000_trusted()
+    if not _should_query_trusted_backend(trusted, occupant):
+        if occupant is not None:
+            logger.info(
+                "[STATUS] Backend no disponible — puerto 8000 ocupado por PID %d "
+                "que NO pertenece al proyecto", occupant,
+            )
+        else:
+            logger.info("[STATUS] Backend no disponible")
+        return
+
+    data = _trusted_get("/recorder/depth-hf/status", timeout=10)
     if data is None:
         logger.info("[STATUS] Backend no disponible")
         return
 
-    scheduler_data = _get("/scheduler/stats", timeout=5)
+    scheduler_data = _trusted_get("/scheduler/stats", timeout=5)
 
     running = data.get("running", False)
     if running:
@@ -638,6 +1086,167 @@ def _log_periodic_status(state: dict) -> None:
     )
 
 
+# ── No-response backoff helper ────────────────────────────────────────────────
+def _compute_no_response_backoff(consecutive_failures: int) -> float:
+    """Compute exponential backoff for consecutive no-response cycles.
+
+    Returns the backoff duration in seconds.  Capped at
+    NO_RESPONSE_BACKOFF_CEILING_S.  While the result is below the ceiling,
+    the backend is considered BUSY; at the ceiling it is considered DEAD and
+    a restart may be triggered.
+    """
+    import math
+    backoff = NO_RESPONSE_BACKOFF_BASE_S * (2 ** (consecutive_failures - 1))
+    return min(backoff, NO_RESPONSE_BACKOFF_CEILING_S)
+
+
+# ── confirm_stop (unified flush-before-teardown) ─────────────────────────────
+def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
+    """Flush the DepthHF recorder and confirm it has stopped before teardown.
+
+    Unified helper that replaces the scattered flush + wait-for-stop patterns
+    in _restart_backend and _graceful_shutdown.  Gates behind port trust:
+    never flushes or controls a recorder on an untrusted occupant.
+
+    Returns:
+        True if recorder confirmed stopped (or was not running).
+        False if untrusted, unresponsive, or timeout.
+    """
+
+    def _is_safe_stopped_status(data: dict | None) -> bool:
+        return _is_safe_recorder_stopped_status(data)
+
+    trusted, occupant = _is_port_8000_trusted()
+    if not _should_query_trusted_backend(trusted, occupant):
+        if occupant is not None:
+            logger.warning(
+                "confirm_stop: puerto 8000 ocupado por PID %d que NO pertenece al "
+                "proyecto (%s). Omitiendo flush.",
+                occupant, ROOT_DIR,
+            )
+        return False
+
+    # Attempt stop
+    code, body = _trusted_post("/recorder/depth-hf/stop", timeout=min(10, max_wait_s))
+    if code == 200:
+        if (body or {}).get("status") != "stopped":
+            logger.warning(
+                "confirm_stop: stop devolvió éxito HTTP pero status inseguro=%s",
+                (body or {}).get("status"),
+            )
+            return False
+        snaps = (body or {}).get("session_snapshots", 0)
+        logger.info("confirm_stop: recorder flush exitoso (%d snapshots)", snaps)
+    elif code in (404, 409):
+        logger.debug("confirm_stop: recorder no estaba activo")
+    elif code == 0:
+        logger.warning("confirm_stop: backend no disponible para flush")
+        return False
+    else:
+        logger.warning(
+            "confirm_stop: stop devolvió HTTP %d (status=%s)",
+            code,
+            (body or {}).get("status"),
+        )
+        return False
+
+    # Poll until recorder confirms stopped or deadline expires
+    deadline = time.time() + max_wait_s
+    backend_pid = state.get("backend_pid")
+    while time.time() < deadline:
+        if backend_pid and not _pid_alive(backend_pid):
+            logger.debug("confirm_stop: backend murió durante la espera")
+            return False
+        data = _trusted_get("/recorder/depth-hf/status", timeout=3)
+        if _is_safe_stopped_status(data):
+            logger.info("confirm_stop: recorder confirmó detenido")
+            return True
+        if data is not None and not data.get("running", True):
+            logger.warning(
+                "confirm_stop: recorder reporta detenido pero en estado inseguro "
+                "(status=%s, writer_lock=%s, dirty_buffer=%s, pending_buffer_count=%s)",
+                data.get("status"),
+                data.get("writer_lock"),
+                data.get("dirty_buffer"),
+                data.get("pending_buffer_count"),
+            )
+            return False
+        if data is None:
+            logger.debug("confirm_stop: esperando status del recorder...")
+        time.sleep(1.5)
+    logger.warning(
+        "confirm_stop: recorder no confirmó parada en %ds — continuando",
+        int(max_wait_s),
+    )
+    return False
+
+
+def _is_safe_recorder_stopped_status(data: dict | None) -> bool:
+    """True only when the recorder is stopped and no unsafe persistence state remains."""
+    if not data or data.get("running", True):
+        return False
+    pending_buffer_count = data.get("pending_buffer_count", 0) or 0
+    dirty_buffer = bool(data.get("dirty_buffer")) or pending_buffer_count > 0
+    stop_failed = bool(data.get("stop_failed")) or data.get("status") == "stop_failed"
+    writer_lock = bool(data.get("writer_lock"))
+    return not (dirty_buffer or stop_failed or writer_lock)
+
+
+# ── Orphan sweep ─────────────────────────────────────────────────────────────
+def _sweep_stale_depthhf_marker(state: dict) -> int:
+    """Remove stale DepthHF writer marker when the holder PID is dead.
+
+    The writer marker (.writer_lock) in depth_snapshots/ contains the PID of
+    the writer that created it.  If that PID is no longer alive, the marker
+    is stale and can be safely removed so a new writer can start.
+
+    Returns:
+        Number of stale markers cleaned (0 or 1).
+    """
+    depth_dir = ROOT_DIR / "data" / "btcusdt" / "depth_snapshots"
+    marker_path = depth_dir / ".writer_lock"
+    if not marker_path.exists():
+        return 0
+
+    metadata: dict | None = None
+    pid: int | None = None
+    try:
+        raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
+        metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
+        if pid is not None and not _pid_alive(pid):
+            logger.warning(
+                "DepthHF writer marker stale (PID %d está muerto desde %s) — limpiando",
+                pid, (metadata or {}).get("started_at", "desconocido"),
+            )
+            marker_path.unlink()
+            return 1
+        if pid is not None:
+            return 0
+        metadata = None
+    except (json.JSONDecodeError, OSError, ValueError, KeyError, TypeError):
+        metadata = None
+
+    if metadata is None:
+        try:
+            age_s = max(0.0, time.time() - marker_path.stat().st_mtime)
+        except OSError:
+            age_s = WRITER_MARKER_CORRUPT_GRACE_S
+        if age_s < WRITER_MARKER_CORRUPT_GRACE_S:
+            logger.warning(
+                "DepthHF writer marker corrupto/parcial pero fresco (%.1fs) — preservando hasta que expire la gracia",
+                age_s,
+            )
+            return 0
+        # Corrupt marker — remove it safely
+        logger.warning("DepthHF writer marker corrupto — removiendo")
+        try:
+            marker_path.unlink()
+        except OSError:
+            pass
+        return 1
+    return 0
+
+
 # ── Supervisor loop ──────────────────────────────────────────────────────────
 _stop_flag = False
 
@@ -648,61 +1257,99 @@ def _on_stop_signal(signum: int, frame: object) -> None:
     _stop_flag = True
 
 
-def _wait_for_recorder_stopped(max_wait_s: float = 30) -> None:
+def _wait_for_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
     """Polling hasta confirmar que el HFRecorder dejó de grabar o se agota el tiempo.
 
     Evita el sleep fijo de 5s que no garantiza que el flush completó.
-    Cada poll cada 2s; si el backend no responde o el recorder ya está
-    detenido, retorna inmediatamente.
+    Cada poll cada 2s; si el backend no responde o da timeout, continuamos
+    esperando hasta agotar el tiempo límite o detectar que el backend murió.
     """
+    backend_pid = state.get("backend_pid")
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        data = _get("/recorder/depth-hf/status", timeout=5)
-        if data is None:
-            # Backend ya no responde — no hay más que esperar
-            return
-        if not data.get("running", True):
-            # Recorder confirmó que está detenido
+        if backend_pid and not _pid_alive(backend_pid):
+            logger.info("El proceso backend (PID %d) ya no está corriendo — omitiendo espera", backend_pid)
+            return False
+        data = _trusted_get("/recorder/depth-hf/status", timeout=5)
+        if _is_safe_recorder_stopped_status(data):
             logger.info("HFRecorder confirmó estado detenido")
-            return
+            return True
+        if data is not None and not data.get("running", True):
+            logger.warning(
+                "HFRecorder reporta detenido pero en estado inseguro "
+                "(status=%s, writer_lock=%s, dirty_buffer=%s, pending_buffer_count=%s)",
+                data.get("status"),
+                data.get("writer_lock"),
+                data.get("dirty_buffer"),
+                data.get("pending_buffer_count"),
+            )
+            return False
+        if data is None:
+            logger.debug("Esperando respuesta de status del recorder (backend ocupado flusheando)...")
         time.sleep(2)
     logger.warning("HFRecorder no confirmó parada en %ds — continuando apagado", int(max_wait_s))
+    return False
 
 
 def _graceful_shutdown(state: dict) -> None:
-    """Flush del recorder → kill frontend → kill backend."""
-    logger.info("Flusheando HFRecorder...")
-    code, body = _post("/recorder/depth-hf/stop", timeout=30)
-    if code == 200:
-        snaps = (body or {}).get("session_snapshots", 0)
-        logger.info("HFRecorder detenido — %d snapshots guardados", snaps)
-    elif code in (404, 409):
-        logger.info("HFRecorder no estaba activo")
-    else:
-        logger.warning("HFRecorder stop: HTTP %d", code)
+    """Flush del recorder → kill frontend → kill backend.
 
-    # Esperar a que el recorder confirme que terminó, hasta 30s.
-    # El sleep fijo de 5s no garantiza que el flush haya completado
-    # si el buffer es grande o el disco está lento.
-    _wait_for_recorder_stopped(max_wait_s=30)
+    Uses confirm_stop() unified helper: gates behind port trust,
+    flushes the DepthHF recorder, and polls until confirmed stopped.
+    """
+    if not confirm_stop(state, max_wait_s=30.0):
+        logger.error(
+            "confirm_stop no confirmó un estado seguro del recorder — abortando teardown destructivo para evitar pérdida del buffer DepthHF"
+        )
+        return
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
+    supervisor_pid = state.get("supervisor_pid")
     if fe_pid and _pid_alive(fe_pid):
-        _kill_pid(fe_pid)
-        logger.info("Frontend (PID %d) terminado", fe_pid)
-    killed_fe = _kill_port(5173)
-    if killed_fe and killed_fe != fe_pid:
-        logger.info("Proceso residual en puerto 5173 (PID %d) terminado", killed_fe)
+        if _is_pid_trusted_frontend(fe_pid, supervisor_pid=supervisor_pid):
+            _kill_pid(fe_pid)
+            logger.info("Frontend (PID %d) terminado", fe_pid)
+        else:
+            logger.warning(
+                "PID frontend rastreado %d sigue vivo pero NO pertenece a este supervisor/proyecto "
+                "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
+                fe_pid,
+            )
+    listening_fe_pid = _get_pid_from_port(5173)
+    if listening_fe_pid and fe_pid and listening_fe_pid == fe_pid:
+        logger.warning(
+            "Puerto 5173 sigue ocupado por el PID frontend rastreado %d tras shutdown — no se mata por puerto sin revalidación adicional.",
+            listening_fe_pid,
+        )
+    elif listening_fe_pid:
+        logger.warning(
+            "Puerto 5173 sigue ocupado por PID %d no rastreado por este supervisor — omitiendo kill.",
+            listening_fe_pid,
+        )
 
-    # Kill backend
+    # Kill backend — solo si es de confianza (proyecto propio)
     backend_pid = state.get("backend_pid")
     if backend_pid and _pid_alive(backend_pid):
-        _kill_pid(backend_pid)
-        logger.info("Backend (PID %d) terminado", backend_pid)
-    killed_be = _kill_port(8000)
+        if _is_pid_trusted_backend(backend_pid):
+            _kill_pid(backend_pid)
+            logger.info("Backend (PID %d) terminado", backend_pid)
+        else:
+            logger.warning(
+                "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
+                "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
+                backend_pid,
+            )
+    killed_be = _safe_kill_port_8000(state)
     if killed_be and killed_be != backend_pid:
-        logger.info("Proceso residual en puerto 8000 (PID %d) terminado", killed_be)
+        logger.info("Proceso residual del proyecto en puerto 8000 (PID %d) terminado", killed_be)
+    if killed_be is None:
+        still_occupied = _get_pid_from_port(8000)
+        if still_occupied:
+            logger.warning(
+                "Puerto 8000 sigue ocupado por PID %d (no pertenece al proyecto) tras shutdown",
+                still_occupied,
+            )
 
     state["backend_pid"] = None
     state["frontend_pid"] = None
@@ -726,6 +1373,8 @@ def _run_supervisor_loop() -> None:
     signal.signal(signal.SIGINT, _on_stop_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_stop_signal)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
     state["supervisor_pid"] = os.getpid()
@@ -741,6 +1390,13 @@ def _run_supervisor_loop() -> None:
 
     # ── Verificación / arranque inicial ──
     logger.info("Verificando estado inicial del backend...")
+
+    # Clean stale DepthHF writer markers before anything else.
+    # A crashed backend from a previous session leaves a .writer_lock that
+    # blocks the recorder on the next start.  The orphan sweep resolves this.
+    stale_swept = _sweep_stale_depthhf_marker(state)
+    if stale_swept:
+        logger.info("DepthHF writer marker(s) huérfanos limpiados al arranque: %d", stale_swept)
 
     # Antes que nada: cazar uvicorn huérfanos. Si hay backends ya corriendo
     # de sesiones previas no rastreadas (o un manual `python -m uvicorn`),
@@ -759,37 +1415,75 @@ def _run_supervisor_loop() -> None:
         # Tras matar los huérfanos, re-verificar el estado del backend válido
         listening_pid = _get_pid_from_port(8000)
 
-    data = _get("/health/hot-path")
+    backend_trust, data = _get_hot_path_if_trusted()
     if data is not None and data.get("healthy", False):
-        if listening_pid:
-            state["backend_pid"] = listening_pid
-            _save_state(state)
-        logger.info("Backend ya corriendo (PID %s) — no se necesita reinicio", state.get("backend_pid"))
-        _ensure_recorder(state)
-    elif data is not None:
-        issues = data.get("issues") or ["sin detalles"]
-        logger.warning(
-            "Backend responde pero hot path está degradado al inicio — reiniciando (%s)",
-            "; ".join(issues),
-        )
-        if _restart_backend(state):
-            state["last_restart"] = _now_iso()
-            _save_state(state)
-            _ensure_recorder(state)
-        else:
-            logger.error(
-                "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
+        if backend_trust.status == "trusted" and listening_pid:
+                state["backend_pid"] = listening_pid
+                _save_state(state)
+                logger.info("Backend ya corriendo (PID %d) — no se necesita reinicio", listening_pid)
+                _ensure_recorder(state)
+        elif backend_trust.status == "untrusted":
+            logger.warning(
+                "PID %d en puerto 8000 responde /health/hot-path pero NO pertenece a este "
+                "proyecto (%s). NO se va a adoptar ni gestionar. "
+                "Si es un backend de otro proyecto, ignorá esta advertencia.",
+                backend_trust.pid if backend_trust.pid is not None else -1,
+                ROOT_DIR,
             )
-    else:
-        logger.info("Backend no disponible — arrancando...")
-        # El arranque inicial NO cuenta como restart para el cooldown:
-        # el cooldown mide inestabilidad del backend, no el arranque del supervisor.
-        if _restart_backend(state):
-            state["last_restart"] = _now_iso()
-            _save_state(state)
-            _ensure_recorder(state)
+            logger.error(
+                "Startup blocked: reason=untrusted_occupant pid=%d responded healthy on port 8000 — omitiendo adopción/control y esperando operador.",
+                backend_trust.pid if backend_trust.pid is not None else -1,
+            )
+            # Do NOT call _ensure_recorder() against an untrusted listener
         else:
-            logger.error("No se pudo iniciar el backend en el arranque — se reintentará en el próximo ciclo")
+            logger.info("Backend ya corriendo (sin PID rastreado) — no se necesita reinicio")
+            _ensure_recorder(state)
+    elif data is not None:
+        # Trust gate: skip restart if the degraded backend on port 8000 is not
+        # project-owned (e.g. sibling clone or manual launch without --app-dir).
+        if backend_trust.status == "untrusted":
+            logger.warning(
+                "PID %d en puerto 8000 responde /health/hot-path (degradado) pero "
+                "NO pertenece a este proyecto (%s). Omitiendo reinicio.",
+                backend_trust.pid if backend_trust.pid is not None else -1,
+                ROOT_DIR,
+            )
+            logger.error(
+                "Startup blocked: reason=untrusted_occupant pid=%d responded degraded on port 8000 — omitiendo reinicio y esperando operador.",
+                backend_trust.pid if backend_trust.pid is not None else -1,
+            )
+        else:
+            issues = data.get("issues") or ["sin detalles"]
+            logger.warning(
+                "Backend responde pero hot path está degradado al inicio — reiniciando (%s)",
+                "; ".join(issues),
+            )
+            state["last_restart_reason"] = "degraded"
+            _save_state(state)
+            if _restart_backend(state, reason="degraded"):
+                state["last_restart"] = _now_iso()
+                _save_state(state)
+                _ensure_recorder(state)
+            else:
+                logger.error(
+                    "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
+                )
+    else:
+        if backend_trust.status == "untrusted":
+            logger.error(
+                "Startup blocked: reason=untrusted_occupant pid=%d holds port 8000 without a health response — omitiendo arranque/reinicio y esperando operador.",
+                backend_trust.pid if backend_trust.pid is not None else -1,
+            )
+        else:
+            logger.info("Backend no disponible — arrancando...")
+            # El arranque inicial NO cuenta como restart para el cooldown:
+            # el cooldown mide inestabilidad del backend, no el arranque del supervisor.
+            if _restart_backend(state, initial_startup=True):
+                state["last_restart"] = _now_iso()
+                _save_state(state)
+                _ensure_recorder(state)
+            else:
+                logger.error("No se pudo iniciar el backend en el arranque — se reintentará en el próximo ciclo")
 
     # Arrancar frontend una sola vez (después del backend)
     _ensure_frontend(state)
@@ -815,25 +1509,68 @@ def _run_supervisor_loop() -> None:
             continue
 
         # Health check — usa /health/hot-path (200 = backend OK, cualquier otro = caído)
-        data = _get("/health/hot-path")
+        backend_trust, data = _get_hot_path_if_trusted()
         now = time.time()
 
         if data is not None:
+            # ── Trust gate (TOP-LEVEL): verify port 8000 occupant is project-owned
+            # BEFORE applying any healthy/degraded lifecycle logic.  An untrusted
+            # occupant (sibling clone, manual launch without --app-dir) must never
+            # trigger degradation counters, restart, cooldown, or recorder control.
+            trusted_port = backend_trust.status != "untrusted"
+            occupant_port = backend_trust.pid
+            if not trusted_port:
+                logger.debug(
+                    "Health response from untrusted port 8000 occupant (PID %s) — "
+                    "omitiendo lógica de ciclo de vida en esta iteración",
+                    occupant_port if occupant_port is not None else "desconocido",
+                )
+                logger.error(
+                    "Lifecycle blocked: reason=untrusted_occupant pid=%d responded on port 8000 — omitiendo lógica de ciclo de vida en esta iteración.",
+                    occupant_port if occupant_port is not None else -1,
+                )
+                # Still check periodic status (has its own trust gate)
+                if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
+                    _log_periodic_status(state)
+                    last_status_log_ts = now
+                continue
+
             healthy = data.get("healthy", False)
             if healthy:
                 state["hot_path_degraded_count"] = 0
+                state["backend_no_response_count"] = 0  # reset — we got a response
                 _save_state(state)
-                rec_data = _get("/recorder/depth-hf/status", timeout=3)
+
+                # ── Recorder control (port already confirmed trusted above) ──
+                # NOTE: the inner _is_port_8000_trusted() gate from previous
+                # iterations is now redundant with the top-level gate above,
+                # kept for defense-in-depth.
+                if not trusted_port:
+                    logger.debug(
+                        "Recorder status skip: puerto 8000 PID %s — "
+                        "no es de confianza. Omitiendo control del recorder.",
+                        occupant_port if occupant_port is not None else "desconocido",
+                    )
+                    # Still log periodic status (has its own trust gate)
+                    if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
+                        _log_periodic_status(state)
+                        last_status_log_ts = now
+                    continue
+
+                rec_data = _trusted_get("/recorder/depth-hf/status", timeout=3)
                 if rec_data is not None and rec_data.get("running"):
-                    # Recorder confirma que está grabando — resetear contador de fallos
+                    # Recorder confirma que está grabando — resetear todos los contadores
                     if state.get("recorder_not_running_count", 0) > 0:
                         state["recorder_not_running_count"] = 0
                         _save_state(state)
+                    if state.get("recorder_status_timeout_count", 0) > 0:
+                        state["recorder_status_timeout_count"] = 0
+                        _save_state(state)
                 elif rec_data is None:
                     # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
-                    # NO contar como fallo real: es un falso positivo frecuente bajo carga
-                    fails = state.get("recorder_not_running_count", 0) + 1
-                    state["recorder_not_running_count"] = fails
+                    # Track separately from running=false to distinguish load from crash.
+                    fails = state.get("recorder_status_timeout_count", 0) + 1
+                    state["recorder_status_timeout_count"] = fails
                     _save_state(state)
                     logger.debug(
                         "HFRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
@@ -844,7 +1581,7 @@ def _run_supervisor_loop() -> None:
                             "HFRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
                             fails,
                         )
-                        state["recorder_not_running_count"] = 0
+                        state["recorder_status_timeout_count"] = 0
                         _save_state(state)
                         _ensure_recorder(state)
                 else:
@@ -874,6 +1611,7 @@ def _run_supervisor_loop() -> None:
                 issue_summary = "; ".join(issues) if issues else "sin detalles"
                 degraded = state.get("hot_path_degraded_count", 0) + 1
                 state["hot_path_degraded_count"] = degraded
+                state["backend_no_response_count"] = 0  # got a response, reset no-response
                 _save_state(state)
                 logger.warning(
                     "Hot path degradado (%d/3) — %s",
@@ -883,9 +1621,10 @@ def _run_supervisor_loop() -> None:
                 if degraded >= 3:
                     logger.warning("Hot path degradado 3 veces seguidas — reiniciando backend")
                     state["hot_path_degraded_count"] = 0
+                    state["backend_no_response_count"] = 0
+                    state["last_restart_reason"] = "degraded"
                     _save_state(state)
-                    if _restart_backend(state):
-                        _record_successful_restart(state)
+                    if _restart_backend(state, reason="degraded"):
                         logger.info(
                             "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                         )
@@ -895,12 +1634,63 @@ def _run_supervisor_loop() -> None:
                         _save_state(state)
                 continue
         else:
-            logger.warning("Health check falló — backend no disponible")
-            state["hot_path_degraded_count"] = 0
+            if backend_trust.status == "untrusted":
+                logger.error(
+                    "Lifecycle blocked: reason=untrusted_occupant pid=%d on port 8000 returned no health response — omitiendo restart/start/cooldown y esperando operador.",
+                    backend_trust.pid if backend_trust.pid is not None else -1,
+                )
+                if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
+                    _log_periodic_status(state)
+                    last_status_log_ts = now
+                continue
+
+            if backend_trust.status == "free":
+                logger.error(
+                    "Backend esperado ausente y puerto 8000 libre — declarado caído, reiniciando inmediatamente"
+                )
+                state["backend_no_response_count"] = 0
+                state["recorder_status_timeout_count"] = 0
+                state["recorder_not_running_count"] = 0
+                state["last_restart_reason"] = "dead"
+                _save_state(state)
+                if _restart_backend(state, reason="dead"):
+                    logger.info(
+                        "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
+                    )
+                    _ensure_recorder(state)
+                else:
+                    logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
+                    _save_state(state)
+                continue
+
+            # ── Backend completamente no-responsivo ──
+            # Apply exponential backoff to distinguish busy (transient load)
+            # from dead (crash).  Do NOT restart within the backoff window.
+            no_resp = state.get("backend_no_response_count", 0) + 1
+            state["backend_no_response_count"] = no_resp
+            # Reset recorder counters: we can't reach the recorder if the
+            # backend is down — stale counts would trigger false restarts.
+            state["recorder_status_timeout_count"] = 0
+            state["recorder_not_running_count"] = 0
             _save_state(state)
 
-            if _restart_backend(state):
-                _record_successful_restart(state)
+            backoff_s = _compute_no_response_backoff(no_resp)
+            if backoff_s < NO_RESPONSE_BACKOFF_CEILING_S:
+                logger.warning(
+                    "Backend no responde (%d ciclo(s) consecutivos, backoff %.0fs) — esperando",
+                    no_resp, backoff_s,
+                )
+                continue
+
+            # Ceiling reached — declare dead and restart
+            logger.error(
+                "Backend no responde tras %d ciclos (~%ds de backoff) — declarado muerto, reiniciando",
+                no_resp, int(backoff_s),
+            )
+            state["backend_no_response_count"] = 0
+            state["last_restart_reason"] = "dead"
+            _save_state(state)
+            if _restart_backend(state, reason="dead"):
                 logger.info(
                     "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                 )
@@ -983,14 +1773,25 @@ def cmd_status() -> None:
     else:
         print(" Supervisor:  ⚫ No iniciado")
 
-    # Backend
+    # Backend — en vez de asumir que responde /recorder/depth-hf/status,
+    # verificamos ownership antes de consultar el recorder.
     backend_pid = state.get("backend_pid")
-    data = _get("/recorder/depth-hf/status", timeout=5)
+    trusted, occupant = _is_port_8000_trusted()
+    if occupant and not trusted:
+        print(f" Backend:     ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto")
+        data = None  # Evitar consultar recorder de un proceso no confiable
+    elif occupant is None:
+        data = None
+    else:
+        data = _trusted_get("/recorder/depth-hf/status", timeout=5)
+
     if data is not None:
         pid_str = f"(PID {backend_pid})" if backend_pid else ""
         print(f" Backend:     🟢 Corriendo {pid_str}".rstrip())
     else:
-        if backend_pid:
+        if occupant and not trusted:
+            pass  # Ya se imprimió arriba
+        elif backend_pid:
             print(f" Backend:     🔴 CAÍDO (último PID: {backend_pid})")
         else:
             print(" Backend:     🔴 CAÍDO")
@@ -1060,51 +1861,92 @@ def cmd_stop() -> None:
     state = _load_state()
     print("Deteniendo RTB-Flow...")
 
-    # Flush recorder
-    print("  Flusheando HFRecorder (puede tardar hasta 30s)...")
-    code, body = _post("/recorder/depth-hf/stop", timeout=35)
-    if code == 200:
-        snaps = (body or {}).get("session_snapshots", 0)
-        print(f"  HFRecorder detenido — {_fmt_n(snaps)} snapshots guardados.")
-    elif code in (404, 409):
-        print("  HFRecorder no estaba activo.")
-    elif code == 0:
-        print("  Backend no disponible — no se pudo flushear el recorder.")
-    else:
-        print(f"  HFRecorder stop: HTTP {code}")
+    # Flush recorder — only if port 8000 is trusted
+    trusted, occupant = _is_port_8000_trusted()
+    if _should_query_trusted_backend(trusted, occupant):
+        print("  Flusheando HFRecorder (puede tardar hasta 30s)...")
+        code, body = _trusted_post("/recorder/depth-hf/stop", timeout=35)
+        should_confirm_stop = True
+        if code == 200:
+            snaps = (body or {}).get("session_snapshots", 0)
+            print(f"  HFRecorder detenido — {_fmt_n(snaps)} snapshots guardados.")
+        elif code in (404, 409):
+            print("  HFRecorder no estaba activo.")
+            should_confirm_stop = False
+        elif code == 0:
+            print("  Backend no disponible — no se pudo flushear el recorder.")
+        else:
+            print(f"  HFRecorder stop: HTTP {code}")
 
-    # Polling hasta confirmar parada del recorder (máx 30s) en vez de sleep fijo
-    _wait_for_recorder_stopped(max_wait_s=30)
+        # Polling hasta confirmar parada del recorder (máx 30s)
+        if should_confirm_stop:
+            stopped_safely = _wait_for_recorder_stopped(state, max_wait_s=30)
+            if not stopped_safely:
+                print("  ⚠️  HFRecorder quedó en estado inseguro o no confirmó parada limpia.")
+                print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
+                return
+    else:
+        if occupant is not None:
+            print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
+            print("     Omitiendo flush del recorder (no se controlan procesos no confiables).")
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
+    supervisor_pid = state.get("supervisor_pid")
     if fe_pid and _pid_alive(fe_pid):
-        _kill_pid(fe_pid)
-        print(f"  Frontend (PID {fe_pid}) terminado.")
-    killed_fe = _kill_port(5173)
-    if killed_fe and killed_fe != fe_pid:
-        print(f"  Proceso en puerto 5173 (PID {killed_fe}) terminado.")
-    if not fe_pid and killed_fe is None:
+        if _is_pid_trusted_frontend(fe_pid, supervisor_pid=supervisor_pid):
+            _kill_pid(fe_pid)
+            print(f"  Frontend (PID {fe_pid}) terminado.")
+        else:
+            print(f"  ⚠️  PID frontend rastreado {fe_pid} sigue vivo pero no pertenece a este supervisor/proyecto.")
+            print("     Referencia limpiada — no se mató el proceso.")
+    listening_fe_pid = _get_pid_from_port(5173)
+    if listening_fe_pid and fe_pid and listening_fe_pid == fe_pid:
+        print(f"  ⚠️  Puerto 5173 sigue ocupado por el PID frontend rastreado {listening_fe_pid}.")
+        print("     Omitiendo kill por puerto hasta tener una validación adicional.")
+    elif listening_fe_pid:
+        print(f"  ⚠️  Puerto 5173 ocupado por PID {listening_fe_pid} no rastreado por este supervisor.")
+        print("     Omitiendo kill del listener no confiable.")
+    if not fe_pid and listening_fe_pid is None:
         print("  Frontend no encontrado (ya estaba detenido o no se usaba).")
 
-    # Kill backend
+    # Kill backend — solo si es de confianza (proyecto propio)
     backend_pid = state.get("backend_pid")
     if backend_pid and _pid_alive(backend_pid):
-        _kill_pid(backend_pid)
-        print(f"  Backend (PID {backend_pid}) terminado.")
-    killed_be = _kill_port(8000)
+        if _is_pid_trusted_backend(backend_pid):
+            _kill_pid(backend_pid)
+            print(f"  Backend (PID {backend_pid}) terminado.")
+        else:
+            print(f"  ⚠️  PID rastreado {backend_pid} sigue vivo pero NO pertenece al proyecto.")
+            print(f"     Referencia limpiada — no se mató el proceso.")
+    killed_be = _safe_kill_port_8000(state)
     if killed_be and killed_be != backend_pid:
-        print(f"  Proceso residual en puerto 8000 (PID {killed_be}) terminado.")
-    if not backend_pid and killed_be is None:
-        print("  Backend no encontrado (ya estaba detenido).")
+        print(f"  Proceso residual del proyecto en puerto 8000 (PID {killed_be}) terminado.")
+    if killed_be is None:
+        still_occupied = _get_pid_from_port(8000)
+        if still_occupied:
+            print(f"  ⚠️  Puerto 8000 ocupado por PID {still_occupied} que NO pertenece al proyecto.")
+            print(f"     Liberá el puerto manualmente antes de arrancar de nuevo.")
+        elif not backend_pid:
+            print("  Backend no encontrado (ya estaba detenido).")
 
     # Kill supervisor
     sup_pid = state.get("supervisor_pid")
     if sup_pid and sup_pid != os.getpid() and _pid_alive(sup_pid):
-        _kill_pid(sup_pid)
-        print(f"  Supervisor (PID {sup_pid}) terminado.")
+        if _is_pid_trusted_supervisor(sup_pid):
+            _kill_pid(sup_pid)
+            print(f"  Supervisor (PID {sup_pid}) terminado.")
+        else:
+            print(f"  ⚠️  PID de supervisor rastreado {sup_pid} sigue vivo pero no pertenece a este supervisor/script.")
+            print("     Referencia limpiada — no se mató el proceso.")
     elif sup_pid and not _pid_alive(sup_pid):
         print("  Supervisor ya estaba detenido.")
+
+    # Cazar backends huérfanos (procesos uvicorn backend.main que perdieron
+    # el puerto 8000 pero siguen corriendo — ej. de sesiones previas).
+    orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
+    if orphans_killed:
+        print(f"  {orphans_killed} backend(s) huérfano(s) terminado(s).")
 
     # Limpiar estado
     state["backend_pid"] = None

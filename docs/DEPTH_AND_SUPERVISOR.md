@@ -33,6 +33,15 @@
   `timestamp(int64 ms), mark_price(float64), bid_price_0..19, bid_qty_0..19, ask_price_0..19, ask_qty_0..19`
 - **Buffer:** 3.600 registros en memoria (1h) → flush non-blocking via `asyncio.run_in_executor`
 - **Append:** si el archivo del día ya existe, hace concat + deduplicación por timestamp
+- **Single-writer safety:** Usa un marker atómico (`depth_snapshots/.writer_lock`) creado
+  con `os.O_CREAT | os.O_EXCL`. Solo una instancia puede grabar al mismo directorio.
+  El marker contiene PID + timestamp de inicio. Se libera en `stop()` ordenado.
+  El supervisor barre markers huérfanos al arrancar (`_sweep_stale_depthhf_marker`).
+- **Sidecar recovery:** Si un Parquet existente está corrupto, los nuevos datos se
+  escriben a `*recovery_*.parquet` (NUNCA se sobreescribe el original). Los sidecars
+  se reportan en `get_status()` (`recovery_sidecars_count`, `recovery_sidecars`) y
+  se loguean en cada `start()`. El operador debe revisarlos y resolverlos manualmente;
+  el sistema NO los auto-mergea.
 - **Tamaño estimado:** ~50-80 MB/día · ~350-560 MB/semana · ~1,5-2,5 GB/mes
 - **Auto-limpieza:** NO. El usuario limpia manualmente via CLI o API.
 - **Shutdown:** flush automático del buffer al cerrar el backend (estuviera corriendo o no)
@@ -63,14 +72,33 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
 Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHFRecorder corriendo sin intervención manual. Solo stdlib + `requests`.
 
 ### Qué hace
-- **Health check cada 30s:** `GET /api/recorder/depth-hf/status`. Si no responde en 5s → backend caído.
+- **Health check cada 30s:** `GET /api/health/hot-path`. Requiere `healthy: true`
+  (no solo HTTP 200). Si no responde en 5s → backend caído.
+- **Trust gate (port-8000 ownership):** Antes de cualquier acción de control
+  (kill, restart, flush, recorder), el supervisor verifica que el ocupante del
+  puerto 8000 pertenezca a este proyecto mediante `BackendTrust` y el marcador
+  `--app-dir <ROOT_DIR>`. Procesos no confiables reciben ERROR log + wait; NUNCA
+  se matan ni se gestionan. Ver `docs/SUPERVISOR_DATA_SAFETY_CONTRACT.md` para la
+  lista completa de invariantes.
 - **Reinicio automático del backend:**
-  1. Mata el proceso en puerto 8000 (`netstat -ano + taskkill /PID /F`)
-  2. Espera 3s para liberar el puerto
-  3. Lanza `uvicorn backend.main:app --host 0.0.0.0 --port 8000`
-  4. Polling hasta 30s esperando que responda
-  5. Espera 10s adicionales (conexiones WS de Binance)
-  6. Inicia el DepthHFRecorder (retry x3 con 5s entre intentos; 409 = ya activo)
+  1. `confirm_stop()`: flush del DepthHF recorder + confirmar detenido (protegido
+     por trust gate — solo flushea recorders de backends confiables).
+  2. `_safe_kill_port_8000()`: mata el proceso en puerto 8000 SOLO si pertenece
+     al proyecto (revalida trust con `_is_pid_trusted_backend()` antes de cualquier
+     kill, incluso cuando el PID matchea el estado rastreado — previene
+     colisión por reutilización de PID del OS).
+  3. Espera 3s para liberar el puerto
+  4. Lanza `uvicorn backend.main:app --app-dir <ROOT_DIR> --host 0.0.0.0 --port 8000`
+  5. Polling hasta 30s esperando que responda con `healthy: true`
+  6. Espera 10s adicionales (conexiones WS de Binance)
+  7. Inicia el DepthHFRecorder (retry x3 con 5s entre intentos; 409 = ya activo).
+     Gated behind trust: nunca inicia un recorder contra un backend no confiable.
+- **Cooldown con backoff específico por razón:** El supervisor distingue busy
+  (carga transitoria ≤ 90s) de dead (sin respuesta tras el ceiling) mediante
+  backoff exponencial (`_compute_no_response_backoff()`: base 5s, ceiling 90s).
+  Contadores separados por modo de falla: `backend_no_response_count`,
+  `hot_path_degraded_count`, `recorder_status_timeout_count`,
+  `recorder_not_running_count`. Ver invariante I-3 en el contrato de seguridad.
 - **Arranque del frontend (una sola vez al inicio):**
   - Si el puerto 5173 ya está ocupado → detecta el PID y no hace nada
   - Si no → lanza `npm run dev` desde `frontend/` con `shell=True` (Windows PATH)

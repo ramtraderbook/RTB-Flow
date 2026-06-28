@@ -66,6 +66,8 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, field_validator
 
+from backend_nautilus.heartbeat_contract import HEARTBEAT_STALE_S
+
 # Bare strategy name: must START with an alphanumeric, then letters/digits/_/./-.
 # Leading-alphanumeric requirement blocks dash-prefixed names (e.g. "--testnet")
 # that would otherwise be parsed as a flag by the runner's argparse. Also blocks
@@ -85,7 +87,8 @@ _SESSION_LOG = _PROJECT_ROOT / "logs" / "live_paper_session.log"
 _STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
 _SESSIONS_DIR = _PROJECT_ROOT / "logs" / "sessions"  # per-session dirs (PR2b)
 _POLL_INTERVAL_S = 0.5
-_HEARTBEAT_STALE_S = 6.0  # seconds; publisher writes every 0.5s, so 6s detects dead orphan
+# _HEARTBEAT_STALE_S ← re-exported from backend_nautilus.heartbeat_contract (shared constant)
+_HEARTBEAT_STALE_S = HEARTBEAT_STALE_S
 
 # ── Start-guard lock — prevents concurrent /start calls from spawning duplicate
 # singleton processes.  Per-session start (future) would use a different lock or

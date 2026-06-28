@@ -5,12 +5,27 @@ import logging
 import os
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 logger = logging.getLogger(__name__)
 
 
 class DataLoader:
     """Lee archivos Parquet descargados y los expone como DataFrames."""
+
+    _AVAILABILITY_SCHEMA_COLUMNS: dict[str, tuple[str, ...]] = {
+        "klines_1m": (
+            "open_time",
+            "close_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+        ),
+        "aggTrades": ("timestamp", "price", "quantity", "is_buyer_maker"),
+        "depth_snapshots": ("timestamp", "mark_price"),
+    }
 
     def __init__(self, data_dir: str = "data") -> None:
         self.data_dir = data_dir
@@ -184,11 +199,21 @@ class DataLoader:
         for date in dates:
             date_str = date
             primary_path = os.path.join(primary_dir, f"{date_str}.parquet")
-            primary_ok = os.path.exists(primary_path)
+            primary_ok = DataLoader._validate_parquet_structural(
+                primary_path,
+                expected_columns=DataLoader._AVAILABILITY_SCHEMA_COLUMNS.get(
+                    primary_type
+                ),
+            )
 
             if secondary_dir:
                 secondary_path = os.path.join(secondary_dir, f"{date_str}.parquet")
-                secondary_ok = os.path.exists(secondary_path)
+                secondary_ok = DataLoader._validate_parquet_structural(
+                    secondary_path,
+                    expected_columns=DataLoader._AVAILABILITY_SCHEMA_COLUMNS.get(
+                        secondary_type
+                    ),
+                )
             else:
                 secondary_ok = True
 
@@ -237,9 +262,7 @@ class DataLoader:
                 }
                 continue
 
-            parquet_files = sorted(
-                f for f in os.listdir(dir_path) if f.endswith(".parquet")
-            )
+            parquet_files = sorted(self._iter_canonical_day_parquet_files(dir_path))
 
             if not parquet_files:
                 result[mode_key] = {
@@ -264,6 +287,41 @@ class DataLoader:
             }
 
         return result
+
+    # ------------------------------------------------------------------
+    # Parquet structural validation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_parquet_structural(
+        path: str, expected_columns: list[str] | tuple[str, ...] | None = None
+    ) -> bool:
+        """Check whether a parquet file is structurally valid (readable footer/schema).
+
+        Uses Parquet footer/schema metadata only. Does NOT load the full payload.
+        Optionally validates expected column names from the schema metadata.
+
+        Returns:
+            True if the parquet file is readable and non-empty.
+            False if missing, corrupt, empty, or otherwise unreadable.
+        """
+        if not os.path.exists(path):
+            return False
+        try:
+            parquet_file = pq.ParquetFile(path)
+        except Exception:
+            return False
+        metadata = parquet_file.metadata
+        if metadata is None or metadata.num_rows <= 0:
+            return False
+
+        schema = parquet_file.schema
+        if expected_columns:
+            schema_names = set(schema.names)
+            if not set(expected_columns).issubset(schema_names):
+                return False
+
+        return True
 
     # ------------------------------------------------------------------
     # Helpers privados
@@ -321,3 +379,12 @@ class DataLoader:
     def _get_dir(self, symbol: str, data_type: str) -> str:
         """Retorna path completo: data_dir/symbol/data_type/"""
         return os.path.join(self.data_dir, symbol.lower(), data_type)
+
+    @staticmethod
+    def _iter_canonical_day_parquet_files(dir_path: str) -> list[str]:
+        """List canonical YYYY-MM-DD parquet files, excluding recovery sidecars."""
+        return [
+            fname
+            for fname in os.listdir(dir_path)
+            if fname.endswith(".parquet") and ".recovery_" not in fname
+        ]
