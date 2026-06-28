@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from typing import Any
 
@@ -1781,6 +1782,7 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     # Preconstruir catalog_snapshot desde el runtime ANTES de persistir el run.
     # El worker subprocess no tiene acceso al IndicatorRegistry live del backend,
     # así que debe arrancar con el snapshot ya embebido en DB.
+    _t_catalog = time.perf_counter()
     try:
         if not run_config.catalog_snapshot.get("allowed_catalog"):
             allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
@@ -1819,7 +1821,10 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             ),
         )
 
+    logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
+
     # Persistir el run en DB — incluye config_json con designer embebido
+    _t_db = time.perf_counter()
     try:
         # Enriquecer config_json con la config del designer para que el worker pueda reconstruirla
         designer_dict = {
@@ -1849,6 +1854,8 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     except Exception as exc:
         logger.error("Error creando LLM run en DB: %s", exc)
         raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+
+    logger.info("[llm_run timing] DB staging (save_llm_run + merge_config): %.1fs", time.perf_counter() - _t_db)
 
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
     from backend.storage.database import DB_PATH as _DB_PATH
