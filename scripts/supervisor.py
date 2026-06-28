@@ -287,11 +287,22 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _kill_pid(pid: int) -> None:
-    """Mata un proceso por PID (taskkill /F)."""
+def _kill_pid(pid: int, tree: bool = False) -> None:
+    """Mata un proceso por PID (taskkill /F).
+
+    Con ``tree=True`` agrega ``/T`` para reapear también la descendencia del
+    proceso. Es necesario para el frontend: ``npm run dev`` lanza un hijo
+    ``vite`` (node) que es quien realmente escucha en el puerto 5173, así que
+    matar solo el PID del npm padre deja al hijo vite huérfano agarrando el
+    puerto. ``tree=True`` SOLO debe usarse sobre un PID cuya pertenencia al
+    proyecto ya fue validada (``/T`` mata a toda la descendencia)."""
+    cmd = ["taskkill", "/PID", str(pid)]
+    if tree:
+        cmd.append("/T")
+    cmd.append("/F")
     try:
         subprocess.run(
-            ["taskkill", "/PID", str(pid), "/F"],
+            cmd,
             capture_output=True, timeout=10,
         )
     except Exception as exc:
@@ -1308,7 +1319,7 @@ def _graceful_shutdown(state: dict) -> None:
     supervisor_pid = state.get("supervisor_pid")
     if fe_pid and _pid_alive(fe_pid):
         if _is_pid_trusted_frontend(fe_pid, supervisor_pid=supervisor_pid):
-            _kill_pid(fe_pid)
+            _kill_pid(fe_pid, tree=True)
             logger.info("Frontend (PID %d) terminado", fe_pid)
         else:
             logger.warning(
@@ -1895,7 +1906,7 @@ def cmd_stop() -> None:
     supervisor_pid = state.get("supervisor_pid")
     if fe_pid and _pid_alive(fe_pid):
         if _is_pid_trusted_frontend(fe_pid, supervisor_pid=supervisor_pid):
-            _kill_pid(fe_pid)
+            _kill_pid(fe_pid, tree=True)
             print(f"  Frontend (PID {fe_pid}) terminado.")
         else:
             print(f"  ⚠️  PID frontend rastreado {fe_pid} sigue vivo pero no pertenece a este supervisor/proyecto.")

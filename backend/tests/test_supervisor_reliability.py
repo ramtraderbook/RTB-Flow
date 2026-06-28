@@ -305,7 +305,7 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=30.0: True)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else None)
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
@@ -318,6 +318,28 @@ class TestFrontendOwnershipSafety:
         assert killed_pids == [11111]
         assert kill_port_calls == []
 
+    def test_graceful_shutdown_tree_kills_trusted_frontend_to_reap_vite_child(self, monkeypatch):
+        """The automated watchdog teardown must also tree-kill the trusted
+        frontend so the vite child on 5173 is reaped, not just the manual
+        cmd_stop path."""
+        from scripts.supervisor import _graceful_shutdown
+
+        kill_calls: list[tuple[int, bool]] = []
+
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=30.0: True)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append((pid, tree)))
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
+
+        state = {"backend_pid": None, "frontend_pid": 11111, "in_cooldown": False, "cooldown_until": None}
+        _graceful_shutdown(state)
+
+        assert (11111, True) in kill_calls, "watchdog teardown must tree-kill the trusted frontend"
+
     def test_graceful_shutdown_skips_stale_frontend_pid(self, monkeypatch):
         from scripts.supervisor import _graceful_shutdown
 
@@ -327,7 +349,7 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=30.0: True)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else None)
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
@@ -359,7 +381,7 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else 33333)
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or port)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: kill_port_calls.append(8000) or 33333)
@@ -443,7 +465,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: kill_calls.append("port-8000") or 12345)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: kill_calls.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append(pid))
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: kill_calls.append(("orphans", exclude_pid)) or 1)
         monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
 
@@ -481,7 +503,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -494,6 +516,38 @@ class TestCmdStopOwnershipSafety:
         assert killed_pids == [11111]
         assert kill_port_calls == []
         assert "Frontend (PID 11111) terminado." in out
+
+    def test_cmd_stop_tree_kills_trusted_frontend_to_reap_vite_child(self, monkeypatch, capsys):
+        """Killing the trusted frontend must use tree=True so the vite child
+        listening on 5173 (spawned by `npm run dev`) is reaped, not orphaned."""
+        from scripts.supervisor import cmd_stop
+
+        kill_calls: list[tuple[int, bool]] = []
+
+        monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {
+                "backend_pid": None,
+                "frontend_pid": 11111,
+                "supervisor_pid": None,
+                "in_cooldown": False,
+                "cooldown_until": None,
+            },
+        )
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append((pid, tree)))
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        # After the tree kill the vite child is gone, so 5173 reports no listener.
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+
+        assert (11111, True) in kill_calls, "trusted frontend must be tree-killed"
 
     def test_cmd_stop_skips_untrusted_frontend_pid_and_listener(self, monkeypatch, capsys):
         from scripts.supervisor import cmd_stop
@@ -515,7 +569,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -565,7 +619,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._get_process_info", fake_process_info)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -596,7 +650,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 33333)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: pid == 33333)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -627,7 +681,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 33333)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: False)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -675,7 +729,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -717,7 +771,7 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -1270,7 +1324,7 @@ class TestUntrustedActionBlock:
             "scripts.supervisor._is_pid_trusted_backend", lambda pid: False,
         )
         monkeypatch.setattr(
-            "scripts.supervisor._kill_pid", lambda pid: None,
+            "scripts.supervisor._kill_pid", lambda pid, tree=False: None,
         )
         monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
 

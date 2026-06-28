@@ -296,7 +296,7 @@ class TestSafeKillPort8000Trust:
             "scripts.supervisor._get_pid_from_port", lambda port: tracked_pid
         )
         monkeypatch.setattr(
-            "scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid)
+            "scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid)
         )
         # _is_pid_trusted_backend MUST be called (revalidation)
         monkeypatch.setattr(
@@ -323,7 +323,7 @@ class TestSafeKillPort8000Trust:
             "scripts.supervisor._get_pid_from_port", lambda port: port_pid
         )
         monkeypatch.setattr(
-            "scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid)
+            "scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid)
         )
         monkeypatch.setattr(
             "scripts.supervisor._find_rtb_backend_pids",
@@ -408,7 +408,7 @@ class TestSafeKillPort8000Trust:
             "scripts.supervisor._get_pid_from_port", lambda port: tracked_pid
         )
         monkeypatch.setattr(
-            "scripts.supervisor._kill_pid", lambda pid: killed_pids.append(pid)
+            "scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid)
         )
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
@@ -1329,7 +1329,7 @@ class TestStartupDegradedUntrustedPort:
             sup, "_find_rtb_backend_pids", lambda exclude_pid: []
         )
         monkeypatch.setattr(sup, "_is_pid_trusted_backend", lambda pid: False)
-        monkeypatch.setattr(sup, "_kill_pid", lambda pid: None)
+        monkeypatch.setattr(sup, "_kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr(sup, "_kill_port", lambda port: None)
         monkeypatch.setattr(sup, "_kill_all_rtb_backends", lambda exclude_pid: 0)
         monkeypatch.setattr(
