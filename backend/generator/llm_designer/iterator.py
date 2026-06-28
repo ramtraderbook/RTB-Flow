@@ -2632,7 +2632,30 @@ class StrategyIterator:
                 "failures": result.filter_failures,
             }
             if fitness_result is not None:
-                fitness_payload.update(fitness_result.to_dict())
+                if hasattr(fitness_result, "to_dict"):
+                    # Legacy path: real FitnessResult dataclass.
+                    fitness_payload.update(fitness_result.to_dict())
+                else:
+                    # Nautilus Cribado path: fitness_result is a lightweight
+                    # namespace (see _fitness_row_to_iteration_result) without
+                    # to_dict. Backfill the fields save_llm_iteration persists
+                    # from the namespace + metrics so the iteration row records
+                    # the real screening result instead of staying stuck at the
+                    # provisional 'backtesting' outcome with null metrics.
+                    _m = metrics or {}
+                    fitness_payload.update({
+                        "fitness_score": getattr(fitness_result, "fitness_score", result.fitness_score),
+                        "passes_filters": getattr(fitness_result, "passes_filters", result.passed),
+                        "filter_failures": getattr(fitness_result, "filter_failures", result.filter_failures),
+                        "profit_factor": _m.get("profit_factor"),
+                        "win_rate": _m.get("win_rate"),
+                        "max_drawdown_pct": _m.get("max_drawdown_pct"),
+                        "total_trades": _m.get("total_trades"),
+                        "net_profit": _m.get("total_pnl"),
+                        "max_consecutive_losses": _m.get("max_consecutive_losses"),
+                        "sharpe": _m.get("sharpe_ratio"),
+                        "avg_duration_minutes": (_m.get("avg_duration_seconds") or 0.0) / 60.0,
+                    })
 
             # audit_blob: SOLO el audit del contrato v2 {hypothesis, why_changed,
             # expected_frequency, main_risk}. Si el modelo respondió en formato

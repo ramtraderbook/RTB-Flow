@@ -347,6 +347,81 @@ def test_feedback_loop_metrics_in_next_iteration():
     )
 
 
+# ── Regression: Nautilus iteration row persists terminal outcome + metrics ────
+
+def test_persist_iteration_nautilus_namespace_does_not_swallow():
+    """Nautilus path: _persist_iteration must persist the terminal row.
+
+    Regression for the bug where _fitness_row_to_iteration_result returns a
+    SimpleNamespace (no .to_dict()), so _persist_iteration raised
+    AttributeError, swallowed it, and left the iteration row stuck at the
+    provisional 'backtesting' outcome with null metrics — even though the
+    Cribado backtest produced a real fitness score. The fix backfills the
+    persisted fields from the namespace + metrics instead of crashing.
+    """
+    from backend.generator.llm_designer.iterator import (
+        IterationOutcome,
+        IterationResult,
+    )
+
+    iterator = _make_iterator(use_nautilus=True)
+    iterator._storage.save_llm_iteration = AsyncMock(return_value=1)
+
+    # Shape produced by _fitness_row_to_iteration_result for a Cribado micro-run.
+    fitness_ns = SimpleNamespace(
+        fitness_score=0.2012,
+        passes_filters=False,
+        filter_failures=["pf<1"],
+    )
+    metrics = {
+        "total_trades": 42,
+        "total_pnl": -13.5,
+        "profit_factor": 0.88,
+        "win_rate": 39.0,
+        "max_drawdown_pct": 7.2,
+        "avg_trade": -0.32,
+        "sharpe_ratio": -0.4,
+        "sortino_ratio": 0.0,
+        "avg_duration_seconds": 1800.0,
+        "max_consecutive_losses": 5,
+        "result_class": "SCREENING",
+    }
+
+    result = IterationResult(iteration=2, outcome=IterationOutcome.FAIL_FITNESS)
+    result.strategy_name = "long_cvd_momentum_high_vol"
+    result.yaml_content = "name: x\ndirection: LONG\n"
+    result.fitness_score = 0.2012
+    result.passed = False
+    result.filter_failures = ["pf<1"]
+
+    asyncio.run(
+        iterator._persist_iteration(
+            result=result,
+            iteration_number=2,
+            metrics=metrics,
+            equity_curve=[],
+            trades=[],
+            fitness_result=fitness_ns,
+        )
+    )
+
+    # With the bug, the AttributeError fired before this call → never invoked.
+    assert iterator._storage.save_llm_iteration.await_count == 1, (
+        "save_llm_iteration must be called for the Nautilus namespace shape"
+    )
+    _, kwargs = iterator._storage.save_llm_iteration.await_args
+    fp = kwargs["fitness_result"]
+    assert fp["fitness_score"] == 0.2012
+    assert fp["profit_factor"] == 0.88
+    assert fp["win_rate"] == 39.0
+    assert fp["total_trades"] == 42
+    assert fp["net_profit"] == -13.5          # mapped from metrics['total_pnl']
+    assert fp["sharpe"] == -0.4               # mapped from metrics['sharpe_ratio']
+    assert abs(fp["avg_duration_minutes"] - 30.0) < 1e-9  # 1800s / 60
+    # Terminal outcome propagates so the row leaves 'backtesting'.
+    assert kwargs["backtest_result"]["outcome"] == "fail_fitness"
+
+
 # ── Import isolation ──────────────────────────────────────────────────────────
 
 def test_no_backend_nautilus_import_in_main_process():
