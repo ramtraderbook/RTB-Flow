@@ -12,7 +12,12 @@ export default defineConfig({
       },
       '/api': {
         target: 'http://127.0.0.1:8000',
-        ws: true,
+        // NO ws here: this block proxies plain HTTP REST. With `ws: true`,
+        // http-proxy treats the route as websocket-capable and hangs POST
+        // requests that carry a body (GETs still pass), which made every
+        // generator/manual/cache POST from the UI time out. The websocket
+        // upgrade is handled by the more specific `/api/ws` block above.
+        changeOrigin: true,
       },
     },
   },
