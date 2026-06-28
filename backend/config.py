@@ -189,8 +189,36 @@ settings = Settings()
 
 # ── Nautilus integration ──────────────────────────────────────────────────────
 # Path to the .venv-nautilus Python interpreter used to spawn the Nautilus
-# batch worker subprocess.  Source of truth is .env (Settings.nautilus_venv_path);
-# falls back to the NAUTILUS_VENV_PATH environment variable for scripts that run
-# outside the FastAPI process. Empty string if unset (caller must validate).
-# Set in .env:  NAUTILUS_VENV_PATH=C:/path/to/.venv-nautilus/Scripts/python.exe
-NAUTILUS_VENV_PATH: str = settings.nautilus_venv_path or os.environ.get("NAUTILUS_VENV_PATH", "")
+# batch worker subprocess.  Resolution order:
+#   1. Explicit config: .env (Settings.nautilus_venv_path) or NAUTILUS_VENV_PATH
+#      environment variable — used only if it points to an existing executable.
+#   2. Auto-detected repo-local venv: <repo_root>/.venv-nautilus/{Scripts/python.exe
+#      on Windows | bin/python on POSIX} — so a standard checkout works out of the
+#      box without manual .env configuration.
+#   3. Empty string if neither resolves (caller must validate and surface a clear
+#      error). A stale/incorrect explicit path no longer silently breaks the
+#      Nautilus path: it is ignored in favour of the auto-detected venv when present.
+# Override only needed for non-standard venv locations:
+#   NAUTILUS_VENV_PATH=C:/path/to/.venv-nautilus/Scripts/python.exe
+def _resolve_nautilus_venv_path() -> str:
+    """Resolve the Nautilus venv Python executable (see resolution order above)."""
+    configured = settings.nautilus_venv_path or os.environ.get("NAUTILUS_VENV_PATH", "")
+    if configured and os.path.isfile(configured):
+        return configured
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    venv_dir = os.path.join(repo_root, ".venv-nautilus")
+    candidates = (
+        os.path.join(venv_dir, "Scripts", "python.exe"),  # Windows
+        os.path.join(venv_dir, "bin", "python"),          # POSIX
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+
+    # Neither an existing explicit path nor an auto-detected venv: keep the
+    # configured value (may be empty) so the caller's validation reports it.
+    return configured
+
+
+NAUTILUS_VENV_PATH: str = _resolve_nautilus_venv_path()
