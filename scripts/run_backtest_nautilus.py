@@ -194,6 +194,15 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Extra latency (ms) added specifically to order cancellations, on top of --latency-ms. Default 0.0.",
     )
     parser.add_argument(
+        "--native-bracket-exits",
+        action="store_true",
+        help="(Option A, opt-in) Submit SL/TP as native reduce-only bracket orders "
+             "(STOP_MARKET + LIMIT, OCO) to the SimulatedExchange so they fill "
+             "intrabar in real tick order, instead of the 5m bar-close low->high->close "
+             "heuristic. Only affects nautilus_trade_fill. Default off = current "
+             "behavior. Never touches the Cribado cache.",
+    )
+    parser.add_argument(
         "--max-ticks",
         type=int,
         default=0,
@@ -1265,6 +1274,7 @@ def main() -> None:
         date_to=args.date_to,
         mode=args.mode,
         execution_mode=args.execution_mode,
+        native_bracket_exits=args.native_bracket_exits,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
@@ -1714,6 +1724,14 @@ def main() -> None:
         "insert": args.insert_latency_ms,
         "cancel": args.cancel_latency_ms,
     }
+    # Auditable: which exit-decision model produced these fills. "native_bracket"
+    # only when bracket exits are on AND native fills are used; otherwise the
+    # current 5m bar-close low->high->close heuristic.
+    metrics["exit_model"] = (
+        "native_bracket"
+        if config.native_bracket_exits and config.execution_mode == "nautilus_trade_fill"
+        else "bar_close_heuristic"
+    )
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,

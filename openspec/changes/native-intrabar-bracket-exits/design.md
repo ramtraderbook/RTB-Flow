@@ -171,3 +171,30 @@ The exchange MUST decide SL vs TP by which price the tick stream touched first.
 2. TP as plain LIMIT (D2) vs post-only maker — accept occasional taker TP?
 3. Default-flip criteria: what PnL/win-rate delta vs legacy is "expected" vs
    "needs investigation" before flipping the default?
+
+## 9. Phase 1 oracle findings (BLOCKING — surfaced before implementation)
+
+The fidelity oracle (`test_native_bracket_exits.py`) proved part of the contract
+and uncovered a blocker that **re-opens the SL leg design**:
+
+- **F1 (proven):** native **TP LIMIT** fills by tick order from `TradeTick`s — the
+  "tick order decides" contract holds for the take-profit side. ✅
+- **F2 (BLOCKER):** native **SL `STOP_MARKET` does NOT trigger from `TradeTick`s**
+  with any venue config tried (`trigger_type=LAST_PRICE`, `reject_stop_orders=False`,
+  `bar_execution=False`). The simulated venue evaluates stop triggers against
+  book/quote state, which trade-only aggTrade data never populates. **This breaks
+  the assumption behind the SL leg.** Resolution options to evaluate FIRST:
+    - **(a)** Feed the `SimulatedExchange` **synthetic `QuoteTick`s derived from
+      trades** (e.g. last trade as bid=ask) so stop triggers fire — keeps SL native
+      and fully intrabar, but adds a data-shaping step to the replay venue.
+    - **(b)** Keep **SL as a per-tick strategy-monitored** market close (check
+      `current_sl` in `on_trade_tick`) while **TP stays a native LIMIT**. Hybrid:
+      TP gets true intrabar-limit fidelity; SL gets tick-granular (not bar) but
+      still strategy-submitted. Simpler, no venue data-shaping, partially closes
+      the gap.
+    - **(c)** Use `LIMIT`/`MARKET_IF_TOUCHED` constructions that DO fill from
+      trades for the stop — needs verification.
+  **Decision required before Phase 2 brackets.** Recommendation: prototype (a)
+  first (most faithful); fall back to (b) if quote-shaping proves fragile.
+- **F3 (test infra):** multiple `BacktestEngine`s in one process panic the Rust
+  logger; bracket tests must isolate engines (one per process/subprocess).

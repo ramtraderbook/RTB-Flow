@@ -29,6 +29,14 @@ class BacktestConfig:
     # Modo de ejecución
     execution_mode: ExecutionMode = "nautilus_trade_fill"
 
+    # Exits intrabar via órdenes nativas (Opción A). Opt-in: cuando True y
+    # execution_mode == nautilus_trade_fill, SL/TP se submiten como órdenes
+    # protectoras reduce-only al SimulatedExchange (fill intrabar por orden de tick)
+    # en vez de evaluarse al cierre de vela 5m con la heurística low->high->close.
+    # Default False = comportamiento actual (baseline de fidelidad intacto).
+    # NUNCA afecta el Cribado (cache usa nautilus_cache_evaluator, path aparte).
+    native_bracket_exits: bool = False
+
     # Capital y costos
     initial_capital: float = 500.0   # USDT
     maker_fee: float = 0.0002        # 0.02%
