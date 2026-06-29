@@ -14,6 +14,16 @@ def _bare_strategy() -> YAMLSignalStrategy:
     strat._native_submitted_client_ids = set()
     strat._pending_native_exit_reason = None
     strat._pending_native_exit = None
+    # __new__ bypasses __init__, so attributes the exercised exit paths read must
+    # be set explicitly. The native exit path reads _config.execution_gate
+    # (_submit_native_exit) and _config.execution_mode/live_mode
+    # (_record_native_end_of_data_synthetic_close); a bare SimpleNamespace mirrors
+    # the production defaults without pulling in a full BacktestConfig.
+    strat._config = SimpleNamespace(
+        execution_mode="nautilus_trade_fill",
+        live_mode=False,
+        execution_gate=None,
+    )
     strat._current_position = OpenPosition(
         strategy_name="s",
         direction="LONG",
@@ -24,6 +34,7 @@ def _bare_strategy() -> YAMLSignalStrategy:
         tp1_price=51_000.0,
     )
     strat._native_open_trade = {"entry_quantity": 0.02}
+    strat.native_trade_history = []  # on_stop logs len(native_trade_history)
     return strat
 
 
@@ -83,7 +94,16 @@ def test_low_before_high_close_order_is_preserved_in_on_bar():
         return False
 
     strat._check_exit_at_price = _check
-    bar = SimpleNamespace(bar_type="5m", ts_event=5_000_000_000)
+    # on_bar reads the exit-loop prices directly from the Bar event's own
+    # low/high/close (the bar-event fidelity fix), NOT from the registry, so the
+    # fake bar must carry them. Order asserted below is low -> high -> close.
+    bar = SimpleNamespace(
+        bar_type="5m",
+        ts_event=5_000_000_000,
+        low=49_000.0,
+        high=51_000.0,
+        close=50_500.0,
+    )
 
     YAMLSignalStrategy.on_bar(strat, bar)
 
