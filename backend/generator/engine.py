@@ -547,8 +547,13 @@ class GeneratorEngine:
         # UI shows accumulated passed/failed (not 0/1 for the current iteration).
         self._llm_passed_running = 0
 
-        # 5. Registrar puente progreso iterator → engine
-        #    Si el StrategyIterator expone register_iteration_callback, usarlo.
+        # 5. Registrar puente progreso iterator → engine.
+        #    NOTA: StrategyIterator hoy NO expone register_iteration_callback
+        #    (solo register_activity_callback), así que este puente está inactivo:
+        #    _emit_llm_progress y el contador _llm_passed_running no se ejecutan en
+        #    runs actuales. El progreso per-iteración del loop LLM se observa por
+        #    polling de la DB (/llm/runs/{id}/status + /iterations), no por WS. El
+        #    contador queda correcto (acumulativo + reset por run) por si se cablea.
         try:
             if hasattr(iterator, "register_iteration_callback"):
                 async def _on_iteration(iter_result: LLMIterationResult) -> None:

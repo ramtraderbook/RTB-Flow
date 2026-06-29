@@ -119,9 +119,13 @@ class MemoryReader:
                 or "UNKNOWN"
             )
 
-        # SCREENING (and untagged legacy) entries carry APPROXIMATE Cribado PnL/WR,
-        # not validated edge. Never present them to the LLM as "edge validado".
-        any_screening = any(_rc(e) != "VALIDATED" for e in entries)
+        # Distinguish the engine that produced each entry's metrics:
+        #   SCREENING = Cribado (APPROXIMATE PnL/WR) — never present as validated edge.
+        #   UNKNOWN   = legacy entry written before result_class existed; engine
+        #               unknown, so neither claim it is approximate NOR validated.
+        #   VALIDATED = faithful replay.
+        any_screening = any(_rc(e) == "SCREENING" for e in entries)
+        any_unknown = any(_rc(e) == "UNKNOWN" for e in entries)
 
         lines = [
             "## Estrategias que pasaron evaluación en runs anteriores",
@@ -138,6 +142,13 @@ class MemoryReader:
                 "NO son edge validado: son candidatas de screening que deben confirmarse con un ",
                 "Replay Nautilus fresco. Usalas como pista de qué triggers/patrones generaron ",
                 "señales, NO como prueba de rentabilidad.",
+                "",
+            ]
+        if any_unknown:
+            lines += [
+                "**Nota:** las marcadas `[UNKNOWN]` son entradas previas a que se registrara el ",
+                "motor de evaluación; su fidelidad no está determinada. No asumas que son edge ",
+                "validado ni que son aproximadas — usalas solo como referencia de patrón/trigger.",
                 "",
             ]
         lines += [
@@ -160,7 +171,10 @@ class MemoryReader:
                 f"trailing={geo.get('trailing_enabled')} | "
                 f"ctx_inval={geo.get('context_invalidation')}"
             )
-            metrics_label = "Validation" if rc == "VALIDATED" else "Screening (Cribado · APROX, no validado)"
+            metrics_label = {
+                "VALIDATED": "Validation",
+                "SCREENING": "Screening (Cribado · APROX, no validado)",
+            }.get(rc, "Métricas (motor desconocido · fidelidad no determinada)")
             lines.append(
                 f"- **{metrics_label}:** PF={float(val.get('pf') or 0.0):.2f} | "
                 f"WR={float(val.get('win_rate') or 0.0):.1f}% | "

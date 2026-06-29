@@ -339,6 +339,42 @@ def test_worker_screening_tag_inviolable(tmp_path):
     assert rows[0]["passes_filters"] == 0, "Strategy with bad metrics should fail filters"
 
 
+def test_worker_derives_short_direction_from_yaml(tmp_path):
+    """Producer-side: a SHORT strategy YAML must land as direction='SHORT' in the DB.
+
+    The FitnessResult leaves direction empty (FitnessEvaluator never sets it), so
+    _save_results must derive it from the strategy YAML. Without this, SHORT
+    strategies are silently stored — and by_direction-aggregated — as LONG.
+    Covers the write side that the consumer-side adapter test cannot reach.
+    """
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_short.db")
+    strategies = [
+        {"name": "strat_short", "yaml": "name: strat_short\ndirection: SHORT\n"},
+        {"name": "strat_long",  "yaml": "name: strat_long\ndirection: LONG\n"},
+    ]
+    _setup_test_db(db_path, "run_short", strategies)
+
+    mock_batch_result = {
+        "strat_short": ([], _mock_metrics(), _MockStrategy()),
+        "strat_long":  ([], _mock_metrics(), _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_short", db_path, str(tmp_path / "cache"))
+
+    rows = {r["strategy_name"]: r for r in _read_strategies(db_path, "run_short")}
+    assert rows["strat_short"]["direction"] == "SHORT", (
+        f"SHORT YAML must store direction='SHORT', got {rows['strat_short']['direction']!r}"
+    )
+    assert rows["strat_long"]["direction"] == "LONG"
+
+
 # ─── eval-integrity enforcement (JD R3: E1 + W2) ──────────────────────────────
 
 import types as _types

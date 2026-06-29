@@ -28,5 +28,6 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.js'],
     include: ['src/**/*.{test,spec}.{js,jsx,ts,tsx}'],
     css: false,                     // no procesar CSS en tests
+    forbidOnly: true,               // un .only colado hace fallar la suite (no pasa verde en CI)
   },
 })
