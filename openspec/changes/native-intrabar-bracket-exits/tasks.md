@@ -1,0 +1,76 @@
+# Tasks — Native Intrabar Bracket Exits (Option A)
+
+**Change ID:** `native-intrabar-bracket-exits`
+**Reads:** `design.md`
+**Strategy:** opt-in flag first (`--native-bracket-exits`), flip default after gates.
+**Carril B only — no Cribado changes.**
+
+> Order matters: build the fidelity oracle (T1) BEFORE the implementation so the
+> regression drives the work (the project's "verify final outputs" discipline).
+
+## Phase 0 — Guardrails & flag
+- [ ] 0.1 Add `--native-bracket-exits` CLI flag (default `False`) in
+      `scripts/run_backtest_nautilus.py`; thread into `BacktestConfig`
+      (`native_bracket_exits: bool = False`). Record in `metrics["exit_model"]`
+      (`"bar_close_heuristic"` | `"native_bracket"`) for auditability.
+- [ ] 0.2 T8 regression: with flag off, metrics/trades byte-identical to current
+      `nautilus_trade_fill` on a fixture day.
+
+## Phase 1 — Fidelity oracle (write first, must FAIL on legacy)
+- [ ] 1.1 T1: real `BacktestEngine` test, one 5m bar with SL & TP both reachable;
+      tick order TP-before-SL asserts exit at TP; reversed asserts exit at SL.
+      Confirm it FAILS under the bar-close heuristic (documents the bug), then
+      PASSES under bracket mode.
+
+## Phase 2 — Protective order submission
+- [ ] 2.1 `_submit_protective_bracket(pos, qty)` — on entry-fill (in
+      `on_order_filled` entry branch, behind the flag): submit reduce-only
+      `STOP_MARKET` @ `current_sl` (full qty) + `LIMIT` @ `tp1_price`
+      (`tp1_close_pct`) + `LIMIT` @ `tp2_price` (remainder) with OCO contingency.
+- [ ] 2.2 Track protective order `client_order_id`s on the strategy (SL / TP1 / TP2)
+      for modify/cancel and OCO bookkeeping.
+- [ ] 2.3 Reuse `_safe_native_quantity` + bounded-retry (`_handle_exit_rejection`)
+      for reduce-only rounding/rejection; CRITICAL log if a position cannot be
+      protected (never silent).
+
+## Phase 3 — Fills, OCO, partial
+- [ ] 3.1 `on_order_filled` (exit leg): identify which protective order filled;
+      update trade ledger (entry/exit price, fee, `exit_reason` from order tag).
+- [ ] 3.2 OCO cleanup (R5.1): on SL fill cancel TP1/TP2; on TP2 fill cancel SL.
+- [ ] 3.3 Partial TP1 (R2/D4): on TP1 fill, reduce SL order qty to surviving qty,
+      keep TP2; record CLOSED partial leg + OPEN remainder (`is_partial`) — reuse
+      `_record_native_partial_close` semantics.
+- [ ] 3.4 T2 + T4 tests (partial→remainder; OCO cancel both directions; no orphan
+      working orders).
+
+## Phase 4 — Trailing & condition exits
+- [ ] 4.1 On 5m bar close, recompute trailing (existing `_update_trailing` logic);
+      if the stop moved favorably, **modify** the native SL order (R3). Never
+      adverse. T3 test.
+- [ ] 4.2 `context_invalidation` / `max_hold_time` on bar/context close: cancel
+      protective orders then submit market close (R4). T5 test.
+- [ ] 4.3 Remove the bar-close SL/TP **price-poll** from `on_bar` when flag on
+      (R6.1); keep the `same_bar_sl_tp` diagnostic counting (now it measures what
+      bracket mode resolves). Entry gate blocks while protected/pending (R6.2).
+
+## Phase 5 — Fees, determinism, isolation
+- [ ] 5.1 Fee accounting from actual maker/taker fill side (R8) via commission
+      events; update `execution_quality` slippage to read bracket fills.
+- [ ] 5.2 T6 determinism: two identical bracket-mode runs → identical metrics hash.
+- [ ] 5.3 T7 Cribado isolation: assert cache `code_hash` unchanged; cache build +
+      eval byte-identical to pre-change.
+
+## Phase 6 — Measure, document, flip
+- [ ] 6.1 Real multi-day replay off vs on: PnL/win-rate delta + `same_bar_sl_tp`
+      resolution; record in `verify-report`.
+- [ ] 6.2 Docs: `NAUTILUS_STATUS.md` (exit-fidelity debt closed),
+      `NAUTILUS_BACKTESTER_USAGE.md` (flag + fee-model note), CLAUDE.md
+      "Limitaciones" (exits no-tick → resolved under bracket mode).
+- [ ] 6.3 After gates + review: flip `nautilus_trade_fill` default to bracket
+      exits; keep `--legacy-bar-exits` escape for one release.
+
+## Review Workload Forecast
+- Touches the execution path + lifecycle + fee accounting across `yaml_signal_strategy.py`
+  and `run_backtest_nautilus.py`. Estimated > 400 changed lines → **chained PRs
+  recommended** (Phase 0–1 oracle, Phase 2–3 brackets, Phase 4 trailing/condition,
+  Phase 5–6 fees/flip). Fresh-context review before each PR.
