@@ -57,7 +57,7 @@ function fmtVol(val) {
 
 function fmtPct(val) {
   if (val == null) return '—'
-  return `P${val}`
+  return `P${Math.round(val)}`
 }
 
 function fmtZscore(val) {

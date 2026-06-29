@@ -26,7 +26,7 @@ const useStore = create((set) => ({
     value: 0, trend_1h: 'flat', trend_4h: 'flat',
     change_1h_pct: null, change_4h_pct: null, change_day_pct: null,
     high_24h: 0, low_24h: 0,
-    percentile_24h: 50, percentile_week: null,
+    percentile_24h: null, percentile_week: null,
     divergence: { type: 'NEUTRAL', signal: 'NEUTRAL', oi_change_pct: 0, price_change_pct: 0 },
     flush: { detected: false, magnitude_pct: 0, direction: null, window_minutes: 0 },
     timestamp: 0,

@@ -4,7 +4,6 @@ import useStore from '../hooks/useStore'
 import { formatNumber, formatTimeMs } from '../utils/format'
 
 const THRESHOLDS = [
-  { label: '≥0.001', value: 0.001 },
   { label: '≥0.01',  value: 0.01  },
   { label: '≥0.05',  value: 0.05  },
   { label: '≥0.1',   value: 0.1   },

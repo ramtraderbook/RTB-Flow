@@ -16,7 +16,7 @@ const TOOLTIP_CVD = (
     </div>
     <div style={{ display: 'grid', gap: 5, color: '#cbd5e1', fontSize: '0.65rem', lineHeight: 1.35 }}>
       <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>CVD</span> = valor acumulado actual del delta en el TF.</div>
-      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Delta</span> = delta de la barra actual del TF.</div>
+      <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Delta</span> = delta de la última barra cerrada del TF.</div>
       <div><span style={{ color: '#cbd5e1', fontWeight: 700 }}>Cambio</span> = variación del CVD vs barra anterior.</div>
       <div><span style={{ color: '#22c55e', fontWeight: 700 }}>RISING ↑</span> = CVD en alza (compradores acumulan).</div>
       <div><span style={{ color: '#ef4444', fontWeight: 700 }}>FALLING ↓</span> = CVD en baja (vendedores acumulan).</div>

@@ -51,7 +51,7 @@ function normalizeOI(d) {
     change_day_pct: d.oi_change_day_pct ?? null,
     high_24h: d.oi_high_24h ?? 0,
     low_24h: d.oi_low_24h ?? 0,
-    percentile_24h: d.oi_percentile_24h ?? 50,
+    percentile_24h: d.oi_percentile_24h ?? null,
     percentile_week: d.oi_percentile_week ?? null,
     divergence: d.oi_divergence ?? { type: 'NEUTRAL', signal: 'NEUTRAL', oi_change_pct: 0, price_change_pct: 0 },
     flush: d.oi_flush ?? { detected: false, magnitude_pct: 0, direction: null, window_minutes: 0 },

@@ -236,7 +236,7 @@ export default function OITable() {
             <div className="flex justify-between text-xs mt-1 font-mono">
               <span style={{ color: RED }}>{formatNumber(oi.low_24h, 2)}</span>
               <span style={{ color: BLUE }}>
-                {formatNumber(oi.percentile_24h, 0)}% (percentil)
+                {oi.percentile_24h != null ? `${formatNumber(oi.percentile_24h, 0)}%` : '—'} (percentil)
               </span>
               <span style={{ color: GREEN }}>{formatNumber(oi.high_24h, 2)}</span>
             </div>

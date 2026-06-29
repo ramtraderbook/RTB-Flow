@@ -16,12 +16,12 @@ const BG = '#0d1117'
 const BG_ROW = '#0d1520'
 
 const PERIODS = [
-  { key: 'daily', label: 'Hoy', prevLabel: 'Ayer' },
-  { key: 'weekly', label: 'Semana', prevLabel: 'Sem. Ant.' },
-  { key: 'monthly', label: 'Mes', prevLabel: 'Mes Ant.' },
-  { key: 'quarterly', label: 'Trimestre', prevLabel: 'Trim. Ant.' },
-  { key: 'semiannual', label: 'Semestre', prevLabel: 'Sem. Ant.' },
-  { key: 'annual', label: 'Año', prevLabel: 'Año Ant.' },
+  { key: 'daily', label: 'Hoy' },
+  { key: 'weekly', label: 'Semana' },
+  { key: 'monthly', label: 'Mes' },
+  { key: 'quarterly', label: 'Trimestre' },
+  { key: 'semiannual', label: 'Semestre' },
+  { key: 'annual', label: 'Año' },
 ]
 
 const TOOLTIP_PRICE_LEVELS = (
@@ -125,27 +125,27 @@ export default function PriceLevelsTable() {
 
   // Recopilar señales activas para el panel de alertas
   const activeSignals = []
-  for (const { key, label, prevLabel } of PERIODS) {
+  for (const { key, label } of PERIODS) {
     const prevH = general[`price_prev_high_${key}`]
     const prevL = general[`price_prev_low_${key}`]
 
     if (general[`price_high_${key}_breakout`]) {
-      activeSignals.push({ period: label, type: 'breakout', side: 'high', level: prevH, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'breakout', side: 'high', level: prevH })
     }
     if (general[`price_low_${key}_breakout`]) {
-      activeSignals.push({ period: label, type: 'breakout', side: 'low', level: prevL, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'breakout', side: 'low', level: prevL })
     }
     if (general[`price_high_${key}_breakout_false`]) {
-      activeSignals.push({ period: label, type: 'breakout_false', side: 'high', level: prevH, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'breakout_false', side: 'high', level: prevH })
     }
     if (general[`price_low_${key}_breakout_false`]) {
-      activeSignals.push({ period: label, type: 'breakout_false', side: 'low', level: prevL, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'breakout_false', side: 'low', level: prevL })
     }
     if (general[`price_high_${key}_tap`]) {
-      activeSignals.push({ period: label, type: 'tap', side: 'high', level: prevH, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'tap', side: 'high', level: prevH })
     }
     if (general[`price_low_${key}_tap`]) {
-      activeSignals.push({ period: label, type: 'tap', side: 'low', level: prevL, ref: prevLabel })
+      activeSignals.push({ period: label, type: 'tap', side: 'low', level: prevL })
     }
   }
 

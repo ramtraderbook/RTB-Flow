@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
@@ -191,6 +191,9 @@ export default function FootprintLiveTable() {
   const general = useStore(useShallow((s) => s.indicators?.general || {}))
   const depth = useStore(useShallow((s) => s.indicators?.depth || {}))
   const oi = useStore((s) => s.oi)
+  // Tick cada 1s para que el contador de edad HB/Feed avance en tiempo real.
+  // Es el propósito del timer: un re-render/seg de este único componente es
+  // barato y necesario para que la pre-alarma de 0-60s sea visible.
   const [nowTs, setNowTs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -427,8 +430,15 @@ export default function FootprintLiveTable() {
                       </span>
                     </div>
                     <div className="mt-1.5 h-3 rounded overflow-hidden flex" style={{ backgroundColor: C.borderDark }}>
-                      <div style={{ width: `${clampPct(row.longPct)}%`, backgroundColor: C.green, transition: 'width 0.3s ease' }} />
-                      <div style={{ width: `${clampPct(row.shortPct)}%`, backgroundColor: C.red, transition: 'width 0.3s ease' }} />
+                      {row.longPct != null && row.shortPct != null ? (
+                        <>
+                          <div style={{ width: `${clampPct(row.longPct)}%`, backgroundColor: C.green, transition: 'width 0.3s ease' }} />
+                          <div style={{ width: `${clampPct(row.shortPct)}%`, backgroundColor: C.red, transition: 'width 0.3s ease' }} />
+                        </>
+                      ) : (
+                        // Sin datos: relleno neutro tenue, distinguible de un 0%/0% real.
+                        <div style={{ width: '100%', backgroundColor: 'rgba(148,163,184,0.12)' }} title="Sin datos" />
+                      )}
                     </div>
                   </div>
                 ) : row.type === 'whalePair' ? (

@@ -334,7 +334,7 @@ export default function TradeActivityTable() {
             </span>
             <span className="text-right" style={{ color: '#64748b' }}>{fmtNum(avg)}</span>
             <span className="text-right" style={{ color: '#94a3b8' }}>
-              {percentile != null ? `P${percentile}` : '—'}
+              {percentile != null ? `P${Math.round(percentile)}` : '—'}
             </span>
             <span className="text-center" style={{ color: trendColor(increasing) }}>
               {trendIcon(increasing)}

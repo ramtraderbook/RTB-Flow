@@ -138,6 +138,7 @@ function fpCellBg(val, maxVal, isBuy) {
 
 // ── Componente ────────────────────────────────────────────────────
 export default function DomTable() {
+  const connected = useStore((s) => s.connected)
   const [domView, setDomView] = useState(() => {
     const state = useStore.getState()
     return {
@@ -280,11 +281,14 @@ export default function DomTable() {
     return (
       <div
         className="rounded flex flex-col h-full"
-        style={{ backgroundColor: '#111827', border: '1px solid #1e293b' }}
+        style={{ backgroundColor: '#111827', border: '1px solid #1e293b', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}
       >
         <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: '1px solid #1e293b' }}>
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22c55e' }} />
           <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">DOM</span>
+          {!connected && (
+            <span style={{ color: '#f59e0b', fontSize: '9px', fontWeight: 600 }}>Reconectando…</span>
+          )}
         </div>
         <div className="flex-1 flex items-center justify-center text-sm" style={{ color: '#475569' }}>
           Esperando datos del DOM...
@@ -296,7 +300,7 @@ export default function DomTable() {
   return (
     <div
       className="rounded flex flex-col"
-      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%' }}
+      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}
     >
       {/* Header with group size selector */}
       <div
@@ -305,6 +309,9 @@ export default function DomTable() {
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22c55e' }} />
         <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">DOM</span>
+        {!connected && (
+          <span style={{ color: '#f59e0b', fontSize: '9px', fontWeight: 600 }}>Reconectando…</span>
+        )}
 
         <div className="flex items-center gap-0.5 ml-auto">
           <button

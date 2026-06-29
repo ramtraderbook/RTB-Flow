@@ -1,5 +1,6 @@
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
+import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 
 /* --- Helpers de formato --- */
@@ -146,7 +147,7 @@ export default function VolumeProfileTable() {
           borderBottom: `1px solid ${C.borderDark}`,
         }}
       >
-        <span className="text-xs font-semibold" style={{ color: C.label }}>{label}</span>
+        <span className="text-xs font-semibold" style={{ color: tfColor(key) }}>{label}</span>
         <span className="text-right font-mono" style={{ color: C.yellow, fontSize: '11px' }}>{fmtPrice(vpoc)}</span>
         <span className="text-right font-mono" style={{ color: C.green,  fontSize: '11px' }}>{fmtPrice(vah)}</span>
         <span className="text-right font-mono" style={{ color: C.red,    fontSize: '11px' }}>{fmtPrice(val)}</span>

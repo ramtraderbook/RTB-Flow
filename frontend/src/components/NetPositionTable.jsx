@@ -106,14 +106,14 @@ function DivergencePanel({ divergence }) {
 export default function NetPositionTable() {
   const general = useStore(useShallow((s) => s.indicators?.general || {}))
 
-  const ratio = general['net_ls_ratio'] || 0
-  const longPct = general['net_long_pct'] || 50
-  const shortPct = general['net_short_pct'] || 50
+  const ratio = general['net_ls_ratio'] ?? null
+  const longPct = general['net_long_pct'] ?? null
+  const shortPct = general['net_short_pct'] ?? null
   const trend1h = general['net_trend_1h'] || 'flat'
   const trend4h = general['net_trend_4h'] || 'flat'
-  const percentile7d = general['net_percentile_7d']
+  const percentile7d = general['net_percentile_7d'] ?? null
 
-  const isExtreme = percentile7d !== null && (percentile7d >= 90 || percentile7d <= 10)
+  const isExtreme = percentile7d != null && (percentile7d >= 90 || percentile7d <= 10)
 
   return (
     <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
@@ -142,15 +142,19 @@ export default function NetPositionTable() {
         {/* Section 1: Main Bar */}
         <div>
           <div className="flex justify-between items-baseline mb-1">
-            <span className="text-xs font-semibold" style={{ color: GREEN }}>Longs: {formatNumber(longPct, 1)}%</span>
-            <span className="text-sm font-bold font-mono text-white">Ratio: {formatNumber(ratio, 3)}</span>
-            <span className="text-xs font-semibold" style={{ color: RED }}>Shorts: {formatNumber(shortPct, 1)}%</span>
+            <span className="text-xs font-semibold" style={{ color: GREEN }}>Longs: {longPct != null ? `${formatNumber(longPct, 1)}%` : '—'}</span>
+            <span className="text-sm font-bold font-mono text-white">Ratio: {ratio != null ? formatNumber(ratio, 3) : '—'}</span>
+            <span className="text-xs font-semibold" style={{ color: RED }}>Shorts: {shortPct != null ? `${formatNumber(shortPct, 1)}%` : '—'}</span>
           </div>
-          
-          <div className="h-3 rounded overflow-hidden flex w-full" style={{ backgroundColor: BORDER }}>
-            <div style={{ width: `${longPct}%`, backgroundColor: GREEN, transition: 'width 0.3s ease' }} />
-            <div style={{ width: `${shortPct}%`, backgroundColor: RED, transition: 'width 0.3s ease' }} />
-          </div>
+
+          {longPct != null && shortPct != null ? (
+            <div className="h-3 rounded overflow-hidden flex w-full" style={{ backgroundColor: BORDER }}>
+              <div style={{ width: `${longPct}%`, backgroundColor: GREEN, transition: 'width 0.3s ease' }} />
+              <div style={{ width: `${shortPct}%`, backgroundColor: RED, transition: 'width 0.3s ease' }} />
+            </div>
+          ) : (
+            <div className="h-3 rounded" style={{ backgroundColor: BORDER }} />
+          )}
         </div>
 
         {/* Section 2: Trends */}
@@ -170,10 +174,12 @@ export default function NetPositionTable() {
           <div className="flex justify-between text-xs mb-1">
             <span style={{ color: GRAY }}>Percentil Semanal (7D)</span>
             <span className="font-mono" style={{ color: isExtreme ? YELLOW : BLUE }}>
-              {percentile7d !== null ? `${formatNumber(percentile7d, 1)}%` : '—'}
+              {percentile7d != null ? `${formatNumber(percentile7d, 1)}%` : '—'}
             </span>
           </div>
-          <MiniBar value={percentile7d || 50} min={0} max={100} color={isExtreme ? YELLOW : BLUE} />
+          {percentile7d != null && (
+            <MiniBar value={percentile7d} min={0} max={100} color={isExtreme ? YELLOW : BLUE} />
+          )}
         </div>
 
         {/* Section 4: Divergence */}
