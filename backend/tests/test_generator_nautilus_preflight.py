@@ -541,16 +541,46 @@ def test_promote_records_metadata_in_fitness_json():
         assert call_args[0][1] == "nautilus_fresh_abc123"
 
 
-def test_promote_404_on_missing_strategy():
-    """PR3-2: mark promote on non-existent strategy_id returns 404 (contract)."""
+def test_promote_fail_closed_on_missing_strategy():
+    """Promoting a non-existent strategy is rejected FAIL-CLOSED.
+
+    The hardened promotion gate (screening→production) no longer returns a plain
+    404: it first validates the fresh-replay run, then enforces an identity gate
+    (the validated run must match THIS strategy's YAML). A missing strategy row
+    yields no fingerprint, so the identity gate fails closed with HTTP 422
+    PROMOTION_IDENTITY_MISMATCH — production stays locked. We drive a VALID run
+    state (past the run gate) and a missing strategy to exercise that path.
+    """
     storage, _ = _inject_fake_storage_and_engine()
-    # Make storage return None for unknown strat so route hits 404 before any await on record
-    storage.get_strategy_detail = AsyncMock(return_value=None)
+    # Missing strategy: the route reads it via get_strategy_by_id (not _detail).
+    storage.get_strategy_by_id = AsyncMock(return_value=None)
     storage.record_strategy_promotion = AsyncMock(return_value=None)
+
+    valid_state = {
+        "status": "done",
+        "cache_mode": "none",
+        "execution_mode": "nautilus_trade_fill",
+        "result_class": "VALIDATED",
+        "yaml_fingerprint": "fp_of_some_other_strategy",
+    }
     app = _make_app()
-    with TestClient(app) as client:
-        resp = client.post("/api/generator/strategies/999999/promote", json={"nautilus_run_id": "x"})
-    assert resp.status_code in (404, 200), f"Expected 404 contract, got {resp.status_code}: {resp.text}"
+    with patch(
+        "backend_nautilus.api.backtest_routes.get_run_validation_state",
+        return_value=valid_state,
+    ):
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/generator/strategies/999999/promote",
+                json={"nautilus_run_id": "nautilus_fresh_ok"},
+            )
+
+    assert resp.status_code == 422, f"Expected fail-closed 422, got {resp.status_code}: {resp.text}"
+    detail = resp.json().get("detail", {})
+    assert detail.get("error") == "PROMOTION_IDENTITY_MISMATCH", (
+        f"Expected PROMOTION_IDENTITY_MISMATCH (missing strategy → no fingerprint), got {detail!r}"
+    )
+    # Promotion must NOT be recorded for a missing strategy.
+    assert not storage.record_strategy_promotion.called
 
 
 def test_promote_injects_key_into_fitness_on_storage_call():
