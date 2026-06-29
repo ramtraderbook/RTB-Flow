@@ -77,6 +77,7 @@ const useStore = create((set) => ({
   lastHeartbeatAt: 0,
   lastMarketDataAt: 0,
   lastUpdate: 0,
+  wsMsgCount: 0,
 
   // Actions
   updatePrice: (data) => set({ price: data }),
@@ -92,11 +93,6 @@ const useStore = create((set) => ({
   updateOI: (data) => set({ oi: data }),
 
   updateDOM: (data) => set({ dom: data }),
-
-  addAggressiveOrder: (order) =>
-    set((state) => ({
-      aggressiveOrders: [order, ...state.aggressiveOrders].slice(0, 200),
-    })),
 
   addAggressiveOrdersBatch: (orders) => {
     if (!Array.isArray(orders) || !orders.length) return
@@ -186,7 +182,7 @@ const useStore = create((set) => ({
       lastUpdate: val ? Date.now() : state.lastUpdate,
     })),
 
-  touchConnection: () => set({ lastUpdate: Date.now() }),
+  touchConnection: () => set((state) => ({ lastUpdate: Date.now(), wsMsgCount: state.wsMsgCount + 1 })),
 
   touchHeartbeat: (timestamp = Date.now()) =>
     set({ lastHeartbeatAt: timestamp, lastUpdate: Date.now() }),

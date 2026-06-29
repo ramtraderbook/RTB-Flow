@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
@@ -150,7 +151,7 @@ function ZoneList({ zones, side }) {
 
 export default function TrappedTradersTable() {
   const [activeTF, setActiveTF] = useState('5m')
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   // Read TF-specific indicators
   const longsActive    = of[`trapped_longs_active_${activeTF}`]

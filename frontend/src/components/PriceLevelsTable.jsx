@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
 
@@ -118,7 +119,7 @@ function DistanceBadge({ price, level, side }) {
 }
 
 export default function PriceLevelsTable() {
-  const general = useStore((s) => s.indicators?.general || {})
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
   const price = useStore((s) => s.price.last)
   const dailyPct = general['price_position_daily_pct']
 

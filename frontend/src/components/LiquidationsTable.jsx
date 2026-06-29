@@ -120,7 +120,7 @@ export default function LiquidationsTable() {
             const rowSummaryBadge = summaryStyle(rowReadiness)
             return (
               <div
-                key={`${liq.timestamp}-${i}`}
+                key={liq._seq ?? `${liq.timestamp}-${liq.price}`}
                 className={`grid font-mono text-[11px] px-2 py-1 items-center ${isNew ? 'flash-new' : ''}`}
                 style={{
                   gridTemplateColumns: '64px 84px 74px 74px 92px 94px 74px',

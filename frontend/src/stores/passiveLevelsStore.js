@@ -18,7 +18,8 @@ const usePassiveLevelsStore = create((set) => ({
    * payload.data shape:
    *   { ts, current_price, preset, bucket_size, window_pct, bids: [...], asks: [...] }
    */
-  applyPassiveLevelsUpdate: (payload) =>
+  applyPassiveLevelsUpdate: (payload) => {
+    if (!payload) return
     set({
       bids: payload.bids ?? [],
       asks: payload.asks ?? [],
@@ -26,7 +27,8 @@ const usePassiveLevelsStore = create((set) => ({
       preset: payload.preset ?? 'MEDIUM',
       lastUpdateTs: payload.ts ?? Date.now(),
       stale: false,
-    }),
+    })
+  },
 
   setPreset: (preset) => set({ preset }),
 

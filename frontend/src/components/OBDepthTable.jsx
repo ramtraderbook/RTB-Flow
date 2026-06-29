@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -61,7 +62,7 @@ function fmtGlobalPressure(val) {
 }
 
 export default function OBDepthTable() {
-  const depth = useStore((s) => s.indicators?.depth ?? {})
+  const depth = useStore(useShallow((s) => s.indicators?.depth ?? {}))
 
   const globalPressure = fmtGlobalPressure(depth['ob_depth_pressure'])
 

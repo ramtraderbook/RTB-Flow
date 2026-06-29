@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 
@@ -260,7 +261,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function VolumeAnalysisTable() {
-  const general = useStore((s) => s.indicators?.general || {})
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
 
   const rows = TFS.map((tf) => ({
     tf,

@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -96,7 +97,7 @@ function TapBadge({ label, color, isActive }) {
 }
 
 export default function VwapMultiTable() {
-  const general = useStore((s) => s.indicators?.general) || {}
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
 
   /* --- Recopilar taps activos por period --- */
   const periodTaps = PERIODS.map((p) => {

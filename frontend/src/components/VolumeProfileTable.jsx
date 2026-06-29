@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 
 /* --- Helpers de formato --- */
@@ -110,7 +111,7 @@ function TapAlertRow({ label, color, isActive }) {
 }
 
 export default function VolumeProfileTable() {
-  const general = useStore((s) => s.indicators?.general) || {}
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
   const PANEL_MIN_WIDTH = '640px'
 
   /* --- Recopilar taps activos --- */

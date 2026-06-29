@@ -5,7 +5,6 @@ export default function Footer() {
   const [utcTime, setUtcTime] = useState('')
   const [tradesPerSec, setTradesPerSec] = useState(0)
   const msgCountRef = useRef(0)
-  const lastUpdate = useStore((s) => s.lastUpdate)
 
   // Reloj UTC
   useEffect(() => {
@@ -21,9 +20,19 @@ export default function Footer() {
     return () => clearInterval(id)
   }, [])
 
+  // Imperative subscription: increments counter exactly once per inbound WS
+  // message (wsMsgCount is bumped only inside touchConnection, which fires
+  // once per message before the type switch). Avoids double-count caused by
+  // touchConnection + touchHeartbeat/touchMarketData both writing lastUpdate.
+  // Footer still re-renders only ~1/s via the setInterval below.
   useEffect(() => {
-    if (lastUpdate) msgCountRef.current += 1
-  }, [lastUpdate])
+    const unsubscribe = useStore.subscribe((state, prevState) => {
+      if (state.wsMsgCount !== prevState.wsMsgCount) {
+        msgCountRef.current += 1
+      }
+    })
+    return unsubscribe
+  }, [])
 
   useEffect(() => {
     const id = setInterval(() => {

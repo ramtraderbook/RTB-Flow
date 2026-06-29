@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -84,7 +85,7 @@ const WINDOWS = [
 ]
 
 export default function SweepTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   const sweepDetected  = of['sweep_detected']
   const sweepDir       = of['sweep_direction']

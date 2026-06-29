@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 
 const QUALITY_CONFIG = {
@@ -30,7 +31,7 @@ function fmtPersist(val) {
 }
 
 export default function PersistentWallsTable() {
-  const depth = useStore((s) => s.indicators?.depth || {})
+  const depth = useStore(useShallow((s) => s.indicators?.depth || {}))
 
   const quality    = depth['persistent_analysis_quality'] || 'INSUFFICIENT'
   const bidCount   = depth['persistent_bid_walls_count'] ?? 0

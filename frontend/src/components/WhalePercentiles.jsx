@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from 'react'
+import { useState, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { formatNumber } from '../utils/format'
@@ -265,14 +265,15 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function WhalePercentiles() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  // Select only the specific keys this component reads instead of the whole
+  // orderflow module object (which gets a new reference every 150ms flush).
+  // This also removes the useless useMemo that never cached because `of` always
+  // had a new reference.
+  const pct5m  = useStore((s) => s.indicators?.orderflow?.aggressive_percentile_5m  || null)
+  const pct15m = useStore((s) => s.indicators?.orderflow?.aggressive_percentile_15m || null)
+  const pct1h  = useStore((s) => s.indicators?.orderflow?.aggressive_percentile_1h  || null)
 
-  const pctStats = useMemo(() => {
-    return WINDOWS.reduce((acc, tf) => {
-      acc[tf] = of[`aggressive_percentile_${tf}`] || null
-      return acc
-    }, {})
-  }, [of])
+  const pctStats = { '5m': pct5m, '15m': pct15m, '1h': pct1h }
 
   const hasData = WINDOWS.some((tf) => pctStats[tf]?.total_whale_pct != null)
 

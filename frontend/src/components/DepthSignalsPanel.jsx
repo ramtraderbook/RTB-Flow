@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 
 function fmtBTC(val) {
@@ -256,7 +257,7 @@ const SIGNAL_ROWS = [
 ]
 
 export default function DepthSignalsPanel() {
-  const depth = useStore((s) => s.indicators?.depth ?? {})
+  const depth = useStore(useShallow((s) => s.indicators?.depth ?? {}))
 
   const rows = SIGNAL_ROWS.map(({ label, build }) => ({
     label,

@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
@@ -68,7 +69,7 @@ function clusterBadge(buyCluster, sellCluster, strength) {
 }
 
 export default function AbsorptionTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   const absorptionActive = TIMEFRAMES.some((tf) => of[`absorption_active_${tf}`])
 

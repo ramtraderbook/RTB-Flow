@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber, formatUSD } from '../utils/format'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
@@ -111,7 +112,7 @@ function MiniBar({ longValue, shortValue }) {
 }
 
 export default function LiquidationsEnhanced() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   const cascadeActive = of['liq_cascade_active']
   const cascadeDirection = of['liq_cascade_direction']

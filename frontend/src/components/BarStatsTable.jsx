@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 
@@ -18,7 +19,7 @@ function fmtDelta(val) {
 const TFS = ['5m', '15m', '1h', '4h', '1D']
 
 export default function BarStatsTable() {
-  const general = useStore((s) => s.indicators?.general || {})
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
 
   const rows = TFS.map((tf) => {
     const current = general[`bar_stats_${tf}_current`] || {}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 
@@ -186,9 +187,9 @@ export default function FootprintLiveTable() {
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
   const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
-  const orderflow = useStore((s) => s.indicators?.orderflow || {})
-  const general = useStore((s) => s.indicators?.general || {})
-  const depth = useStore((s) => s.indicators?.depth || {})
+  const orderflow = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const depth = useStore(useShallow((s) => s.indicators?.depth || {}))
   const oi = useStore((s) => s.oi)
   const [nowTs, setNowTs] = useState(() => Date.now())
 

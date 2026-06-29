@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
@@ -79,7 +80,7 @@ function divergenceBadge(div, strength) {
 }
 
 export default function CVDTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const PANEL_MIN_WIDTH = '520px'
 
   const rows = TIMEFRAMES.map((tf) => {

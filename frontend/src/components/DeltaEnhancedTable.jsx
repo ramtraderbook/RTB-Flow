@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
@@ -99,7 +100,7 @@ function nBarsColor(n, window) {
 }
 
 export default function DeltaEnhancedTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const PANEL_MIN_WIDTH = '600px'
 
   const rows = TIMEFRAMES.map((tf) => {

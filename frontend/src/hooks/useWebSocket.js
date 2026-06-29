@@ -5,6 +5,10 @@ import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 
 /* eslint-disable react-hooks/exhaustive-deps */
 
+// Monotonically increasing id stamped onto every normalized trade/liquidation at ingestion.
+// Never resets across re-renders; survives across WebSocket reconnects within the same page load.
+let _itemSeq = 0
+
 const WS_PATH = '/api/ws'
 const RECONNECT_DELAY = 3000
 const CONNECT_TIMEOUT = 10000
@@ -57,6 +61,7 @@ function normalizeOI(d) {
 
 function normalizeTrade(d) {
   return {
+    _seq: ++_itemSeq,
     price: d.price ?? 0,
     quantity: d.qty ?? d.quantity ?? 0,
     side: d.side ?? '',
@@ -67,6 +72,7 @@ function normalizeTrade(d) {
 
 function normalizeLiquidation(d) {
   return {
+    _seq: ++_itemSeq,
     price: d.price ?? 0,
     quantity: d.qty ?? d.quantity ?? 0,
     side: d.side ?? '',
@@ -432,7 +438,7 @@ export default function useWebSocket() {
         try {
           msg = JSON.parse(event.data)
         } catch (err) {
-          console.error('[WS] JSON.parse error:', err, 'Data preview:', event.data.substring(0, 100))
+          console.error('[WS] JSON.parse error:', err, 'Data preview:', typeof event.data === 'string' ? event.data.substring(0, 100) : '[non-string data]')
           return
         }
 
@@ -486,13 +492,27 @@ export default function useWebSocket() {
             s.addLiquidation(normalizeLiquidation(data))
             break
 
-          case 'indicator_update':
+          case 'indicator_update': {
+            if (!data || typeof data !== 'object') break
             // data is { general: {...}, orderflow: {...}, depth: {...} }
             // or could be just { indicators: {...} }
+            // MERGE into the buffer (not replace) so multiple module payloads
+            // arriving within the same 150ms flush window are all preserved.
             s.touchMarketData()
-            indicatorBufferRef.current = data
+            const prev = indicatorBufferRef.current || {}
+            const merged = { ...prev }
+            for (const [k, v] of Object.entries(data)) {
+              if (v && typeof v === 'object' && !Array.isArray(v)
+                  && merged[k] && typeof merged[k] === 'object') {
+                merged[k] = { ...merged[k], ...v }
+              } else {
+                merged[k] = v
+              }
+            }
+            indicatorBufferRef.current = merged
             scheduleIndicatorFlush()
             break
+          }
 
           case 'orderflow_absorption':
           case 'orderflow_squeeze':
@@ -562,7 +582,6 @@ export default function useWebSocket() {
             if (data.recent_orders) {
               const mapped = data.recent_orders.map(normalizeTrade)
               snap.aggressiveOrders = mapped
-              snap.whaleOrders = mapped.filter((o) => o.quantity >= 1.0).slice(0, 100)
             }
             if (data.recent_liqs) {
               snap.liquidations = data.recent_liqs.map(normalizeLiquidation)

@@ -272,7 +272,7 @@ export default function AggressiveOrders({
 
             return (
               <div
-                key={`${order.timestamp}-${i}`}
+                key={order._seq ?? `${order.timestamp}-${order.price}`}
                 className={`grid font-mono items-center ${isNew ? 'flash-new' : ''}`}
                 style={{
                   gridTemplateColumns: '65px 1fr 65px 55px 55px',

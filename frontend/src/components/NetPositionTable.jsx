@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
 
@@ -103,7 +104,7 @@ function DivergencePanel({ divergence }) {
 }
 
 export default function NetPositionTable() {
-  const general = useStore((s) => s.indicators?.general || {})
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
 
   const ratio = general['net_ls_ratio'] || 0
   const longPct = general['net_long_pct'] || 50

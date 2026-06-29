@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { NavLink } from 'react-router-dom'
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
@@ -22,7 +23,7 @@ function fmtCountdown(seconds) {
 
 export default function Header() {
   const price = useStore((s) => s.price)
-  const general = useStore((s) => s.indicators?.general || {})
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
   const connected = useStore((s) => s.connected)
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)

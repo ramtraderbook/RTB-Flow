@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 
 /* --- Helpers de formato --- */
 
@@ -108,7 +109,7 @@ function CategorySection({ title, vpocs, price, accentColor }) {
 }
 
 export default function NakedVpocsTable() {
-  const general = useStore((s) => s.indicators?.general) || {}
+  const general = useStore(useShallow((s) => s.indicators?.general || {}))
   const price = useStore((s) => s.price.last) || 0
 
   const dailyVpocs   = general['naked_vpocs_daily']   || []

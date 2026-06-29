@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
@@ -80,7 +81,7 @@ function diagonalBadge(dBuy, dSell) {
 }
 
 export default function ImbalanceTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   const anyStacked = TIMEFRAMES.some(
     (tf) => of[`imbalance_stacked_buy_${tf}`] || of[`imbalance_stacked_sell_${tf}`]

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
@@ -44,6 +44,18 @@ const COLUMN5_TABLES = [
   { id: 'depth-alerts',  label: 'Depth Alerts',              group: 'Depth',       Component: DepthAlertsPanel,    panelId: 'panel-depth-alerts',  shell: '' },
   { id: 'depth-signals', label: 'Depth Signals',             group: 'Depth',       Component: DepthSignalsPanel,   panelId: 'panel-depth-signals', shell: '' },
 ]
+
+// Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
+// cascade into all 15 table components. `t` comes from the module-level constant
+// so its reference is always stable — shallow comparison always short-circuits.
+const Col5TableCell = memo(function Col5TableCell({ t }) {
+  const Cmp = t.Component
+  return (
+    <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
+      <Cmp />
+    </div>
+  )
+})
 
 const DEFAULT_VISIBLE = { levels: true, vwap: true, vp: true, delta: true }
 const STORAGE_KEY = 'rtb.column5.visibleTables.v2'
@@ -162,7 +174,7 @@ const pickerBtn = {
 
 export default function TradingPage() {
   const location = useLocation()
-  const col3Ref = useRef(null)
+  const col5Ref = useRef(null)
   const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
 
   useEffect(() => {
@@ -182,15 +194,15 @@ export default function TradingPage() {
       const el = document.getElementById(panelId)
       if (!el) return
 
-      // Paneles de col3 (el contenedor scrollable): scrollear dentro de col3Ref
-      // Paneles de col1/col2 (overflow:hidden): solo hacer highlight visual
-      const col3 = col3Ref.current
-      if (col3 && col3.contains(el)) {
+      // Paneles de col5 (el contenedor scrollable): scrollear dentro de col5Ref
+      // Paneles de col1-col4 (overflow:hidden): solo hacer highlight visual
+      const col5 = col5Ref.current
+      if (col5 && col5.contains(el)) {
         // Calcular posición relativa al contenedor scrollable
-        const containerRect = col3.getBoundingClientRect()
+        const containerRect = col5.getBoundingClientRect()
         const elRect = el.getBoundingClientRect()
-        const offset = elRect.top - containerRect.top + col3.scrollTop - 8
-        col3.scrollTo({ top: offset, behavior: 'smooth' })
+        const offset = elRect.top - containerRect.top + col5.scrollTop - 8
+        col5.scrollTo({ top: offset, behavior: 'smooth' })
       }
 
       // Highlight breve del panel destino (funciona para cualquier panel)
@@ -297,7 +309,7 @@ export default function TradingPage() {
 
           {/* Columna 5 — Indicadores configurables por el usuario */}
           <div
-            ref={col3Ref}
+            ref={col5Ref}
             className="indicator-column-container"
             style={{
               display: 'flex',
@@ -312,14 +324,9 @@ export default function TradingPage() {
             }}
           >
             <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-            {COLUMN5_TABLES.filter(t => visibleTables[t.id]).map(t => {
-              const Cmp = t.Component
-              return (
-                <div key={t.id} id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
-                  <Cmp />
-                </div>
-              )
-            })}
+            {COLUMN5_TABLES.filter(t => visibleTables[t.id]).map(t => (
+              <Col5TableCell key={t.id} t={t} />
+            ))}
           </div>
         </div>
       </div>

@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 
@@ -16,7 +17,7 @@ function fmtDist(val) {
 }
 
 export default function NakedVpocsCrossTable() {
-  const of = useStore((s) => s.indicators?.orderflow || {})
+  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
 
   const rows = TFS.map((tf) => {
     const abovePrice = of[`naked_vpoc_nearest_above_${tf}`] ?? null
