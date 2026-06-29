@@ -23,6 +23,12 @@
       PASSES under bracket mode.
 
 ## Phase 2 — Protective order submission
+- [ ] 2.0 **Quote-shaping (resolves F2):** feed synthetic `QuoteTick`s (bid=ask=last
+      trade price) derived from the aggTrade stream to the replay venue so native
+      SL `STOP_MARKET` triggers fire intrabar. Add in the replay feed path
+      (`engine_runner` / `run_backtest_nautilus` data wiring) ONLY when
+      `native_bracket_exits` is on. Submit SL stops with
+      `trigger_type=TriggerType.LAST_PRICE`. Verified by the Phase 1 oracle.
 - [ ] 2.1 `_submit_protective_bracket(pos, qty)` — on entry-fill (in
       `on_order_filled` entry branch, behind the flag): submit reduce-only
       `STOP_MARKET` @ `current_sl` (full qty) + `LIMIT` @ `tp1_price`

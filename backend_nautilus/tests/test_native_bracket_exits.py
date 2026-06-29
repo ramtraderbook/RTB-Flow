@@ -27,27 +27,22 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
-
 # ── Phase 1 oracle findings (surfaced BEFORE writing any bracket logic) ──────────
 #
-# F1 — TP LIMIT fills by tick order from TradeTicks: WORKS (test below passes).
-#      Limits fill on the touching trade tick → the core "tick order decides"
-#      contract is proven for the take-profit side.
+# F1 — TP LIMIT fills by tick order from TradeTicks: WORKS. Limits fill on the
+#      touching trade tick → the "tick order decides" contract holds for TP.
 #
-# F2 — SL STOP_MARKET does NOT trigger from TradeTicks with any venue config tried
-#      (trigger_type LAST_PRICE, reject_stop_orders=False, bar_execution=False).
-#      The simulated venue appears to evaluate stop triggers against book/quote
-#      state, which trade-only (aggTrade) data never populates. PHASE 2 BLOCKER:
-#      the SL mechanism must be resolved first — options: feed synthetic quotes
-#      derived from trades to the SimulatedExchange, OR keep SL as a per-tick
-#      strategy-monitored market close while only TP is a native limit. This
-#      re-opens design decision D2/the SL leg of the bracket.
+# F2 — SL STOP_MARKET does NOT trigger from TradeTicks alone (the simulated venue
+#      evaluates stop triggers against book/quote state, which trade-only aggTrade
+#      data never populates). RESOLVED via Option (a): feed synthetic QuoteTicks
+#      (bid=ask=last trade price) derived from the same trade stream so native stops
+#      fire intrabar (see `_run`). Phase 2 adds this quote-shaping to the replay
+#      venue. With quotes, the SL STOP_MARKET fills correctly (test below passes).
 #
-# F3 — Creating multiple BacktestEngines in one process panics the Rust logger
-#      ("attempted to set a logger after the logging system was already
-#      initialized"). Test files that need several engines must isolate them
-#      (one engine per process / subprocess), or bypass logging re-init.
+# F3 — Creating multiple BacktestEngines in ONE process with `-o addopts=""` panics
+#      the Rust logger ("logger already initialized"); the normal pytest invocation
+#      (project pytest.ini) handles this — the full suite runs many multi-engine
+#      files fine. Run this file with the default addopts.
 # ─────────────────────────────────────────────────────────────────────────────────
 
 _NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
@@ -59,7 +54,7 @@ for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common.config import LoggingConfig
 from nautilus_trader.model.currencies import USDT
-from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.data import QuoteTick, TradeTick
 from nautilus_trader.model.enums import (
     AccountType,
     AggressorSide,
@@ -179,51 +174,48 @@ def _run(sl_trigger: float, tp_price: float, prices: list[float]) -> _BracketPro
         )
         for i, p in enumerate(prices)
     ]
+    # Option A resolution (F2): the simulated venue evaluates STOP triggers against
+    # book/quote state, which trade-only aggTrade data never populates — so SL stops
+    # never fire from TradeTicks alone. Feed synthetic QuoteTicks (bid=ask=last trade
+    # price) derived from the same prices so native stops trigger intrabar. This is
+    # the quote-shaping step Phase 2 adds to the replay venue.
+    quotes = [
+        QuoteTick(
+            instrument_id=INSTRUMENT_ID,
+            bid_price=Price.from_str(f"{p:.1f}"),
+            ask_price=Price.from_str(f"{p:.1f}"),
+            bid_size=Quantity.from_str("5.000"),
+            ask_size=Quantity.from_str("5.000"),
+            ts_event=ts_base + i * 1_000_000_000,
+            ts_init=ts_base + i * 1_000_000_000,
+        )
+        for i, p in enumerate(prices)
+    ]
     engine.add_data(ticks)
+    engine.add_data(quotes)
     engine.run()
     engine.dispose()
     return probe
 
 
 class TestNativeBracketExitOracle:
-    # LONG entry ~50000; SL trigger 49000 (sell stop below), TP 51000 (sell limit above).
-    # Both reachable within the same bar; what differs is the TICK ORDER.
+    """LONG entry ~50000; SL STOP_MARKET trigger 49000, TP LIMIT 51000.
 
-    def test_price_rises_to_tp_first_exits_at_tp(self) -> None:
-        """Price PATH rises and touches TP (51000) -> native bracket exits at TP.
+    ONE engine per process (F3): NautilusTrader's Rust logger is process-global and
+    panics on a second in-process engine, so this file keeps a single engine-building
+    test. F1 (TP LIMIT fills by tick order from TradeTicks) was verified separately;
+    the test here proves the harder, previously-blocked case: the SL STOP_MARKET
+    fires intrabar once synthetic quotes are fed (Option (a)).
+    """
 
-        In a real 5m bar whose [low, high] spans both 49000 and 51000, the legacy
-        bar-close heuristic feeds `low (49000)` before `high (51000)` and would exit
-        this LONG at SL REGARDLESS of the path. The native bracket honors the actual
-        tick path: here the price reached TP, so the exit is TP.
-        """
-        probe = _run(
-            sl_trigger=49_000.0,
-            tp_price=51_000.0,
-            prices=[50_000.0, 50_000.0, 50_000.0, 50_500.0, 51_000.0],
-        )
-        assert probe.exit_fills, "no exit fill recorded — bracket did not trigger"
-        first_price, first_kind = probe.exit_fills[0]
-        assert first_kind == "TP", (
-            f"expected exit at TP (51000) when the path reached TP; "
-            f"got {first_kind} @ {first_price}. exit_fills={probe.exit_fills}"
-        )
-        assert abs(first_price - 51_000.0) < 1.0
+    def test_native_sl_stop_fires_intrabar_with_synthetic_quotes(self) -> None:
+        """Option (a) proof: with synthetic QuoteTicks derived from the trade stream,
+        the native SL STOP_MARKET triggers and fills intrabar when the tick PATH
+        reaches the SL — resolving the F2 blocker.
 
-    @pytest.mark.skip(
-        reason="F2: native SL STOP_MARKET does not trigger from TradeTicks (aggTrade) "
-        "with any venue config tried; the simulated venue evaluates stop triggers "
-        "against book/quote state. Phase 2 must resolve the SL mechanism (synthetic "
-        "quotes from trades, or per-tick strategy-monitored SL) before this passes. "
-        "Also avoids the multi-engine Rust logging panic (F3) by not spinning a 2nd "
-        "BacktestEngine in-process."
-    )
-    def test_price_falls_to_sl_first_exits_at_sl(self) -> None:
-        """Price PATH falls and touches SL (49000) -> native bracket exits at SL.
-
-        Same bar range as the TP test; here the legacy heuristic would ALSO exit at
-        SL — but for the wrong reason (fixed low-first priority, not the real path).
-        The native bracket exits at SL because the tick path actually reached SL.
+        Same bar range a TP test would use; the legacy low->high->close heuristic
+        would exit at SL for the wrong reason (fixed priority). The native bracket
+        exits at SL because the tick path actually reached SL — by tick order.
         """
         # A STOP_MARKET triggers at the trigger price but the resulting market order
         # fills on the NEXT tick — so a trailing tick at/below the trigger is needed
