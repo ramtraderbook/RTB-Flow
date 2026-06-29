@@ -543,24 +543,12 @@ class GeneratorEngine:
             use_nautilus=use_nautilus,
         )
         self._current_iterator = iterator
-        # Running cumulative passed counter for per-iteration WS progress, so the
-        # UI shows accumulated passed/failed (not 0/1 for the current iteration).
-        self._llm_passed_running = 0
 
-        # 5. Registrar puente progreso iterator → engine.
-        #    NOTA: StrategyIterator hoy NO expone register_iteration_callback
-        #    (solo register_activity_callback), así que este puente está inactivo:
-        #    _emit_llm_progress y el contador _llm_passed_running no se ejecutan en
-        #    runs actuales. El progreso per-iteración del loop LLM se observa por
-        #    polling de la DB (/llm/runs/{id}/status + /iterations), no por WS. El
-        #    contador queda correcto (acumulativo + reset por run) por si se cablea.
-        try:
-            if hasattr(iterator, "register_iteration_callback"):
-                async def _on_iteration(iter_result: LLMIterationResult) -> None:
-                    await self._emit_llm_progress(run_id, iter_result, start_time, run_config)
-                iterator.register_iteration_callback(_on_iteration)  # type: ignore[attr-defined]
-        except Exception as exc:
-            logger.warning("No se pudo registrar iteration callback: %s", exc)
+        # NOTE: there is no per-iteration WS progress bridge for LLM runs.
+        # StrategyIterator exposes only register_activity_callback (granular step
+        # events), not a per-iteration callback. LLM per-iteration progress is
+        # observed by polling the DB (/llm/runs/{id}/status + /iterations). The
+        # final GeneratorProgress is still emitted at the end of this method.
 
         # 5b. Registrar puente de actividad granular iterator → engine
         if self._activity_callbacks:
@@ -834,51 +822,6 @@ class GeneratorEngine:
         )
 
     # ── Notificaciones ────────────────────────────────────────────────────────
-
-    async def _emit_llm_progress(
-        self,
-        run_id: str,
-        iter_result: LLMIterationResult,
-        start_time: float,
-        run_config: LLMRunConfig,
-    ) -> None:
-        """Convierte un IterationResult del loop LLM a GeneratorProgress y lo emite.
-
-        Permite que los callbacks WS registrados con register_progress_callback
-        reciban actualizaciones de progreso durante un run LLM, usando el mismo
-        shape que los modos auto/manual.
-        """
-        elapsed = time.time() - start_time
-        tested = iter_result.iteration
-        avg_per = elapsed / max(tested, 1)
-        remaining = avg_per * max(run_config.max_iterations - tested, 0)
-
-        # Determinar status legible
-        outcome = iter_result.outcome
-        if outcome == IterationOutcome.PASS:
-            status = "backtesting"   # iteración exitosa — reutilizamos "backtesting"
-        elif outcome == IterationOutcome.SKIPPED:
-            status = "generating"
-        else:
-            status = "backtesting"   # failed también cuenta como iteración procesada
-
-        # Accumulate passed across iterations so the WS progress carries running
-        # totals (matches the final emit's passed=summary.passed_count semantics).
-        if iter_result.passed:
-            self._llm_passed_running = getattr(self, "_llm_passed_running", 0) + 1
-        passed_running = getattr(self, "_llm_passed_running", 0)
-
-        await self._notify_progress(GeneratorProgress(
-            run_id=run_id,
-            status=status,
-            total_strategies=run_config.max_iterations,
-            tested=tested,
-            passed=passed_running,
-            failed=max(tested - passed_running, 0),
-            current_strategy=iter_result.strategy_name or f"iter_{iter_result.iteration}",
-            elapsed_seconds=elapsed,
-            estimated_remaining_seconds=remaining,
-        ))
 
     async def _notify_progress(self, progress: GeneratorProgress) -> None:
         """Envía progreso a todos los callbacks registrados."""
