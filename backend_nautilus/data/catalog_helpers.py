@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
+from nautilus_trader.model.data import Bar, BarSpecification, BarType, QuoteTick, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TradeId, Symbol, Venue
 from nautilus_trader.model.instruments import CryptoPerpetual
@@ -90,6 +90,37 @@ def trade_ticks_from_df(df, instrument) -> list[TradeTick]:
             )
         )
     return ticks
+
+
+def quotes_from_trade_ticks(ticks: list[TradeTick], instrument) -> list[QuoteTick]:
+    """Build synthetic QuoteTicks (bid=ask=last trade price) from a trade stream.
+
+    Option A (native bracket exits) needs these: the SimulatedExchange evaluates
+    STOP trigger conditions against book/quote state, which trade-only aggTrade
+    data never populates — so native SL stops never fire from TradeTicks alone.
+    Feeding one QuoteTick per trade (bid=ask=trade price, sharing the trade's
+    timestamp) lets native stops trigger intrabar in true tick order.
+
+    Used ONLY when `native_bracket_exits` is enabled — never for compat or Cribado.
+    The quote is degenerate (zero spread) on purpose: aggTrades carry no real
+    bid/ask, and a zero-spread quote at the trade price is the faithful,
+    assumption-free choice for trigger evaluation.
+    """
+    quotes: list[QuoteTick] = []
+    one = instrument.make_qty(1.0)
+    for tick in ticks:
+        quotes.append(
+            QuoteTick(
+                instrument_id=instrument.id,
+                bid_price=tick.price,
+                ask_price=tick.price,
+                bid_size=one,
+                ask_size=one,
+                ts_event=tick.ts_event,
+                ts_init=tick.ts_init,
+            )
+        )
+    return quotes
 
 
 def bars_from_df(df, instrument) -> list[Bar]:

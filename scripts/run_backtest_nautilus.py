@@ -1442,7 +1442,11 @@ def main() -> None:
         make_instrument,
         trade_ticks_from_df,
         bars_from_df,
+        quotes_from_trade_ticks,
     )
+    # Option A: when native bracket exits are on, the replay venue needs synthetic
+    # quotes so native SL STOP_MARKET triggers fire intrabar (see catalog_helpers).
+    _feed_bracket_quotes = bool(getattr(config, "native_bracket_exits", False))
     instrument = make_instrument(
         taker_fee=args.fees_pct / 100.0,
         maker_fee=args.fees_pct / 100.0,
@@ -1567,6 +1571,8 @@ def main() -> None:
                 trades_before = len(strat._sim.trade_history) if strat._sim is not None else len(strat.native_trade_history)
                 if ticks:
                     engine.add_data(ticks, sort=False)
+                    if _feed_bracket_quotes:
+                        engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
                 if bars:
                     engine.add_data(bars, sort=False)
                 engine.sort_data()
@@ -1615,6 +1621,8 @@ def main() -> None:
                     last_tick_price = float(ticks[-1].price)
                     last_tick_ts_ns = int(ticks[-1].ts_event)
                 engine.add_data(ticks, sort=False)
+                if _feed_bracket_quotes and ticks:
+                    engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
                 engine.add_data(bars, sort=False)
                 engine.sort_data()
                 engine.run(streaming=True)

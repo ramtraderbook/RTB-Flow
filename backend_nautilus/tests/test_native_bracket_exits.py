@@ -198,6 +198,33 @@ def _run(sl_trigger: float, tp_price: float, prices: list[float]) -> _BracketPro
     return probe
 
 
+def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:
+    """Phase 2.0 helper: synthetic quotes mirror each trade's price (zero spread)
+    and timestamp, one quote per trade. Pure helper — no engine (F3-safe)."""
+    from backend_nautilus.data.catalog_helpers import quotes_from_trade_ticks
+
+    inst = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
+    ts = 1_700_000_000_000_000_000
+    ticks = [
+        TradeTick(
+            instrument_id=INSTRUMENT_ID,
+            price=Price.from_str(f"{p:.1f}"),
+            size=Quantity.from_str("1.000"),
+            aggressor_side=AggressorSide.BUYER,
+            trade_id=TradeId(f"T-{i}"),
+            ts_event=ts + i,
+            ts_init=ts + i,
+        )
+        for i, p in enumerate([50_000.0, 49_500.0, 51_000.0])
+    ]
+    quotes = quotes_from_trade_ticks(ticks, inst)
+    assert len(quotes) == len(ticks)
+    for q, t in zip(quotes, ticks):
+        assert float(q.bid_price) == float(t.price)
+        assert float(q.ask_price) == float(t.price)  # degenerate / zero-spread
+        assert q.ts_event == t.ts_event and q.ts_init == t.ts_init
+
+
 class TestNativeBracketExitOracle:
     """LONG entry ~50000; SL STOP_MARKET trigger 49000, TP LIMIT 51000.
 
