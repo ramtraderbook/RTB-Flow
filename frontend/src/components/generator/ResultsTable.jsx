@@ -191,6 +191,10 @@ export default function ResultsTable() {
 
   // PR3: promotion state (SCREENING fresh replay trigger)
   const [promotingId, setPromotingId] = useState(null)
+  // Batch top-N validation state
+  const [topN, setTopN] = useState(3)
+  const [batchValidating, setBatchValidating] = useState(false)
+  const [batchProgress, setBatchProgress] = useState(null) // { done, total, current }
 
   // ── Datos a mostrar ────────────────────────────────────────────────────
 
@@ -233,6 +237,9 @@ export default function ResultsTable() {
     return sortDir === 'asc' ? va - vb : vb - va
   })
 
+  // SCREENING rows in the current view — drives the batch top-N validation control.
+  const screeningCount = sorted.filter((s) => s && s.result_class === 'SCREENING').length
+
   const hasResults = sorted.length > 0
   const isRunning = status === 'generating' || status === 'backtesting'
 
@@ -254,15 +261,18 @@ export default function ResultsTable() {
   // Reuses the canonical nautilus backtest launch (/api/nautilus/backtest/run with cache_mode=none)
   // + records lineage via the generator promote mark (injects promoted_to into fitness_json).
   // The fresh run (execution_mode=nautilus_trade_fill, no cache) is the path to result_class=VALIDATED.
-  const handlePromoteFresh = async (strategy) => {
-    if (!strategy || strategy.result_class !== 'SCREENING') return
-    if (!selectedRunId) {
-      // eslint-disable-next-line no-alert
-      alert('No active run context for promotion (load a run first)')
-      return
+  // Core promotion logic: launches the fresh Replay Nautilus, polls to completion,
+  // records lineage via the promote gate. Returns the fresh run_id on success;
+  // THROWS on any failure. No UI side effects (no alert / no setPromotingId) so it
+  // can be reused both per-row (handlePromoteFresh) and in batch (handleValidateTopN).
+  const promoteFreshCore = async (strategy) => {
+    if (!strategy || strategy.result_class !== 'SCREENING') {
+      throw new Error('La estrategia no es SCREENING (ya validada o motor Legacy)')
     }
-    setPromotingId(strategy.id)
-    try {
+    if (!selectedRunId) {
+      throw new Error('No active run context for promotion (load a run first)')
+    }
+    {
       // 1. Fetch run meta for dates/capital (generator_runs has direct cols + config_json)
       const runResp = await fetch(`/api/generator/runs/${selectedRunId}`)
       const run = runResp.ok ? await runResp.json() : {}
@@ -352,7 +362,21 @@ export default function ResultsTable() {
         throw new Error(msg)
       }
 
-      // 6. Feedback + refresh (lineage visible on re-expand via detail.fitness_json)
+      return freshRunId
+    }
+  }
+
+  // Per-row promote: wraps the core with the row's UX (spinner + alert + reload).
+  const handlePromoteFresh = async (strategy) => {
+    if (!strategy || strategy.result_class !== 'SCREENING') return
+    if (!selectedRunId) {
+      // eslint-disable-next-line no-alert
+      alert('No active run context for promotion (load a run first)')
+      return
+    }
+    setPromotingId(strategy.id)
+    try {
+      const freshRunId = await promoteFreshCore(strategy)
       // eslint-disable-next-line no-alert
       alert(`Promoted: strategy validated by fresh Replay Nautilus (run ${freshRunId}) and lineage recorded.\nReload run to see VALIDATED.`)
       if (loadRun && selectedRunId) {
@@ -364,6 +388,52 @@ export default function ResultsTable() {
     } finally {
       setPromotingId(null)
     }
+  }
+
+  // Batch: validate the top-N SCREENING rows in the CURRENT sort order, SEQUENTIALLY.
+  // Sequential by design — each fresh replay is a heavy Nautilus subprocess; running
+  // them in parallel would contend for resources. Reuses promoteFreshCore per item so
+  // the per-row and batch paths share the exact same gate-compliant logic. Failures are
+  // collected (not fatal) so one bad strategy does not abort the rest.
+  const handleValidateTopN = async () => {
+    const candidates = sorted
+      .filter((s) => s && s.result_class === 'SCREENING')
+      .slice(0, topN)
+    if (candidates.length === 0) {
+      // eslint-disable-next-line no-alert
+      alert('No hay estrategias SCREENING para validar en la vista actual.')
+      return
+    }
+    if (!selectedRunId) {
+      // eslint-disable-next-line no-alert
+      alert('No active run context for promotion (load a run first)')
+      return
+    }
+    setBatchValidating(true)
+    let okCount = 0
+    const failures = []
+    for (let i = 0; i < candidates.length; i++) {
+      const s = candidates[i]
+      setBatchProgress({ done: i, total: candidates.length, current: s.strategy_name })
+      setPromotingId(s.id)
+      try {
+        await promoteFreshCore(s)
+        okCount += 1
+      } catch (e) {
+        failures.push(`${s.strategy_name}: ${e.message || e}`)
+      }
+    }
+    setPromotingId(null)
+    setBatchProgress(null)
+    setBatchValidating(false)
+    if (loadRun && selectedRunId) {
+      await loadRun(selectedRunId)
+    }
+    // eslint-disable-next-line no-alert
+    alert(
+      `Validación batch: ${okCount}/${candidates.length} validadas con Replay Nautilus fresco.`
+      + (failures.length ? `\n\nNo validadas:\n${failures.join('\n')}` : '')
+    )
   }
 
   // ── Render ───────────────────────────────────────────────────────────────
@@ -411,6 +481,56 @@ export default function ResultsTable() {
           </div>
         )}
       </div>
+
+      {/* Batch top-N validation: validate the best SCREENING candidates (current sort
+          order) with fresh Replay Nautilus, sequentially. Only shown when there are
+          SCREENING rows and a run is loaded. */}
+      {selectedRunId && screeningCount > 0 && (
+        <div
+          data-testid="batch-validate-row"
+          style={{
+            display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+            padding: '6px 10px', marginBottom: 8, background: '#0f172a',
+            border: '1px solid #f59e0b', borderRadius: 6,
+          }}
+          title="Valida los N mejores candidatos SCREENING (orden actual de la tabla) con un Replay Nautilus fresco, uno por uno. SCREENING = PnL aproximado; el Replay confirma el edge real."
+        >
+          <span style={{ color: '#fbbf24', fontSize: 11, fontWeight: 'bold' }}>
+            VALIDAR TOP
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={screeningCount}
+            value={topN}
+            disabled={batchValidating}
+            onChange={(e) => setTopN(Math.max(1, Math.min(screeningCount, Number(e.target.value) || 1)))}
+            style={{
+              width: 48, background: '#1e293b', color: '#e2e8f0',
+              border: '1px solid #475569', borderRadius: 4, padding: '2px 4px', fontSize: 12,
+            }}
+          />
+          <span style={{ color: '#94a3b8', fontSize: 11 }}>
+            de {screeningCount} SCREENING · con Replay Nautilus fresco
+          </span>
+          <button
+            type="button"
+            onClick={handleValidateTopN}
+            disabled={batchValidating}
+            style={{
+              background: batchValidating ? '#334155' : '#f59e0b',
+              color: batchValidating ? '#94a3b8' : '#0f172a',
+              border: 'none', borderRadius: 4, padding: '3px 10px',
+              fontSize: 11, fontWeight: 'bold',
+              cursor: batchValidating ? 'default' : 'pointer',
+            }}
+          >
+            {batchValidating && batchProgress
+              ? `Validando ${batchProgress.done + 1}/${batchProgress.total}: ${batchProgress.current}…`
+              : 'Validar finalistas'}
+          </button>
+        </div>
+      )}
 
       {/* Tabla */}
       {!hasResults && !loading && (
