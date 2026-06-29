@@ -15,9 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+# Repo root for the hermetic subprocess isolation check (tests/ → repo root).
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 import pytest
 from fastapi import FastAPI
@@ -452,12 +456,30 @@ def test_persist_iteration_nautilus_namespace_does_not_swallow():
 # ── Import isolation ──────────────────────────────────────────────────────────
 
 def test_no_backend_nautilus_import_in_main_process():
-    """Importar iterator NO introduce backend_nautilus en sys.modules."""
-    import backend.generator.llm_designer.iterator  # noqa: F401
+    """Importar iterator NO introduce backend_nautilus en sys.modules.
 
-    assert "backend_nautilus" not in sys.modules, (
-        "backend_nautilus no debe importarse en el proceso principal (aislamiento de venv)"
+    Se corre en un subproceso con intérprete limpio: el invariante es "importar el
+    iterator no arrastra backend_nautilus POR SÍ MISMO". Verificar sys.modules del
+    proceso de tests sería frágil — otros tests del suite importan backend_nautilus
+    legítimamente (p.ej. el gate de promoción) y contaminan el estado global,
+    haciendo fallar este chequeo según el ORDEN de ejecución, no por una regresión real.
+    """
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "import backend.generator.llm_designer.iterator\n"
+        "leaked = [m for m in sys.modules if m == 'backend_nautilus' "
+        "or m.startswith('backend_nautilus.')]\n"
+        "assert not leaked, 'backend_nautilus importado por el iterator: %r' % leaked\n"
+        "print('OK')\n"
     )
-    assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (
-        "nautilus_batch_worker no debe importarse en el proceso principal"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True, text=True,
+        cwd=str(_REPO_ROOT),
+    )
+    assert proc.returncode == 0, (
+        "El iterator arrastró backend_nautilus en un intérprete limpio "
+        f"(aislamiento de venv roto).\nstdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     )

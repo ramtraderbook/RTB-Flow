@@ -34,18 +34,18 @@ required_conditions:
     value: 0
     description: Delta acum 8h 5m positivo
   - module: general
-    indicator: volume_5m_regime
-    operator: "!="
-    value: "DEAD"
-    description: Volumen activo
+    indicator: price_above_vwap_session
+    operator: "=="
+    value: true
+    description: Precio sobre VWAP sesion (ancla estructural selectiva)
 optional_conditions:
   min_required: 1
   conditions:
     - module: general
-      indicator: price_above_vwap_session
+      indicator: volume_5m_regime
       operator: "=="
-      value: true
-      description: Precio sobre VWAP
+      value: "HIGH"
+      description: Volumen alto (soporte, no required)
 exit_config:
   stop_loss:
     sl_pct: 0.5
@@ -92,6 +92,9 @@ class _FakeResponse:
     content: str
     usage: _FakeUsage = field(default_factory=_FakeUsage)
     latency_ms: float = 50.0
+    # Mirrors LLMResponse.reasoning (chain-of-thought trace); the iterator reads
+    # response.reasoning, so the fake must carry it to match the real contract.
+    reasoning: str = ""
 
 
 class _MockProvider:

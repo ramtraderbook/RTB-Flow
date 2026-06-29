@@ -246,6 +246,16 @@ class StrategyIterator:
         self._pause_event.set()  # no pausado por defecto
         self._total_cost: float = 0.0
 
+        # Contadores acumulados. run() los resetea a 0 al arrancar; se inicializan
+        # también acá para que _run_iteration (que lee self._passed_count /
+        # _no_improvement_count / _best_fitness para la temperatura adaptativa) sea
+        # robusto si se invoca sin pasar por run() primero. No cambia el
+        # comportamiento de producción — run() siempre los vuelve a poner en 0.
+        self._passed_count = 0
+        self._failed_count = 0
+        self._no_improvement_count = 0
+        self._best_fitness = 0.0
+
         # Callback de actividad granular (inyectado desde GeneratorEngine)
         self._activity_callback: Callable | None = None
 
