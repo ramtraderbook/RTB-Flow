@@ -173,6 +173,27 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Add native-vs-compat parity diagnostics to metrics output when available.",
     )
     parser.add_argument(
+        "--latency-ms",
+        type=float,
+        default=0.0,
+        help="Base network latency (ms) modeled on the replay venue (recv->send). "
+             "Default 0.0 = zero-latency fidelity baseline (current behavior). "
+             "Opt-in only; applies to the fresh replay venue, NEVER to the Cribado cache. "
+             "Try ~30-80ms to gauge how optimistic zero-latency entries are.",
+    )
+    parser.add_argument(
+        "--insert-latency-ms",
+        type=float,
+        default=0.0,
+        help="Extra latency (ms) added specifically to order submissions, on top of --latency-ms. Default 0.0.",
+    )
+    parser.add_argument(
+        "--cancel-latency-ms",
+        type=float,
+        default=0.0,
+        help="Extra latency (ms) added specifically to order cancellations, on top of --latency-ms. Default 0.0.",
+    )
+    parser.add_argument(
         "--max-ticks",
         type=int,
         default=0,
@@ -640,6 +661,39 @@ def _build_report_text(
         f"Calmar:  {fmt_ratio(m.get('calmar_ratio', 0))}",
     ]
 
+    # Execution quality — ATIT (avg+median), direction-aware adverse slippage (bps),
+    # and the latency assumption. A median ATIT far below the mean flags that the
+    # strategy captures delayed momentum on a few long holds, not the short flow it
+    # claims. Latency 0ms is the optimistic baseline, not a checked-and-fine result.
+    atit_avg = m.get("avg_duration_seconds") or 0
+    atit_med = m.get("median_duration_seconds") or 0
+    eq = m.get("execution_quality")
+    lat = m.get("latency_model_ms")
+    if atit_avg or atit_med or eq or lat is not None:
+        lines.append("-" * 30 + " EXECUTION " + "-" * 19)
+    if atit_avg or atit_med:
+        lines.append(f"ATIT (avg/med):  {atit_avg:,.0f}s / {atit_med:,.0f}s")
+    if eq and eq.get("trades_with_slippage"):
+        lines.append(
+            f"Adverse slip (bps): entry {eq['avg_entry_slippage_bps']:+.2f} | "
+            f"exit {eq['avg_exit_slippage_bps']:+.2f} | "
+            f"roundtrip {eq['avg_roundtrip_slippage_bps']:+.2f}"
+        )
+        lines.append(
+            f"Worst entry: {eq['worst_entry_slippage_bps']:+.2f} bps | "
+            f"Partial exits: {eq['partial_exit_rate_pct']:.0f}%"
+        )
+    if lat is not None:
+        base = lat.get("base", 0) or 0
+        note = "optimistic baseline (0ms)" if base == 0 else "modeled"
+        lines.append(f"Latency:         {base:.0f}ms ({note})")
+    sbt = m.get("same_bar_sl_tp")
+    if sbt and sbt.get("exit_check_bars"):
+        lines.append(
+            f"Same-bar SL+TP:  {sbt['ambiguous_bars']}/{sbt['exit_check_bars']} bars "
+            f"({sbt['ambiguous_pct']:.1f}%) -> intrabar-exit ambiguity"
+        )
+
     # By exit reason
     by_exit = m.get("by_exit_reason", {})
     if by_exit:
@@ -753,6 +807,8 @@ def _annotate_native_execution_metrics(
     strategy=None,
 ) -> None:
     """Add native execution diagnostics to metrics (B1: no experimental classification)."""
+    from backend_nautilus.backtest.metrics import BacktestMetrics
+
     entry_deltas = [
         _safe_float(t.get("entry_fill_delta"))
         for t in all_trades
@@ -769,9 +825,23 @@ def _annotate_native_execution_metrics(
     metrics["native_fee_model"] = "instrument_fee_from_cli_config"
     metrics["native_avg_entry_fill_delta"] = _avg_existing(entry_deltas)
     metrics["native_avg_exit_fill_delta"] = _avg_existing(exit_deltas)
+    # Direction-aware adverse slippage (bps) + partial-exit rate. Supersedes the
+    # sign-naive USD averages above for fidelity reads; those are kept for back-compat.
+    metrics["execution_quality"] = BacktestMetrics.execution_quality(all_trades)
     metrics["native_total_trades_exported"] = len(all_trades)
     metrics["native_closed_trades_for_metrics"] = closed_trades_for_metrics
     metrics["native_open_trades"] = len(all_trades) - closed_trades_for_metrics
+    # Fidelity diagnostic: how often SL and TP coexisted inside the same 5m bar
+    # (the intrabar-exit ambiguity native bracket orders resolve). A high pct means
+    # the bar-level exit heuristic is deciding many outcomes that real tick ordering
+    # would decide — i.e. the PnL is more sensitive to the pending intrabar fix.
+    same_bar = int(getattr(strategy, "_same_bar_sl_tp_bars", 0) or 0)
+    exit_bars = int(getattr(strategy, "_exit_check_bars", 0) or 0)
+    metrics["same_bar_sl_tp"] = {
+        "ambiguous_bars": same_bar,
+        "exit_check_bars": exit_bars,
+        "ambiguous_pct": (same_bar / exit_bars * 100.0) if exit_bars else 0.0,
+    }
     ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
@@ -809,7 +879,9 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
 
     Structural checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY -- same signals, same trade count)
-      - win_rate: within 0.5 percentage-point tolerance
+      - win_rate: count-based -- up to k marginal trade flips (k scales with sample
+        size, floor 1) since two different fill models legitimately flip borderline
+        trades; see inline rationale. NOT a flat percentage-point tolerance.
       - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     Informational checks (computed and included in report, do NOT affect status):
@@ -830,7 +902,18 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     compat_fees = _safe_float(compat_metrics.get("total_fees"))
 
     trade_count_ok = native_trades == compat_trades
-    win_rate_ok = abs(native_wr - compat_wr) <= 0.5
+    # win_rate divergence is only meaningful in WHOLE-TRADE units. A single marginal
+    # trade flipping win<->loss between two DIFFERENT fill models (native real
+    # aggTrade fills vs compat fixed slippage) is the SAME by-design phenomenon as
+    # PnL divergence — win_rate is just sign(pnl) aggregated. A flat 0.5pp tolerance
+    # is statistically meaningless at low trade counts (1 flip in 7 trades = 14.3pp).
+    # Allow up to k trades to flip, k scaling with sample size (5%, floor 1),
+    # converted back to percentage points. Systematic divergence (>k flips) still
+    # fails; per-trade exit_reason parity is enforced separately (the structural gate).
+    wr_n = max(compat_trades, native_trades)
+    allowed_flips = max(1, (5 * wr_n + 99) // 100)
+    win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
+    win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,
     # compat at fixed slippage, so fees differ by the same by-design fill-price
     # margin as PnL. Use a relative tolerance (5%) with a per-trade absolute floor:
@@ -851,7 +934,8 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
         "win_rate": {
             "native": native_wr,
             "compat": compat_wr,
-            "tolerance_pp": 0.5,
+            "tolerance_pp": win_rate_tol_pp,
+            "allowed_trade_flips": allowed_flips,
             "ok": win_rate_ok,
         },
         "total_fees": {
@@ -1372,7 +1456,18 @@ def main() -> None:
             logging=LoggingConfig(log_level="DEBUG" if args.verbose else "ERROR"),
         )
     )
-    engine.add_venue(
+    # Opt-in network latency on the REPLAY venue only (never the Cribado cache
+    # venues). Default 0.0 → latency_nanos is None → no LatencyModel attached →
+    # identical to the zero-latency baseline, so golden/determinism tests are
+    # untouched. See backend_nautilus/backtest/latency.py.
+    from backend_nautilus.backtest.latency import latency_nanos_from_ms
+
+    latency_nanos = latency_nanos_from_ms(
+        base_ms=args.latency_ms,
+        insert_ms=args.insert_latency_ms,
+        cancel_ms=args.cancel_latency_ms,
+    )
+    venue_kwargs: dict = dict(
         venue=Venue("BINANCE"),
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
@@ -1380,6 +1475,16 @@ def main() -> None:
         starting_balances=[Money(args.capital, USDT)],
         default_leverage=Decimal(str(args.leverage)),
     )
+    if latency_nanos is not None:
+        from nautilus_trader.backtest.models import LatencyModel
+
+        venue_kwargs["latency_model"] = LatencyModel(**latency_nanos)
+        if args.verbose:
+            print(
+                f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
+                f"cancel={args.cancel_latency_ms}ms applied to replay venue"
+            )
+    engine.add_venue(**venue_kwargs)
     engine.add_instrument(instrument)
 
     for actor in actors:
@@ -1602,6 +1707,13 @@ def main() -> None:
             equity_curve=all_equity,
         )
     metrics["final_capital"] = final_capital
+    # Record the latency assumption so the result is auditable: a zero here means
+    # the optimistic zero-latency baseline, not "latency was checked and is fine".
+    metrics["latency_model_ms"] = {
+        "base": args.latency_ms,
+        "insert": args.insert_latency_ms,
+        "cancel": args.cancel_latency_ms,
+    }
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,

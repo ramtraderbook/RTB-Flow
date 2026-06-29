@@ -134,6 +134,32 @@ class ReportGenerator:
             f"Calmar:   {m['calmar_ratio']:.2f}",
         ]
 
+        # Ejecucion — ATIT (avg + mediana) y slippage adverso taker (solo native).
+        # La mediana se muestra siempre (universal); el slippage solo cuando el
+        # camino native lo computo (execution_quality presente con datos).
+        atit_avg = m.get("avg_duration_seconds") or 0
+        atit_med = m.get("median_duration_seconds") or 0
+        lat = m.get("latency_model_ms")
+        if atit_avg or atit_med or lat is not None:
+            lines.append("-" * 29 + " EJECUCION " + "-" * 16)
+        if atit_avg or atit_med:
+            lines.append(f"ATIT (avg/med): {atit_avg:,.0f}s / {atit_med:,.0f}s")
+        if lat is not None:
+            base = lat.get("base", 0) or 0
+            note = "baseline optimista (0ms)" if base == 0 else "modelada"
+            lines.append(f"Latencia:       {base:.0f}ms ({note})")
+        eq = m.get("execution_quality")
+        if eq and eq.get("trades_with_slippage"):
+            lines.append(
+                f"Slippage adverso (bps): entrada {eq['avg_entry_slippage_bps']:+.1f} | "
+                f"salida {eq['avg_exit_slippage_bps']:+.1f} | "
+                f"roundtrip {eq['avg_roundtrip_slippage_bps']:+.1f}"
+            )
+            lines.append(
+                f"Peor entrada: {eq['worst_entry_slippage_bps']:+.1f} bps | "
+                f"Salidas parciales: {eq['partial_exit_rate_pct']:.0f}%"
+            )
+
         # Por Convergence Score
         if m.get("by_convergence_score"):
             lines.append("-" * 25 + " POR CONVERGENCE SCORE " + "-" * 9)

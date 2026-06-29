@@ -86,6 +86,9 @@ Check data availability:
 | `--execution-mode` | `nautilus_trade_fill` | Choices: `nautilus_trade_fill` (default, canonical), `compat_fixed_slippage` (fallback/baseline), `nautilus_l2_fill` (unsupported) |
 | `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
+| `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
+| `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
+| `--cancel-latency-ms N` | `0.0` | Extra latency on order cancellations, on top of `--latency-ms` |
 | `--max-ticks` | `0` | Bounds ticks per day for smoke runs; no timing promise |
 | `--planner-mode` | `warn` | Choices: `strict`, `warn`, `compat` |
 | `--use-nautilus-cache` | Off | Nautilus-native cache; `SCREENING` only |
@@ -105,6 +108,18 @@ After a run, the output directory contains:
 | `metrics.json` | Full metrics dict (win rate, profit factor, max drawdown, Sharpe, by exit reason, by market mode, ...) |
 | `equity.json` | Equity curve points (trade-by-trade: equity, peak, drawdown_pct) |
 | `report.txt` | Human-readable summary report |
+
+### Execution-quality metrics (native runs only)
+
+Beyond the classic PnL/WR/Sharpe block, native (`nautilus_trade_fill`) runs add microstructure-execution metrics that tell you whether the strategy is faithful to its thesis and how it actually fills:
+
+- **ATIT (Average Time in Trade)** — `avg_duration_seconds` + `median_duration_seconds` (and winner/loser splits). A median far below the mean is a tell that the strategy captures delayed momentum on a few long holds rather than the short-horizon flow it claims.
+- **`execution_quality`** block (in `metrics.json`, only when native fills produced intended-vs-filled prices):
+  - `avg_entry_slippage_bps` / `avg_exit_slippage_bps` / `avg_roundtrip_slippage_bps` — **direction-aware adverse slippage** in basis points (positive = worse for the trade). This is the honest taker-side analogue of "fill rate": RTB-Flow crosses the spread with market orders, so a literal passive fill rate is ~100% and uninformative; realized slippage is what diverges between backtest and live.
+  - `worst_entry_slippage_bps` / `worst_exit_slippage_bps` — tail of the distribution.
+  - `partial_exit_rate_pct` — share of trades that hit a partial (TP1) close.
+
+> The legacy `native_avg_entry_fill_delta` / `native_avg_exit_fill_delta` (raw USD price deltas) are kept for back-compat but are sign-naive — they mix long/short adversity and cancel it out. Prefer the direction-aware bps block. These metrics do **not** apply to Cribado/screening (`SCREENING`) reports, which never claim execution fidelity.
 
 ### trades.json schema
 

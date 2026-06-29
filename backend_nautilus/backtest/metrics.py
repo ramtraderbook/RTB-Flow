@@ -116,6 +116,14 @@ class BacktestMetrics:
         avg_winner_duration = sum(winner_durations) / len(winner_durations) if winner_durations else 0
         avg_loser_duration = sum(loser_durations) / len(loser_durations) if loser_durations else 0
 
+        # ATIT (Average Time in Trade) — median complements the mean because trade
+        # durations are right-skewed (a few long holds inflate the average). A median
+        # ATIT far below the mean is a tell that the strategy is capturing delayed
+        # momentum on a few trades rather than the short-horizon flow it claims.
+        median_duration = BacktestMetrics._median(durations)
+        median_winner_duration = BacktestMetrics._median(winner_durations)
+        median_loser_duration = BacktestMetrics._median(loser_durations)
+
         # Ratios
         returns = [t.pnl_net / initial_capital for t in trades]
         avg_return = sum(returns) / len(returns) if returns else 0
@@ -231,6 +239,9 @@ class BacktestMetrics:
             "avg_duration_seconds": avg_duration,
             "avg_winner_duration_seconds": avg_winner_duration,
             "avg_loser_duration_seconds": avg_loser_duration,
+            "median_duration_seconds": median_duration,
+            "median_winner_duration_seconds": median_winner_duration,
+            "median_loser_duration_seconds": median_loser_duration,
             "sharpe_ratio": sharpe,
             "sortino_ratio": sortino,
             "sqn": sqn,
@@ -240,6 +251,87 @@ class BacktestMetrics:
             "by_convergence_score": by_cs,
             "by_exit_reason": by_exit,
             "by_market_mode": by_mode,
+        }
+
+    @staticmethod
+    def _median(values: list) -> float:
+        """Mediana de una lista numérica (0.0 si está vacía)."""
+        if not values:
+            return 0.0
+        ordered = sorted(float(v) for v in values)
+        n = len(ordered)
+        mid = n // 2
+        if n % 2 == 1:
+            return ordered[mid]
+        return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+    @staticmethod
+    def _avg(values: list) -> float:
+        """Promedio de una lista numérica (0.0 si está vacía)."""
+        return sum(values) / len(values) if values else 0.0
+
+    @staticmethod
+    def execution_quality(trades: List[dict[str, Any]]) -> dict:
+        """Bloque de calidad de ejecución (taker) para el camino native.
+
+        Mide el SLIPPAGE ADVERSO en basis points (positivo = peor para el trade),
+        comparando el precio de decisión pretendido contra el precio de fill real,
+        más la tasa de salidas parciales (TP1).
+
+        Por qué bps direccional y no un "fill rate" literal: RTB-Flow cruza el
+        spread con market orders, así que una tasa de llenado pasiva sería ~100%
+        e inútil. Lo que de verdad diverge entre backtest y live/real es el
+        slippage realizado. La convención es signo-consciente por dirección:
+        un short que vende más barato de lo pretendido es ADVERSO (positivo),
+        igual que un long que paga de más. El promedio crudo de deltas en USD
+        (native_avg_entry_fill_delta) NO sirve porque mezcla signos de long/short.
+
+        Espera dicts con shape de ``native_trades_for_metrics`` (claves:
+        ``direction`` LONG/SHORT, ``entry_fill_delta`` = entry_price - intended,
+        ``entry_intended_price``, ``exit_fill_delta`` = exit_price - intended,
+        ``exit_intended_price``, ``is_partial``). Trades sin esos campos se
+        ignoran para el slippage (compat/Cribado quedan fuera sin romper).
+        """
+        entry_bps: list[float] = []
+        exit_bps: list[float] = []
+        roundtrip_bps: list[float] = []
+        partial_count = 0
+        total = 0
+        for t in trades:
+            total += 1
+            if t.get("is_partial"):
+                partial_count += 1
+            direction = str(t.get("direction") or "").upper()
+            sign = 1.0 if direction == "LONG" else (-1.0 if direction == "SHORT" else 0.0)
+            if sign == 0.0:
+                continue
+            e_bps: Optional[float] = None
+            x_bps: Optional[float] = None
+            e_delta = t.get("entry_fill_delta")
+            e_intended = BacktestMetrics._safe_float(t.get("entry_intended_price"))
+            if e_delta is not None and e_intended > 0:
+                e_adverse = sign * BacktestMetrics._safe_float(e_delta)
+                e_bps = e_adverse / e_intended * 10_000.0
+                entry_bps.append(e_bps)
+            x_delta = t.get("exit_fill_delta")
+            x_intended = BacktestMetrics._safe_float(t.get("exit_intended_price"))
+            if x_delta is not None and x_intended > 0:
+                # La salida es del lado opuesto a la entrada → el signo se invierte.
+                x_adverse = -sign * BacktestMetrics._safe_float(x_delta)
+                x_bps = x_adverse / x_intended * 10_000.0
+                exit_bps.append(x_bps)
+            if e_bps is not None and x_bps is not None:
+                roundtrip_bps.append(e_bps + x_bps)
+        return {
+            "trades_total": total,
+            "trades_with_slippage": len(entry_bps),
+            "avg_entry_slippage_bps": BacktestMetrics._avg(entry_bps),
+            "avg_exit_slippage_bps": BacktestMetrics._avg(exit_bps),
+            "avg_roundtrip_slippage_bps": BacktestMetrics._avg(roundtrip_bps),
+            "worst_entry_slippage_bps": max(entry_bps) if entry_bps else 0.0,
+            "worst_exit_slippage_bps": max(exit_bps) if exit_bps else 0.0,
+            "partial_exit_count": partial_count,
+            "partial_exit_rate_pct": (partial_count / total * 100.0) if total else 0.0,
         }
 
     @staticmethod
@@ -294,6 +386,9 @@ class BacktestMetrics:
             "avg_duration_seconds": 0,
             "avg_winner_duration_seconds": 0,
             "avg_loser_duration_seconds": 0,
+            "median_duration_seconds": 0,
+            "median_winner_duration_seconds": 0,
+            "median_loser_duration_seconds": 0,
             "sharpe_ratio": 0,
             "sortino_ratio": 0,
             "sqn": 0,

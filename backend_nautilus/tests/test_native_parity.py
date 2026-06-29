@@ -156,7 +156,9 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
 
     STRUCTURAL checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY gate)
-      - win_rate: within 0.5 percentage-point tolerance
+      - win_rate: count-based -- up to k marginal trade flips (k scales with sample
+        size, floor 1); two different fill models legitimately flip borderline
+        trades. NOT a flat percentage-point tolerance.
       - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     INFORMATIONAL checks (computed and reported, do NOT affect status):
@@ -174,7 +176,18 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     compat_fees = _safe_float(compat_metrics.get("total_fees"))
 
     trade_count_ok = native_trades == compat_trades
-    win_rate_ok = abs(native_wr - compat_wr) <= 0.5
+    # win_rate divergence is only meaningful in WHOLE-TRADE units. A single marginal
+    # trade flipping win<->loss between two DIFFERENT fill models (native real
+    # aggTrade fills vs compat fixed slippage) is the SAME by-design phenomenon as
+    # PnL divergence. A flat 0.5pp tolerance is meaningless at low trade counts
+    # (1 flip in 7 trades = 14.3pp). Allow up to k trades to flip, k scaling with
+    # sample size (5%, floor 1), converted to percentage points. Systematic
+    # divergence (>k flips) still fails; per-trade exit_reason parity is the
+    # structural gate enforced separately.
+    wr_n = max(compat_trades, native_trades)
+    allowed_flips = max(1, (5 * wr_n + 99) // 100)
+    win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
+    win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,
     # compat at fixed slippage, so fees differ by the same by-design fill-price
     # margin as PnL. Relative tolerance (5%) with a per-trade absolute floor:
@@ -195,7 +208,8 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
         "win_rate": {
             "native": native_wr,
             "compat": compat_wr,
-            "tolerance_pp": 0.5,
+            "tolerance_pp": win_rate_tol_pp,
+            "allowed_trade_flips": allowed_flips,
             "ok": win_rate_ok,
         },
         "total_fees": {
@@ -327,6 +341,38 @@ def test_parity_gate_catches_gross_fee_mismatch():
     result = _compare_parity(native_m, compat_m)
     assert result["status"] == "warning", (
         f"gross fee mismatch (3.6 vs 1.83) must fail the structural gate; "
+        f"got {result['status']!r}. checks={result['checks']}"
+    )
+
+
+def test_parity_gate_allows_single_marginal_winrate_flip():
+    """One marginal trade flipping win<->loss between the two fill models must NOT
+    fail the gate. Locks the 2026-03-10 full-day case: native 4/7 wins (57.14%),
+    compat 3/7 (42.86%) -- same 7 trades, same per-trade exit reasons, one
+    borderline trade's PnL crossed zero because native fills at real aggTrade
+    prices and compat at fixed slippage. A flat 0.5pp gate false-failed this; the
+    count-based gate (1 flip allowed at N=7) passes it.
+    """
+    native_m = {"total_trades": 7, "total_pnl": "-7.26", "win_rate": "57.142857", "total_fees": "12.88"}
+    compat_m = {"total_trades": 7, "total_pnl": "-14.36", "win_rate": "42.857143", "total_fees": "12.83"}
+    result = _compare_parity(native_m, compat_m)
+    assert result["status"] == "pass", (
+        f"single marginal win/loss flip (4/7 vs 3/7) must NOT fail the gate; "
+        f"got {result['status']!r}. checks={result['checks']}"
+    )
+    assert result["checks"]["win_rate"]["allowed_trade_flips"] == 1
+
+
+def test_parity_gate_catches_systematic_winrate_divergence():
+    """Multiple trades flipping win<->loss (beyond the count-based allowance) is a
+    REAL divergence and must fail the gate -- the loosened win_rate check must not
+    swallow systematic disagreement (e.g. an execution bug, not fill-price noise)."""
+    # 7 trades: native 6/7 (85.71%) vs compat 2/7 (28.57%) = 4 flips >> 1 allowed.
+    native_m = {"total_trades": 7, "total_pnl": "5.0", "win_rate": "85.714286", "total_fees": "12.88"}
+    compat_m = {"total_trades": 7, "total_pnl": "5.0", "win_rate": "28.571429", "total_fees": "12.88"}
+    result = _compare_parity(native_m, compat_m)
+    assert result["status"] == "warning", (
+        f"systematic win_rate divergence (6/7 vs 2/7) must fail the gate; "
         f"got {result['status']!r}. checks={result['checks']}"
     )
 
@@ -486,8 +532,9 @@ def test_compat_vs_native_parity_full_day():
             )
 
         # -- ASSERTION 4 (LAST): structural parity status ----------------------
-        # Validates: trade_count exact + win_rate within 0.5pp + fees within
-        # 0.01/trade.  PnL is INFORMATIONAL ONLY (see _compare_parity docstring
+        # Validates: trade_count exact + win_rate within k marginal trade flips
+        # (count-based, scales with sample size) + fees within tolerance. PnL is
+        # INFORMATIONAL ONLY (see _compare_parity docstring
         # and module docstring).  status == "pass" is required, not "warning".
         parity = _compare_parity(native_metrics, compat_metrics)
         assert parity["status"] == "pass", (

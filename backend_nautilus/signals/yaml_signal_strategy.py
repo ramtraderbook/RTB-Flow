@@ -198,6 +198,15 @@ class YAMLSignalStrategy(Strategy):
         # Contador de re-intentos de cierre por rechazo/denegación de orden de salida.
         # Se resetea en on_position_closed y _record_native_partial_close.
         self._native_exit_rejection_count: int = 0
+        # Fidelity diagnostic (intrabar-exit debt): count 5m bars where, with a
+        # position open, BOTH the active SL and TP1 fall inside [bar.low, bar.high].
+        # In those bars the bar-granularity exit check (low->high->close) decides
+        # the outcome by a fixed-priority heuristic, but the TRUE outcome depends on
+        # which level the tick stream touched first. This is exactly the ambiguity
+        # native intrabar SL/TP bracket orders (Phase 5) eliminate. Surfaced in
+        # metrics["same_bar_sl_tp"] so the bias is measured before and after the fix.
+        self._exit_check_bars: int = 0
+        self._same_bar_sl_tp_bars: int = 0
         # Per-position baseline for cumulative realized_pnl delta tracking (FIX 2).
         # NautilusTrader Position.realized_pnl is CUMULATIVE for the position
         # lifecycle; we apply the delta each time instead of the raw value so
@@ -577,6 +586,18 @@ class YAMLSignalStrategy(Strategy):
                 seg_high  = float(bar.high)
                 seg_close = float(bar.close)
                 ts_last   = now_ms  # ts_last = bar close timestamp
+
+                # Fidelity diagnostic (read-only, no behavior change): does this bar
+                # contain BOTH the active SL and TP1? If so, the bar-level exit check
+                # resolves an outcome that real tick ordering would decide — the bias
+                # native bracket orders fix. Counted, never acted on.
+                _pos = self._current_position
+                _sl = getattr(_pos, "current_sl", None)
+                _tp = getattr(_pos, "tp1_price", None)
+                if _sl and _tp:
+                    self._exit_check_bars += 1
+                    if seg_low <= _sl <= seg_high and seg_low <= _tp <= seg_high:
+                        self._same_bar_sl_tp_bars += 1
 
                 # bar.low/high/close are always set on a Nautilus Bar event (no
                 # None-guard needed, unlike the old registry-key read which could
