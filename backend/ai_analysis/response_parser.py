@@ -396,15 +396,22 @@ class AnalysisResponseParser:
             parse_warnings es una lista de dicts con {type, message} para el frontend.
         """
         sections = self._extract_sections(raw_text)
+        reasoning = self._extract_reasoning(raw_text)
         tweets = self._extract_tweets(sections.get("step5", ""))
         executive = self._extract_executive(sections.get("step4", ""), sections.get("summary", ""))
         evidence_blocks, evidence_warnings = self._build_evidence_blocks(
             raw_text, sections, snapshot or {},
         )
-        parse_warnings = self._build_parse_warnings(sections, tweets) + evidence_warnings
+        fidelity_warnings = self._check_fidelity(sections, snapshot or {})
+        parse_warnings = (
+            self._build_parse_warnings(sections, tweets)
+            + evidence_warnings
+            + fidelity_warnings
+        )
 
         return {
             "raw": raw_text,
+            "reasoning": reasoning,
             "sections": sections,
             "tweets": tweets,
             "executive": executive,
@@ -415,6 +422,15 @@ class AnalysisResponseParser:
             "confidence_metadata": {},  # Lo rellena module.py
             "parsed_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def _check_fidelity(self, sections: dict, snapshot: dict) -> list[dict]:
+        """Cruza la narrativa (PASOS 1-4) contra el snapshot para detectar contradicciones."""
+        from backend.ai_analysis.fidelity import check_narrative_fidelity
+
+        analysis_text = "\n".join(
+            sections.get(k, "") for k in ("step1", "step2", "step3", "step4")
+        )
+        return check_narrative_fidelity(analysis_text, snapshot)
 
     def _build_parse_warnings(self, sections: dict, tweets: dict) -> list[dict]:
         """Detecta problemas de parseo y longitud de tweets.
@@ -695,6 +711,19 @@ class AnalysisResponseParser:
 
         return sections
 
+    @staticmethod
+    def _extract_reasoning(text: str) -> str:
+        """Extrae el contenido del bloque <razonamiento>...</razonamiento>.
+
+        Es el cuaderno de trabajo privado del modelo (REGLA 5). No se publica como
+        análisis, pero se conserva para que el trader pueda auditar el razonamiento.
+        Devuelve "" si el bloque no está presente.
+        """
+        m = re.search(r"<razonamiento>(.*?)</razonamiento>", text, re.IGNORECASE | re.DOTALL)
+        if not m:
+            return ""
+        return m.group(1).strip()
+
     def _extract_tweets(self, step5_text: str) -> dict:
         """Extrae los 4 tweets del bloque PASO 5.
 
@@ -762,7 +791,7 @@ class AnalysisResponseParser:
 
     def _extract_executive(self, step4_text: str, summary_text: str) -> dict:
         """Extrae campos clave del PASO 4 y del RESUMEN EJECUTIVO."""
-        exec_data: dict[str, str] = {
+        exec_data: dict[str, Any] = {
             "trade_signal": "",
             "direction": "",
             "entry": "",
@@ -772,6 +801,7 @@ class AnalysisResponseParser:
             "sesgo_corto": "",
             "sesgo_largo": "",
             "invalidation": "",
+            "scenarios": {},  # {"alcista": int, "lateral": int, "bajista": int}
         }
 
         # ── Desde PASO 4: trade_signal y dirección ────────────────────────
@@ -862,4 +892,33 @@ class AnalysisResponseParser:
             if signal_sum and not exec_data["trade_signal"]:
                 exec_data["trade_signal"] = signal_sum.group(1).strip()
 
+            # Probabilidades de escenario (Alcista / Lateral / Bajista)
+            exec_data["scenarios"] = self._extract_scenarios(summary_clean)
+
         return exec_data
+
+    @staticmethod
+    def _extract_scenarios(summary_clean: str) -> dict:
+        """Extrae las probabilidades de escenario del resumen ejecutivo.
+
+        Busca el bloque "Alcista: NN% / Lateral: NN% / Bajista: NN%" y devuelve
+        un dict {"alcista": int, "lateral": int, "bajista": int}. Si no encuentra
+        las tres, devuelve {} (la UI no muestra la barra de escenarios).
+        Acepta sinónimos: Lateral/Rango/Neutral para el escenario medio.
+        """
+        def _find(label_pattern: str) -> int | None:
+            m = re.search(label_pattern + r"\s*[:\-]?\s*(\d{1,3})\s*%", summary_clean, re.IGNORECASE)
+            if not m:
+                return None
+            val = int(m.group(1))
+            return val if 0 <= val <= 100 else None
+
+        alcista = _find(r"Alcista")
+        lateral = _find(r"(?:Lateral|Rango|Neutral)")
+        bajista = _find(r"Bajista")
+
+        if alcista is None or lateral is None or bajista is None:
+            return {}
+        if abs((alcista + lateral + bajista) - 100) > 1:
+            return {}
+        return {"alcista": alcista, "lateral": lateral, "bajista": bajista}

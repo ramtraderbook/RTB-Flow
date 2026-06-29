@@ -92,6 +92,21 @@ AIAnalysisModule             →  _last_analysis (caché del más reciente)
 
 ---
 
+## Calidad del análisis — mejoras activas
+
+El prompt y el post-procesado incorporan varias capas para que la lectura sea de nivel profesional y auditable:
+
+- **Razonamiento previo obligatorio** — antes del PASO 1, el modelo desarrolla un bloque `<razonamiento>` (cuaderno de trabajo privado) donde pesa datos, descarta ruido y refuta hipótesis. Se extrae a `parsed["reasoning"]` para auditoría, no se publica como análisis. `MAX_TOKENS=12000` para que no trunque tweets/resumen.
+- **Anclaje cuantitativo** — el system prompt obliga a ponderar cada lectura por percentil/z-score/régimen (un volumen "alto" en percentil 55 es ruido; en percentil 95 es evento). Separa señal de ruido explícitamente.
+- **Pruning de ruido `N/D`** — `AnalysisPromptBuilder._prune_dead_lines()` elimina del prompt las líneas de datos 100% no disponibles (conserva booleanos `NO`/`SÍ`, que informan ausencia de señal, y cualquier línea con números).
+- **Probabilidades de escenario** — el RESUMEN incluye bandas Alcista/Lateral/Bajista que suman 100. Se parsean a `executive["scenarios"]` y se muestran como barra apilada (`ScenarioBar`).
+- **Estructura de mercado objetiva** — `_market_structure()` deriva HH/HL/LH/LL por período (daily/weekly/monthly) comparando máximos/mínimos vs período previo, y se la da explícita al modelo (ALCISTA / BAJISTA / EXPANSIÓN / CONTRACCIÓN) en vez de que la infiera.
+- **Scorecard de aciertos** (`scorecard.py`) — al generar con memoria activa, evalúa el call anterior (dirección, entrada, SL, invalidación) contra el recorrido REAL del precio. Usa klines (15m) para el high/low del período; degrada a puntos discretos si la red falla. Veredicto: `ACIERTO`/`FALLO`/`PARCIAL`/`EN_CURSO`/`SIN_DATOS` → `parsed["prev_scorecard"]`. También se inyecta al prompt para que el modelo se autoevalúe con honestidad.
+- **Verificación de fidelidad narrativa** (`fidelity.py`) — cruza los claims direccionales inequívocos (CVD/Delta por TF) contra el snapshot numérico. Si el modelo dice "CVD 4H alcista" pero el dato es bajista, emite un warning `fidelity_contradiction` visible en la UI. Conservador por diseño: no marca claims ambiguos.
+- **Render markdown** — los Pasos 1-4 (que piden negrita/bullets) se renderizan con `MarkdownLite` en el frontend (antes mostraban asteriscos literales).
+
+> **Deuda conocida:** el anclaje cuantitativo de delta/CVD es parcial — esos indicadores aún no traen percentil propio en el snapshot. Calcularlos es trabajo de indicadores (Módulo 3.1), no del prompt.
+
 ## Protocolo de análisis (5 pasos + resumen)
 
 ### PASO 1 — MACRO (1D)
@@ -172,6 +187,8 @@ Tabla estructurada: precio · sesgos CP/LP · escenario de alta probabilidad (di
 ```python
 {
     "raw": str,                         # Texto completo sin parsear
+    "reasoning": str,                   # Cuaderno de trabajo privado del modelo
+                                        #   (bloque <razonamiento>), para auditoría
     "sections": {
         "step1": str, "step2": str, "step3": str,
         "step4": str, "step5": str, "summary": str,
@@ -184,6 +201,18 @@ Tabla estructurada: precio · sesgos CP/LP · escenario de alta probabilidad (di
         "range_min": str, "range_max": str,
         "sesgo_corto": str, "sesgo_largo": str,
         "invalidation": str,
+        "scenarios": dict,              # {"alcista": int, "lateral": int, "bajista": int}
+                                        #   probabilidades que suman ~100; {} si no se parseó
+    },
+
+    # ── Scorecard del call anterior (verificación de fidelidad temporal) ──
+    "prev_scorecard": {                 # None si no hay análisis previo con memoria
+        "verdict": str,                 # ACIERTO | FALLO | PARCIAL | EN_CURSO | SIN_DATOS
+        "mode": str,                    # "klines" (fiel) | "discrete" (degradado)
+        "direction_correct": bool,
+        "entry_touched": bool, "sl_hit": bool, "invalidation_hit": bool,
+        "detail": str,
+        "evaluated_at": str, "evaluated_direction": str,
     },
 
     # ── Trazabilidad ────────────────────────────────────────────────────
@@ -327,9 +356,9 @@ Ramiro verifica directamente en el panel CVD
 - Raw de Claude volcado a `logs/ai_last_raw.txt` **solo si** `AI_ANALYSIS_DUMP_RAW=true` en `.env` (default: off) — útil para diagnosticar truncamiento o errores de parser
 - Los paneles de `TradingPage` tienen `id="panel-xxx"`; los chips navegan a `/#panel-xxx` y el scroll se hace en el div `col3Ref` (no en el window, que tiene `overflow: hidden`)
 
-### Historial en memoria
+### Historial — memoria + SQLite
 
-`AIAnalysisModule` mantiene `_analysis_history: deque(maxlen=10)` con los últimos 10 análisis. El historial **no persiste** si el backend reinicia — es solo para la sesión activa. Cada entrada ocupa ~50-100KB (raw + secciones + evidencia).
+`AIAnalysisModule` mantiene `_analysis_history: deque(maxlen=10)` en memoria, **y además persiste cada análisis en SQLite** (`ai_analysis_history`). Al arrancar, `initialize()` recarga los últimos 10 desde la DB → el historial **sobrevive reinicios del backend**. La persistencia es token-safe: solo se guarda tras pasar los stale-checks, con rollback selectivo (`delete_ai_analysis_by_id`) si el resultado queda stale. El `snapshot` completo (incluido `price_last`) se guarda en el JSON — esto habilita el scorecard de aciertos. Cada entrada ocupa ~50-100KB.
 
 | Método | Descripción |
 |--------|-------------|

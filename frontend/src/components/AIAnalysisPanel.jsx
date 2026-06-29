@@ -115,7 +115,50 @@ function CopyButton({ text }) {
   )
 }
 
-function Accordion({ title, children, defaultOpen = false }) {
+// ── MarkdownLite — render mínimo sin dependencias ────────────────────────────
+// Soporta **negrita**, bullets (- / •) y saltos de línea. Los Pasos 1-4 piden
+// markdown al modelo; sin esto los asteriscos se mostraban literales.
+
+function renderInlineBold(text, keyPrefix) {
+  // Divide por **...** preservando el contenido
+  const parts = text.split(/(\*\*[^*]+\*\*)/g)
+  return parts.map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={`${keyPrefix}-b${i}`} style={{ color: '#e2e8f0', fontWeight: 700 }}>
+          {part.slice(2, -2)}
+        </strong>
+      )
+    }
+    return part
+  })
+}
+
+function MarkdownLite({ text }) {
+  if (!text) return null
+  const lines = text.split('\n')
+  return (
+    <div style={{ lineHeight: '1.6' }}>
+      {lines.map((line, i) => {
+        const trimmed = line.trimStart()
+        const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('• ')
+        if (isBullet) {
+          const content = trimmed.replace(/^[-•]\s+/, '')
+          return (
+            <div key={`l${i}`} style={{ display: 'flex', gap: '6px', paddingLeft: '4px' }}>
+              <span style={{ color: '#3b82f6' }}>›</span>
+              <span>{renderInlineBold(content, `l${i}`)}</span>
+            </div>
+          )
+        }
+        if (!line.trim()) return <div key={`l${i}`} style={{ height: '6px' }} />
+        return <div key={`l${i}`}>{renderInlineBold(line, `l${i}`)}</div>
+      })}
+    </div>
+  )
+}
+
+function Accordion({ title, children, defaultOpen = false, markdown = false }) {
   const [open, setOpen] = useState(defaultOpen)
 
   return (
@@ -130,12 +173,71 @@ function Accordion({ title, children, defaultOpen = false }) {
       </button>
       {open && (
         <div
-          className="px-4 py-3 font-mono text-xs whitespace-pre-wrap overflow-x-auto"
-          style={{ backgroundColor: '#0d1117', color: '#cbd5e1', lineHeight: '1.6' }}
+          className="px-4 py-3 font-mono text-xs overflow-x-auto"
+          style={{
+            backgroundColor: '#0d1117',
+            color: '#cbd5e1',
+            lineHeight: '1.6',
+            whiteSpace: markdown ? 'normal' : 'pre-wrap',
+          }}
         >
-          {children}
+          {markdown && typeof children === 'string'
+            ? <MarkdownLite text={children} />
+            : children}
         </div>
       )}
+    </div>
+  )
+}
+
+// ── ScenarioBar — probabilidades Alcista/Lateral/Bajista ─────────────────────
+
+function ScenarioBar({ scenarios }) {
+  if (!scenarios || scenarios.alcista == null) return null
+  const { alcista = 0, lateral = 0, bajista = 0 } = scenarios
+  const total = alcista + lateral + bajista || 1
+  const segs = [
+    { key: 'alcista', label: 'Alcista', pct: alcista, color: '#22c55e' },
+    { key: 'lateral', label: 'Lateral', pct: lateral, color: '#64748b' },
+    { key: 'bajista', label: 'Bajista', pct: bajista, color: '#f43f5e' },
+  ]
+  return (
+    <div className="mb-3">
+      <div className="flex items-center justify-between mb-1.5">
+        <span className="text-xs font-semibold" style={{ color: '#475569' }}>
+          🎲 Probabilidad de escenario
+        </span>
+        {total !== 100 && (
+          <span className="text-xs font-mono" style={{ color: '#f59e0b' }} title="Las bandas no suman 100%">
+            ⚠ suma {total}%
+          </span>
+        )}
+      </div>
+      {/* Barra apilada */}
+      <div className="flex rounded overflow-hidden" style={{ height: '22px', border: '1px solid #1e293b' }}>
+        {segs.map((s) => (
+          <div
+            key={s.key}
+            style={{
+              width: `${(s.pct / total) * 100}%`,
+              backgroundColor: s.color,
+              transition: 'width 0.3s',
+            }}
+            title={`${s.label}: ${s.pct}%`}
+          />
+        ))}
+      </div>
+      {/* Leyenda */}
+      <div className="flex items-center justify-between mt-1.5">
+        {segs.map((s) => (
+          <div key={s.key} className="flex items-center gap-1.5">
+            <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: s.color, display: 'inline-block' }} />
+            <span className="text-xs font-mono" style={{ color: '#94a3b8' }}>
+              {s.label} <span style={{ color: s.color, fontWeight: 700 }}>{s.pct}%</span>
+            </span>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -215,6 +317,55 @@ function TweetPanel({ tweets, parseWarnings }) {
   )
 }
 
+// ── ScorecardBadge — veredicto del call anterior ─────────────────────────────
+
+function ScorecardBadge({ scorecard }) {
+  if (!scorecard || !scorecard.verdict) return null
+  const cfg = {
+    ACIERTO:   { color: '#22c55e', bg: '#052e16', icon: '✓', label: 'ACIERTO' },
+    FALLO:     { color: '#f43f5e', bg: '#2d0a0a', icon: '✗', label: 'FALLO' },
+    PARCIAL:   { color: '#f59e0b', bg: '#1c1507', icon: '◐', label: 'PARCIAL' },
+    EN_CURSO:  { color: '#64748b', bg: '#0f172a', icon: '◇', label: 'EN CURSO' },
+    SIN_DATOS: { color: '#475569', bg: '#0f172a', icon: '·', label: 'SIN DATOS' },
+  }
+  const c = cfg[scorecard.verdict] || cfg.SIN_DATOS
+  const isDiscrete = scorecard.mode === 'discrete'
+
+  return (
+    <div className="rounded p-3 mb-3" style={{ backgroundColor: c.bg, border: `1px solid ${c.color}40` }}>
+      <div className="flex items-center justify-between mb-1">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold" style={{ color: '#475569' }}>
+            📊 Call anterior:
+          </span>
+          <span className="text-xs font-mono font-bold px-2 py-0.5 rounded" style={{ color: c.color, backgroundColor: `${c.color}18`, border: `1px solid ${c.color}40` }}>
+            {c.icon} {c.label}
+          </span>
+          {scorecard.evaluated_direction && (
+            <span className="text-xs font-mono" style={{ color: '#475569' }}>
+              ({scorecard.evaluated_direction})
+            </span>
+          )}
+        </div>
+        <span
+          className="text-xs font-mono"
+          style={{ color: isDiscrete ? '#f59e0b' : '#475569' }}
+          title={isDiscrete
+            ? 'Verificado solo con puntos discretos (klines no disponibles): no se pudo confirmar si tocó SL/entrada intra-período'
+            : 'Verificado contra el high/low real del período (klines)'}
+        >
+          {isDiscrete ? '~ aprox' : '✓ klines'}
+        </span>
+      </div>
+      {scorecard.detail && (
+        <p className="text-xs font-mono" style={{ color: '#94a3b8', lineHeight: '1.5' }}>
+          {scorecard.detail}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function ExecutiveSummary({ executive }) {
   if (!executive) return null
 
@@ -232,6 +383,9 @@ function ExecutiveSummary({ executive }) {
           🎯 {executive.trade_signal}
         </span>
       </div>
+
+      {/* Probabilidades de escenario */}
+      <ScenarioBar scenarios={executive.scenarios} />
 
       {/* Tabla */}
       <div className="grid gap-1 font-mono text-xs" style={{ gridTemplateColumns: '120px 1fr' }}>
@@ -1032,6 +1186,28 @@ export default function AIAnalysisPanel() {
               </div>
             )}
 
+            {/* Contradicciones de fidelidad — narrativa vs datos */}
+            {analysis.parse_warnings?.some((w) => w.type === 'fidelity_contradiction') && (
+              <div className="rounded px-4 py-3" style={{ backgroundColor: '#1c1507', border: '1px solid #f59e0b40' }}>
+                <p className="text-xs font-semibold mb-1.5" style={{ color: '#f59e0b' }}>
+                  ⚠ Contradicciones narrativa vs datos
+                </p>
+                {analysis.parse_warnings
+                  .filter((w) => w.type === 'fidelity_contradiction')
+                  .map((w, i) => (
+                    <p key={i} className="text-xs font-mono" style={{ color: '#fcd34d', lineHeight: '1.5' }}>
+                      • {w.message}
+                    </p>
+                  ))}
+                <p className="text-xs font-mono mt-1.5" style={{ color: '#854d0e' }}>
+                  El modelo afirmó algo que el snapshot contradice. Verificá el panel correspondiente.
+                </p>
+              </div>
+            )}
+
+            {/* Scorecard del call anterior */}
+            <ScorecardBadge scorecard={analysis.prev_scorecard} />
+
             {/* Resumen ejecutivo */}
             <ExecutiveSummary executive={analysis.executive} />
 
@@ -1065,21 +1241,26 @@ export default function AIAnalysisPanel() {
 
             {/* Acordeón de secciones */}
             <div>
-              <Accordion title="📊 Paso 1 — Interpretación por Timeframe" defaultOpen={true}>
+              <Accordion title="📊 Paso 1 — Interpretación por Timeframe" defaultOpen={true} markdown>
                 {analysis.sections?.step1 || 'Sin datos'}
               </Accordion>
-              <Accordion title="🔍 Paso 2 — Señales Clave" defaultOpen={true}>
+              <Accordion title="🔍 Paso 2 — Señales Clave" defaultOpen={true} markdown>
                 {analysis.sections?.step2 || ''}
               </Accordion>
-              <Accordion title="🔗 Paso 3 — Análisis Convergente" defaultOpen={true}>
+              <Accordion title="🔗 Paso 3 — Análisis Convergente" defaultOpen={true} markdown>
                 {analysis.sections?.step3 || ''}
               </Accordion>
-              <Accordion title="⚡ Paso 4 — Plan de Acción" defaultOpen={true}>
+              <Accordion title="⚡ Paso 4 — Plan de Acción" defaultOpen={true} markdown>
                 {analysis.sections?.step4 || ''}
               </Accordion>
               <Accordion title="📋 Resumen Ejecutivo (texto completo)" defaultOpen={false}>
                 {analysis.sections?.summary || ''}
               </Accordion>
+              {analysis.reasoning && (
+                <Accordion title="🧠 Razonamiento del modelo (auditoría)" defaultOpen={false} markdown>
+                  {analysis.reasoning}
+                </Accordion>
+              )}
               <Accordion title="📄 Respuesta completa (raw)" defaultOpen={false}>
                 {analysis.raw || ''}
               </Accordion>

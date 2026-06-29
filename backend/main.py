@@ -1284,6 +1284,7 @@ async def lifespan(app: FastAPI):
             dom_store=depth_module.dom,
             state=state,
             db=state.db,
+            rest_client=state.rest_client,
         )
         set_ai_module(ai_analysis_module)
         await ai_analysis_module.initialize()

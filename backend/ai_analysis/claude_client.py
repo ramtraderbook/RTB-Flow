@@ -153,7 +153,9 @@ class LLMAnalysisClient:
         result = await client.analyze(system_prompt, user_prompt, model_id, temperature)
     """
 
-    MAX_TOKENS = 8000
+    # 12000: el bloque <razonamiento> previo consume output tokens antes de los
+    # PASOS 1-5 + RESUMEN. Con 8000 el razonamiento truncaba tweets y resumen.
+    MAX_TOKENS = 12000
 
     def __init__(self) -> None:
         from backend.config import settings

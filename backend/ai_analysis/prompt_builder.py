@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -49,6 +50,43 @@ Cuando afirmes algo basado en datos concretos, menciona explícitamente el
 indicador y su timeframe en el texto (ej: "CVD 4H", "OI diario", "absorción 1H",
 "VPOC", "DOM", "VWAP semanal", "divergencia CVD"). Esto permite verificar cada
 afirmación en el dashboard con un click.
+
+REGLA 5 — RAZONAMIENTO PREVIO OBLIGATORIO (privado, antes del PASO 1)
+ANTES de escribir "PASO 1", desarrolla tu razonamiento dentro de un bloque
+delimitado EXACTAMENTE así:
+
+<razonamiento>
+[Tu análisis interno: pesa los datos, descarta ruido, busca confluencias y
+contradicciones entre timeframes, formula y refuta hipótesis. Sé crítico contigo
+mismo. NO uses los tokens "PASO 1/2/3/4/5" ni "RESUMEN EJECUTIVO" aquí dentro.]
+</razonamiento>
+
+Este bloque es tu cuaderno de trabajo: NO se publica al usuario, sirve para que
+tu lectura final sea precisa y no improvisada. Recién después abrís con "PASO 1".
+
+════════════════════════════════════════════
+PRINCIPIOS DE LECTURA PROFESIONAL — NO NEGOCIABLES
+════════════════════════════════════════════
+
+1. ANCLAJE CUANTITATIVO: un número sin contexto no significa nada. SIEMPRE que un
+   indicador traiga percentil, z-score o régimen, úsalo para pesar la señal. Un
+   volumen "alto" en el percentil 55 es ruido; en el percentil 95 es un evento.
+   Distinguí explícitamente señal de ruido — no le des el mismo peso a todo.
+
+2. CONFLUENCIA SOBRE ANÉCDOTA: una sola señal no hace una tesis. La probabilidad
+   alta nace cuando varios indicadores independientes (flujo, OI, niveles, DOM)
+   apuntan a lo mismo. Si solo uno apunta, la convicción es baja y debe decirse.
+
+3. CONTRADICCIÓN EXPLÍCITA: si dos timeframes o indicadores se contradicen,
+   NOMBRALO. No barras la contradicción bajo la alfombra para forzar una dirección.
+   Un "ESPERAR" honesto vale más que un "LARGOS" inventado.
+
+4. PROBABILIDAD, NO CERTEZA: ningún nivel es garantía. El mercado es estocástico.
+   Tu trabajo es asignar probabilidades calibradas, no predecir el futuro.
+
+5. COHERENCIA INTERNA: tu dirección final debe ser consistente con la evidencia que
+   citaste. Si el CVD 4H es bajista y el OI no confirma, no concluyas LARGOS sin
+   justificar por qué el resto del cuadro pesa más.
 
 ════════════════════════════════════════════
 PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN
@@ -161,6 +199,11 @@ Escribe la tabla exactamente así, rellenando los valores después de los dos pu
 📅 Sesgo corto plazo (días/semanas): [descripción]
 🗓️ Sesgo largo plazo (semanas/meses): [descripción]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎲 Probabilidades de escenario (deben sumar 100):
+   Alcista: [NN]%
+   Lateral: [NN]%
+   Bajista: [NN]%
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 🎯 Escenario de alta probabilidad:
    Dirección: Largos / Cortos / Esperar
    Justificación: [una línea]
@@ -178,6 +221,89 @@ Escribe la tabla exactamente así, rellenando los valores después de los dos pu
 
 class AnalysisPromptBuilder:
     """Construye el par (system_prompt, user_prompt) para Claude."""
+
+    @staticmethod
+    def _market_structure(high: Any, low: Any, prev_high: Any, prev_low: Any) -> str:
+        """Deriva la estructura de mercado (HH/HL/LH/LL) de un período.
+
+        Compara el máximo/mínimo actual contra el del período previo:
+        - HH (higher high) + HL (higher low) → ALCISTA
+        - LH (lower high) + LL (lower low)   → BAJISTA
+        - HH + LL → EXPANSIÓN (rango ampliándose, indecisión volátil)
+        - LH + HL → CONTRACCIÓN (rango comprimiéndose, posible breakout)
+
+        Devuelve "N/D" si falta algún dato. Esta lectura es objetiva y le evita al
+        modelo tener que inferir la estructura — reduce alucinación estructural.
+        """
+        try:
+            h, l = float(high), float(low)
+            ph, pl = float(prev_high), float(prev_low)
+        except (TypeError, ValueError):
+            return "N/D"
+
+        # LATERAL: both sides flat within a tiny relative tolerance (1e-8)
+        ref = max(abs(ph), abs(pl), 1.0)
+        if abs(h - ph) / ref < 1e-8 and abs(l - pl) / ref < 1e-8:
+            return "LATERAL (sin cambio estructural)"
+
+        hh = h > ph   # strictly higher high
+        ll = l < pl   # strictly lower low
+        hl = l > pl   # strictly higher low
+        lh = h < ph   # strictly lower high
+
+        if hh and hl:
+            return "ALCISTA (HH+HL)"
+        elif lh and ll:
+            return "BAJISTA (LH+LL)"
+        elif hh and ll:
+            return "EXPANSIÓN (HH+LL — rango ampliándose)"
+        elif lh and hl:
+            return "CONTRACCIÓN (LH+HL — rango comprimiéndose, posible breakout)"
+        # Equal-on-one-side mixed cases — usar etiquetas EH/EL precisas (no mentir
+        # con LH/HH/LL/HL cuando ese lado está IGUAL; el modelo lee el shorthand).
+        elif h == ph and hl:
+            # Equal high, higher low: rango comprimiéndose desde abajo → CONTRACCIÓN
+            return "CONTRACCIÓN (EH+HL — rango comprimiéndose, posible breakout)"
+        elif h == ph and ll:
+            # Equal high, lower low: rango ampliándose hacia abajo → EXPANSIÓN
+            return "EXPANSIÓN (EH+LL — rango ampliándose)"
+        elif hh and l == pl:
+            # Higher high, equal low: rango ampliándose hacia arriba → EXPANSIÓN
+            return "EXPANSIÓN (HH+EL — rango ampliándose)"
+        elif lh and l == pl:
+            # Lower high, equal low: rango comprimiéndose desde arriba → CONTRACCIÓN
+            return "CONTRACCIÓN (LH+EL — rango comprimiéndose, posible breakout)"
+        else:
+            return "LATERAL (sin cambio estructural)"
+
+    @staticmethod
+    def _prune_dead_lines(text: str) -> str:
+        """Elimina líneas de datos 100% no disponibles para reducir ruido.
+
+        Una línea se considera "muerta" (y se elimina) solo si:
+        - contiene al menos un token N/D, y
+        - no contiene NINGÚN dígito (no hay valor numérico), y
+        - no contiene un booleano informativo (SÍ/NO) — la ausencia de una señal
+          ES información y debe conservarse.
+
+        Las líneas mixtas (algún campo con dato) se conservan intactas. Los
+        encabezados (## ...) y el texto de instrucciones nunca tienen N/D, así
+        que no se ven afectados.
+        """
+        kept: list[str] = []
+        for line in text.split("\n"):
+            if "N/D" not in line:
+                kept.append(line)
+                continue
+            if re.search(r"\d", line):
+                kept.append(line)
+                continue
+            # Booleano informativo presente → conservar (ausencia de señal informa)
+            if re.search(r"(?<![A-Za-zÁÉÍÓÚáéíóú])(S[ÍI]|NO)(?![A-Za-zÁÉÍÓÚáéíóú])", line):
+                kept.append(line)
+                continue
+            # Línea de datos totalmente muerta → omitir
+        return "\n".join(kept)
 
     def build(
         self,
@@ -222,7 +348,11 @@ class AnalysisPromptBuilder:
             return str(val)
 
         def num_fmt(val: Any, decimals: int = 2, fallback: str = "N/D", signed: bool = False) -> str:
-            """Formatea números con separadores europeos/latinos."""
+            """Formatea números con separadores europeos/latinos.
+
+            NOTA: la lógica de formato europeo está intencionalmente duplicada en
+            scorecard.py (_eur). Mantener ambas en sincronía si cambia el formato.
+            """
             if val is None:
                 return fallback
             try:
@@ -374,6 +504,24 @@ class AnalysisPromptBuilder:
             price_levels_line("weekly", "Weekly"),
             price_levels_line("monthly", "Monthly"),
         ])
+
+        def structure_line(period: str, label: str) -> str:
+            return f"{label}: {self._market_structure(g.get(f'price_high_{period}'), g.get(f'price_low_{period}'), g.get(f'price_prev_high_{period}'), g.get(f'price_prev_low_{period}'))}"
+
+        _structure_lines = [
+            structure_line("daily", "Diaria"),
+            structure_line("weekly", "Semanal"),
+            structure_line("monthly", "Mensual"),
+        ]
+        # Solo emitir la sección si al menos un período tiene estructura real —
+        # evita un header huérfano en startup (sin OHLCV acumulado todavía).
+        if any(not ln.endswith("N/D") for ln in _structure_lines):
+            market_structure_section = "\n".join(
+                ["## ESTRUCTURA DE MERCADO (objetiva — máximos/mínimos vs período previo)"]
+                + _structure_lines
+            )
+        else:
+            market_structure_section = ""
 
         volume_stats_section = "\n".join([
             "## VOLUME ANALYSIS — ESTADÍSTICA",
@@ -565,6 +713,30 @@ class AnalysisPromptBuilder:
             invalidation = prev_summary.get("invalidation", "N/D")
             entry = prev_summary.get("entry", "N/D")
             sl = prev_summary.get("stop_loss", "N/D")
+            outcome_verdict = prev_summary.get("outcome_verdict", "")
+            outcome_detail = prev_summary.get("outcome_detail", "")
+            outcome_line = ""
+            # Solo inyectar el veredicto cuando hubo una evaluación real: SIN_DATOS
+            # y EN_CURSO (ESPERAR) no son fallos que el modelo deba "reconocer".
+            if outcome_verdict and outcome_verdict not in ("SIN_DATOS", "EN_CURSO"):
+                # El cierre se adapta al veredicto: pedir auto-crítica solo cuando el
+                # call anterior falló o fue parcial; en un acierto, reforzar sin
+                # contradecir (no inyectar "si tu call falló" sobre un ACIERTO).
+                if outcome_verdict == "ACIERTO":
+                    closing = (
+                        "→ Tu call anterior se cumplió. Capitalizá la lectura correcta sin "
+                        "sobreconfianza: revalidá que las condiciones que lo sostenían siguen vigentes.\n"
+                    )
+                else:  # FALLO | PARCIAL
+                    closing = (
+                        "→ Sé honesto: tu call anterior falló o fue parcial. Reconocelo y ajustá la tesis. "
+                        "No defiendas un escenario que el precio ya invalidó.\n"
+                    )
+                outcome_line = (
+                    f"VEREDICTO OBJETIVO (calculado contra el recorrido real del precio): "
+                    f"{outcome_verdict}. {outcome_detail}\n"
+                    + closing
+                )
             prev_section = (
                 f"\n## ANÁLISIS ANTERIOR (referencia para continuidad narrativa)\n"
                 f"Generado: {ts}\n"
@@ -574,7 +746,8 @@ class AnalysisPromptBuilder:
                 f"Sesgo largo plazo: {sesgo_largo}\n"
                 f"Entrada sugerida: {entry} | Stop Loss: {sl}\n"
                 f"Condición de invalidación: {invalidation}\n"
-                f"→ Indica explícitamente si este escenario se cumplió, sigue vigente o fue invalidado.\n"
+                + outcome_line
+                + f"→ Indica explícitamente si este escenario se cumplió, sigue vigente o fue invalidado.\n"
             )
 
         # ── User context ──────────────────────────────────────────────────
@@ -595,6 +768,8 @@ Sistema activo: {num_fmt(uptime, 1)} horas | Gaps de datos: {gaps_count}
 - 4H después: confirmación estructural / táctica
 - 1H al final: confirmación contextual, no timing de scalping
 - 5m y 15m no son el foco de este análisis
+- Nota: las líneas de datos sin valor disponible fueron omitidas de este prompt.
+  Si puntualmente aparece un campo marcado como no disponible, ignoralo — no lo infieras.
 
 ## PRECIO Y CONTEXTO GENERAL
 - Precio: {price_fmt(price_last)} | Mark Price: {price_fmt(price_mark)}
@@ -630,6 +805,8 @@ Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 {naked_macro_section}
 
 {price_levels_section}
+
+{market_structure_section}
 
 ## TIMEFRAME 4H — TÁCTICO / ESTRUCTURAL
 Delta 4H actual: {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))})
@@ -672,4 +849,4 @@ Confianza por dominio:
 Datos no disponibles aún: {gaps_list}
 {prev_section}{user_ctx_section}"""
 
-        return prompt
+        return self._prune_dead_lines(prompt)

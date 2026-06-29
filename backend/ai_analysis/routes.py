@@ -36,7 +36,7 @@ def set_ai_module(module: Any) -> None:
 # ── Schemas ────────────────────────────────────────────────────────────────
 
 class GenerateRequest(BaseModel):
-    user_context: str = ""
+    user_context: str = Field(default="", max_length=2000)
     model: str | None = Field(
         default=None,
         description="Model ID del catálogo AI. Si None usa AI_ANALYSIS_DEFAULT_MODEL de .env.",

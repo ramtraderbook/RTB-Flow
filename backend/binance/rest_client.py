@@ -185,18 +185,27 @@ class BinanceRESTClient:
         asks = [[float(p), float(q)] for p, q in data.get("asks", [])]
         return {"bids": bids, "asks": asks}
 
-    async def get_klines(self, interval: str = "5m", limit: int = 100) -> list:
+    async def get_klines(
+        self,
+        interval: str = "5m",
+        limit: int = 100,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> list:
         """Obtiene klines (OHLCV) de BTCUSDT Futures.
 
         Args:
             interval: Intervalo temporal ('1m', '5m', '1h', etc.).
             limit: Número de velas a retornar.
+            start_ms: Timestamp de inicio en ms (opcional, para rango histórico).
+            end_ms: Timestamp de fin en ms (opcional, para rango histórico).
 
         Returns:
             Lista de listas con datos OHLCV de Binance.
         """
-        return await self._request(
-            "GET",
-            "/fapi/v1/klines",
-            params={"symbol": "BTCUSDT", "interval": interval, "limit": limit},
-        )
+        params: dict[str, Any] = {"symbol": "BTCUSDT", "interval": interval, "limit": limit}
+        if start_ms is not None:
+            params["startTime"] = int(start_ms)
+        if end_ms is not None:
+            params["endTime"] = int(end_ms)
+        return await self._request("GET", "/fapi/v1/klines", params=params)

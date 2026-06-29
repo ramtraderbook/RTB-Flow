@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -45,6 +46,7 @@ class AIAnalysisModule:
         dom_store: Any,
         state: Any = None,
         db: "Database | None" = None,
+        rest_client: Any = None,
     ) -> None:
         """
         Args:
@@ -53,11 +55,15 @@ class AIAnalysisModule:
                        (depth_module.dom). Expone get_indicators() con dom_levels.
             state: AppState opcional — fallback para precio y funding.
             db: Instancia de Database para persistir historial en SQLite.
+            rest_client: BinanceRESTClient opcional — para el scorecard de aciertos
+                         (fetch de klines del recorrido de precio). Si es None, el
+                         scorecard degrada a comparación de puntos discretos.
         """
         self.registry = registry
         self.dom_store = dom_store
         self.state = state
         self._db = db
+        self._rest_client = rest_client
 
         self.collector = MarketDataCollector(registry, state)
         self.dom_processor = DOMProcessor()
@@ -252,8 +258,30 @@ class AIAnalysisModule:
             current_price = snapshot.get("price_last") or 0
             dom_analysis = self.dom_processor.process(dom_levels, current_price)
 
+            # 2.5 Scorecard: evaluar si el call anterior se cumplió (antes de construir
+            # el prompt, para que el modelo pueda autoevaluarse con el veredicto real).
+            prev_scorecard = None
+            if use_memory:
+                try:
+                    prev_scorecard = await asyncio.wait_for(
+                        self._evaluate_prev_scorecard(snapshot.get("price_last")),
+                        timeout=15.0,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Scorecard: timeout, se omite el veredicto del call anterior")
+                except Exception as _e:
+                    logger.warning("No se pudo evaluar el scorecard del análisis previo: %s", _e)
+
+            # Stale check post-scorecard: si reset_in_progress() fue llamado mientras
+            # esperábamos el scorecard, descartar antes de construir prompts.
+            if self._active_token != my_token:
+                raise AnalysisError("Análisis cancelado — el estado fue reseteado durante la ejecución.")
+
             # 3. Construir prompts
             prev_summary = self._extract_prev_summary() if use_memory else None
+            if prev_summary is not None and prev_scorecard is not None:
+                prev_summary["outcome_verdict"] = prev_scorecard.get("verdict", "")
+                prev_summary["outcome_detail"] = prev_scorecard.get("detail", "")
             system_prompt, user_prompt = self.prompt_builder.build(
                 snapshot, dom_analysis, user_context, prev_summary=prev_summary
             )
@@ -322,6 +350,7 @@ class AIAnalysisModule:
             parsed["used_indicators"] = snapshot.get("used_indicators", [])
             parsed["omitted_indicators"] = snapshot.get("omitted_indicators", [])
             parsed["confidence_metadata"] = confidence_metadata
+            parsed["prev_scorecard"] = prev_scorecard  # veredicto del call anterior (o None)
             parsed["generated_at"] = datetime.now(timezone.utc).isoformat()
             # Metadata de uso LLM (modelo, tokens, costo, latencia)
             parsed["llm_usage"] = {
@@ -504,6 +533,10 @@ class AIAnalysisModule:
         if generated_at:
             try:
                 ts = datetime.fromisoformat(generated_at)
+                # Guard UTC: un timestamp naive (esquema viejo de DB) restado contra
+                # un aware lanza TypeError y bypassaría el guard de antigüedad.
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
                 age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600
                 if age_hours > max_age_hours:
                     logger.info(
@@ -512,7 +545,11 @@ class AIAnalysisModule:
                     )
                     return None
             except Exception:
-                pass  # Si no se puede parsear la fecha, continuar sin max-age
+                # Fail-closed (simétrico con _evaluate_prev_scorecard): un timestamp
+                # presente pero no parseable no permite verificar antigüedad → no
+                # inyectar un análisis de edad desconocida al prompt.
+                logger.info("_extract_prev_summary: timestamp no parseable, descartado")
+                return None
 
         # Solo incluir si tiene al menos dirección (parseo mínimo exitoso)
         if not executive.get("direction"):
@@ -532,6 +569,110 @@ class AIAnalysisModule:
             "entry": _cap(executive.get("entry", ""), 100),
             "stop_loss": _cap(executive.get("stop_loss", ""), 100),
         }
+
+    async def _evaluate_prev_scorecard(self, current_price: float | None) -> dict | None:
+        """Evalúa si el escenario del análisis anterior se cumplió.
+
+        Compara la tesis del último análisis (dirección, entrada, SL, invalidación)
+        contra el recorrido REAL del precio desde entonces. Usa klines para el
+        high/low del período; si el rest_client no está disponible o falla, degrada
+        a comparación de puntos discretos (precio entonces vs ahora).
+
+        Returns:
+            Dict del veredicto (ver scorecard.evaluate_scenario) enriquecido con el
+            timestamp del análisis evaluado, o None si no hay análisis previo válido.
+        """
+        from backend.ai_analysis.scorecard import evaluate_scenario
+
+        if not self._last_analysis:
+            return None
+        executive = self._last_analysis.get("executive") or {}
+        direction = executive.get("direction", "")
+        if not direction:
+            return None
+
+        generated_at = self._last_analysis.get("generated_at", "")
+
+        # Parsear el timestamp con guard de UTC (un timestamp naive aplicaría el
+        # offset local y desplazaría la ventana de klines).
+        ts_dt: datetime | None = None
+        if generated_at:
+            try:
+                ts_dt = datetime.fromisoformat(generated_at)
+                if ts_dt.tzinfo is None:
+                    ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                ts_dt = None
+
+        # Guard de antigüedad (48h, igual que _extract_prev_summary): un análisis
+        # más viejo no se inyecta al prompt, así que tampoco mostramos su scorecard.
+        # Además garantiza que la ventana de klines 15m (≈250h) cubra todo el período.
+        # Fail-closed: si hay timestamp pero no se pudo parsear, no se puede verificar
+        # la antigüedad → no mostrar scorecard (no bypassear el guard).
+        if generated_at and ts_dt is None:
+            logger.info("Scorecard: timestamp del análisis previo no parseable, descartado")
+            return None
+        if ts_dt is not None:
+            age_hours = (datetime.now(timezone.utc) - ts_dt).total_seconds() / 3600
+            if age_hours > 48.0:
+                logger.info("Scorecard: análisis previo descartado (%.1fh > 48h)", age_hours)
+                return None
+
+        prev_snapshot = self._last_analysis.get("snapshot") or {}
+        # Sin precio del momento no se inventa un proxy: evaluate_scenario devuelve
+        # SIN_DATOS antes que un veredicto falseado contra el nivel de entrada.
+        price_then = prev_snapshot.get("price_last")
+
+        # ── Recorrido real del precio vía klines ──────────────────────────
+        period_high: float | None = None
+        period_low: float | None = None
+        if self._rest_client is not None and ts_dt is not None:
+            try:
+                start_ms = int(ts_dt.timestamp() * 1000)
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                # Velas de 15m cubren bien horizontes de horas a pocos días (límite 1000)
+                t0 = time.monotonic()
+                klines = await self._rest_client.get_klines(
+                    interval="15m", limit=1000, start_ms=start_ms, end_ms=now_ms,
+                )
+                _elapsed = time.monotonic() - t0
+                if _elapsed > 5.0:
+                    logger.warning("Scorecard: klines traídas en %.1fs", _elapsed)
+                else:
+                    logger.info("Scorecard: klines traídas en %.1fs", _elapsed)
+                highs: list[float] = []
+                for _k in klines:
+                    if len(_k) > 3:
+                        try:
+                            highs.append(float(_k[2]))
+                        except (ValueError, TypeError):
+                            pass
+                lows: list[float] = []
+                for _k in klines:
+                    if len(_k) > 3:
+                        try:
+                            lows.append(float(_k[3]))
+                        except (ValueError, TypeError):
+                            pass
+                if highs and lows:
+                    period_high = max(highs)
+                    period_low = min(lows)
+            except Exception as _e:
+                logger.warning("Scorecard: fallo al traer klines, degradando a discreto: %s", _e)
+
+        verdict = evaluate_scenario(
+            direction=direction,
+            entry=executive.get("entry", ""),
+            stop_loss=executive.get("stop_loss", ""),
+            invalidation=executive.get("invalidation", ""),
+            price_then=price_then,
+            price_now=current_price,
+            period_high=period_high,
+            period_low=period_low,
+        )
+        verdict["evaluated_at"] = generated_at
+        verdict["evaluated_direction"] = direction
+        return verdict
 
     async def initialize(self) -> None:
         """Carga el historial de análisis desde SQLite al arrancar.
