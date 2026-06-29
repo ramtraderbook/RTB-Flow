@@ -26,6 +26,8 @@ ORDERFLOW_FRONTEND_EXCLUDE_KEYS = {
     "liq_recent_list",
 }
 
+ORDERFLOW_FRONTEND_EXCLUDE_PREFIXES = ("footprint_live_profile_",)
+
 DEPTH_FRONTEND_EXCLUDE_KEYS = {
     "bid_walls",
     "ask_walls",
@@ -219,6 +221,7 @@ class IndicatorRegistry:
                 key: value
                 for key, value in orderflow.items()
                 if key not in ORDERFLOW_FRONTEND_EXCLUDE_KEYS
+                and not key.startswith(ORDERFLOW_FRONTEND_EXCLUDE_PREFIXES)
             }
 
         depth = snapshot.get("depth")

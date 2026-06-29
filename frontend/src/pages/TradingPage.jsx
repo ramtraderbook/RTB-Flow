@@ -172,6 +172,12 @@ const pickerBtn = {
   cursor: 'pointer',
 }
 
+// Number of col5 panels to reveal per animation frame when newly visible panels appear.
+// At 3 per frame (~16ms each) all 15 panels mount within ~5 frames (~83ms), well
+// before the 150ms deep-link scroll timeout, so document.getElementById(panelId)
+// is always present when the scroll fires.
+const COL5_REVEAL_BATCH = 3
+
 export default function TradingPage() {
   const location = useLocation()
   const col5Ref = useRef(null)
@@ -182,6 +188,50 @@ export default function TradingPage() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(visibleTables))
     } catch { /* ignore */ }
   }, [visibleTables])
+
+  // Staggered reveal: track which col5 panel IDs are currently mounted.
+  // Previously-visible panels stay mounted (no remount on sibling addition).
+  // Newly visible panels are added COL5_REVEAL_BATCH per animation frame to
+  // prevent blocking the main thread when "Mostrar todo" mounts all 15 at once.
+  const [revealedIds, setRevealedIds] = useState(
+    () => new Set(COLUMN5_TABLES.filter((t) => visibleTables[t.id]).map((t) => t.id))
+  )
+
+  useEffect(() => {
+    // IDs that just became visible and are not yet mounted
+    const toReveal = COLUMN5_TABLES
+      .filter((t) => visibleTables[t.id])
+      .map((t) => t.id)
+      .filter((id) => !revealedIds.has(id))
+
+    // Always sync: remove IDs that are no longer visible
+    setRevealedIds((prev) => {
+      const kept = new Set([...prev].filter((id) => !!visibleTables[id]))
+      // If nothing new and nothing removed, return same reference to avoid re-render
+      if (kept.size === prev.size && toReveal.length === 0) return prev
+      return kept
+    })
+
+    if (toReveal.length === 0) return
+
+    let cancelled = false
+    let i = 0
+
+    function step() {
+      if (cancelled) return
+      const chunk = toReveal.slice(i, i + COL5_REVEAL_BATCH)
+      i += COL5_REVEAL_BATCH
+      setRevealedIds((prev) => {
+        const next = new Set(prev)
+        chunk.forEach((id) => next.add(id))
+        return next
+      })
+      if (i < toReveal.length) requestAnimationFrame(step)
+    }
+
+    requestAnimationFrame(step)
+    return () => { cancelled = true }
+  }, [visibleTables]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
   useEffect(() => {
@@ -324,7 +374,7 @@ export default function TradingPage() {
             }}
           >
             <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-            {COLUMN5_TABLES.filter(t => visibleTables[t.id]).map(t => (
+            {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
               <Col5TableCell key={t.id} t={t} />
             ))}
           </div>

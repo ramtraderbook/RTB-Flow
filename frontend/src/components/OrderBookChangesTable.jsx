@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useRef, useState } from 'react'
 import { formatNumber } from '../utils/format'
+import useStore from '../hooks/useStore'
 
 // ── Constantes visuales ────────────────────────────────────────────────────
 const BG          = '#111827'
@@ -198,6 +199,8 @@ function SideHeader({ side }) {
 // ── Componente principal ───────────────────────────────────────────────────
 
 export default function OrderBookChangesTable() {
+  const connected = useStore((s) => s.connected)
+
   const [window, setWindow] = useState(() => {
     const stored = localStorage.getItem(LS_WINDOW_KEY)
     return WINDOWS.includes(stored) ? stored : '1h'
@@ -321,7 +324,7 @@ export default function OrderBookChangesTable() {
   const showWindowWarning = data.hasGaps && data.effectiveWindowSeconds < requestedSeconds * 0.8
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}>
       {/* Selector de window y bucket */}
       <div style={{
         padding: '4px 8px',
@@ -333,6 +336,13 @@ export default function OrderBookChangesTable() {
         gap: '8px',
         flexShrink: 0,
       }}>
+        {/* Stale/disconnected indicator */}
+        {!connected && (
+          <span style={{ color: PIVOT_COLOR, fontSize: '9px', fontWeight: 600, marginRight: 'auto' }}>
+            Reconectando…
+          </span>
+        )}
+
         {/* Center on price */}
         <button
           onClick={centerOnPrice}
