@@ -1238,6 +1238,13 @@ async def get_passive_levels(
 
     tracker = depth_module.passive_levels
 
+    # NOTA DE DISEÑO: el preset es GLOBAL a propósito. `passive_levels` es un único
+    # tracker por proceso (Módulo 3.2 Depth, legacy) que computa walls para UN preset
+    # a la vez; cambiarlo acá lo cambia para todos los clientes WS. Es el modelo correcto
+    # para uso de un solo usuario. Hacerlo per-cliente exigiría mantener los 3 presets en
+    # simultáneo (3× cómputo/memoria en el pipeline live) sin beneficio real. El frontend
+    # trata su selección como autoritativa (passiveLevelsStore ignora updates WS cuyo
+    # preset no coincide) para que el selector no salte. NO re-arquitecturar sin necesidad.
     # Cambiar preset si difiere del actual (en runtime, seguro)
     valid_presets = ("TIGHT", "MEDIUM", "WIDE")
     if preset.upper() not in valid_presets:

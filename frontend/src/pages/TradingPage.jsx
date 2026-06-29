@@ -233,29 +233,49 @@ export default function TradingPage() {
     return () => { cancelled = true }
   }, [visibleTables]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage)
+  // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage).
+  // Si el hash apunta a una tabla de col5 que el usuario tiene oculta, la habilita
+  // primero para que monte — así un deep-link compartido funciona aunque el receptor
+  // la tenga apagada. Luego espera a que el nodo exista (montaje escalonado o panel
+  // recién habilitado) reintentando hasta MAX_MS antes de scrollear.
   useEffect(() => {
     const hash = location.hash // ej: "#panel-cvd"
     if (!hash) return
+    const panelId = hash.slice(1)
 
-    // Pequeño delay para que los componentes terminen de renderizar
-    const timer = setTimeout(() => {
-      const panelId = hash.slice(1)
+    // Si es un panel de col5 oculto, habilitarlo (no-op si ya está visible).
+    const col5Match = COLUMN5_TABLES.find((t) => t.panelId === panelId)
+    if (col5Match) {
+      setVisibleTables((v) => (v[col5Match.id] ? v : { ...v, [col5Match.id]: true }))
+    }
+
+    let cancelled = false
+    let elapsed = 0
+    const RETRY_MS = 50
+    const MAX_MS = 1500
+
+    function focusPanel() {
+      if (cancelled) return
       const el = document.getElementById(panelId)
-      if (!el) return
+      if (!el) {
+        // El panel puede no haber montado aún (reveal escalonado o recién habilitado).
+        elapsed += RETRY_MS
+        if (elapsed >= MAX_MS) return
+        setTimeout(focusPanel, RETRY_MS)
+        return
+      }
 
-      // Paneles de col5 (el contenedor scrollable): scrollear dentro de col5Ref
-      // Paneles de col1-col4 (overflow:hidden): solo hacer highlight visual
+      // Paneles de col5 (el contenedor scrollable): scrollear dentro de col5Ref.
+      // Paneles de col1-col4 (overflow:hidden): solo hacer highlight visual.
       const col5 = col5Ref.current
       if (col5 && col5.contains(el)) {
-        // Calcular posición relativa al contenedor scrollable
         const containerRect = col5.getBoundingClientRect()
         const elRect = el.getBoundingClientRect()
         const offset = elRect.top - containerRect.top + col5.scrollTop - 8
         col5.scrollTo({ top: offset, behavior: 'smooth' })
       }
 
-      // Highlight breve del panel destino (funciona para cualquier panel)
+      // Highlight breve del panel destino (funciona para cualquier panel).
       el.style.outline = '2px solid #3b82f6'
       el.style.outlineOffset = '2px'
       el.style.borderRadius = '4px'
@@ -266,9 +286,10 @@ export default function TradingPage() {
         el.style.borderRadius = ''
         el.style.transition = ''
       }, 1800)
-    }, 150)
+    }
 
-    return () => clearTimeout(timer)
+    const timer = setTimeout(focusPanel, 150)
+    return () => { cancelled = true; clearTimeout(timer) }
   }, [location.hash])
 
   return (
