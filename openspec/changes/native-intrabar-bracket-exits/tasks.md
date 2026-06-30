@@ -140,8 +140,9 @@
       test would lock this; the cache code was never touched.)
 
 ## Phase 6 — Measure, document, flip
-- [ ] 6.1 Real multi-day replay off vs on: PnL/win-rate delta + `same_bar_sl_tp`
-      resolution; record in `verify-report`.
+- [~] 6.1 Off vs On measurement — single-day recorded in `verify-report.md`
+      (diag 2026-03-10: off -7.26/7 trades vs on ~+0.4/13 trades; same_bar_sl_tp 5.26%
+      resolved by tick order). Multi-day sweep PENDING (bracket runtime >30 min/5d).
 - [x] 6.2 Docs — DONE. NAUTILUS_BACKTESTER_USAGE (`--native-bracket-exits` +
       `--maker-fees-pct` rows), CLAUDE.md (exit no-tick nuance → Option A opt-in
       resolves it), NAUTILUS_STATUS (new component row, opt-in, flip deferred).
