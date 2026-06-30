@@ -75,10 +75,25 @@
       SL/TP/trailing but runs conditions; `on_bar` runs a conditions-only check at
       seg_close; `_cancel_bracket_orders()` before a condition market-close avoids
       orphans. DONE (a261703). Smoke: max_hold fires, all exits tagged, no orphan.
-- [ ] 3.3 Partial TP1 / TP2 (R2/D4): on TP1 partial fill, reduce SL qty to the
-      remainder (use **OUO** contingency, not OCO) + keep TP2; record CLOSED partial
-      leg + OPEN remainder. STILL TODO (current slice = full-qty TP1). Needs a
-      `tp1_close_pct<100` fixture (diag strategy is 100).
+- [ ] 3.3 Partial TP1 / TP2 — APPROACH PROVEN, implementation pending (next session).
+      > REALITY: partial is the COMMON case — 18/19 strategies use `tp1_close_pct`
+      > 50/60 with a TP2; only the diag strategy is 100. So the current full-qty OCO
+      > bracket (3.2) is wrong for ~95% of strategies.
+      > FINDINGS (prototyped):
+      > - `order_factory.bracket()` CANNOT do partial: TP qty == entry qty, only ONE
+      >   TP; the factory exposes no contingency for a custom OUO list either.
+      > - PROVEN alternative: submit SL (full qty), TP1 (partial qty), TP2 (remainder)
+      >   as INDIVIDUAL `reduce_only` orders (SL = STOP_MARKET LAST_PRICE). reduce_only
+      >   AUTO-CAPS each to the open position, so NO SL qty-modify is needed — probe:
+      >   TP1 fills 0.005, then TP2 fills 0.005, position flat. OUO not required.
+      > - Leftover orders after full close are reduce_only (cannot open reverse) but
+      >   must be cancelled in on_position_closed so they don't reduce the NEXT
+      >   position — NON-RACY (re-entry gated until on_position_closed; review F2).
+      > IMPLEMENTATION (REWRITES the 3.2 OCO bracket path): replace
+      >   `_submit_native_entry_bracket` with individual reduce_only SL+TP1(+TP2);
+      >   record the TP1 partial leg via `_record_native_partial_close`; extend
+      >   `_cancel_bracket_orders` to track TP2; re-run oracle + a tp1_close_pct<100
+      >   smoke; RE-REVIEW (changes the reviewed exec path).
 - [ ] 3.4 T2 (partial→remainder) test; T4 OCO both-directions done (oracle: SL-fill
       cancels TP). Add a TP-fill-cancels-SL case + a condition-exit-fires test.
 
