@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run_native_once() -> tuple[dict, list[dict], list[dict]]:
+def _run_native_once(extra_args: tuple[str, ...] = ()) -> tuple[dict, list[dict], list[dict]]:
     with tempfile.TemporaryDirectory() as tmpdir:
         cmd = [
             RUNNER,
@@ -48,6 +48,7 @@ def _run_native_once() -> tuple[dict, list[dict], list[dict]]:
             "--fees-pct", "0.055",
             "--data-dir", str(DATA_DIR),
             "--output", tmpdir,
+            *extra_args,
         ]
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join([str(PROJECT_ROOT), env.get("PYTHONPATH", "")])
@@ -102,3 +103,19 @@ def test_determinism_triple_run_native_equity_and_fees():
     assert m1.get("total_fees") == m2.get("total_fees") == m3.get("total_fees")
     assert m1.get("native_fills_count") == m2.get("native_fills_count") == m3.get("native_fills_count")
     assert m1.get("commission_events_total") == m2.get("commission_events_total") == m3.get("commission_events_total")
+
+
+def test_determinism_bracket_mode_triple_run_bounded_1d():
+    """Option A (native bracket exits) must be DETERMINISTIC: three identical runs
+    with --native-bracket-exits produce bit-identical metrics, trades and equity.
+    The bracket path adds native SL/TP/TP2 orders, OCO/cancel-on-close, partial
+    splits and trailing-stop modifies — all driven by sim-time, so reproducible."""
+    args = ("--native-bracket-exits",)
+    m1, t1, e1 = _run_native_once(args)
+    m2, t2, e2 = _run_native_once(args)
+    m3, t3, e3 = _run_native_once(args)
+
+    assert _stable_metrics(m1) == _stable_metrics(m2) == _stable_metrics(m3)
+    assert t1 == t2 == t3
+    assert e1 == e2 == e3
+    assert m1.get("exit_model") == "native_bracket"
