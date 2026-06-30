@@ -630,6 +630,11 @@ class YAMLSignalStrategy(Strategy):
                 # None-guard needed, unlike the old registry-key read which could
                 # be unset before the first bar).
                 if _bracket_mode:
+                    # Phase 4: recompute the trailing stop off the bar's favorable
+                    # extreme and modify the native SL order, BEFORE the condition
+                    # check (a condition close just cancels the SL anyway).
+                    if self._current_position is not None:
+                        self._recompute_bracket_trailing(seg_high, seg_low, ts_last)
                     if self._current_position is not None:
                         self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
                 else:
@@ -1030,6 +1035,42 @@ class YAMLSignalStrategy(Strategy):
                     "[native][bracket] position has no SL/TP levels — relies on "
                     "condition exits (max_hold/context) only."
                 )
+
+    def _recompute_bracket_trailing(self, seg_high: float, seg_low: float, ts_last: float) -> None:
+        """Option A (Phase 4): recompute the trailing stop at bar close off the bar's
+        FAVORABLE extreme (LONG high / SHORT low) and, if `current_sl` moved, MODIFY
+        the native SL STOP order's trigger so the exchange owns the new (tighter)
+        level. Bar-close cadence (per-tick trailing is a documented non-goal). No-op
+        when trailing is disabled. The "never retreats" invariant lives in ExitManager."""
+        pos = self._current_position
+        if pos is None:
+            return
+        exit_cfg = getattr(pos, "exit_config", None)
+        if not getattr(exit_cfg, "trailing_enabled", False):
+            return
+        extreme = seg_high if pos.direction == "LONG" else seg_low
+        old_sl = pos.current_sl
+        self._exit_manager.update_trailing_level(pos, float(extreme), float(ts_last))
+        if pos.current_sl != old_sl:
+            self._modify_bracket_sl(pos.current_sl)
+
+    def _modify_bracket_sl(self, new_sl) -> None:
+        """Modify the working native SL STOP order's trigger to the new trailing level.
+        No-op if the SL order is missing/closed; failures logged, never raised."""
+        cid = getattr(self, "_bracket_sl_id", None)
+        if cid is None or self._instrument_id is None:
+            return
+        inst = self.cache.instrument(self._instrument_id)
+        try:
+            order = self.cache.order(cid)
+        except Exception:
+            order = None
+        if order is None or order.is_closed or inst is None:
+            return
+        try:
+            self.modify_order(order, trigger_price=inst.make_price(float(new_sl)))
+        except Exception as exc:
+            logger.warning("[native][bracket] trailing SL modify failed: %s", exc)
 
     def _cancel_bracket_orders(self) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on

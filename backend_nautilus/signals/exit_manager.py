@@ -523,6 +523,19 @@ class ExitManager:
 
     # ── Trailing stop ─────────────────────────────────────────────────────────
 
+    def update_trailing_level(
+        self, position: OpenPosition, current_price: float, now_ms: float
+    ) -> None:
+        """Recompute the trailing stop level (watermark + shift ``current_sl``) WITHOUT
+        evaluating an exit — for Option A bracket mode, where the native SL order owns
+        the trigger and the strategy only needs the updated level to MODIFY that order.
+        No-op when trailing is disabled. The "never retreats" invariant lives in
+        ``_update_trailing``; callers pass the bar's favorable extreme (LONG high /
+        SHORT low) so the watermark captures the full bar range at bar-close cadence."""
+        config = position.exit_config or ExitConfig()
+        if config.trailing_enabled:
+            self._update_trailing(position, current_price, config, now_ms)
+
     def _update_trailing(
         self,
         position: OpenPosition,
