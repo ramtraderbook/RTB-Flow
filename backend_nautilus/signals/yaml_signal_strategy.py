@@ -1,6 +1,11 @@
 """YAMLSignalStrategy — NautilusTrader Strategy that runs the YAML signal engine.
 
-Fase 3a: Signal production only (no trade execution, no orders).
+NOTE: This strategy now submits native orders (entry market + reduce_only SL/TP
+brackets + condition-exit market closes) under nautilus_trade_fill /
+native_bracket_exits execution modes.  The "Fase 3a: Signal production only"
+note below is historical context from before order submission was added.
+
+Fase 3a (historical): Signal production only (no trade execution, no orders).
 Fase 3b will add order submission.
 
 Design contract (see design.md):
@@ -127,7 +132,10 @@ class YAMLSignalStrategyConfig:
 class YAMLSignalStrategy(Strategy):
     """NautilusTrader Strategy — produces signals[] from YAML strategies.
 
-    No orders are submitted in Fase 3a. signals[] is the only output.
+    NOTE: This strategy now submits native orders (entry market + reduce_only
+    SL/TP brackets + condition-exit market closes) under nautilus_trade_fill /
+    native_bracket_exits execution modes.  "No orders are submitted in Fase 3a"
+    is historical context from before order submission was added.
 
     Usage:
         strategy = YAMLSignalStrategy(config)
@@ -376,7 +384,7 @@ class YAMLSignalStrategy(Strategy):
                     "close_pct": 100.0,
                     "source": "on_stop",
                 }
-                # Review finding 1: cancel still-working bracket SL/TP before the
+                # NOTE: cancel still-working bracket SL/TP before the
                 # force-close so they don't orphan (benign in backtest, a live-mode
                 # landmine — mirrors the condition-exit path in _submit_native_exit).
                 if getattr(self, "_native_bracket_exits", False):
@@ -968,7 +976,7 @@ class YAMLSignalStrategy(Strategy):
         """Clear tentative native entry state after submit failure/rejection."""
         self._current_position = None
         self._pending_native_entry = None
-        # Review finding 4: keep the invariant "bracket ids only refer to live
+        # NOTE: keep the invariant "bracket ids only refer to live
         # orders" — a failed submit leaves ids pointing at unsubmitted orders.
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
@@ -1034,9 +1042,18 @@ class YAMLSignalStrategy(Strategy):
                     quantity=sl_qty, trigger_price=inst.make_price(float(sl_level)),
                     trigger_type=TriggerType.LAST_PRICE, reduce_only=True,
                 )
-                self._bracket_sl_id = sl.client_order_id
-                self._record_submitted_client_order_id(sl)
-                self.submit_order(sl)
+                try:
+                    self.submit_order(sl)
+                    self._bracket_sl_id = sl.client_order_id
+                    self._record_submitted_client_order_id(sl)
+                except Exception as exc:
+                    logger.critical(
+                        "[native][bracket] SL submit failed: %s: %s; "
+                        "position protection incomplete",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._bracket_sl_id = None
 
         # TP1 — partial (tp1_close_pct) when < 100, else full. TP2 (remainder) only
         # when TP1 is partial AND a tp2_price exists.
@@ -1052,12 +1069,21 @@ class YAMLSignalStrategy(Strategy):
                     quantity=tp1_qty, price=inst.make_price(float(tp1_level)),
                     reduce_only=True,
                 )
-                self._bracket_tp1_id = tp1.client_order_id
-                self._record_submitted_client_order_id(tp1)
-                self.submit_order(tp1)
-            # Review C2: only submit TP2 if TP1 actually submitted (else a TP1 that
+                try:
+                    self.submit_order(tp1)
+                    self._bracket_tp1_id = tp1.client_order_id
+                    self._record_submitted_client_order_id(tp1)
+                except Exception as exc:
+                    logger.critical(
+                        "[native][bracket] TP1 submit failed: %s: %s; "
+                        "position protection incomplete",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._bracket_tp1_id = None
+            # NOTE: only submit TP2 if TP1 actually submitted (else a TP1 that
             # rounded to zero would leave TP2 covering ~full qty at the TP2 price).
-            # Review W1: size TP2 from the QUANTIZED TP1 qty so TP1+TP2 == position
+            # NOTE: size TP2 from the QUANTIZED TP1 qty so TP1+TP2 == position
             # (not the unrounded float, which overshoots by up to one min-lot).
             if tp1_qty is not None and partial and tp2_level is not None:
                 tp2_qty = self._safe_native_quantity(max(full_qty - float(tp1_qty), 0.0))
@@ -1067,12 +1093,21 @@ class YAMLSignalStrategy(Strategy):
                         quantity=tp2_qty, price=inst.make_price(float(tp2_level)),
                         reduce_only=True,
                     )
-                    self._bracket_tp2_id = tp2.client_order_id
-                    self._record_submitted_client_order_id(tp2)
-                    self.submit_order(tp2)
+                    try:
+                        self.submit_order(tp2)
+                        self._bracket_tp2_id = tp2.client_order_id
+                        self._record_submitted_client_order_id(tp2)
+                    except Exception as exc:
+                        logger.critical(
+                            "[native][bracket] TP2 submit failed: %s: %s; "
+                            "position protection incomplete",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        self._bracket_tp2_id = None
 
         if self._bracket_sl_id is None and self._bracket_tp1_id is None:
-            # Review S1: distinguish "no levels configured" (legit — condition exits
+            # NOTE: distinguish "no levels configured" (legit — condition exits
             # only) from "levels existed but orders failed to submit" (e.g. zero/rounded
             # qty) — the latter leaves a REAL position fully unprotected.
             if sl_level or tp1_level:
@@ -1097,7 +1132,7 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None:
             return
-        # Review S1: don't recompute/mutate trailing while a condition exit is in-flight
+        # NOTE: don't recompute/mutate trailing while a condition exit is in-flight
         # (position is closing; mirrors the _check_exit_at_price guard below).
         if self._pending_native_exit is not None:
             return
@@ -1109,7 +1144,7 @@ class YAMLSignalStrategy(Strategy):
         self._exit_manager.update_trailing_level(pos, float(extreme), float(ts_last))
         if pos.current_sl == old_sl:
             return
-        # Review W1: the trailing level is computed off the bar's EXTREME, so it can
+        # NOTE: the trailing level is computed off the bar's EXTREME, so it can
         # land between seg_close and the extreme — meaning the price already came back
         # THROUGH the new SL within this bar. The non-bracket poll catches that at its
         # seg_close pass and exits THIS bar at the SL level. To keep parity (and avoid
@@ -1392,12 +1427,12 @@ class YAMLSignalStrategy(Strategy):
                     _bracket_reason = "take_profit_2"
                 if _bracket_reason is not None:
                     self._pending_native_exit_reason = _bracket_reason
-                    # Review finding 2: set the pending sentinel so the
+                    # NOTE: set the pending sentinel so the
                     # _check_exit_at_price guard (and the re-entry gate) fire
                     # defensively while the position closes — not relying solely on
                     # ADR-0008 dispatch ordering to prevent a double-close.
                     if self._pending_native_exit is None:
-                        # Review C1: close_pct must reflect the leg. TP1 is the PARTIAL
+                        # NOTE: close_pct must reflect the leg. TP1 is the PARTIAL
                         # close (tp1_close_pct); SL/TP2 are full (100). A hardcoded 100
                         # makes _apply_confirmed_native_partial_exit_to_position a no-op
                         # for a partial TP1 → pos.tp1_hit/remaining_pct never update,
@@ -1426,6 +1461,7 @@ class YAMLSignalStrategy(Strategy):
                             "source": "bracket_fill",
                             "intended_price": _bracket_intended,
                             "exit_price": _bracket_intended,
+                            "intended_time": fill.get("ts_event"),
                         }
                         # Full-close legs (SL/TP2): cancel siblings immediately so
                         # leftover reduce_only orders cannot race async
@@ -1637,7 +1673,7 @@ class YAMLSignalStrategy(Strategy):
         if self._close_applies_to_tracked_position(closing_pid):
             self._current_position = None
         # Option A (Phase 3.3): on full close, CANCEL any still-working protective
-        # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). Review W2: the PRIMARY
+        # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). NOTE: the PRIMARY
         # safety against a leftover reducing the NEXT position is `reduce_only` — a
         # reduce_only order cannot fill on a flat position; this cancel is a redundant
         # net that also resets the ids. (_cancel_bracket_orders clears all three ids.)
@@ -1684,7 +1720,8 @@ class YAMLSignalStrategy(Strategy):
         Sin wall-clock, sin rama backtest/live — código único.
         """
         reason = getattr(event, "reason", "unknown")
-        self._handle_exit_rejection("rejected", reason)
+        client_order_id = getattr(event, "client_order_id", None)
+        self._handle_exit_rejection("rejected", reason, client_order_id=client_order_id)
 
     def on_order_denied(self, event: Any) -> None:
         """Maneja OrderDenied de Nautilus para órdenes de salida en vuelo.
@@ -1693,9 +1730,12 @@ class YAMLSignalStrategy(Strategy):
         (validación pre-submit) en lugar de Rejected (respuesta de venue).
         """
         reason = getattr(event, "reason", "unknown")
-        self._handle_exit_rejection("denied", reason)
+        client_order_id = getattr(event, "client_order_id", None)
+        self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
 
-    def _handle_exit_rejection(self, rejection_type: str, reason: Any) -> None:
+    def _handle_exit_rejection(
+        self, rejection_type: str, reason: Any, *, client_order_id: Any = None
+    ) -> None:
         """Lógica común para rechazo/denegación de orden de salida nativa.
 
         Mecanismo primario (event-driven, sin wall-clock):
@@ -1717,6 +1757,31 @@ class YAMLSignalStrategy(Strategy):
                 )
                 self._rollback_tentative_native_entry()
                 return
+            # FIX D: bracket protective-order rejections arrive here because
+            # _pending_native_exit is None for bracket orders (set on fill, not on
+            # submit).  Surface them loudly rather than swallowing at DEBUG.
+            if client_order_id is not None:
+                _cid_str = str(client_order_id)
+                _sl_id = getattr(self, "_bracket_sl_id", None)
+                if _sl_id is not None and str(_sl_id) == _cid_str:
+                    logger.critical(
+                        "[native][bracket] SL order REJECTED (reason=%s) — "
+                        "position is UNPROTECTED; manual intervention required.",
+                        reason,
+                    )
+                    return
+                for _tp_attr, _tp_label in (
+                    ("_bracket_tp1_id", "TP1"),
+                    ("_bracket_tp2_id", "TP2"),
+                ):
+                    _tp_id = getattr(self, _tp_attr, None)
+                    if _tp_id is not None and str(_tp_id) == _cid_str:
+                        logger.warning(
+                            "[native][bracket] %s order REJECTED (reason=%s).",
+                            _tp_label,
+                            reason,
+                        )
+                        return
             logger.debug(
                 "[native] on_order_%s (reason=%s): no pending native exit, ignoring",
                 rejection_type,

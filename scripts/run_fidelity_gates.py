@@ -22,6 +22,12 @@ BASE_GATE_ARGS = [
     "backend_nautilus/tests/test_actor_planner_parity.py",
     "backend_nautilus/tests/test_determinism_nautilus_fill.py",
     "backend_nautilus/tests/test_parity_ci_gate.py",
+    "backend_nautilus/tests/test_native_bracket_exits.py",
+    "backend_nautilus/tests/test_native_parity.py",
+    "backend_nautilus/tests/test_exit_lifecycle.py",
+    "backend_nautilus/tests/test_native_exit_rejection.py",
+    "backend_nautilus/tests/test_execution_quality_metrics.py",
+    "backend_nautilus/tests/test_latency_model.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -36,6 +42,8 @@ PR_DESELECT_ARGS = [
     "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix",
     "--deselect",
     "backend_nautilus/tests/test_actor_planner_parity.py::test_engine_path_dependency_vs_full_parity",
+    "--deselect",
+    "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day",
 ]
 PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {
@@ -44,6 +52,12 @@ GATE_BY_PATTERN = {
     "test_determinism_nautilus_fill.py": "determinism",
     "test_parity_ci_gate.py": "trade_parity",
     "test_testnet_smoke.py": "testnet_smoke",
+    "test_native_bracket_exits.py": "bracket_regression",
+    "test_native_parity.py": "bracket_regression",
+    "test_exit_lifecycle.py": "bracket_regression",
+    "test_native_exit_rejection.py": "bracket_regression",
+    "test_execution_quality_metrics.py": "bracket_regression",
+    "test_latency_model.py": "bracket_regression",
 }
 
 
