@@ -108,14 +108,19 @@
       cancels TP). Add a TP-fill-cancels-SL case + a condition-exit-fires test.
 
 ## Phase 4 — Trailing & condition exits
-- [ ] 4.1 On 5m bar close, recompute trailing (existing `_update_trailing` logic);
-      if the stop moved favorably, **modify** the native SL order (R3). Never
-      adverse. T3 test.
-- [ ] 4.2 `context_invalidation` / `max_hold_time` on bar/context close: cancel
-      protective orders then submit market close (R4). T5 test.
-- [ ] 4.3 Remove the bar-close SL/TP **price-poll** from `on_bar` when flag on
-      (R6.1); keep the `same_bar_sl_tp` diagnostic counting (now it measures what
-      bracket mode resolves). Entry gate blocks while protected/pending (R6.2).
+- [x] 4.1 Native trailing — DONE (9d36903). `ExitManager.update_trailing_level()`
+      recomputes the trailing stop (watermark + shift `current_sl`, never-retreats)
+      without evaluating an exit; `_recompute_bracket_trailing()` runs it on bar close
+      off the bar's FAVORABLE extreme (LONG high / SHORT low) and `_modify_bracket_sl()`
+      modifies the native SL `trigger_price` when it moved. Bar-close cadence (per-tick
+      = non-goal). VERIFIED: modify mechanism proven in a probe (SL trigger 49000->49500,
+      fills at the NEW level); trailing-strategy smoke runs clean. Caveat: a "trailing
+      into profit" end-to-end wasn't captured on the test day (trailing didn't activate
+      before TP1/SL); a tailored scenario would give fuller confirmation. Note: a
+      trailing SL hit tags `stop_loss` (the native SL order), not `trailing_stop`.
+- [x] 4.2 Condition exits keep firing in bracket mode — DONE in 3.5 (a261703).
+- [x] 4.3 Bar-close SL/TP price-poll skipped in bracket mode — DONE in 2.1/3.5;
+      `same_bar_sl_tp` diagnostic still counts; re-entry gated (review F2).
 
 ## Phase 5 — Fees, determinism, isolation
 - [ ] 5.1 Fee accounting from actual maker/taker fill side (R8) via commission
