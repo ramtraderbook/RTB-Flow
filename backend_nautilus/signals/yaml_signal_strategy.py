@@ -357,6 +357,11 @@ class YAMLSignalStrategy(Strategy):
                     "close_pct": 100.0,
                     "source": "on_stop",
                 }
+                # Review finding 1: cancel still-working bracket SL/TP before the
+                # force-close so they don't orphan (benign in backtest, a live-mode
+                # landmine — mirrors the condition-exit path in _submit_native_exit).
+                if getattr(self, "_native_bracket_exits", False):
+                    self._cancel_bracket_orders()
                 try:
                     self.close_all_positions(self._instrument_id)
                 except Exception as exc:
@@ -918,6 +923,10 @@ class YAMLSignalStrategy(Strategy):
         """Clear tentative native entry state after submit failure/rejection."""
         self._current_position = None
         self._pending_native_entry = None
+        # Review finding 4: keep the invariant "bracket ids only refer to live
+        # orders" — a failed bracket submit leaves ids pointing at unsubmitted orders.
+        self._bracket_sl_id = None
+        self._bracket_tp1_id = None
 
     def _submit_native_entry_bracket(self, side, qty) -> None:
         """Option A (Phase 3): submit the entry as a native OCO bracket — entry
@@ -966,12 +975,23 @@ class YAMLSignalStrategy(Strategy):
             tp_post_only=False,
             contingency_type=ContingencyType.OCO,
         )
+        self._bracket_sl_id = None
+        self._bracket_tp1_id = None
         for order in bracket.orders:
             self._record_submitted_client_order_id(order)
             if order.order_type == OrderType.STOP_MARKET:
                 self._bracket_sl_id = order.client_order_id
             elif order.order_type == OrderType.LIMIT:
                 self._bracket_tp1_id = order.client_order_id
+        # Review finding 5: if Nautilus ever changes the bracket leg order types,
+        # the ids stay None and every SL/TP fill mis-tags as nautilus_position_closed.
+        # Surface it loudly instead of silently corrupting exit-reason attribution.
+        if self._bracket_sl_id is None or self._bracket_tp1_id is None:
+            logger.critical(
+                "[native][bracket] could not identify SL/TP legs in bracket order list "
+                "(sl=%r tp=%r) — exit reasons will be mis-tagged.",
+                self._bracket_sl_id, self._bracket_tp1_id,
+            )
         self.submit_order_list(bracket)
 
     def _cancel_bracket_orders(self) -> None:
@@ -1195,10 +1215,23 @@ class YAMLSignalStrategy(Strategy):
             # instead of the generic nautilus_position_closed.
             if getattr(self, "_native_bracket_exits", False):
                 _cid = fill.get("client_order_id")
+                _bracket_reason = None
                 if _cid is not None and str(_cid) == str(getattr(self, "_bracket_sl_id", None)):
-                    self._pending_native_exit_reason = "stop_loss"
+                    _bracket_reason = "stop_loss"
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
-                    self._pending_native_exit_reason = "take_profit_1"
+                    _bracket_reason = "take_profit_1"
+                if _bracket_reason is not None:
+                    self._pending_native_exit_reason = _bracket_reason
+                    # Review finding 2: set the pending sentinel so the
+                    # _check_exit_at_price guard (and the re-entry gate) fire
+                    # defensively while the position closes — not relying solely on
+                    # ADR-0008 dispatch ordering to prevent a double-close.
+                    if self._pending_native_exit is None:
+                        self._pending_native_exit = {
+                            "reason": _bracket_reason,
+                            "close_pct": 100.0,
+                            "source": "bracket_fill",
+                        }
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
