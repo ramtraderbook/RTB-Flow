@@ -225,14 +225,18 @@ def test_ordering_respects_full_actor_order(strategy_name):
 # Unsupported depth indicators — precise vs full mode
 # ══════════════════════════════════════════════════════════════════════════════
 
-def test_momentum_long_depth_and_liq_indicators_unsupported_in_precise():
-    """momentum_long uses dom_imbalance_pct, sat_on_bid, nearest_bid_wall, liq_cascade_active — flagged."""
+def test_momentum_long_depth_indicators_unsupported_in_precise_liq_not():
+    """momentum_long uses dom_*, sat_on_bid, nearest_bid_wall — flagged.
+    liq_cascade_active is NOW supported (LiquidationActor ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
     assert "dom_imbalance_pct" in unsupported_keys
     assert "sat_on_bid" in unsupported_keys
     assert "nearest_bid_wall" in unsupported_keys
-    assert "liq_cascade_active" in unsupported_keys
+    # liq_cascade_active is NO LONGER unsupported
+    assert "liq_cascade_active" not in unsupported_keys, (
+        f"liq_cascade_active should NOT be unsupported after LiquidationActor port"
+    )
 
 
 def test_absorption_fade_depth_indicators_unsupported_in_precise():
@@ -244,66 +248,83 @@ def test_absorption_fade_depth_indicators_unsupported_in_precise():
 
 
 def test_depth_indicators_not_unsupported_in_full_mode():
-    """In full mode depth indicators pass through; unmapped indicators (liq_*) still flagged."""
+    """In full mode depth indicators pass through; liq_* is NOW supported everywhere."""
     plan = _plan_for("momentum_long", mode="full")
     unsupported_keys = {ref.key for ref in plan.unsupported}
     # Depth refs NOT unsupported in full mode
     assert "dom_imbalance_pct" not in unsupported_keys
     assert "sat_on_bid" not in unsupported_keys
     assert "nearest_bid_wall" not in unsupported_keys
-    # liq_* IS unsupported — no LiquidationActor exists in any mode
-    assert "liq_cascade_active" in unsupported_keys
+    # liq_* is NOW NOT unsupported (LiquidationActor ported)
+    assert "liq_cascade_active" not in unsupported_keys, (
+        f"liq_cascade_active should not be unsupported after LiquidationActor port"
+    )
 
 
-def test_mixed_depth_and_orderflow_unsupported_in_precise():
-    """Strategy with depth and unmapped indicators shows correct unsupported set in precise."""
-    # momentum_long: 4 depth + 1 liq_cascade_active = 5 entries in unsupported
+def test_mixed_depth_and_orderflow_unsupported_in_precise_liq_not():
+    """Strategy with depth and orderflow indicators — liq_* no longer unsupported."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
     assert "dom_imbalance_pct" in unsupported_keys
-    assert "sat_on_bid" in unsupported_keys  # appears in optional + exit
+    assert "sat_on_bid" in unsupported_keys
     assert "nearest_bid_wall" in unsupported_keys
-    assert "liq_cascade_active" in unsupported_keys  # exit condition, no LiquidationActor
+    # liq_cascade_active is NO LONGER unsupported
+    assert "liq_cascade_active" not in unsupported_keys
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Unknown/unmapped indicator handling (Tier 2 gap documentation)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def test_liq_cascade_active_maps_to_empty_set():
-    """liq_cascade_active is Tier 2 — no actor mapping exists yet. Documented gap."""
+def test_liq_cascade_active_maps_to_liquidation_actor():
+    """liq_cascade_active maps to LiquidationActor (ported in canonical-orderflow-coverage)."""
     actors = _actors_for_ref(IndicatorRef("orderflow", "liq_cascade_active"))
-    assert actors == set(), (
-        "liq_cascade_active has no actor mapping. Known Tier 2 gap."
+    assert actors == {"LiquidationActor"}, (
+        f"liq_cascade_active must map to LiquidationActor, got {actors}"
     )
 
 
-def test_liq_indicators_are_flagged_as_unsupported():
-    """liq_* indicators are explicitly surfaced as unsupported (no LiquidationActor)."""
+def test_liq_short_volume_maps_to_liquidation_actor():
+    """liq_short_volume_5m should map to LiquidationActor."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "liq_short_volume", "5m"))
+    assert actors == {"LiquidationActor"}, (
+        f"liq_short_volume_5m must map to LiquidationActor, got {actors}"
+    )
+
+
+def test_liq_indicators_no_longer_flagged_as_unsupported():
+    """liq_* indicators are NO LONGER unsupported (LiquidationActor ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
-    assert "liq_cascade_active" in unsupported_keys, (
-        "liq_cascade_active must be in unsupported — no LiquidationActor exists"
+    # liq_cascade_active should NOT be in unsupported anymore
+    assert "liq_cascade_active" not in unsupported_keys, (
+        f"liq_cascade_active should not be unsupported — LiquidationActor ported. "
+        f"Unsupported: {unsupported_keys}"
     )
 
 
-def test_sweep_continuation_liq_indicators_unsupported():
-    """sweep_continuation_long uses liq_short_volume and liq_cascade_active — both unsupported."""
+def test_sweep_continuation_liq_indicators_now_supported():
+    """sweep_continuation_long uses liq_short_volume and liq_cascade_active — NOW supported."""
     plan = _plan_for("sweep_continuation_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
-    assert "liq_cascade_active" in unsupported_keys
-    assert "liq_short_volume_5m" in unsupported_keys
+    # liq_* indicators are now supported after LiquidationActor port
+    assert "liq_cascade_active" not in unsupported_keys, (
+        f"liq_cascade_active should not be unsupported. Got: {unsupported_keys}"
+    )
+    assert "liq_short_volume_5m" not in unsupported_keys, (
+        f"liq_short_volume_5m should not be unsupported. Got: {unsupported_keys}"
+    )
 
 
-def test_liq_indicators_are_collected_and_unsupported():
-    """liq_* refs appear in indicator_refs AND unsupported — gap documented, not silent."""
+def test_liq_indicators_are_collected_and_now_supported():
+    """liq_* refs appear in indicator_refs but NOT in unsupported (LiquidationActor ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     liq_refs = [ref for ref in plan.indicator_refs if ref.indicator.startswith("liq_")]
     assert len(liq_refs) >= 1, "momentum_long exit conditions use liq_cascade_active"
     unsupported_keys = {ref.key for ref in plan.unsupported}
     for ref in liq_refs:
-        assert ref.key in unsupported_keys, (
-            f"{ref.key} collected but not flagged unsupported — silent gap"
+        assert ref.key not in unsupported_keys, (
+            f"{ref.key} should NOT be unsupported — LiquidationActor ported"
         )
 
 
@@ -318,9 +339,20 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_nineteen_actors():
-    """Sanity: FULL_ACTOR_ORDER has exactly 19 actors."""
-    assert len(FULL_ACTOR_ORDER) == 19
+def test_full_actor_plan_has_twenty_two_actors():
+    """Sanity: FULL_ACTOR_ORDER has exactly 22 actors (19 original + LiquidationActor + FundingActor + NetPositionsActor)."""
+    assert len(FULL_ACTOR_ORDER) == 22, (
+        f"Expected 22 actors (19 original + LiquidationActor + FundingActor + NetPositionsActor), got {len(FULL_ACTOR_ORDER)}"
+    )
+    assert "LiquidationActor" in FULL_ACTOR_ORDER, (
+        "LiquidationActor must be in FULL_ACTOR_ORDER"
+    )
+    assert "FundingActor" in FULL_ACTOR_ORDER, (
+        "FundingActor must be in FULL_ACTOR_ORDER"
+    )
+    assert "NetPositionsActor" in FULL_ACTOR_ORDER, (
+        "NetPositionsActor must be in FULL_ACTOR_ORDER"
+    )
 
 
 def test_full_actor_plan_implicit_list_order_matches_full_order():
@@ -491,14 +523,14 @@ def test_metadata_includes_actor_dependencies_manifest():
 
 
 def test_compat_mode_uses_full_plan_but_flags_unsupported():
-    """compat mode uses full canonical plan (all 19 actors) but flags unsupported indicators."""
+    """compat mode uses full canonical plan (all 22 actors) but flags unsupported indicators."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 19  # full canonical plan in compat mode
-    assert len(plan.unsupported) > 0  # still reports unsupported indicators
+    assert len(plan.actors) == 22  # full canonical plan in compat mode (19 + LiquidationActor + FundingActor + NetPositionsActor)
+    assert len(plan.unsupported) > 0  # still reports unsupported indicators (depth only)
 
 
 def test_full_actor_plan_validation_status_is_validated():
@@ -506,3 +538,61 @@ def test_full_actor_plan_validation_status_is_validated():
     plan = full_actor_plan()
     assert plan.validation_status == "VALIDATED"
     assert plan.coverage_pct == 100.0
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LiquidationActor unblock verification (canonical-orderflow-coverage)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_strategy_with_only_liq_dependency_validated_when_no_depth():
+    """Strategy with liq_* but no depth refs should be VALIDATED after port."""
+    # Create a synthetic strategy with only liq_* indicators
+    strat = _strategy(
+        _cond("orderflow", "liq_cascade_active"),
+        _cond("orderflow", "liq_dominant", "5m"),
+    )
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED", (
+        f"Expected VALIDATED for liq-only strategy, got {plan.validation_status}"
+    )
+    assert "LiquidationActor" in plan.actors
+
+
+def test_liquidation_actor_present_in_full_plan():
+    """LiquidationActor is listed in the canonical FULL_ACTOR_ORDER."""
+    plan = full_actor_plan()
+    assert "LiquidationActor" in plan.actors
+
+
+def test_strategy_with_liq_and_depth_still_warning():
+    """Strategy using both liq_* AND depth indicators is still WARNING (depth unported)."""
+    strat = _strategy(
+        _cond("orderflow", "liq_cascade_active"),
+        _cond("depth", "dom_imbalance_pct"),
+    )
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "WARNING", (
+        f"Expected WARNING for liq+depth strategy, got {plan.validation_status}"
+    )
+    # liq_* should NOT be in unsupported
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "liq_cascade_active" not in unsupported_keys
+    # depth should still be unsupported
+    assert "dom_imbalance_pct" in unsupported_keys
+
+
+def test_liq_short_volume_1h_maps_to_liquidation_actor():
+    """liq_short_volume with 1h timeframe correctly maps to LiquidationActor."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "liq_short_volume", "1h"))
+    assert actors == {"LiquidationActor"}
+
+
+def test_compat_mode_uses_full_plan_with_liquidation_actor():
+    """compat mode uses full canonical plan (22 actors) and flags only depth as unsupported."""
+    plan = plan_for_strategies(
+        [_load_strategy("momentum_long")],
+        mode="precise",
+        planner_mode=PlannerMode.COMPAT,
+    )
+    assert len(plan.actors) == 22  # full canonical plan in compat mode (19 + LiquidationActor + FundingActor + NetPositionsActor)
+    assert "LiquidationActor" in plan.actors

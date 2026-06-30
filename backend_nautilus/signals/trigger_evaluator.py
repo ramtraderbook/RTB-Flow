@@ -40,6 +40,13 @@ _OPS = {
     "!=": lambda a, b: a != b,
 }
 
+# Module-level set for one-time deprecation warnings (sweep_direction BUY→UP, SELL→DOWN).
+# Tracks which deprecated alias (key, legacy_value) has already been warned.
+_SWEEP_ALIAS_WARNED: set[tuple[str, str]] = set()
+
+# Canonical alias mapping: legacy → canonical
+_SWEEP_ALIAS_MAP: dict[str, str] = {"BUY": "UP", "SELL": "DOWN"}
+
 
 class TriggerEvaluator:
     """Evalúa la capa de triggers de baja latencia.
@@ -270,12 +277,20 @@ class TriggerEvaluator:
             if value is None:
                 return False
 
+        cond_value = condition.value
+
+        # ── sweep_direction alias normalization (BUY→UP, SELL→DOWN) ─────
+        if base_name == "sweep_direction":
+            value, cond_value = _normalize_sweep_pair(
+                indicator_name, value, cond_value
+            )
+
         op_func = _OPS.get(condition.operator)
         if op_func is None:
             return False
 
         try:
-            return bool(op_func(value, condition.value))
+            return bool(op_func(value, cond_value))
         except (TypeError, ValueError):
             return False
 
@@ -423,3 +438,37 @@ def _build_reason(signal: str, market_mode: str) -> str:
         return f"HOLD — Condiciones insuficientes (modo: {market_mode})"
 
     return f"Trade — {signal} en modo {market_mode}"
+
+
+def _normalize_sweep_pair(
+    key: str,
+    registry_value: object,
+    cond_value: object,
+) -> tuple[object, object]:
+    """Normalize sweep_direction registry and condition values to canonical UP/DOWN.
+
+    Registry values "BUY"/"SELL" are normalized to "UP"/"DOWN" for comparison.
+    Condition values "BUY"/"SELL" are normalized and trigger a one-time deprecation
+    warning (per indicator key + legacy value combination).
+
+    Non-string values pass through unchanged.
+    """
+    # Normalize registry value
+    norm_val = registry_value
+    if isinstance(registry_value, str):
+        norm_val = _SWEEP_ALIAS_MAP.get(registry_value, registry_value)
+
+    # Normalize condition value
+    norm_cond = cond_value
+    if isinstance(cond_value, str) and cond_value in _SWEEP_ALIAS_MAP:
+        warn_key = (key, cond_value)
+        if warn_key not in _SWEEP_ALIAS_WARNED:
+            _SWEEP_ALIAS_WARNED.add(warn_key)
+            logging.warning(
+                "sweep_direction: '%s' is deprecated, use '%s'",
+                cond_value,
+                _SWEEP_ALIAS_MAP[cond_value],
+            )
+        norm_cond = _SWEEP_ALIAS_MAP[cond_value]
+
+    return norm_val, norm_cond

@@ -139,6 +139,7 @@ def _drive_reference_tracker(
     ref: OITracker,
     oi_lookup: OILookup,
     ts_ms: int,
+    price: float,
     current_period_ms_holder: list,  # [current_period_ms] mutable
 ) -> dict | None:
     """Drive reference OITracker for one tick, same logic as OITrackerActor.on_trade_tick.
@@ -151,9 +152,11 @@ def _drive_reference_tracker(
 
     current_period_ms_holder[0] = period_ms
     oi_val = oi_lookup.get(period_ms)
+    ref.update_price(price)
 
     # Push to history_short
-    ref._history_short.append({"oi_current": round(oi_val, 4), "timestamp": float(ts_ms)})
+    ref._history_short.append({"oi_current": round(oi_val, 4), "timestamp": float(ts_ms), "price": price})
+    ref._price_history_short.append({"price": price, "timestamp": float(ts_ms)})
 
     # Push to history_long (every 30min)
     if ts_ms - ref._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
@@ -164,15 +167,18 @@ def _drive_reference_tracker(
     # Compute indicators same as OITrackerActor._compute_indicators
     hist_short = list(ref._history_short)
     hist_long = list(ref._history_long)
-    short_vals = [h["oi_current"] for h in hist_short]
-    long_vals = [h["oi_current"] for h in hist_long]
+    short_window = ref._window_by_timestamp(hist_short, ts_ms - 3_600_000, ts_ms)
+    long_window = ref._window_by_timestamp(hist_long, ts_ms - 4 * 3_600_000, ts_ms)
+    short_vals = [h["oi_current"] for h in short_window]
+    long_vals = [h["oi_current"] for h in long_window]
+    day_vals = [h["oi_current"] for h in hist_long]
 
     oi_trend_1h = "flat"
-    if len(short_vals) >= 10:
-        oi_trend_1h = ref._calc_trend(short_vals[-60:] if len(short_vals) > 60 else short_vals)
+    if len(short_vals) >= 3:
+        oi_trend_1h = ref._calc_trend(short_vals)
 
     oi_trend_4h = "flat"
-    if len(long_vals) >= 4:
+    if len(long_vals) >= 3:
         oi_trend_4h = ref._calc_trend(long_vals)
 
     target_1h = ts_ms - 3_600_000
@@ -192,8 +198,8 @@ def _drive_reference_tracker(
     oi_change_4h_pct = _change_pct(entry_4h)
     oi_change_day_pct = _change_pct(entry_day)
 
-    oi_high_24h = max(long_vals) if long_vals else oi_val
-    oi_low_24h = min(long_vals) if long_vals else oi_val
+    oi_high_24h = max(day_vals) if day_vals else oi_val
+    oi_low_24h = min(day_vals) if day_vals else oi_val
     oi_range_24h = oi_high_24h - oi_low_24h
     oi_percentile_24h = (
         round((oi_val - oi_low_24h) / oi_range_24h * 100, 1)
@@ -257,7 +263,7 @@ class TestOIDequeStateAfterSeed:
         assert len(oi_tracker._history_long) > 0, "_history_long should be non-empty after seed"
         assert len(oi_tracker._history_long) <= LONG_HISTORY_SIZE
 
-        # Verify _history_short has data (capped by SHORT_HISTORY_SIZE=30)
+        # Verify _history_short has data (capped by SHORT_HISTORY_SIZE)
         assert len(oi_tracker._history_short) > 0, "_history_short should be non-empty after seed"
         assert len(oi_tracker._history_short) <= SHORT_HISTORY_SIZE
 
@@ -283,6 +289,10 @@ class TestOIDequeStateAfterSeed:
         for i, (ts, oi) in enumerate(long_entries):
             assert oi_tracker._history_long[i]["oi_current"] == round(oi, 4)
             assert oi_tracker._history_long[i]["timestamp"] == float(ts)
+
+    def test_short_history_supports_true_one_hour_horizon(self):
+        actor, registry, clock = _make_actor(date_from_ms=0, trader_id="OI-HORIZON-TEST")
+        assert actor._oi_tracker._history_short.maxlen == 60
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +337,7 @@ def _run_real_day_parity(
         actor.on_trade_tick(tick)
 
         # Drive reference
-        ref_indicators = _drive_reference_tracker(ref, oi_lookup, ts_ms, ref_period_holder)
+        ref_indicators = _drive_reference_tracker(ref, oi_lookup, ts_ms, float(row["price"]), ref_period_holder)
 
         if ts_ms >= cutpoint_ms and ref_indicators is not None:
             past_cutpoint = True
@@ -503,6 +513,61 @@ class TestOIPercentileWeekNone:
 
             assert registry.get("oi_percentile_week") is None, \
                 f"oi_percentile_week should be None with <10 week samples, got {registry.get('oi_percentile_week')}"
+
+
+class TestOIDivergenceUsesAlignedPriceSamples:
+    def test_divergence_uses_price_from_same_short_history_window(self):
+        tracker = OITracker(rest_client=None)
+        tracker._current_price = 110.0
+        base_ms = int(pd.Timestamp("2026-03-10 12:00:00", tz="UTC").timestamp() * 1000)
+        for i in range(13):
+            ts_ms = base_ms - (12 - i) * _5M_MS
+            tracker._history_short.append({
+                "oi_current": 1000.0 + i * 10.0,
+                "timestamp": float(ts_ms),
+                "price": 100.0 + i,
+            })
+
+        divergence = tracker._calc_divergence(oi_change_1h_pct=1.0, ts_ms=float(base_ms))
+        assert divergence["type"] == "OI_UP_PRICE_UP"
+
+
+class TestOITimestampWindowContract:
+    def test_irregular_history_uses_timestamp_windows_not_count_windows(self):
+        tracker = OITracker(rest_client=None)
+        # Sparse short history across >2h; last 3 points in last hour are rising.
+        short_entries = [
+            (0, 1000.0),
+            (20, 950.0),
+            (55, 900.0),
+            (70, 910.0),
+            (90, 920.0),
+        ]
+        end_ms = int(pd.Timestamp("2026-03-10 12:00:00", tz="UTC").timestamp() * 1000)
+        for mins_ago, oi in sorted(short_entries, reverse=True):
+            ts_ms = end_ms - mins_ago * 60_000
+            tracker._history_short.append({"oi_current": oi, "timestamp": float(ts_ms), "price": 100.0})
+
+        # Sparse long history where only recent 4h window is rising, but older 24h values would flatten it.
+        long_entries = [
+            (24, 8000.0),
+            (12, 7900.0),
+            (6, 7800.0),
+            (3, 7850.0),
+            (2, 7900.0),
+            (1, 7950.0),
+            (0, 8000.0),
+        ]
+        for hours_ago, oi in long_entries:
+            ts_ms = end_ms - hours_ago * 3_600_000
+            tracker._history_long.append({"oi_current": oi, "timestamp": float(ts_ms)})
+
+        actor, registry, clock = _make_actor(date_from_ms=0, trader_id="OI-WINDOW-CONTRACT")
+        actor._oi_tracker = tracker
+        indicators = actor._compute_indicators(8000.0, float(end_ms))
+
+        assert indicators["oi_trend_1h"] == "rising"
+        assert indicators["oi_trend_4h"] == "rising"
 
 
 # ---------------------------------------------------------------------------

@@ -80,12 +80,14 @@ class SweepDetector:
             tf: deque(maxlen=bars) for tf, bars in SWEEP_SNAPSHOT_HISTORY.items()
         }
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SWEEP_SNAPSHOT_HISTORY}
+        self._last_event_ts_ms: float = 0.0
 
     # ── Detección en tiempo real ───────────────────────────────────────────────
 
     def add_trade(self, trade: dict) -> dict | None:
         """Procesa un trade y detecta sweep si aplica."""
         ts_ms = trade["timestamp"]
+        self._last_event_ts_ms = ts_ms
 
         self._buffer.append({
             "ts":    ts_ms,
@@ -211,7 +213,7 @@ class SweepDetector:
         if window not in SWEEP_SNAPSHOT_HISTORY:
             return
 
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else (self._last_event_ts_ms / 1000.0)
         if now_ts - self._last_snap_ts[window] < 10:
             return  # evitar duplicados
 
@@ -295,7 +297,7 @@ class SweepDetector:
     # ── Indicadores públicos ───────────────────────────────────────────────────
 
     def get_all_indicators(self, now_ts_ms: float | None = None) -> dict:
-        now_ms = now_ts_ms if now_ts_ms is not None else time.time() * 1000
+        now_ms = now_ts_ms if now_ts_ms is not None else self._last_event_ts_ms
         last   = self._last_sweep
         active = last is not None and (now_ms - self._last_sweep_ts) < SWEEP_ACTIVE_WINDOW_MS
 

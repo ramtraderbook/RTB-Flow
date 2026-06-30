@@ -25,16 +25,18 @@ class FundingTracker:
         self._last_sample_ts_s: float = 0.0
         self._last_rate: float = 0.0
         self._last_next_time: int = 0
+        self._last_ts_ms: float = 0.0
 
     def update(self, data: dict) -> dict:
         """Actualiza con datos del markPrice stream y retorna indicadores."""
         rate      = data.get("funding_rate", 0.0)
         next_time = data.get("next_funding_time", 0)
-        ts_ms     = data.get("timestamp", datetime.now(timezone.utc).timestamp() * 1000)
+        ts_ms     = data.get("timestamp") or self._last_ts_ms or self._last_next_time or 0.0
         ts_s      = ts_ms / 1000
 
         self._last_rate      = rate
         self._last_next_time = next_time
+        self._last_ts_ms     = ts_ms
 
         # Guardar muestra cada 30 minutos
         if ts_s - self._last_sample_ts_s >= SAMPLE_INTERVAL_S:
@@ -51,7 +53,7 @@ class FundingTracker:
         )
 
         # ── Countdown próximo funding ───────────────────────────────────────
-        now_ms      = datetime.now(timezone.utc).timestamp() * 1000
+        now_ms      = ts_ms
         countdown_s = max(0.0, (next_time - now_ms) / 1000) if next_time else 0.0
 
         # ── Tendencia (primera vs última entrada del historial) ─────────────

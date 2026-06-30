@@ -1,12 +1,12 @@
 """
 Gate: detect indicators unsupported by Nautilus Cribado (screening cache).
 
-Nautilus Cribado runs ~19 actors covering Module 3.0 (General) + 3.1 (OrderFlow)
+Nautilus Cribado runs 22 actors covering Module 3.0 (General) + 3.1 (OrderFlow)
 + 3.3 (Technical). It does NOT include:
   - Module 3.2 Depth indicators (dom_*, pulling_*, stacking_*, walls_*, lthttf_*,
     spoofing_*, layering_*, flipping_*, etc.)
-  - liq_* indicators (OrderFlow Tier 2 — requires LiquidationRecorder stream,
-    not present in the screening cache actors)
+
+liq_* indicators are NOW supported (LiquidationActor ported in canonical-orderflow-coverage).
 
 Strategies referencing unsupported indicators would produce empty/zero signals
 silently and mislead the user. This gate names them explicitly.
@@ -26,9 +26,8 @@ import yaml as _yaml
 # All conditions with module="depth" are blocked.
 _UNSUPPORTED_MODULE: str = "depth"
 
-# Module 3.1 OrderFlow liq_* family: Tier 2 — requires LiquidationRecorder stream,
-# which is not fed into the Nautilus Cribado cache actors.
-_UNSUPPORTED_INDICATOR_PREFIXES: tuple[str, ...] = ("liq_",)
+# liq_* prefix removed — LiquidationActor ported (canonical-orderflow-coverage).
+_UNSUPPORTED_INDICATOR_PREFIXES: tuple[str, ...] = ()
 
 
 def _is_unsupported(module: str, indicator: str) -> bool:
@@ -88,7 +87,7 @@ def find_unsupported_nautilus_indicators(yaml_content: str) -> list[str]:
 
     Returns an empty list when all referenced indicators are supported.
     Returns a non-empty list when any unsupported indicator is found; each entry has the form
-    "module.indicator" for depth conditions or "orderflow.liq_<name>" for liq_* conditions.
+    "module.indicator" for unsupported depth conditions.
 
     Args:
         yaml_content: Raw YAML text of a strategy file.
@@ -127,8 +126,8 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
     return (
         "This strategy references indicators not supported by Nautilus Cribado (screening cache):\n"
         f"{indicator_lines}\n"
-        "Depth indicators (Tier 3) and liq_* indicators (Tier 2) are not published by the\n"
-        "Nautilus Cribado actors. Results would be empty/misleading.\n"
+        "Depth indicators (Tier 3) are not published by the Nautilus Cribado actors.\n"
+        "Results would be empty/misleading.\n"
         "To evaluate this strategy: toggle the Nautilus engine OFF to use the Legacy engine,\n"
         "or remove the unsupported conditions from the strategy.\n"
         "See docs/BACKTEST_INDICATOR_TIERS.md for the full tier list."

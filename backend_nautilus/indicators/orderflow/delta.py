@@ -161,8 +161,7 @@ class DeltaCalculator:
         Optimización: convierte el deque a lista UNA sola vez y reutiliza
         para todos los cálculos internos (sin re-conversiones redundantes).
 
-        delta_ratio_{tf}: None cuando sell==0 y buy>0 (dominancia compradora
-        pura, sin denominador válido). El frontend muestra '—' para None.
+        delta_ratio_{tf}: fracción compradora buy / (buy + sell).
         """
         hist = list(self._history[timeframe])
         last = hist[-1] if hist else None
@@ -178,9 +177,7 @@ class DeltaCalculator:
         total = last["total_volume"] if last else 0.0
         delta = last["delta"] if last else 0.0
 
-        # None cuando sell==0 y buy>0: dominancia compradora pura sin ratio computable.
-        # 0.0 solo cuando ambos son cero (sin actividad en la barra).
-        ratio: float | None = buy / sell if sell > 0 else (None if buy > 0 else 0.0)
+        ratio = buy / total if total > 0 else 0.0
         strength = abs(delta) / total * 100 if total > 0 else 0.0
         neutral_threshold = total * 0.05
         if abs(delta) < neutral_threshold:

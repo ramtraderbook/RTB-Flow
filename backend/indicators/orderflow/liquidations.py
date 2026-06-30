@@ -149,6 +149,7 @@ class LiquidationTracker:
         self._history: dict[str, deque[dict[str, Any]]] = {
             tf: deque(maxlen=DELTA_ACCUM_BARS_BY_TF[tf]) for tf in TIMEFRAMES
         }
+        self._last_event_ts_s: float = 0.0
 
     def _empty_period(self, timeframe: str) -> dict[str, Any]:
         return {
@@ -219,7 +220,7 @@ class LiquidationTracker:
     def _window_snapshot(self, timeframe: str, *, now_ts_s: float | None = None) -> dict[str, Any]:
         """Calcula la foto activa del timeframe usando la ventana temporal."""
         if now_ts_s is None:
-            now_ts_s = time.time()
+            now_ts_s = self._last_event_ts_s
         self._prune_window(timeframe, now_ts_s)
 
         window = list(self._period_window(timeframe))
@@ -319,7 +320,7 @@ class LiquidationTracker:
         qty = float(data.get("quantity", 0.0) or 0.0)
         price = float(data.get("price", 0.0) or 0.0)
         ts = int(data.get("timestamp", 0) or 0)
-        ts_s = ts / 1000.0 if ts > 1e10 else float(ts or time.time())
+        ts_s = ts / 1000.0 if ts > 1e10 else float(ts or self._last_event_ts_s or 0.0)
         side = str(data.get("side", "SELL") or "SELL").upper()
 
         liq_type = "SHORT" if side == "BUY" else "LONG"
@@ -337,6 +338,7 @@ class LiquidationTracker:
             "raw_signal": "SHORT_SQUEEZE" if liq_type == "SHORT" else "LONG_SQUEEZE",
             "value_usd": value_usd,
         }
+        self._last_event_ts_s = ts_s
 
         self._liqs.append(enriched)
         self._recent.append(enriched)
@@ -497,7 +499,7 @@ class LiquidationTracker:
     def detect_cascade(self, now_ts_s: float | None = None) -> dict[str, Any]:
         """Detecta cascada de liquidaciones en la ventana corta de 60s."""
         if now_ts_s is None:
-            now_ts_s = time.time()
+            now_ts_s = self._last_event_ts_s
         self._prune_cascade(now_ts_s)
 
         window = list(self._cascade_window)
@@ -649,7 +651,7 @@ class LiquidationTracker:
     def get_summary(self, timeframe: str | None = None) -> dict[str, Any]:
         """Retorna el resumen rolling del timeframe indicado (por defecto 5m)."""
         tf = timeframe or "5m"
-        now_ts_s = time.time()
+        now_ts_s = self._last_event_ts_s
         self._prune_window(tf, now_ts_s)
         summary = self._window_snapshot(tf, now_ts_s=now_ts_s)
         self._last_closed[tf] = summary

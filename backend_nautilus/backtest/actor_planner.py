@@ -44,6 +44,8 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "VolumeProfileActor",
     "VwapMultiperiodActor",
     "PriceLevelsActor",
+    "FundingActor",
+    "NetPositionsActor",
     "CVDActor",
     "DeltaActor",
     "AggressiveOrderTrackerActor",
@@ -54,6 +56,7 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "FootprintActor",
     "LevelRejectionActor",
     "OISignalsActor",
+    "LiquidationActor",
     "TechnicalIndicatorsActor",
 )
 
@@ -290,12 +293,12 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
     if _has_any_prefix(key, ("oi_squeeze_", "oi_alignment_", "oi_longs_", "oi_shorts_")):
         return {"DeltaActor", "OISignalsActor"}
+    if _has_any_prefix(key, ("funding_", "next_funding_")):
+        return {"FundingActor"}
+    if _has_any_prefix(key, ("net_",)):
+        return {"NetPositionsActor"}
     if _has_any_prefix(key, ("liq_",)):
-        # No LiquidationActor exists. liq_* are trade-only and require the
-        # forceOrder live stream or LiquidationRecorder data (backtest with
-        # has_liquidation_data=True). When a LiquidationActor is added, map
-        # it here. For now, plan_for_strategies flags these as unsupported.
-        return set()
+        return {"LiquidationActor"}
 
     return set()
 

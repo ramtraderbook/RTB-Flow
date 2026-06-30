@@ -153,16 +153,23 @@ class TestNautilusIndicatorGate:
             f"depth.dom_imbalance_pct should be detected; got: {result}"
         )
 
-    def test_liq_in_required_conditions_is_detected(self):
+    def test_liq_in_required_conditions_is_now_supported(self):
+        """liq_cascade_active is now supported (LiquidationActor ported) — returns empty."""
         result = find_unsupported_nautilus_indicators(_YAML_WITH_LIQ)
-        assert any("liq_" in r for r in result), (
-            f"liq_cascade_active should be detected; got: {result}"
+        assert result == [], (
+            f"liq_cascade_active should NOT be unsupported after LiquidationActor port. Got: {result}"
         )
 
-    def test_mixed_depth_and_liq_both_detected(self):
+    def test_mixed_depth_and_liq_only_depth_detected(self):
+        """Only depth indicators are flagged — liq_* is now supported (LiquidationActor ported)."""
         result = find_unsupported_nautilus_indicators(_YAML_WITH_DEPTH_AND_LIQ)
-        assert len(result) >= 2, (
-            f"Both depth and liq_* offenders should be detected; got: {result}"
+        assert len(result) >= 1, (
+            f"depth indicators should still be detected; got: {result}"
+        )
+        # Verify no liq_* entries remain
+        liq_entries = [r for r in result if "liq_" in r]
+        assert len(liq_entries) == 0, (
+            f"liq_* indicators should NOT be unsupported after LiquidationActor port. Got: {result}"
         )
 
     def test_depth_in_stop_loss_is_detected(self):
@@ -179,11 +186,13 @@ class TestNautilusIndicatorGate:
         result = find_unsupported_nautilus_indicators("")
         assert result == []
 
-    def test_error_message_names_offenders(self):
-        offenders = ["depth.dom_imbalance_pct", "orderflow.liq_cascade_active"]
+    def test_error_message_names_offenders_depth_only(self):
+        """Error message for depth-only offenders — liq_* no longer appears."""
+        offenders = ["depth.dom_imbalance_pct"]
         msg = build_unsupported_error_message(offenders)
         assert "depth.dom_imbalance_pct" in msg
-        assert "orderflow.liq_cascade_active" in msg
+        # liq_* should NOT appear in the error message
+        assert "liq_" not in msg, f"liq_* should not appear in unsupported message after port"
         assert "Toggle" in msg or "toggle" in msg
 
     def test_orderflow_non_liq_not_detected(self):

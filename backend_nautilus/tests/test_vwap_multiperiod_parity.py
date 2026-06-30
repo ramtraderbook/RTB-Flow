@@ -12,6 +12,8 @@ B.6  test_wallclock_hard_gate           — monkeypatch time.time+datetime.now �
 """
 from __future__ import annotations
 
+import asyncio
+
 import random
 import time
 from datetime import datetime, timezone
@@ -91,12 +93,20 @@ def _seed_master_from_klines(
     master: MultiPeriodVWAPCalculator,
     k1h: list[dict],
     k1d: list[dict],
+    anchor_ms: int | None = None,
 ) -> None:
     """Seed a MultiPeriodVWAPCalculator the same way the Actor does (R1 parity)."""
-    from datetime import datetime, timezone
+    anchor_ts_ms = anchor_ms or (k1h[-1]["timestamp"] if k1h else k1d[-1]["timestamp"])
+    anchor_dt = datetime.fromtimestamp(anchor_ts_ms / 1000, tz=timezone.utc)
+    anchor_week = master._week_key(anchor_dt)
+    anchor_month = master._month_key(anchor_dt)
+    anchor_halfyear = master._halfyear_key(anchor_dt)
 
-    # Weekly: last 168 × 1h
-    weekly_klines = k1h[-168:] if len(k1h) >= 168 else k1h
+    # Weekly: calendar ISO week at anchor
+    weekly_klines = [
+        k for k in k1h
+        if master._week_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_week
+    ]
     if weekly_klines:
         pv_w = v_w = pv2_w = 0.0
         for k in weekly_klines:
@@ -104,18 +114,17 @@ def _seed_master_from_klines(
             vol = k["volume"]
             pv_w += tp * vol; v_w += vol; pv2_w += tp * tp * vol
         if v_w > 0:
+            master._reset_weekly(anchor_dt)
             master._cum_pv_weekly = pv_w
             master._cum_v_weekly = v_w
             master._cum_pv2_weekly = pv2_w
             master.vwap_weekly = round(pv_w / v_w, 2)
-        first_k = weekly_klines[0]
-        if "timestamp" in first_k:
-            master._weekly_start = datetime.fromtimestamp(first_k["timestamp"] / 1000, tz=timezone.utc)
-        else:
-            master._weekly_start = datetime(1970, 1, 2, tzinfo=timezone.utc)
 
-    # Monthly: all 720 × 1h
-    monthly_klines = k1h[-720:] if len(k1h) >= 720 else k1h
+    # Monthly: calendar month at anchor
+    monthly_klines = [
+        k for k in k1h
+        if master._month_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_month
+    ]
     if monthly_klines:
         pv_m = v_m = pv2_m = 0.0
         for k in monthly_klines:
@@ -123,25 +132,29 @@ def _seed_master_from_klines(
             vol = k["volume"]
             pv_m += tp * vol; v_m += vol; pv2_m += tp * tp * vol
         if v_m > 0:
+            master._reset_monthly(anchor_dt)
             master._cum_pv_monthly = pv_m
             master._cum_v_monthly = v_m
             master._cum_pv2_monthly = pv2_m
             master.vwap_monthly = round(pv_m / v_m, 2)
-        first_k = monthly_klines[0]
-        if "timestamp" in first_k:
-            master._monthly_start = datetime.fromtimestamp(first_k["timestamp"] / 1000, tz=timezone.utc)
-        else:
-            master._monthly_start = datetime(1970, 1, 2, tzinfo=timezone.utc)
 
-    # Semiannual / Annual: 1d klines
+    # Semiannual / Annual: calendar half/year at anchor
     if k1d:
-        annual_klines = k1d[-365:] if len(k1d) >= 365 else k1d
+        annual_klines = [
+            k for k in k1d
+            if datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc).year == anchor_dt.year
+        ]
+        master._annual_period = anchor_dt.year
         for k in annual_klines:
             tp = (k["high"] + k["low"] + k["close"]) / 3
             vol = k["volume"]
             master._klines_annual.append({"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol})
 
-        semiannual_klines = annual_klines[-180:] if len(annual_klines) >= 180 else annual_klines
+        master._semiannual_period = anchor_halfyear
+        semiannual_klines = [
+            k for k in annual_klines
+            if master._halfyear_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_halfyear
+        ]
         for k in semiannual_klines:
             tp = (k["high"] + k["low"] + k["close"]) / 3
             vol = k["volume"]
@@ -190,7 +203,7 @@ def test_synthetic_byte_exact() -> None:
 
     # --- Master calc seeded same way ---
     master = MultiPeriodVWAPCalculator()
-    _seed_master_from_klines(master, k1h, k1d)
+    _seed_master_from_klines(master, k1h, k1d, anchor_ms=base_ms)
 
     for t in trades:
         master.update_with_trade(t["price"], t["qty"], t["ts_ms"])
@@ -208,7 +221,7 @@ def test_synthetic_byte_exact() -> None:
     actor.on_start()  # replay_start_ms=0 → _seed() is no-op (no klines)
 
     # Manually seed the actor's calc the same way
-    _seed_master_from_klines(actor._calc, k1h, k1d)
+    _seed_master_from_klines(actor._calc, k1h, k1d, anchor_ms=base_ms)
 
     # Feed trades through actor
     actor._last_publish_ts_ms = -VWAP_MULTI_PUBLISH_THROTTLE_MS
@@ -257,7 +270,7 @@ def test_sync_seed_correct() -> None:
 
     # Reference: master calc seeded same way
     master = MultiPeriodVWAPCalculator()
-    _seed_master_from_klines(master, k1h, k1d)
+    _seed_master_from_klines(master, k1h, k1d, anchor_ms=replay_start_ms)
 
     # Actor
     registry = RegistryAdapter()
@@ -288,7 +301,7 @@ def test_weekly_monthly_start_non_null() -> None:
     (gate: if self._weekly_start is not None), so vwap_weekly never changes after seed.
     """
     rng = random.Random(99)
-    base_ms = 1_767_225_600_000  # 2026-01-01 00:00 UTC
+    base_ms = int(datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
 
     # Build minimal synthetic klines
     k1h: list[dict] = []
@@ -314,7 +327,7 @@ def test_weekly_monthly_start_non_null() -> None:
     actor.on_start()
 
     # Seed manually
-    _seed_master_from_klines(actor._calc, k1h, k1d)
+    _seed_master_from_klines(actor._calc, k1h, k1d, anchor_ms=base_ms)
 
     # ASSERT: starts are non-null after seed
     assert actor._calc._weekly_start is not None, "_weekly_start must be NON-NULL after seed"
@@ -340,6 +353,23 @@ def test_weekly_monthly_start_non_null() -> None:
     )
 
 
+def test_exact_month_start_seed_initializes_empty_current_periods() -> None:
+    """At exact month boundary, actor seed should open empty current week/month periods.
+
+    Calendar-anchored seed may legitimately have zero current-month 1h bars at replay
+    start 00:00 UTC. That is NOT a stale-data bug, but the actor must still initialize
+    current weekly/monthly periods so subsequent trades accumulate correctly.
+    """
+    registry = RegistryAdapter()
+    replay_start_ms = int(datetime(2026, 4, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    actor = _make_actor(registry, replay_start_ms=replay_start_ms)
+
+    assert actor._calc._weekly_start == datetime(2026, 3, 30, 0, 0, tzinfo=timezone.utc)
+    assert actor._calc._monthly_start == datetime(2026, 4, 1, 0, 0, tzinfo=timezone.utc)
+    assert actor._calc._weekly_period == (2026, 14)
+    assert actor._calc._monthly_period == (2026, 4)
+
+
 # ---------------------------------------------------------------------------
 # B.5 — SD bands parity
 # ---------------------------------------------------------------------------
@@ -362,7 +392,7 @@ def test_sd_bands_parity() -> None:
         k1d.append({"open": p, "high": p + 200, "low": p - 200, "close": p + 50, "volume": 5000.0 + i, "timestamp": ts})
 
     master = MultiPeriodVWAPCalculator()
-    _seed_master_from_klines(master, k1h, k1d)
+    _seed_master_from_klines(master, k1h, k1d, anchor_ms=base_ms)
 
     price = 85500.0
     ts_ms = base_ms
@@ -378,7 +408,7 @@ def test_sd_bands_parity() -> None:
     actor = VwapMultiperiodActor(registry=registry, replay_start_ms=0)
     actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
     actor.on_start()
-    _seed_master_from_klines(actor._calc, k1h, k1d)
+    _seed_master_from_klines(actor._calc, k1h, k1d, anchor_ms=base_ms)
     actor._last_publish_ts_ms = -VWAP_MULTI_PUBLISH_THROTTLE_MS
     actor.on_trade_tick(_make_trade_tick(price, 1.0, False, ts_ms * 1_000_000))
 
@@ -432,7 +462,7 @@ def test_wallclock_hard_gate(monkeypatch) -> None:
     })())
 
     rng = random.Random(555)
-    base_ms = 1_741_564_800_000  # 2026-03-10 00:00 UTC
+    base_ms = int(datetime(2026, 3, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
 
     # Minimal synthetic klines (no datetime.now needed — we set starts directly)
     k1h: list[dict] = []
@@ -457,45 +487,9 @@ def test_wallclock_hard_gate(monkeypatch) -> None:
     actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
     actor.on_start()
 
-    # Seed manually using non-datetime.now method (we set _weekly_start/_monthly_start directly)
+    # Seed manually using helper anchored at sim-time (no datetime.now path)
     calc = actor._calc
-    weekly_klines = k1h[-168:]
-    pv_w = v_w = pv2_w = 0.0
-    for k in weekly_klines:
-        tp = (k["high"] + k["low"] + k["close"]) / 3
-        vol = k["volume"]
-        pv_w += tp * vol; v_w += vol; pv2_w += tp * tp * vol
-    if v_w > 0:
-        calc._cum_pv_weekly = pv_w
-        calc._cum_v_weekly = v_w
-        calc._cum_pv2_weekly = pv2_w
-        calc.vwap_weekly = round(pv_w / v_w, 2)
-    # Set non-null start WITHOUT calling datetime.now (use fromtimestamp which is not patched)
-    calc._weekly_start = original_datetime.fromtimestamp(k1h[-168]["timestamp"] / 1000, tz=timezone.utc)
-
-    monthly_klines = k1h[-720:]
-    pv_m = v_m = pv2_m = 0.0
-    for k in monthly_klines:
-        tp = (k["high"] + k["low"] + k["close"]) / 3
-        vol = k["volume"]
-        pv_m += tp * vol; v_m += vol; pv2_m += tp * tp * vol
-    if v_m > 0:
-        calc._cum_pv_monthly = pv_m
-        calc._cum_v_monthly = v_m
-        calc._cum_pv2_monthly = pv2_m
-        calc.vwap_monthly = round(pv_m / v_m, 2)
-    calc._monthly_start = original_datetime.fromtimestamp(k1h[-720]["timestamp"] / 1000, tz=timezone.utc)
-
-    for k in k1d[-365:]:
-        tp = (k["high"] + k["low"] + k["close"]) / 3
-        vol = k["volume"]
-        calc._klines_annual.append({"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol})
-    for k in k1d[-180:]:
-        tp = (k["high"] + k["low"] + k["close"]) / 3
-        vol = k["volume"]
-        calc._klines_semiannual.append({"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol})
-    calc.vwap_semiannual, calc._sd_semiannual = calc._calc_deque_with_sd(calc._klines_semiannual)
-    calc.vwap_annual, calc._sd_annual = calc._calc_deque_with_sd(calc._klines_annual)
+    _seed_master_from_klines(calc, k1h, k1d, anchor_ms=base_ms)
 
     # Feed ≥36h of trades (simtime crosses UTC midnight)
     n_trades = 2000
@@ -515,6 +509,55 @@ def test_wallclock_hard_gate(monkeypatch) -> None:
     result = actor._calc.get_indicators()
     assert "vwap_weekly" in result
     assert result["vwap_weekly"] is not None, "vwap_weekly must be set"
+
+
+def test_update_daily_same_week_same_month_preserves_trade_accumulators() -> None:
+    calc = MultiPeriodVWAPCalculator()
+    calc._last_ts_s = datetime(2026, 3, 11, 12, 0, tzinfo=timezone.utc).timestamp()
+    calc._weekly_period = (2026, 11)
+    calc._monthly_period = (2026, 3)
+    calc._weekly_start = datetime(2026, 3, 9, 0, 0, tzinfo=timezone.utc)
+    calc._monthly_start = datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc)
+    calc._cum_pv_weekly = 1000.0
+    calc._cum_v_weekly = 10.0
+    calc._cum_pv2_weekly = 100_000.0
+    calc._cum_pv_monthly = 2000.0
+    calc._cum_v_monthly = 20.0
+    calc._cum_pv2_monthly = 200_000.0
+    calc.vwap_weekly = 100.0
+    calc.vwap_monthly = 100.0
+
+    async def fake_fetch(_rest, interval: str, limit: int):
+        assert interval == "1d"
+        return [[int(datetime(2026, 3, 11, 0, 0, tzinfo=timezone.utc).timestamp() * 1000), 0, 110, 90, 100, 5]]
+
+    calc._fetch_with_retry = fake_fetch  # type: ignore[method-assign]
+    asyncio.run(calc.update_daily(rest_client=object()))
+
+    assert calc._cum_pv_weekly == 1000.0
+    assert calc._cum_v_weekly == 10.0
+    assert calc._cum_pv_monthly == 2000.0
+    assert calc._cum_v_monthly == 20.0
+    assert calc._weekly_period == (2026, 11)
+    assert calc._monthly_period == (2026, 3)
+
+
+def test_update_with_trade_rollover_still_resets_boundary() -> None:
+    calc = MultiPeriodVWAPCalculator()
+    calc._reset_weekly(datetime(2026, 3, 9, 0, 0, tzinfo=timezone.utc))
+    calc._reset_monthly(datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc))
+    calc._cum_pv_weekly = 1000.0
+    calc._cum_v_weekly = 10.0
+    calc._cum_pv_monthly = 2000.0
+    calc._cum_v_monthly = 20.0
+
+    ts_ms = int(datetime(2026, 4, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    calc.update_with_trade(200.0, 2.0, ts_ms)
+
+    assert calc._weekly_period == (2026, 14)
+    assert calc._monthly_period == (2026, 4)
+    assert calc._cum_v_weekly == pytest.approx(2.0)
+    assert calc._cum_v_monthly == pytest.approx(2.0)
 
 
 # ---------------------------------------------------------------------------

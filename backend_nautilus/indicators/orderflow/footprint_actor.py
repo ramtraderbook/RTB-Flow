@@ -216,8 +216,8 @@ class FootprintActor(Actor):
             self._bar_types[tf] = _make_bar_type_agg(self._instrument_id, tf)
 
         # I-B: open_period BEFORE any add_trade
-        ts_ms = self._replay_start_ms if self._replay_start_ms > 0 else 0
-        self._open_all_periods(ts_ms)
+        if self._replay_start_ms > 0:
+            self._open_all_periods(self._replay_start_ms)
 
         # Seed live bars from 1m klines
         self._seed_live_bars()
@@ -239,6 +239,9 @@ class FootprintActor(Actor):
             return
 
         sim_ts_ms = tick.ts_event // 1_000_000   # ns → ms
+
+        if self._replay_start_ms <= 0 and self._calc._active.get("5m") is None:
+            self._open_all_periods(sim_ts_ms)
 
         is_buyer_maker = (tick.aggressor_side == AggressorSide.SELLER)
         trade_dict = {
@@ -278,6 +281,23 @@ class FootprintActor(Actor):
             all_ind = self._calc.get_all_indicators(tf)
             for key, val in all_ind.items():
                 self._registry.set(key, val)
+
+            summary = self._calc.naked_vpoc_tracker.get_summary(float(bar.close))
+            for sum_tf, tf_sum in summary.items():
+                above = tf_sum.get("nearest_above")
+                below = tf_sum.get("nearest_below")
+                naked = self._calc.naked_vpoc_tracker.get_naked_vpocs(
+                    sum_tf,
+                    max_distance_pct=5.0,
+                    current_price=float(bar.close),
+                )
+                self._registry.set(f"naked_vpoc_count_{sum_tf}", len(naked))
+                self._registry.set(f"naked_vpoc_nearest_above_{sum_tf}", above["price"] if above else None)
+                self._registry.set(f"naked_vpoc_nearest_below_{sum_tf}", below["price"] if below else None)
+                self._registry.set(f"naked_vpoc_nearest_above_dist_{sum_tf}", above["distance_pct"] if above else None)
+                self._registry.set(f"naked_vpoc_nearest_below_dist_{sum_tf}", below["distance_pct"] if below else None)
+                self._registry.set(f"naked_vpoc_nearest_above_bars_{sum_tf}", above["bars_ago"] if above else None)
+                self._registry.set(f"naked_vpoc_nearest_below_bars_{sum_tf}", below["bars_ago"] if below else None)
 
             snapshot = FootprintSnapshot(
                 instrument_id=INSTRUMENT_ID_STR,

@@ -45,7 +45,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
 
-> Nautilus does NOT run Módulo 3.2 (depth). It runs ~19 actors: 3.0 General + 3.1 OrderFlow + 3.3 Technical. Strategies depending on depth have no depth data here. See `docs/NAUTILUS_STATUS.md`.
+> Nautilus does NOT run Módulo 3.2 (depth). It runs 22 actors: 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions. Strategies depending on depth have no depth data here. See `docs/NAUTILUS_STATUS.md`.
 
 ---
 

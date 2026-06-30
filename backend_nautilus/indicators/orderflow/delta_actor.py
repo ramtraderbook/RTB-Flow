@@ -137,6 +137,10 @@ class DeltaActor(BaseAccumulatorActor):
         }
         self._delta_calc.add_trade(trade_dict)
 
+        for tf in TIMEFRAMES:
+            current = self._delta_calc.get_current(tf)
+            self._registry.set(f"delta_current_{tf}", current["delta"])
+
     # ------------------------------------------------------------------
     # Bar handler
     # ------------------------------------------------------------------

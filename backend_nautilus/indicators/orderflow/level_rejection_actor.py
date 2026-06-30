@@ -56,6 +56,13 @@ LR_UPDATE_THROTTLE_S: float = 5.0
 _LEVEL_TFS = ("1h", "4h")
 
 
+def _publish_with_timeframe_aliases(registry: RegistryAdapter, indicators: dict[str, object]) -> None:
+    for key, val in indicators.items():
+        registry.set(key, val)
+        for tf in TIMEFRAMES:
+            registry.set(f"{key}_{tf}", val)
+
+
 class LevelRejectionActor(BaseAccumulatorActor):
     """Thin glue between NautilusTrader and LevelRejectionCalculator.
 
@@ -144,9 +151,7 @@ class LevelRejectionActor(BaseAccumulatorActor):
             self._calc.update(price, sim_ts_s, passive_absorbed=False)
 
             # Publish 6 keys
-            indicators = self._calc.get_indicators()
-            for key, val in indicators.items():
-                self._registry.set(key, val)
+            _publish_with_timeframe_aliases(self._registry, self._calc.get_indicators())
 
     # ------------------------------------------------------------------
     # Bar close handler — rebuild reference levels on 1h/4h close
@@ -196,6 +201,4 @@ class LevelRejectionActor(BaseAccumulatorActor):
             self._last_update_ts_s = sim_ts_s
 
             # Publish 6 keys
-            indicators = self._calc.get_indicators()
-            for key, val in indicators.items():
-                self._registry.set(key, val)
+            _publish_with_timeframe_aliases(self._registry, self._calc.get_indicators())

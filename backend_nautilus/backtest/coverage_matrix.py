@@ -36,8 +36,8 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("oi_current, oi_trend_*, oi_change_*, oi_percentile_*, oi_divergence, oi_flush", "3.0", "OITrackerActor", "test_oi_tracker_parity.py", "ready"),
     CoverageEntry("vpoc_{tf}, vah_{tf}, val_{tf}, naked_vpoc*", "3.0", "VolumeProfileActor", "test_volume_profile_parity.py", "ready"),
     CoverageEntry("price_high_*, price_low_*, price_range_*, price_daily_*, price_weekly_*", "3.0", "PriceLevelsActor", "test_price_levels_parity.py", "ready"),
-    CoverageEntry("funding_*", "3.0", "unsupported", "none", "unsupported", "Diferido: sin data histórica forward-only"),
-    CoverageEntry("net_ls_ratio, net_*", "3.0", "unsupported", "none", "unsupported", "Diferido: Binance retiene topLongShortPositionRatio solo 30d"),
+    CoverageEntry("funding_*", "3.0", "FundingActor", "test_funding_parity.py", "ready", "Ported PR2. Absent-data: None when funding mark unavailable."),
+    CoverageEntry("net_ls_ratio, net_*", "3.0", "NetPositionsActor", "test_net_positions_parity.py", "ready", "Ported PR3. 8-key legacy parity. Absent-data: None when REST history unavailable."),
 
     # ── Módulo 3.1 — Order Flow ──
     CoverageEntry("cvd_*", "3.1", "CVDActor", "test_cvd_parity.py", "ready"),
@@ -50,7 +50,7 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("footprint_*", "3.1", "FootprintActor", "test_footprint_parity.py", "ready"),
     CoverageEntry("level_rejection_*", "3.1", "LevelRejectionActor", "test_level_rejection_parity.py", "ready"),
     CoverageEntry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*", "3.1", "OISignalsActor", "test_oi_signals_parity.py", "ready"),
-    CoverageEntry("liq_*", "3.1", "unsupported", "none", "unsupported", "Sin LiquidationActor Nautilus. Requiere forceOrder stream."),
+    CoverageEntry("liq_*", "3.1", "LiquidationActor", "test_liquidation_parity.py", "ready", "Ported PR1. 145-key parity. Absent-data: None when forceOrder stream unavailable."),
 
     # ── Módulo 3.2 — Depth ──
     CoverageEntry("dom_*", "3.2", "unsupported", "none", "unsupported", "Requiere modo full con depth snapshots"),

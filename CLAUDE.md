@@ -105,7 +105,7 @@ INDICATOR REGISTRY (~750+ indicadores)
     ▼
 MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
     │
-    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, ~19 actores (3.0+3.1+3.3, sin 3.2)
+    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 22 actores (3.0+3.1+3.3, sin 3.2)
     │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
     │      ├─ Replay compat        → fills TradeSimulator (baseline/debug)
     │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
@@ -501,7 +501,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- **Nautilus (canónico) NO corre el Módulo 3.2 Depth** — solo 3.0 General + 3.1 OrderFlow + 3.3 Technical (~19 actores). Las estrategias que dependan de profundidad no tienen esos datos en backtest/live Nautilus (portar 3.2 es deuda de largo plazo).
+- **Nautilus (canónico) NO corre el Módulo 3.2 Depth** — corre 3.0 General + 3.1 OrderFlow + 3.3 Technical (22 actores). Las estrategias que dependan de profundidad no tienen esos datos en backtest/live Nautilus (portar 3.2 es deuda de largo plazo).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
 - (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.

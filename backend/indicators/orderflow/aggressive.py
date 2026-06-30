@@ -120,6 +120,7 @@ class AggressiveOrderTracker:
 
         # Último snapshot guardado por ventana (para evitar duplicados)
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SNAPSHOT_HISTORY}
+        self._last_event_ts_s: float = 0.0
 
     @staticmethod
     def _trim_old(bucket: deque, max_keep: int = 5000) -> None:
@@ -188,6 +189,7 @@ class AggressiveOrderTracker:
             "category": category,
             "value_usd": qty * trade["price"],
         }
+        self._last_event_ts_s = order["timestamp"] / 1000.0
 
         self._orders.append(order)
         self._recent.append(order)
@@ -251,7 +253,7 @@ class AggressiveOrderTracker:
         if window not in SNAPSHOT_HISTORY:
             return
 
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else self._last_event_ts_s
         # Evitar duplicados si se llama dos veces en el mismo período
         if now_ts - self._last_snap_ts[window] < 10:
             return
@@ -316,7 +318,7 @@ class AggressiveOrderTracker:
 
     def detect_burst(self, now_ts_s: float | None = None) -> dict:
         """Detecta ≥5 whales en la misma dirección en <60s."""
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else self._last_event_ts_s
         cutoff = now_ts - BURST_WINDOW
         while self._burst_window and self._burst_window[0]["ts"] < cutoff:
             self._burst_window.popleft()
@@ -343,7 +345,7 @@ class AggressiveOrderTracker:
         get_all_indicators, este método se invoca hasta 9 veces con los mismos
         params; el cache reduce a 3 (uno por window).
         """
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else self._last_event_ts_s
         cache_key = (seconds, int(now_ts))
         cached = self._rolling_cache.get(cache_key)
         if cached is not None:
@@ -398,7 +400,7 @@ class AggressiveOrderTracker:
           - regime: clasificación de la actividad (EXTREME/HIGH/ABOVE_AVG/NORMAL/LOW)
           - dominant: dirección dominante si hay sesgo claro (BUY/SELL/NEUTRAL)
         """
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else self._last_event_ts_s
         result = {}
 
         window_seconds = {"5m": 300, "15m": 900, "1h": 3600}

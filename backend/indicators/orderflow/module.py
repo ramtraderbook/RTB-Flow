@@ -581,8 +581,13 @@ class OrderFlowModule(BaseIndicatorModule):
                 self._last_trade_ts_s,
                 passive_abs,
             )
-            for k, v in self.level_rejection.get_indicators().items():
-                self._set(k, v)
+            self._publish_level_rejection_indicators(self.level_rejection.get_indicators())
+
+    def _publish_level_rejection_indicators(self, indicators: dict[str, object]) -> None:
+        for k, v in indicators.items():
+            self._set(k, v)
+            for tf in TIMEFRAMES:
+                self._set(f"{k}_{tf}", v, timeframe=tf)
 
     def _update_level_rejection_levels(self, timeframe: str) -> None:
         """Construye y actualiza los niveles de referencia del LevelRejectionCalculator.
@@ -742,6 +747,13 @@ class OrderFlowModule(BaseIndicatorModule):
         self._set("level_rejection_type", None)
         self._set("level_rejection_watching", False)
         self._set("level_rejection_watch_type", None)
+        for tf in TIMEFRAMES:
+            self._set(f"level_rejection_long_{tf}", False, timeframe=tf)
+            self._set(f"level_rejection_short_{tf}", False, timeframe=tf)
+            self._set(f"level_rejection_level_{tf}", None, timeframe=tf)
+            self._set(f"level_rejection_type_{tf}", None, timeframe=tf)
+            self._set(f"level_rejection_watching_{tf}", False, timeframe=tf)
+            self._set(f"level_rejection_watch_type_{tf}", None, timeframe=tf)
 
         for tf in TIMEFRAMES:
             self._set(f"footprint_vpoc_live_{tf}", 0.0, timeframe=tf)

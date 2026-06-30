@@ -496,7 +496,7 @@ In `nautilus_trade_fill` mode, order/fill/position events MUST be internally con
 
 ### Requirement: Planner Parity at Scale Gate
 
-The fidelity gate suite SHALL include a nightly `actor-planner-parity` gate proving the dependency-aware actor plan produces byte-exact-equivalent results to the full 19-actor plan across a matrix of strategies × days at both aggregate-metrics and per-trade levels. This gate is `@pytest.mark.slow` and MUST NOT appear in the PR/fast gate suite.
+The fidelity gate suite SHALL include a nightly `actor-planner-parity` gate proving the dependency-aware actor plan produces byte-exact-equivalent results to the full 22-actor plan across a matrix of strategies × days at both aggregate-metrics and per-trade levels. This gate is `@pytest.mark.slow` and MUST NOT appear in the PR/fast gate suite.
 
 Any change touching `actor_planner.py` or actor-construction logic in `engine_runner.py` SHALL require this gate to return all-PASS on all covered matrix cells before any planner mode promotion is considered.
 
@@ -523,7 +523,7 @@ Any change touching `actor_planner.py` or actor-construction logic in `engine_ru
 `_resolve_actor_plan_metadata()` SHALL report the ACTUAL execution plan used in a run, not a
 constant. The `actor_plan` block in `metrics.json` SHALL record both:
 
-1. `runtime_plan`: either `"dependency"` (dep-plan ran) or `"full_canonical"` (full 19-actor plan ran).
+1. `runtime_plan`: either `"dependency"` (dep-plan ran) or `"full_canonical"` (full 22-actor plan ran).
 2. `validation_status`: the `plan.validation_status` value that governed the guard decision (e.g., `"VALIDATED"`, `"WARNING"`, or `"COMPAT_OVERRIDE"`).
 
 Reporting `runtime_plan: "full_canonical"` when the dep-plan executed is prohibited.
@@ -597,7 +597,7 @@ WARNING strategies or COMPAT mode:
 - `docs/FIDELITY_GATES_STATUS.md`
 - `docs/NAUTILUS_COMPLETION_PLAN.md` (if it contains a "default plan" claim)
 
-No document may claim "full 19-actor plan is the canonical default" after this change lands.
+No document may claim "full 22-actor plan is the canonical default" after this change lands.
 Documentation changes are non-executing; they are independently revertible from code changes.
 
 #### Scenario: Roadmap correctly states dep-plan default for VALIDATED
@@ -620,15 +620,15 @@ The following are explicitly NOT requirements of this change and SHALL NOT be te
 asserted as part of it:
 
 1. Multi-day or multi-strategy parity beyond the proven 4 × 1 matrix.
-2. Porting of `liq_*`, depth-L2, or other WARNING-class actors to the dep-plan.
+2. Porting of depth-L2 or other WARNING-class actors to the dep-plan.
 3. Compute performance optimization (speed improvement is a side effect, not a goal).
 4. Any change to executed numeric values for VALIDATED strategies.
 5. Modification of `result_class` semantics (VALIDATED / SCREENING / EXPERIMENTAL / BLOCKED)
    — those remain governed by `openspec/specs/fidelity/spec.md` Requirement:
    "result_class Classification Based on All Four Gates".
 
-#### Scenario: liq_* strategy runs full plan — no attempt to port actors
+#### Scenario: depth strategy runs full plan — no attempt to port depth actors
 
-- GIVEN a strategy whose `plan.validation_status` is `"WARNING"` because it references `liq_*` indicators
+- GIVEN a strategy whose `plan.validation_status` is `"WARNING"` because it references depth-L2 indicators
 - WHEN this change is applied and the strategy is backtested
-- THEN the strategy runs with the full 19-actor plan; no `liq_*` actor is added to or ported into the dep-plan; no error is raised for the WARNING fallback
+- THEN the strategy runs with the full 22-actor plan; no depth-L2 actor is added to or ported into the dep-plan; no error is raised for the WARNING fallback
