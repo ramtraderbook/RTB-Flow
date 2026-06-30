@@ -220,6 +220,7 @@ class YAMLSignalStrategy(Strategy):
         )
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
+        self._bracket_tp2_id = None
         # Per-position baseline for cumulative realized_pnl delta tracking (FIX 2).
         # NautilusTrader Position.realized_pnl is CUMULATIVE for the position
         # lifecycle; we apply the delta each time instead of the raw value so
@@ -895,19 +896,16 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         try:
-            if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-                # Option A (Phase 3): entry + SL/TP as a native OCO bracket so the
-                # SimulatedExchange owns the price triggers AND cancels the sibling
-                # atomically on fill (no strategy-side cancel race).
-                self._submit_native_entry_bracket(side, qty)
-            else:
-                order = self.order_factory.market(
-                    instrument_id=self._instrument_id,
-                    order_side=side,
-                    quantity=qty,
-                )
-                self._record_submitted_client_order_id(order)
-                self.submit_order(order)
+            # Option A (Phase 3.3): plain MARKET entry; the protective SL/TP1/TP2 are
+            # submitted POST-fill in on_order_filled (reduce_only needs the position
+            # to exist, and partial TP1 needs the actual filled qty).
+            order = self.order_factory.market(
+                instrument_id=self._instrument_id,
+                order_side=side,
+                quantity=qty,
+            )
+            self._record_submitted_client_order_id(order)
+            self.submit_order(order)
         except Exception as exc:
             logger.warning(
                 "[native][%s] Entry submit failed (%s: %s); rolling back tentative state",
@@ -924,83 +922,112 @@ class YAMLSignalStrategy(Strategy):
         self._current_position = None
         self._pending_native_entry = None
         # Review finding 4: keep the invariant "bracket ids only refer to live
-        # orders" — a failed bracket submit leaves ids pointing at unsubmitted orders.
+        # orders" — a failed submit leaves ids pointing at unsubmitted orders.
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
+        self._bracket_tp2_id = None
 
-    def _submit_native_entry_bracket(self, side, qty) -> None:
-        """Option A (Phase 3): submit the entry as a native OCO bracket — entry
-        MARKET + SL `STOP_MARKET` (TriggerType.LAST_PRICE) + TP1 `LIMIT`, linked by
-        `ContingencyType.OCO`. The SimulatedExchange activates SL/TP after the entry
-        fills (OTO) and cancels the sibling ATOMICALLY when one fills (OCO) — no
-        strategy-side cancel race (the Phase 2.1 manual cancel raced and orphaned).
+    def _submit_protective_orders(self, entry_fill: dict) -> None:
+        """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
+        orders so the SimulatedExchange fills them intrabar in true tick order:
+          - SL  = STOP_MARKET (TriggerType.LAST_PRICE), full qty
+          - TP1 = LIMIT, `tp1_close_pct` of qty
+          - TP2 = LIMIT, remainder qty (only when TP1 is partial AND tp2_price set)
 
-        SL/TP levels come from the open position set at signal time. If either level
-        is missing (or no instrument), fall back to a plain MARKET entry — the
-        position then relies on condition exits (max_hold/context). Tracks the SL/TP1
-        client_order_ids so `on_order_filled` tags the exit reason.
+        Individual orders, NOT order_factory.bracket(): bracket forces TP qty == entry
+        qty and supports only one TP, so it cannot express a partial TP1 + TP2.
+        `reduce_only` AUTO-CAPS each order to the open position, so a TP1 partial fill
+        leaves the SL/TP2 capping to the remainder with no qty-modify. The leftover
+        orders are cancelled on full close (`on_position_closed` → `_cancel_bracket_orders`),
+        which is safe — entries are 5m-bar-gated, so the async cancel always processes
+        long before the next entry.
 
-        FIRST SLICE: full-qty SL + full-qty TP1 (no TP1-partial/TP2 — Phase 3.3).
+        Tracks SL/TP1/TP2 client_order_ids so `on_order_filled` tags the exit reason
+        (and TP1's partial fill drives `_record_native_partial_close`).
         """
-        from nautilus_trader.model.enums import OrderType, TriggerType, ContingencyType
+        from nautilus_trader.model.enums import OrderSide, TriggerType
 
         pos = self._current_position
         inst = (
             self.cache.instrument(self._instrument_id)
             if self._instrument_id is not None else None
         )
-        sl_level = getattr(pos, "current_sl", None) if pos is not None else None
-        tp_level = getattr(pos, "tp1_price", None) if pos is not None else None
-
-        if inst is None or not sl_level or not tp_level:
-            # A native bracket needs BOTH SL and TP. Without them, submit a plain
-            # market entry (condition exits still apply via on_bar).
-            order = self.order_factory.market(
-                instrument_id=self._instrument_id, order_side=side, quantity=qty,
-            )
-            self._record_submitted_client_order_id(order)
-            self.submit_order(order)
+        if pos is None or inst is None:
+            logger.warning("[native][bracket] no position/instrument — left unprotected")
             return
 
-        bracket = self.order_factory.bracket(
-            instrument_id=self._instrument_id,
-            order_side=side,
-            quantity=qty,
-            entry_order_type=OrderType.MARKET,
-            sl_order_type=OrderType.STOP_MARKET,
-            sl_trigger_price=inst.make_price(float(sl_level)),
-            sl_trigger_type=TriggerType.LAST_PRICE,
-            tp_order_type=OrderType.LIMIT,
-            tp_price=inst.make_price(float(tp_level)),
-            tp_post_only=False,
-            contingency_type=ContingencyType.OCO,
-        )
+        full_qty = self._native_float(entry_fill.get("quantity"))
+        exit_cfg = getattr(pos, "exit_config", None)
+        tp1_close_pct = float(getattr(exit_cfg, "tp1_close_pct", 100.0) or 100.0)
+        sl_level = getattr(pos, "current_sl", None)
+        tp1_level = getattr(pos, "tp1_price", None)
+        tp2_level = getattr(pos, "tp2_price", None)
+        exit_side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
+
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
-        for order in bracket.orders:
-            self._record_submitted_client_order_id(order)
-            if order.order_type == OrderType.STOP_MARKET:
-                self._bracket_sl_id = order.client_order_id
-            elif order.order_type == OrderType.LIMIT:
-                self._bracket_tp1_id = order.client_order_id
-        # Review finding 5: if Nautilus ever changes the bracket leg order types,
-        # the ids stay None and every SL/TP fill mis-tags as nautilus_position_closed.
-        # Surface it loudly instead of silently corrupting exit-reason attribution.
-        if self._bracket_sl_id is None or self._bracket_tp1_id is None:
-            logger.critical(
-                "[native][bracket] could not identify SL/TP legs in bracket order list "
-                "(sl=%r tp=%r) — exit reasons will be mis-tagged.",
-                self._bracket_sl_id, self._bracket_tp1_id,
+        self._bracket_tp2_id = None
+
+        # SL — full qty; reduce_only auto-caps to the remaining position after TP1.
+        if sl_level:
+            sl_qty = self._safe_native_quantity(full_qty)
+            if sl_qty is not None:
+                sl = self.order_factory.stop_market(
+                    instrument_id=self._instrument_id, order_side=exit_side,
+                    quantity=sl_qty, trigger_price=inst.make_price(float(sl_level)),
+                    trigger_type=TriggerType.LAST_PRICE, reduce_only=True,
+                )
+                self._bracket_sl_id = sl.client_order_id
+                self._record_submitted_client_order_id(sl)
+                self.submit_order(sl)
+
+        # TP1 — partial (tp1_close_pct) when < 100, else full. TP2 (remainder) only
+        # when TP1 is partial AND a tp2_price exists.
+        if tp1_level:
+            # TP1 closes tp1_close_pct of the position whenever < 100. If a TP2 level
+            # exists it takes the remainder; otherwise the remainder rides on SL/max_hold.
+            partial = tp1_close_pct < 100.0
+            tp1_qty_val = full_qty * (tp1_close_pct / 100.0) if partial else full_qty
+            tp1_qty = self._safe_native_quantity(tp1_qty_val)
+            if tp1_qty is not None:
+                tp1 = self.order_factory.limit(
+                    instrument_id=self._instrument_id, order_side=exit_side,
+                    quantity=tp1_qty, price=inst.make_price(float(tp1_level)),
+                    reduce_only=True,
+                )
+                self._bracket_tp1_id = tp1.client_order_id
+                self._record_submitted_client_order_id(tp1)
+                self.submit_order(tp1)
+            if partial and tp2_level is not None:
+                tp2_qty = self._safe_native_quantity(max(full_qty - tp1_qty_val, 0.0))
+                if tp2_qty is not None:
+                    tp2 = self.order_factory.limit(
+                        instrument_id=self._instrument_id, order_side=exit_side,
+                        quantity=tp2_qty, price=inst.make_price(float(tp2_level)),
+                        reduce_only=True,
+                    )
+                    self._bracket_tp2_id = tp2.client_order_id
+                    self._record_submitted_client_order_id(tp2)
+                    self.submit_order(tp2)
+
+        if self._bracket_sl_id is None and self._bracket_tp1_id is None:
+            logger.warning(
+                "[native][bracket] position has neither SL nor TP — relies on "
+                "condition exits (max_hold/context) only."
             )
-        self.submit_order_list(bracket)
 
     def _cancel_bracket_orders(self) -> None:
-        """Cancel any still-working native bracket SL/TP. Used before a CONDITION
-        exit's market close in bracket mode (max_hold/context): a strategy-driven
-        market close is NOT a bracket fill, so OCO won't auto-cancel — we must cancel
-        both legs explicitly or they orphan and hit the next position. Idempotent;
+        """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
+        full position close (`on_position_closed`) and before a condition exit's
+        market close — the protective orders are reduce_only (cannot open a reverse)
+        but must be cancelled so they don't reduce the NEXT position. Safe (entries
+        are 5m-bar-gated, so the async cancel always lands first). Idempotent;
         failures logged, never raised."""
-        for cid in (getattr(self, "_bracket_sl_id", None), getattr(self, "_bracket_tp1_id", None)):
+        for cid in (
+            getattr(self, "_bracket_sl_id", None),
+            getattr(self, "_bracket_tp1_id", None),
+            getattr(self, "_bracket_tp2_id", None),
+        ):
             if cid is None:
                 continue
             try:
@@ -1014,6 +1041,7 @@ class YAMLSignalStrategy(Strategy):
                     logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
+        self._bracket_tp2_id = None
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
@@ -1204,9 +1232,11 @@ class YAMLSignalStrategy(Strategy):
             }
             self._native_ledger.record_trade(self._native_open_trade)
             self._pending_native_entry = None
-            # Option A (Phase 3): SL/TP are already working as a native OCO bracket
-            # submitted WITH the entry (see _submit_native_entry_bracket) — nothing
-            # to attach here; the venue activated them on this entry fill (OTO).
+            # Option A (Phase 3.3): protect the just-opened position with native
+            # reduce-only SL + TP1(partial) + TP2(remainder) orders (filled intrabar
+            # in tick order by the SimulatedExchange).
+            if getattr(self, "_native_bracket_exits", False) and self._sim is None:
+                self._submit_protective_orders(fill)
         elif self._is_native_entry_partial_fill(fill):
             self._aggregate_native_entry_fill(fill)
         elif self._native_open_trade is not None:
@@ -1220,6 +1250,8 @@ class YAMLSignalStrategy(Strategy):
                     _bracket_reason = "stop_loss"
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
                     _bracket_reason = "take_profit_1"
+                elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
+                    _bracket_reason = "take_profit_2"
                 if _bracket_reason is not None:
                     self._pending_native_exit_reason = _bracket_reason
                     # Review finding 2: set the pending sentinel so the
@@ -1397,11 +1429,15 @@ class YAMLSignalStrategy(Strategy):
             self._native_open_trade = None
 
         self._current_position = None
-        # Option A: clear bracket tracking so the next position starts fresh. Any
-        # still-working sibling (e.g. TP after SL filled) is a Phase 3 OCO concern;
-        # reduce_only prevents it from opening a new position once flat.
+        # Option A (Phase 3.3): on full close, CANCEL any still-working protective
+        # orders (e.g. TP1/TP2 after SL filled, or SL after TP2) so they don't reduce
+        # the NEXT position. reduce_only blocks a reverse, and entries are 5m-bar-gated
+        # so this async cancel always lands before the next entry. Also resets the ids.
+        if getattr(self, "_native_bracket_exits", False):
+            self._cancel_bracket_orders()
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
+        self._bracket_tp2_id = None
 
         # The re-entry gate flag is about flat-confirmation, independent of
         # whether a ledger row exists to close. ALWAYS clear it here so the
