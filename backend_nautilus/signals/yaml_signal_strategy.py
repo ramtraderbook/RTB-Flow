@@ -634,7 +634,7 @@ class YAMLSignalStrategy(Strategy):
                     # extreme and modify the native SL order, BEFORE the condition
                     # check (a condition close just cancels the SL anyway).
                     if self._current_position is not None:
-                        self._recompute_bracket_trailing(seg_high, seg_low, ts_last)
+                        self._recompute_bracket_trailing(seg_high, seg_low, seg_close, ts_last)
                     if self._current_position is not None:
                         self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
                 else:
@@ -1036,7 +1036,7 @@ class YAMLSignalStrategy(Strategy):
                     "condition exits (max_hold/context) only."
                 )
 
-    def _recompute_bracket_trailing(self, seg_high: float, seg_low: float, ts_last: float) -> None:
+    def _recompute_bracket_trailing(self, seg_high: float, seg_low: float, seg_close: float, ts_last: float) -> None:
         """Option A (Phase 4): recompute the trailing stop at bar close off the bar's
         FAVORABLE extreme (LONG high / SHORT low) and, if `current_sl` moved, MODIFY
         the native SL STOP order's trigger so the exchange owns the new (tighter)
@@ -1045,18 +1045,44 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None:
             return
+        # Review S1: don't recompute/mutate trailing while a condition exit is in-flight
+        # (position is closing; mirrors the _check_exit_at_price guard below).
+        if self._pending_native_exit is not None:
+            return
         exit_cfg = getattr(pos, "exit_config", None)
         if not getattr(exit_cfg, "trailing_enabled", False):
             return
         extreme = seg_high if pos.direction == "LONG" else seg_low
         old_sl = pos.current_sl
         self._exit_manager.update_trailing_level(pos, float(extreme), float(ts_last))
-        if pos.current_sl != old_sl:
+        if pos.current_sl == old_sl:
+            return
+        # Review W1: the trailing level is computed off the bar's EXTREME, so it can
+        # land between seg_close and the extreme — meaning the price already came back
+        # THROUGH the new SL within this bar. The non-bracket poll catches that at its
+        # seg_close pass and exits THIS bar at the SL level. To keep parity (and avoid
+        # a next-bar immediate fill at a worse market price), if seg_close already
+        # breaches the new SL, exit NOW as a trailing stop instead of modifying.
+        breached = (
+            (pos.direction == "LONG" and seg_close <= pos.current_sl)
+            or (pos.direction == "SHORT" and seg_close >= pos.current_sl)
+        )
+        if breached:
+            self._submit_native_exit(
+                ExitSignal(reason="trailing_stop", exit_price=pos.current_sl, close_pct=100.0),
+                pos.current_sl, ts_last,
+            )
+        else:
             self._modify_bracket_sl(pos.current_sl)
 
     def _modify_bracket_sl(self, new_sl) -> None:
         """Modify the working native SL STOP order's trigger to the new trailing level.
-        No-op if the SL order is missing/closed; failures logged, never raised."""
+        No-op if the SL order is missing/closed; failures logged, never raised.
+
+        Review S2: the `order.is_closed` guard assumes the cache reflects FILLED state
+        synchronously. In BacktestEngine it does (the SimulatedExchange mutates the
+        Order before enqueuing the event). In LIVE the order state travels a network
+        round-trip, so a modify racing an in-transit fill may raise — caught/logged."""
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
             return
