@@ -47,14 +47,36 @@
       protected (never silent).
 
 ## Phase 3 — Fills, OCO, partial
+
+> FINDINGS from a Phase 2.1 + manual-OCO smoke (diag strategy, 2026-03-10), then
+> REVERTED — they reshape the plan:
+> - **A manual cancel in `on_order_filled` RACES**: the cancel is async (queued),
+>   so the leftover sibling can fill on the next tick BEFORE the cancel lands,
+>   closing the next position untagged (smoke: `nautilus_position_closed` jumped
+>   1 → 7). **Do NOT do strategy-side cancel.** Use Nautilus **native OCO
+>   contingency**: submit SL + TP as an `OrderList` with `ContingencyType.OCO` (or
+>   `order_factory.bracket` with the OCO group) so the SimulatedExchange cancels
+>   the sibling ATOMICALLY on fill. This is decision D4 done right.
+> - **`max_hold_time` (and any condition exit) must STAY ACTIVE in bracket mode.**
+>   Phase 2.1 skipped the whole bar-close poll, which also disabled `max_hold`
+>   (the diag strategy uses `max_hold_seconds=1800`). Bracket mode must still run
+>   the condition-only exits (max_hold / context_invalidation) on bar close — only
+>   the SL/TP **price-poll** is owned by the exchange. Split `_check_exit_at_price`
+>   so price-level checks are skipped but condition checks run (see Phase 4.2).
+
 - [ ] 3.1 `on_order_filled` (exit leg): identify which protective order filled;
       update trade ledger (entry/exit price, fee, `exit_reason` from order tag).
-- [ ] 3.2 OCO cleanup (R5.1): on SL fill cancel TP1/TP2; on TP2 fill cancel SL.
+- [ ] 3.2 OCO via **native contingency** (R5.1/D4): submit SL+TP as an OCO
+      `OrderList` so the venue cancels the sibling atomically — NOT a strategy-side
+      cancel (races, proven above).
 - [ ] 3.3 Partial TP1 (R2/D4): on TP1 fill, reduce SL order qty to surviving qty,
       keep TP2; record CLOSED partial leg + OPEN remainder (`is_partial`) — reuse
-      `_record_native_partial_close` semantics.
+      `_record_native_partial_close` semantics. (Diag strategy uses
+      `tp1_close_pct=100`, so a TP1-partial test needs a different fixture.)
+- [ ] 3.5 Keep condition exits (`max_hold_time`, `context_invalidation`) firing on
+      bar close in bracket mode — split price-poll vs condition checks.
 - [ ] 3.4 T2 + T4 tests (partial→remainder; OCO cancel both directions; no orphan
-      working orders).
+      working orders); plus a condition-exit-still-fires test in bracket mode.
 
 ## Phase 4 — Trailing & condition exits
 - [ ] 4.1 On 5m bar close, recompute trailing (existing `_update_trailing` logic);
