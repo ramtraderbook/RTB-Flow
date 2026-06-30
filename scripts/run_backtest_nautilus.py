@@ -927,7 +927,7 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     # is statistically meaningless at low trade counts (1 flip in 7 trades = 14.3pp).
     # Allow up to k trades to flip, k scaling with sample size (5%, floor 1),
     # converted back to percentage points. Systematic divergence (>k flips) still
-    # fails; per-trade exit_reason parity is enforced separately (the structural gate).
+    # fails. Per-trade exit_reason parity is checked in test_native_parity (not here).
     wr_n = max(compat_trades, native_trades)
     # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
     # large N (≤2 marginal flips allowed regardless of sample size).

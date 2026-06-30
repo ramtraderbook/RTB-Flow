@@ -965,3 +965,53 @@ class TestFullExitCloseFailures:
         assert strategy._current_position is None
         assert strategy._pending_native_exit is None
         assert strategy._pending_native_exit_reason == "take_profit"
+
+
+class TestStalePositionClosedAfterSameBarReentry:
+    """FIX A1c: stale async on_position_closed must not touch the new position."""
+
+    def test_stale_close_does_not_corrupt_new_open_trade(self) -> None:
+        strategy = _build_strategy()
+        strategy._current_position = _open_position("LONG")
+        strategy._pending_native_exit_reason = "max_hold_time"
+        strategy._native_open_trade = {
+            "id": 1,
+            "position_id": "POS-A",
+            "entry_position_id": "POS-A",
+            "status": "OPEN",
+            "strategy_name": "test",
+        }
+        strategy._native_ledger.record_trade(strategy._native_open_trade)
+
+        strategy._process_exit_inline(
+            ExitSignal(reason="max_hold_time", exit_price=100.0, close_pct=100.0)
+        )
+        assert strategy._native_open_trade is None
+        assert strategy._native_ledger_trade_pending_close is not None
+        assert strategy._native_ledger_trade_pending_close["position_id"] == "POS-A"
+
+        strategy._native_trade_counter = 1
+        strategy._native_open_trade = {
+            "id": 2,
+            "position_id": "POS-B",
+            "entry_position_id": "POS-B",
+            "status": "OPEN",
+            "strategy_name": "test",
+        }
+        strategy._native_ledger.record_trade(strategy._native_open_trade)
+        strategy._open_native_position_id = strategy._TENTATIVE_POSITION_ID
+        strategy._current_position = _open_position("LONG")
+        strategy._pending_native_exit = {"reason": "bracket_fill", "close_pct": 100.0}
+        pending_ref = strategy._native_ledger_trade_pending_close
+
+        strategy.on_position_closed(
+            {"position_id": "POS-A", "realized_pnl": 12.5, "ts_event": 9_000_000_000}
+        )
+
+        assert strategy._native_open_trade["status"] == "OPEN"
+        assert strategy._native_open_trade["position_id"] == "POS-B"
+        assert strategy._pending_native_exit is not None
+        assert strategy._native_ledger_trade_pending_close is None
+        assert pending_ref["status"] == "CLOSED"
+        assert pending_ref["realized_pnl"] == 12.5
+        assert pending_ref["exit_reason"] == "max_hold_time"

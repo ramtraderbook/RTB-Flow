@@ -182,8 +182,8 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     # PnL divergence. A flat 0.5pp tolerance is meaningless at low trade counts
     # (1 flip in 7 trades = 14.3pp). Allow up to k trades to flip, k scaling with
     # sample size (5%, floor 1), converted to percentage points. Systematic
-    # divergence (>k flips) still fails; per-trade exit_reason parity is the
-    # structural gate enforced separately.
+    # divergence (>k flips) still fails. Per-trade exit_reason parity is checked
+    # in test_compat_vs_native_parity_full_day (not in this helper).
     wr_n = max(compat_trades, native_trades)
     # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
     # large N (≤2 marginal flips allowed regardless of sample size).

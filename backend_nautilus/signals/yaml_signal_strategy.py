@@ -194,6 +194,9 @@ class YAMLSignalStrategy(Strategy):
         self.native_position_events: List[dict] = self._native_ledger.position_events
         self.native_trade_history: List[dict] = self._native_ledger.native_trade_history
         self._native_open_trade: Optional[dict] = None
+        # Row stashed after backtest inline full-close so same-bar re-entry can
+        # open a fresh ledger slot before async on_position_closed lands.
+        self._native_ledger_trade_pending_close: Optional[dict] = None
         self._native_trade_counter: int = 0
         native_bt_config = config.backtest_config or BacktestConfig(strategy_file="")
         self._native_current_equity: float = float(native_bt_config.initial_capital)
@@ -507,7 +510,8 @@ class YAMLSignalStrategy(Strategy):
                     "exit_price": trade.get("exit_price"),
                     "exit_intended_price": trade.get("exit_intended_price"),
                     "exit_fill_delta": self._native_price_delta(
-                        trade.get("exit_price"), trade.get("exit_intended_price")
+                        trade.get("exit_fill_price") or trade.get("exit_price"),
+                        trade.get("exit_intended_price"),
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
                     # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
@@ -836,6 +840,16 @@ class YAMLSignalStrategy(Strategy):
             # does not wedge same-bar re-entry in backtest.
             # Keep _pending_native_exit_reason for on_position_closed.
             self._pending_native_exit = None
+            # Backtest sync close: release the open-trade slot for same-bar
+            # re-entry; finalize the stashed row when async on_position_closed
+            # arrives (position-identity gated).
+            if (
+                not self._config.live_mode
+                and self._sim is None
+                and self._native_open_trade is not None
+            ):
+                self._native_ledger_trade_pending_close = self._native_open_trade
+                self._native_open_trade = None
         else:
             pos.remaining_pct = max(0.0, pos.remaining_pct - exit_signal.close_pct)
             if exit_signal.reason == "take_profit_1":
@@ -1392,6 +1406,11 @@ class YAMLSignalStrategy(Strategy):
                             "intended_price": _bracket_intended,
                             "exit_price": _bracket_intended,
                         }
+                        # Full-close legs (SL/TP2): cancel siblings immediately so
+                        # leftover reduce_only orders cannot race async
+                        # on_position_closed (non-OCO path; reduce_only is backup).
+                        if _bracket_close_pct >= 100.0:
+                            self._cancel_bracket_orders()
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
@@ -1440,8 +1459,11 @@ class YAMLSignalStrategy(Strategy):
         self._native_ledger.record_position_event(position)
         if self._native_open_trade is None:
             return
+        event_pid = position.get("position_id")
+        if not self._position_event_matches_trade(event_pid, self._native_open_trade):
+            return
         self._native_open_trade["position_id"] = (
-            position.get("position_id") or self._native_open_trade.get("position_id")
+            event_pid or self._native_open_trade.get("position_id")
         )
         if (
             self._native_open_trade.get("exit_fill_quantity") is not None
@@ -1548,19 +1570,30 @@ class YAMLSignalStrategy(Strategy):
         position = self._native_event_dict(event, "position_closed")
         self._native_ledger.record_position_event(position)
 
-        if self._native_open_trade is not None:
+        closing_pid = position.get("position_id")
+        trade_to_close: Optional[dict] = None
+        if self._native_open_trade is not None and self._position_event_matches_trade(
+            closing_pid, self._native_open_trade
+        ):
+            trade_to_close = self._native_open_trade
+        elif self._native_ledger_trade_pending_close is not None and self._position_event_matches_trade(
+            closing_pid, self._native_ledger_trade_pending_close
+        ):
+            trade_to_close = self._native_ledger_trade_pending_close
+
+        if trade_to_close is not None:
             exit_time = self._native_exit_time(position)
             # FIX B1: subtract cumulative-PnL baseline so the remainder leg stores
             # only ITS share (TP1 PnL was already recorded in the partial-close row
             # and must not be counted again in per-trade metrics).
             # For a non-partial trade _partial_pnl_baseline is absent → 0.0 → no change.
             _cum_pnl = self._native_float(position.get("realized_pnl"))
-            _baseline = self._native_float(self._native_open_trade.get("_partial_pnl_baseline"))
-            self._native_open_trade.update(
+            _baseline = self._native_float(trade_to_close.get("_partial_pnl_baseline"))
+            trade_to_close.update(
                 {
                     "exit_time": exit_time,
                     "exit_price": position.get("price") or position.get("avg_px_close"),
-                    "position_id": position.get("position_id") or self._native_open_trade.get("position_id"),
+                    "position_id": closing_pid or trade_to_close.get("position_id"),
                     "realized_pnl": _cum_pnl - _baseline,
                     "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
                     "status": "CLOSED",
@@ -1568,7 +1601,10 @@ class YAMLSignalStrategy(Strategy):
                 }
             )
             self._record_native_equity_snapshot(position)
-            self._native_open_trade = None
+            if trade_to_close is self._native_open_trade:
+                self._native_open_trade = None
+            if trade_to_close is self._native_ledger_trade_pending_close:
+                self._native_ledger_trade_pending_close = None
 
         # FIX A1: position-identity guard — only wipe _current_position when the
         # closing position is still the one we are tracking (normal close) or when
@@ -1577,25 +1613,25 @@ class YAMLSignalStrategy(Strategy):
         # on_position_opened) while closing_pid is the OLD id → they differ →
         # preserve the new position. The sentinel also makes this collision-proof
         # against a malformed None closing_pid (JD hardening).
-        closing_pid = position.get("position_id")
-        if self._current_position is None or closing_pid == self._open_native_position_id:
+        if self._close_applies_to_tracked_position(closing_pid):
             self._current_position = None
         # Option A (Phase 3.3): on full close, CANCEL any still-working protective
         # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). Review W2: the PRIMARY
         # safety against a leftover reducing the NEXT position is `reduce_only` — a
         # reduce_only order cannot fill on a flat position; this cancel is a redundant
         # net that also resets the ids. (_cancel_bracket_orders clears all three ids.)
+        # FIX A1b: gate cancel on position identity — after same-bar re-entry the
+        # async close of the OLD position must not cancel the NEW position's brackets.
         if getattr(self, "_native_bracket_exits", False):
-            self._cancel_bracket_orders()
+            if self._close_applies_to_tracked_position(closing_pid):
+                self._cancel_bracket_orders()
 
-        # The re-entry gate flag is about flat-confirmation, independent of
-        # whether a ledger row exists to close. ALWAYS clear it here so the
-        # gate cannot wedge permanently in paths (e.g. resume -> exit) where
-        # _current_position is set without a corresponding _native_open_trade.
-        self._pending_native_exit_reason = None
-        self._pending_native_exit = None
-        # Resetear el contador de reintentos: posición confirmada como cerrada.
-        self._native_exit_rejection_count = 0
+        # Gate ledger-adjacent state: stale async closes for a prior position must
+        # not clear the new position's in-flight exit or rejection counter.
+        if self._close_applies_to_tracked_position(closing_pid):
+            self._pending_native_exit_reason = None
+            self._pending_native_exit = None
+            self._native_exit_rejection_count = 0
 
     # ── Native exit order rejection / denial (ADR-A') ────────────────────────
 
@@ -1923,6 +1959,10 @@ class YAMLSignalStrategy(Strategy):
     @staticmethod
     def _event_value(event: Any, *names: str) -> Any:
         """Read the first available event attribute and make it JSON-friendly."""
+        if isinstance(event, dict):
+            for name in names:
+                if name in event:
+                    return event[name]
         for name in names:
             if hasattr(event, name):
                 value = getattr(event, name)
@@ -1964,6 +2004,31 @@ class YAMLSignalStrategy(Strategy):
             return Quantity.from_str(rounded_str)
         except Exception:
             return None
+
+    @staticmethod
+    def _position_event_matches_trade(event_pid: Any, trade: Optional[dict]) -> bool:
+        """True when a Nautilus position event belongs to the given ledger row."""
+        if trade is None:
+            return False
+        trade_pids = [
+            trade.get("position_id"),
+            trade.get("entry_position_id"),
+        ]
+        bound_pids = [pid for pid in trade_pids if pid is not None]
+        if not bound_pids:
+            return True
+        if event_pid is None:
+            return False
+        return any(str(pid) == str(event_pid) for pid in bound_pids)
+
+    def _close_applies_to_tracked_position(self, closing_pid: Any) -> bool:
+        """False for stale async closes after same-bar re-entry."""
+        tracked = self._open_native_position_id
+        if tracked is self._TENTATIVE_POSITION_ID:
+            return closing_pid is None
+        if tracked is not None and closing_pid is not None:
+            return str(closing_pid) == str(tracked)
+        return True
 
     def _native_open_trade_quantity(self) -> float:
         trade = self._native_open_trade or {}
