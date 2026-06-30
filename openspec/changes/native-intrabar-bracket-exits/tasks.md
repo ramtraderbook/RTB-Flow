@@ -123,10 +123,11 @@
       `same_bar_sl_tp` diagnostic still counts; re-entry gated (review F2).
 
 ## Phase 5 — Fees, determinism, isolation
-- [ ] 5.1 Fee accounting from actual maker/taker fill side (R8) via commission
-      events; update `execution_quality` slippage to read bracket fills. (Native
-      bracket TP fills CAN be maker; SL stops are taker — verify the commission
-      events already reflect this. Lower priority.)
+- [x] 5.1 Maker/taker fees — DONE (b2aa160). The replay instrument built maker==taker,
+      so resting TP LIMITs were charged taker. Added `--maker-fees-pct` (default 0.02);
+      Nautilus charges the actual liquidity side per fill (probe: entry MARKET taker
+      0.275, resting TP LIMIT maker 0.102). Smoke (diag bracket): TP1 exits now maker,
+      total_fees drops to 10.539. Non-bracket exits are market (taker) — unaffected.
 - [x] 5.2 Determinism — DONE (b0d4132). `test_determinism_bracket_mode_triple_run_bounded_1d`:
       three identical `--native-bracket-exits` runs produce bit-identical metrics,
       trades and equity (exercises native SL/TP/TP2, OCO/cancel, partial splits,
@@ -141,9 +142,9 @@
 ## Phase 6 — Measure, document, flip
 - [ ] 6.1 Real multi-day replay off vs on: PnL/win-rate delta + `same_bar_sl_tp`
       resolution; record in `verify-report`.
-- [ ] 6.2 Docs: `NAUTILUS_STATUS.md` (exit-fidelity debt → resolved under bracket
-      mode, opt-in), `NAUTILUS_BACKTESTER_USAGE.md` (`--native-bracket-exits` flag +
-      exit-model note), CLAUDE.md "Limitaciones".
+- [x] 6.2 Docs — DONE. NAUTILUS_BACKTESTER_USAGE (`--native-bracket-exits` +
+      `--maker-fees-pct` rows), CLAUDE.md (exit no-tick nuance → Option A opt-in
+      resolves it), NAUTILUS_STATUS (new component row, opt-in, flip deferred).
 - [DECIDED — KEEP OPT-IN] 6.3 Flip default — DEFERRED by owner decision
       (2026-06-30). The backtest-internal gates are MET (determinism + 2x review +
       complete exec path), BUT the bracket path makes a FIDELITY CLAIM that must be

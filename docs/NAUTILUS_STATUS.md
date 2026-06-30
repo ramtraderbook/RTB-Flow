@@ -62,6 +62,7 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | `YAMLSignalStrategy` dentro de Nautilus | ✅ DONE | Evalúa señales y emite órdenes Nautilus |
 | Ejecución `nautilus_trade_fill` (NATIVA) | ✅ DONE (default, canónico) | Fills/PnL del `SimulatedExchange` + event ledger; parity CI gate activo (B1 promovido 2026-06-11) |
 | Ejecución `compat_fixed_slippage` | ✅ DONE (bridge legacy) | `TradeSimulator`; determinístico, parity-tested; solo regresión/baseline |
+| Exits intrabar nativos (Opción A, `--native-bracket-exits`) | ✅ DONE (opt-in) | Cierra la deuda de "exits no-tick": SL/TP1/TP2 nativos reduce-only (OCO/cancel, partial, condition exits, trailing via `modify`) llenan **intrabar por orden de tick** en vez de la heurística `low→high→close` a cierre de vela 5m. Determinístico ×3; 2 reviews adversariales. **Default OFF** — flip diferido hasta validación paper/testnet. Cero impacto en Cribado. `openspec/changes/native-intrabar-bracket-exits/` |
 | Ejecución `nautilus_l2_fill` (L2/depth) | ⏳ PENDING | Phase 5, no implementado |
 | Fidelity gates (determinism, wall-clock, clasificación) | ✅ DONE | Ver §6 |
 | Actor dependency planner | ✅ PROMOTED (guarded) | Default para VALIDATED (`--planner-mode warn`); fallback al full 19-actor plan para WARNING/`compat`; paridad byte-exact probada |

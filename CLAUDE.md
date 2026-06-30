@@ -200,7 +200,7 @@ RTB-Flow-v1.0/
 
 **Ladder:** Cribado (filtrar candidatos) → Replay Nautilus (validar PnL de finalistas) → paper → real. Replay compat = solo debug/baseline.
 
-**Nuance "usa ticks":** el Replay Nautilus usa ticks SOLO para construir indicadores (los actores procesan cada aggTrade). Los **exits (SL/TP) se deciden al cierre de vela 5m** con low/high/close — **NO tick por tick.** (Pendiente: exits no-tick es deuda de fidelidad a auditar.)
+**Nuance "usa ticks":** el Replay Nautilus usa ticks SOLO para construir indicadores (los actores procesan cada aggTrade). Por **default** los **exits (SL/TP) se deciden al cierre de vela 5m** con low/high/close — **NO tick por tick** (heurística `low→high→close`). **Opción A (opt-in, `--native-bracket-exits`)** cierra esa deuda: submitea SL/TP1/TP2 como órdenes nativas reduce-only al `SimulatedExchange` que las llena **intrabar en el orden real de los ticks** (OCO/cancel, partial, condition exits y trailing nativo incluidos; determinístico). NO es default todavía — se valida contra fills reales (paper/testnet) antes de canonizar. Ver `openspec/changes/native-intrabar-bracket-exits/` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
 **DOS `simulator.py` (no confundir):** `backend/backtest/simulator.py` = simulador del **motor Legacy**. `backend_nautilus/backtest/simulator.py` = `TradeSimulator`, un **modelo de fills DENTRO de Nautilus** (portea lógica legacy, rol compat/baseline). **`TradeSimulator` NO es el motor Legacy.**
 
