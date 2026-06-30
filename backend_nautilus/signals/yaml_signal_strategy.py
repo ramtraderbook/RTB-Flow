@@ -935,6 +935,13 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_entry = None
             return False
 
+        # FIX R2: record the intended (quantized) entry quantity so that
+        # _submit_protective_orders can size SL/TP to the FULL intended position
+        # even when the entry fills in multiple partial slices.  reduce_only on
+        # each protective order auto-caps to the open position at fill time, so
+        # over-sizing is always safe.
+        self._pending_native_entry["intended_quantity"] = float(qty)
+
         try:
             # Option A (Phase 3.3): plain MARKET entry; the protective SL/TP1/TP2 are
             # submitted POST-fill in on_order_filled (reduce_only needs the position
@@ -967,7 +974,7 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
 
-    def _submit_protective_orders(self, entry_fill: dict) -> None:
+    def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
         orders so the SimulatedExchange fills them intrabar in true tick order:
           - SL  = STOP_MARKET (TriggerType.LAST_PRICE), full qty
@@ -984,6 +991,13 @@ class YAMLSignalStrategy(Strategy):
 
         Tracks SL/TP1/TP2 client_order_ids so `on_order_filled` tags the exit reason
         (and TP1's partial fill drives `_record_native_partial_close`).
+
+        FIX R2: `intended_qty`, when provided, is preferred over the first fill's
+        quantity for sizing SL/TP1/TP2.  This covers the case where a MARKET entry
+        fills across multiple partial slices — only the FIRST slice triggers this
+        call, so the fill quantity is smaller than the intended position size.
+        `reduce_only` on every protective order auto-caps to the open position, so
+        over-sizing to intended_qty is always safe.
         """
         from nautilus_trader.model.enums import OrderSide, TriggerType
 
@@ -996,7 +1010,10 @@ class YAMLSignalStrategy(Strategy):
             logger.warning("[native][bracket] no position/instrument — left unprotected")
             return
 
-        full_qty = self._native_float(entry_fill.get("quantity"))
+        # FIX R2: prefer intended_qty (covers partial entry fills); fall back to
+        # first fill quantity to preserve current behavior when not provided.
+        fill_qty = self._native_float(entry_fill.get("quantity"))
+        full_qty = intended_qty if (intended_qty is not None and intended_qty > 0) else fill_qty
         exit_cfg = getattr(pos, "exit_config", None)
         tp1_close_pct = float(getattr(exit_cfg, "tp1_close_pct", 100.0) or 100.0)
         sl_level = getattr(pos, "current_sl", None)
@@ -1348,12 +1365,16 @@ class YAMLSignalStrategy(Strategy):
                 "source": "nautilus_order_filled",
             }
             self._native_ledger.record_trade(self._native_open_trade)
+            # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
+            # _submit_protective_orders can size brackets to the full intended position
+            # rather than the (potentially partial) first fill slice.
+            _intended_qty = (self._pending_native_entry or {}).get("intended_quantity")
             self._pending_native_entry = None
             # Option A (Phase 3.3): protect the just-opened position with native
             # reduce-only SL + TP1(partial) + TP2(remainder) orders (filled intrabar
             # in tick order by the SimulatedExchange).
             if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-                self._submit_protective_orders(fill)
+                self._submit_protective_orders(fill, intended_qty=_intended_qty)
         elif self._is_native_entry_partial_fill(fill):
             self._aggregate_native_entry_fill(fill)
         elif self._native_open_trade is not None:
@@ -2022,10 +2043,17 @@ class YAMLSignalStrategy(Strategy):
         return any(str(pid) == str(event_pid) for pid in bound_pids)
 
     def _close_applies_to_tracked_position(self, closing_pid: Any) -> bool:
-        """False for stale async closes after same-bar re-entry."""
+        """False for stale async closes after same-bar re-entry.
+
+        FIX V3: during the TENTATIVE window (entry submitted, on_position_opened
+        not yet received), no PositionClosed event can legitimately target the
+        new position because it has no confirmed position_id yet.  A null
+        closing_pid is also rejected — a malformed event must never be allowed to
+        wipe a tentative-but-real entry.
+        """
         tracked = self._open_native_position_id
         if tracked is self._TENTATIVE_POSITION_ID:
-            return closing_pid is None
+            return False  # FIX V3: tentative position can never be the target of a close
         if tracked is not None and closing_pid is not None:
             return str(closing_pid) == str(tracked)
         return True

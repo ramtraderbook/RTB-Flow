@@ -209,10 +209,14 @@ def _bare_protect_strategy(direction, sl, tp1, tp2, tp1_close_pct):
     return strat, submitted
 
 
-def _run_protect(strat) -> None:
+def _run_protect(strat, intended_qty=None) -> None:
     """Invoke _submit_protective_orders with read-only Strategy/Actor properties
     (cache, order_factory, submit_order) patched. Captures submitted order quantities
-    in strat._submitted. make_price echoes the float; the test inspects QUANTITIES."""
+    in strat._submitted. make_price echoes the float; the test inspects QUANTITIES.
+
+    `intended_qty`: when provided, passed as the intended_qty keyword argument to
+    _submit_protective_orders (FIX R2: covers partial entry fill scenarios).
+    """
     from types import SimpleNamespace
     from unittest.mock import Mock, PropertyMock, patch
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
@@ -241,7 +245,7 @@ def _run_protect(strat) -> None:
         c.return_value = SimpleNamespace(instrument=lambda _id: inst)
         of.return_value = SimpleNamespace(stop_market=_stop_market, limit=_limit)
         so.return_value = Mock()
-        strat._submit_protective_orders({"quantity": strat._test_qty})
+        strat._submit_protective_orders({"quantity": strat._test_qty}, intended_qty=intended_qty)
 
 
 def test_protect_full_tp1_100_submits_sl_and_one_tp_no_tp2() -> None:
@@ -290,6 +294,43 @@ def test_protect_short_uses_buy_side_and_same_qty_math() -> None:
     assert submitted[0][1] == 0.020
     assert submitted[1][1] == 0.010
     assert submitted[2][1] == 0.010
+
+
+def test_protect_sizes_to_intended_quantity_on_partial_entry_fill() -> None:
+    """FIX R2: when the first entry fill slice is smaller than the intended quantity,
+    SL/TP orders are sized to the INTENDED quantity (not the fill slice).
+
+    Scenario: intended=0.010 BTC, first fill=0.004 BTC, tp1_close_pct=50.
+    Expected: SL=0.010, TP1=0.005, TP2=0.005.
+
+    Rationale: reduce_only on every protective order auto-caps to the actual open
+    position at fill time, so over-sizing to intended_qty is always safe.  Without
+    this fix only 0.004 BTC would be protected; the remaining 0.006 BTC filled by
+    subsequent partial slices would be entirely unprotected.
+    """
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.004   # first fill slice — smaller than intended
+    _run_protect(strat, intended_qty=0.010)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010, f"SL must be sized to intended_qty=0.010, got {sl_qty}"
+    assert tp1_qty == 0.005, f"TP1 must be 50% of intended_qty=0.010, got {tp1_qty}"
+    assert tp2_qty == 0.005, f"TP2 must be remainder of 0.010, got {tp2_qty}"
+
+
+def test_protect_falls_back_to_fill_qty_when_no_intended_qty() -> None:
+    """FIX R2 fallback: when intended_qty is not passed (None), behavior is unchanged
+    and the fill quantity is used as before."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.010   # fill qty == full position in this scenario
+    _run_protect(strat, intended_qty=None)  # explicit None == old behavior
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010
+    assert tp1_qty == 0.005
+    assert tp2_qty == 0.005
 
 
 def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:

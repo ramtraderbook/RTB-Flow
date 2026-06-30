@@ -895,11 +895,17 @@ def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool)
 def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     """Compare native and compat metrics for the trade_parity fidelity gate.
 
+    AGGREGATE gate — checks trade_count + win_rate (count-based) + fees ONLY.
+    Per-trade exit_reason parity is enforced ONLY in the full-day integration
+    test (test_compat_vs_native_parity_full_day), NOT in this function.
+
     Structural checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY -- same signals, same trade count)
       - win_rate: count-based -- up to k marginal trade flips (k scales with sample
         size, floor 1) since two different fill models legitimately flip borderline
         trades; see inline rationale. NOT a flat percentage-point tolerance.
+        Below 4 trades, exact match required (tiny-N guard: any whole-trade flip
+        is total divergence at that scale).
       - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     Informational checks (computed and included in report, do NOT affect status):
@@ -927,11 +933,17 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     # is statistically meaningless at low trade counts (1 flip in 7 trades = 14.3pp).
     # Allow up to k trades to flip, k scaling with sample size (5%, floor 1),
     # converted back to percentage points. Systematic divergence (>k flips) still
-    # fails. Per-trade exit_reason parity is checked in test_native_parity (not here).
+    # fails. Per-trade exit_reason parity is checked separately in the full-day
+    # integration test (test_compat_vs_native_parity_full_day), not in this function.
     wr_n = max(compat_trades, native_trades)
     # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
-    # large N (≤2 marginal flips allowed regardless of sample size).
-    allowed_flips = min(max(1, (5 * wr_n + 99) // 100), 2)
+    # large N (<=2 marginal flips allowed regardless of sample size).
+    # Tiny-N guard (FIX R1): below 4 trades, require exact win_rate match so a
+    # 1-trade sample cannot silently pass 0% vs 100% win_rate divergence.
+    if wr_n < 4:
+        allowed_flips = 0  # tiny sample: any whole-trade flip is total divergence
+    else:
+        allowed_flips = min(max(1, (5 * wr_n + 99) // 100), 2)
     win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
     win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,
