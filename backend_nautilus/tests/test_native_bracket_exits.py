@@ -333,6 +333,52 @@ def test_protect_falls_back_to_fill_qty_when_no_intended_qty() -> None:
     assert tp2_qty == 0.005
 
 
+def test_on_order_filled_passes_intended_qty_to_protective_orders() -> None:
+    """FIX R2 chain-level lock: on_order_filled must read intended_quantity from
+    _pending_native_entry BEFORE nulling it and pass it to _submit_protective_orders.
+    Guards against a refactor that reorders the read/null sequence (which would send
+    intended_qty=None and silently under-protect a partial entry fill)."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._native_bracket_exits = True
+    strat._sim = None
+    strat._native_open_trade = None
+    strat._native_trade_counter = 0
+    strat._native_submitted_client_ids = {"ENTRY-CID"}
+    strat.native_orphan_fills = []
+    strat._native_ledger = SimpleNamespace(
+        record_order_event=Mock(), record_commission=Mock(), record_trade=Mock(),
+    )
+    # Intended entry = 0.010, but the FIRST fill slice is only 0.004 (partial fill).
+    strat._pending_native_entry = {
+        "strategy_name": "s", "intended_price": 50_000.0, "intended_time": 0,
+        "convergence_score": 0, "market_mode": "", "intended_quantity": 0.010,
+    }
+    # Capture what _submit_protective_orders receives.
+    captured = {}
+    strat._submit_protective_orders = lambda fill, intended_qty=None: captured.update(
+        fill_qty=fill.get("quantity"), intended_qty=intended_qty
+    )
+
+    # Fake Nautilus OrderFilled event (BUY entry, partial 0.004 fill).
+    event = SimpleNamespace(
+        ts_event=1, client_order_id="ENTRY-CID", order_id="O-1", position_id="P-1",
+        order_side="BUY", last_px=50_000.0, price=50_000.0, quantity=0.004,
+        commission=0.1, realized_pnl=None, instrument_id="BTCUSDT-PERP.BINANCE",
+    )
+    YAMLSignalStrategy.on_order_filled(strat, event)
+
+    assert captured.get("fill_qty") == 0.004, f"fill slice was 0.004, got {captured}"
+    assert captured.get("intended_qty") == 0.010, (
+        f"intended_qty must be read (0.010) before _pending_native_entry is nulled; "
+        f"got {captured}"
+    )
+    assert strat._pending_native_entry is None  # nulled after the read
+
+
 def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:
     """Phase 2.0 helper: synthetic quotes mirror each trade's price (zero spread)
     and timestamp, one quote per trade. Pure helper — no engine (F3-safe)."""

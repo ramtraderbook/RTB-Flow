@@ -390,6 +390,39 @@ def test_parity_gate_catches_systematic_winrate_divergence():
     )
 
 
+def test_parity_gate_tiny_sample_requires_exact_winrate():
+    """FIX R1 — tiny-sample hole: with fewer than 4 trades the count-based win_rate
+    tolerance is meaningless (1 flip in 1 trade = 100pp), so a run with total
+    win_rate divergence could silently pass. For wr_n<4 the gate must require an
+    EXACT win_rate match. N=1 (0% vs 100%) and N=3 (any flip) must FAIL."""
+    # N=1: native 0% vs compat 100% — same trade count and fees, but total WR divergence.
+    n1_native = {"total_trades": 1, "total_pnl": "1.0", "win_rate": "0.0", "total_fees": "1.83"}
+    n1_compat = {"total_trades": 1, "total_pnl": "1.0", "win_rate": "100.0", "total_fees": "1.83"}
+    r1 = _compare_parity(n1_native, n1_compat)
+    assert r1["status"] == "warning", (
+        f"N=1 win_rate divergence (0% vs 100%) must FAIL the gate (R1 hole closed); "
+        f"got {r1['status']!r}. checks={r1['checks']}"
+    )
+    assert r1["checks"]["win_rate"]["allowed_trade_flips"] == 0
+
+    # N=3: a single 1/3 flip (33.3pp) must FAIL under the exact-match tiny-sample rule.
+    n3_native = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    n3_compat = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "33.333333", "total_fees": "5.0"}
+    r3 = _compare_parity(n3_native, n3_compat)
+    assert r3["status"] == "warning", (
+        f"N=3 single flip (33.3pp) must FAIL under tiny-sample exact-match; "
+        f"got {r3['status']!r}. checks={r3['checks']}"
+    )
+
+    # N=3 with IDENTICAL win_rate must still PASS (exact match holds).
+    n3_eq_native = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    n3_eq_compat = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    r3eq = _compare_parity(n3_eq_native, n3_eq_compat)
+    assert r3eq["status"] == "pass", (
+        f"N=3 with identical win_rate must PASS; got {r3eq['status']!r}. checks={r3eq['checks']}"
+    )
+
+
 def test_build_backtest_cmd_uses_requested_day_strategy_and_output_dir(tmp_path):
     cmd = _build_backtest_cmd(
         strategy="momentum_long",
