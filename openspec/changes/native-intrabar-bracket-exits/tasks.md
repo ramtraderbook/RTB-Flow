@@ -29,16 +29,11 @@
       guarded by `native_bracket_exits`; smoke with flag on byte-identical to off
       until brackets submit. SL stops still need `trigger_type=LAST_PRICE` at submit
       time (Task 2.1).
-- [~] 2.1 `_submit_protective_bracket()` — on entry-fill (in `on_order_filled`
-      entry branch, behind the flag): DONE for the FIRST SLICE — full-qty SL
-      `STOP_MARKET` (TriggerType.LAST_PRICE, reduce_only) + full-qty TP1 `LIMIT`
-      (reduce_only). Bar-close price-poll skipped in bracket mode; exit reason
-      tagged from the filled order (stop_loss / take_profit_1).
-      ⚠️ FINDING: smoke (diag strategy, 2026-03-10) gives 14 trades vs 7 baseline —
-      leftover sibling (e.g. TP still working after SL fills) closes the NEXT
-      position prematurely because OCO cancel is NOT implemented. **Phase 2.1 output
-      is NOT trustworthy until Phase 3 (3.2 OCO) lands.** TP1 partial / TP2 also
-      deferred to Phase 3.
+- [x] 2.1 `_submit_protective_bracket()` first slice — SUPERSEDED by Phase 3.2 (native
+      OCO) and 3.3 (`_submit_protective_orders`: individual reduce_only SL+TP1+TP2,
+      cancel-on-close, partial). The intermediate-state finding (14 vs 7 trades, no OCO
+      cancel) was the exact bug Phase 3 fixed; the leftover-sibling / TP1-partial / TP2
+      gaps it deferred are all DONE. Stale checkbox reconciled.
 - [x] 2.2 Track protective order `client_order_id`s — DONE: `_bracket_sl_id` /
       `_bracket_tp1_id` / `_bracket_tp2_id` drive modify/cancel/OCO bookkeeping.
 - [~] 2.3 `_safe_native_quantity` used for all protective orders; CRITICAL log when a
