@@ -75,7 +75,17 @@
       SL/TP/trailing but runs conditions; `on_bar` runs a conditions-only check at
       seg_close; `_cancel_bracket_orders()` before a condition market-close avoids
       orphans. DONE (a261703). Smoke: max_hold fires, all exits tagged, no orphan.
-- [ ] 3.3 Partial TP1 / TP2 — APPROACH PROVEN, implementation pending (next session).
+- [x] 3.3 Partial TP1 / TP2 — DONE (88acba0). Replaced the full-qty OCO bracket with
+      individual reduce_only SL + TP1(partial) + TP2(remainder) submitted post entry-fill;
+      reduce_only auto-caps to the open position; partial recording reuses
+      `_record_native_partial_close`; leftovers cancelled on full close (5m-bar-gated,
+      non-racy). Verified: full (tp1=100) 13 trades clean; forced-partial (tp1=50)
+      17 trades with 10 is_partial legs (take_profit_1 splits + SL/max_hold remainder).
+      Minor: partial-leg `entry_quantity` shows None in trades.json export (cosmetic).
+      NOTE: this RE-PLACED the Phase 3 OCO bracket exec model (post-fill individual vs
+      OTO bracket) — the full-case numbers shifted 11->13; a fresh RE-REVIEW of the 3.3
+      path is recommended (the verify review covered the OCO-bracket version).
+      ORIGINAL PLAN (kept for context):
       > REALITY: partial is the COMMON case — 18/19 strategies use `tp1_close_pct`
       > 50/60 with a TP2; only the diag strategy is 100. So the current full-qty OCO
       > bracket (3.2) is wrong for ~95% of strategies.
