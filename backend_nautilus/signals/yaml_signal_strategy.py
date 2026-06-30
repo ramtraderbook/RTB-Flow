@@ -998,8 +998,12 @@ class YAMLSignalStrategy(Strategy):
                 self._bracket_tp1_id = tp1.client_order_id
                 self._record_submitted_client_order_id(tp1)
                 self.submit_order(tp1)
-            if partial and tp2_level is not None:
-                tp2_qty = self._safe_native_quantity(max(full_qty - tp1_qty_val, 0.0))
+            # Review C2: only submit TP2 if TP1 actually submitted (else a TP1 that
+            # rounded to zero would leave TP2 covering ~full qty at the TP2 price).
+            # Review W1: size TP2 from the QUANTIZED TP1 qty so TP1+TP2 == position
+            # (not the unrounded float, which overshoots by up to one min-lot).
+            if tp1_qty is not None and partial and tp2_level is not None:
+                tp2_qty = self._safe_native_quantity(max(full_qty - float(tp1_qty), 0.0))
                 if tp2_qty is not None:
                     tp2 = self.order_factory.limit(
                         instrument_id=self._instrument_id, order_side=exit_side,
@@ -1011,10 +1015,21 @@ class YAMLSignalStrategy(Strategy):
                     self.submit_order(tp2)
 
         if self._bracket_sl_id is None and self._bracket_tp1_id is None:
-            logger.warning(
-                "[native][bracket] position has neither SL nor TP — relies on "
-                "condition exits (max_hold/context) only."
-            )
+            # Review S1: distinguish "no levels configured" (legit — condition exits
+            # only) from "levels existed but orders failed to submit" (e.g. zero/rounded
+            # qty) — the latter leaves a REAL position fully unprotected.
+            if sl_level or tp1_level:
+                logger.critical(
+                    "[native][bracket] position UNPROTECTED — SL/TP levels exist "
+                    "(sl=%r tp1=%r) but no protective order submitted (qty=%r). "
+                    "Only condition exits (max_hold/context) can close it.",
+                    sl_level, tp1_level, full_qty,
+                )
+            else:
+                logger.warning(
+                    "[native][bracket] position has no SL/TP levels — relies on "
+                    "condition exits (max_hold/context) only."
+                )
 
     def _cancel_bracket_orders(self) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
@@ -1259,9 +1274,20 @@ class YAMLSignalStrategy(Strategy):
                     # defensively while the position closes — not relying solely on
                     # ADR-0008 dispatch ordering to prevent a double-close.
                     if self._pending_native_exit is None:
+                        # Review C1: close_pct must reflect the leg. TP1 is the PARTIAL
+                        # close (tp1_close_pct); SL/TP2 are full (100). A hardcoded 100
+                        # makes _apply_confirmed_native_partial_exit_to_position a no-op
+                        # for a partial TP1 → pos.tp1_hit/remaining_pct never update,
+                        # which silently disables Phase 4 trailing (gated on tp1_hit).
+                        _bracket_close_pct = 100.0
+                        if _bracket_reason == "take_profit_1":
+                            _ec = getattr(self._current_position, "exit_config", None)
+                            _bracket_close_pct = float(
+                                getattr(_ec, "tp1_close_pct", 100.0) or 100.0
+                            )
                         self._pending_native_exit = {
                             "reason": _bracket_reason,
-                            "close_pct": 100.0,
+                            "close_pct": _bracket_close_pct,
                             "source": "bracket_fill",
                         }
             # Exit fill for the currently open native trade. PositionClosed sets
@@ -1430,14 +1456,12 @@ class YAMLSignalStrategy(Strategy):
 
         self._current_position = None
         # Option A (Phase 3.3): on full close, CANCEL any still-working protective
-        # orders (e.g. TP1/TP2 after SL filled, or SL after TP2) so they don't reduce
-        # the NEXT position. reduce_only blocks a reverse, and entries are 5m-bar-gated
-        # so this async cancel always lands before the next entry. Also resets the ids.
+        # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). Review W2: the PRIMARY
+        # safety against a leftover reducing the NEXT position is `reduce_only` — a
+        # reduce_only order cannot fill on a flat position; this cancel is a redundant
+        # net that also resets the ids. (_cancel_bracket_orders clears all three ids.)
         if getattr(self, "_native_bracket_exits", False):
             self._cancel_bracket_orders()
-        self._bracket_sl_id = None
-        self._bracket_tp1_id = None
-        self._bracket_tp2_id = None
 
         # The re-entry gate flag is about flat-confirmation, independent of
         # whether a ledger row exists to close. ALWAYS clear it here so the
