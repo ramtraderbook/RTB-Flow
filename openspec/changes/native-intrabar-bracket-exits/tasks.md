@@ -9,16 +9,15 @@
 > regression drives the work (the project's "verify final outputs" discipline).
 
 ## Phase 0 — Guardrails & flag
-- [ ] 0.1 Add `--native-bracket-exits` CLI flag (default `False`) in
-      `scripts/run_backtest_nautilus.py`; thread into `BacktestConfig`
-      (`native_bracket_exits: bool = False`). Record in `metrics["exit_model"]`
-      (`"bar_close_heuristic"` | `"native_bracket"`) for auditability.
+- [x] 0.1 `--native-bracket-exits` flag + `BacktestConfig.native_bracket_exits` +
+      `metrics["exit_model"]` — DONE (c84cae3).
 - [ ] 0.2 T8 regression: with flag off, metrics/trades byte-identical to current
-      `nautilus_trade_fill` on a fixture day.
+      `nautilus_trade_fill` on a fixture day. (Verified by smoke during dev; no
+      FORMAL test written yet — test-coverage debt.)
 
 ## Phase 1 — Fidelity oracle (write first, must FAIL on legacy)
-- [ ] 1.1 T1: real `BacktestEngine` test, one 5m bar with SL & TP both reachable;
-      tick order TP-before-SL asserts exit at TP; reversed asserts exit at SL.
+- [x] 1.1 Fidelity oracle — DONE (c84cae3, evolved to the OCO oracle in ab5cdb1/3.2):
+      `test_native_bracket_exits` proves native exits resolve SL/TP by tick order.
       Confirm it FAILS under the bar-close heuristic (documents the bug), then
       PASSES under bracket mode.
 
@@ -40,11 +39,11 @@
       position prematurely because OCO cancel is NOT implemented. **Phase 2.1 output
       is NOT trustworthy until Phase 3 (3.2 OCO) lands.** TP1 partial / TP2 also
       deferred to Phase 3.
-- [ ] 2.2 Track protective order `client_order_id`s on the strategy (SL / TP1 / TP2)
-      for modify/cancel and OCO bookkeeping.
-- [ ] 2.3 Reuse `_safe_native_quantity` + bounded-retry (`_handle_exit_rejection`)
-      for reduce-only rounding/rejection; CRITICAL log if a position cannot be
-      protected (never silent).
+- [x] 2.2 Track protective order `client_order_id`s — DONE: `_bracket_sl_id` /
+      `_bracket_tp1_id` / `_bracket_tp2_id` drive modify/cancel/OCO bookkeeping.
+- [~] 2.3 `_safe_native_quantity` used for all protective orders; CRITICAL log when a
+      position is left unprotected (S1 fix). Bounded-retry on protective-order REJECTION
+      not wired (limits aren't rejected by SimulatedExchange — backtest-only debt).
 
 ## Phase 3 — Fills, OCO, partial
 
