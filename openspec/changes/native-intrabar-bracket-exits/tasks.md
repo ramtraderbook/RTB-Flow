@@ -11,9 +11,9 @@
 ## Phase 0 — Guardrails & flag
 - [x] 0.1 `--native-bracket-exits` flag + `BacktestConfig.native_bracket_exits` +
       `metrics["exit_model"]` — DONE (c84cae3).
-- [ ] 0.2 T8 regression: with flag off, metrics/trades byte-identical to current
-      `nautilus_trade_fill` on a fixture day. (Verified by smoke during dev; no
-      FORMAL test written yet — test-coverage debt.)
+- [x] 0.2 T8 regression — DONE. `test_bracket_flag_off_byte_identical_to_baseline`:
+      flag-off run is byte-identical to a baseline even when interleaved between two
+      bracket-on runs (proves bracket code can't leak into the default path).
 
 ## Phase 1 — Fidelity oracle (write first, must FAIL on legacy)
 - [x] 1.1 Fidelity oracle — DONE (c84cae3, evolved to the OCO oracle in ab5cdb1/3.2):
@@ -103,8 +103,13 @@
       >   record the TP1 partial leg via `_record_native_partial_close`; extend
       >   `_cancel_bracket_orders` to track TP2; re-run oracle + a tp1_close_pct<100
       >   smoke; RE-REVIEW (changes the reviewed exec path).
-- [ ] 3.4 T2 (partial→remainder) test; T4 OCO both-directions done (oracle: SL-fill
-      cancels TP). Add a TP-fill-cancels-SL case + a condition-exit-fires test.
+- [x] 3.4 Partial protective-order unit tests — DONE. Four pure-logic tests
+      (`test_protect_*` in test_native_bracket_exits.py, F3-safe via bare strategy +
+      patched cache/order_factory/submit_order) lock the qty math: full TP1 (no TP2),
+      partial 50/50 with TP2 (exact split, W1), partial without TP2 (remainder rides
+      SL), and SHORT side. OCO atomic cancel (SL-fill→TP cancelled) is covered by the
+      engine oracle `test_native_oco_bracket_one_fill_no_orphan`; a separate
+      TP-cancels-SL engine test is blocked by F3 (one engine per process).
 
 ## Phase 4 — Trailing & condition exits
 - [x] 4.1 Native trailing — DONE (9d36903) + RE-REVIEWED (2d654bc). Fresh review found

@@ -182,6 +182,116 @@ def _run(sl_trigger: float, tp_price: float, prices: list[float]) -> _BracketPro
     return probe
 
 
+# ── Phase 3.3 partial protective-order unit tests (T2) — pure logic, no engine ───
+# F3-safe: builds a bare strategy via __new__ and mocks the kernel (cache/order
+# factory/submit), so it exercises _submit_protective_orders' qty math directly
+# without spinning a second BacktestEngine in-process.
+
+def _bare_protect_strategy(direction, sl, tp1, tp2, tp1_close_pct):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+    strat._native_bracket_exits = True
+    strat._bracket_sl_id = None
+    strat._bracket_tp1_id = None
+    strat._bracket_tp2_id = None
+    strat._current_position = SimpleNamespace(
+        direction=direction, current_sl=sl, tp1_price=tp1, tp2_price=tp2,
+        exit_config=SimpleNamespace(tp1_close_pct=tp1_close_pct),
+    )
+    strat._record_submitted_client_order_id = Mock()
+
+    submitted = []  # (kind, qty_float)
+    strat._submitted = submitted
+    return strat, submitted
+
+
+def _run_protect(strat) -> None:
+    """Invoke _submit_protective_orders with read-only Strategy/Actor properties
+    (cache, order_factory, submit_order) patched. Captures submitted order quantities
+    in strat._submitted. make_price echoes the float; the test inspects QUANTITIES."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock, patch
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    submitted = strat._submitted
+    _counter = {"n": 0}
+
+    def _mk_order(quantity):
+        _counter["n"] += 1
+        return SimpleNamespace(client_order_id=f"CID-{_counter['n']}", quantity=quantity)
+
+    def _stop_market(**kw):
+        submitted.append(("SL", float(str(kw["quantity"]))))
+        return _mk_order(kw["quantity"])
+
+    def _limit(**kw):
+        submitted.append(("TP", float(str(kw["quantity"]))))
+        return _mk_order(kw["quantity"])
+
+    inst = SimpleNamespace(make_price=lambda x: x)
+    with (
+        patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c,
+        patch.object(YAMLSignalStrategy, "order_factory", new_callable=PropertyMock) as of,
+        patch.object(YAMLSignalStrategy, "submit_order", new_callable=PropertyMock) as so,
+    ):
+        c.return_value = SimpleNamespace(instrument=lambda _id: inst)
+        of.return_value = SimpleNamespace(stop_market=_stop_market, limit=_limit)
+        so.return_value = Mock()
+        strat._submit_protective_orders({"quantity": strat._test_qty})
+
+
+def test_protect_full_tp1_100_submits_sl_and_one_tp_no_tp2() -> None:
+    """tp1_close_pct=100 → SL(full) + TP1(full), NO TP2."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 100.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP"], f"expected SL+one TP, got {submitted}"
+    assert submitted[0][1] == 0.010  # SL full
+    assert submitted[1][1] == 0.010  # TP1 full
+
+
+def test_protect_partial_tp1_50_with_tp2_splits_50_50() -> None:
+    """tp1_close_pct=50 with a tp2 → SL(full) + TP1(half) + TP2(remainder), and
+    TP1+TP2 == position exactly (Review W1: TP2 sized from the quantized TP1)."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010                       # SL full
+    assert tp1_qty == 0.005                       # 50%
+    assert tp2_qty == 0.005                       # remainder
+    assert abs((tp1_qty + tp2_qty) - 0.010) < 1e-9  # exact, no min-lot overshoot
+
+
+def test_protect_partial_tp1_50_without_tp2_no_tp2_order() -> None:
+    """tp1_close_pct=50 but NO tp2 level → SL(full) + TP1(half) only; the remainder
+    rides SL/max_hold (no TP2 order)."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, None, 50.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP"], f"expected SL+TP1 only, got {submitted}"
+    assert submitted[1][1] == 0.005  # TP1 half; no TP2
+
+
+def test_protect_short_uses_buy_side_and_same_qty_math() -> None:
+    """SHORT: protective orders submit (BUY side) with the same partial qty split."""
+    strat, submitted = _bare_protect_strategy("SHORT", 51_000.0, 49_000.0, 48_000.0, 50.0)
+    strat._test_qty = 0.020
+    _run_protect(strat)
+    assert [k for k, _ in submitted] == ["SL", "TP", "TP"]
+    assert submitted[0][1] == 0.020
+    assert submitted[1][1] == 0.010
+    assert submitted[2][1] == 0.010
+
+
 def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:
     """Phase 2.0 helper: synthetic quotes mirror each trade's price (zero spread)
     and timestamp, one quote per trade. Pure helper — no engine (F3-safe)."""

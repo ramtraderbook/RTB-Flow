@@ -119,3 +119,24 @@ def test_determinism_bracket_mode_triple_run_bounded_1d():
     assert t1 == t2 == t3
     assert e1 == e2 == e3
     assert m1.get("exit_model") == "native_bracket"
+
+
+def test_bracket_flag_off_byte_identical_to_baseline():
+    """T8 (Option A off-path safety): running WITHOUT --native-bracket-exits must be
+    byte-identical to a run where the flag was never introduced. A run interleaved
+    BETWEEN two bracket-on runs must still match the plain baseline — proving the
+    bracket code cannot leak into the default (flag off) path.
+
+    Guards against any new branch accidentally affecting the canonical default."""
+    base_a = _run_native_once()                       # flag off (baseline)
+    _ = _run_native_once(("--native-bracket-exits",))  # flag on, interleaved
+    base_b = _run_native_once()                       # flag off again
+
+    m_a, t_a, e_a = base_a
+    m_b, t_b, e_b = base_b
+    assert _stable_metrics(m_a) == _stable_metrics(m_b)
+    assert t_a == t_b
+    assert e_a == e_b
+    # The default path is the bar-close heuristic, never the bracket model.
+    assert m_a.get("exit_model") == "bar_close_heuristic"
+    assert m_b.get("exit_model") == "bar_close_heuristic"
