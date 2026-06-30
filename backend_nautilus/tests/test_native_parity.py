@@ -185,7 +185,9 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     # divergence (>k flips) still fails; per-trade exit_reason parity is the
     # structural gate enforced separately.
     wr_n = max(compat_trades, native_trades)
-    allowed_flips = max(1, (5 * wr_n + 99) // 100)
+    # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
+    # large N (≤2 marginal flips allowed regardless of sample size).
+    allowed_flips = min(max(1, (5 * wr_n + 99) // 100), 2)
     win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
     win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,

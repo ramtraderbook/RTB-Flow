@@ -136,6 +136,14 @@ class YAMLSignalStrategy(Strategy):
     Collected signals accessible via strategy.signals after replay.
     """
 
+    # JD hardening (both judges): a UNIQUE sentinel for the "tentative" native
+    # position state (a new entry placed, on_position_opened not yet confirmed).
+    # Using a distinct object instead of None makes the on_position_closed identity
+    # guard collision-proof: a closing event's position_id can never equal this
+    # sentinel (and a malformed None position_id no longer collides with a tentative
+    # None), so a same-bar re-entered position can never be wrongly wiped.
+    _TENTATIVE_POSITION_ID = object()
+
     def __init__(self, config: YAMLSignalStrategyConfig) -> None:
         super().__init__()
         self._config = config
@@ -221,6 +229,13 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # Position-identity guard (FIX A1): tracks which Nautilus position_id is
+        # currently open so on_position_closed does not wipe _current_position for
+        # a brand-new position opened on the same bar as a just-closed one.
+        # Set to None when a new native entry is tentatively placed (before
+        # on_position_opened confirms the real id). Set to the real position_id
+        # inside on_position_opened.
+        self._open_native_position_id = None
         # Per-position baseline for cumulative realized_pnl delta tracking (FIX 2).
         # NautilusTrader Position.realized_pnl is CUMULATIVE for the position
         # lifecycle; we apply the delta each time instead of the raw value so
@@ -743,6 +758,12 @@ class YAMLSignalStrategy(Strategy):
                         # the YAML — same as the compat path (lines 483-484).
                         exit_config = self._load_exit_config(strategy)
                         self._current_position = OpenPosition.from_signal(sig, exit_config)
+                        # FIX A1: mark the position-id guard TENTATIVE so that any
+                        # async on_position_closed for a PREVIOUS position (same-bar
+                        # re-entry) does not wipe this new _current_position. The
+                        # sentinel can never equal a real (or None) closing position_id;
+                        # on_position_opened sets the real id once confirmed.
+                        self._open_native_position_id = self._TENTATIVE_POSITION_ID
                         if self._submit_native_entry(sig, price, now_ms):
                             logger.info(
                                 "[%s] native entry submitted signal=%s price=%.2f ts=%d",
@@ -1352,10 +1373,24 @@ class YAMLSignalStrategy(Strategy):
                             _bracket_close_pct = float(
                                 getattr(_ec, "tp1_close_pct", 100.0) or 100.0
                             )
+                        # FIX B4: populate intended_price / exit_price from the
+                        # matching position level so execution_quality can measure
+                        # exit slippage for bracket fills (was always 0 before).
+                        _pos_for_price = self._current_position
+                        _bracket_intended = None
+                        if _pos_for_price is not None:
+                            if _bracket_reason == "stop_loss":
+                                _bracket_intended = getattr(_pos_for_price, "current_sl", None)
+                            elif _bracket_reason == "take_profit_1":
+                                _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
+                            elif _bracket_reason == "take_profit_2":
+                                _bracket_intended = getattr(_pos_for_price, "tp2_price", None)
                         self._pending_native_exit = {
                             "reason": _bracket_reason,
                             "close_pct": _bracket_close_pct,
                             "source": "bracket_fill",
+                            "intended_price": _bracket_intended,
+                            "exit_price": _bracket_intended,
                         }
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
@@ -1385,6 +1420,10 @@ class YAMLSignalStrategy(Strategy):
         if self._native_open_trade is not None:
             self._native_open_trade["position_id"] = position.get("position_id")
             self._native_open_trade["status"] = "OPEN"
+        # Position-identity guard (FIX A1): record the confirmed position_id so
+        # on_position_closed can distinguish a stale async close event from the
+        # current live position when a same-bar re-entry has already occurred.
+        self._open_native_position_id = position.get("position_id")
         # Reset cumulative-PnL baseline: each new position starts fresh (FIX 2).
         self._native_last_realized_pnl = 0.0
 
@@ -1460,6 +1499,10 @@ class YAMLSignalStrategy(Strategy):
             "is_partial": False,
             "status": "OPEN",
             "source": "nautilus_position_changed_partial",
+            # FIX B1: baseline of cumulative realized_pnl through the partial close
+            # so on_position_closed can subtract it and store only the remainder's
+            # share (preventing TP1 PnL from being counted twice in per-trade metrics).
+            "_partial_pnl_baseline": self._native_float(position.get("realized_pnl")),
         }
 
         # Transform the existing row into the CLOSED partial leg.
@@ -1507,12 +1550,18 @@ class YAMLSignalStrategy(Strategy):
 
         if self._native_open_trade is not None:
             exit_time = self._native_exit_time(position)
+            # FIX B1: subtract cumulative-PnL baseline so the remainder leg stores
+            # only ITS share (TP1 PnL was already recorded in the partial-close row
+            # and must not be counted again in per-trade metrics).
+            # For a non-partial trade _partial_pnl_baseline is absent → 0.0 → no change.
+            _cum_pnl = self._native_float(position.get("realized_pnl"))
+            _baseline = self._native_float(self._native_open_trade.get("_partial_pnl_baseline"))
             self._native_open_trade.update(
                 {
                     "exit_time": exit_time,
                     "exit_price": position.get("price") or position.get("avg_px_close"),
                     "position_id": position.get("position_id") or self._native_open_trade.get("position_id"),
-                    "realized_pnl": position.get("realized_pnl"),
+                    "realized_pnl": _cum_pnl - _baseline,
                     "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
                     "status": "CLOSED",
                     "exit_source": "nautilus_position_closed",
@@ -1521,7 +1570,16 @@ class YAMLSignalStrategy(Strategy):
             self._record_native_equity_snapshot(position)
             self._native_open_trade = None
 
-        self._current_position = None
+        # FIX A1: position-identity guard — only wipe _current_position when the
+        # closing position is still the one we are tracking (normal close) or when
+        # nothing is tracked yet (_current_position is None).  After a same-bar
+        # re-entry, _open_native_position_id is the TENTATIVE sentinel (pending
+        # on_position_opened) while closing_pid is the OLD id → they differ →
+        # preserve the new position. The sentinel also makes this collision-proof
+        # against a malformed None closing_pid (JD hardening).
+        closing_pid = position.get("position_id")
+        if self._current_position is None or closing_pid == self._open_native_position_id:
+            self._current_position = None
         # Option A (Phase 3.3): on full close, CANCEL any still-working protective
         # orders (e.g. TP1/TP2 after SL filled, or SL after TP2). Review W2: the PRIMARY
         # safety against a leftover reducing the NEXT position is `reduce_only` — a

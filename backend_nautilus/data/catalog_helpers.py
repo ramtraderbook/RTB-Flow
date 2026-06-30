@@ -107,15 +107,16 @@ def quotes_from_trade_ticks(ticks: list[TradeTick], instrument) -> list[QuoteTic
     assumption-free choice for trigger evaluation.
     """
     quotes: list[QuoteTick] = []
-    one = instrument.make_qty(1.0)
+    # FIX A3: use each tick's own size so TP LIMIT fills are not size-limited
+    # for positions > 1 BTC (previously hardcoded to 1.0 BTC).
     for tick in ticks:
         quotes.append(
             QuoteTick(
                 instrument_id=instrument.id,
                 bid_price=tick.price,
                 ask_price=tick.price,
-                bid_size=one,
-                ask_size=one,
+                bid_size=tick.size,
+                ask_size=tick.size,
                 ts_event=tick.ts_event,
                 ts_init=tick.ts_init,
             )
