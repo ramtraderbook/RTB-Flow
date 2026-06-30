@@ -1015,3 +1015,40 @@ class TestStalePositionClosedAfterSameBarReentry:
         assert pending_ref["status"] == "CLOSED"
         assert pending_ref["realized_pnl"] == 12.5
         assert pending_ref["exit_reason"] == "max_hold_time"
+
+    def test_stale_exit_fill_does_not_corrupt_new_open_trade(self) -> None:
+        """C1 hardening: a stale exit OrderFilled from a PRIOR position (POS-A) must
+        NOT mutate the NEW position's (POS-B) ledger row. on_order_filled's exit
+        branch now gates on position identity, like on_position_changed/closed."""
+        strategy = _build_strategy()
+        # POS-B is the currently tracked open trade (a same-bar re-entry already
+        # happened; POS-A's close has not yet drained).
+        strategy._current_position = _open_position("LONG")
+        strategy._native_open_trade = {
+            "id": 2,
+            "position_id": "POS-B",
+            "entry_position_id": "POS-B",
+            "entry_side": "BUY",
+            "status": "OPEN",
+            "strategy_name": "test",
+        }
+        strategy._native_ledger.record_trade(strategy._native_open_trade)
+
+        # A stale exit fill for POS-A (SELL, different position_id) arrives.
+        strategy.on_order_filled({
+            "position_id": "POS-A",
+            "order_side": "SELL",
+            "client_order_id": "STALE-EXIT-A",
+            "order_id": "O-STALE",
+            "price": 48_000.0,
+            "quantity": 0.01,
+            "commission": 0.5,
+            "ts_event": 9_500_000_000,
+        })
+
+        # POS-B's exit fields must be untouched (the stale fill was skipped).
+        assert strategy._native_open_trade["position_id"] == "POS-B"
+        assert strategy._native_open_trade["status"] == "OPEN"
+        assert "exit_fill_price" not in strategy._native_open_trade
+        assert "exit_fee" not in strategy._native_open_trade
+        assert "exit_order_id" not in strategy._native_open_trade

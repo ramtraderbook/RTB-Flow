@@ -1413,6 +1413,18 @@ class YAMLSignalStrategy(Strategy):
         elif self._is_native_entry_partial_fill(fill):
             self._aggregate_native_entry_fill(fill)
         elif self._native_open_trade is not None:
+            # C1 hardening (position-identity guard): apply this exit fill ONLY to the
+            # trade it belongs to. A stale async fill from a PRIOR position (same-bar
+            # re-entry) must not mutate the NEW position's ledger row or its brackets.
+            # Matches the identity-guard pattern already used in on_position_changed /
+            # on_position_closed. Under FIFO dispatch the prior position's fill drains
+            # before the new entry, so this is defense-in-depth that makes safety
+            # provable without relying on dispatch-order reasoning. A trade with no
+            # bound position_id wildcards to True (unchanged behavior for that case).
+            if not self._position_event_matches_trade(
+                fill.get("position_id"), self._native_open_trade
+            ):
+                return
             # Bracket exit (Option A): tag the exit reason from which protective
             # order filled so on_position_closed records stop_loss / take_profit_1
             # instead of the generic nautilus_position_closed.
@@ -2119,9 +2131,12 @@ class YAMLSignalStrategy(Strategy):
         tracked = self._open_native_position_id
         if tracked is self._TENTATIVE_POSITION_ID:
             return False  # FIX V3: tentative position can never be the target of a close
-        if tracked is not None and closing_pid is not None:
-            return str(closing_pid) == str(tracked)
-        return True
+        if tracked is not None:
+            # C2 hardening: a CONFIRMED tracked position can only be cleared by a
+            # close whose position_id matches it. A null or mismatched closing_pid
+            # (malformed event) must NOT wipe a real open position.
+            return closing_pid is not None and str(closing_pid) == str(tracked)
+        return True  # nothing tracked → clearing is a harmless no-op
 
     def _native_open_trade_quantity(self) -> float:
         trade = self._native_open_trade or {}
