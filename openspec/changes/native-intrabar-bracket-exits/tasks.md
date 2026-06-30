@@ -64,19 +64,23 @@
 >   the SL/TP **price-poll** is owned by the exchange. Split `_check_exit_at_price`
 >   so price-level checks are skipped but condition checks run (see Phase 4.2).
 
-- [ ] 3.1 `on_order_filled` (exit leg): identify which protective order filled;
-      update trade ledger (entry/exit price, fee, `exit_reason` from order tag).
-- [ ] 3.2 OCO via **native contingency** (R5.1/D4): submit SL+TP as an OCO
-      `OrderList` so the venue cancels the sibling atomically — NOT a strategy-side
-      cancel (races, proven above).
-- [ ] 3.3 Partial TP1 (R2/D4): on TP1 fill, reduce SL order qty to surviving qty,
-      keep TP2; record CLOSED partial leg + OPEN remainder (`is_partial`) — reuse
-      `_record_native_partial_close` semantics. (Diag strategy uses
-      `tp1_close_pct=100`, so a TP1-partial test needs a different fixture.)
-- [ ] 3.5 Keep condition exits (`max_hold_time`, `context_invalidation`) firing on
-      bar close in bracket mode — split price-poll vs condition checks.
-- [ ] 3.4 T2 + T4 tests (partial→remainder; OCO cancel both directions; no orphan
-      working orders); plus a condition-exit-still-fires test in bracket mode.
+- [x] 3.1 `on_order_filled` (exit leg): exit_reason tagged from the filled bracket
+      leg id (stop_loss / take_profit_1). DONE (a261703).
+- [x] 3.2 OCO via **native contingency** (R5.1/D4): entry submitted as
+      `order_factory.bracket(..., ContingencyType.OCO)` in `_submit_native_entry_bracket`
+      — the venue cancels the sibling atomically. DONE (a261703); oracle proves
+      one-fill-no-orphan.
+- [x] 3.5 Condition exits (`max_hold_time`, `context_invalidation`) keep firing in
+      bracket mode: `ExitManager.check_exit(price_levels_owned_externally=...)` skips
+      SL/TP/trailing but runs conditions; `on_bar` runs a conditions-only check at
+      seg_close; `_cancel_bracket_orders()` before a condition market-close avoids
+      orphans. DONE (a261703). Smoke: max_hold fires, all exits tagged, no orphan.
+- [ ] 3.3 Partial TP1 / TP2 (R2/D4): on TP1 partial fill, reduce SL qty to the
+      remainder (use **OUO** contingency, not OCO) + keep TP2; record CLOSED partial
+      leg + OPEN remainder. STILL TODO (current slice = full-qty TP1). Needs a
+      `tp1_close_pct<100` fixture (diag strategy is 100).
+- [ ] 3.4 T2 (partial→remainder) test; T4 OCO both-directions done (oracle: SL-fill
+      cancels TP). Add a TP-fill-cancels-SL case + a condition-exit-fires test.
 
 ## Phase 4 — Trailing & condition exits
 - [ ] 4.1 On 5m bar close, recompute trailing (existing `_update_trailing` logic);
