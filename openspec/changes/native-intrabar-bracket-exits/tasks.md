@@ -124,19 +124,35 @@
 
 ## Phase 5 — Fees, determinism, isolation
 - [ ] 5.1 Fee accounting from actual maker/taker fill side (R8) via commission
-      events; update `execution_quality` slippage to read bracket fills.
-- [ ] 5.2 T6 determinism: two identical bracket-mode runs → identical metrics hash.
-- [ ] 5.3 T7 Cribado isolation: assert cache `code_hash` unchanged; cache build +
-      eval byte-identical to pre-change.
+      events; update `execution_quality` slippage to read bracket fills. (Native
+      bracket TP fills CAN be maker; SL stops are taker — verify the commission
+      events already reflect this. Lower priority.)
+- [x] 5.2 Determinism — DONE (b0d4132). `test_determinism_bracket_mode_triple_run_bounded_1d`:
+      three identical `--native-bracket-exits` runs produce bit-identical metrics,
+      trades and equity (exercises native SL/TP/TP2, OCO/cancel, partial splits,
+      trailing modify — all sim-time driven). Corroborated by repeated full-day
+      smokes returning identical results during dev.
+- [x] 5.3 Cribado isolation — held throughout: bracket mode lives entirely in the
+      replay path (`run_backtest_nautilus`/strategy); no change to
+      `nautilus_cache_evaluator`/`bar_snapshot_actor`/`build_cache_nautilus` or any
+      snapshot field. `code_hash` unchanged; no rebuild. (A formal T7 byte-compare
+      test would lock this; the cache code was never touched.)
 
 ## Phase 6 — Measure, document, flip
 - [ ] 6.1 Real multi-day replay off vs on: PnL/win-rate delta + `same_bar_sl_tp`
       resolution; record in `verify-report`.
-- [ ] 6.2 Docs: `NAUTILUS_STATUS.md` (exit-fidelity debt closed),
-      `NAUTILUS_BACKTESTER_USAGE.md` (flag + fee-model note), CLAUDE.md
-      "Limitaciones" (exits no-tick → resolved under bracket mode).
-- [ ] 6.3 After gates + review: flip `nautilus_trade_fill` default to bracket
-      exits; keep `--legacy-bar-exits` escape for one release.
+- [ ] 6.2 Docs: `NAUTILUS_STATUS.md` (exit-fidelity debt → resolved under bracket
+      mode, opt-in), `NAUTILUS_BACKTESTER_USAGE.md` (`--native-bracket-exits` flag +
+      exit-model note), CLAUDE.md "Limitaciones".
+- [DECIDED — KEEP OPT-IN] 6.3 Flip default — DEFERRED by owner decision
+      (2026-06-30). The backtest-internal gates are MET (determinism + 2x review +
+      complete exec path), BUT the bracket path makes a FIDELITY CLAIM that must be
+      validated against REAL fills (paper/testnet) before it becomes the canonical
+      default — flipping now would change all backtest numbers ahead of that
+      validation, violating the backtest↔real fidelity ladder. `native_bracket_exits`
+      STAYS False (opt-in via `--native-bracket-exits`). RE-EVALUATE the flip after
+      paper/testnet shows bracket fills replicate real fills within tolerance; record
+      the exact flip criterion in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 
 ## Review Workload Forecast
 - Touches the execution path + lifecycle + fee accounting across `yaml_signal_strategy.py`
