@@ -130,6 +130,13 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Taker fee percentage. Default: 0.055 (Binance futures taker).",
     )
     parser.add_argument(
+        "--maker-fees-pct", type=float, default=0.02,
+        help="Maker fee percentage. Default: 0.02 (Binance futures maker). Only "
+             "matters in native bracket mode, where a resting TP LIMIT fills as MAKER "
+             "(cheaper) while SL STOP_MARKET fills as TAKER — Nautilus charges the "
+             "actual liquidity side per fill. Non-bracket exits are all market (taker).",
+    )
+    parser.add_argument(
         "--symbol", default="btcusdt",
         help="Symbol in lowercase. Default: btcusdt.",
     )
@@ -644,7 +651,9 @@ def _build_report_text(
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
-        f"Fees:       Taker {fees_pct:.3f}% | Slippage: {slippage_label}",
+        f"Fees:       Taker {fees_pct:.3f}%"
+        + (f" / Maker {m['maker_fees_pct']:.3f}%" if m.get("maker_fees_pct") is not None else "")
+        + f" | Slippage: {slippage_label}",
         "-" * 30 + " RESULT " + "-" * 22,
         f"Final capital:  ${m.get('final_capital', capital):,.2f}",
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
@@ -1326,7 +1335,7 @@ def main() -> None:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
         print(f"[Nautilus] Period:    {args.date_from} -> {args.date_to} ({len(days)} day(s))")
         print(f"[Nautilus] Capital:   ${args.capital:,.2f} | Leverage: {args.leverage}x")
-        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker | Slippage: {args.slippage_pct:.3f}%")
+        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%")
         print(f"[Nautilus] Execution: {config.execution_mode}")
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
@@ -1449,7 +1458,9 @@ def main() -> None:
     _feed_bracket_quotes = bool(getattr(config, "native_bracket_exits", False))
     instrument = make_instrument(
         taker_fee=args.fees_pct / 100.0,
-        maker_fee=args.fees_pct / 100.0,
+        # Distinct maker fee (5.1): a resting TP LIMIT in bracket mode fills as MAKER
+        # and is charged this (cheaper) rate by Nautilus; SL/market fills stay taker.
+        maker_fee=args.maker_fees_pct / 100.0,
     )
     registry = RegistryAdapter()
     actors, strat = build_raw_actors_and_strategy(
@@ -1740,6 +1751,9 @@ def main() -> None:
         if config.native_bracket_exits and config.execution_mode == "nautilus_trade_fill"
         else "bar_close_heuristic"
     )
+    # 5.1: record both fee rates. In bracket mode a resting TP LIMIT fills MAKER
+    # (charged this rate by Nautilus per the fill's liquidity side); SL/market = taker.
+    metrics["maker_fees_pct"] = args.maker_fees_pct
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,
