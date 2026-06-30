@@ -108,7 +108,12 @@
       cancels TP). Add a TP-fill-cancels-SL case + a condition-exit-fires test.
 
 ## Phase 4 — Trailing & condition exits
-- [x] 4.1 Native trailing — DONE (9d36903). `ExitManager.update_trailing_level()`
+- [x] 4.1 Native trailing — DONE (9d36903) + RE-REVIEWED (2d654bc). Fresh review found
+      no CRITICAL; fixed W1 (trailing computed off the bar EXTREME could place the SL
+      above seg_close → next-bar immediate fill at worse price; now exits THIS bar as
+      trailing_stop when seg_close already breaches the new SL, matching the non-bracket
+      poll), S1 (skip recompute while a condition exit is in-flight), S2 (documented the
+      cache-sync assumption). Determinism holds. `ExitManager.update_trailing_level()`
       recomputes the trailing stop (watermark + shift `current_sl`, never-retreats)
       without evaluating an exit; `_recompute_bracket_trailing()` runs it on bar close
       off the bar's FAVORABLE extreme (LONG high / SHORT low) and `_modify_bracket_sl()`
