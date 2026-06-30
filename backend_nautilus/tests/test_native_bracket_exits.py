@@ -58,8 +58,10 @@ from nautilus_trader.model.data import QuoteTick, TradeTick
 from nautilus_trader.model.enums import (
     AccountType,
     AggressorSide,
+    ContingencyType,
     OmsType,
     OrderSide,
+    OrderType,
     TriggerType,
 )
 from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
@@ -72,62 +74,48 @@ _QTY = "0.010"
 
 
 class _BracketProbe(Strategy):
-    """Enters LONG on the first tick, then submits a reduce-only protective
-    bracket (SL STOP_MARKET + TP LIMIT). Records exit fills in arrival order."""
+    """Enters LONG via a native OCO bracket (entry MARKET + SL STOP_MARKET +
+    TP LIMIT, ContingencyType.OCO) on the first tick — exactly the construction
+    Phase 3 wires into _submit_native_entry. Records exit fills in arrival order."""
 
     def __init__(self, sl_trigger: float, tp_price: float) -> None:
         super().__init__(config=StrategyConfig(strategy_id="BRACKET-PROBE"))
         self._sl_trigger = sl_trigger
         self._tp_price = tp_price
-        self._entered = False
-        self._bracket_submitted = False
+        self._submitted = False
         self._sl_id = None
         self._tp_id = None
-        # (fill_price, kind) in arrival order; kind in {"SL","TP","ENTRY"}
+        # (fill_price, kind) in arrival order; kind in {"SL","TP","?"}
         self.exit_fills: list[tuple[float, str]] = []
 
     def on_start(self) -> None:
         self.subscribe_trade_ticks(INSTRUMENT_ID)
 
     def on_trade_tick(self, tick: TradeTick) -> None:
-        if not self._entered:
-            self._entered = True
-            self.submit_order(
-                self.order_factory.market(
-                    instrument_id=INSTRUMENT_ID,
-                    order_side=OrderSide.BUY,
-                    quantity=Quantity.from_str(_QTY),
-                )
-            )
-
-    def on_position_opened(self, event) -> None:  # type: ignore[override]
-        if self._bracket_submitted:
+        if self._submitted:
             return
-        self._bracket_submitted = True
-        qty = Quantity.from_str(_QTY)
-        sl = self.order_factory.stop_market(
+        self._submitted = True
+        bracket = self.order_factory.bracket(
             instrument_id=INSTRUMENT_ID,
-            order_side=OrderSide.SELL,
-            quantity=qty,
-            trigger_price=Price.from_str(f"{self._sl_trigger:.1f}"),
-            # CRITICAL for RTB-Flow: aggTrades are TradeTicks, not quotes. The default
-            # stop trigger evaluates bid/ask (never set with trade-only data) so the
-            # stop never fires. LAST_PRICE triggers off the last trade price. Phase 2
-            # MUST submit SL stops with TriggerType.LAST_PRICE.
-            trigger_type=TriggerType.LAST_PRICE,
-            reduce_only=True,
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_str(_QTY),
+            entry_order_type=OrderType.MARKET,
+            sl_order_type=OrderType.STOP_MARKET,
+            sl_trigger_price=Price.from_str(f"{self._sl_trigger:.1f}"),
+            # aggTrades carry no quotes; LAST_PRICE triggers the SL off the last
+            # trade (synthetic quotes feed the venue — see _run / Phase 2.0).
+            sl_trigger_type=TriggerType.LAST_PRICE,
+            tp_order_type=OrderType.LIMIT,
+            tp_price=Price.from_str(f"{self._tp_price:.1f}"),
+            tp_post_only=False,
+            contingency_type=ContingencyType.OCO,
         )
-        tp = self.order_factory.limit(
-            instrument_id=INSTRUMENT_ID,
-            order_side=OrderSide.SELL,
-            quantity=qty,
-            price=Price.from_str(f"{self._tp_price:.1f}"),
-            reduce_only=True,
-        )
-        self._sl_id = sl.client_order_id
-        self._tp_id = tp.client_order_id
-        self.submit_order(sl)
-        self.submit_order(tp)
+        for order in bracket.orders:
+            if order.order_type == OrderType.STOP_MARKET:
+                self._sl_id = order.client_order_id
+            elif order.order_type == OrderType.LIMIT:
+                self._tp_id = order.client_order_id
+        self.submit_order_list(bracket)
 
     def on_order_filled(self, event) -> None:  # type: ignore[override]
         if event.order_side != OrderSide.SELL:
@@ -135,10 +123,6 @@ class _BracketProbe(Strategy):
         cid = event.client_order_id
         kind = "SL" if cid == self._sl_id else ("TP" if cid == self._tp_id else "?")
         self.exit_fills.append((float(event.last_px), kind))
-        # NOTE: OCO sibling cancellation is intentionally NOT done here. It is a
-        # Phase 3 concern (the strategy's real OCO bookkeeping). reduce_only on both
-        # protective orders means the sibling cannot OPEN once the position is flat,
-        # so the FIRST exit fill — which this oracle asserts — is unaffected.
 
 
 def _run(sl_trigger: float, tp_price: float, prices: list[float]) -> _BracketProbe:
@@ -226,36 +210,37 @@ def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:
 
 
 class TestNativeBracketExitOracle:
-    """LONG entry ~50000; SL STOP_MARKET trigger 49000, TP LIMIT 51000.
+    """LONG via native OCO bracket; SL STOP_MARKET trigger 49000, TP LIMIT 51000.
 
-    ONE engine per process (F3): NautilusTrader's Rust logger is process-global and
-    panics on a second in-process engine, so this file keeps a single engine-building
-    test. F1 (TP LIMIT fills by tick order from TradeTicks) was verified separately;
-    the test here proves the harder, previously-blocked case: the SL STOP_MARKET
-    fires intrabar once synthetic quotes are fed (Option (a)).
+    ONE engine per process (F3: NautilusTrader's Rust logger is process-global and
+    panics on a second in-process engine). This single test proves Phase 3's core:
+    a native `ContingencyType.OCO` bracket (a) fires the SL intrabar via synthetic
+    quotes (F2 resolution) AND (b) atomically cancels the TP sibling when SL fills —
+    so a price path that touches SL and THEN the TP level yields EXACTLY ONE exit
+    fill, with no orphan. This is precisely what the Phase 2.1 manual cancel failed
+    to do (it raced: the leftover sibling filled before the async cancel landed).
     """
 
-    def test_native_sl_stop_fires_intrabar_with_synthetic_quotes(self) -> None:
-        """Option (a) proof: with synthetic QuoteTicks derived from the trade stream,
-        the native SL STOP_MARKET triggers and fills intrabar when the tick PATH
-        reaches the SL — resolving the F2 blocker.
-
-        Same bar range a TP test would use; the legacy low->high->close heuristic
-        would exit at SL for the wrong reason (fixed priority). The native bracket
-        exits at SL because the tick path actually reached SL — by tick order.
+    def test_native_oco_bracket_one_fill_no_orphan(self) -> None:
+        """Tick PATH falls to SL (49000) then RISES to the TP level (51000). With
+        native OCO, the SL fills and the TP is cancelled atomically before the price
+        reaches it — exactly ONE exit fill (SL), no orphan, position flat.
         """
-        # A STOP_MARKET triggers at the trigger price but the resulting market order
-        # fills on the NEXT tick — so a trailing tick at/below the trigger is needed
-        # (a LIMIT, by contrast, fills on the touching tick). Both stay < TP, so the
-        # TP LIMIT never fills.
         probe = _run(
             sl_trigger=49_000.0,
             tp_price=51_000.0,
-            prices=[50_000.0, 50_000.0, 50_000.0, 49_500.0, 49_000.0, 48_950.0],
+            # ..., SL trigger 49000, trailing tick to fill the triggered stop, THEN
+            # rise to 51000 (the TP level). A racy/absent OCO would let the TP also
+            # fill here (2 exit fills); native OCO cancels it (1 fill).
+            prices=[50_000.0, 50_000.0, 50_000.0, 49_500.0, 49_000.0, 48_950.0,
+                    51_000.0, 51_000.0],
         )
         assert probe.exit_fills, "no exit fill recorded — bracket did not trigger"
+        assert len(probe.exit_fills) == 1, (
+            f"OCO must yield exactly ONE exit fill (orphan/leftover sibling bug if "
+            f">1); got {probe.exit_fills}"
+        )
         first_price, first_kind = probe.exit_fills[0]
         assert first_kind == "SL", (
-            f"expected exit at SL (49000) when the path reached SL; "
-            f"got {first_kind} @ {first_price}. exit_fills={probe.exit_fills}"
+            f"expected the single exit at SL (49000); got {first_kind} @ {first_price}"
         )

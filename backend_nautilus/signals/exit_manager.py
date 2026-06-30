@@ -259,12 +259,20 @@ class ExitManager:
         current_price: float,
         context: "ContextState",
         now_ms: float,
+        price_levels_owned_externally: bool = False,
     ) -> Optional[ExitSignal]:
         """Evalúa todas las condiciones de salida y retorna la primera que dispara.
 
         Retorna ``None`` si ninguna condición se cumple (mantener posición).
         La llamada es idempotente — no muta ``position`` excepto en
         ``_update_trailing()`` donde actualiza el SL móvil y los watermarks.
+
+        ``price_levels_owned_externally`` (Opción A / bracket mode): cuando True, los
+        chequeos de NIVEL DE PRECIO (SL, TP1, TP2, trailing) se SALTEAN porque el
+        SimulatedExchange los resuelve intrabar vía órdenes nativas. Solo se evalúan
+        las condiciones independientes del nivel (context_invalidation, max_hold,
+        exhaustion). El trailing por nivel queda pendiente de portar a modify nativo
+        (Phase 4), por eso también se saltea aquí.
         """
         config = position.exit_config or ExitConfig()
         _ft = self._freshness_tracker  # alias local para brevedad
@@ -288,7 +296,8 @@ class ExitManager:
         # ── 1. STOP LOSS — prioridad máxima, protección de capital ────────────
         # FIX CRÍTICO: engine.py nunca comparaba precio vs SL en live.
         # Este es el primer chequeo en cada evaluación de 5s.
-        if position.current_sl and self._is_sl_hit(position, current_price):
+        if (not price_levels_owned_externally and position.current_sl
+                and self._is_sl_hit(position, current_price)):
             pnl = self._calc_pnl_pct(position, position.current_sl)
             self._info(
                 "[%s] SL hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
@@ -304,7 +313,7 @@ class ExitManager:
             )
 
         # ── 2. TAKE PROFIT 1 ──────────────────────────────────────────────────
-        if not position.tp1_hit and position.tp1_price:
+        if not price_levels_owned_externally and not position.tp1_hit and position.tp1_price:
             if self._is_tp_hit(position, current_price, position.tp1_price):
                 close_pct = config.tp1_close_pct
                 pnl = self._calc_pnl_pct(position, position.tp1_price)
@@ -322,7 +331,7 @@ class ExitManager:
                 )
 
         # ── 3. TAKE PROFIT 2 — solo si TP1 ya fue ejecutado ──────────────────
-        if position.tp1_hit and position.tp2_price:
+        if not price_levels_owned_externally and position.tp1_hit and position.tp2_price:
             if self._is_tp_hit(position, current_price, position.tp2_price):
                 pnl = self._calc_pnl_pct(position, position.tp2_price)
                 self._info(
@@ -339,7 +348,7 @@ class ExitManager:
                 )
 
         # ── 4. TRAILING STOP — actualizar watermarks, desplazar SL, verificar ─
-        if config.trailing_enabled:
+        if config.trailing_enabled and not price_levels_owned_externally:
             # Price freshness (aggTrade) is already guaranteed by the step 0 gate.
             # Breakeven and percentage trailing are price-only — they run regardless
             # of depth freshness. Structure trailing (which reads VPOC/VWAP from the
