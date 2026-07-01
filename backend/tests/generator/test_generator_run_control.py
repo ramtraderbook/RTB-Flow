@@ -71,6 +71,7 @@ def _make_client():
     mock_storage.save_llm_run = AsyncMock(return_value=None)
     mock_storage.merge_run_config_json = AsyncMock(return_value=None)
     mock_storage.mark_run_stopped = AsyncMock(return_value=None)
+    mock_storage.mark_run_error = AsyncMock(return_value=None)
     mock_storage.get_run_detail = AsyncMock(return_value=None)
     mock_storage.request_stop = AsyncMock(return_value=None)
     R._storage = mock_storage
@@ -182,6 +183,38 @@ def test_status_idle_when_process_dead_and_db_terminal(tmp_path):
     assert resp.json() == {"status": "idle"}
 
 
+def test_status_progress_shape_matches_ws_payload(tmp_path):
+    """JD Round 3 G3.3: `get_run_detail` returns raw DB columns
+    (total_generated/total_tested/total_passed/total_failed), but
+    ProgressPanel.jsx reads the WS-shape keys the watchers send
+    (total_strategies/tested/passed/failed) — a reload during an active run
+    used to silently show 0/0/0/1 counters until the next WS push. /status
+    must return the same field names a live WS update would."""
+    client, R, mock_storage, mock_proc, run_id = _start_auto_run(tmp_path)
+
+    mock_storage.get_run_detail = AsyncMock(return_value={
+        "run_id": run_id,
+        "status": "in_progress",
+        "total_generated": 10,
+        "total_tested": 3,
+        "total_passed": 1,
+        "total_failed": 2,
+        "elapsed_seconds": 42,
+    })
+
+    resp = client.get("/api/generator/status")
+    assert resp.status_code == 200
+    progress = resp.json()["progress"]
+    assert progress["total_strategies"] == 10
+    assert progress["tested"] == 3
+    assert progress["passed"] == 1
+    assert progress["failed"] == 2
+    assert progress["elapsed_seconds"] == 42
+    assert progress["run_type"] == "auto"
+    # Raw DB field names must NOT leak through unmapped.
+    assert "total_generated" not in progress
+
+
 def test_status_running_survives_backend_restart_no_process_handle(tmp_path):
     """If the backend restarted, _current_process is None but the detached
     worker may still be running — DB non-terminal status must still report
@@ -249,6 +282,58 @@ def test_launch_failure_clears_run_state_no_permanent_409(tmp_path):
     assert resp2.status_code == 200, resp2.text
 
 
+def test_launch_failure_auto_marks_db_row_error(tmp_path):
+    """JD Round 3 G1.1: `save_manual_run_config` inserts the row as
+    'pending' BEFORE `_launch_nautilus_worker`. If the launch raises, the
+    old code only cleared the in-memory globals, leaving that DB row
+    'pending' forever (invisible to TERMINAL_RUN_STATUSES — a phantom run
+    in GET /runs). `test_launch_failure_clears_run_state_no_permanent_409`
+    mocks `save_manual_run_config` so it cannot see the row directly; this
+    test instead asserts the conn-based `storage.mark_run_error` cleanup
+    call actually happened with the run's id, which is the observable proxy
+    for "the row now ends 'error'" (see storage.mark_run_error docstring —
+    it issues `UPDATE ... SET status = 'error' ... WHERE run_id = ?`)."""
+    fake_python = str(tmp_path / "python.exe")
+    (tmp_path / "python.exe").write_text("fake")
+
+    client, R, mock_storage = _make_client()
+
+    with patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
+         patch("backend.api.generator_routes._launch_nautilus_worker", side_effect=RuntimeError("spawn failed")):
+        resp = client.post("/api/generator/run", json={"mode": "auto", "use_nautilus": True})
+
+    assert resp.status_code == 500
+    mock_storage.mark_run_error.assert_awaited_once()
+    call_args = mock_storage.mark_run_error.await_args
+    run_id_arg = call_args.args[0] if call_args.args else call_args.kwargs.get("run_id")
+    assert run_id_arg is not None and run_id_arg.startswith("gen_")
+
+
+def test_launch_failure_manual_marks_db_row_error(tmp_path):
+    """JD Round 3 G1.1: MANUAL has the SAME phantom-row gap — `run_manual`
+    persists the row (status='pending') before `_launch_nautilus_worker`,
+    and (unlike AUTO) previously had NO try/except around that call at all.
+    A launch failure must still close the row as 'error'."""
+    fake_python = str(tmp_path / "python.exe")
+    (tmp_path / "python.exe").write_text("fake")
+
+    client, R, mock_storage = _make_client()
+
+    with patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
+         patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._launch_nautilus_worker", side_effect=RuntimeError("spawn failed")):
+        resp = client.post("/api/generator/run-manual", json={"yaml_content": MINIMAL_YAML})
+
+    assert resp.status_code == 500
+    assert R._current_run_id is None, "MANUAL must not leave a dangling _current_run_id on launch failure"
+    mock_storage.mark_run_error.assert_awaited_once()
+    call_args = mock_storage.mark_run_error.await_args
+    run_id_arg = call_args.args[0] if call_args.args else call_args.kwargs.get("run_id")
+    assert run_id_arg is not None and run_id_arg.startswith("gen_manual_")
+
+
 # ── FIX #6: AUTO pause/resume -> 501; MANUAL must NOT regress ────────────
 
 
@@ -266,27 +351,29 @@ def test_resume_auto_returns_501(tmp_path):
     R._engine.request_resume.assert_not_called()
 
 
-def test_pause_manual_still_calls_engine(tmp_path):
-    """MUST-CARRY: gen_manual_ starts with gen_ — _is_auto_run must exclude
-    it explicitly, or MANUAL pause/resume breaks (regression the spec
-    forbids)."""
+def test_pause_manual_returns_501(tmp_path):
+    """JD Round 3 G2: MANUAL also runs as a Nautilus subprocess
+    (`_launch_nautilus_worker`), so `engine.request_pause()` is a no-op lie
+    for it too — extend the AUTO honest-501-reject to MANUAL. Supersedes the
+    old `test_pause_manual_still_calls_engine` (which asserted the
+    now-fixed no-op lie)."""
     client, R, mock_storage, mock_proc, run_id = _start_manual_run(tmp_path)
     assert run_id.startswith("gen_manual_")
 
     resp = client.post("/api/generator/pause", json={"run_id": run_id})
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "pause_requested"
-    R._engine.request_pause.assert_called_once()
+    assert resp.status_code == 501
+    R._engine.request_pause.assert_not_called()
 
 
-def test_resume_manual_still_calls_engine(tmp_path):
+def test_resume_manual_returns_501(tmp_path):
+    """JD Round 3 G2: see test_pause_manual_returns_501 — same honest reject
+    for resume. Supersedes the old test_resume_manual_still_calls_engine."""
     client, R, mock_storage, mock_proc, run_id = _start_manual_run(tmp_path)
     assert run_id.startswith("gen_manual_")
 
     resp = client.post("/api/generator/resume", json={"run_id": run_id})
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "resume_requested"
-    R._engine.request_resume.assert_called_once()
+    assert resp.status_code == 501
+    R._engine.request_resume.assert_not_called()
 
 
 def test_is_auto_run_discriminator():
@@ -295,3 +382,30 @@ def test_is_auto_run_discriminator():
     assert _is_auto_run("gen_1700000000") is True
     assert _is_auto_run("gen_manual_1700000000") is False
     assert _is_auto_run("llm_abc123") is False
+
+
+def test_llm_pause_route_unaffected_by_subprocess_guard(tmp_path):
+    """JD Round 3 G2: the dedicated LLM pause route (/llm/runs/{id}/pause)
+    is a separate code path (DB pause_requested flag, no
+    _is_auto_run/_is_subprocess_run gate) and must NOT start returning 501
+    after extending the generic /pause guard to MANUAL."""
+    client, R, mock_storage = _make_client()
+    run_id = "llm_1700000000"
+    R._current_run_id = run_id
+    mock_storage.request_llm_pause = AsyncMock(return_value=None)
+
+    resp = client.post(f"/api/generator/llm/runs/{run_id}/pause")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "pause_requested"
+
+
+def test_is_subprocess_run_discriminator():
+    """JD Round 3 G2: the new predicate used by pause/resume — covers AUTO
+    AND MANUAL (both `gen_` prefixed), unlike `_is_auto_run` which
+    deliberately excludes MANUAL for other callers. LLM (`llm_`) stays
+    excluded — it has its own dedicated pause/resume route."""
+    from backend.api.generator_routes import _is_subprocess_run
+
+    assert _is_subprocess_run("gen_1700000000") is True
+    assert _is_subprocess_run("gen_manual_1700000000") is True
+    assert _is_subprocess_run("llm_abc123") is False

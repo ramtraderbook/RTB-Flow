@@ -88,7 +88,7 @@ def _reject_legacy_engine_or_400(use_nautilus: bool) -> None:
 
 _current_run_id: str | None = None   # run_id del task en curso (o None)
 _current_task: asyncio.Task | None = None
-_current_process: subprocess.Popen | None = None  # proceso LLM separado (o None)
+_current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUTO/MANUAL/LLM comparten este slot; o None)
 
 
 # ── Modelos Pydantic ──────────────────────────────────────────────────────────
@@ -627,7 +627,7 @@ async def start_run(body: RunBody) -> dict:
         _current_run_id = None
         raise HTTPException(status_code=500, detail=str(exc))
 
-    # ── Nautilus dispatch — early return when use_nautilus=True ──────────────────
+    # ── Nautilus dispatch (legacy engine retired — always Nautilus, see engine_policy.py) ──
     import dataclasses as _dc
     run_id = anticipated_run_id
     config_dict = {
@@ -688,14 +688,33 @@ async def start_run(body: RunBody) -> dict:
     db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
     try:
         n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
-    except Exception as exc:
+    except HTTPException as exc:
         # Phantom-run guard: a raise here must not leave _current_run_id
         # permanently set (every future POST /run would 409 forever with no
         # subprocess to recover from). Mirrors the save_manual_run_config
-        # cleanup above.
+        # cleanup above. The launcher already raises a structured
+        # HTTPException (JD R3 G3.1) — re-raise it AS-IS instead of
+        # rewrapping into a generic 500 that loses the detail.
+        logger.error("Error lanzando Nautilus auto worker para run %s: %s", run_id, exc.detail)
+        _current_run_id = None
+        _current_process = None
+        try:
+            await storage.mark_run_error(run_id, f"Error lanzando worker: {exc.detail}")
+        except Exception:
+            logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
+        raise
+    except Exception as exc:
+        # Phantom-run guard (JD R3 G1.1): the DB row was already inserted
+        # above (status='pending') — a raise here must both clear the
+        # in-memory state AND close the DB row as 'error', or it survives
+        # forever as a phantom 'pending' run in GET /runs.
         logger.error("Error lanzando Nautilus auto worker para run %s: %s", run_id, exc)
         _current_run_id = None
         _current_process = None
+        try:
+            await storage.mark_run_error(run_id, f"Error lanzando worker: {exc}")
+        except Exception:
+            logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
         raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_process = n_proc
 
@@ -881,7 +900,27 @@ async def run_manual(body: RunManualBody) -> dict:
     data_dir = getattr(engine, "data_dir", "data")
 
     # ── Nautilus dispatch (legacy engine retired — always Nautilus) ───────────
-    n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+    # Phantom-run guard (JD R3 G1.1): same gap as AUTO's start_run — the DB row
+    # was already inserted above (status='pending'). MANUAL never set
+    # _current_run_id/_current_process before this point, so there is no
+    # in-memory state to clear here, but the DB row still needs to be closed
+    # as 'error' or it survives forever as a phantom 'pending' run.
+    try:
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+    except HTTPException as exc:
+        logger.error("Error lanzando Nautilus manual worker para run %s: %s", run_id, exc.detail)
+        try:
+            await storage.mark_run_error(run_id, f"Error lanzando worker: {exc.detail}")
+        except Exception:
+            logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
+        raise
+    except Exception as exc:
+        logger.error("Error lanzando Nautilus manual worker para run %s: %s", run_id, exc)
+        try:
+            await storage.mark_run_error(run_id, f"Error lanzando worker: {exc}")
+        except Exception:
+            logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
+        raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_run_id = run_id
     _current_process = n_proc
 
@@ -1015,14 +1054,29 @@ def _is_auto_run(run_id: str) -> bool:
     return run_id.startswith("gen_") and not run_id.startswith("gen_manual_")
 
 
+def _is_subprocess_run(run_id: str) -> bool:
+    """True si `run_id` corre como subprocess Nautilus (AUTO o MANUAL).
+
+    Both AUTO (`gen_...`) and MANUAL (`gen_manual_...`) launch via
+    `_launch_nautilus_worker` — neither has an in-process engine loop that
+    `engine.request_pause/resume()` can actually affect. `gen_manual_`
+    already starts with `gen_`, so a single `startswith("gen_")` check
+    covers both without the `_is_auto_run` AUTO-only exclusion. LLM runs
+    (`llm_...`) are untouched — they use the dedicated
+    `/llm/runs/{id}/pause` route, a fully separate code path.
+    """
+    return run_id.startswith("gen_")
+
+
 @router.post("/pause")
 async def pause_run(body: StopBody) -> dict:
     """Solicita pausar el run en curso.
 
-    AUTO corre en un subprocess Nautilus sin mecanismo de pausa cooperativa
-    todavía implementado — rechazo honesto en vez de silenciosamente no
-    hacer nada (engine.request_pause() no tiene ningún efecto sobre un
-    subprocess separado).
+    AUTO y MANUAL corren en un subprocess Nautilus sin mecanismo de pausa
+    cooperativa todavía implementado — rechazo honesto en vez de
+    silenciosamente no hacer nada (engine.request_pause() no tiene ningún
+    efecto sobre un subprocess separado; ambos lanzan vía
+    `_launch_nautilus_worker`, ver JD Round 3 G2).
     """
     global _current_run_id
 
@@ -1035,10 +1089,10 @@ async def pause_run(body: StopBody) -> dict:
             detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
         )
 
-    if _is_auto_run(_current_run_id):
+    if _is_subprocess_run(_current_run_id):
         raise HTTPException(
             status_code=501,
-            detail="Pause no está implementado para runs AUTO (subprocess Nautilus). Usa /stop.",
+            detail="Pause no está implementado para runs AUTO/MANUAL (subprocess Nautilus). Usa /stop.",
         )
 
     engine = _get_engine()
@@ -1051,7 +1105,7 @@ async def pause_run(body: StopBody) -> dict:
 async def resume_run(body: StopBody) -> dict:
     """Reanuda un run pausado.
 
-    AUTO: ver docstring de pause_run — mismo rechazo honesto.
+    AUTO/MANUAL: ver docstring de pause_run — mismo rechazo honesto.
     """
     global _current_run_id
 
@@ -1064,10 +1118,10 @@ async def resume_run(body: StopBody) -> dict:
             detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
         )
 
-    if _is_auto_run(_current_run_id):
+    if _is_subprocess_run(_current_run_id):
         raise HTTPException(
             status_code=501,
-            detail="Resume no está implementado para runs AUTO (subprocess Nautilus). Usa /stop.",
+            detail="Resume no está implementado para runs AUTO/MANUAL (subprocess Nautilus). Usa /stop.",
         )
 
     engine = _get_engine()
@@ -1108,7 +1162,48 @@ async def get_status() -> dict:
     if not (process_alive or db_non_terminal):
         return {"status": "idle"}
 
-    return {"status": "running", "progress": run_detail}
+    return {"status": "running", "progress": _run_detail_to_ws_progress(run_id, run_detail)}
+
+
+def _run_detail_to_ws_progress(run_id: str, run_detail: dict) -> dict:
+    """Map the DB-backed `generator_runs` row shape to the SAME field names
+    the WS `generator_progress` payload uses (JD Round 3 G3.3).
+
+    `get_run_detail` returns raw `generator_runs` columns
+    (`total_generated`, `total_tested`, `total_passed`, `total_failed`), but
+    the frontend's `ProgressPanel` reads the WS-shape keys the watchers
+    (`_watch_auto_nautilus` / `_watch_nautilus_subprocess`) send over
+    WebSocket instead: `total_strategies`, `tested`, `passed`, `failed`.
+    Returning the raw DB row here meant a page reload during an active run
+    showed 0/0/0 counters (all key lookups miss) until the next WS push
+    corrected them. This keeps `run_id`/`status` (already correct — the
+    frontend and the existing tests read those) and adds the WS-named
+    aliases so a fresh GET /status reload renders identically to a live WS
+    update.
+    """
+    # run_type here mirrors the LITERAL "auto"/"manual" the watchers put on
+    # their WS payload (generator_routes.py:738/944) — NOT the DB `run_type`
+    # column (defaults to 'combinator', a different vocabulary), so a page
+    # reload reports the same value a live WS update would.
+    if run_id.startswith("gen_manual_"):
+        ws_run_type = "manual"
+    elif run_id.startswith("gen_"):
+        ws_run_type = "auto"
+    else:
+        ws_run_type = run_detail.get("run_type")
+
+    return {
+        "run_id": run_detail.get("run_id", run_id),
+        "status": run_detail.get("status", ""),
+        "run_type": ws_run_type,
+        "total_strategies": run_detail.get("total_generated", 0),
+        "tested": run_detail.get("total_tested", 0),
+        "passed": run_detail.get("total_passed", 0),
+        "failed": run_detail.get("total_failed", 0),
+        "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
+        "estimated_remaining_seconds": 0,
+        "current_strategy": "",
+    }
 
 
 @router.get("/runs")

@@ -1438,6 +1438,35 @@ class GeneratorStorage:
 
         await conn.commit()
 
+    async def mark_run_error(self, run_id: str, error: str) -> None:
+        """Marca el run como 'error' (terminal — ver TERMINAL_RUN_STATUSES).
+
+        Deliberadamente distinto de `mark_run_failed` (que escribe 'failed',
+        usado por los paths LLM y NO tocado acá — ver JD Round 5 / D5 y
+        fix-auto-subprocess-control). Espejo del helper conn-based
+        `_mark_run_failed` de `worker.py`/`nautilus_batch_worker.py`, pero vía
+        `GeneratorStorage` porque el caller (generator_routes.py) corre en el
+        proceso backend principal, no en el subprocess worker.
+
+        Usado por el phantom-run guard de start_run/run_manual: si
+        `_launch_nautilus_worker` raisea DESPUÉS de que la fila ya fue
+        insertada en DB (status='pending'), esta fila debe cerrarse en
+        'error' — de lo contrario queda 'pending' para siempre (no está en
+        TERMINAL_RUN_STATUSES) como un run fantasma en GET /runs.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            UPDATE generator_runs
+            SET status = 'error', completed_at = ?, updated_at = ?, error_message = ?
+            WHERE run_id = ?
+            """,
+            (now_iso, now_iso, error[:2000], run_id),
+        )
+        await conn.commit()
+
     async def mark_run_failed(self, run_id: str, error: str) -> None:
         """Marca el run como fallido y guarda el mensaje de error en config_json."""
         conn = self._db._conn
