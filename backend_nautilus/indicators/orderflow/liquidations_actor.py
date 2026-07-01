@@ -139,6 +139,11 @@ class LiquidationActor(Actor):
             events: List of forceOrder dicts with keys: timestamp (ms), price,
                     quantity, side (BUY/SELL).
         """
+        if not events:
+            self._has_data = False
+            self._publish_none()
+            return
+
         for ev in events:
             self._calc.add_liquidation(ev)
         self._has_data = True

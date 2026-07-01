@@ -375,6 +375,20 @@ class TestLiquidationActorAbsentData:
             val = indicators.get(key)
             assert val is None, f"Expected None for {key}, got {val!r}"
 
+    @pytest.mark.skipif(not _LIQUIDATION_ACTOR_IMPORTED, reason="LiquidationActor not yet created")
+    def test_actor_empty_seed_publishes_none_for_all_keys(self):
+        """Empty liquidation seed is absent data, not a valid zero-liquidation state."""
+        from backend_nautilus.registry.adapter import RegistryAdapter
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(registry=registry)
+
+        actor.seed_events([])
+
+        assert actor._has_data is False
+        for key in _all_flat_keys():
+            assert registry.get(key) is None, f"Expected None for {key} after empty seed"
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # Test 6: LiquidationActor — no wall-clock leak (sub-slice 2)
