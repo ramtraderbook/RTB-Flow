@@ -159,3 +159,34 @@ Static checks:
 git diff --check
 python -m py_compile backend_nautilus/backtest/config.py backend_nautilus/backtest/data_loader.py backend_nautilus/backtest/engine_runner.py backend_nautilus/backtest/cache.py backend_nautilus/backtest/nautilus_cache.py scripts/build_cache_nautilus.py
 ```
+
+## Review Fix — Warmed Cache Evaluator Identity
+
+Status: complete.
+
+### Files changed
+
+- `backend_nautilus/backtest/nautilus_cache_evaluator.py`
+- `scripts/run_backtest_nautilus.py`
+- `backend_nautilus/tests/test_cache_contract.py`
+
+### Evidence
+
+Reviewer found that cache build could create warmed Imbalance cache identities, but the evaluator always resolved the default cold cache context. Fixed by adding warmup settings to both single and batch cache evaluators and forwarding `--imbalance-warmup-days` from `scripts/run_backtest_nautilus.py`.
+
+```text
+pytest backend_nautilus/tests/test_cache_contract.py backend_nautilus/tests/test_batch_evaluator.py -q
+33 passed, 3 skipped in 1.77s
+```
+
+```text
+pytest backend_nautilus/tests/test_cache_key_from_context.py \n  backend_nautilus/tests/test_cache_build_core_chunk_math.py \n  backend_nautilus/tests/test_data_loader.py \n  backend_nautilus/tests/test_imbalance_warmup.py -q
+33 passed in 1.27s
+```
+
+### Implemented contracts
+
+- `evaluate_from_nautilus_cache()` can resolve warmed cache keys.
+- `batch_evaluate_from_nautilus_cache()` can resolve warmed cache keys.
+- Cold evaluator no longer silently consumes warmed cache artifacts; it detects stale identity.
+- `scripts/run_backtest_nautilus.py --imbalance-warmup-days N --use-nautilus-cache` forwards matching evaluator identity.

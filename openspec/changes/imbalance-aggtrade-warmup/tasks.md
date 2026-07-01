@@ -27,7 +27,7 @@
 
 ## Slice 3 — Docs / Verification
 
-- [ ] 3.1 Update `manual/INDICATOR_MODULES_3X.md` to say klines are still forbidden, aggTrades warmup is supported if implemented.
+- [x] 3.1 Update `manual/INDICATOR_MODULES_3X.md` to say klines are still forbidden, aggTrades warmup is supported if implemented.
 - [x] 3.2 Run targeted regression.
 - [x] 3.3 Save apply progress to Engram.
 

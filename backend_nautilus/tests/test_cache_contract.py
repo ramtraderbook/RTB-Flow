@@ -25,7 +25,10 @@ from backend_nautilus.backtest.cache import (
     imbalance_warmup_actor_plan_metadata,
     resolve_nautilus_cache_context,
 )
-from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+from backend_nautilus.backtest.nautilus_cache_evaluator import (
+    batch_evaluate_from_nautilus_cache,
+    evaluate_from_nautilus_cache,
+)
 
 # Import the new coverage checker — it does NOT exist yet (RED phase).
 # pylint: disable=import-error,no-name-in-module
@@ -131,6 +134,101 @@ def test_imbalance_warmup_metadata_changes_cache_actor_plan_hash():
 def test_imbalance_warmup_cache_metadata_requires_positive_lookback_when_enabled():
     with pytest.raises(ValueError, match="lookback"):
         imbalance_warmup_actor_plan_metadata(enabled=True, lookback_days=0)
+
+
+def test_evaluator_can_load_imbalance_warmup_cache_identity(tmp_path):
+    context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(
+            default_actor_plan_metadata(),
+            enabled=True,
+            lookback_days=2,
+        ),
+    )
+    key = _key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )
+    CacheStorage(tmp_path).save(_day_cache(key))
+
+    _trades, metrics, _strategy = evaluate_from_nautilus_cache(
+        strategy_name=STRATEGY_NAME,
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=tmp_path,
+        execution_mode="compat_fixed_slippage",
+        imbalance_warmup_enabled=True,
+        imbalance_warmup_lookback_days=2,
+    )
+
+    assert metrics["cache_stats"]["actor_plan_hash"] == context.actor_plan_hash
+    assert metrics["cache_stats"]["validated_dates"] == ["2026-03-10"]
+
+
+def test_batch_evaluator_can_load_imbalance_warmup_cache_identity(tmp_path):
+    context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(
+            default_actor_plan_metadata(),
+            enabled=True,
+            lookback_days=1,
+        ),
+    )
+    key = _key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )
+    CacheStorage(tmp_path).save(_day_cache(key))
+
+    result = batch_evaluate_from_nautilus_cache(
+        [STRATEGY_NAME],
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=tmp_path,
+        execution_mode="compat_fixed_slippage",
+        imbalance_warmup_enabled=True,
+        imbalance_warmup_lookback_days=1,
+    )
+
+    _trades, metrics, _strategy = result[STRATEGY_NAME]
+    assert metrics["cache_stats"]["actor_plan_hash"] == context.actor_plan_hash
+    assert metrics["cache_stats"]["validated_dates"] == ["2026-03-10"]
+
+
+def test_cold_evaluator_does_not_load_warmed_cache_identity(tmp_path):
+    context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(
+            default_actor_plan_metadata(),
+            enabled=True,
+            lookback_days=1,
+        ),
+    )
+    CacheStorage(tmp_path).save(_day_cache(_key(
+        date="2026-03-10",
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+    )))
+
+    with pytest.raises(CacheStaleError):
+        evaluate_from_nautilus_cache(
+            strategy_name=STRATEGY_NAME,
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+            strategies_dir=str(STRATEGIES_DIR),
+            cache_dir=tmp_path,
+            execution_mode="compat_fixed_slippage",
+        )
 
 
 def test_canonical_day_cache_roundtrip_persists_schema_source_and_metadata(tmp_path):

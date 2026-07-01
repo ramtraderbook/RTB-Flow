@@ -2078,7 +2078,7 @@ El ImbalanceCalculator funciona en **5 timeframes simultáneos**. El historial s
 
 **¿Se resetea el historial?** No directamente. El `_history` es un `deque` de barras cerradas — al llenarse, descarta la más antigua (FIFO). El `_footprint` (barra en curso) se resetea a 0 en cada cierre de período.
 
-**¿Hay seed histórico desde klines?** No — las klines de Binance solo proveen OHLCV total, no la distribución por nivel de $10. El imbalance requiere datos tick-by-tick. El historial se construye orgánicamente desde el arranque del backend.
+**¿Hay seed histórico desde klines?** No — las klines de Binance solo proveen OHLCV total, no la distribución por nivel de $10. El imbalance requiere datos tick-by-tick. En Nautilus, el seed histórico soportado es **solo desde aggTrades** (`--imbalance-warmup-days`, opt-in), aplicando el límite estricto `timestamp < replay_start_ms`; si no se habilita, el historial se construye orgánicamente desde el arranque/replay.
 
 #### Parámetros
 

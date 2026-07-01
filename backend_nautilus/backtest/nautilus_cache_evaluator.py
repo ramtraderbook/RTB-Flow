@@ -20,6 +20,8 @@ from backend_nautilus.backtest.cache import (
     CacheStorage,
     DayCache,
     RegistrySnapshot,
+    actor_plan_with_imbalance_warmup,
+    default_actor_plan_metadata,
     resolve_nautilus_cache_context,
 )
 
@@ -423,6 +425,25 @@ def _finalize_strategy(
     return all_trades, metrics, ctx.strategy
 
 
+def _resolve_cache_context(
+    *,
+    symbol: str,
+    execution_mode: str,
+    imbalance_warmup_enabled: bool,
+    imbalance_warmup_lookback_days: int,
+):
+    actor_plan = actor_plan_with_imbalance_warmup(
+        default_actor_plan_metadata(),
+        enabled=imbalance_warmup_enabled,
+        lookback_days=imbalance_warmup_lookback_days,
+    )
+    return resolve_nautilus_cache_context(
+        symbol=symbol,
+        execution_mode=execution_mode,
+        actor_plan=actor_plan,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -440,6 +461,8 @@ def evaluate_from_nautilus_cache(
     cache_dir: str | Path = "",
     execution_mode: str = "compat_fixed_slippage",
     symbol: str = "btcusdt",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
     verbose: bool = False,
 ) -> tuple[list[dict], dict, Any]:
     """Run a SCREENING backtest from strict Nautilus-native cache artifacts."""
@@ -455,7 +478,12 @@ def evaluate_from_nautilus_cache(
         strategies_dir = str(root / "backend" / "signals" / "strategies")
 
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
-    cache_ctx = resolve_nautilus_cache_context(symbol=symbol, execution_mode=execution_mode)
+    cache_ctx = _resolve_cache_context(
+        symbol=symbol,
+        execution_mode=execution_mode,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
+    )
     requested_dates = _requested_dates(date_from, date_to)
     keys = [
         CacheKey(
@@ -526,6 +554,8 @@ def batch_evaluate_from_nautilus_cache(
     cache_dir: str | Path = "",
     execution_mode: str = "compat_fixed_slippage",
     symbol: str = "btcusdt",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
     verbose: bool = False,
 ) -> dict[str, tuple[list[dict], dict, Any]]:
     """Run SCREENING backtests for N strategies sharing one DayCache load.
@@ -562,7 +592,12 @@ def batch_evaluate_from_nautilus_cache(
         strategies_dir = str(root / "backend" / "signals" / "strategies")
 
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
-    cache_ctx = resolve_nautilus_cache_context(symbol=symbol, execution_mode=execution_mode)
+    cache_ctx = _resolve_cache_context(
+        symbol=symbol,
+        execution_mode=execution_mode,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
+    )
     requested_dates = _requested_dates(date_from, date_to)
     keys = [
         CacheKey(

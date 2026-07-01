@@ -228,6 +228,15 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Use Nautilus-native indicator cache (SCREENING only; fresh replay required for validation).",
     )
     parser.add_argument(
+        "--imbalance-warmup-days",
+        type=int,
+        default=0,
+        help=(
+            "Opt-in Imbalance aggTrades pre-start warmup lookback in UTC days. "
+            "For cache screening, must match the cache build setting. Default 0 keeps cold behavior."
+        ),
+    )
+    parser.add_argument(
         "--cache-dir",
         default=os.path.join(PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"),
         help="Nautilus-native cache directory for --use-nautilus-cache. Default: data/nautilus_indicator_cache/btcusdt_precise.",
@@ -1312,6 +1321,8 @@ def main() -> None:
         taker_fee=args.fees_pct / 100.0,
         data_dir=str(DATA_DIR),
         verbose=args.verbose,
+        imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
+        imbalance_warmup_lookback_days=args.imbalance_warmup_days,
     )
 
     # ── Fail-fast: L2 is blocked; native trade fills use explicit gate metadata ───
@@ -1388,6 +1399,8 @@ def main() -> None:
             cache_dir=args.cache_dir,
             execution_mode=config.execution_mode,
             symbol=args.symbol,
+            imbalance_warmup_enabled=config.imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=config.imbalance_warmup_lookback_days,
             verbose=show_progress,
         )
 
