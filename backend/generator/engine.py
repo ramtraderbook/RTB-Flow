@@ -1,14 +1,10 @@
 """
 GeneratorEngine — Orquestador del pipeline de generación de estrategias (RTB-Flow v1.0)
 
-Pipeline completo:
-  1. GeneratorConfig (del frontend vía API)
-  2. Genera estrategias  →  StrategyCombinator
-  3. Backtestea cada una →  BacktestReplay (YAML temporal por estrategia)
-  4. Evalúa fitness      →  FitnessEvaluator
-  5. Filtra             →  FitnessFilters
-  6. Reporta progreso   →  callbacks (WebSocket)
-  7. Retorna            →  GeneratorResult con las que pasaron, ordenadas por fitness_score
+Entry point vivo: run_llm() delega el loop completo (generar → backtestear vía
+Nautilus Cribado/Replay → evaluar fitness → persistir) a StrategyIterator
+(backend/generator/llm_designer/iterator.py). Este engine solo orquesta
+progreso/pause/stop y el puente de callbacks WebSocket.
 """
 
 from __future__ import annotations
@@ -18,19 +14,14 @@ import dataclasses
 import inspect
 import logging
 import os
-import random
-import shutil
-import tempfile
 import time
-from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Optional
 
 import yaml
 
 from backend.backtest.config import BacktestConfig
-from backend.backtest.replay import BacktestReplay
 from backend.generator.combinator import StrategyCombinator
-from backend.generator.fitness import FitnessEvaluator, FitnessFilters, FitnessResult
+from backend.generator.fitness import FitnessResult
 from backend.generator.llm_designer.iterator import StrategyIterator
 from backend.generator.llm_designer.models import (
     DesignerConfig,
@@ -293,138 +284,6 @@ class GeneratorEngine:
         )
         return summary
 
-    # ── Backtest individual ───────────────────────────────────────────────────
-
-    async def _backtest_single(
-        self,
-        strategy_dict: dict,
-        config: GeneratorConfig,
-    ) -> tuple[dict, list, list]:
-        """Backtestea una estrategia individual via BacktestReplay.
-
-        Flujo:
-        1. Escribe el strategy_dict como YAML en un directorio temporal.
-        2. Crea BacktestConfig apuntando a ese archivo.
-        3. Ejecuta BacktestReplay().run() con strategies_dir=tmpdir.
-        4. Extrae y retorna (metrics, equity_curve, trades).
-        5. Limpia el tmpdir en el bloque finally.
-
-        Raises:
-            RuntimeError: si BacktestReplay no encuentra datos (propagado al caller).
-            Exception:    cualquier otro error (también propagado).
-        """
-        tmpdir = tempfile.mkdtemp(prefix="rtb_gen_")
-        try:
-            # Escribir YAML en el directorio temporal
-            safe_name = strategy_dict.get("name", "strategy").replace("/", "_")
-            yaml_path = os.path.join(tmpdir, f"{safe_name}.yaml")
-            with open(yaml_path, "w", encoding="utf-8") as fh:
-                yaml.dump(
-                    strategy_dict,
-                    fh,
-                    default_flow_style=False,
-                    allow_unicode=True,
-                    sort_keys=False,
-                )
-
-            bt_config = self._make_backtest_config(yaml_path, config)
-
-            # ── Fast path: indicator stream cache ─────────────────────────
-            # Si hay cache disponible cubriendo el rango [date_from, date_to]
-            # y el modo es compatible (precise, no full), usar Capa 1
-            # (replay_strategy_from_cache) en lugar de full replay.
-            # Speedup ~70x por strategy. Determinismo y fidelity garantizados
-            # por test_indicator_cache_fidelity.
-            cache_path = self._resolve_cache_dir(config, bt_config)
-            if cache_path is not None and self._cache_covers_range(
-                cache_path, config.date_from, config.date_to
-            ):
-                from backend.backtest.indicator_cache import replay_strategy_from_cache
-                logger.info(
-                    "Usando indicator cache para '%s' (%s → %s) — skip full replay",
-                    strategy_dict.get("name", "?"), config.date_from, config.date_to,
-                )
-                cache_result = await replay_strategy_from_cache(
-                    cache_path=cache_path,
-                    strategy_yaml_path=yaml_path,
-                    config=bt_config,
-                    date_from=config.date_from,
-                    date_to=config.date_to,
-                )
-                return (
-                    cache_result.get("metrics", {}),
-                    cache_result.get("equity_curve", []),
-                    cache_result.get("trades", []),
-                )
-
-            # ── Fallback: full replay con watchdog ────────────────────────
-            replay = BacktestReplay()
-
-            # Watchdog: si replay._last_timestamp no avanza en STALL_TIMEOUT_S
-            # segundos, cancelar el task. Cubre hangs reales del replay/simulator
-            # donde un bloqueo sincrónico (parquet corrupto, indicador roto,
-            # signal_engine.evaluate frozen) no responde al stop cooperativo.
-            STALL_TIMEOUT_S = 240.0
-            WATCHDOG_INTERVAL_S = 15.0
-
-            run_task = asyncio.create_task(
-                replay.run(bt_config, strategies_dir=tmpdir),
-                name=f"replay-{strategy_dict.get('name', 'strategy')}",
-            )
-            stall_state = {"last_ts": 0, "last_seen_at": time.time(), "stalled": False}
-
-            async def _stall_watchdog() -> None:
-                while not run_task.done():
-                    try:
-                        await asyncio.sleep(WATCHDOG_INTERVAL_S)
-                    except asyncio.CancelledError:
-                        return
-                    if run_task.done():
-                        return
-                    cur_ts = int(getattr(replay, "_last_timestamp", 0) or 0)
-                    now = time.time()
-                    if cur_ts != stall_state["last_ts"]:
-                        stall_state["last_ts"] = cur_ts
-                        stall_state["last_seen_at"] = now
-                        continue
-                    silent_for = now - stall_state["last_seen_at"]
-                    if silent_for > STALL_TIMEOUT_S:
-                        logger.error(
-                            "Backtest STALLED: sin avance en %.0fs (último ts simulado=%d). "
-                            "Cancelando replay para '%s'.",
-                            silent_for, cur_ts, strategy_dict.get("name", "?"),
-                        )
-                        stall_state["stalled"] = True
-                        run_task.cancel()
-                        return
-
-            wd_task = asyncio.create_task(_stall_watchdog(), name="backtest-watchdog")
-            try:
-                result = await run_task
-            except asyncio.CancelledError:
-                if stall_state["stalled"]:
-                    raise RuntimeError(
-                        f"Backtest hang detectado: sin avance en >{STALL_TIMEOUT_S:.0f}s "
-                        f"(último ts simulado={stall_state['last_ts']}). "
-                        "Revisá el log del worker para ver el último día/segmento procesado."
-                    )
-                raise
-            finally:
-                if not wd_task.done():
-                    wd_task.cancel()
-                    try:
-                        await wd_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-
-            return (
-                result.get("metrics", {}),
-                result.get("equity_curve", []),
-                result.get("trades", []),
-            )
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
     # ── Cache helpers ────────────────────────────────────────────────────────
 
     def _resolve_cache_dir(
@@ -480,38 +339,6 @@ class GeneratorEngine:
             d += timedelta(days=1)
         return True
 
-    # ── Config helpers ────────────────────────────────────────────────────────
-
-    def _make_backtest_config(
-        self, strategy_yaml_path: str, config: GeneratorConfig
-    ) -> BacktestConfig:
-        """Construye BacktestConfig desde GeneratorConfig + ruta del YAML temporal."""
-        return BacktestConfig(
-            strategy_file=strategy_yaml_path,
-            strategy_name=None,          # carga todas las del directorio = la única
-            date_from=config.date_from,
-            date_to=config.date_to,
-            mode=config.combinator.backtest_mode,
-            initial_capital=config.initial_capital,
-            leverage=config.leverage,
-            slippage_pct=config.slippage_pct,
-            taker_fee=config.taker_fee,
-            maker_fee=config.maker_fee,
-            entry_fee_type="taker",
-            exit_fee_type="taker",
-            max_position_size_pct=100.0,
-            allow_shorts=True,
-            timeframes=["5m", "15m", "1h", "4h", "1D"],
-            output_dir="results",
-            save_trades=False,
-            save_equity_curve=False,
-            verbose=False,
-            indicator_update_interval=5,
-            max_trades=0,
-            symbol="btcusdt",
-            data_dir=self.data_dir,
-        )
-
     # ── Notificaciones ────────────────────────────────────────────────────────
 
     async def _notify_progress(self, progress: GeneratorProgress) -> None:
@@ -536,34 +363,6 @@ class GeneratorEngine:
                     cb(activity)
             except Exception as exc:
                 logger.error("Error en activity callback: %s", exc)
-
-
-# ─── Funciones auxiliares ─────────────────────────────────────────────────────
-
-
-def _calc_period_days(date_from: str, date_to: str) -> int:
-    """Calcula la duración del período en días."""
-    try:
-        d0 = datetime.strptime(date_from, "%Y-%m-%d")
-        d1 = datetime.strptime(date_to, "%Y-%m-%d")
-        return max(1, (d1 - d0).days)
-    except ValueError:
-        return 69
-
-
-def _config_to_dict(config: GeneratorConfig) -> dict:
-    """Serializa GeneratorConfig a dict (recursivo para dataclasses anidados)."""
-    try:
-        return dataclasses.asdict(config)
-    except Exception:
-        # Fallback: solo los campos simples
-        return {
-            "mode": config.mode,
-            "date_from": config.date_from,
-            "date_to": config.date_to,
-            "backtest_mode": config.combinator.backtest_mode,
-            "max_strategies": config.combinator.max_strategies,
-        }
 
 
 # ─── Test ─────────────────────────────────────────────────────────────────────
