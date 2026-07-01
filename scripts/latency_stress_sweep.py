@@ -1,0 +1,363 @@
+"""Latency stress sweep for promotion-grade Nautilus replays.
+
+The zero-latency baseline of RTB-Flow is OPTIMISTIC: a signal fired at sim-time T
+submits an order the SimulatedExchange matches at T, as if the wire had no delay
+and the triggering liquidity were still there. A scalping/intraday edge that only
+survives at latency 0 is a mirage that dies on real fills.
+
+This helper re-runs ONE finalist strategy over ONE window across a sweep of base
+network latencies (default 0/30/80 ms), all as fresh native ``nautilus_trade_fill``
+replays with NO cache, then reports how the edge degrades versus the zero-latency
+baseline. It is a promotion instrument, not a screening tool.
+
+Fidelity invariants enforced here:
+  * Never passes a cache flag — every cell is a fresh replay (``cache_source=none``).
+  * Asserts each cell is ``result_class=VALIDATED`` with ``gate_status=passed``;
+    a cell that is not promotable is surfaced, never silently averaged in.
+  * Latency applies ONLY to the replay venue (handled by run_backtest_nautilus.py);
+    the Cribado cache is never touched.
+
+Usage:
+    .venv-nautilus/Scripts/python.exe scripts/latency_stress_sweep.py \
+        --strategy 05142026_test_generator_manual_vah_position_only \
+        --from 2026-03-02 --to 2026-03-04 \
+        --latencies 0,30,80
+
+Output (under --output-base, default results/latency_stress/<strategy>_<from>_<to>):
+    lat_<ms>/metrics.json   per-cell raw backtester output
+    summary.json            machine-readable degradation table (written incrementally)
+    SUMMARY.md              human-readable degradation table + promotion verdict
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+# Repo root = parent of this scripts/ directory.
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PYTHON = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
+RUNNER = ROOT / "scripts" / "run_backtest_nautilus.py"
+
+# Promotion policy (calibrated against empirical sweeps; see docs/STRATEGY_PROMOTION_WORKFLOW.md).
+# A finalist FAILS the latency gate when, at the conservative latency tier, any of:
+#   * net PnL flips from positive to <= 0 (sign flip), OR
+#   * PnL retention drops below RETENTION_MIN of the zero-latency baseline.
+CONSERVATIVE_TIER_MS = 50.0  # tier at/above which the gate is judged (interpolated to nearest run)
+RETENTION_MIN = 0.50         # keep >= 50% of zero-latency net PnL at the conservative tier
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Latency stress sweep over a single finalist strategy (fresh native replay, no cache).",
+    )
+    p.add_argument("--strategy", required=True, help="Strategy name (YAML stem).")
+    p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD.")
+    p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD.")
+    p.add_argument(
+        "--latencies",
+        default="0,30,80",
+        help="Comma-separated base latencies in ms. MUST include 0 (the baseline). Default: 0,30,80",
+    )
+    p.add_argument("--capital", type=float, default=None, help="Override capital (passthrough).")
+    p.add_argument("--leverage", type=float, default=None, help="Override leverage (passthrough).")
+    p.add_argument(
+        "--output-base",
+        default=None,
+        help="Base output dir. Default: results/latency_stress/<strategy>_<from>_<to>.",
+    )
+    p.add_argument(
+        "--python",
+        default=str(DEFAULT_PYTHON),
+        help="Python interpreter for the backtester (must have nautilus_trader).",
+    )
+    p.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Reuse a cell whose metrics.json already exists (idempotent reruns).",
+    )
+    p.add_argument(
+        "--native-bracket-exits",
+        dest="native_bracket_exits",
+        action="store_true",
+        help="Stress the native intrabar SL/TP exit path (Option A) instead of the "
+             "bar_close_heuristic. Bracket exits are latency-sensitive, so this is the "
+             "sweep that actually exercises the exit path. Output dir gets a _bracket suffix.",
+    )
+    return p.parse_args()
+
+
+def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> None:
+    """Run one fresh native replay at the given base latency. No cache, ever."""
+    cmd = [
+        args.python,
+        str(RUNNER),
+        "--strategy", args.strategy,
+        "--from", args.date_from,
+        "--to", args.date_to,
+        "--execution-mode", "nautilus_trade_fill",
+        "--latency-ms", str(latency_ms),
+        "--output", str(out_dir),
+    ]
+    if args.native_bracket_exits:
+        cmd.append("--native-bracket-exits")
+    if args.capital is not None:
+        cmd += ["--capital", str(args.capital)]
+    if args.leverage is not None:
+        cmd += ["--leverage", str(args.leverage)]
+
+    print(f"[sweep] latency={latency_ms}ms -> {out_dir}", flush=True)
+    # Inherit stdout/stderr so the operator sees backtester progress live.
+    result = subprocess.run(cmd, cwd=str(ROOT))
+    if result.returncode != 0:
+        raise RuntimeError(f"backtester exited {result.returncode} for latency {latency_ms}ms")
+
+
+def _load_metrics(out_dir: Path) -> dict[str, Any]:
+    return json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+
+
+def _cell_view(latency_ms: float, m: dict[str, Any]) -> dict[str, Any]:
+    """Extract the promotion-relevant fields plus fidelity guardrails from a cell."""
+    eq = m.get("execution_quality", {}) or {}
+    lat = m.get("latency_model_ms", {}) or {}
+    return {
+        "latency_ms": latency_ms,
+        "latency_applied": lat.get("base", 0.0),
+        "total_pnl": m.get("total_pnl"),
+        "total_pnl_pct": m.get("total_pnl_pct"),
+        "total_trades": m.get("total_trades"),
+        "win_rate": m.get("win_rate"),
+        "profit_factor": m.get("profit_factor"),
+        "sharpe_ratio": m.get("sharpe_ratio"),
+        "max_drawdown_pct": m.get("max_drawdown_pct"),
+        "avg_roundtrip_slippage_bps": eq.get("avg_roundtrip_slippage_bps"),
+        # Fidelity guardrails — a cell that fails these is NOT promotable evidence.
+        "result_class": m.get("result_class"),
+        "cache_source": m.get("cache_source"),
+        "gate_status": m.get("gate_status"),
+    }
+
+
+def _is_promotable(cell: dict[str, Any]) -> bool:
+    return (
+        cell.get("result_class") == "VALIDATED"
+        and cell.get("cache_source") == "none"
+        and cell.get("gate_status") == "passed"
+    )
+
+
+def _degradation(base: dict[str, Any], cell: dict[str, Any]) -> dict[str, Any]:
+    """Degradation of a latency cell versus the zero-latency baseline."""
+    base_pnl = base.get("total_pnl") or 0.0
+    cell_pnl = cell.get("total_pnl") or 0.0
+    retention = (cell_pnl / base_pnl) if base_pnl not in (0, 0.0) else None
+    return {
+        "pnl_pct_points_delta": _sub(cell.get("total_pnl_pct"), base.get("total_pnl_pct")),
+        "pnl_retention": retention,
+        "win_rate_delta": _sub(cell.get("win_rate"), base.get("win_rate")),
+        "trade_count_delta": _sub(cell.get("total_trades"), base.get("total_trades")),
+        "sharpe_delta": _sub(cell.get("sharpe_ratio"), base.get("sharpe_ratio")),
+        "pf_delta": _sub(cell.get("profit_factor"), base.get("profit_factor")),
+        "sign_flip": (base_pnl > 0) and (cell_pnl <= 0),
+    }
+
+
+def _sub(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    return a - b
+
+
+def _verdict(base: dict[str, Any], cells: list[dict[str, Any]], degr: dict[float, dict[str, Any]]) -> dict[str, Any]:
+    """Promotion verdict judged at the conservative tier (nearest run >= CONSERVATIVE_TIER_MS)."""
+    # Zero-trade baseline: there is no edge to stress, so the sweep is INCONCLUSIVE.
+    # Reporting a PASS here would be a lie — a strategy that never fires cannot be
+    # "latency-robust". The caller must pick a window/strategy that actually trades.
+    if not (base.get("total_trades") or 0):
+        return {
+            "judged_tier_ms": None,
+            "note": "baseline produced 0 trades — sweep is INCONCLUSIVE (no edge to stress)",
+            "retention_min_policy": RETENTION_MIN,
+            "passes_latency_gate": None,
+            "inconclusive": True,
+            "fail_reasons": ["zero baseline trades — choose a window/strategy that trades"],
+        }
+
+    tiers = sorted(c["latency_ms"] for c in cells if c["latency_ms"] >= CONSERVATIVE_TIER_MS)
+    if not tiers:
+        # No cell at/above the conservative tier — judge at the highest available latency.
+        non_zero = sorted(c["latency_ms"] for c in cells if c["latency_ms"] > 0)
+        tier = non_zero[-1] if non_zero else 0.0
+        note = f"no cell >= {CONSERVATIVE_TIER_MS}ms; judged at highest run ({tier}ms)"
+    else:
+        tier = tiers[0]
+        note = f"judged at conservative tier {tier}ms"
+
+    d = degr.get(tier, {})
+    reasons: list[str] = []
+    if d.get("sign_flip"):
+        reasons.append(f"net PnL flips to <= 0 at {tier}ms")
+    retention = d.get("pnl_retention")
+    if retention is not None and retention < RETENTION_MIN:
+        reasons.append(f"PnL retention {retention:.2%} < {RETENTION_MIN:.0%} at {tier}ms")
+
+    not_promotable = [c["latency_ms"] for c in cells if not _is_promotable(c)]
+    if not_promotable:
+        reasons.append(f"non-promotable cells (result_class/gate/cache): {not_promotable}")
+
+    return {
+        "judged_tier_ms": tier,
+        "note": note,
+        "retention_min_policy": RETENTION_MIN,
+        "passes_latency_gate": len(reasons) == 0,
+        "fail_reasons": reasons,
+    }
+
+
+def _write_summary(base_dir: Path, meta: dict[str, Any], cells: list[dict[str, Any]],
+                   degr: dict[float, dict[str, Any]], verdict: Optional[dict[str, Any]]) -> None:
+    summary = {"meta": meta, "cells": cells, "degradation": {str(k): v for k, v in degr.items()}, "verdict": verdict}
+    (base_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (base_dir / "SUMMARY.md").write_text(_render_md(meta, cells, degr, verdict), encoding="utf-8")
+
+
+def _fmt(v: Any, spec: str = "") -> str:
+    if v is None:
+        return "—"
+    if spec:
+        try:
+            return format(v, spec)
+        except (ValueError, TypeError):
+            return str(v)
+    return str(v)
+
+
+def _render_md(meta: dict[str, Any], cells: list[dict[str, Any]],
+               degr: dict[float, dict[str, Any]], verdict: Optional[dict[str, Any]]) -> str:
+    lines = [
+        f"# Latency Stress Sweep — {meta['strategy']}",
+        "",
+        f"- Window: {meta['date_from']} → {meta['date_to']}",
+        f"- Execution: nautilus_trade_fill (fresh replay, no cache)",
+        f"- Exit model: {meta.get('exit_model', 'bar_close_heuristic')}",
+        f"- Latencies (ms): {meta['latencies']}",
+        "",
+        "## Absolute metrics per latency",
+        "",
+        "| latency (ms) | trades | PnL % | win rate % | PF | Sharpe | maxDD % | roundtrip slip (bps) | promotable |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for c in cells:
+        lines.append(
+            f"| {_fmt(c['latency_ms'], '.0f')} | {_fmt(c['total_trades'])} | "
+            f"{_fmt(c['total_pnl_pct'], '.2f')} | {_fmt(c['win_rate'], '.1f')} | "
+            f"{_fmt(c['profit_factor'], '.2f')} | {_fmt(c['sharpe_ratio'], '.2f')} | "
+            f"{_fmt(c['max_drawdown_pct'], '.2f')} | {_fmt(c['avg_roundtrip_slippage_bps'], '.2f')} | "
+            f"{'yes' if _is_promotable(c) else 'NO'} |"
+        )
+    lines += [
+        "",
+        "## Degradation vs zero-latency baseline",
+        "",
+        "| latency (ms) | ΔPnL (pp) | PnL retention | Δwin rate (pp) | Δtrades | ΔSharpe | sign flip |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for c in cells:
+        lm = c["latency_ms"]
+        if lm == 0:
+            continue
+        d = degr.get(lm, {})
+        ret = d.get("pnl_retention")
+        lines.append(
+            f"| {_fmt(lm, '.0f')} | {_fmt(d.get('pnl_pct_points_delta'), '+.2f')} | "
+            f"{(format(ret, '.1%') if ret is not None else '—')} | "
+            f"{_fmt(d.get('win_rate_delta'), '+.1f')} | {_fmt(d.get('trade_count_delta'), '+.0f')} | "
+            f"{_fmt(d.get('sharpe_delta'), '+.2f')} | {'YES' if d.get('sign_flip') else 'no'} |"
+        )
+    if verdict is not None:
+        passes = verdict["passes_latency_gate"]
+        gate_label = "INCONCLUSIVE" if passes is None else ("YES" if passes else "NO")
+        lines += [
+            "",
+            "## Promotion verdict",
+            "",
+            f"- {verdict['note']}",
+            f"- Policy: keep ≥ {verdict['retention_min_policy']:.0%} of zero-latency net PnL and no sign flip.",
+            f"- **Passes latency gate: {gate_label}**",
+        ]
+        for r in verdict["fail_reasons"]:
+            lines.append(f"  - ✗ {r}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    # Windows consoles default to cp1252; the SUMMARY.md echo contains non-ASCII
+    # (→, ≥). Force UTF-8 stdout so the final print never crashes after the runs.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+    args = _parse_args()
+    latencies = [float(x.strip()) for x in args.latencies.split(",") if x.strip() != ""]
+    if 0.0 not in latencies:
+        print("ERROR: --latencies must include 0 (the zero-latency baseline).", file=sys.stderr)
+        return 2
+    latencies = sorted(set(latencies))
+
+    suffix = "_bracket" if args.native_bracket_exits else ""
+    base_dir = Path(args.output_base) if args.output_base else (
+        ROOT / "results" / "latency_stress" / f"{args.strategy}_{args.date_from}_{args.date_to}{suffix}"
+    )
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = {
+        "strategy": args.strategy,
+        "date_from": args.date_from,
+        "date_to": args.date_to,
+        "latencies": latencies,
+        "execution_mode": "nautilus_trade_fill",
+        "exit_model": "native_bracket" if args.native_bracket_exits else "bar_close_heuristic",
+        "cache": "none",
+    }
+
+    cells: list[dict[str, Any]] = []
+    raw_by_lat: dict[float, dict[str, Any]] = {}
+    for lm in latencies:
+        out_dir = base_dir / f"lat_{int(lm)}"
+        metrics_path = out_dir / "metrics.json"
+        if args.skip_existing and metrics_path.exists():
+            print(f"[sweep] latency={lm}ms — reusing existing {metrics_path}", flush=True)
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            _run_cell(args, lm, out_dir)
+        m = _load_metrics(out_dir)
+        raw_by_lat[lm] = m
+        cell = _cell_view(lm, m)
+        cells.append(cell)
+        if not _is_promotable(cell):
+            print(f"[sweep] WARNING latency={lm}ms cell is NOT promotable "
+                  f"(result_class={cell['result_class']}, cache_source={cell['cache_source']}, "
+                  f"gate_status={cell['gate_status']})", flush=True)
+        # Incremental summary write so an interrupted sweep keeps completed cells.
+        base_cell = _cell_view(0.0, raw_by_lat[0.0]) if 0.0 in raw_by_lat else None
+        degr = {c["latency_ms"]: _degradation(base_cell, c) for c in cells if c["latency_ms"] != 0} if base_cell else {}
+        _write_summary(base_dir, meta, cells, degr, None)
+
+    base_cell = _cell_view(0.0, raw_by_lat[0.0])
+    degr = {c["latency_ms"]: _degradation(base_cell, c) for c in cells if c["latency_ms"] != 0}
+    verdict = _verdict(base_cell, cells, degr)
+    _write_summary(base_dir, meta, cells, degr, verdict)
+
+    print("\n" + (base_dir / "SUMMARY.md").read_text(encoding="utf-8"), flush=True)
+    print(f"[sweep] summary -> {base_dir / 'summary.json'}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
