@@ -15,44 +15,45 @@ and remains the default (`use_nautilus=false`).
 
 ## Requirements
 
-### Requirement: Dispatch on Flag — Manual, Auto, and LLM Routes (IMPLEMENTED)
+### Requirement: Engine Selection for Generator Runs
 
-`POST /api/generator/run-manual`, `POST /api/generator/run`, and `POST /api/generator/llm/runs`
-MUST accept `use_nautilus: bool = False`. When `true`, each route MUST resolve the Nautilus venv
-(raises HTTP 400 if absent). Manual and Auto routes dispatch strategies as a batch. LLM route
-threads the flag through `config_json` to the `StrategyIterator`, which evaluates per-iteration
-(batch-of-1 micro-run). When `false` (default) or absent, all routes MUST follow the legacy path
-with zero changes.
+The Generator (AUTO, MANUAL, LLM dispatch) MUST use the Nautilus Cribado engine as the ONLY valid screening engine for every run. The legacy engine MUST NOT be reachable via any routing branch.
 
-#### Scenario: use_nautilus=true routes to Nautilus worker (Manual)
+The `use_nautilus` field MUST remain accepted on the API request body for backward compatibility, but MUST NOT select between engines. `use_nautilus=true` or an absent `use_nautilus` field MUST dispatch to Nautilus Cribado unchanged. `use_nautilus=false` MUST be rejected as invalid input — it MUST NOT route to the legacy engine, and MUST NOT be silently coerced to `true`.
 
-- GIVEN POST `/api/generator/run-manual` with `use_nautilus: true`
-- WHEN the route handler processes the request
-- THEN execution is dispatched to the Nautilus subprocess worker
-- AND the legacy `worker_manual.py` path is NOT invoked
+The same `use_nautilus=false` rejection rule MUST apply consistently whether the flag arrives in the live API request body OR is read from a previously persisted `generator_runs.config_json` record at run time.
 
-#### Scenario: use_nautilus=true routes to Nautilus worker (Auto)
+(Previously: `use_nautilus=true` dispatched to Nautilus Cribado; `use_nautilus=false` dispatched to the legacy engine via `worker_manual.py`/subprocess for AUTO, MANUAL, and LLM flows, including a pinned-`False` in-process LLM branch.)
 
-- GIVEN POST `/api/generator/run` with `use_nautilus: true`
-- WHEN the route handler processes the request
-- THEN strategies are generated via the combinator (default venv, in-process)
-- AND execution is dispatched to the Nautilus subprocess worker
-- AND the legacy in-process `_run_in_background` path is NOT invoked
-- AND response is HTTP 200 with `mode: "nautilus_auto"`
+#### Scenario: Request body explicitly disables Nautilus
 
-#### Scenario: use_nautilus=true on LLM route threads flag to iterator
+- GIVEN a Generator run request (AUTO, MANUAL, or LLM) with `use_nautilus: false` in the body
+- WHEN the request is submitted
+- THEN the API responds with HTTP 400
+- AND the response message states the legacy path is retired and Nautilus is the only engine
+- AND no run (backend job, subprocess, or DB row) is started
 
-- GIVEN `POST /api/generator/llm/runs` with `use_nautilus: true`
-- WHEN the route handler processes the request
-- THEN `use_nautilus=true` is threaded through `config_json` to the `StrategyIterator`
-- AND each iteration dispatches a batch-of-1 micro-run to the Nautilus subprocess worker
+#### Scenario: Persisted config carries the legacy flag
 
-#### Scenario: use_nautilus absent or false — legacy path on all routes
+- GIVEN a `generator_runs` row whose `config_json` contains `use_nautilus: false`, saved before this change
+- WHEN that config is read back at run time (e.g. re-run, resume, or replay of a saved config)
+- THEN the system responds with the same HTTP 400 retirement message as the live request-body case
+- AND no legacy engine run is started
 
-- GIVEN `use_nautilus` absent or `false` on Manual, Auto, or LLM route
-- WHEN the route handler processes the request
-- THEN the legacy code path executes byte-for-byte unchanged
-- AND no Nautilus subprocess is spawned
+#### Scenario: Nautilus dispatch is unaffected
+
+- GIVEN a Generator run request (AUTO, MANUAL, or LLM) with `use_nautilus: true` or the field omitted
+- WHEN the request is submitted
+- THEN the run dispatches to Nautilus Cribado exactly as before this change
+- AND resulting signals, screening PnL/WR caveats, and promotion gates (SCREENING → VALIDATED) are unchanged
+- AND existing parity/determinism tests for Nautilus dispatch remain green
+
+#### Scenario: No frontend engine choice
+
+- GIVEN a user opens the Generator UI (AUTO, MANUAL, or LLM panels)
+- WHEN they configure and submit a run
+- THEN no engine-selection toggle is present in the UI
+- AND the submitted request always uses the Nautilus path (no `use_nautilus: false` can be produced by the UI)
 
 ---
 
