@@ -229,8 +229,10 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     """use_nautilus=True on /run (auto) → Popen with .venv-nautilus + nautilus_batch_worker.
 
     Replaces the old 501-deferral contract.  Auto mode now dispatches to the
-    Nautilus subprocess worker exactly like Manual mode does, and must NOT run
-    the in-process legacy _run_in_background coroutine.
+    Nautilus subprocess worker exactly like Manual mode does. The in-process
+    legacy `_run_in_background` coroutine was physically removed (D2 cleanup
+    of `retire-legacy-use-nautilus-flag`) since routing to it was already
+    dead — there is no legacy in-process path left to assert against.
     """
     fake_python = str(tmp_path / "python.exe")
     (tmp_path / "python.exe").write_text("fake")
@@ -239,8 +241,7 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     mock_proc = _make_mock_proc()
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
-         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python), \
-         patch("backend.api.generator_routes._run_in_background") as mock_run_bg:
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run", json={
             "mode": "auto",
@@ -266,9 +267,6 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     assert "nautilus_batch_worker" in cmd_str, (
         f"Nautilus Popen must target nautilus_batch_worker, got: {cmd_str}"
     )
-
-    # Legacy in-process evaluation must NOT run (_run_in_background not called)
-    mock_run_bg.assert_not_called()
 
     # backend_nautilus must not be imported by the route (venv isolation)
     assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (

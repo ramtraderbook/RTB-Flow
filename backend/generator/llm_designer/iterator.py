@@ -4,7 +4,7 @@ StrategyIterator — RTB-Flow v1.0 LLM Designer
 Loop autónomo de generación de estrategias. Orquesta:
   1. LLM → genera YAML
   2. Parser → extrae y valida YAML
-  3. BacktestReplay → ejecuta backtest
+  3. Nautilus Cribado (subprocess) → ejecuta backtest
   4. FitnessEvaluator → evalúa fitness
   5. Storage → persiste cada iteración
   6. ContextManager → gestiona el historial del LLM
@@ -17,16 +17,12 @@ import asyncio
 import json
 import logging
 import os
-import shutil
-import tempfile
 import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
-from backend.backtest.config import BacktestConfig
-from backend.backtest.replay import BacktestReplay
 from backend.generator.fitness import FitnessEvaluator, FitnessFilters
 from backend.generator.nautilus_indicator_gate import (
     find_unsupported_nautilus_indicators,
@@ -1560,128 +1556,42 @@ class StrategyIterator:
             return result
 
         # ── 4c. Nautilus path: batch-de-1 micro-run vía subprocess ──────────
-        if self._use_nautilus:
-            yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
+        # NOTE: legacy BacktestReplay fallback (use_nautilus=False) removed —
+        # unreachable dead code after `retire-legacy-use-nautilus-flag` (D2 cleanup).
+        yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
 
-            # Change 2d: Depth/liq gate — fail the iteration loud if the LLM generated
-            # a strategy with unsupported Nautilus Cribado indicators (depth Tier 3 or
-            # liq_* Tier 2). NEVER silently produce empty/misleading Cribado results.
-            _yaml_for_gate = yaml.dump(
-                yaml_dict_local_n,
-                allow_unicode=True,
-                default_flow_style=False,
-                sort_keys=False,
-                width=120,
+        # Change 2d: Depth/liq gate — fail the iteration loud if the LLM generated
+        # a strategy with unsupported Nautilus Cribado indicators (depth Tier 3 or
+        # liq_* Tier 2). NEVER silently produce empty/misleading Cribado results.
+        _yaml_for_gate = yaml.dump(
+            yaml_dict_local_n,
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
+            width=120,
+        )
+        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+        if _unsupported_cribado:
+            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+            logger.warning(
+                "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
+                "unsupported indicators: %s",
+                iteration, _unsupported_cribado,
             )
-            _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
-            if _unsupported_cribado:
-                _gate_msg = build_unsupported_error_message(_unsupported_cribado)
-                logger.warning(
-                    "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
-                    "unsupported indicators: %s",
-                    iteration, _unsupported_cribado,
-                )
-                result.error_msg = (
-                    f"NAUTILUS_UNSUPPORTED_INDICATORS: {', '.join(_unsupported_cribado)}\n"
-                    f"{_gate_msg}"
-                )
-                result.outcome = IterationOutcome.FAIL_BACKTEST
-                await self._persist_iteration(result, iteration)
-                return result
-
-            await self._emit_activity(
-                run_id, iteration, "backtesting",
-                f"nautilus {self._run.date_from} → {self._run.date_to}",
+            result.error_msg = (
+                f"NAUTILUS_UNSUPPORTED_INDICATORS: {', '.join(_unsupported_cribado)}\n"
+                f"{_gate_msg}"
             )
-
-            # Persistencia temprana (misma que legacy)
-            try:
-                await self._storage.upsert_llm_iteration_early(
-                    run_id=run_id,
-                    iteration_number=iteration,
-                    outcome="backtesting",
-                    strategy_name=result.strategy_name,
-                    yaml_content=result.yaml_content,
-                )
-            except Exception as _early_exc:
-                logger.warning(
-                    "[StrategyIterator] No se pudo persistir fila temprana iter=%d (nautilus): %s",
-                    iteration, _early_exc,
-                )
-
-            _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
-                await self._eval_via_nautilus_subprocess(
-                    yaml_dict_local=yaml_dict_local_n,
-                    strategy_name=result.strategy_name,
-                    iteration=iteration,
-                    output_dir=output_dir,
-                )
-            )
-
-            yaml_content_n = yaml.dump(
-                yaml_dict_local_n,
-                allow_unicode=True,
-                default_flow_style=False,
-                sort_keys=False,
-                width=120,
-            )
-            result.yaml_content = yaml_content_n
-
-            if bt_error_n:
-                result.error_msg = bt_error_n
-                result.outcome = IterationOutcome.FAIL_BACKTEST
-                logger.warning(
-                    "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: %s",
-                    iteration, bt_error_n,
-                )
-                await self._persist_iteration(result, iteration)
-                return result
-
-            if fitness_row_n is None:
-                result.error_msg = "Nautilus worker returned no fitness row"
-                result.outcome = IterationOutcome.FAIL_BACKTEST
-                logger.warning(
-                    "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: no fitness row",
-                    iteration,
-                )
-                await self._persist_iteration(result, iteration)
-                return result
-
-            metrics_n, fitness_result_n = self._fitness_row_to_iteration_result(fitness_row_n)
-            result.backtest_metrics = _summarize_metrics_for_feedback(metrics_n)
-            await self._emit_activity(run_id, iteration, "evaluating_fitness",
-                                      result.strategy_name or "")
-            result.fitness_score = fitness_result_n.fitness_score
-            result.passed = fitness_result_n.passes_filters
-            result.filter_failures = fitness_result_n.filter_failures
-            result.outcome = (
-                IterationOutcome.PASS if result.passed else IterationOutcome.FAIL_FITNESS
-            )
-
-            await self._persist_iteration(
-                result=result,
-                iteration_number=iteration,
-                metrics=metrics_n,
-                equity_curve=equity_curve_n,
-                trades=[],
-                fitness_result=fitness_result_n,
-            )
+            result.outcome = IterationOutcome.FAIL_BACKTEST
+            await self._persist_iteration(result, iteration)
             return result
 
-        # ── 6/7/8. Compute pesado en thread (yaml.dump + backtest + fitness) ──
-        # Se empaca en una función sync que corre en asyncio.to_thread para
-        # liberar 100% el main event loop durante todo el ciclo CPU-bound.
-        # El yaml.dump y el fitness eval (numpy sobre N trades + equity curve)
-        # eran responsables de los warnings residuales de 500-600ms.
-        period_days = _calc_period_days(self._run.date_from, self._run.date_to)
         await self._emit_activity(
             run_id, iteration, "backtesting",
-            f"{self._run.date_from} → {self._run.date_to}",
+            f"nautilus {self._run.date_from} → {self._run.date_to}",
         )
 
-        # ── Persistencia temprana: crea la fila ANTES del backtest ─────────
-        # Esto permite que /iterations devuelva la iteración en curso mientras
-        # el backtest todavía está corriendo, evitando que la UI muestre vacío.
+        # Persistencia temprana
         try:
             await self._storage.upsert_llm_iteration_early(
                 run_id=run_id,
@@ -1692,232 +1602,67 @@ class StrategyIterator:
             )
         except Exception as _early_exc:
             logger.warning(
-                "[StrategyIterator] No se pudo persistir fila temprana iter=%d: %s",
+                "[StrategyIterator] No se pudo persistir fila temprana iter=%d (nautilus): %s",
                 iteration, _early_exc,
             )
 
-        # Obtener caché de datos (carga desde disco solo en la primera iteración)
-        # Se pasa al hilo de cómputo como referencia de solo lectura.
-        data_cache_ref = self._get_or_build_data_cache(data_dir)
-
-        # Timestamp de inicio del bloque de cómputo pesado (fuera del thread)
-        t_heavy_start = time.time()
-
-        # ── Heartbeat task: emite actividad periódica durante el backtest ──
-        # Previene que la UI aparezca inactiva durante backtests largos.
-        _heartbeat_stop = asyncio.Event()
-
-        async def _heartbeat_task() -> None:
-            elapsed = 0
-            while True:
-                try:
-                    await asyncio.wait_for(_heartbeat_stop.wait(), timeout=5.0)
-                    break  # evento seteado → salir
-                except asyncio.TimeoutError:
-                    elapsed += 5
-                    await self._emit_activity(
-                        run_id, iteration, "backtesting",
-                        f"en progreso ({elapsed}s) — {self._run.date_from} → {self._run.date_to}",
-                    )
-
-        _heartbeat_handle = asyncio.ensure_future(_heartbeat_task())
-
-        def _compute_heavy_sync() -> tuple[dict, list, list, str | None, str, Any, dict]:
-            """Retorna (metrics, equity, trades, error, yaml_content, fitness, timings)."""
-            _timings: dict = {}
-
-            yaml_dict_local = _apply_position_size_override(yaml_dict, self._run)
-            yaml_content_local = yaml.dump(
-                yaml_dict_local,
-                allow_unicode=True,
-                default_flow_style=False,
-                sort_keys=False,
-                width=120,
-            )
-
-            # Backtest sincrónico dentro del mismo thread (vía asyncio.run sobre
-            # la coroutine de replay). Evita el costo de hop a otro thread.
-            metrics_l: dict = {}
-            equity_l: list = []
-            trades_l: list = []
-            err_l: str | None = None
-
-            safe_name = "".join(
-                c if c.isalnum() or c in "-_" else "_" for c in result.strategy_name
-            )
-            tmpdir = tempfile.mkdtemp(prefix="rtb_designer_")
-            try:
-                yaml_path = os.path.join(tmpdir, f"{safe_name}.yaml")
-                with open(yaml_path, "w", encoding="utf-8") as fh:
-                    yaml.dump(
-                        yaml_dict_local, fh, default_flow_style=False,
-                        allow_unicode=True, sort_keys=False,
-                    )
-                bt_config = BacktestConfig(
-                    strategy_file=yaml_path,
-                    strategy_name=None,
-                    date_from=self._run.date_from,
-                    date_to=self._run.date_to,
-                    mode=self._run.backtest_mode,
-                    initial_capital=self._run.initial_capital,
-                    leverage=self._run.leverage,
-                    slippage_pct=self._run.slippage_pct,
-                    taker_fee=self._run.taker_fee,
-                    maker_fee=self._run.maker_fee,
-                    entry_fee_type="taker",
-                    exit_fee_type="taker",
-                    max_position_size_pct=100.0,
-                    allow_shorts=True,
-                    timeframes=["5m", "15m", "1h", "4h", "1D"],
-                    output_dir=output_dir,
-                    save_trades=False,
-                    save_equity_curve=False,
-                    verbose=False,
-                    # indicator_update_interval es sobreescrito por BacktestReplay.run()
-                    # según el modo (60s para fast, 5s para precise/full). El valor
-                    # por defecto de BacktestConfig (5) es irrelevante aquí.
-                    indicator_update_interval=5,
-                    max_trades=0,
-                    symbol="btcusdt",
-                    data_dir=data_dir,
-                )
-                replay = BacktestReplay()
-                _t_bt_load = time.time()
-                try:
-                    # asyncio.run() no puede usarse dentro de asyncio.to_thread() porque
-                    # el thread worker puede ya tener un event loop activo en algunas
-                    # implementaciones. Creamos explícitamente un loop nuevo, aislado del
-                    # loop principal, para evitar RuntimeError "cannot run nested event loop".
-                    _loop = asyncio.new_event_loop()
-                    try:
-                        bt_result = _loop.run_until_complete(
-                            replay.run(bt_config, strategies_dir=tmpdir, data_cache=data_cache_ref)
-                        )
-                    finally:
-                        _loop.close()
-                    _timings["t_backtest_run"] = time.time() - _t_bt_load
-                    metrics_l = bt_result.get("metrics", {})
-                    equity_l = bt_result.get("equity_curve", [])
-                    trades_l = bt_result.get("trades", [])
-                except Exception as exc:
-                    _timings["t_backtest_run"] = time.time() - _t_bt_load
-                    err_l = str(exc)
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
-
-            if err_l:
-                return metrics_l, equity_l, trades_l, err_l, yaml_content_local, None, _timings
-
-            _t_fitness = time.time()
-            fitness_l = self._fitness_eval.evaluate(
+        _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
+            await self._eval_via_nautilus_subprocess(
+                yaml_dict_local=yaml_dict_local_n,
                 strategy_name=result.strategy_name,
-                metrics=metrics_l,
-                equity_curve=equity_l,
-                trades=trades_l,
-                backtest_mode=self._run.backtest_mode,
-                period_days=period_days,
+                iteration=iteration,
+                output_dir=output_dir,
             )
-            _timings["t_fitness_eval"] = time.time() - _t_fitness
-            return metrics_l, equity_l, trades_l, None, yaml_content_local, fitness_l, _timings
-
-        metrics, equity_curve, trades, bt_error, yaml_content_dump, fitness_result, heavy_timings = (
-            await asyncio.to_thread(_compute_heavy_sync)
         )
-        # Detener heartbeat ahora que el backtest terminó
-        _heartbeat_stop.set()
-        _heartbeat_handle.cancel()
-        t_backtest_total = time.time() - t_heavy_start
-        result.yaml_content = yaml_content_dump
 
-        if bt_error:
-            result.error_msg = bt_error
+        yaml_content_n = yaml.dump(
+            yaml_dict_local_n,
+            allow_unicode=True,
+            default_flow_style=False,
+            sort_keys=False,
+            width=120,
+        )
+        result.yaml_content = yaml_content_n
+
+        if bt_error_n:
+            result.error_msg = bt_error_n
             result.outcome = IterationOutcome.FAIL_BACKTEST
             logger.warning(
-                "[StrategyIterator] FAIL_BACKTEST iter=%d: %s", iteration, bt_error
-            )
-            logger.info(
-                "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
-                "t_validate=%.2fs t_backtest_total=%.2fs outcome=FAIL_BACKTEST total=%.2fs",
-                iteration, t_llm_call, t_parse, t_validate, t_backtest_total, time.time() - t0,
+                "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: %s",
+                iteration, bt_error_n,
             )
             await self._persist_iteration(result, iteration)
-            # NO llamar inject_error_feedback: _build_iterate_user_prompt reconstruye
-            # el error de backtest desde last_result — inject_error_feedback generaría
-            # un USER duplicado consecutivo en el historial del LLM.
             return result
 
-        result.backtest_metrics = _summarize_metrics_for_feedback(metrics)
+        if fitness_row_n is None:
+            result.error_msg = "Nautilus worker returned no fitness row"
+            result.outcome = IterationOutcome.FAIL_BACKTEST
+            logger.warning(
+                "[StrategyIterator] FAIL_BACKTEST (nautilus) iter=%d: no fitness row",
+                iteration,
+            )
+            await self._persist_iteration(result, iteration)
+            return result
+
+        metrics_n, fitness_result_n = self._fitness_row_to_iteration_result(fitness_row_n)
+        result.backtest_metrics = _summarize_metrics_for_feedback(metrics_n)
         await self._emit_activity(run_id, iteration, "evaluating_fitness",
                                   result.strategy_name or "")
-        result.fitness_score = fitness_result.fitness_score
-        result.passed = fitness_result.passes_filters
-        result.filter_failures = fitness_result.filter_failures
+        result.fitness_score = fitness_result_n.fitness_score
+        result.passed = fitness_result_n.passes_filters
+        result.filter_failures = fitness_result_n.filter_failures
         result.outcome = (
             IterationOutcome.PASS if result.passed else IterationOutcome.FAIL_FITNESS
         )
 
-        # P5 — Popular fingerprint de required_conditions para detectar duplicados
-        # funcionales en próximas iter. Solo trackeamos fingerprints que
-        # ejecutaron backtest completo (resultado real, no validate fail).
-        try:
-            _required = yaml_dict.get("required_conditions") or []
-            _fp = tuple(sorted(
-                (str(c.get("module","")), str(c.get("indicator","")),
-                 str(c.get("operator","")), str(c.get("value","")))
-                for c in _required if isinstance(c, dict)
-            ))
-            if _fp:
-                self._required_fingerprints.setdefault(_fp, []).append(
-                    (iteration, result.strategy_name, float(result.fitness_score)),
-                )
-        except Exception:
-            pass  # fingerprint es nice-to-have, no fatal si falla
-
-        # P6 — Actualizar el family stall tracker tras el backtest.
-        # Detecta si el LLM está atascado en la misma familia de indicadores
-        # sin mejorar best_fitness. Es un mecanismo META: no prohibe familias
-        # por su comportamiento de mercado, solo detecta estancamiento funcional.
-        try:
-            self._update_family_stall_tracker(
-                iteration=iteration,
-                yaml_dict=yaml_dict,
-                fitness=float(result.fitness_score),
-                best_fitness_seen=best_fitness_seen,
-            )
-        except Exception:
-            pass  # stall tracker es nice-to-have, no fatal si falla
-
-        # ── 9. Persistir ──────────────────────────────────────────────────────
-        await self._emit_activity(run_id, iteration, "saving",
-                                  result.strategy_name or "")
-        t_save_start = time.time()
         await self._persist_iteration(
             result=result,
             iteration_number=iteration,
-            metrics=metrics,
-            equity_curve=equity_curve,
-            trades=trades,
-            fitness_result=fitness_result,
+            metrics=metrics_n,
+            equity_curve=equity_curve_n,
+            trades=[],
+            fitness_result=fitness_result_n,
         )
-        t_storage_save = time.time() - t_save_start
-
-        # ── TIMING REPORT ─────────────────────────────────────────────────────
-        t_backtest_run = heavy_timings.get("t_backtest_run", 0.0)
-        t_fitness_eval = heavy_timings.get("t_fitness_eval", 0.0)
-        logger.info(
-            "[StrategyIterator][TIMING] iter=%d "
-            "t_llm_call=%.2fs t_parse=%.2fs t_validate=%.2fs "
-            "t_backtest_run=%.2fs t_fitness_eval=%.2fs t_storage_save=%.2fs "
-            "total=%.2fs | trades=%d fitness=%.4f passed=%s",
-            iteration,
-            t_llm_call, t_parse, t_validate,
-            t_backtest_run, t_fitness_eval, t_storage_save,
-            time.time() - t0,
-            metrics.get("total_trades", 0),
-            result.fitness_score,
-            result.passed,
-        )
-
         return result
 
     # ── Validación semántica con retry ────────────────────────────────────────

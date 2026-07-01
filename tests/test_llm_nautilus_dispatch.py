@@ -241,37 +241,39 @@ def test_missing_venv_returns_400_before_db_write():
     R._storage.save_llm_run.assert_not_called()
 
 
-# ── S11/S12: legacy path unchanged when use_nautilus=False ───────────────────
+# ── S11/S12: legacy BacktestReplay branch physically removed (D2 cleanup) ─────
 
-def test_legacy_path_unchanged_when_use_nautilus_false():
-    """use_nautilus=False → _use_nautilus=False; _eval_via_nautilus_subprocess nunca llamado.
+def test_legacy_backtest_replay_branch_removed():
+    """D2 cleanup of `retire-legacy-use-nautilus-flag`: the iterator's legacy
+    BacktestReplay fallback branch (previously reached only when
+    `use_nautilus=False`) has been physically deleted — it was unreachable
+    from HTTP routing (routes reject use_nautilus=False with 400 before any
+    iterator is constructed, see backend/tests/generator/test_legacy_engine_retired.py).
 
-    NOTE (retire-legacy-use-nautilus-flag, D2 deferred): this tests
-    StrategyIterator INTERNALS directly (constructing the iterator with
-    use_nautilus=False and asserting its flag/branch), NOT HTTP routing.
-    The HTTP routes (/run, /run-manual, /llm/runs) now reject
-    use_nautilus=False with a 400 before any iterator is ever constructed
-    (see backend/tests/generator/test_legacy_engine_retired.py), so this
-    internal branch is unreachable from routing in practice. It is kept
-    as-is (not flipped) because deleting the iterator's legacy branch
-    itself is out of scope here (D2, a separate future change)."""
+    This test locks in the deletion: BacktestReplay/BacktestConfig/tempfile/
+    shutil imports must no longer exist in the iterator module, and
+    `_run_iteration` must always take the Nautilus subprocess path regardless
+    of the (now vestigial) `use_nautilus` constructor flag.
+    """
+    import backend.generator.llm_designer.iterator as iterator_mod
+
+    assert not hasattr(iterator_mod, "BacktestReplay"), (
+        "BacktestReplay import must be removed — legacy branch is dead code"
+    )
+    assert not hasattr(iterator_mod, "BacktestConfig"), (
+        "BacktestConfig import must be removed — legacy branch is dead code"
+    )
+    assert not hasattr(iterator_mod, "tempfile"), (
+        "tempfile import must be removed — was only used by the legacy branch"
+    )
+    assert not hasattr(iterator_mod, "shutil"), (
+        "shutil import must be removed — was only used by the legacy branch"
+    )
+
     iterator = _make_iterator(use_nautilus=False)
-    assert iterator._use_nautilus is False, "_use_nautilus debe ser False"
-
-    # Verificar que la rama Nautilus nunca se llama cuando _use_nautilus es False.
-    # Patchar el método para detectar si es invocado.
-    called = []
-
-    async def _spy(*args, **kwargs):
-        called.append(True)
-        return {}, [], None, None
-
-    iterator._eval_via_nautilus_subprocess = _spy  # type: ignore
-
-    # El branch `if self._use_nautilus:` no se ejecuta → _spy no se llama.
-    # Verificación directa del flag (no necesitamos correr el loop completo):
-    assert not iterator._use_nautilus, "Flag debe ser False → rama Nautilus no ejecutada"
-    assert not called, "_eval_via_nautilus_subprocess no debe haber sido invocado"
+    # The constructor flag is now vestigial (no legacy branch left to gate);
+    # asserting it still round-trips avoids breaking the constructor signature.
+    assert iterator._use_nautilus is False
 
 
 # ── S7/S4: adapter maps fields including sortino_ratio → 0.0 ─────────────────
