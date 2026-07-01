@@ -180,12 +180,14 @@ class TestExitCodeMapping:
 # ---------------------------------------------------------------------------
 
 class TestFingerprintMismatch:
-    def _args(self, native_bracket_exits=False, leverage=None):
+    def _args(self, native_bracket_exits=False, leverage=None, strategy=None, capital=None):
         return argparse.Namespace(
             date_from="2026-03-01",
             date_to="2026-03-02",
             native_bracket_exits=native_bracket_exits,
             leverage=leverage,
+            strategy=strategy,
+            capital=capital,
         )
 
     def test_matching_metrics_pass(self):
@@ -260,3 +262,98 @@ class TestFingerprintMismatch:
             "leverage": 5,
         }
         assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_strategy_mismatch_detected_when_recorded(self):
+        args = self._args(strategy="momentum_long")
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "strategy": "absorption_fade",
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_strategy_match_when_recorded(self):
+        args = self._args(strategy="momentum_long")
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "strategy": "momentum_long",
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_strategy_absent_in_metrics_is_not_a_mismatch(self):
+        args = self._args(strategy="momentum_long")
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_capital_mismatch_detected_when_recorded(self):
+        args = self._args(capital=1000.0)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "capital": 500.0,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_capital_match_when_recorded(self):
+        args = self._args(capital=1000.0)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "capital": 1000.0,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_exact_date_window_mismatch_detected_same_length(self):
+        # Same window LENGTH (2 days) but SHIFTED — days_requested alone can't catch this.
+        args = self._args()
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "date_from": "2026-03-05",
+            "date_to": "2026-03-06",
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_exact_date_window_match_when_recorded(self):
+        args = self._args()
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "date_from": "2026-03-01",
+            "date_to": "2026-03-02",
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+
+class TestLatDirName:
+    """Fractional-latency directory naming must be LOSSLESS (no collisions)."""
+
+    def test_integer_latency_keeps_historical_form(self):
+        assert sweep._lat_dir_name(30.0) == "lat_30"
+        assert sweep._lat_dir_name(0.0) == "lat_0"
+
+    def test_fractional_latencies_do_not_collide(self):
+        name_1 = sweep._lat_dir_name(30.1)
+        name_2 = sweep._lat_dir_name(30.9)
+        assert name_1 != name_2
+        # Neither must collapse to the truncated integer form used by other cells.
+        assert name_1 != "lat_30"
+        assert name_2 != "lat_30"

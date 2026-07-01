@@ -117,6 +117,21 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
         raise RuntimeError(f"backtester exited {result.returncode} for latency {latency_ms}ms")
 
 
+def _lat_dir_name(lm: float) -> str:
+    """Directory-safe, LOSSLESS name for a latency cell.
+
+    Integer latencies keep the historical ``lat_<ms>`` form (e.g. 30 -> ``lat_30``).
+    Fractional latencies (e.g. 30.1 vs 30.9) must not collapse to the same directory
+    via ``int()`` truncation, or one cell silently overwrites/reuses the other. The
+    dot is replaced with an underscore so the name stays filesystem-safe while
+    remaining a lossless, round-trippable encoding of the requested latency.
+    """
+    if lm == int(lm):
+        return f"lat_{int(lm)}"
+    s = f"{lm:g}".replace(".", "_").replace("-", "neg")
+    return f"lat_{s}"
+
+
 def _load_metrics(out_dir: Path) -> dict[str, Any]:
     return json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
 
@@ -124,13 +139,12 @@ def _load_metrics(out_dir: Path) -> dict[str, Any]:
 def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[str, Any]) -> Optional[str]:
     """Validate a reused (--skip-existing) metrics.json actually matches the requested cell.
 
-    metrics.json does not currently record the strategy name, so that field cannot be
-    fingerprinted here — everything else that IS recorded and could silently make a
-    stale cell look valid (latency tier, execution mode, exit model, requested window
-    length, leverage when present) IS checked. Leverage is checked only if the reused
-    metrics.json actually recorded it (it does not today); its absence is not itself a
-    mismatch, so a missing field is skipped gracefully instead of raising. Returns a
-    human-readable mismatch reason, or None if OK.
+    Everything recorded that could silently make a stale cell look valid (latency
+    tier, execution mode, exit model, requested window length, exact date window,
+    strategy, capital, leverage) IS checked. Fields that older metrics.json files may
+    not have recorded (strategy/capital/date_from/date_to/leverage) are checked only
+    when present, so a missing field is skipped gracefully instead of raising. Returns
+    a human-readable mismatch reason, or None if OK.
     """
     lat = m.get("latency_model_ms") or {}
     got_latency = lat.get("base")
@@ -152,6 +166,28 @@ def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[s
         expected_days = len(_date_span(args.date_from, args.date_to))
         if int(days_requested) != expected_days:
             return f"days_requested={days_requested!r} != expected {expected_days} (window {args.date_from}..{args.date_to})"
+
+    # strategy name — checked when present (older metrics.json files may predate this field).
+    got_strategy = m.get("strategy")
+    if got_strategy is not None and got_strategy != args.strategy:
+        return f"strategy={got_strategy!r} != requested {args.strategy!r}"
+
+    # exact date window — checked when present. days_requested alone only catches a
+    # window of a DIFFERENT LENGTH; a shifted window of the same length (e.g.
+    # 2026-03-01..02 reused for a request of 2026-03-05..06) would pass that check
+    # silently, so the exact bounds are validated too when recorded.
+    got_date_from = m.get("date_from")
+    got_date_to = m.get("date_to")
+    if got_date_from is not None and got_date_from != args.date_from:
+        return f"date_from={got_date_from!r} != requested {args.date_from!r}"
+    if got_date_to is not None and got_date_to != args.date_to:
+        return f"date_to={got_date_to!r} != requested {args.date_to!r}"
+
+    # capital — checked when present and when the caller requested an explicit capital.
+    got_capital = m.get("capital")
+    if got_capital is not None and args.capital is not None:
+        if float(got_capital) != float(args.capital):
+            return f"capital={got_capital!r} != requested {args.capital}"
 
     # leverage is not recorded by every metrics.json today; only check it when present
     # so old/valid reuses without the field don't spuriously fail.
@@ -417,7 +453,7 @@ def main() -> int:
     cells: list[dict[str, Any]] = []
     raw_by_lat: dict[float, dict[str, Any]] = {}
     for lm in latencies:
-        out_dir = base_dir / f"lat_{int(lm)}"
+        out_dir = base_dir / _lat_dir_name(lm)
         metrics_path = out_dir / "metrics.json"
         reused = False
         if args.skip_existing and metrics_path.exists():

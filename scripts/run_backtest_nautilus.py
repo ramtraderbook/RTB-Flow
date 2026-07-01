@@ -566,8 +566,16 @@ def _save_outputs(
     with open(os.path.join(out_dir, "trades.json"), "w", encoding="utf-8") as f:
         json.dump(trades, f, indent=2, default=str)
 
-    # metrics.json — include execution_mode for auditability
+    # metrics.json — include execution_mode + run metadata for auditability and for
+    # downstream --skip-existing fingerprint checks (e.g. scripts/latency_stress_sweep.py)
+    # that reuse a cell's metrics.json and must be able to detect a stale/mismatched
+    # cell (strategy, capital, leverage, date window). Metadata-only — no PnL/fill logic.
     metrics["execution_mode"] = execution_mode
+    metrics["strategy"] = strategy_name
+    metrics["capital"] = capital
+    metrics["leverage"] = leverage
+    metrics["date_from"] = date_from
+    metrics["date_to"] = date_to
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, default=str)
 
