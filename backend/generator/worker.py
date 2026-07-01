@@ -188,15 +188,7 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
             max_context_turns=int(designer_payload.get("max_context_turns", 20)),
         )
 
-        # 5. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
-        now = datetime.now(timezone.utc).isoformat()
-        await conn.execute(
-            "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
-            (now, run_id),
-        )
-        await conn.commit()
-
-        # 6. Construir GeneratorStorage apuntando al mismo DB
+        # 5. Construir GeneratorStorage apuntando al mismo DB
         from backend.storage.database import Database
         db_wrapper = Database(db_path=db_path)
         db_wrapper._conn = conn  # reusar la conexión ya abierta
@@ -219,8 +211,22 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
                 "Run %s persisted with use_nautilus=false — legacy engine retired.",
                 run_id,
             )
-            await storage.mark_run_failed(run_id, LEGACY_ENGINE_RETIRED_MSG)
+            # Use the conn-based _mark_run_failed (writes status='error'), NOT
+            # storage.mark_run_failed (writes status='failed'). 'error' is a
+            # recognized terminal status in stop_run's terminal check and in
+            # the frontend's error-state rendering; 'failed' is invisible to
+            # both. storage.mark_run_failed stays untouched — it is shared
+            # with the LLM completion path.
+            await _mark_run_failed(conn, run_id, LEGACY_ENGINE_RETIRED_MSG)
             return
+
+        # 6. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
+            (now, run_id),
+        )
+        await conn.commit()
 
         # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
         from backend.backtest.replay import BacktestReplay
