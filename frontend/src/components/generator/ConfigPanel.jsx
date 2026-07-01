@@ -2171,34 +2171,9 @@ export default function ConfigPanel() {
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-          {runType === 'auto' && (
-            status === 'paused' ? (
-              <button
-                style={{
-                  ...S.btnRun(false),
-                  flex: 1,
-                  marginTop: 0,
-                  background: '#22c55e',
-                }}
-                onClick={resumeRun}
-              >
-                ▶ REANUDAR
-              </button>
-            ) : (
-              <button
-                style={{
-                  ...S.btnRun(false),
-                  flex: 1,
-                  marginTop: 0,
-                  background: '#f59e0b',
-                  color: '#000',
-                }}
-                onClick={pauseRun}
-              >
-                ⏸ PAUSAR
-              </button>
-            )
-          )}
+          {/* AUTO runs are a subprocess with no pause/resume mechanism
+              (backend rejects with HTTP 501 — see generator_routes.py
+              _is_auto_run). Only STOP is offered for runType === 'auto'. */}
           {runType === 'llm' && (
             status === 'paused' ? (
               <button

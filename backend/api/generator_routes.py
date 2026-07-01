@@ -41,6 +41,12 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/generator", tags=["generator"])
 
+# Run states that stop_run treats as already-terminal (no-op stop). A run marked
+# with any OTHER status (e.g. the legacy 'failed' — see FIX #5) would be seen as
+# still-active and could not be stopped/recognized, hence this is the single
+# source of truth for terminal recognition (imported by tests to prevent drift).
+TERMINAL_RUN_STATUSES = ("completed", "stopped", "error")
+
 # ── Singleton references (inyectados desde main.py) ───────────────────────────
 
 _engine: Any | None = None      # GeneratorEngine
@@ -579,7 +585,7 @@ async def start_run(body: RunBody) -> dict:
 
     Retorna inmediatamente. Progreso via WebSocket type='generator_progress'.
     """
-    global _current_run_id, _current_task
+    global _current_run_id, _current_task, _current_process
 
     if _current_run_id is not None:
         raise HTTPException(
@@ -680,7 +686,17 @@ async def start_run(body: RunBody) -> dict:
 
     from backend.storage.database import DB_PATH as _DB_PATH
     db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
-    n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+    try:
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+    except Exception as exc:
+        # Phantom-run guard: a raise here must not leave _current_run_id
+        # permanently set (every future POST /run would 409 forever with no
+        # subprocess to recover from). Mirrors the save_manual_run_config
+        # cleanup above.
+        logger.error("Error lanzando Nautilus auto worker para run %s: %s", run_id, exc)
+        _current_run_id = None
+        _current_process = None
+        raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_process = n_proc
 
     async def _watch_auto_nautilus() -> None:
@@ -956,7 +972,7 @@ async def stop_run(body: StopBody) -> dict:
             )
     else:
         db_status = run_row.get("status", "")
-        if db_status in ("completed", "stopped", "error"):
+        if db_status in TERMINAL_RUN_STATUSES:
             return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
 
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
@@ -988,9 +1004,26 @@ async def stop_run(body: StopBody) -> dict:
     return {"status": "stop_requested", "run_id": run_id}
 
 
+def _is_auto_run(run_id: str) -> bool:
+    """True si `run_id` pertenece a un run AUTO (prefijo `gen_`).
+
+    MUST-CARRY: `gen_manual_...` también empieza con `gen_` — la exclusión
+    explícita es obligatoria o esta función clasificaría runs MANUAL como
+    AUTO y rompería su pause/resume (ver useGenerator.js:212-214, mismo
+    discriminador usado en el frontend).
+    """
+    return run_id.startswith("gen_") and not run_id.startswith("gen_manual_")
+
+
 @router.post("/pause")
 async def pause_run(body: StopBody) -> dict:
-    """Solicita pausar el run en curso."""
+    """Solicita pausar el run en curso.
+
+    AUTO corre en un subprocess Nautilus sin mecanismo de pausa cooperativa
+    todavía implementado — rechazo honesto en vez de silenciosamente no
+    hacer nada (engine.request_pause() no tiene ningún efecto sobre un
+    subprocess separado).
+    """
     global _current_run_id
 
     if _current_run_id is None:
@@ -1000,6 +1033,12 @@ async def pause_run(body: StopBody) -> dict:
         raise HTTPException(
             status_code=400,
             detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
+        )
+
+    if _is_auto_run(_current_run_id):
+        raise HTTPException(
+            status_code=501,
+            detail="Pause no está implementado para runs AUTO (subprocess Nautilus). Usa /stop.",
         )
 
     engine = _get_engine()
@@ -1010,7 +1049,10 @@ async def pause_run(body: StopBody) -> dict:
 
 @router.post("/resume")
 async def resume_run(body: StopBody) -> dict:
-    """Reanuda un run pausado."""
+    """Reanuda un run pausado.
+
+    AUTO: ver docstring de pause_run — mismo rechazo honesto.
+    """
     global _current_run_id
 
     if _current_run_id is None:
@@ -1022,6 +1064,12 @@ async def resume_run(body: StopBody) -> dict:
             detail=f"run_id '{body.run_id}' no coincide con el run activo '{_current_run_id}'",
         )
 
+    if _is_auto_run(_current_run_id):
+        raise HTTPException(
+            status_code=501,
+            detail="Resume no está implementado para runs AUTO (subprocess Nautilus). Usa /stop.",
+        )
+
     engine = _get_engine()
     engine.request_resume()
 
@@ -1030,17 +1078,37 @@ async def resume_run(body: StopBody) -> dict:
 
 @router.get("/status")
 async def get_status() -> dict:
-    """Estado del generador: si hay un run en curso o idle."""
-    engine = _get_engine()
+    """Estado del generador: si hay un run en curso o idle.
 
+    AUTO y MANUAL corren como subprocess Nautilus (`_launch_nautilus_worker`)
+    — no hay estado in-process; `engine._current_run` es del motor legacy y
+    siempre está en None para estos runs, lo que hacía que /status mintiera
+    'idle' con un run activo. Fuente de verdad = la misma triple liveness
+    que ya usan los watchers (_watch_auto_nautilus / _watch_nautilus_subprocess)
+    y stop_run: `_current_run_id` (módulo) + `_current_process.poll()`
+    (liveness OS) + fila DB (progreso real, sobrevive reinicio de backend).
+    """
     if _current_run_id is None:
         return {"status": "idle"}
 
-    progress = engine._current_run
-    if progress is None:
+    run_id = _current_run_id
+    storage = _get_storage()
+    try:
+        run_detail = await storage.get_run_detail(run_id)
+    except Exception:
+        run_detail = None
+
+    if run_detail is None:
         return {"status": "idle"}
 
-    return {"status": "running", "progress": progress.to_dict()}
+    db_status = run_detail.get("status", "")
+    process_alive = _current_process is not None and _current_process.poll() is None
+    db_non_terminal = db_status in ("pending", "in_progress", "paused")
+
+    if not (process_alive or db_non_terminal):
+        return {"status": "idle"}
+
+    return {"status": "running", "progress": run_detail}
 
 
 @router.get("/runs")
@@ -1725,7 +1793,7 @@ async def stop_llm_run(run_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
 
     db_status = run_row.get("status", "")
-    if db_status in ("completed", "stopped", "error"):
+    if db_status in TERMINAL_RUN_STATUSES:
         return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
 
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
