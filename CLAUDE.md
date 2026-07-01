@@ -549,7 +549,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DOM_PANEL.md`](docs/DOM_PANEL.md) | Panel inferior de la columna 3: tabs Passive Levels (z-score MAD, presets, 8 keys del registry) + OB Changes (net change por bucket, gap trimming, dual-recorder detection). Algoritmos, endpoints REST, frontend, checklist visual |
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
-| [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: Tier 1 (~633 listos), Tier 2 (~139 `liq_*` necesitan recorder forward), Tier 3 (~123 depth, deuda técnica). Cómo regenerar la cobertura empírica |
+| [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; Depth 3.2 sigue como deuda técnica. Cómo regenerar la cobertura empírica |
 | [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **(LEGACY)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
