@@ -55,6 +55,8 @@ logger = logging.getLogger(__name__)
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
 _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
+_LIVE_PROFILE_TFS = ("1h", "4h", "1D")
+FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS = 1000
 
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
@@ -145,6 +147,7 @@ class FootprintActor(Actor):
         self._calc = FootprintCalculator()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
+        self._last_live_publish_ts_ms = -FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS
 
     # ------------------------------------------------------------------
     # Seed helpers
@@ -251,6 +254,21 @@ class FootprintActor(Actor):
             "is_buyer_maker": is_buyer_maker,
         }
         self._calc.add_trade(trade_dict)
+        self._publish_live_indicators(sim_ts_ms)
+
+    def _publish_live_indicators(self, sim_ts_ms: int) -> None:
+        """Publish intrabar live footprint keys using sim-time throttling."""
+        if sim_ts_ms - self._last_live_publish_ts_ms < FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS:
+            return
+        self._last_live_publish_ts_ms = sim_ts_ms
+
+        for tf in _ALL_TFS:
+            for key, val in self._calc.get_current_vpoc(tf).items():
+                self._registry.set(key, val)
+
+        for tf in _LIVE_PROFILE_TFS:
+            for key, val in self._calc.get_live_indicators(tf).items():
+                self._registry.set(key, val)
 
     # ------------------------------------------------------------------
     # Bar handler
