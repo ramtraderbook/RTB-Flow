@@ -356,9 +356,8 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
         if skipped_fitness_results:
             logger.warning(
-                "NautilusBatchWorker: %d/%d strategies skipped (unsupported Cribado indicators). "
-                "Proceeding with %d valid strategies. Toggle Nautilus OFF to run skipped strategies "
-                "with the Legacy engine.",
+                "NautilusBatchWorker: %d/%d strategies skipped (unsupported depth/liq_* indicators "
+                "not yet available in Cribado). Proceeding with %d valid strategies.",
                 len(skipped_fitness_results),
                 len(generated_strategies),
                 len(valid_strategies),
