@@ -57,7 +57,7 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     --parity-report
 ```
 
-**Run (compat baseline — also VALIDATED, promotable):**
+**Run (compat baseline — NOT promotable, debug/baseline lane only):**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
@@ -65,9 +65,19 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     --from YYYY-MM-DD --to YYYY-MM-DD \
     --execution-mode compat_fixed_slippage
 ```
+`compat_fixed_slippage` fills via `TradeSimulator` (a fills model *inside*
+Nautilus, portable of legacy logic — it is not the Legacy engine), not the
+`SimulatedExchange`. Per ADR-2 it always classifies as `result_class=COMPAT`
+(`scripts/run_backtest_nautilus.py::_classify_result`), never `VALIDATED`, and
+`record_fresh_promotion` (`backend/api/generator_routes.py`) hard-gates on
+`execution_mode=nautilus_trade_fill` + `result_class=VALIDATED` — a COMPAT run
+can never satisfy that gate. Use it only for debugging/baseline comparison,
+never as evidence for promotion.
 
 **Blocker:** Any of the following blocks promotion:
 - `result_class=SCREENING` (cache was used) — see Step 2.
+- `result_class=COMPAT` — `compat_fixed_slippage` fills via `TradeSimulator`,
+  a baseline/debug lane, never promotable — see above.
 - `result_class=EXPERIMENTAL` — native execution without confirmed gate pass.
 - `result_class=BLOCKED` — gate failure or unsupported mode.
 - `gate_status=failed` — determinism or wall-clock leak detected.

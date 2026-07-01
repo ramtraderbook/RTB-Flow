@@ -9,6 +9,14 @@ Covers:
 
 Run with default venv:
     python -m pytest tests/test_nautilus_dispatch.py -v
+
+Cache-coverage isolation: tests exercising the Nautilus dispatch path (not the
+Cribado cache-coverage preflight itself) patch
+``_ensure_nautilus_cache_coverage_or_400`` to a no-op, matching the isolation
+pattern already used in backend/tests/generator/test_legacy_engine_retired.py.
+Without this, these dispatch-logic tests would fail whenever the on-disk
+Nautilus cache is stale/incomplete, even though that is a separate concern
+covered by its own cache-coverage tests.
 """
 from __future__ import annotations
 
@@ -128,6 +136,7 @@ def test_dispatch_nautilus_valid_venv(tmp_path):
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
          patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
          patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run-manual", json={
@@ -174,6 +183,7 @@ def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc), \
          patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
          patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run-manual", json={
@@ -241,6 +251,7 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     mock_proc = _make_mock_proc()
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
          patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run", json={
