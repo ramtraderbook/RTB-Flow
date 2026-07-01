@@ -176,7 +176,15 @@ def test_run_manual_omitted_flag_still_spawns_nautilus_worker(tmp_path):
 async def test_worker_marks_run_failed_when_saved_config_has_use_nautilus_false():
     """A `generator_runs` row saved BEFORE this change with use_nautilus=false in
     config_json must be rejected at run time: status='error' with the retirement
-    message, and engine.run_llm must never be called."""
+    message, and engine.run_llm must never be called.
+
+    Uses the conn-based `_mark_run_failed` helper (writes status='error'), NOT
+    `storage.mark_run_failed` (writes status='failed' — invisible to
+    stop_run's terminal-status check and to the frontend's error rendering;
+    see fix-auto-subprocess-control FIX #5). `storage.mark_run_failed` must
+    stay untouched by this guard — it is reserved for the LLM completion
+    path.
+    """
     import backend.generator.worker as worker_mod
 
     fake_conn = MagicMock()
@@ -204,10 +212,20 @@ async def test_worker_marks_run_failed_when_saved_config_has_use_nautilus_false(
 
         await worker_mod._run("llm_legacy_saved", "fake.db", "data")
 
-    mock_storage.mark_run_failed.assert_awaited_once()
-    call_args = mock_storage.mark_run_failed.await_args
-    assert call_args.args[0] == "llm_legacy_saved"
-    assert LEGACY_ENGINE_RETIRED_MSG in call_args.args[1]
+    # The D5 guard must NOT go through storage.mark_run_failed (writes 'failed').
+    mock_storage.mark_run_failed.assert_not_called()
+
+    # It must go through conn.execute with status='error' + the retirement message.
+    fake_conn.execute.assert_awaited()
+    guard_call = next(
+        call for call in fake_conn.execute.await_args_list
+        if "status = 'error'" in call.args[0]
+    )
+    sql, params = guard_call.args[0], guard_call.args[1]
+    assert "status = 'error'" in sql
+    assert LEGACY_ENGINE_RETIRED_MSG in params[0]
+    assert params[-1] == "llm_legacy_saved"
+    fake_conn.commit.assert_awaited()
 
     engine_run_llm.assert_not_called()
     mock_engine_cls.assert_not_called()
