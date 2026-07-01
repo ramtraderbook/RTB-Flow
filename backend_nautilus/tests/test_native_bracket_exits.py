@@ -182,6 +182,203 @@ def _run(sl_trigger: float, tp_price: float, prices: list[float]) -> _BracketPro
     return probe
 
 
+# ── Phase 3.3 partial protective-order unit tests (T2) — pure logic, no engine ───
+# F3-safe: builds a bare strategy via __new__ and mocks the kernel (cache/order
+# factory/submit), so it exercises _submit_protective_orders' qty math directly
+# without spinning a second BacktestEngine in-process.
+
+def _bare_protect_strategy(direction, sl, tp1, tp2, tp1_close_pct):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+    strat._native_bracket_exits = True
+    strat._bracket_sl_id = None
+    strat._bracket_tp1_id = None
+    strat._bracket_tp2_id = None
+    strat._current_position = SimpleNamespace(
+        direction=direction, current_sl=sl, tp1_price=tp1, tp2_price=tp2,
+        exit_config=SimpleNamespace(tp1_close_pct=tp1_close_pct),
+    )
+    strat._record_submitted_client_order_id = Mock()
+
+    submitted = []  # (kind, qty_float)
+    strat._submitted = submitted
+    return strat, submitted
+
+
+def _run_protect(strat, intended_qty=None) -> None:
+    """Invoke _submit_protective_orders with read-only Strategy/Actor properties
+    (cache, order_factory, submit_order) patched. Captures submitted order quantities
+    in strat._submitted. make_price echoes the float; the test inspects QUANTITIES.
+
+    `intended_qty`: when provided, passed as the intended_qty keyword argument to
+    _submit_protective_orders (FIX R2: covers partial entry fill scenarios).
+    """
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock, patch
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    submitted = strat._submitted
+    _counter = {"n": 0}
+
+    def _mk_order(quantity):
+        _counter["n"] += 1
+        return SimpleNamespace(client_order_id=f"CID-{_counter['n']}", quantity=quantity)
+
+    def _stop_market(**kw):
+        submitted.append(("SL", float(str(kw["quantity"]))))
+        return _mk_order(kw["quantity"])
+
+    def _limit(**kw):
+        submitted.append(("TP", float(str(kw["quantity"]))))
+        return _mk_order(kw["quantity"])
+
+    inst = SimpleNamespace(make_price=lambda x: x)
+    with (
+        patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c,
+        patch.object(YAMLSignalStrategy, "order_factory", new_callable=PropertyMock) as of,
+        patch.object(YAMLSignalStrategy, "submit_order", new_callable=PropertyMock) as so,
+    ):
+        c.return_value = SimpleNamespace(instrument=lambda _id: inst)
+        of.return_value = SimpleNamespace(stop_market=_stop_market, limit=_limit)
+        so.return_value = Mock()
+        strat._submit_protective_orders({"quantity": strat._test_qty}, intended_qty=intended_qty)
+
+
+def test_protect_full_tp1_100_submits_sl_and_one_tp_no_tp2() -> None:
+    """tp1_close_pct=100 → SL(full) + TP1(full), NO TP2."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 100.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP"], f"expected SL+one TP, got {submitted}"
+    assert submitted[0][1] == 0.010  # SL full
+    assert submitted[1][1] == 0.010  # TP1 full
+
+
+def test_protect_partial_tp1_50_with_tp2_splits_50_50() -> None:
+    """tp1_close_pct=50 with a tp2 → SL(full) + TP1(half) + TP2(remainder), and
+    TP1+TP2 == position exactly (Review W1: TP2 sized from the quantized TP1)."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010                       # SL full
+    assert tp1_qty == 0.005                       # 50%
+    assert tp2_qty == 0.005                       # remainder
+    assert abs((tp1_qty + tp2_qty) - 0.010) < 1e-9  # exact, no min-lot overshoot
+
+
+def test_protect_partial_tp1_50_without_tp2_no_tp2_order() -> None:
+    """tp1_close_pct=50 but NO tp2 level → SL(full) + TP1(half) only; the remainder
+    rides SL/max_hold (no TP2 order)."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, None, 50.0)
+    strat._test_qty = 0.010
+    _run_protect(strat)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP"], f"expected SL+TP1 only, got {submitted}"
+    assert submitted[1][1] == 0.005  # TP1 half; no TP2
+
+
+def test_protect_short_uses_buy_side_and_same_qty_math() -> None:
+    """SHORT: protective orders submit (BUY side) with the same partial qty split."""
+    strat, submitted = _bare_protect_strategy("SHORT", 51_000.0, 49_000.0, 48_000.0, 50.0)
+    strat._test_qty = 0.020
+    _run_protect(strat)
+    assert [k for k, _ in submitted] == ["SL", "TP", "TP"]
+    assert submitted[0][1] == 0.020
+    assert submitted[1][1] == 0.010
+    assert submitted[2][1] == 0.010
+
+
+def test_protect_sizes_to_intended_quantity_on_partial_entry_fill() -> None:
+    """FIX R2: when the first entry fill slice is smaller than the intended quantity,
+    SL/TP orders are sized to the INTENDED quantity (not the fill slice).
+
+    Scenario: intended=0.010 BTC, first fill=0.004 BTC, tp1_close_pct=50.
+    Expected: SL=0.010, TP1=0.005, TP2=0.005.
+
+    Rationale: reduce_only on every protective order auto-caps to the actual open
+    position at fill time, so over-sizing to intended_qty is always safe.  Without
+    this fix only 0.004 BTC would be protected; the remaining 0.006 BTC filled by
+    subsequent partial slices would be entirely unprotected.
+    """
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.004   # first fill slice — smaller than intended
+    _run_protect(strat, intended_qty=0.010)
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010, f"SL must be sized to intended_qty=0.010, got {sl_qty}"
+    assert tp1_qty == 0.005, f"TP1 must be 50% of intended_qty=0.010, got {tp1_qty}"
+    assert tp2_qty == 0.005, f"TP2 must be remainder of 0.010, got {tp2_qty}"
+
+
+def test_protect_falls_back_to_fill_qty_when_no_intended_qty() -> None:
+    """FIX R2 fallback: when intended_qty is not passed (None), behavior is unchanged
+    and the fill quantity is used as before."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 50.0)
+    strat._test_qty = 0.010   # fill qty == full position in this scenario
+    _run_protect(strat, intended_qty=None)  # explicit None == old behavior
+    kinds = [k for k, _ in submitted]
+    assert kinds == ["SL", "TP", "TP"], f"expected SL+TP1+TP2, got {submitted}"
+    sl_qty, tp1_qty, tp2_qty = submitted[0][1], submitted[1][1], submitted[2][1]
+    assert sl_qty == 0.010
+    assert tp1_qty == 0.005
+    assert tp2_qty == 0.005
+
+
+def test_on_order_filled_passes_intended_qty_to_protective_orders() -> None:
+    """FIX R2 chain-level lock: on_order_filled must read intended_quantity from
+    _pending_native_entry BEFORE nulling it and pass it to _submit_protective_orders.
+    Guards against a refactor that reorders the read/null sequence (which would send
+    intended_qty=None and silently under-protect a partial entry fill)."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._native_bracket_exits = True
+    strat._sim = None
+    strat._native_open_trade = None
+    strat._native_trade_counter = 0
+    strat._native_submitted_client_ids = {"ENTRY-CID"}
+    strat.native_orphan_fills = []
+    strat._native_ledger = SimpleNamespace(
+        record_order_event=Mock(), record_commission=Mock(), record_trade=Mock(),
+    )
+    # Intended entry = 0.010, but the FIRST fill slice is only 0.004 (partial fill).
+    strat._pending_native_entry = {
+        "strategy_name": "s", "intended_price": 50_000.0, "intended_time": 0,
+        "convergence_score": 0, "market_mode": "", "intended_quantity": 0.010,
+    }
+    # Capture what _submit_protective_orders receives.
+    captured = {}
+    strat._submit_protective_orders = lambda fill, intended_qty=None: captured.update(
+        fill_qty=fill.get("quantity"), intended_qty=intended_qty
+    )
+
+    # Fake Nautilus OrderFilled event (BUY entry, partial 0.004 fill).
+    event = SimpleNamespace(
+        ts_event=1, client_order_id="ENTRY-CID", order_id="O-1", position_id="P-1",
+        order_side="BUY", last_px=50_000.0, price=50_000.0, quantity=0.004,
+        commission=0.1, realized_pnl=None, instrument_id="BTCUSDT-PERP.BINANCE",
+    )
+    YAMLSignalStrategy.on_order_filled(strat, event)
+
+    assert captured.get("fill_qty") == 0.004, f"fill slice was 0.004, got {captured}"
+    assert captured.get("intended_qty") == 0.010, (
+        f"intended_qty must be read (0.010) before _pending_native_entry is nulled; "
+        f"got {captured}"
+    )
+    assert strat._pending_native_entry is None  # nulled after the read
+
+
 def test_quotes_from_trade_ticks_mirror_prices_and_timestamps() -> None:
     """Phase 2.0 helper: synthetic quotes mirror each trade's price (zero spread)
     and timestamp, one quote per trade. Pure helper — no engine (F3-safe)."""

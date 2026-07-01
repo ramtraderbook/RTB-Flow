@@ -154,11 +154,17 @@ def _safe_float(v) -> float:
 def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     """Structural parity check replicating _compare_parity_metrics logic.
 
+    AGGREGATE gate — checks trade_count + win_rate (count-based) + fees ONLY.
+    Per-trade exit_reason parity is enforced ONLY by the full-day integration
+    test (test_compat_vs_native_parity_full_day), NOT in this helper.
+
     STRUCTURAL checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY gate)
       - win_rate: count-based -- up to k marginal trade flips (k scales with sample
         size, floor 1); two different fill models legitimately flip borderline
         trades. NOT a flat percentage-point tolerance.
+        Below 4 trades, exact match required (tiny-N guard: any whole-trade flip
+        is total divergence at that scale).
       - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     INFORMATIONAL checks (computed and reported, do NOT affect status):
@@ -182,10 +188,17 @@ def _compare_parity(native_metrics: dict, compat_metrics: dict) -> dict:
     # PnL divergence. A flat 0.5pp tolerance is meaningless at low trade counts
     # (1 flip in 7 trades = 14.3pp). Allow up to k trades to flip, k scaling with
     # sample size (5%, floor 1), converted to percentage points. Systematic
-    # divergence (>k flips) still fails; per-trade exit_reason parity is the
-    # structural gate enforced separately.
+    # divergence (>k flips) still fails. Per-trade exit_reason parity is checked
+    # in test_compat_vs_native_parity_full_day (not in this helper).
     wr_n = max(compat_trades, native_trades)
-    allowed_flips = max(1, (5 * wr_n + 99) // 100)
+    # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
+    # large N (<=2 marginal flips allowed regardless of sample size).
+    # Tiny-N guard (FIX R1): below 4 trades, require exact win_rate match so a
+    # 1-trade sample cannot silently pass 0% vs 100% win_rate divergence.
+    if wr_n < 4:
+        allowed_flips = 0  # tiny sample: any whole-trade flip is total divergence
+    else:
+        allowed_flips = min(max(1, (5 * wr_n + 99) // 100), 2)
     win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
     win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,
@@ -374,6 +387,39 @@ def test_parity_gate_catches_systematic_winrate_divergence():
     assert result["status"] == "warning", (
         f"systematic win_rate divergence (6/7 vs 2/7) must fail the gate; "
         f"got {result['status']!r}. checks={result['checks']}"
+    )
+
+
+def test_parity_gate_tiny_sample_requires_exact_winrate():
+    """FIX R1 — tiny-sample hole: with fewer than 4 trades the count-based win_rate
+    tolerance is meaningless (1 flip in 1 trade = 100pp), so a run with total
+    win_rate divergence could silently pass. For wr_n<4 the gate must require an
+    EXACT win_rate match. N=1 (0% vs 100%) and N=3 (any flip) must FAIL."""
+    # N=1: native 0% vs compat 100% — same trade count and fees, but total WR divergence.
+    n1_native = {"total_trades": 1, "total_pnl": "1.0", "win_rate": "0.0", "total_fees": "1.83"}
+    n1_compat = {"total_trades": 1, "total_pnl": "1.0", "win_rate": "100.0", "total_fees": "1.83"}
+    r1 = _compare_parity(n1_native, n1_compat)
+    assert r1["status"] == "warning", (
+        f"N=1 win_rate divergence (0% vs 100%) must FAIL the gate (R1 hole closed); "
+        f"got {r1['status']!r}. checks={r1['checks']}"
+    )
+    assert r1["checks"]["win_rate"]["allowed_trade_flips"] == 0
+
+    # N=3: a single 1/3 flip (33.3pp) must FAIL under the exact-match tiny-sample rule.
+    n3_native = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    n3_compat = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "33.333333", "total_fees": "5.0"}
+    r3 = _compare_parity(n3_native, n3_compat)
+    assert r3["status"] == "warning", (
+        f"N=3 single flip (33.3pp) must FAIL under tiny-sample exact-match; "
+        f"got {r3['status']!r}. checks={r3['checks']}"
+    )
+
+    # N=3 with IDENTICAL win_rate must still PASS (exact match holds).
+    n3_eq_native = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    n3_eq_compat = {"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"}
+    r3eq = _compare_parity(n3_eq_native, n3_eq_compat)
+    assert r3eq["status"] == "pass", (
+        f"N=3 with identical win_rate must PASS; got {r3eq['status']!r}. checks={r3eq['checks']}"
     )
 
 

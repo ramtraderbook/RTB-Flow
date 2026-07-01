@@ -87,6 +87,8 @@ Check data availability:
 | `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
+| `--native-bracket-exits` | Off | **(Option A, opt-in)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Default OFF (`bar_close_heuristic`); recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. NOT yet validated against real fills (paper/testnet) — keep opt-in. |
+| `--maker-fees-pct N` | `0.02` | Maker fee %. Only matters in bracket mode, where a resting TP LIMIT fills MAKER (cheaper) while SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
 | `--cancel-latency-ms N` | `0.0` | Extra latency on order cancellations, on top of `--latency-ms` |
 | `--max-ticks` | `0` | Bounds ticks per day for smoke runs; no timing promise |

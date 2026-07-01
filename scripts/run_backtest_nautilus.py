@@ -130,6 +130,13 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Taker fee percentage. Default: 0.055 (Binance futures taker).",
     )
     parser.add_argument(
+        "--maker-fees-pct", type=float, default=0.02,
+        help="Maker fee percentage. Default: 0.02 (Binance futures maker). Only "
+             "matters in native bracket mode, where a resting TP LIMIT fills as MAKER "
+             "(cheaper) while SL STOP_MARKET fills as TAKER — Nautilus charges the "
+             "actual liquidity side per fill. Non-bracket exits are all market (taker).",
+    )
+    parser.add_argument(
         "--symbol", default="btcusdt",
         help="Symbol in lowercase. Default: btcusdt.",
     )
@@ -644,7 +651,9 @@ def _build_report_text(
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
-        f"Fees:       Taker {fees_pct:.3f}% | Slippage: {slippage_label}",
+        f"Fees:       Taker {fees_pct:.3f}%"
+        + (f" / Maker {m['maker_fees_pct']:.3f}%" if m.get("maker_fees_pct") is not None else "")
+        + f" | Slippage: {slippage_label}",
         "-" * 30 + " RESULT " + "-" * 22,
         f"Final capital:  ${m.get('final_capital', capital):,.2f}",
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
@@ -886,11 +895,17 @@ def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool)
 def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     """Compare native and compat metrics for the trade_parity fidelity gate.
 
+    AGGREGATE gate — checks trade_count + win_rate (count-based) + fees ONLY.
+    Per-trade exit_reason parity is enforced ONLY in the full-day integration
+    test (test_compat_vs_native_parity_full_day), NOT in this function.
+
     Structural checks (determine pass/fail status):
       - trade_count: must be exact (PRIMARY -- same signals, same trade count)
       - win_rate: count-based -- up to k marginal trade flips (k scales with sample
         size, floor 1) since two different fill models legitimately flip borderline
         trades; see inline rationale. NOT a flat percentage-point tolerance.
+        Below 4 trades, exact match required (tiny-N guard: any whole-trade flip
+        is total divergence at that scale).
       - total_fees: within 5% relative (with a 0.01/trade absolute floor)
 
     Informational checks (computed and included in report, do NOT affect status):
@@ -918,9 +933,17 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     # is statistically meaningless at low trade counts (1 flip in 7 trades = 14.3pp).
     # Allow up to k trades to flip, k scaling with sample size (5%, floor 1),
     # converted back to percentage points. Systematic divergence (>k flips) still
-    # fails; per-trade exit_reason parity is enforced separately (the structural gate).
+    # fails. Per-trade exit_reason parity is checked separately in the full-day
+    # integration test (test_compat_vs_native_parity_full_day), not in this function.
     wr_n = max(compat_trades, native_trades)
-    allowed_flips = max(1, (5 * wr_n + 99) // 100)
+    # FIX A2/B2: cap at 2 to prevent systematic divergence from being hidden at
+    # large N (<=2 marginal flips allowed regardless of sample size).
+    # Tiny-N guard (FIX R1): below 4 trades, require exact win_rate match so a
+    # 1-trade sample cannot silently pass 0% vs 100% win_rate divergence.
+    if wr_n < 4:
+        allowed_flips = 0  # tiny sample: any whole-trade flip is total divergence
+    else:
+        allowed_flips = min(max(1, (5 * wr_n + 99) // 100), 2)
     win_rate_tol_pp = (allowed_flips / max(wr_n, 1)) * 100.0
     win_rate_ok = abs(native_wr - compat_wr) <= win_rate_tol_pp + 1e-9
     # Fees scale with fill-price notional. Native fills at real aggTrade prices,
@@ -1326,7 +1349,7 @@ def main() -> None:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
         print(f"[Nautilus] Period:    {args.date_from} -> {args.date_to} ({len(days)} day(s))")
         print(f"[Nautilus] Capital:   ${args.capital:,.2f} | Leverage: {args.leverage}x")
-        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker | Slippage: {args.slippage_pct:.3f}%")
+        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%")
         print(f"[Nautilus] Execution: {config.execution_mode}")
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
@@ -1449,7 +1472,9 @@ def main() -> None:
     _feed_bracket_quotes = bool(getattr(config, "native_bracket_exits", False))
     instrument = make_instrument(
         taker_fee=args.fees_pct / 100.0,
-        maker_fee=args.fees_pct / 100.0,
+        # Distinct maker fee (5.1): a resting TP LIMIT in bracket mode fills as MAKER
+        # and is charged this (cheaper) rate by Nautilus; SL/market fills stay taker.
+        maker_fee=args.maker_fees_pct / 100.0,
     )
     registry = RegistryAdapter()
     actors, strat = build_raw_actors_and_strategy(
@@ -1740,6 +1765,9 @@ def main() -> None:
         if config.native_bracket_exits and config.execution_mode == "nautilus_trade_fill"
         else "bar_close_heuristic"
     )
+    # 5.1: record both fee rates. In bracket mode a resting TP LIMIT fills MAKER
+    # (charged this rate by Nautilus per the fill's liquidity side); SL/market = taker.
+    metrics["maker_fees_pct"] = args.maker_fees_pct
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,

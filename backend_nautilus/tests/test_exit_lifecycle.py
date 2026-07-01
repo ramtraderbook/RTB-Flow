@@ -35,6 +35,11 @@ def _bare_strategy() -> YAMLSignalStrategy:
     )
     strat._native_open_trade = {"entry_quantity": 0.02}
     strat.native_trade_history = []  # on_stop logs len(native_trade_history)
+    # _process_exit_inline's backtest stash path reads _sim and
+    # _native_ledger_trade_pending_close; set them so the bare-strategy harness
+    # mirrors the production defaults (sim=None native lane, no pending stash).
+    strat._sim = None
+    strat._native_ledger_trade_pending_close = None
     return strat
 
 

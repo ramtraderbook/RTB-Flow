@@ -43,9 +43,15 @@ def test_parity_report_records_warning_without_claiming_approval() -> None:
 
 
 def test_compare_parity_metrics_passes_within_tolerances() -> None:
+    # Realistic sample (N=20): win_rate is realizable (10/20 vs 9/20 = 1 marginal
+    # flip = 5pp, within the count-based tolerance at N>=4) and fees differ within
+    # the relative tolerance. The prior data (N=2, win_rate 50.2 vs 50.0) was
+    # impossible — at 2 trades win_rate can only be 0/50/100% — and fell under the
+    # R1 tiny-N exact-match guard. This realistic data exercises the within-tolerance
+    # happy path the test is meant to lock.
     report = _compare_parity_metrics(
-        native_metrics={"total_trades": 2, "total_pnl": 10.05, "win_rate": 50.2, "total_fees": 1.01},
-        compat_metrics={"total_trades": 2, "total_pnl": 10.00, "win_rate": 50.0, "total_fees": 1.00},
+        native_metrics={"total_trades": 40, "total_pnl": 10.05, "win_rate": 50.0, "total_fees": 1.01},
+        compat_metrics={"total_trades": 40, "total_pnl": 10.00, "win_rate": 47.5, "total_fees": 1.00},
     )
 
     assert report["status"] == "pass"
@@ -117,3 +123,48 @@ def test_compare_parity_metrics_warns_outside_tolerances() -> None:
 
     assert report["status"] == "warning"
     assert report["checks"]["trade_count"]["ok"] is False
+
+
+def test_production_compare_parity_metrics_tiny_n1_fails() -> None:
+    """FIX C: production _compare_parity_metrics must fail on N=1 win_rate divergence.
+
+    N=1 with 0% vs 100% win_rate, equal trade_count and fees — the gate must
+    return status != 'pass'.  Mirrors test_parity_gate_tiny_sample_requires_exact_winrate
+    in test_native_parity.py but calls the PRODUCTION function directly.
+    """
+    report = _compare_parity_metrics(
+        native_metrics={"total_trades": 1, "total_pnl": "1.0", "win_rate": "0.0", "total_fees": "1.83"},
+        compat_metrics={"total_trades": 1, "total_pnl": "1.0", "win_rate": "100.0", "total_fees": "1.83"},
+    )
+
+    assert report["status"] != "pass", (
+        f"N=1 win_rate divergence (0% vs 100%) must FAIL the production gate; "
+        f"got {report['status']!r}. checks={report['checks']}"
+    )
+    assert report["checks"]["win_rate"]["allowed_trade_flips"] == 0
+
+
+def test_production_compare_parity_metrics_tiny_n3_single_flip_fails() -> None:
+    """FIX C: production _compare_parity_metrics must fail on N=3 single-flip divergence."""
+    report = _compare_parity_metrics(
+        native_metrics={"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"},
+        compat_metrics={"total_trades": 3, "total_pnl": "1.0", "win_rate": "33.333333", "total_fees": "5.0"},
+    )
+
+    assert report["status"] != "pass", (
+        f"N=3 single flip (33.3pp) must FAIL the production gate under tiny-sample exact-match; "
+        f"got {report['status']!r}. checks={report['checks']}"
+    )
+
+
+def test_production_compare_parity_metrics_tiny_n3_identical_winrate_passes() -> None:
+    """FIX C: production _compare_parity_metrics must pass on N=3 with identical win_rate."""
+    report = _compare_parity_metrics(
+        native_metrics={"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"},
+        compat_metrics={"total_trades": 3, "total_pnl": "1.0", "win_rate": "66.666667", "total_fees": "5.0"},
+    )
+
+    assert report["status"] == "pass", (
+        f"N=3 with identical win_rate must PASS the production gate; "
+        f"got {report['status']!r}. checks={report['checks']}"
+    )
