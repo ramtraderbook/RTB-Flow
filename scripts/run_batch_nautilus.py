@@ -75,6 +75,15 @@ def _parse_args() -> argparse.Namespace:
                    help="Taker fee as percentage (default: 0.055 = 0.055%%)")
     p.add_argument("--slippage-pct", type=float, default=0.01, dest="slippage_pct")
     p.add_argument("--cache-dir", default="", dest="cache_dir")
+    p.add_argument(
+        "--imbalance-warmup-days",
+        type=int,
+        default=0,
+        help=(
+            "Opt-in Imbalance aggTrades pre-start warmup lookback in UTC days. "
+            "Must match the cache build setting. Default 0 keeps cold cache identity."
+        ),
+    )
     p.add_argument("--strategies-dir", default="", dest="strategies_dir")
     p.add_argument("--verbose", action="store_true")
     return p.parse_args()
@@ -139,6 +148,8 @@ def main() -> None:
         slippage_pct=args.slippage_pct,
         strategies_dir=args.strategies_dir,
         cache_dir=args.cache_dir,
+        imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
+        imbalance_warmup_lookback_days=args.imbalance_warmup_days,
         verbose=args.verbose,
     )
 

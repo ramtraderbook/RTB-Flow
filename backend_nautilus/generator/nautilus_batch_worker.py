@@ -286,6 +286,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         leverage: int = int(config.get("leverage") or 5)
         fees_pct: float = float(config.get("fees_pct") or 0.055)
         slippage_pct: float = float(config.get("slippage_pct") or 0.01)
+        imbalance_warmup_days: int = int(config.get("imbalance_warmup_days") or 0)
         generated_strategies: list[dict] = config.get("generated_strategies") or []
 
         if not date_from or not date_to:
@@ -395,6 +396,8 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                         strategies_dir=tmpdir,
                         cache_dir=cache_dir,
                         execution_mode="compat_fixed_slippage",
+                        imbalance_warmup_enabled=imbalance_warmup_days > 0,
+                        imbalance_warmup_lookback_days=imbalance_warmup_days,
                     )
                 except (CacheMissError, CacheStaleError) as exc:
                     error_msg = f"NAUTILUS_CACHE_MISSING: {exc}"

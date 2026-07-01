@@ -68,7 +68,12 @@ CREATE TABLE IF NOT EXISTS generator_strategies (
 """
 
 
-def _setup_test_db(db_path: str, run_id: str, strategies: list[dict]) -> None:
+def _setup_test_db(
+    db_path: str,
+    run_id: str,
+    strategies: list[dict],
+    extra_config: dict | None = None,
+) -> None:
     """Create minimal generator DB with one run row."""
     config = {
         "date_from": "2026-03-10",
@@ -79,6 +84,8 @@ def _setup_test_db(db_path: str, run_id: str, strategies: list[dict]) -> None:
         "slippage_pct": 0.01,
         "generated_strategies": strategies,
     }
+    if extra_config:
+        config.update(extra_config)
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(_DDL_RUNS)
@@ -191,6 +198,34 @@ def test_worker_happy_path(tmp_path):
     assert run is not None
     assert run["status"] == "completed", f"run status must be 'completed', got {run['status']!r}"
     assert run["total_tested"] == 2
+
+
+def test_worker_forwards_imbalance_warmup_days_to_cache_evaluator(tmp_path):
+    """Generator cache screening must use the same warmed cache identity as cache build."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_warmup.db")
+    strategies = [{"name": "strat_warm", "yaml": "name: strat_warm\ndirection: LONG\n"}]
+    _setup_test_db(
+        db_path,
+        "run_warmup",
+        strategies,
+        extra_config={"imbalance_warmup_days": 3},
+    )
+
+    mock_batch_result = {
+        "strat_warm": ([], _mock_metrics(avg_duration_seconds=300.0), _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ) as mock_eval:
+        _run("run_warmup", db_path, str(tmp_path / "cache"))
+
+    assert mock_eval.call_args.kwargs["imbalance_warmup_enabled"] is True
+    assert mock_eval.call_args.kwargs["imbalance_warmup_lookback_days"] == 3
 
 
 def test_worker_metric_adapter_avg_duration(tmp_path):

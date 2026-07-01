@@ -190,3 +190,27 @@ pytest backend_nautilus/tests/test_cache_key_from_context.py \n  backend_nautilu
 - `batch_evaluate_from_nautilus_cache()` can resolve warmed cache keys.
 - Cold evaluator no longer silently consumes warmed cache artifacts; it detects stale identity.
 - `scripts/run_backtest_nautilus.py --imbalance-warmup-days N --use-nautilus-cache` forwards matching evaluator identity.
+
+## Review Fix — Batch Warmed Cache Consumers
+
+Status: complete.
+
+### Files changed
+
+- `scripts/run_batch_nautilus.py`
+- `backend_nautilus/generator/nautilus_batch_worker.py`
+- `backend_nautilus/tests/test_nautilus_batch_worker.py`
+
+### Evidence
+
+Reviewer noted that non-single cache consumers could still call `batch_evaluate_from_nautilus_cache()` without warmup identity args. Fixed the batch CLI and generator batch worker to forward `imbalance_warmup_days` when configured.
+
+```text
+pytest backend_nautilus/tests/test_nautilus_batch_worker.py::test_worker_forwards_imbalance_warmup_days_to_cache_evaluator \n  backend_nautilus/tests/test_cache_contract.py \n  backend_nautilus/tests/test_batch_evaluator.py -q
+34 passed, 3 skipped in 1.96s
+```
+
+```text
+git diff --check
+python -m py_compile scripts/run_batch_nautilus.py scripts/run_backtest_nautilus.py \n  backend_nautilus/generator/nautilus_batch_worker.py \n  backend_nautilus/backtest/nautilus_cache_evaluator.py
+```
