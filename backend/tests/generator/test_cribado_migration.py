@@ -132,10 +132,44 @@ class TestDefaultUseNautilus:
         body = LLMRunBody()
         assert body.use_nautilus is True, "LLMRunBody.use_nautilus must default to True"
 
-    def test_can_override_to_false(self):
+    def test_field_still_parses_false(self):
+        """The Pydantic field still accepts use_nautilus=False (backward-compat field
+        parsing for saved configs) — but this does NOT mean routing is reachable.
+        See test_route_rejects_use_nautilus_false below (retire-legacy-use-nautilus-flag)."""
         from backend.api.generator_routes import RunBody
         body = RunBody(mode="auto", use_nautilus=False)
-        assert body.use_nautilus is False, "Legacy path must remain accessible via use_nautilus=False"
+        assert body.use_nautilus is False, "Field parsing must still accept False"
+
+    def test_route_rejects_use_nautilus_false(self):
+        """Legacy engine retired: use_nautilus=False is accepted by the Pydantic
+        model but the route rejects it with HTTP 400 — it MUST NOT route to the
+        legacy engine (retire-legacy-use-nautilus-flag)."""
+        from unittest.mock import MagicMock
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import backend.api.generator_routes as R
+
+        R._current_run_id = None
+        R._current_task = None
+        R._current_process = None
+        R._engine = MagicMock()
+        R._storage = MagicMock()
+        R._ws_manager = None
+
+        app = FastAPI()
+        app.include_router(R.router)
+        client = TestClient(app)
+        try:
+            resp = client.post("/api/generator/run", json={"mode": "auto", "use_nautilus": False})
+        finally:
+            R._current_run_id = None
+            R._current_task = None
+            R._current_process = None
+            R._engine = None
+            R._storage = None
+
+        assert resp.status_code == 400
+        assert "retired" in resp.text.lower()
 
 
 # ── Change 2: Depth/liq gate (nautilus_indicator_gate) ───────────────────────

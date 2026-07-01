@@ -85,7 +85,7 @@ def _make_mock_proc(returncode: int = 0) -> MagicMock:
 
 
 def test_dispatch_legacy_unchanged():
-    """use_nautilus=False (default) → worker_manual spawned; nautilus_batch_worker NOT called."""
+    """use_nautilus=False → HTTP 400, retired; Popen NOT called; worker_manual never spawned."""
     client, R = _make_client()
     mock_proc = _make_mock_proc()
 
@@ -97,20 +97,16 @@ def test_dispatch_legacy_unchanged():
             "use_nautilus": False,
         })
 
-    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+    assert resp.status_code == 400, f"Expected 400 (legacy retired), got {resp.status_code}: {resp.text}"
+    assert "retired" in resp.text.lower(), f"Expected retirement message, got: {resp.text}"
 
-    # Popen was called (for the legacy worker_manual subprocess)
-    assert mock_popen.called, "Popen must be called for legacy path"
+    # Popen must NOT be called — the guard fires before any subprocess is spawned
+    assert not mock_popen.called, "Popen must NOT be called when the legacy engine is requested"
 
-    # The command must target worker_manual, not nautilus_batch_worker
-    cmd = mock_popen.call_args[0][0]
-    cmd_str = " ".join(str(c) for c in cmd)
-    assert "nautilus_batch_worker" not in cmd_str, (
-        f"Legacy path must NOT spawn nautilus_batch_worker, got: {cmd_str}"
-    )
-    assert "worker_manual" in cmd_str, (
-        f"Legacy path must spawn worker_manual, got: {cmd_str}"
-    )
+    # worker_manual must never appear in any spawned cmd (there is none)
+    for call in mock_popen.call_args_list:
+        cmd_str = " ".join(str(c) for c in call.args[0]) if call.args else ""
+        assert "worker_manual" not in cmd_str
 
     # backend_nautilus must not be imported by the route
     assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (

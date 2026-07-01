@@ -233,7 +233,8 @@ def test_manual_nautilus_400_on_gap():
 
 
 def test_use_nautilus_false_skips_preflight():
-    """1.8 — use_nautilus=false → no coverage helper called, legacy path works."""
+    """1.8 — use_nautilus=false → rejected 400 before the coverage pre-flight runs
+    (legacy engine retired; no coverage helper invoked, no Popen)."""
     _inject_fake_storage_and_engine()
     storage, engine = _inject_fake_storage_and_engine()
 
@@ -241,14 +242,14 @@ def test_use_nautilus_false_skips_preflight():
     body = _make_nautilus_request_body("/api/generator/run")
     body["use_nautilus"] = False
 
-    with TestClient(app) as client:
-        resp = client.post("/api/generator/run", json=body)
-    # Legacy auto path should succeed (200 or 409 if concurrent run).
-    # The key assertion: we did NOT get a 400 from the pre-flight.
-    # 409 is acceptable if the mock engine state triggers a concurrent-run guard.
-    assert resp.status_code in (200, 409), (
-        f"Expected 200 (success) or 409 (concurrent-run guard), got {resp.status_code}: {resp.text}"
-    )
+    with patch(_COVERAGE_TARGET) as mock_coverage:
+        with TestClient(app) as client:
+            resp = client.post("/api/generator/run", json=body)
+
+    assert resp.status_code == 400, f"Expected 400 (legacy retired), got {resp.status_code}: {resp.text}"
+    assert "retired" in resp.text.lower()
+    assert not mock_coverage.called, "Coverage pre-flight must not run — the guard fires first"
+    assert not storage.save_manual_run_config.called
 
 
 def test_coverage_build_command_includes_missing_range():
@@ -334,14 +335,14 @@ def test_screening_metadata_in_200_response():
 
 
 def test_manual_legacy_no_screening_metadata():
-    """3d — /run-manual with use_nautilus=false does NOT inject SCREENING metadata."""
+    """3d — /run-manual with use_nautilus=false is rejected 400; nothing is persisted
+    (legacy engine retired, no SCREENING metadata write, no subprocess spawn)."""
     storage, engine = _inject_fake_storage_and_engine()
 
     yaml_validator_patch = patch(
         "backend.api.generator_routes._validate_manual_yaml_or_raise",
         return_value={"name": "test_legacy", "direction": "LONG"},
     )
-    # Prevent subprocess spawn in legacy path
     popen_patch = patch("subprocess.Popen", return_value=MagicMock())
 
     storage.save_manual_run_config.reset_mock()
@@ -349,21 +350,16 @@ def test_manual_legacy_no_screening_metadata():
     body = _make_nautilus_request_body("/api/generator/run-manual")
     body["use_nautilus"] = False
 
-    with yaml_validator_patch, popen_patch:
+    with yaml_validator_patch, popen_patch as mock_popen:
         with TestClient(app) as client:
             resp = client.post("/api/generator/run-manual", json=body)
 
-    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
-    assert storage.save_manual_run_config.called, "Expected save_manual_run_config to be called"
-    call_kwargs = storage.save_manual_run_config.call_args.kwargs
-    config_json_str = call_kwargs.get("config_json", "")
-    saved_config = json.loads(config_json_str)
-    assert "result_class" not in saved_config, (
-        f"SCREENING metadata leaked into legacy path: result_class={saved_config.get('result_class')!r}"
+    assert resp.status_code == 400, f"Expected 400 (legacy retired), got {resp.status_code}: {resp.text}"
+    assert "retired" in resp.text.lower()
+    assert not storage.save_manual_run_config.called, (
+        "No DB write should happen — the guard fires before any persistence"
     )
-    assert "cache_source" not in saved_config
-    assert "cache_mode" not in saved_config
-    assert "result_usage" not in saved_config
+    assert not mock_popen.called
 
 
 def test_ensure_coverage_import_error_returns_400():

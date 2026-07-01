@@ -244,7 +244,17 @@ def test_missing_venv_returns_400_before_db_write():
 # ── S11/S12: legacy path unchanged when use_nautilus=False ───────────────────
 
 def test_legacy_path_unchanged_when_use_nautilus_false():
-    """use_nautilus=False → _use_nautilus=False; _eval_via_nautilus_subprocess nunca llamado."""
+    """use_nautilus=False → _use_nautilus=False; _eval_via_nautilus_subprocess nunca llamado.
+
+    NOTE (retire-legacy-use-nautilus-flag, D2 deferred): this tests
+    StrategyIterator INTERNALS directly (constructing the iterator with
+    use_nautilus=False and asserting its flag/branch), NOT HTTP routing.
+    The HTTP routes (/run, /run-manual, /llm/runs) now reject
+    use_nautilus=False with a 400 before any iterator is ever constructed
+    (see backend/tests/generator/test_legacy_engine_retired.py), so this
+    internal branch is unreachable from routing in practice. It is kept
+    as-is (not flipped) because deleting the iterator's legacy branch
+    itself is out of scope here (D2, a separate future change)."""
     iterator = _make_iterator(use_nautilus=False)
     assert iterator._use_nautilus is False, "_use_nautilus debe ser False"
 
