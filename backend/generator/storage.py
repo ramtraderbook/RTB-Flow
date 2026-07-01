@@ -1772,7 +1772,7 @@ class GeneratorStorage:
         logger.info("GeneratorStorage: estrategia %d guardada en %s", strategy_id, path)
         return path
 
-    # ── Métodos manual runs (worker_manual) ───────────────────────────────────
+    # ── Métodos manual runs (manual-run config persistence, Nautilus manual path) ──
 
     async def save_manual_run_config(
         self,

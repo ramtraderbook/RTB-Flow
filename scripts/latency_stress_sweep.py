@@ -64,7 +64,7 @@ def _parse_args() -> argparse.Namespace:
         help="Comma-separated base latencies in ms. MUST include 0 (the baseline). Default: 0,30,80",
     )
     p.add_argument("--capital", type=float, default=None, help="Override capital (passthrough).")
-    p.add_argument("--leverage", type=float, default=None, help="Override leverage (passthrough).")
+    p.add_argument("--leverage", type=int, default=None, help="Override leverage (passthrough).")
     p.add_argument(
         "--output-base",
         default=None,
@@ -119,6 +119,62 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
 
 def _load_metrics(out_dir: Path) -> dict[str, Any]:
     return json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
+
+
+def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[str, Any]) -> Optional[str]:
+    """Validate a reused (--skip-existing) metrics.json actually matches the requested cell.
+
+    metrics.json does not currently record the strategy name, so that field cannot be
+    fingerprinted here — everything else that IS recorded and could silently make a
+    stale cell look valid (latency tier, execution mode, exit model, requested window
+    length, leverage when present) IS checked. Leverage is checked only if the reused
+    metrics.json actually recorded it (it does not today); its absence is not itself a
+    mismatch, so a missing field is skipped gracefully instead of raising. Returns a
+    human-readable mismatch reason, or None if OK.
+    """
+    lat = m.get("latency_model_ms") or {}
+    got_latency = lat.get("base")
+    if got_latency is None or float(got_latency) != float(latency_ms):
+        return f"latency_model_ms.base={got_latency!r} != requested {latency_ms}ms"
+
+    expected_exec = "nautilus_trade_fill"
+    got_exec = m.get("execution_mode")
+    if got_exec != expected_exec:
+        return f"execution_mode={got_exec!r} != expected {expected_exec!r}"
+
+    expected_exit = "native_bracket" if args.native_bracket_exits else "bar_close_heuristic"
+    got_exit = m.get("exit_model")
+    if got_exit != expected_exit:
+        return f"exit_model={got_exit!r} != expected {expected_exit!r}"
+
+    days_requested = m.get("days_requested")
+    if days_requested is not None:
+        expected_days = len(_date_span(args.date_from, args.date_to))
+        if int(days_requested) != expected_days:
+            return f"days_requested={days_requested!r} != expected {expected_days} (window {args.date_from}..{args.date_to})"
+
+    # leverage is not recorded by every metrics.json today; only check it when present
+    # so old/valid reuses without the field don't spuriously fail.
+    got_leverage = m.get("leverage")
+    if got_leverage is not None and args.leverage is not None:
+        if int(got_leverage) != int(args.leverage):
+            return f"leverage={got_leverage!r} != requested {args.leverage}"
+
+    return None
+
+
+def _date_span(date_from: str, date_to: str) -> list[str]:
+    """Inclusive list of ISO date strings between date_from and date_to."""
+    from datetime import date, timedelta
+
+    start = date.fromisoformat(date_from)
+    end = date.fromisoformat(date_to)
+    out: list[str] = []
+    d = start
+    while d <= end:
+        out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
 
 
 def _cell_view(latency_ms: float, m: dict[str, Any]) -> dict[str, Any]:
@@ -188,6 +244,20 @@ def _verdict(base: dict[str, Any], cells: list[dict[str, Any]], degr: dict[float
             "fail_reasons": ["zero baseline trades — choose a window/strategy that trades"],
         }
 
+    # Non-positive baseline (breakeven or negative net PnL, even with trades): PnL
+    # retention is undefined/meaningless when there is no positive edge to retain.
+    # Reporting a PASS here would be a lie — there is nothing to degrade FROM.
+    base_pnl = base.get("total_pnl") or 0.0
+    if base_pnl <= 0:
+        return {
+            "judged_tier_ms": None,
+            "note": f"baseline net PnL is <= 0 ({base_pnl}) — sweep is INCONCLUSIVE (no positive edge to stress)",
+            "retention_min_policy": RETENTION_MIN,
+            "passes_latency_gate": None,
+            "inconclusive": True,
+            "fail_reasons": ["non-positive baseline PnL — choose a window/strategy with a positive zero-latency edge"],
+        }
+
     tiers = sorted(c["latency_ms"] for c in cells if c["latency_ms"] >= CONSERVATIVE_TIER_MS)
     if not tiers:
         # No cell at/above the conservative tier — judge at the highest available latency.
@@ -215,6 +285,7 @@ def _verdict(base: dict[str, Any], cells: list[dict[str, Any]], degr: dict[float
         "note": note,
         "retention_min_policy": RETENTION_MIN,
         "passes_latency_gate": len(reasons) == 0,
+        "inconclusive": False,
         "fail_reasons": reasons,
     }
 
@@ -296,6 +367,16 @@ def _render_md(meta: dict[str, Any], cells: list[dict[str, Any]],
     return "\n".join(lines)
 
 
+def _exit_code_for_verdict(verdict: Optional[dict[str, Any]]) -> int:
+    """Map a promotion verdict to the process exit code: PASS=0, FAIL=1, INCONCLUSIVE=3."""
+    passes = verdict.get("passes_latency_gate") if verdict is not None else None
+    if passes is None:
+        return 3
+    if passes is False:
+        return 1
+    return 0
+
+
 def main() -> int:
     # Windows consoles default to cp1252; the SUMMARY.md echo contains non-ASCII
     # (→, ≥). Force UTF-8 stdout so the final print never crashes after the runs.
@@ -307,6 +388,13 @@ def main() -> int:
     latencies = [float(x.strip()) for x in args.latencies.split(",") if x.strip() != ""]
     if 0.0 not in latencies:
         print("ERROR: --latencies must include 0 (the zero-latency baseline).", file=sys.stderr)
+        return 2
+    if not any(lm > 0.0 for lm in latencies):
+        print(
+            "ERROR: --latencies must include at least one latency > 0 — a sweep with "
+            "only 0 tests no latency and cannot emit a promotion verdict.",
+            file=sys.stderr,
+        )
         return 2
     latencies = sorted(set(latencies))
 
@@ -331,9 +419,20 @@ def main() -> int:
     for lm in latencies:
         out_dir = base_dir / f"lat_{int(lm)}"
         metrics_path = out_dir / "metrics.json"
+        reused = False
         if args.skip_existing and metrics_path.exists():
-            print(f"[sweep] latency={lm}ms — reusing existing {metrics_path}", flush=True)
-        else:
+            existing = _load_metrics(out_dir)
+            mismatch = _fingerprint_mismatch(args, lm, existing)
+            if mismatch is None:
+                print(f"[sweep] latency={lm}ms — reusing existing {metrics_path}", flush=True)
+                reused = True
+            else:
+                print(
+                    f"[sweep] latency={lm}ms — existing {metrics_path} does NOT match "
+                    f"requested run ({mismatch}); re-running instead of reusing.",
+                    flush=True,
+                )
+        if not reused:
             out_dir.mkdir(parents=True, exist_ok=True)
             _run_cell(args, lm, out_dir)
         m = _load_metrics(out_dir)
@@ -356,7 +455,10 @@ def main() -> int:
 
     print("\n" + (base_dir / "SUMMARY.md").read_text(encoding="utf-8"), flush=True)
     print(f"[sweep] summary -> {base_dir / 'summary.json'}", flush=True)
-    return 0
+
+    # Exit code reflects the promotion gate so CI/automation can trust it without
+    # parsing SUMMARY.md: PASS=0, FAIL=1, INCONCLUSIVE=3.
+    return _exit_code_for_verdict(verdict)
 
 
 if __name__ == "__main__":

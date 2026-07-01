@@ -227,7 +227,11 @@ class TestNautilusIndicatorGate:
         assert "depth.dom_imbalance_pct" in msg
         # liq_* should NOT appear in the error message
         assert "liq_" not in msg, f"liq_* should not appear in unsupported message after port"
-        assert "Toggle" in msg or "toggle" in msg
+        # Nautilus is the only engine (legacy toggle removed); the message must not
+        # advise toggling it off, only removing the offending conditions.
+        assert "Remove" in msg
+        assert "unsupported" in msg.lower()
+        assert "toggle" not in msg.lower()
 
     def test_orderflow_non_liq_not_detected(self):
         yaml_ok = """\

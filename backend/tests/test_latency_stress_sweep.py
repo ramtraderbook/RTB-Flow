@@ -1,0 +1,262 @@
+"""Unit tests for scripts/latency_stress_sweep.py — pure stdlib, no nautilus import.
+
+The sweep script imports no nautilus_trader (it shells out to a subprocess for the
+actual backtester run), so its verdict/degradation logic is importable and testable
+under the plain (non -nautilus) pytest environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+MODULE_PATH = ROOT / "scripts" / "latency_stress_sweep.py"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("latency_stress_sweep", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+sweep = _load_module()
+
+
+def _cell(latency_ms, total_pnl, total_pnl_pct=None, total_trades=10, win_rate=50.0,
+          profit_factor=1.5, sharpe_ratio=1.0, result_class="VALIDATED",
+          cache_source="none", gate_status="passed"):
+    return {
+        "latency_ms": latency_ms,
+        "latency_applied": latency_ms,
+        "total_pnl": total_pnl,
+        "total_pnl_pct": total_pnl_pct if total_pnl_pct is not None else total_pnl,
+        "total_trades": total_trades,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "sharpe_ratio": sharpe_ratio,
+        "max_drawdown_pct": 5.0,
+        "avg_roundtrip_slippage_bps": 1.0,
+        "result_class": result_class,
+        "cache_source": cache_source,
+        "gate_status": gate_status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# _degradation
+# ---------------------------------------------------------------------------
+
+class TestDegradation:
+    def test_normal_retention(self):
+        base = _cell(0, total_pnl=100.0)
+        cell = _cell(80, total_pnl=80.0)
+        d = sweep._degradation(base, cell)
+        assert d["pnl_retention"] == pytest.approx(0.8)
+        assert d["sign_flip"] is False
+
+    def test_sign_flip(self):
+        base = _cell(0, total_pnl=100.0)
+        cell = _cell(80, total_pnl=-10.0)
+        d = sweep._degradation(base, cell)
+        assert d["sign_flip"] is True
+
+    def test_zero_base_pnl_retention_is_none(self):
+        base = _cell(0, total_pnl=0.0)
+        cell = _cell(80, total_pnl=5.0)
+        d = sweep._degradation(base, cell)
+        assert d["pnl_retention"] is None
+
+
+# ---------------------------------------------------------------------------
+# _verdict
+# ---------------------------------------------------------------------------
+
+class TestVerdict:
+    def test_pass(self):
+        base = _cell(0, total_pnl=100.0)
+        cells = [base, _cell(80, total_pnl=90.0)]
+        degr = {80: sweep._degradation(base, cells[1])}
+        v = sweep._verdict(base, cells, degr)
+        assert v["passes_latency_gate"] is True
+        assert v["inconclusive"] is False
+
+    def test_sign_flip_fails(self):
+        base = _cell(0, total_pnl=100.0)
+        cells = [base, _cell(80, total_pnl=-5.0)]
+        degr = {80: sweep._degradation(base, cells[1])}
+        v = sweep._verdict(base, cells, degr)
+        assert v["passes_latency_gate"] is False
+        assert any("flip" in r for r in v["fail_reasons"])
+
+    def test_retention_below_50pct_fails(self):
+        base = _cell(0, total_pnl=100.0)
+        cells = [base, _cell(80, total_pnl=30.0)]  # 30% retention < 50%
+        degr = {80: sweep._degradation(base, cells[1])}
+        v = sweep._verdict(base, cells, degr)
+        assert v["passes_latency_gate"] is False
+        assert any("retention" in r for r in v["fail_reasons"])
+
+    def test_zero_trade_baseline_is_inconclusive(self):
+        base = _cell(0, total_pnl=0.0, total_trades=0)
+        cells = [base, _cell(80, total_pnl=0.0, total_trades=0)]
+        degr = {}
+        v = sweep._verdict(base, cells, degr)
+        assert v["passes_latency_gate"] is None
+        assert v["inconclusive"] is True
+
+    def test_nonpositive_baseline_pnl_with_trades_is_inconclusive(self):
+        # Baseline has trades but breakeven/negative net PnL — retention is meaningless.
+        base = _cell(0, total_pnl=0.0, total_trades=10)
+        cells = [base, _cell(80, total_pnl=-3.0, total_trades=10)]
+        degr = {}
+        v = sweep._verdict(base, cells, degr)
+        assert v["passes_latency_gate"] is None
+        assert v["inconclusive"] is True
+
+        base_neg = _cell(0, total_pnl=-50.0, total_trades=10)
+        v2 = sweep._verdict(base_neg, [base_neg], {})
+        assert v2["passes_latency_gate"] is None
+        assert v2["inconclusive"] is True
+
+
+# ---------------------------------------------------------------------------
+# main() argument validation: latencies-only-0 must error
+# ---------------------------------------------------------------------------
+
+class TestMainLatenciesValidation:
+    def _args(self, latencies: str) -> list[str]:
+        return [
+            "latency_stress_sweep.py",
+            "--strategy", "dummy_strategy",
+            "--from", "2026-03-01",
+            "--to", "2026-03-01",
+            "--latencies", latencies,
+        ]
+
+    def test_latencies_only_zero_errors(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", self._args("0"))
+        rc = sweep.main()
+        assert rc == 2
+        captured = capsys.readouterr()
+        assert "must include at least one latency > 0" in captured.err
+
+    def test_latencies_missing_zero_errors(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", self._args("30,80"))
+        rc = sweep.main()
+        assert rc == 2
+        captured = capsys.readouterr()
+        assert "must include 0" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Exit code mapping: PASS=0 / FAIL=1 / INCONCLUSIVE=3
+# ---------------------------------------------------------------------------
+
+class TestExitCodeMapping:
+    """Exercises the REAL mapping used by main() — no local re-implementation."""
+
+    def test_pass_maps_to_zero(self):
+        verdict = {"passes_latency_gate": True}
+        assert sweep._exit_code_for_verdict(verdict) == 0
+
+    def test_fail_maps_to_one(self):
+        verdict = {"passes_latency_gate": False}
+        assert sweep._exit_code_for_verdict(verdict) == 1
+
+    def test_inconclusive_maps_to_three(self):
+        verdict = {"passes_latency_gate": None}
+        assert sweep._exit_code_for_verdict(verdict) == 3
+
+
+# ---------------------------------------------------------------------------
+# _fingerprint_mismatch (--skip-existing validation)
+# ---------------------------------------------------------------------------
+
+class TestFingerprintMismatch:
+    def _args(self, native_bracket_exits=False, leverage=None):
+        return argparse.Namespace(
+            date_from="2026-03-01",
+            date_to="2026-03-02",
+            native_bracket_exits=native_bracket_exits,
+            leverage=leverage,
+        )
+
+    def test_matching_metrics_pass(self):
+        args = self._args()
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_latency_mismatch_detected(self):
+        args = self._args()
+        m = {
+            "latency_model_ms": {"base": 30.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_exit_model_mismatch_detected(self):
+        args = self._args(native_bracket_exits=True)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",  # requested run wants native_bracket
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_days_requested_mismatch_detected(self):
+        args = self._args()
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 99,  # window is only 2 days
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_leverage_absent_in_metrics_is_not_a_mismatch(self):
+        # metrics.json does not record leverage today — absence must not crash or fail.
+        args = self._args(leverage=5)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_leverage_mismatch_detected_when_recorded(self):
+        args = self._args(leverage=10)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "leverage": 5,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_leverage_match_when_recorded(self):
+        args = self._args(leverage=5)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "leverage": 5,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None

@@ -128,7 +128,6 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
         f"{indicator_lines}\n"
         "Depth indicators (Tier 3) are not published by the Nautilus Cribado actors.\n"
         "Results would be empty/misleading.\n"
-        "To evaluate this strategy: toggle the Nautilus engine OFF to use the Legacy engine,\n"
-        "or remove the unsupported conditions from the strategy.\n"
+        "Remove the unsupported conditions from the strategy.\n"
         "See docs/BACKTEST_INDICATOR_TIERS.md for the full tier list."
     )
