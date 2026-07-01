@@ -220,7 +220,7 @@ The system MUST include automated verification for the Nautilus-native cache con
 2. **Named files** (existing and new):
    - Existing (5): bar_snapshot_actor, engine_runner, registry/adapter, data/catalog_helpers, actor_planner
    - **NEW (5)**: 
-     - `indicators/base_accumulator_actor.py` — base class for 15/19 actors; changes break all dependent actors
+      - `indicators/base_accumulator_actor.py` — shared base for accumulator actors in the 22-actor Nautilus plan; changes break all dependent actors
      - `data/klines.py` — warmup seed data feed
      - `data/klines_1d.py` — daily aggregation seed
      - `data/oi_lookup.py` — open-interest lookups
