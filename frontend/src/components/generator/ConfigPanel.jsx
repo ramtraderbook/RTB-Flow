@@ -751,40 +751,7 @@ const LLM_MODULE_OPTIONS = [
   { value: 'depth', label: 'Depth' },
 ]
 
-// Reusable Nautilus engine toggle — shown in AUTO/MANUAL and LLM modes so the
-// selected backtest engine is always visible and switchable, not just in AUTO/MANUAL.
-function NautilusEngineToggle({ value, onChange }) {
-  return (
-    <div
-      data-testid="nautilus-toggle-row"
-      style={{
-        background: '#0f172a',
-        border: `1px solid ${value ? '#f59e0b' : '#374151'}`,
-        borderRadius: 6,
-        padding: '8px 10px',
-        marginBottom: 8,
-        transition: 'border-color 0.2s',
-      }}
-      title="Evaluate strategies using the Nautilus engine (screening mode). Requires a pre-built Nautilus indicator cache."
-    >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-        <div>
-          <div style={{ color: value ? '#fbbf24' : '#9ca3af', fontSize: 11, fontWeight: 'bold', letterSpacing: '0.04em' }}>
-            NAUTILUS ENGINE: {value ? 'ON' : 'OFF'}
-          </div>
-          <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2 }}>
-            {value
-              ? 'Results tagged SCREENING — requires fresh replay to confirm edge'
-              : 'Legacy engine active — depth/liq_* indicators supported, no Nautilus cache needed'}
-          </div>
-        </div>
-        <Toggle value={value} onChange={onChange} />
-      </div>
-    </div>
-  )
-}
-
-function LLMConfigSection({ useNautilus, setUseNautilus }) {
+function LLMConfigSection() {
   const llm = useGeneratorStore((s) => s.config.llm)
   const setLLMConfig = useGeneratorStore((s) => s.setLLMConfig)
   const llmProviders = useGeneratorStore((s) => s.llmProviders)
@@ -925,8 +892,6 @@ function LLMConfigSection({ useNautilus, setUseNautilus }) {
 
   return (
     <div>
-      {/* Engine selector — same toggle as AUTO/MANUAL so LLM runs can pick/see the engine */}
-      <NautilusEngineToggle value={useNautilus} onChange={setUseNautilus} />
       {/* Provider + Model */}
       <div style={S.section}>MODELO LLM</div>
       <div style={S.row}>
@@ -1500,7 +1465,6 @@ export default function ConfigPanel() {
   const [activeTab, setActiveTab] = useState('auto')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [yamlErrors, setYamlErrors] = useState([])
-  const [useNautilus, setUseNautilus] = useState(true)  // Default ON: Cribado is the standard screening path
 
   // ── Manual overrides state ────────────────────────────────────────────────
   const [overridesEnabled, setOverridesEnabled] = useState(false)
@@ -1573,7 +1537,7 @@ export default function ConfigPanel() {
     if (config.notification_sound_enabled) primeGeneratorDoneSound()
 
     if (activeTab === 'llm') {
-      await startLLMRun(useNautilus)
+      await startLLMRun()
     } else if (activeTab === 'manual') {
       // Si los overrides están habilitados, parchamos el YAML antes de enviarlo.
       // No mutamos el textarea — el YAML enviado al backend es el parchado, no el visual.
@@ -1595,7 +1559,6 @@ export default function ConfigPanel() {
         slippage_pct: config.slippage_pct,
         taker_fee: config.taker_fee,
         maker_fee: config.maker_fee,
-        use_nautilus: useNautilus,
       }
       await runManual(manualConfig)
     } else {
@@ -1619,7 +1582,6 @@ export default function ConfigPanel() {
         max_stagnation_pct: config.max_stagnation_pct,
         shuffle: config.shuffle,
         seed: config.seed || null,
-        use_nautilus: useNautilus,
       }
       await startRun(autoConfig)
 
@@ -2077,7 +2039,7 @@ export default function ConfigPanel() {
       )}
 
       {/* ── Tab: LLM ──────────────────────────────────────────────── */}
-      {activeTab === 'llm' && <LLMConfigSection useNautilus={useNautilus} setUseNautilus={setUseNautilus} />}
+      {activeTab === 'llm' && <LLMConfigSection />}
 
       {/* ── Sección común: Backtest Config (solo auto/manual) ────────── */}
       {activeTab !== 'llm' && (<div>
@@ -2087,8 +2049,6 @@ export default function ConfigPanel() {
         onChange={(v) => setConfig({ notification_sound_enabled: v })}
       />
 
-      {/* Nautilus engine toggle */}
-      <NautilusEngineToggle value={useNautilus} onChange={setUseNautilus} />
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>FECHA DESDE</div>
