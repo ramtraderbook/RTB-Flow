@@ -1,8 +1,8 @@
 """Tests: Nautilus dispatch flag in generator routes (SDD WU 3.6 Phase 3).
 
 Covers:
-  3.3 — use_nautilus=False → legacy worker spawned, NOT nautilus_batch_worker,
-         backend_nautilus not in sys.modules
+  3.3 — use_nautilus=False → rejected with HTTP 400 (legacy engine retired;
+         Nautilus is the only dispatch target, no legacy worker spawned)
   3.4 — use_nautilus=True + valid venv → Popen called with .venv-nautilus python
          + backend_nautilus.generator.nautilus_batch_worker
   3.5 — use_nautilus=True + missing/unconfigured venv → HTTP 400, Popen NOT called

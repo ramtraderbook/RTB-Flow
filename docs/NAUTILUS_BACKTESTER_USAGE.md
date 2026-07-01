@@ -560,7 +560,7 @@ criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 ### When to use which
 
 - **Generator sweeps (default since `ed2ed5b`)** → Nautilus Cribado: `use_nautilus=true` (default ON in UI/API) + cache Nautilus-native (`scripts/build_cache_nautilus.py` or CachePanel). Outputs are `SCREENING` only.
-- **Legacy Generator opt-out** → toggle `use_nautilus=false` in ConfigPanel → legacy backtester + legacy indicator cache (`scripts/build_cache_incremental.py`). Escape hatch only; not for new strategy work.
+- **Legacy backtester** — retired for Generator use. Nautilus is the only engine the Generator dispatches to; the ConfigPanel toggle has been removed and `use_nautilus=false` is rejected with HTTP 400. The legacy indicator cache (`scripts/build_cache_incremental.py`) remains as a reference artifact for the retired `backend/` engine only, not as an opt-out path.
 - **Validating finalists** → fresh Nautilus replay with no cache flags (`result_class=VALIDATED`).
 - **Debugging signal/trade parity** → Nautilus backtester with `--verbose` and, where useful, `--parity-report`.
 
