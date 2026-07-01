@@ -54,6 +54,7 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "TrappedActor",
     "SweepActor",
     "FootprintActor",
+    "AggTradeOrderFlowExtrasActor",
     "LevelRejectionActor",
     "OISignalsActor",
     "LiquidationActor",
@@ -289,6 +290,8 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"SweepActor"}
     if _has_any_prefix(key, ("footprint_",)):
         return {"FootprintActor"}
+    if _has_any_prefix(key, ("vpin_", "poi_", "unfinished_auction_")):
+        return {"AggTradeOrderFlowExtrasActor"}
     if _has_any_prefix(key, ("level_rejection_",)):
         return {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
     if _has_any_prefix(key, ("oi_squeeze_", "oi_alignment_", "oi_longs_", "oi_shorts_")):

@@ -51,6 +51,9 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("level_rejection_*", "3.1", "LevelRejectionActor", "test_level_rejection_parity.py", "ready"),
     CoverageEntry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*", "3.1", "OISignalsActor", "test_oi_signals_parity.py", "ready"),
     CoverageEntry("liq_*", "3.1", "LiquidationActor", "test_liquidation_parity.py", "ready", "Ported PR1. 145-key parity. Absent-data: None when forceOrder stream unavailable."),
+    CoverageEntry("vpin_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_vpin.py", "ready", "AggTrades-only VPIN + toxicity gate. Warmup: None until enough volume buckets."),
+    CoverageEntry("poi_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint POI zones from $10 price-level bins; no Depth dependency."),
+    CoverageEntry("unfinished_auction_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint two-sided high/low bin heuristic; not DOM resting-liquidity semantics."),
 
     # ── Módulo 3.2 — Depth ──
     CoverageEntry("dom_*", "3.2", "unsupported", "none", "unsupported", "Requiere modo full con depth snapshots"),

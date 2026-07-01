@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 22 actors: 11 General + 9 OrderFlow + 1 Technical + Strategy.
+Currently wires 23 actors: 11 General + 10 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (
@@ -402,7 +402,7 @@ def build_registry_and_actors(
     trader_id: str = "RUNNER-001",
     verbose: bool = False,
 ) -> tuple:
-    """Instantiate, register, and seed all 22 Actors.
+    """Instantiate, register, and seed all 23 Actors.
 
     Returns:
         (registry, actors_with_bar, actors_tick)
@@ -462,6 +462,7 @@ def build_registry_and_actors(
     from backend_nautilus.indicators.orderflow.footprint_actor import (
         FootprintActor, _make_bar_type_agg as _fp_bar,
     )
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
     from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
 
     clock, msgbus, cache, portfolio = _make_kernel_stubs(trader_id)
@@ -643,7 +644,14 @@ def build_registry_and_actors(
     for tf in _ALL_TFS:
         footprint_actor._bar_types[tf] = _fp_bar(instrument_id, tf)
 
-    # ── 17. LevelRejectionActor ───────────────────────────────────────────────
+    # ── 17. AggTradeOrderFlowExtrasActor ─────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Wiring AggTradeOrderFlowExtrasActor...", flush=True)
+    aggtrade_extras_actor = reg(AggTradeOrderFlowExtrasActor(
+        registry=registry, data_dir=data_dir,
+    ))
+
+    # ── 18. LevelRejectionActor ───────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
     level_rej_actor = reg(LevelRejectionActor(
@@ -700,6 +708,7 @@ def build_registry_and_actors(
         trapped_actor,
         sweep_actor,
         footprint_actor,
+        aggtrade_extras_actor,
         level_rej_actor,
         oi_signals_actor,
         liquidation_actor,  # bar-close period publication (5m/15m/1h)
@@ -729,6 +738,7 @@ def build_registry_and_actors(
         trapped_actor,
         sweep_actor,
         footprint_actor,
+        aggtrade_extras_actor,
         level_rej_actor,
         oi_signals_actor,
         liquidation_actor,  # throttled publish at 250ms sim-time
@@ -849,10 +859,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 22 actors is used.
+    Otherwise, the full canonical set of 23 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    22-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    23-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -888,6 +898,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
     from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
     from backend_nautilus.signals.yaml_signal_strategy import (
         YAMLSignalStrategy,
@@ -934,6 +945,7 @@ def build_raw_actors_and_strategy(
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
         ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),

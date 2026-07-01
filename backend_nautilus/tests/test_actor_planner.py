@@ -339,10 +339,10 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_twenty_two_actors():
-    """Sanity: FULL_ACTOR_ORDER has exactly 22 actors (19 original + LiquidationActor + FundingActor + NetPositionsActor)."""
-    assert len(FULL_ACTOR_ORDER) == 22, (
-        f"Expected 22 actors (19 original + LiquidationActor + FundingActor + NetPositionsActor), got {len(FULL_ACTOR_ORDER)}"
+def test_full_actor_plan_has_twenty_three_actors():
+    """Sanity: FULL_ACTOR_ORDER has exactly 23 actors after AggTrade extras port."""
+    assert len(FULL_ACTOR_ORDER) == 23, (
+        f"Expected 23 actors after AggTradeOrderFlowExtrasActor port, got {len(FULL_ACTOR_ORDER)}"
     )
     assert "LiquidationActor" in FULL_ACTOR_ORDER, (
         "LiquidationActor must be in FULL_ACTOR_ORDER"
@@ -352,6 +352,9 @@ def test_full_actor_plan_has_twenty_two_actors():
     )
     assert "NetPositionsActor" in FULL_ACTOR_ORDER, (
         "NetPositionsActor must be in FULL_ACTOR_ORDER"
+    )
+    assert "AggTradeOrderFlowExtrasActor" in FULL_ACTOR_ORDER, (
+        "AggTradeOrderFlowExtrasActor must be in FULL_ACTOR_ORDER"
     )
 
 
@@ -450,6 +453,18 @@ def test_oi_longs_entering_requires_delta_and_oi_signals():
     assert actors == {"DeltaActor", "OISignalsActor"}
 
 
+def test_aggtrade_extras_prefixes_require_aggtrade_extras_actor():
+    """vpin_*, poi_* and unfinished_auction_* map to the aggTrade extras actor."""
+    for indicator in (
+        "vpin_value",
+        "vpin_toxicity_active",
+        "poi_buy_count",
+        "unfinished_auction_high",
+    ):
+        actors = _actors_for_ref(IndicatorRef("orderflow", indicator, "5m" if not indicator.startswith("vpin_") else None))
+        assert actors == {"AggTradeOrderFlowExtrasActor"}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Planner gate: validation status and coverage reporting
 # ══════════════════════════════════════════════════════════════════════════════
@@ -523,13 +538,13 @@ def test_metadata_includes_actor_dependencies_manifest():
 
 
 def test_compat_mode_uses_full_plan_but_flags_unsupported():
-    """compat mode uses full canonical plan (all 22 actors) but flags unsupported indicators."""
+    """compat mode uses full canonical plan (all 23 actors) but flags unsupported indicators."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 22  # full canonical plan in compat mode (19 + LiquidationActor + FundingActor + NetPositionsActor)
+    assert len(plan.actors) == 23  # full canonical plan in compat mode
     assert len(plan.unsupported) > 0  # still reports unsupported indicators (depth only)
 
 
@@ -588,11 +603,11 @@ def test_liq_short_volume_1h_maps_to_liquidation_actor():
 
 
 def test_compat_mode_uses_full_plan_with_liquidation_actor():
-    """compat mode uses full canonical plan (22 actors) and flags only depth as unsupported."""
+    """compat mode uses full canonical plan (23 actors) and flags only depth as unsupported."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 22  # full canonical plan in compat mode (19 + LiquidationActor + FundingActor + NetPositionsActor)
+    assert len(plan.actors) == 23  # full canonical plan in compat mode
     assert "LiquidationActor" in plan.actors
