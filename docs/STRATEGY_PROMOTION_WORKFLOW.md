@@ -96,6 +96,21 @@ full replays. Lane A of the two-lane architecture.
 **Rule (inviolable):** Cache-backed results are `SCREENING` only.
 A `SCREENING` result is a signal to investigate, never a promotion credential.
 
+**Enforcement (code-level, not just convention):** the no-shortcut rule is enforced
+server-side and fails closed at three layers, so no UI action or client call can
+promote a `SCREENING` result directly:
+
+| Layer | Guard | Where |
+|-------|-------|-------|
+| Classification | `used_cache=True` → `SCREENING` is the **first** branch, before any `VALIDATED` path | `scripts/run_backtest_nautilus.py::_classify_result` |
+| Production save | Refuses a `SCREENING` row without a recorded `promoted_to_nautilus_run_id`; fails closed on any read error | `backend/api/generator_routes.py::save_strategy_to_production` |
+| Promote → VALIDATED | The referenced fresh run must be `status=done` + `cache_mode=none` + `execution_mode=nautilus_trade_fill` + `result_class=VALIDATED`, and pass an **identity** gate (same YAML fingerprint) and **window** gate (same dates). `result_class` is read server-side from the run's own `metrics.json`, never from the client body | `backend/api/generator_routes.py::record_fresh_promotion`, `backend_nautilus/api/backtest_routes.py::get_run_validation_state` |
+
+Locked by tests: `backend/tests/generator/test_promote_validated_gate.py` (rejects
+`SCREENING`/`EXPERIMENTAL`/`BLOCKED`/`None`, identity mismatch, window mismatch,
+fail-closed) and `backend/tests/generator/test_cribado_migration.py` (production-save
+gate). Changing any of these guards must keep these tests green.
+
 **Build cache, then screen:**
 ```bash
 # Build Nautilus-native cache for the date range
