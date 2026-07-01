@@ -21,6 +21,10 @@ Each gate is a hard stop, not a recommendation.
   [2] SCREENING ─── GATE: finalists must be re-run as fresh replay before Step 3
         │
         ▼
+  [2b] LATENCY ──── GATE: finalist survives latency stress (no sign flip, PnL retention ≥ 50% at conservative tier)
+       STRESS
+        │
+        ▼
   [3] PAPER ──────── GATE: paper/replay parity gate passes (structural match)
         │
         ▼
@@ -92,6 +96,21 @@ full replays. Lane A of the two-lane architecture.
 **Rule (inviolable):** Cache-backed results are `SCREENING` only.
 A `SCREENING` result is a signal to investigate, never a promotion credential.
 
+**Enforcement (code-level, not just convention):** the no-shortcut rule is enforced
+server-side and fails closed at three layers, so no UI action or client call can
+promote a `SCREENING` result directly:
+
+| Layer | Guard | Where |
+|-------|-------|-------|
+| Classification | `used_cache=True` → `SCREENING` is the **first** branch, before any `VALIDATED` path | `scripts/run_backtest_nautilus.py::_classify_result` |
+| Production save | Refuses a `SCREENING` row without a recorded `promoted_to_nautilus_run_id`; fails closed on any read error | `backend/api/generator_routes.py::save_strategy_to_production` |
+| Promote → VALIDATED | The referenced fresh run must be `status=done` + `cache_mode=none` + `execution_mode=nautilus_trade_fill` + `result_class=VALIDATED`, and pass an **identity** gate (same YAML fingerprint) and **window** gate (same dates). `result_class` is read server-side from the run's own `metrics.json`, never from the client body | `backend/api/generator_routes.py::record_fresh_promotion`, `backend_nautilus/api/backtest_routes.py::get_run_validation_state` |
+
+Locked by tests: `backend/tests/generator/test_promote_validated_gate.py` (rejects
+`SCREENING`/`EXPERIMENTAL`/`BLOCKED`/`None`, identity mismatch, window mismatch,
+fail-closed) and `backend/tests/generator/test_cribado_migration.py` (production-save
+gate). Changing any of these guards must keep these tests green.
+
 **Build cache, then screen:**
 ```bash
 # Build Nautilus-native cache for the date range
@@ -119,6 +138,82 @@ claiming edge or moving to paper.
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Cache Modes and Trust
 Semantics" and "Screening Benchmark Playbook". Architecture context:
 `docs/NAUTILUS_STATUS.md` — "Arquitectura de dos carriles".
+
+---
+
+## Step 2b — Latency Stress (Finalists Only)
+
+**Purpose:** The zero-latency baseline is optimistic — a signal fired at sim-time T
+fills at T, as if the wire had no delay and the triggering liquidity were still
+resting. A scalping/intraday edge that only survives at latency 0 is a mirage that
+dies on real fills. Before a finalist touches paper it MUST survive realistic wire
+latency.
+
+**Applies to:** finalists with a `VALIDATED` fresh replay (Step 1). Screening
+(Step 2) is exempt — the Cribado cache is never latency-stressed and its venues
+never receive a `LatencyModel`.
+
+**Run (fresh native replay across a latency sweep, no cache):**
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+    scripts/latency_stress_sweep.py \
+    --strategy <name> \
+    --from YYYY-MM-DD --to YYYY-MM-DD \
+    --latencies 0,30,80 \
+    --capital 500
+```
+Output: `results/latency_stress/<strategy>_<from>_<to>/SUMMARY.md` (degradation
+table + verdict) and `summary.json`. See `docs/NAUTILUS_BACKTESTER_USAGE.md` §
+"Latency Stress Sweep (promotion playbook)".
+
+**Gate (judged at the conservative tier — the run at/above 50 ms; 80 ms with the
+default sweep):** a finalist PASSES only when, versus the zero-latency baseline:
+- **No sign flip** — net PnL stays positive, and
+- **PnL retention ≥ 50 %** of the zero-latency net PnL.
+
+**Blocker:**
+- A **sign flip** at the conservative tier — the edge is latency-manufactured. Do
+  not promote.
+- **PnL retention < 50 %** at the conservative tier — the edge is too latency-
+  fragile for honest fills. Do not promote without an explicit, documented
+  exception.
+- A **0-trade baseline** → the sweep is `INCONCLUSIVE`, not a pass. Choose a window
+  where the strategy actually trades before claiming latency robustness.
+- Any sweep cell that is not `result_class=VALIDATED` / `cache_source=none` /
+  `gate_status=passed` is flagged NOT promotable and cannot count toward the gate.
+
+**Calibration evidence** (the threshold is a policy, exercised on both a robust and
+a fragile exit path so the gate is proven to discriminate, not just to pass):
+
+| Strategy | Thesis / exit model | Trades | PnL retention @80ms | Sign flip | Verdict |
+|----------|---------------------|--------|---------------------|-----------|---------|
+| `05142026_test_generator_manual_vah_position_only` | VAH position, 15m · `bar_close_heuristic` | 23 | 99.8 % | no | PASS (latency-robust) |
+| `05142026_vah_daily_breakout_long` | RANGE breakout, 15m, tight 1 % SL · `bar_close_heuristic` | 14 | 100.2 % | no | PASS (latency-robust) |
+| `05152026_diagnostic_vwap_tap_fidelity` | intrabar SL/TP · **`--native-bracket-exits`** | 13 | **9.0 %** | no | **FAIL (latency-fragile)** |
+
+The gate discriminates cleanly, and the split is by **exit model**, not by entry
+thesis:
+
+- **`bar_close_heuristic` (default) → latency-robust.** SL/TP are decided at the 5m
+  bar close, so latency cannot make a fill miss a fleeting intrabar touch. Entries
+  are market orders whose fill price barely moves in 80 ms on a liquid instrument;
+  trade count is identical across latencies. Both 15m strategies keep ≈ 100 % of PnL
+  → the gate does not punish robust strategies.
+- **`--native-bracket-exits` (intrabar tick order) → latency-fragile.** Here SL/TP
+  fill on the real tick that touches the level, so an 80 ms delay fills them later
+  and worse. Same 13 trades and same 61.5 % win-rate, but PnL collapses from +5.32 %
+  to +0.48 % (retention **9 %**) and profit factor from 2.87 to 1.17 — the loss is
+  entirely in **exit fill price**, exactly what the gate must catch. It correctly
+  **fails**.
+
+This is why the exit-model flip (Step below) must be validated against real fills:
+the bracket path's fidelity claim lives in fill price, and fill price is precisely
+what latency and real microstructure move most. The retention floor + hard sign-flip
+block, judged at a conservative tier, passes the robust cases and fails the fragile
+one — the discrimination the gate exists to provide.
+
+**Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep".
+Helper: `scripts/latency_stress_sweep.py`. Latency isolation: `backend_nautilus/backtest/latency.py`.
 
 ---
 
@@ -446,6 +541,49 @@ while using the `--testnet-exec` path will hard-exit with code 2.
 
 ---
 
+## Native Bracket Exits — Default-Flip Criterion
+
+`--native-bracket-exits` (Option A) replaces the default `bar_close_heuristic`
+exit model with native reduce-only SL/TP1/TP2 orders that fill **intrabar in true
+tick order**. It is **opt-in** today (`native_bracket_exits=False`). Flipping it to
+the canonical default is a **fidelity claim** — that intrabar tick-order resolution
+matches how real fills behave — so it must be validated against **real fills**, not
+just backtest-internal gates.
+
+> Why not flip now: the backtest-internal gates are already met (determinism ×3,
+> 2× adversarial review, off-path byte-identity, Cribado isolation, tick-order
+> oracle). But flipping changes **every** backtest number (the exit model changes
+> results), so it is a coordinated re-baseline event, not a silent default change —
+> and it must not happen ahead of real-fill evidence, or it would invert the
+> backtest↔real fidelity ladder this document exists to protect.
+
+**The flip is authorized only when ALL of the following hold:**
+
+| # | Criterion | Evidence |
+|---|-----------|----------|
+| 1 | Backtest-internal gates green | Determinism ×3 bit-identical in bracket mode; `run_fidelity_gates.py` passes; Cribado `code_hash` unchanged |
+| 2 | **Structural parity** paper↔replay in bracket mode | Capture a paper/testnet session with `native_bracket_exits` enabled live; replay its aggTrades with `--native-bracket-exits`; `trade_count`, direction, and `exit_reason` match exactly, matched bar within ±1 (Step 3 gate, run in bracket mode) |
+| 3 | **Exit-resolution parity** (the bracket-specific claim) | For every trade whose exit was an intrabar SL/TP touch, the `exit_reason` chosen by replay equals the one the **real** fill chose — i.e., when SL and TP are both reachable in the same bar, replay picks the same leg the venue filled |
+| 4 | **Fill-price fidelity vs TESTNET** | On testnet (real matching engine, not the paper Sandbox), replay intrabar SL/TP fill prices are within tolerance of the real testnet fills over a meaningful sample. Paper (Sandbox) proves structure; **testnet proves price** |
+| 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions (N, M to be fixed when the paper/testnet run is designed — do not flip on a handful of exits) |
+
+**On flip:** set `native_bracket_exits=True` as the default, announce that all
+historical backtest baselines shift, and re-baseline any promoted finalists under
+the new exit model before trusting their PnL. Until then, bracket mode stays a
+deliberate opt-in and any strategy validated under it must record `exit_model` in
+its results.
+
+**Latency interaction:** unlike `bar_close_heuristic`, bracket exits ARE
+latency-sensitive — an 80 ms delay can miss a fleeting intrabar SL/TP touch. Re-run
+the Step 2b latency sweep with `--native-bracket-exits` on any finalist promoted
+under bracket mode; that is the exit-path stress the bar-close model cannot exercise.
+
+**Reference:** `openspec/changes/native-intrabar-bracket-exits/` (tasks 6.1/6.3,
+verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" and the
+`--native-bracket-exits` row.
+
+---
+
 ## Anti-Patterns (Never Do These)
 
 | Anti-pattern | Why it breaks the guarantee |
@@ -457,6 +595,7 @@ while using the `--testnet-exec` path will hard-exit with code 2.
 | Setting `TESTNET_EXEC_ENABLED=true` before reviewing ExecutionGate limits | Default limits are conservative but may not match the strategy's actual risk profile. |
 | Using mainnet API keys for testnet variables | `assert_testnet_safe()` will hard-exit, but using mainnet credentials anywhere near this code path is unacceptable. |
 | Treating backtest PnL as realized profit | Backtest edge + paper parity is evidence, not money. Edge must survive testnet fills. |
+| Promoting a finalist to paper without a latency stress sweep | Zero-latency fills are optimistic; an edge that only survives at latency 0 dies on real fills (Step 2b). |
 
 ---
 

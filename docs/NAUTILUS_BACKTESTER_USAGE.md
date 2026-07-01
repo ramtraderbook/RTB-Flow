@@ -452,6 +452,97 @@ The operator run above is the only path to prove real live session == replay.
 
 ---
 
+## Latency Stress Sweep (promotion playbook)
+
+The zero-latency baseline is **optimistic**: a signal fired at sim-time T submits
+an order the `SimulatedExchange` matches at T, as if the wire had no delay and the
+liquidity that triggered the signal were still resting. A scalping/intraday edge
+that only survives at latency 0 is a mirage that dies on real fills. Before a
+finalist goes to paper it MUST be stress-tested across realistic latencies.
+
+The single knob is `--latency-ms` (see CLI Arguments). It attaches a Nautilus
+`LatencyModel` to the **replay venue only** — it is **never** applied to the
+Cribado cache-build venues, so screening throughput is untouched.
+
+`scripts/latency_stress_sweep.py` automates the sweep: it re-runs one finalist over
+one window across a list of base latencies (default `0,30,80` ms), all as fresh
+native `nautilus_trade_fill` replays with **no cache**, then reports how the edge
+degrades versus the zero-latency baseline.
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+    scripts/latency_stress_sweep.py \
+    --strategy <finalist_name> \
+    --from YYYY-MM-DD --to YYYY-MM-DD \
+    --latencies 0,30,80 \
+    --capital 500
+```
+
+Properties:
+- **Idempotent**: `--skip-existing` reuses a cell whose `metrics.json` already
+  exists, so a baseline `nautilus_trade_fill` run can seed `lat_0/` and the sweep
+  only runs the latency cells.
+- **Fidelity guardrails baked in**: a cell that is not `result_class=VALIDATED`
+  with `cache_source=none` and `gate_status=passed` is flagged as **NOT
+  promotable** and never silently averaged into the verdict.
+- **Crash-safe**: `summary.json` is rewritten after every cell, so an interrupted
+  sweep keeps completed cells.
+
+### Output
+
+Under `results/latency_stress/<strategy>_<from>_<to>/`:
+
+| File | Description |
+|---|---|
+| `lat_<ms>/metrics.json` | Per-cell raw backtester output (full metrics dict) |
+| `summary.json` | Machine-readable degradation table + promotion verdict |
+| `SUMMARY.md` | Human-readable degradation table + verdict |
+
+### How to read it
+
+Two tables: **absolute metrics** per latency, and **degradation vs the
+zero-latency baseline** (ΔPnL in percentage points, PnL retention, Δwin-rate,
+Δtrades, ΔSharpe, sign-flip flag). The verdict is judged at the **conservative
+tier** (the run at/above 50 ms; with the default sweep that is 80 ms).
+
+**Worked example** — `05142026_test_generator_manual_vah_position_only`,
+2026-03-02→04 (a position-style thesis, ~378 s median hold):
+
+| latency (ms) | trades | PnL % | win rate % | PF | Sharpe |
+|---|---|---|---|---|---|
+| 0 | 23 | 6.53 | 82.6 | 2.25 | 4.92 |
+| 30 | 23 | 6.54 | 82.6 | 2.06 | 4.20 |
+| 80 | 23 | 6.52 | 78.3 | 2.02 | 4.04 |
+
+PnL retention at 80 ms is 99.8 % with no sign flip → **passes the latency gate**.
+A second, structurally different strategy (`05142026_vah_daily_breakout_long`, a
+RANGE breakout with a tight 1 % SL) also passed on the same window (14 trades,
+100.2 % retention). Both are 15m-primary theses on the default `bar_close_heuristic`
+exit model, where SL/TP are decided at bar close so latency cannot miss an intrabar
+touch — the gate does not punish robust strategies.
+
+The contrast is the **exit model**, not the entry thesis. Run the same sweep with
+`--native-bracket-exits` (intrabar tick-order SL/TP) and latency bites hard:
+
+| exit model | latency 0 | 30 ms | 80 ms | retention |
+|---|---|---|---|---|
+| `bar_close_heuristic` (VAH position) | +6.53 % | +6.54 % | +6.52 % | 99.8 % |
+| `native_bracket` (diag_vwap_tap) | +5.32 % | +0.53 % | +0.48 % | **9.0 %** |
+
+Same trades and win-rate in the bracket run, but PnL collapses (PF 2.87→1.17) —
+purely from **exit fill price**, since an intrabar SL/TP fills on the tick that
+touches the level and an 80 ms delay fills it late and worse. That is the
+latency-fragile case the gate must catch, and it does (verdict FAIL). It also shows
+why the bracket exit-model flip must be validated against real fills. The promotion
+criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
+
+> One caveat on cost: a fresh replay re-seeds every actor, so each cell is as
+> expensive as a normal backtest (~tens of minutes for a multi-day window). The
+> sweep is a promotion-grade instrument, not something to run on every candidate —
+> that is what the Cribado screen is for.
+
+---
+
 ## Legacy vs Nautilus Workflows
 
 | Feature | Legacy (`run_backtest.py`) | Nautilus (`run_backtest_nautilus.py`) |
