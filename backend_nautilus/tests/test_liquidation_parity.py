@@ -6,7 +6,7 @@ Tests:
     2. test_absent_data_none       — verify get_none_snapshot() publishes None for all keys
     3. test_no_wall_clock_leak     — verify calculator has zero time/wall-clock calls in indicator logic
     4. test_empty_period_baseline  — empty period (no events) produces warming_up/baseline defaults
-  
+
   Actor (sub-slice 2):
     5. test_actor_absent_data_none — actor publishes None for all keys when no liquidation data
     6. test_actor_no_wall_clock    — actor source has zero wall-clock calls
