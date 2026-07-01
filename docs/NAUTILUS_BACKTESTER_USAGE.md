@@ -159,16 +159,19 @@ Every `metrics.json` produced by a Nautilus backtest run carries metadata that c
 
 | Class | Meaning | When |
 |---|---|---|
-| `VALIDATED` | Edge-confidence grade. Fresh replay through Nautilus event ledger, gates passed. | `nautilus_trade_fill` (default) + gates passed, or `compat_fixed_slippage` (explicit fallback) |
-| `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof. | Any cache path used (`nautilus_native`) |
-| `EXPERIMENTAL` | Native execution without gate confirmation. | `nautilus_trade_fill` with gates untested |
-| `BLOCKED` | Result prevented by gate failure or unsupported mode. | Gates `failed` or `nautilus_l2_fill` attempted |
+| `VALIDATED` | Edge-confidence grade, promotable. Fresh replay through Nautilus event ledger (`SimulatedExchange`), gates passed. | `nautilus_trade_fill` (default), `used_cache=False`, `gate_status=passed`, no `validation_status=WARNING`/missing days/truncated replay |
+| `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof — never promotable. | Any cache path used (`used_cache=True`, e.g. `nautilus_native`) |
+| `COMPAT` | Baseline/debug fills via `TradeSimulator` (ADR-2), never fidelity-grade — **never promotable**. | `compat_fixed_slippage` execution mode |
+| `EXPERIMENTAL` | Native execution without confirmed gate pass, or with a caveat (approximated indicators, missing days, truncated replay). | `nautilus_trade_fill` with `gate_status` untested/failed, or `validation_status=WARNING`, or `days_missing` non-empty, or truncated replay |
+| `BLOCKED` | Result prevented by gate failure, parity divergence, or unsupported mode. | `nautilus_l2_fill` attempted, or native parity divergence detected |
+
+**Promotion note:** `record_fresh_promotion` (`backend/api/generator_routes.py`) hard-gates on `execution_mode=nautilus_trade_fill` AND `result_class=VALIDATED`. `COMPAT` and `SCREENING` results can never satisfy that gate — see `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 
 ### Additional metadata fields in `metrics.json`
 
 | Field | Description |
 |---|---|
-| `result_class` | One of the four classes above |
+| `result_class` | One of the five classes above |
 | `gate_status` | `passed`, `failed`, or `untested` |
 | `gate_metadata` | Full gate summary dict (env metadata, failed/untested gate names, warnings) |
 | `cache_source` | `"none"` or `"nautilus_native"` |
@@ -320,7 +323,7 @@ Expected:
 - `cache_stats` includes requested dates, validated dates, cache directory, code hash, actor plan hash, execution mode, `validation_status=valid`, and `result_usage=SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED`.
 - Missing, stale, or invalid native cache hard-fails instead of silently falling back.
 
-### 5. Fresh compat replay (`VALIDATED` baseline)
+### 5. Fresh compat replay (`COMPAT` baseline — not promotable)
 
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
@@ -334,9 +337,13 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 Expected:
 
 - No cache flags.
-- `result_class=VALIDATED`.
+- `result_class=COMPAT` (per ADR-2, `compat_fixed_slippage` fills via `TradeSimulator`
+  are never classified `VALIDATED` — see `_classify_result` in
+  `scripts/run_backtest_nautilus.py`).
 - `cache_source=none` in `metrics.json` or null/no-cache provenance in API response.
-- Compatibility baseline only; not final proof of native paper/live parity.
+- Debug/baseline lane only; NOT promotable evidence and not final proof of native
+  paper/live parity — only a fresh `nautilus_trade_fill` run with `result_class=VALIDATED`
+  is promotable (see `docs/STRATEGY_PROMOTION_WORKFLOW.md`).
 
 ### 6. Fresh native replay (`VALIDATED` or `EXPERIMENTAL` depending gates)
 
