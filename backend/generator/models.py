@@ -201,13 +201,11 @@ class GeneratorConfig:
     cache_dir: str | None = None
     """Directorio con cache de indicator stream (YYYY-MM-DD.pkl.gz), motor Legacy.
 
-    Resuelto vía GeneratorEngine._resolve_cache_dir si el cache cubre el rango
-    [date_from, date_to]. None = full replay siempre. El path LLM (run_llm,
-    entrypoint canónico) delega a StrategyIterator y no consume este campo;
-    queda como configuración legacy para componentes que aún la lean.
-
-    Auto-detect: si cache_dir es None pero existe el directorio default
-    'data/indicator_cache/{symbol}_{mode}/', se intenta usar automaticamente."""
+    Deuda: el resolver que consumía este campo (GeneratorEngine._resolve_cache_dir /
+    _cache_covers_range, motor Legacy) fue retirado como dead code — el path LLM
+    (run_llm, entrypoint canónico) delega a StrategyIterator (Nautilus Cribado) y
+    nunca lo usó. El campo queda como configuración legacy sin resolver activo;
+    ningún componente vivo lo consume hoy."""
 
 
 # ─── LLMRunConfig ─────────────────────────────────────────────────────────────

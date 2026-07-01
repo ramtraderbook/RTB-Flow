@@ -13,13 +13,9 @@ import asyncio
 import dataclasses
 import inspect
 import logging
-import os
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
-import yaml
-
-from backend.backtest.config import BacktestConfig
 from backend.generator.combinator import StrategyCombinator
 from backend.generator.fitness import FitnessResult
 from backend.generator.llm_designer.iterator import StrategyIterator
@@ -30,7 +26,7 @@ from backend.generator.llm_designer.models import (
     LoopSummary,
     StopReason,
 )
-from backend.generator.models import GeneratorConfig, LLMRunConfig
+from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 
 if TYPE_CHECKING:
@@ -283,61 +279,6 @@ class GeneratorEngine:
             summary.total_cost_usd,
         )
         return summary
-
-    # ── Cache helpers ────────────────────────────────────────────────────────
-
-    def _resolve_cache_dir(
-        self, config: GeneratorConfig, bt_config: "BacktestConfig"
-    ) -> str | None:
-        """Devuelve el cache_dir a usar, o None si no hay cache disponible.
-
-        Prioridad:
-        1. config.cache_dir si está explícito.
-        2. Auto-detect: data/indicator_cache/{symbol}_{mode}/ si existe.
-
-        Solo retorna paths que apuntan a un directorio existente con al
-        menos un .pkl.gz. El check de cobertura del rango se hace aparte.
-        """
-        from pathlib import Path as _P
-        # Solo precise soportado por cache MVP
-        if bt_config.mode != "precise":
-            return None
-        explicit = getattr(config, "cache_dir", None)
-        if explicit:
-            p = _P(explicit)
-            if p.is_dir() and any(p.glob("*.pkl.gz")):
-                return str(p)
-            return None
-        # Auto-detect
-        default = _P(self.data_dir) / "indicator_cache" / f"{bt_config.symbol}_{bt_config.mode}"
-        if default.is_dir() and any(default.glob("*.pkl.gz")):
-            return str(default)
-        return None
-
-    def _cache_covers_range(
-        self, cache_dir: str, date_from: str, date_to: str
-    ) -> bool:
-        """Verifica que el cache tiene archivos para CADA día en [date_from, date_to].
-
-        Implementación: enumera días en el rango y chequea que existe el
-        archivo YYYY-MM-DD.pkl.gz para cada uno. Si falta alguno, devuelve
-        False (caemos a full replay para garantizar fidelity).
-        """
-        from datetime import datetime, timedelta
-        from pathlib import Path as _P
-        try:
-            d = datetime.strptime(date_from, "%Y-%m-%d")
-            end = datetime.strptime(date_to, "%Y-%m-%d")
-        except ValueError:
-            return False
-        cache_p = _P(cache_dir)
-        while d <= end:
-            key = d.strftime("%Y-%m-%d")
-            if not (cache_p / f"{key}.pkl.gz").exists():
-                logger.debug("Cache no cubre día %s — fallback a full replay", key)
-                return False
-            d += timedelta(days=1)
-        return True
 
     # ── Notificaciones ────────────────────────────────────────────────────────
 
