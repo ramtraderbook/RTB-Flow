@@ -16,8 +16,11 @@ logger = get_logger(__name__)
 OI_POLL_INTERVAL_S   = 60    # Polling REST cada 60s (no cambiar — OISignals lo necesita)
 LONG_SAMPLE_INTERVAL = 1800  # 1 muestra larga cada 30min
 LONG_HISTORY_SIZE    = 48    # 48 × 30min = 24h de historia larga
-SHORT_HISTORY_SIZE   = 30    # 30 × 60s  = 30min de historia fina (para OISignals)
+SHORT_HISTORY_SIZE   = 60    # 60 × 60s  = 1h de historia fina (para trend/divergence 1h)
 WEEK_HISTORY_SIZE    = 336   # 48 × 7    = 7 días de muestras de 30min
+_SHORT_WINDOW_TREND_MS = 3_600_000
+_LONG_WINDOW_TREND_MS = 4 * 3_600_000
+_PRICE_TOLERANCE_MS = 10 * 60 * 1000
 
 # Tolerancia máxima para búsqueda por timestamp:
 # si el entry más cercano está más lejos que esto, se considera gap y se devuelve None
@@ -54,7 +57,7 @@ class OITracker:
         self._on_update: Any | None = None
         # Precio actual para diverge
         self._current_price: float = 0.0
-        self._price_history_short: deque[float] = deque(maxlen=SHORT_HISTORY_SIZE)
+        self._price_history_short: deque[dict] = deque(maxlen=SHORT_HISTORY_SIZE)
 
     def set_update_callback(self, callback: Any) -> None:
         self._on_update = callback
@@ -62,7 +65,10 @@ class OITracker:
     def update_price(self, price: float) -> None:
         """Actualiza el precio actual para cálculos de divergencia."""
         self._current_price = price
-        self._price_history_short.append(price)
+
+    @staticmethod
+    def _window_by_timestamp(history: list[dict], start_ts_ms: float, end_ts_ms: float) -> list[dict]:
+        return [entry for entry in history if start_ts_ms <= entry["timestamp"] <= end_ts_ms]
 
     async def seed_from_history(self) -> dict:
         """Pre-carga historias desde la REST API de Binance.
@@ -110,16 +116,17 @@ class OITracker:
             logger.warning("OITracker seed 30m error: %s", exc)
 
         try:
-            # ── 2. Historia corta (periodo 5min, últimas 6 muestras = 30min) ──
-            # _history_short espera 1 sample/min (maxlen=30), pero Binance
-            # solo ofrece granularidad 5min. 6 samples de 5min = 30 min.
-            raw_5m = await self._client.get_oi_history(period="5m", limit=6)
+            # ── 2. Historia corta (periodo 5min, últimas 12 muestras = 60min) ──
+            # El runtime live llena _history_short a 1 sample/min hasta 60 min.
+            # En seed histórico Binance solo ofrece granularidad 5min, así que
+            # usamos 12 samples para cubrir una hora real al arrancar.
+            raw_5m = await self._client.get_oi_history(period="5m", limit=12)
             if raw_5m:
                 raw_5m.sort(key=lambda x: x["timestamp"])
                 for entry in raw_5m:
                     oi_val = entry["oi"]
                     ts_ms = entry["timestamp"]
-                    self._history_short.append({"oi_current": round(oi_val, 4), "timestamp": ts_ms})
+                    self._history_short.append({"oi_current": round(oi_val, 4), "timestamp": ts_ms, "price": None})
                     stats["short"] += 1
 
         except Exception as exc:
@@ -193,8 +200,10 @@ class OITracker:
         snapshot_short = {
             "oi_current": round(new_oi, 4),
             "timestamp":   ts_ms,
+            "price": self._current_price if self._current_price > 0 else None,
         }
         self._history_short.append(snapshot_short)
+        self._price_history_short.append({"price": self._current_price, "timestamp": ts_ms})
 
         # ── Guardar en historia larga (cada 30min) ───────────────────────────
         if ts_ms - self._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
@@ -207,16 +216,20 @@ class OITracker:
         hist_long  = list(self._history_long)
 
         # ── Tendencia 1h: linear regression en últimas 60 entries de history_short ─
-        short_vals = [h["oi_current"] for h in hist_short]
+        short_window = self._window_by_timestamp(hist_short, ts_ms - _SHORT_WINDOW_TREND_MS, ts_ms)
+        short_vals = [h["oi_current"] for h in short_window]
         oi_trend_1h = "flat"
-        if len(short_vals) >= 10:
-            oi_trend_1h = self._calc_trend(short_vals[-60:] if len(short_vals) > 60 else short_vals)
+        if len(short_vals) >= 3:
+            oi_trend_1h = self._calc_trend(short_vals)
 
         # ── Tendencia 4h: linear regression en history_long ──────────────────
-        long_vals = [h["oi_current"] for h in hist_long]
+        long_window = self._window_by_timestamp(hist_long, ts_ms - _LONG_WINDOW_TREND_MS, ts_ms)
+        long_vals = [h["oi_current"] for h in long_window]
         oi_trend_4h = "flat"
-        if len(long_vals) >= 4:
+        if len(long_vals) >= 3:
             oi_trend_4h = self._calc_trend(long_vals)
+
+        day_vals = [h["oi_current"] for h in hist_long]
 
         # ── Cambios porcentules por timestamp ────────────────────────────────
         target_1h  = ts_ms - 3_600_000
@@ -237,8 +250,8 @@ class OITracker:
         oi_change_day_pct = _change_pct(entry_day)
 
         # ── Stats 24h desde historia larga ───────────────────────────────────
-        oi_high_24h = max(long_vals) if long_vals else new_oi
-        oi_low_24h  = min(long_vals) if long_vals else new_oi
+        oi_high_24h = max(day_vals) if day_vals else new_oi
+        oi_low_24h  = min(day_vals) if day_vals else new_oi
 
         oi_range_24h = oi_high_24h - oi_low_24h
         oi_percentile_24h = (
@@ -292,20 +305,14 @@ class OITracker:
         """
         # Calcular cambio de precio 1h
         price_change_pct: float | None = None
-        if len(self._price_history_short) >= 10:
-            price_vals = list(self._price_history_short)
-            # Buscar precio de hace ~1h en el historial corto
-            # El historial corto tiene muestras cada 60s, así que hace 60 samples = 1h
-            target_price_ts = ts_ms - 3_600_000
-            # Para precio, usamos el último valor disponible más cercano
-            # Como no tenemos timestamp por muestra de precio, usamos el enfoque simple:
-            # comparar con el precio más antiguo disponible en el historial
-            if len(price_vals) >= 60:
-                price_old = price_vals[-60]
-            else:
-                price_old = price_vals[0] if price_vals else self._current_price
-            if price_old > 0:
-                price_change_pct = round((self._current_price - price_old) / price_old * 100, 4)
+        ref_price_entry = self._find_by_timestamp(
+            [h for h in self._history_short if h.get("price") is not None],
+            ts_ms - _SHORT_WINDOW_TREND_MS,
+            _PRICE_TOLERANCE_MS,
+        )
+        if ref_price_entry and ref_price_entry.get("price", 0) > 0 and self._current_price > 0:
+            price_old = ref_price_entry["price"]
+            price_change_pct = round((self._current_price - price_old) / price_old * 100, 4)
 
         # Determinar tipo de divergencia
         oi_up = oi_change_1h_pct is not None and oi_change_1h_pct > _DIVERGENCE_OI_THRESHOLD_PCT
@@ -361,9 +368,9 @@ class OITracker:
                 "window_minutes": 0,
             }
 
-        # Buscar OI máximo en los últimos 15 minutos (15 samples a 1/min)
-        lookback = 15
-        recent = hist[-lookback:] if len(hist) > lookback else hist
+        recent = self._window_by_timestamp(hist, ts_ms - (_FLUSH_WINDOW_MINUTES * 60_000), ts_ms)
+        if not recent:
+            recent = hist[-1:]
         max_oi_entry = max(recent, key=lambda h: h["oi_current"])
         max_oi = max_oi_entry["oi_current"]
 
@@ -383,11 +390,11 @@ class OITracker:
             if window_min <= _FLUSH_WINDOW_MINUTES:
                 # Determinar dirección desde precio
                 direction = None
-                price_vals = list(self._price_history_short)
-                if len(price_vals) >= 2:
-                    if self._current_price < price_vals[0]:
+                entry_price = max_oi_entry.get("price")
+                if entry_price and self._current_price > 0:
+                    if self._current_price < entry_price:
                         direction = "LONG_LIQUIDATION"
-                    elif self._current_price > price_vals[0]:
+                    elif self._current_price > entry_price:
                         direction = "SHORT_LIQUIDATION"
 
                 return {

@@ -231,11 +231,21 @@ class TradeActivityAnalyzer:
 
         lookback = buf.lookback
         window = buf.window(lookback)
+        baseline_window = window[:-1] if len(window) > 1 else []
         if not window:
             return result
 
         # Estadísticas básicas
-        float_window = [float(v) for v in window]
+        float_window = [float(v) for v in baseline_window]
+        if len(float_window) < buf.min_stats:
+            result[f"trades_{tf}_avg"] = None
+            result[f"trades_{tf}_zscore"] = None
+            result[f"trades_{tf}_percentile"] = None
+            result[f"trades_{tf}_unusual"] = None
+            result[f"trades_{tf}_increasing"] = None
+            result[f"trades_{tf}_regime"] = None
+            result[f"trades_{tf}_vol_divergence"] = None
+            return result
         avg = _mean(float_window)
         std = _stddev(float_window)
         result[f"trades_{tf}_avg"] = round(avg, 2)
@@ -245,7 +255,7 @@ class TradeActivityAnalyzer:
         result[f"trades_{tf}_zscore"] = round(zscore, 2) if zscore is not None else None
 
         # Percentil: rank-based
-        sorted_hist = sorted(window)
+        sorted_hist = sorted(baseline_window)
         rank = sum(1 for v in sorted_hist if v < trade_count)
         real_percentile = int(round((rank / len(sorted_hist)) * 100.0))
         result[f"trades_{tf}_percentile"] = real_percentile
@@ -260,7 +270,7 @@ class TradeActivityAnalyzer:
         result[f"trades_{tf}_unusual"] = is_unusual
 
         # Increasing
-        result[f"trades_{tf}_increasing"] = self._calc_increasing(buf)
+        result[f"trades_{tf}_increasing"] = self._calc_increasing(baseline_window)
 
         # Regime
         result[f"trades_{tf}_regime"] = self._calc_regime(real_percentile)
@@ -303,7 +313,7 @@ class TradeActivityAnalyzer:
 
         return self._compute_indicators(tf, trade_count, volume_percentile)
 
-    def _calc_increasing(self, buf: _TradeBuffer) -> str:
+    def _calc_increasing(self, baseline_window: list[int]) -> str:
         """Clasifica el trend de trades usando ratio SMA6/SMA24.
 
         Returns:
@@ -313,7 +323,7 @@ class TradeActivityAnalyzer:
             "DECLINING" → ratio < 0.8 (actividad bajando)
             "DRY"       → ratio < 0.5 (escasez de trades)
         """
-        window24 = buf.window(LOOKBACK[buf.tf])
+        window24 = baseline_window
         if len(window24) < 6:
             return "NORMAL"
 

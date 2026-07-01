@@ -275,6 +275,23 @@ def test_bar_close_breakout() -> None:
         assert state in ("none", "pending", "false_pending"), f"Unexpected state: {state}"
 
 
+def test_breakout_signal_is_consumed_after_read() -> None:
+    tracker = PriceLevelTracker()
+    d1_ms = 1_773_014_400_000
+    d2_ms = 1_773_100_800_000
+    tracker.update(100.0, d1_ms)
+    tracker.update(120.0, d1_ms + 60_000)
+    tracker.update(100.0, d2_ms)
+    prev_daily_high = tracker._prev_high["daily"]
+    tracker.update(prev_daily_high + 50.0, d2_ms + 60_000)
+    tracker.on_bar_close("5m", prev_daily_high + 10.0, prev_daily_high + 50.0, 100.0, d2_ms + 300_000)
+
+    first = tracker.get_breakout_indicators(d2_ms + 300_000)
+    second = tracker.get_breakout_indicators(d2_ms + 301_000)
+    assert first["price_high_daily_breakout"] is True
+    assert second["price_high_daily_breakout"] is False
+
+
 # ---------------------------------------------------------------------------
 # C.5 — I-8 + period seed bounds
 # ---------------------------------------------------------------------------

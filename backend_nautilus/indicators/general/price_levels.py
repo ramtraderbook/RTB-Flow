@@ -405,6 +405,11 @@ class PriceLevelTracker:
             result[f"price_high_{period}_breakout_false"] = bt_high.false_breakout_confirmed
             result[f"price_low_{period}_breakout_false"] = bt_low.false_breakout_confirmed
 
+            bt_high.breakout_confirmed = False
+            bt_low.breakout_confirmed = False
+            bt_high.false_breakout_confirmed = False
+            bt_low.false_breakout_confirmed = False
+
         return result
 
     def get_metadata(self) -> dict:

@@ -348,6 +348,19 @@ def test_empty_nakedvpoc_early() -> None:
     assert actor_ind.get("naked_vpoc_nearest") is None
 
 
+def test_rollover_keeps_first_trade_of_new_bar_and_closed_bar_start() -> None:
+    base_ms = 1_773_100_800_000
+    next_bar_ms = base_ms + 14_400_000 + 1_000
+
+    calc = VolumeProfileCalculator()
+    calc.update_trade({"timestamp": base_ms + 1_000, "price": 100.0, "quantity": 1.0, "is_buyer_maker": False})
+    result = calc.update_trade({"timestamp": next_bar_ms, "price": 120.0, "quantity": 2.0, "is_buyer_maker": False})
+
+    assert result["closed_bars"][0]["bar_start_ms"] == base_ms
+    assert result["closed_bars"][0]["date_formed"] == "2026-03-10 00:00"
+    assert calc.get_indicators()["vpoc_4h"] == 120.0
+
+
 # ---------------------------------------------------------------------------
 # C.6 — HARD GATE: wall-clock leak (SCEN-VP-6)
 # ---------------------------------------------------------------------------

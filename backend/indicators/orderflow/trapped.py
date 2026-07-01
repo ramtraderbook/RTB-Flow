@@ -73,6 +73,7 @@ class TrappedTraderDetector:
         }
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in TRAPPED_SNAPSHOT_HISTORY}
         self._current_price: float = 0.0
+        self._last_event_ts_s: float = 0.0
 
     def _price_bin(self, price: float) -> float:
         """Agrupa precio en bins de $50."""
@@ -83,6 +84,7 @@ class TrappedTraderDetector:
         """Acumula volumen agresivo por nivel de precio para todos los TFs."""
         qty = trade["quantity"]
         price = trade["price"]
+        self._last_event_ts_s = float(trade.get("timestamp", 0.0) or 0.0) / 1000.0
         self._current_price = price
         level = self._price_bin(price)
         is_buy = not trade["is_buyer_maker"]
@@ -185,7 +187,7 @@ class TrappedTraderDetector:
         """
         if timeframe not in TRAPPED_SNAPSHOT_HISTORY:
             return
-        now_ts = now_ts_s if now_ts_s is not None else time.time()
+        now_ts = now_ts_s if now_ts_s is not None else self._last_event_ts_s
         if now_ts - self._last_snap_ts[timeframe] < 10:
             return  # debounce
 

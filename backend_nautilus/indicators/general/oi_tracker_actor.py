@@ -159,6 +159,7 @@ class OITrackerActor(Actor):
 
     def on_trade_tick(self, tick: TradeTick) -> None:
         ts_ms = tick.ts_event // 1_000_000
+        self._oi_tracker.update_price(float(tick.price))
 
         # Compute 5m period_start_ms (floor snapping — identical to OILookup.get)
         period_ms = (ts_ms // _5M_MS) * _5M_MS
@@ -173,8 +174,9 @@ class OITrackerActor(Actor):
         oi_val = self._oi_lookup.get(period_ms)
 
         # Push to history_short (always)
-        snapshot_short = {"oi_current": round(oi_val, 4), "timestamp": float(ts_ms)}
+        snapshot_short = {"oi_current": round(oi_val, 4), "timestamp": float(ts_ms), "price": self._oi_tracker._current_price if self._oi_tracker._current_price > 0 else None}
         self._oi_tracker._history_short.append(snapshot_short)
+        self._oi_tracker._price_history_short.append({"price": self._oi_tracker._current_price, "timestamp": float(ts_ms)})
 
         # Push to history_long (every 30min)
         if ts_ms - self._oi_tracker._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
@@ -217,8 +219,9 @@ class OITrackerActor(Actor):
         self._current_period_ms = period_ms
 
         # Push to history_short (always)
-        snapshot_short = {"oi_current": round(oi_value, 4), "timestamp": float(ts_ms)}
+        snapshot_short = {"oi_current": round(oi_value, 4), "timestamp": float(ts_ms), "price": self._oi_tracker._current_price if self._oi_tracker._current_price > 0 else None}
         self._oi_tracker._history_short.append(snapshot_short)
+        self._oi_tracker._price_history_short.append({"price": self._oi_tracker._current_price, "timestamp": float(ts_ms)})
 
         # Push to history_long every 30min
         if ts_ms - self._oi_tracker._last_long_sample_ts_ms >= LONG_SAMPLE_INTERVAL * 1000:
@@ -245,18 +248,28 @@ class OITrackerActor(Actor):
         hist_long = list(self._oi_tracker._history_long)
 
         # Trend 1h
-        short_vals = [h["oi_current"] for h in hist_short]
+        short_window = self._oi_tracker._window_by_timestamp(
+            hist_short,
+            ts_ms - 3_600_000,
+            ts_ms,
+        )
+        short_vals = [h["oi_current"] for h in short_window]
         oi_trend_1h = "flat"
-        if len(short_vals) >= 10:
-            oi_trend_1h = self._oi_tracker._calc_trend(
-                short_vals[-60:] if len(short_vals) > 60 else short_vals
-            )
+        if len(short_vals) >= 3:
+            oi_trend_1h = self._oi_tracker._calc_trend(short_vals)
 
         # Trend 4h
-        long_vals = [h["oi_current"] for h in hist_long]
+        long_window = self._oi_tracker._window_by_timestamp(
+            hist_long,
+            ts_ms - 4 * 3_600_000,
+            ts_ms,
+        )
+        long_vals = [h["oi_current"] for h in long_window]
         oi_trend_4h = "flat"
-        if len(long_vals) >= 4:
+        if len(long_vals) >= 3:
             oi_trend_4h = self._oi_tracker._calc_trend(long_vals)
+
+        day_vals = [h["oi_current"] for h in hist_long]
 
         # % changes by timestamp
         target_1h = ts_ms - 3_600_000
@@ -277,8 +290,8 @@ class OITrackerActor(Actor):
         oi_change_day_pct = _change_pct(entry_day)
 
         # Stats 24h
-        oi_high_24h = max(long_vals) if long_vals else new_oi
-        oi_low_24h = min(long_vals) if long_vals else new_oi
+        oi_high_24h = max(day_vals) if day_vals else new_oi
+        oi_low_24h = min(day_vals) if day_vals else new_oi
         oi_range_24h = oi_high_24h - oi_low_24h
         oi_percentile_24h = (
             round((new_oi - oi_low_24h) / oi_range_24h * 100, 1)

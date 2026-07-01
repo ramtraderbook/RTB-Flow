@@ -6,7 +6,7 @@ Tests:
 3. test_real_day_parity       — 2026-03-10 real aggTrades, max_abs_diff < 1e-9
 4. test_history_field         — delta_history_{tf} element-wise (I-4 + FR-CF-3)
 5. test_daily_reset           — reset_daily() clears session_delta, NOT history
-6. test_delta_ratio_none      — delta_ratio_{tf} is None when sell_vol == 0 and buy > 0
+6. test_delta_ratio_buyer_fraction — delta_ratio_{tf} is buyer / (buy + sell)
 """
 from __future__ import annotations
 
@@ -487,20 +487,23 @@ class TestDeltaDailyReset:
 
 
 # ---------------------------------------------------------------------------
-# Test 6: delta_ratio None when sell_vol == 0 (I-5)
+# Test 6: delta_ratio buyer fraction (I-5)
 # ---------------------------------------------------------------------------
 
-class TestDeltaRatioNone:
-    def test_delta_ratio_none(self):
-        """delta_ratio_{tf} is None when sell_vol == 0 and buy_vol > 0 (I-5)."""
+class TestDeltaRatioBuyerFraction:
+    def test_delta_ratio_buyer_fraction(self):
+        """delta_ratio_{tf} stores buyer fraction buy / (buy + sell)."""
         actor, registry, clock = _make_actor()
         _start_actor_no_warmup(actor)
 
         base_ns = 1_700_000_000_000_000_000
 
-        # Only BUY trades — sell_vol stays at 0
-        for i in range(5):
-            tick = _make_tick(base_ns + i * 1_000_000, size=0.5, aggressor=AggressorSide.BUYER, trade_id=i + 1)
+        trades = [
+            (30.0, AggressorSide.BUYER),
+            (50.0, AggressorSide.SELLER),
+        ]
+        for i, (size, side) in enumerate(trades):
+            tick = _make_tick(base_ns + i * 1_000_000, size=size, aggressor=side, trade_id=i + 1)
             actor.on_trade_tick(tick)
 
         bar = _make_bar(base_ns + TIMEFRAMES["5m"] * 1_000_000_000, "5m")
@@ -510,6 +513,17 @@ class TestDeltaRatioNone:
         buy_vol = registry.get("delta_buy_volume_5m")
         sell_vol = registry.get("delta_sell_volume_5m")
 
-        assert buy_vol is not None and buy_vol > 0, f"buy_vol should be > 0, got {buy_vol}"
-        assert sell_vol == 0.0, f"sell_vol should be 0.0, got {sell_vol}"
-        assert ratio is None, f"delta_ratio_5m should be None when sell_vol=0, got {ratio}"
+        assert buy_vol == 30.0
+        assert sell_vol == 50.0
+        assert ratio == pytest.approx(0.375)
+
+    def test_delta_current_is_visible_intrabar(self):
+        actor, registry, clock = _make_actor()
+        _start_actor_no_warmup(actor)
+
+        base_ns = 1_700_000_000_000_000_000
+        actor.on_trade_tick(_make_tick(base_ns, size=2.0, aggressor=AggressorSide.BUYER, trade_id=1))
+        actor.on_trade_tick(_make_tick(base_ns + 1_000_000, size=0.5, aggressor=AggressorSide.SELLER, trade_id=2))
+
+        assert registry.get("delta_current_5m") == pytest.approx(1.5)
+        assert registry.get("delta_current_15m") == pytest.approx(1.5)

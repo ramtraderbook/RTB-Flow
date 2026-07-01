@@ -130,6 +130,15 @@ def test_open_period_required(caplog) -> None:
     )
 
 
+def test_replay_start_zero_opens_periods_on_first_trade() -> None:
+    registry = RegistryAdapter()
+    actor = _make_actor(registry, replay_start_ms=0)
+    ts_ms = 1_773_100_800_000
+    actor.on_trade_tick(_make_trade_tick(68000.0, 0.1, False, ts_ms * 1_000_000))
+    assert actor._calc._active["5m"] is not None
+    assert actor._calc._active["5m"].period_start_ms == _period_start_ms(ts_ms, "5m")
+
+
 # ---------------------------------------------------------------------------
 # D.2 — Synthetic parity: byte-exact VPOC/VAH/VAL + profile
 # ---------------------------------------------------------------------------

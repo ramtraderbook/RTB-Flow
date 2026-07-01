@@ -247,16 +247,17 @@ class VolumeAnalyzer:
         lookback = LOOKBACK[tf]
         min_entries = MIN_ENTRIES[tf]
         window = list(self._history[tf])[-lookback:]
-        n = len(window)
+        baseline_window = window[:-1] if len(window) > 1 else []
+        n = len(baseline_window)
 
         if n >= min_entries:
-            avg = _mean(window)
-            std = _stddev(window)
+            avg = _mean(baseline_window)
+            std = _stddev(baseline_window)
             zscore = (last_volume - avg) / std if std > 0 else 0.0
-            sorted_window = sorted(window)
+            sorted_window = sorted(baseline_window)
             percentile = _percentile(sorted_window, last_volume)
-            atr = _atr(list(self._history[tf]), ATR_PERIOD)
-            all_vols = list(self._history[tf])
+            atr = _atr(baseline_window, ATR_PERIOD)
+            all_vols = baseline_window
             sma_short = _sma(all_vols, SMA_SHORT_PERIOD)
             sma_long = _sma(all_vols, SMA_LONG_PERIOD)
             unusual = zscore > ZSCORE_THRESHOLD or percentile >= PERCENTILE_UNUSUAL

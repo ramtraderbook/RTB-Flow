@@ -118,7 +118,9 @@ class OISignalDetector:
     def _detect_position_flow(self, timeframe: str, oi_change: float, delta: float) -> dict:
         """Determina qué tipo de posiciones están fluyendo."""
         oi_up = oi_change > 0
+        oi_down = oi_change < 0
         delta_pos = delta > 0
+        delta_neg = delta < 0
 
         # OI sube + delta positivo = nuevos longs
         # OI sube + delta negativo = nuevos shorts
@@ -126,9 +128,9 @@ class OISignalDetector:
         # OI baja + delta negativo = longs cerrando (long squeeze)
         return {
             f"oi_longs_entering_{timeframe}": oi_up and delta_pos,
-            f"oi_shorts_entering_{timeframe}": oi_up and not delta_pos,
-            f"oi_longs_exiting_{timeframe}": not oi_up and not delta_pos,
-            f"oi_shorts_exiting_{timeframe}": not oi_up and delta_pos,
+            f"oi_shorts_entering_{timeframe}": oi_up and delta_neg,
+            f"oi_longs_exiting_{timeframe}": oi_down and delta_neg,
+            f"oi_shorts_exiting_{timeframe}": oi_down and delta_pos,
         }
 
     def get_all_indicators(self, timeframe: str) -> dict:

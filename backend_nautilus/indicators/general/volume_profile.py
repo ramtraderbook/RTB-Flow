@@ -670,67 +670,76 @@ class VolumeProfileCalculator:
         closed_bars: list[dict] = []
         new_naked: list[dict] = []
 
+        def _closed_period_label(tf: str, closed_bar_start_ms: int) -> str:
+            dt = datetime.fromtimestamp(closed_bar_start_ms / 1000, tz=timezone.utc)
+            if tf == "4h":
+                return dt.strftime("%Y-%m-%d %H:%M")
+            return dt.strftime("%Y-%m-%d")
+
         # ── 4h ────────────────────────────────────────────────────────────────
         closed_4h = self._update_trade_tf("4h", ts_ms, price, qty, is_maker)
         if closed_4h:
-            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-            self._naked.add(closed_4h["vpoc"], "4h", date_str, closed_4h["total_volume"])
+            date_str = _closed_period_label("4h", closed_4h["bar_start_ms"])
+            closed_4h_bar = closed_4h["closed"]
+            self._naked.add(closed_4h_bar["vpoc"], "4h", date_str, closed_4h_bar["total_volume"])
             closed_bars.append({
                 "tf": "4h",
-                "bar_start_ms": self._bar_starts["4h"],
-                "vpoc": closed_4h["vpoc"],
-                "vah": closed_4h["vah"],
-                "val": closed_4h["val"],
-                "total_volume": closed_4h["total_volume"],
+                "bar_start_ms": closed_4h["bar_start_ms"],
+                "vpoc": closed_4h_bar["vpoc"],
+                "vah": closed_4h_bar["vah"],
+                "val": closed_4h_bar["val"],
+                "total_volume": closed_4h_bar["total_volume"],
                 "date_formed": date_str,
             })
             new_naked.append({
-                "price": closed_4h["vpoc"],
+                "price": closed_4h_bar["vpoc"],
                 "timeframe": "4h",
                 "date_formed": date_str,
-                "volume": closed_4h["total_volume"],
+                "volume": closed_4h_bar["total_volume"],
             })
 
         # ── 1D ────────────────────────────────────────────────────────────────
         closed_1d = self._update_trade_tf("1D", ts_ms, price, qty, is_maker)
         if closed_1d:
-            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-            self._naked.add(closed_1d["vpoc"], "1D", date_str, closed_1d["total_volume"])
+            date_str = _closed_period_label("1D", closed_1d["bar_start_ms"])
+            closed_1d_bar = closed_1d["closed"]
+            self._naked.add(closed_1d_bar["vpoc"], "1D", date_str, closed_1d_bar["total_volume"])
             closed_bars.append({
                 "tf": "1D",
-                "bar_start_ms": self._bar_starts["1D"],
-                "vpoc": closed_1d["vpoc"],
-                "vah": closed_1d["vah"],
-                "val": closed_1d["val"],
-                "total_volume": closed_1d["total_volume"],
+                "bar_start_ms": closed_1d["bar_start_ms"],
+                "vpoc": closed_1d_bar["vpoc"],
+                "vah": closed_1d_bar["vah"],
+                "val": closed_1d_bar["val"],
+                "total_volume": closed_1d_bar["total_volume"],
                 "date_formed": date_str,
             })
             new_naked.append({
-                "price": closed_1d["vpoc"],
+                "price": closed_1d_bar["vpoc"],
                 "timeframe": "1D",
                 "date_formed": date_str,
-                "volume": closed_1d["total_volume"],
+                "volume": closed_1d_bar["total_volume"],
             })
 
         # ── 1W ────────────────────────────────────────────────────────────────
         closed_1w = self._update_trade_tf("1W", ts_ms, price, qty, is_maker)
         if closed_1w:
-            date_str = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-            self._naked.add(closed_1w["vpoc"], "1W", date_str, closed_1w["total_volume"])
+            date_str = _closed_period_label("1W", closed_1w["bar_start_ms"])
+            closed_1w_bar = closed_1w["closed"]
+            self._naked.add(closed_1w_bar["vpoc"], "1W", date_str, closed_1w_bar["total_volume"])
             closed_bars.append({
                 "tf": "1W",
-                "bar_start_ms": self._bar_starts["1W"],
-                "vpoc": closed_1w["vpoc"],
-                "vah": closed_1w["vah"],
-                "val": closed_1w["val"],
-                "total_volume": closed_1w["total_volume"],
+                "bar_start_ms": closed_1w["bar_start_ms"],
+                "vpoc": closed_1w_bar["vpoc"],
+                "vah": closed_1w_bar["vah"],
+                "val": closed_1w_bar["val"],
+                "total_volume": closed_1w_bar["total_volume"],
                 "date_formed": date_str,
             })
             new_naked.append({
-                "price": closed_1w["vpoc"],
+                "price": closed_1w_bar["vpoc"],
                 "timeframe": "1W",
                 "date_formed": date_str,
-                "volume": closed_1w["total_volume"],
+                "volume": closed_1w_bar["total_volume"],
             })
 
         return {
@@ -758,21 +767,31 @@ class VolumeProfileCalculator:
             # Semanal: detectar inicio de semana (lunes 00:00 UTC)
             if self._bar_starts[tf] == 0:
                 self._bar_starts[tf] = _week_start_ms(ts_ms)
+                calc._bar_start_ms = self._bar_starts[tf]
             if _is_new_week(ts_ms, self._bar_starts[tf]):
+                closed_bar_start = self._bar_starts[tf]
                 closed = calc.on_bar_close()
                 self._bar_starts[tf] = _week_start_ms(ts_ms)
-                return closed if closed else None
+                calc._bar_start_ms = self._bar_starts[tf]
+                calc.add_trade(price, qty, is_maker)
+                if closed:
+                    return {"closed": closed, "bar_start_ms": closed_bar_start}
+                return None
         else:
             # 4h y 1D: cálculo estándar por duración
             ps = _period_start_ms(ts_ms, period_s)
             if self._bar_starts[tf] == 0:
                 self._bar_starts[tf] = ps
+                calc._bar_start_ms = ps
             if ps > self._bar_starts[tf]:
-                old_bar_start = self._bar_starts[tf]
+                closed_bar_start = self._bar_starts[tf]
                 closed = calc.on_bar_close()
                 self._bar_starts[tf] = ps
+                calc._bar_start_ms = ps
+                calc.add_trade(price, qty, is_maker)
                 if closed:
-                    return closed
+                    return {"closed": closed, "bar_start_ms": closed_bar_start}
+                return None
 
         calc.add_trade(price, qty, is_maker)
         return None

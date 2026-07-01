@@ -106,8 +106,17 @@ class VwapMultiperiodActor(Actor):
 
         calc = self._calc
 
-        # --- Weekly: last 168 × 1h klines → populate _cum_*_weekly ---
-        weekly_klines = k1h[-168:] if len(k1h) >= 168 else k1h
+        anchor_dt = datetime.fromtimestamp(self._replay_start_ms / 1000, tz=timezone.utc)
+        anchor_week = calc._week_key(anchor_dt)
+        anchor_month = calc._month_key(anchor_dt)
+        anchor_halfyear = calc._halfyear_key(anchor_dt)
+
+        # --- Weekly: current ISO week at replay start ---
+        weekly_klines = [
+            k for k in k1h
+            if calc._week_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_week
+        ]
+        calc._reset_weekly(anchor_dt)
         if weekly_klines:
             pv_w = 0.0
             v_w = 0.0
@@ -123,20 +132,17 @@ class VwapMultiperiodActor(Actor):
                 calc._cum_v_weekly = v_w
                 calc._cum_pv2_weekly = pv2_w
                 calc.vwap_weekly = round(pv_w / v_w, 2)
+            calc.vwap_weekly = round(pv_w / v_w, 2)
+            calc._cum_pv_weekly = pv_w
+            calc._cum_v_weekly = v_w
+            calc._cum_pv2_weekly = pv2_w
 
-            # CRITICAL: set _weekly_start to NON-NULL — use UTC datetime of first kline bar
-            # If klines have a 'timestamp' key (ms), convert to UTC datetime
-            first_k = weekly_klines[0]
-            if "timestamp" in first_k:
-                calc._weekly_start = datetime.fromtimestamp(
-                    first_k["timestamp"] / 1000, tz=timezone.utc
-                )
-            else:
-                # Fallback: use epoch + 1 day (non-null, non-wall-clock)
-                calc._weekly_start = datetime(1970, 1, 2, tzinfo=timezone.utc)
-
-        # --- Monthly: all 720 × 1h klines → populate _cum_*_monthly ---
-        monthly_klines = k1h[-720:] if len(k1h) >= 720 else k1h
+        # --- Monthly: current calendar month at replay start ---
+        monthly_klines = [
+            k for k in k1h
+            if calc._month_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_month
+        ]
+        calc._reset_monthly(anchor_dt)
         if monthly_klines:
             pv_m = 0.0
             v_m = 0.0
@@ -152,26 +158,29 @@ class VwapMultiperiodActor(Actor):
                 calc._cum_v_monthly = v_m
                 calc._cum_pv2_monthly = pv2_m
                 calc.vwap_monthly = round(pv_m / v_m, 2)
+            calc.vwap_monthly = round(pv_m / v_m, 2)
+            calc._cum_pv_monthly = pv_m
+            calc._cum_v_monthly = v_m
+            calc._cum_pv2_monthly = pv2_m
 
-            # CRITICAL: set _monthly_start to NON-NULL
-            first_k = monthly_klines[0]
-            if "timestamp" in first_k:
-                calc._monthly_start = datetime.fromtimestamp(
-                    first_k["timestamp"] / 1000, tz=timezone.utc
-                )
-            else:
-                calc._monthly_start = datetime(1970, 1, 2, tzinfo=timezone.utc)
-
-        # --- Semiannual/Annual: 1d klines → populate deques + calc VWAPs ---
+        # --- Semiannual/Annual: current calendar half/year at replay start ---
         if k1d:
-            annual_klines = k1d[-365:] if len(k1d) >= 365 else k1d
+            annual_klines = [
+                k for k in k1d
+                if datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc).year == anchor_dt.year
+            ]
             for k in annual_klines:
                 tp = (k["high"] + k["low"] + k["close"]) / 3
                 vol = k["volume"]
                 item = {"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol}
                 calc._klines_annual.append(item)
 
-            semiannual_klines = annual_klines[-180:] if len(annual_klines) >= 180 else annual_klines
+            calc._annual_period = anchor_dt.year
+            calc._semiannual_period = anchor_halfyear
+            semiannual_klines = [
+                k for k in annual_klines
+                if calc._halfyear_key(datetime.fromtimestamp(k["timestamp"] / 1000, tz=timezone.utc)) == anchor_halfyear
+            ]
             for k in semiannual_klines:
                 tp = (k["high"] + k["low"] + k["close"]) / 3
                 vol = k["volume"]

@@ -6,6 +6,8 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
+Currently wires 22 actors: 11 General + 9 OrderFlow + 1 Technical + Strategy.
+
 Usage:
     from backend_nautilus.backtest.engine_runner import (
         build_registry_and_actors,
@@ -400,13 +402,14 @@ def build_registry_and_actors(
     trader_id: str = "RUNNER-001",
     verbose: bool = False,
 ) -> tuple:
-    """Instantiate, register, and seed all 18 Actors.
+    """Instantiate, register, and seed all 22 Actors.
 
     Returns:
         (registry, actors_with_bar, actors_tick)
 
         actors_with_bar: ordered list for bar-close routing (indicator Actors first).
-                         Includes TechnicalIndicatorsActor (Módulo 3.3, Actor #19).
+                         Includes TechnicalIndicatorsActor (Módulo 3.3, Actor #20).
+                         Includes LiquidationActor (Módulo 3.1, Actor #19).
         actors_tick:     ordered list for on_trade_tick routing (includes strategy slot
                          — filled by build_strategy() after calling this).
     """
@@ -430,6 +433,8 @@ def build_registry_and_actors(
     from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
     from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
     from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+    from backend_nautilus.indicators.general.funding_actor import FundingActor
+    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
 
     # Technical Indicators Actor (Módulo 3.3)
     from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
@@ -457,6 +462,7 @@ def build_registry_and_actors(
     from backend_nautilus.indicators.orderflow.footprint_actor import (
         FootprintActor, _make_bar_type_agg as _fp_bar,
     )
+    from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
 
     clock, msgbus, cache, portfolio = _make_kernel_stubs(trader_id)
 
@@ -544,7 +550,25 @@ def build_registry_and_actors(
     if hasattr(price_levels_actor, "_last_publish_ts_ms"):
         price_levels_actor._last_publish_ts_ms = 0
 
-    # ── 9. CVDActor ───────────────────────────────────────────────────────────
+    # ── 9. FundingActor ───────────────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Wiring FundingActor...", flush=True)
+    funding_actor = reg(FundingActor(
+        registry=registry, data_dir=data_dir,
+    ))
+    # No seeding needed — default absent-data contract publishes None for all keys.
+    # When funding mark history is available, seed_mark_events() is called externally.
+
+    # ── 10. NetPositionsActor ─────────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Wiring NetPositionsActor...", flush=True)
+    net_positions_actor = reg(NetPositionsActor(
+        registry=registry, data_dir=data_dir,
+    ))
+    # No seeding needed — default absent-data contract publishes None for all keys.
+    # When net position REST history is available, seed_events() is called externally.
+
+    # ── 11. CVDActor ───────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding CVDActor...", flush=True)
     cvd_actor = reg(CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False))
@@ -637,7 +661,16 @@ def build_registry_and_actors(
     oi_signals_actor._setup_bar_types()
     oi_signals_actor._seed_all()
 
-    # ── 19. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
+    # ── 19. LiquidationActor ───────────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Wiring LiquidationActor...", flush=True)
+    liquidation_actor = reg(LiquidationActor(
+        registry=registry, data_dir=data_dir,
+    ))
+    # No seeding needed — default absent-data contract publishes None for all keys.
+    # When liquidation Parquet is available, seed_events() is called externally.
+
+    # ── 20. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
     if verbose:
         print("[RUNNER] Wiring TechnicalIndicatorsActor (Módulo 3.3)...", flush=True)
     technical_actor = reg(TechnicalIndicatorsActor(registry=registry, data_dir=data_dir))
@@ -657,6 +690,8 @@ def build_registry_and_actors(
         ohlcv_actor,        # all TFs (must fire before strategy)
         bar_stats_actor,    # all TFs (bar_stats_4h_history critical for market mode)
         gen_accum_actor,    # all TFs
+        funding_actor,      # 1h bar close (funding snapshot publication)
+        net_positions_actor,  # 1h bar close (net positions snapshot publication)
         cvd_actor,          # all TFs (cvd_divergence_4h for market mode)
         delta_actor,        # all TFs
         aggressive_actor,
@@ -667,6 +702,7 @@ def build_registry_and_actors(
         footprint_actor,
         level_rej_actor,
         oi_signals_actor,
+        liquidation_actor,  # bar-close period publication (5m/15m/1h)
         vol_profile_actor,  # internal boundary detection
         vwap_mp_actor,      # internal boundary detection
         price_levels_actor,
@@ -679,6 +715,8 @@ def build_registry_and_actors(
         ohlcv_actor,
         bar_stats_actor,
         gen_accum_actor,
+        funding_actor,      # throttled publish at 500ms sim-time
+        net_positions_actor,  # throttled publish at 500ms sim-time
         oi_tracker_actor,
         vol_profile_actor,
         vwap_mp_actor,
@@ -693,6 +731,7 @@ def build_registry_and_actors(
         footprint_actor,
         level_rej_actor,
         oi_signals_actor,
+        liquidation_actor,  # throttled publish at 250ms sim-time
         # technical_actor is bar-based only — NOT in actors_tick (no on_trade_tick needed)
         # strategy appended last by build_strategy()
     ]
@@ -810,10 +849,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 19 actors is used.
+    Otherwise, the full canonical set of 22 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    19-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    22-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -836,6 +875,8 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
     from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
     from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+    from backend_nautilus.indicators.general.funding_actor import FundingActor
+    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
     from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
@@ -847,6 +888,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
     from backend_nautilus.signals.yaml_signal_strategy import (
         YAMLSignalStrategy,
         YAMLSignalStrategyConfig,
@@ -882,6 +924,8 @@ def build_raw_actors_and_strategy(
         ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
+        ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
@@ -892,6 +936,7 @@ def build_raw_actors_and_strategy(
         ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
     ]
 

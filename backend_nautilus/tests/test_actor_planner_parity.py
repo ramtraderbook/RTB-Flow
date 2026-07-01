@@ -72,13 +72,16 @@ PARITY_CELLS: list[ParityCell] = [
     ParityCell("trapped_squeeze_long", "2026-03-04"),
     ParityCell("vpoc_4h_breakout_long", "2026-03-04"),
     ParityCell("05142026_test_generator_manual_vah_position_only", "2026-03-04"),
-    # ── Quarantined — liq_*/depth indicators require unported actors ──────────
+    # ── Quarantined — depth indicators require unported actors ──────────
+    # momentum_long uses depth indicators (dom_*, sat_on_bid, nearest_bid_wall).
+    # liq_* is NOW ported via LiquidationActor — no longer blocks this strategy.
+    # Depth L2 actors remain the sole quarantine reason.
     ParityCell(
         "momentum_long",
         "2026-03-10",
         quarantine=(
-            "unported liq_*/depth actors — LiquidationActor and depth actors not in "
-            "canonical plan; strategy requires unsupported indicators"
+            "unported depth actors — dom_*, sat_on_bid, nearest_bid_wall not in "
+            "canonical plan; strategy requires unsupported depth indicators"
         ),
     ),
 ]
@@ -223,7 +226,7 @@ def test_missing_dependency_detection_blocks_before_replay():
     strategy.required_conditions.append(
         SignalCondition(
             module="general",
-            indicator="liq_fake_missing_dependency",
+            indicator="fake_missing_dependency",
             operator=">",
             value=0,
             description="Synthetic unsupported dependency for planner gate test",
@@ -238,7 +241,7 @@ def test_missing_dependency_detection_blocks_before_replay():
     )
 
     assert plan.validation_status == "BLOCKED"
-    assert "liq_fake_missing_dependency" in plan.coverage_summary()["unsupported_indicators"]
+    assert "fake_missing_dependency" in plan.coverage_summary()["unsupported_indicators"]
 
 
 # ── Criterion 4: dependency-plan vs full-plan parity AT SCALE ──────────────────
@@ -346,7 +349,7 @@ def test_planner_parity_matrix(cell: ParityCell):
 def test_quarantined_cells_have_documented_reasons():
     """Every quarantined matrix cell must record a non-empty reason (traceability)."""
     quarantined = [c for c in PARITY_CELLS if c.quarantine is not None]
-    assert quarantined, "expected at least one quarantined cell (liq_*/depth strategies)"
+    assert quarantined, "expected at least one quarantined cell (depth strategies)"
     for cell in quarantined:
         assert cell.quarantine and cell.quarantine.strip(), (
             f"{cell.strategy}@{cell.day} is quarantined without a reason"

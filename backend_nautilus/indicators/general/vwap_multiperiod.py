@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
@@ -108,6 +108,12 @@ class MultiPeriodVWAPCalculator:
         # datetime.now() (que rompía fidelity en backtest porque check_tap
         # usa sim-time pero is_active leía wall-time → mismatch perpetuo).
         self._last_ts_s: float = 0.0
+        self._weekly_period: tuple[int, int] | None = None
+        self._monthly_period: tuple[int, int] | None = None
+        self._semiannual_period: tuple[int, int] | None = None
+        self._annual_period: int | None = None
+        self._next_weekly_reset_ms: int = 0
+        self._next_monthly_reset_ms: int = 0
 
         # Tap tracker para niveles VWAP multiperíodo (cooldown 300s = 5 min)
         self._tap = _VwapTapTracker()
@@ -136,6 +142,50 @@ class MultiPeriodVWAPCalculator:
         self._tap.register_cooldown("vwap_annual_2sd_upper", 300)
         self._tap.register_cooldown("vwap_annual_2sd_lower", 300)
 
+    @staticmethod
+    def _week_key(dt: datetime) -> tuple[int, int]:
+        iso = dt.isocalendar()
+        return iso.year, iso.week
+
+    @staticmethod
+    def _month_key(dt: datetime) -> tuple[int, int]:
+        return dt.year, dt.month
+
+    @staticmethod
+    def _halfyear_key(dt: datetime) -> tuple[int, int]:
+        return dt.year, 1 if dt.month <= 6 else 2
+
+    @staticmethod
+    def _week_start(dt: datetime) -> datetime:
+        midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        return midnight - timedelta(days=dt.weekday())
+
+    @staticmethod
+    def _month_start(dt: datetime) -> datetime:
+        return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    def _reset_weekly(self, dt: datetime) -> None:
+        self._cum_pv_weekly = 0.0
+        self._cum_v_weekly = 0.0
+        self._cum_pv2_weekly = 0.0
+        self.vwap_weekly = None
+        self._weekly_start = self._week_start(dt)
+        self._weekly_period = self._week_key(dt)
+        self._next_weekly_reset_ms = int((self._weekly_start + timedelta(days=7)).timestamp() * 1000)
+
+    def _reset_monthly(self, dt: datetime) -> None:
+        self._cum_pv_monthly = 0.0
+        self._cum_v_monthly = 0.0
+        self._cum_pv2_monthly = 0.0
+        self.vwap_monthly = None
+        self._monthly_start = self._month_start(dt)
+        self._monthly_period = self._month_key(dt)
+        if self._monthly_start.month == 12:
+            next_month = self._monthly_start.replace(year=self._monthly_start.year + 1, month=1)
+        else:
+            next_month = self._monthly_start.replace(month=self._monthly_start.month + 1)
+        self._next_monthly_reset_ms = int(next_month.timestamp() * 1000)
+
     async def initialize(self, rest_client) -> None:
         """Carga datos históricos y calcula VWAPs iniciales.
 
@@ -146,8 +196,10 @@ class MultiPeriodVWAPCalculator:
         try:
             raw_1h = await self._fetch_with_retry(rest_client, "1h", 720)
             if raw_1h:
-                # Semanal: últimas 168 velas 1h
-                weekly_klines = raw_1h[-168:]
+                anchor_dt = datetime.fromtimestamp(float(raw_1h[-1][0]) / 1000, tz=timezone.utc)
+                weekly_key = self._week_key(anchor_dt)
+                monthly_key = self._month_key(anchor_dt)
+                weekly_klines = [k for k in raw_1h if self._week_key(datetime.fromtimestamp(float(k[0]) / 1000, tz=timezone.utc)) == weekly_key]
                 pv_w = sum(
                     (float(k[2]) + float(k[3]) + float(k[4])) / 3 * float(k[5])
                     for k in weekly_klines
@@ -162,24 +214,32 @@ class MultiPeriodVWAPCalculator:
                     self._cum_v_weekly = v_w
                     self._cum_pv2_weekly = pv2_w
                     self.vwap_weekly = round(pv_w / v_w, 2)
-                    self._weekly_start = datetime.now(timezone.utc)
+                    self._reset_weekly(anchor_dt)
+                    self.vwap_weekly = round(pv_w / v_w, 2)
+                    self._cum_pv_weekly = pv_w
+                    self._cum_v_weekly = v_w
+                    self._cum_pv2_weekly = pv2_w
 
-                # Mensual: todas las 720 velas 1h
+                monthly_klines = [k for k in raw_1h if self._month_key(datetime.fromtimestamp(float(k[0]) / 1000, tz=timezone.utc)) == monthly_key]
                 pv_m = sum(
                     (float(k[2]) + float(k[3]) + float(k[4])) / 3 * float(k[5])
-                    for k in raw_1h
+                    for k in monthly_klines
                 )
-                v_m = sum(float(k[5]) for k in raw_1h)
+                v_m = sum(float(k[5]) for k in monthly_klines)
                 pv2_m = sum(
                     ((float(k[2]) + float(k[3]) + float(k[4])) / 3) ** 2 * float(k[5])
-                    for k in raw_1h
+                    for k in monthly_klines
                 )
                 if v_m > 0:
                     self._cum_pv_monthly = pv_m
                     self._cum_v_monthly = v_m
                     self._cum_pv2_monthly = pv2_m
                     self.vwap_monthly = round(pv_m / v_m, 2)
-                    self._monthly_start = datetime.now(timezone.utc)
+                    self._reset_monthly(anchor_dt)
+                    self.vwap_monthly = round(pv_m / v_m, 2)
+                    self._cum_pv_monthly = pv_m
+                    self._cum_v_monthly = v_m
+                    self._cum_pv2_monthly = pv2_m
         except Exception as exc:
             logger.warning("VWAPs semanales/mensuales no inicializados: %s", exc)
 
@@ -187,18 +247,25 @@ class MultiPeriodVWAPCalculator:
         try:
             raw_1d = await self._fetch_with_retry(rest_client, "1d", 365)
             if raw_1d:
-                klines = [
-                    {
+                anchor_dt = datetime.fromtimestamp(float(raw_1d[-1][0]) / 1000, tz=timezone.utc)
+                self._semiannual_period = self._halfyear_key(anchor_dt)
+                self._annual_period = anchor_dt.year
+                annual = []
+                semiannual = []
+                for k in raw_1d:
+                    k_dt = datetime.fromtimestamp(float(k[0]) / 1000, tz=timezone.utc)
+                    item = {
                         "tp": (float(k[2]) + float(k[3]) + float(k[4])) / 3,
                         "volume": float(k[5]),
                         "tp_sq_v": ((float(k[2]) + float(k[3]) + float(k[4])) / 3) ** 2 * float(k[5]),
                     }
-                    for k in raw_1d
-                ]
-                # Poblar deques (maxlen se encarga de la ventana)
-                for k in klines:
+                    if k_dt.year == self._annual_period:
+                        annual.append(item)
+                    if self._halfyear_key(k_dt) == self._semiannual_period:
+                        semiannual.append(item)
+                for k in annual:
                     self._klines_annual.append(k)
-                for k in klines[-180:]:
+                for k in semiannual:
                     self._klines_semiannual.append(k)
 
                 self.vwap_semiannual, self._sd_semiannual = self._calc_deque_with_sd(self._klines_semiannual)
@@ -230,17 +297,20 @@ class MultiPeriodVWAPCalculator:
         Args:
             klines: Lista ordenada ASC con dicts {timestamp_ms, open, high, low, close, volume}.
         """
+        if not klines:
+            return
+        anchor_dt = datetime.fromtimestamp(float(klines[-1]["timestamp_ms"]) / 1000, tz=timezone.utc)
+        self._semiannual_period = self._halfyear_key(anchor_dt)
+        self._annual_period = anchor_dt.year
         for k in klines:
+            k_dt = datetime.fromtimestamp(float(k["timestamp_ms"]) / 1000, tz=timezone.utc)
             tp = (k["high"] + k["low"] + k["close"]) / 3
             vol = k["volume"]
-            item = {
-                "tp": tp,
-                "volume": vol,
-                "tp_sq_v": tp * tp * vol,
-            }
-            self._klines_annual.append(item)
-        for item in list(self._klines_annual)[-180:]:
-            self._klines_semiannual.append(item)
+            item = {"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol}
+            if k_dt.year == self._annual_period:
+                self._klines_annual.append(item)
+            if self._halfyear_key(k_dt) == self._semiannual_period:
+                self._klines_semiannual.append(item)
 
         self.vwap_semiannual, self._sd_semiannual = self._calc_deque_with_sd(self._klines_semiannual)
         self.vwap_annual, self._sd_annual = self._calc_deque_with_sd(self._klines_annual)
@@ -333,6 +403,13 @@ class MultiPeriodVWAPCalculator:
                 "trade indica un wiring bug, no una condición de runtime válida."
             )
         self._last_ts_s = now_s
+        now_ms = int(now_s * 1000)
+        last_taps = self._tap._last_tap_time
+        tap_cooldown = 300.0
+        if self._next_weekly_reset_ms and now_ms >= self._next_weekly_reset_ms:
+            self._reset_weekly(datetime.fromtimestamp(now_s, tz=timezone.utc))
+        if self._next_monthly_reset_ms and now_ms >= self._next_monthly_reset_ms:
+            self._reset_monthly(datetime.fromtimestamp(now_s, tz=timezone.utc))
 
         # Weekly
         if self._weekly_start is not None:
@@ -341,11 +418,26 @@ class MultiPeriodVWAPCalculator:
             self._cum_pv2_weekly += trade_price * trade_price * trade_qty
             if self._cum_v_weekly > 0:
                 self.vwap_weekly = round(self._cum_pv_weekly / self._cum_v_weekly, 2)
-            # Check taps for weekly VWAP
             if self.vwap_weekly is not None:
-                self._tap.check_tap("vwap_weekly", trade_price, self.vwap_weekly, _VWAP_TAP_TOLERANCE, now_s)
-                sd_w = self._calc_trade_sd(self.vwap_weekly, self._cum_pv2_weekly, self._cum_v_weekly)
-                self._check_sd_band_taps(self.vwap_weekly, sd_w, "vwap_weekly", trade_price, now_s)
+                diff_w = trade_price - self.vwap_weekly
+                last = last_taps.get("vwap_weekly", 0.0)
+                if abs(diff_w) <= _VWAP_TAP_TOLERANCE and (now_s - last) >= tap_cooldown:
+                    last_taps["vwap_weekly"] = now_s
+                variance_w = (self._cum_pv2_weekly / self._cum_v_weekly) - (self.vwap_weekly ** 2)
+                sd_w = round(variance_w ** 0.5, 2) if variance_w > 0 else 0.0
+                if sd_w > 0:
+                    diff_w_1 = abs(diff_w - sd_w)
+                    if diff_w_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_1sd_upper", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_weekly_1sd_upper"] = now_s
+                    diff_w_1 = abs(diff_w + sd_w)
+                    if diff_w_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_1sd_lower", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_weekly_1sd_lower"] = now_s
+                    diff_w_2 = abs(diff_w - (2 * sd_w))
+                    if diff_w_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_2sd_upper", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_weekly_2sd_upper"] = now_s
+                    diff_w_2 = abs(diff_w + (2 * sd_w))
+                    if diff_w_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_2sd_lower", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_weekly_2sd_lower"] = now_s
 
         # Monthly
         if self._monthly_start is not None:
@@ -354,20 +446,36 @@ class MultiPeriodVWAPCalculator:
             self._cum_pv2_monthly += trade_price * trade_price * trade_qty
             if self._cum_v_monthly > 0:
                 self.vwap_monthly = round(self._cum_pv_monthly / self._cum_v_monthly, 2)
-            # Check taps for monthly VWAP
             if self.vwap_monthly is not None:
-                self._tap.check_tap("vwap_monthly", trade_price, self.vwap_monthly, _VWAP_TAP_TOLERANCE, now_s)
-                sd_m = self._calc_trade_sd(self.vwap_monthly, self._cum_pv2_monthly, self._cum_v_monthly)
-                self._check_sd_band_taps(self.vwap_monthly, sd_m, "vwap_monthly", trade_price, now_s)
+                diff_m = trade_price - self.vwap_monthly
+                last = last_taps.get("vwap_monthly", 0.0)
+                if abs(diff_m) <= _VWAP_TAP_TOLERANCE and (now_s - last) >= tap_cooldown:
+                    last_taps["vwap_monthly"] = now_s
+                variance_m = (self._cum_pv2_monthly / self._cum_v_monthly) - (self.vwap_monthly ** 2)
+                sd_m = round(variance_m ** 0.5, 2) if variance_m > 0 else 0.0
+                if sd_m > 0:
+                    diff_m_1 = abs(diff_m - sd_m)
+                    if diff_m_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_1sd_upper", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_monthly_1sd_upper"] = now_s
+                    diff_m_1 = abs(diff_m + sd_m)
+                    if diff_m_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_1sd_lower", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_monthly_1sd_lower"] = now_s
+                    diff_m_2 = abs(diff_m - (2 * sd_m))
+                    if diff_m_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_2sd_upper", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_monthly_2sd_upper"] = now_s
+                    diff_m_2 = abs(diff_m + (2 * sd_m))
+                    if diff_m_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_2sd_lower", 0.0)) >= tap_cooldown:
+                        last_taps["vwap_monthly_2sd_lower"] = now_s
 
     async def update_daily(self, rest_client) -> None:
         """Actualiza VWAPs al cierre de cada vela 1D (00:00 UTC).
 
         Agrega la última vela cerrada a los deques deslizantes y
-        recalcula semestral/anual. Reinicia el acumulado semanal
-        cada 7 días y mensual cada 30 días.
+        recalcula semestral/anual. Weekly/monthly rollover lo gobierna
+        update_with_trade() con calendar keys en sim-time; este método no
+        debe resetear acumuladores salvo que el próximo trade cruce período.
         """
-        now_s = datetime.now(timezone.utc).timestamp()
+        now_s = self._last_ts_s if self._last_ts_s > 0 else 0.0
 
         try:
             # limit=2: tomamos la penúltima (ya cerrada)
@@ -381,6 +489,15 @@ class MultiPeriodVWAPCalculator:
                     "volume": vol,
                     "tp_sq_v": tp * tp * vol,
                 }
+                k_dt = datetime.fromtimestamp(float(k[0]) / 1000, tz=timezone.utc)
+                halfyear_key = self._halfyear_key(k_dt)
+                annual_key = k_dt.year
+                if self._annual_period != annual_key:
+                    self._klines_annual.clear()
+                    self._annual_period = annual_key
+                if self._semiannual_period != halfyear_key:
+                    self._klines_semiannual.clear()
+                    self._semiannual_period = halfyear_key
                 self._klines_annual.append(kline)
                 self._klines_semiannual.append(kline)
 
@@ -400,59 +517,6 @@ class MultiPeriodVWAPCalculator:
                     self._check_sd_band_taps(self.vwap_annual, self._sd_annual, "vwap_annual", price, now_s)
         except Exception as exc:
             logger.warning("Error actualizando VWAPs diarios: %s", exc)
-
-        # Reiniciar acumulado semanal cada 7 días
-        if self._weekly_start is not None:
-            elapsed_days = (datetime.now(timezone.utc) - self._weekly_start).days
-            if elapsed_days >= 7:
-                logger.info("Reiniciando acumulado VWAP semanal (7 días cumplidos)")
-                try:
-                    raw_1h = await self._fetch_with_retry(rest_client, "1h", 720)
-                    if raw_1h:
-                        weekly_klines = raw_1h[-168:]
-                        pv_w = sum(
-                            (float(k[2]) + float(k[3]) + float(k[4])) / 3 * float(k[5])
-                            for k in weekly_klines
-                        )
-                        v_w = sum(float(k[5]) for k in weekly_klines)
-                        pv2_w = sum(
-                            ((float(k[2]) + float(k[3]) + float(k[4])) / 3) ** 2 * float(k[5])
-                            for k in weekly_klines
-                        )
-                        if v_w > 0:
-                            self._cum_pv_weekly = pv_w
-                            self._cum_v_weekly = v_w
-                            self._cum_pv2_weekly = pv2_w
-                            self.vwap_weekly = round(pv_w / v_w, 2)
-                            self._weekly_start = datetime.now(timezone.utc)
-                except Exception as exc:
-                    logger.warning("Error reiniciando VWAP semanal: %s", exc)
-
-        # Reiniciar acumulado mensual cada 30 días
-        if self._monthly_start is not None:
-            elapsed_days = (datetime.now(timezone.utc) - self._monthly_start).days
-            if elapsed_days >= 30:
-                logger.info("Reiniciando acumulado VWAP mensual (30 días cumplidos)")
-                try:
-                    raw_1h = await self._fetch_with_retry(rest_client, "1h", 720)
-                    if raw_1h:
-                        pv_m = sum(
-                            (float(k[2]) + float(k[3]) + float(k[4])) / 3 * float(k[5])
-                            for k in raw_1h
-                        )
-                        v_m = sum(float(k[5]) for k in raw_1h)
-                        pv2_m = sum(
-                            ((float(k[2]) + float(k[3]) + float(k[4])) / 3) ** 2 * float(k[5])
-                            for k in raw_1h
-                        )
-                        if v_m > 0:
-                            self._cum_pv_monthly = pv_m
-                            self._cum_v_monthly = v_m
-                            self._cum_pv2_monthly = pv2_m
-                            self.vwap_monthly = round(pv_m / v_m, 2)
-                            self._monthly_start = datetime.now(timezone.utc)
-                except Exception as exc:
-                    logger.warning("Error reiniciando VWAP mensual: %s", exc)
 
     @staticmethod
     def _calc_trade_sd(vwap: float | None, cum_pv2: float, cum_v: float) -> float:

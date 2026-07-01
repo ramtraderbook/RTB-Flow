@@ -26,7 +26,7 @@ Lo que falta para "migration complete": ejecución en testnet con evidencia sost
 | Fill model | Matching engine L1/L2/L3, latencia configurable | Queue-position-aware (superior para HFT) |
 | Decisión | **Adoptar como motor canónico** | **Estudiar su fill model en Phase 5** |
 
-Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cero** (se desperdiciaría el port de los 19 actores). El queue-position de hftbacktest se referenciará al implementar fills L2/depth (Phase 5), no como reemplazo.
+Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cero** (se desperdiciaría el port de los 22 actores). El queue-position de hftbacktest se referenciará al implementar fills L2/depth (Phase 5), no como reemplazo.
 
 ---
 
@@ -58,17 +58,17 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Componente | Estado | Notas |
 |------------|--------|-------|
 | BacktestEngine / streaming | ✅ DONE | Kernel, clock y dispatch de Nautilus |
-| 19 actores de indicadores (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; `TechnicalIndicatorsActor` = 115 keys en 5 TFs. **Sin 3.2 Depth.** |
+| 22 actores de indicadores (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; incluye Liquidation/Funding/NetPositions; `TechnicalIndicatorsActor` = 115 keys en 5 TFs. **Sin 3.2 Depth.** |
 | `YAMLSignalStrategy` dentro de Nautilus | ✅ DONE | Evalúa señales y emite órdenes Nautilus |
 | Ejecución `nautilus_trade_fill` (NATIVA) | ✅ DONE (default, canónico) | Fills/PnL del `SimulatedExchange` + event ledger; parity CI gate activo (B1 promovido 2026-06-11) |
 | Ejecución `compat_fixed_slippage` | ✅ DONE (bridge legacy) | `TradeSimulator`; determinístico, parity-tested; solo regresión/baseline |
 | Exits intrabar nativos (Opción A, `--native-bracket-exits`) | ✅ DONE (opt-in) | Cierra la deuda de "exits no-tick": SL/TP1/TP2 nativos reduce-only (OCO/cancel, partial, condition exits, trailing via `modify`) llenan **intrabar por orden de tick** en vez de la heurística `low→high→close` a cierre de vela 5m. Determinístico ×3; 2 reviews adversariales. **Default OFF** — flip diferido hasta validación paper/testnet. Cero impacto en Cribado. `openspec/changes/native-intrabar-bracket-exits/` |
 | Ejecución `nautilus_l2_fill` (L2/depth) | ⏳ PENDING | Phase 5, no implementado |
 | Fidelity gates (determinism, wall-clock, clasificación) | ✅ DONE | Ver §6 |
-| Actor dependency planner | ✅ PROMOTED (guarded) | Default para VALIDATED (`--planner-mode warn`); fallback al full 19-actor plan para WARNING/`compat`; paridad byte-exact probada |
+| Actor dependency planner | ✅ PROMOTED (guarded) | Default para VALIDATED (`--planner-mode warn`); fallback al full 22-actor plan para WARNING/`compat`; paridad byte-exact probada |
 | Cache Nautilus-native (Cribado) | ✅ DONE | Strict key/path (`backend_nautilus/backtest/cache.py`); CLI `build_cache_nautilus.py` + UI CachePanel; validación final = fresh replay |
 | Claridad de cache mode API/UI | ✅ DONE | `cache_mode = none \| nautilus_native` en API Nautilus; bridge `legacy` **eliminado** (HTTP 400) |
-| Generator → Cribado Nautilus (default) | ✅ DONE (B3 + SDD-3, `ed2ed5b`) | `use_nautilus=True` default en AUTO/MANUAL/LLM; pre-flight coverage; depth/liq gate; SCREENING→VALIDATED UI + production gate |
+| Generator → Cribado Nautilus (default) | ✅ DONE (B3 + SDD-3, `ed2ed5b`) | `use_nautilus=True` default en AUTO/MANUAL/LLM; pre-flight coverage; depth gate; `liq_*` ported; SCREENING→VALIDATED UI + production gate |
 | Mass batch evaluator (Capa 3) | ✅ DONE (B3 PR1–3) | `nautilus_batch_worker`; PR4 (paralelo masivo) deferido |
 | Paper/live same-path gate (Phase 4) | ✅ DONE (2026-06-12) | Paper usa `nautilus_trade_fill`; `test_paper_parity` + `LiveTradeRecorder` es el gate estructural |
 | Testnet automation (B4) | ✅ DONE | Checklist/gate automatizado de smoke testnet |
@@ -115,9 +115,9 @@ Se considera completa SOLO cuando TODO esto es verdad:
 - **Divergencia de PnL / win-rate** → **solo diagnóstico.** `compat_fixed_slippage` y `nautilus_trade_fill` usan fill models distintos, divergen económicamente por diseño. Exigir igualdad de PnL sería un gate falso.
 - **Data nightly local faltante** → `status: "untested"`, `reason: "missing_data"`; nunca pasar en silencio.
 
-**Gates activos:** determinism ×3 · sin wall-clock leaks · env metadata (wrong-env → `untested`, no bloquea) · clasificación de resultados (`VALIDATED`/`SCREENING`/`EXPERIMENTAL`/`BLOCKED`) · split pr/nightly · compat-vs-native event sanity · **planner parity** (dependency plan == full 19-actor plan, byte-exact; probado nightly matrix + per-run guard). **Pendiente:** gate de benchmark de performance estable.
+**Gates activos:** determinism ×3 · sin wall-clock leaks · env metadata (wrong-env → `untested`, no bloquea) · clasificación de resultados (`VALIDATED`/`SCREENING`/`EXPERIMENTAL`/`BLOCKED`) · split pr/nightly · compat-vs-native event sanity · **planner parity** (dependency plan == full 22-actor plan, byte-exact; probado nightly matrix + per-run guard). **Pendiente:** gate de benchmark de performance estable.
 
-> **Nota B2:** B2 es un milestone de *characterization*, NO de igualdad de PnL. La segunda estrategia de PR es `05142026_test_generator_manual_vah_position_only` (no `momentum_long`, que necesita indicadores depth/liq que precise aún no tiene). No implica readiness de B4/B5.
+> **Nota B2:** B2 es un milestone de *characterization*, NO de igualdad de PnL. La segunda estrategia de PR es `05142026_test_generator_manual_vah_position_only` (no `momentum_long`, que depende de indicadores depth que Nautilus precise aún no tiene). No implica readiness de B4/B5.
 
 Esquema del reporte de characterization (`results/parity_characterization/<run-date>.json`): top-level con `run_date`, `gate_scope`, `grid.{days,strategies}`, `cells[]`, `aggregate.{by_strategy,by_day,overall}`. Cada `cell` lleva `day`, `strategy`, `status`, `structural_parity.{trade_count_ok, direction_sequence_ok, timestamp_order_sane, exit_reasons_ok}` y `pnl_divergence.{median_pct, p95_pct, max_pct, sign_flip_rate}`.
 

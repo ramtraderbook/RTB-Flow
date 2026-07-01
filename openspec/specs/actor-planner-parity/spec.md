@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Prove that the dependency-aware (reduced) actor plan produces byte-exact-equivalent backtest results to the full 19-actor plan across a matrix of strategies and real data days — at both per-trade and aggregate-metrics levels. The full plan remains canonical; this spec defines the proof requirements, scope boundaries, and uniformity guards.
+Prove that the dependency-aware (reduced) actor plan produces byte-exact-equivalent backtest results to the full 22-actor plan across a matrix of strategies and real data days — at both per-trade and aggregate-metrics levels. The full plan remains canonical; this spec defines the proof requirements, scope boundaries, and uniformity guards.
 
 ## Requirements
 
@@ -30,7 +30,9 @@ Any divergence MUST emit a diagnostic naming the failing (strategy, day) cell an
 
 The parity matrix SHALL cover at minimum three strategies with distinct actor dependency profiles: `05152026_diagnostic_vwap_tap_fidelity` (VWAP/general), a trapped/squeeze strategy, a VPOC breakout strategy, and `05142026_test_generator_manual_vah_position_only` (VAH).
 
-Strategies requiring unported actors (`liq_*`, depth L2) MUST be quarantined with a non-empty recorded reason string. Quarantined strategies MUST NOT produce test cells.
+Strategies requiring unported actors (depth L2 only — `liq_*` is now ported) MUST be quarantined with a non-empty recorded reason string. Quarantined strategies MUST NOT produce test cells.
+
+(Previously: `liq_*` strategies were quarantined alongside depth L2; now `liq_*` is unblocked since LiquidationActor is ported.)
 
 #### Scenario: Distinct actor profiles covered
 
@@ -40,9 +42,37 @@ Strategies requiring unported actors (`liq_*`, depth L2) MUST be quarantined wit
 
 #### Scenario: Quarantined strategy excluded with reason
 
-- GIVEN a strategy that depends on an unported `liq_*` or depth actor
+- GIVEN a strategy that depends on an unported depth L2 actor
 - WHEN the matrix is constructed
 - THEN that strategy appears in a quarantine registry with a non-empty reason string; zero test cells are generated for it
+
+#### Scenario: liq_* strategy no longer quarantined
+
+- GIVEN a strategy that references `liq_*` indicators and LiquidationActor is ported with passing parity test
+- WHEN the matrix is constructed
+- THEN the strategy is NOT in the quarantine registry; test cells ARE generated for it; the strategy participates in parity validation
+
+### Requirement: Quarantine Registry Update for liq_* Unblock
+
+The quarantine registry SHALL remove all `liq_*` prefix entries once LiquidationActor parity test passes. The `validation_status` logic in the actor planner SHALL treat `liq_*` indicators as ported and available. Strategies previously quarantined solely due to `liq_*` dependencies SHALL transition to `VALIDATED` status (or `WARNING` only if they also reference other unported actors).
+
+#### Scenario: liq_* removed from quarantine registry
+
+- GIVEN LiquidationActor parity test passes
+- WHEN the quarantine registry is queried for `liq_*` prefix
+- THEN `liq_*` is NOT in the quarantine list; the registry returns no quarantine reason for `liq_*` indicators
+
+#### Scenario: Strategy with only liq_* dependencies becomes VALIDATED
+
+- GIVEN a strategy whose only unported dependency was `liq_*` (no depth L2 references)
+- WHEN `validation_status` is computed after LiquidationActor port
+- THEN `validation_status` is `"VALIDATED"`; the strategy is eligible for dep-plan execution
+
+#### Scenario: Strategy with liq_* AND depth L2 remains WARNING
+
+- GIVEN a strategy referencing both `liq_*` and depth L2 indicators
+- WHEN `validation_status` is computed after LiquidationActor port
+- THEN `validation_status` is `"WARNING"` with reason citing depth L2 (not `liq_*`); full plan fallback applies
 
 ### Requirement: Test Scope and Data Guard
 
@@ -98,7 +128,7 @@ BOTH of the following are true at the moment `run_backtest_nautilus.py` resolves
 1. `planner_mode` is NOT `PlannerMode.COMPAT`
 2. `plan.validation_status == "VALIDATED"`
 
-In every other case the system SHALL fall back to the full 19-actor plan (`actor_plan=None`).
+In every other case the system SHALL fall back to the full 22-actor plan (`actor_plan=None`).
 The guard is the single authoritative branch at line ~1314 of `run_backtest_nautilus.py`;
 no other code path may promote or suppress the dep-plan independently.
 
@@ -106,25 +136,53 @@ no other code path may promote or suppress the dep-plan independently.
 
 - GIVEN `planner_mode` is `warn` (the default) AND a strategy whose `plan.validation_status` is `"VALIDATED"`
 - WHEN the actor plan is resolved before the backtest engine starts
-- THEN `actor_plan` is set to the reduced dependency plan; the full 19-actor plan is NOT constructed; backtest proceeds with the reduced plan
+- THEN `actor_plan` is set to the reduced dependency plan; the full 22-actor plan is NOT constructed; backtest proceeds with the reduced plan
 
 #### Scenario: WARNING strategy — full plan fallback
 
-- GIVEN `planner_mode` is `warn` AND a strategy whose `plan.validation_status` is `"WARNING"` (e.g., because it references `liq_*` or depth-L2 indicators)
+- GIVEN `planner_mode` is `warn` AND a strategy whose `plan.validation_status` is `"WARNING"` (e.g., because it references depth-L2 indicators)
 - WHEN the actor plan is resolved
-- THEN `actor_plan` is set to `None`; the full 19-actor plan is constructed; a WARNING is logged naming the strategy and the reason for the fallback; no error is raised; backtest proceeds normally
+- THEN `actor_plan` is set to `None`; the full 22-actor plan is constructed; a WARNING is logged naming the strategy and the reason for the fallback; no error is raised; backtest proceeds normally
 
 #### Scenario: COMPAT mode — full plan regardless of validation_status
 
 - GIVEN `--planner-mode compat` is passed on the command line OR `planner_mode == PlannerMode.COMPAT` is set programmatically
 - WHEN the actor plan is resolved for ANY strategy, regardless of `validation_status`
-- THEN `actor_plan` is set to `None`; the full 19-actor plan is used; no dep-plan is constructed; no WARNING is emitted for the override
+- THEN `actor_plan` is set to `None`; the full 22-actor plan is used; no dep-plan is constructed; no WARNING is emitted for the override
 
 #### Scenario: Unknown validation_status — conservative full plan fallback
 
 - GIVEN a strategy whose `plan.validation_status` is absent, null, or any value other than `"VALIDATED"`
 - WHEN the actor plan is resolved
 - THEN the system treats the status as non-VALIDATED and falls back to the full plan; no silent promotion of the dep-plan occurs
+
+---
+
+### Requirement: Deferred Semantics Redesign
+
+Semantics redesign for sweep, trapped, absorption, and imbalance indicators is explicitly deferred to `canonical-orderflow-semantics-redesign`. The current definitions are parity-proven and canonical for the `canonical-orderflow-coverage` change. This deferral is documented in `docs/ORDERFLOW_COVERAGE_MATRIX.md` and does not affect quarantine, validation, or planner logic.
+
+#### Scenario: Deferral documented in coverage matrix
+
+- GIVEN the completed `docs/ORDERFLOW_COVERAGE_MATRIX.md`
+- WHEN sweep, trapped, absorption, or imbalance entries are inspected
+- THEN each entry references `canonical-orderflow-semantics-redesign` as a future follow-up; current definitions are marked CANONICAL
+
+#### Scenario: Semantics deferral does not change planner behavior
+
+- GIVEN a strategy referencing `sweep_*`, `trapped_*`, `absorption_*`, or `imbalance_*` indicators
+- WHEN the planner maps those indicators to actors
+- THEN the mapping is unchanged; validation treats them as ported and available; no quarantine is applied due to deferred semantics redesign
+
+### Requirement: Deferral Documentation
+
+The actor-planner-parity spec SHALL document that semantics redesign for sweep, trapped, absorption, and imbalance indicators is explicitly deferred to `canonical-orderflow-semantics-redesign`. Current definitions are canonical (parity-proven). This deferral is recorded in `docs/ORDERFLOW_COVERAGE_MATRIX.md` and does not affect quarantine or validation logic.
+
+#### Scenario: Deferral documented in coverage matrix
+
+- GIVEN the completed `docs/ORDERFLOW_COVERAGE_MATRIX.md`
+- WHEN sweep/trapped/absorption/imbalance entries are inspected
+- THEN each entry references `canonical-orderflow-semantics-redesign` as a future follow-up; current definitions are marked CANONICAL
 
 ---
 

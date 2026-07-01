@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya. `liq_*` → necesita reiniciar el backend y esperar a que el recorder grabe. Depth (3.2) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. Depth (3.2) → deuda técnica, no usar.**
 
 ---
 
@@ -29,7 +29,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - bar_stats
 - Funding
 
-**Módulo 3.1 OrderFlow — ~503 indicadores funcionan (todo menos `liq_*`).**
+**Módulo 3.1 OrderFlow — indicadores portados a Nautilus excepto Depth 3.2.**
 - Delta (current, cumulative, accum por TF)
 - CVD (value, direction, divergence, divergence_strength)
 - Imbalance (buy/sell count, percentile, diagonal, dominant, stacked count)
@@ -40,6 +40,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - Aggressive burst detected
 - Naked VPOC nearest (count, distance, bars)
 - OI signals (squeeze, divergence)
+- Liquidations (`liq_*`) cuando hay forceOrder histórico grabado; sin data publica `None` y no dispara condiciones.
 
 **Modo a usar:** `precise` o `full` (ambos hacen trade-aware replay). `fast` también sirve pero con menor fidelidad de order flow.
 
@@ -47,11 +48,11 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 
 ---
 
-## Tier 2 — Necesita data grabada por `LiquidationRecorder` (~139 indicadores)
+## Tier 2 — Portado pero depende de data grabada por `LiquidationRecorder` (145 keys)
 
-La familia completa `liq_*` del módulo OrderFlow. Binance **no vende** histórico de liquidaciones para BTCUSDT UM — el stream `forceOrder` es solo WebSocket en vivo. Por eso hay un `LiquidationRecorder` (commit `4c02cfa`) que graba el stream live a Parquet diario, **igual que el `DepthHFRecorder` hace con depth**.
+La familia completa `liq_*` del módulo OrderFlow ya está portado a Nautilus mediante `LiquidationActor`. Binance **no vende** histórico de liquidaciones para BTCUSDT UM — el stream `forceOrder` es solo WebSocket en vivo. Por eso hace falta data grabada a Parquet diario, **igual que el `DepthHFRecorder` hace con depth**. Si el rango no tiene data de liquidaciones, el actor publica `None` para todo `liq_*`; nunca fabrica ceros.
 
-**Familias incluidas (31 familias × 5 TFs + 4 globales = 139):**
+**Familias incluidas (28 familias × 5 TFs + 5 globales = 145 keys):**
 - Volúmenes/conteos/USD: `liq_long_volume_*`, `liq_short_volume_*`, `liq_total_volume_*`, `liq_long_count_*`, `liq_short_count_*`, `liq_total_count_*`, `liq_long_value_usd_*`, `liq_short_value_usd_*`, `liq_total_value_usd_*`
 - Imbalance/dirección: `liq_imbalance_pct_*`, `liq_dominant_*`, `liq_price_direction_*`
 - Estadísticas: `liq_above_avg_*`, `liq_bar_range_pct_*`, `liq_events_per_min_*`, `liq_count_percentile_*`, `liq_value_percentile_*`, `liq_percentile_ready_*`, `liq_window_label_*`
@@ -64,7 +65,7 @@ La familia completa `liq_*` del módulo OrderFlow. Binance **no vende** históri
 
 1. **Reiniciar el backend** (`python scripts/supervisor.py stop` y `start`). El recorder se activa al arrancar y graba en `data/btcusdt/liquidations/YYYY-MM-DD.parquet`.
 2. **Dejar correr** — días o semanas según cuánta historia querés. Para que los percentiles/regimes signifiquen algo, mínimo ~30-60 días.
-3. **Backtestear sobre rangos donde haya data grabada.** El catálogo del Generator los desbloquea automáticamente vía `loader.has_liquidations(...)`. Si pedís un rango sin data, el gate aborta limpio.
+3. **Backtestear sobre rangos donde haya data grabada.** Si pedís un rango sin data, Nautilus publica `None` para `liq_*` y las condiciones quedan no cumplidas; no se fabrican señales.
 
 ### Importante — semántica antes de usar
 
