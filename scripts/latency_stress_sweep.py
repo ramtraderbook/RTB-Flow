@@ -432,6 +432,20 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    if not any(lm >= CONSERVATIVE_TIER_MS for lm in latencies):
+        # JD Round 3 G1.2: without this, e.g. --latencies 0,30 would silently
+        # judge the verdict at 30ms ("no cell >= 50ms; judged at highest run")
+        # and could emit a PASS on evidence weaker than the conservative tier
+        # policy actually requires. Fail loud instead of judging at a lower
+        # tier — a promotion-grade PASS must never be quietly downgraded.
+        print(
+            f"ERROR: --latencies must include at least one latency >= "
+            f"{CONSERVATIVE_TIER_MS:.0f}ms (CONSERVATIVE_TIER_MS) — a sweep judged "
+            "entirely below the conservative tier cannot emit a trustworthy "
+            "promotion verdict.",
+            file=sys.stderr,
+        )
+        return 2
     latencies = sorted(set(latencies))
 
     suffix = "_bracket" if args.native_bracket_exits else ""

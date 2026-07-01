@@ -154,6 +154,20 @@ class TestMainLatenciesValidation:
         captured = capsys.readouterr()
         assert "must include 0" in captured.err
 
+    def test_latencies_below_conservative_tier_errors(self, monkeypatch, capsys):
+        """JD Round 3 G1.2: --latencies 0,30 has a latency > 0 (30ms) but it is
+        BELOW CONSERVATIVE_TIER_MS (50ms). Before the fix, main() accepted this
+        and _verdict silently judged the verdict at 30ms ("no cell >= 50ms;
+        judged at highest run") — a promotion-grade PASS could be emitted on
+        evidence weaker than the policy requires. main() must now reject this
+        combination outright (exit 2), never a silent downgrade-and-PASS."""
+        monkeypatch.setattr(sys, "argv", self._args("0,30"))
+        rc = sweep.main()
+        assert rc == 2
+        captured = capsys.readouterr()
+        assert "CONSERVATIVE_TIER_MS" in captured.err
+        assert str(int(sweep.CONSERVATIVE_TIER_MS)) in captured.err
+
 
 # ---------------------------------------------------------------------------
 # Exit code mapping: PASS=0 / FAIL=1 / INCONCLUSIVE=3
@@ -357,3 +371,14 @@ class TestLatDirName:
         # Neither must collapse to the truncated integer form used by other cells.
         assert name_1 != "lat_30"
         assert name_2 != "lat_30"
+
+    def test_negative_fractional_latency_is_filesystem_safe(self):
+        """JD Round 3 G4: lock the current, correct behavior for a negative
+        fractional latency — the '-' sign must be replaced (Windows-unsafe
+        as a bare leading char in some contexts) while staying lossless and
+        round-trippable, distinct from its positive counterpart."""
+        name = sweep._lat_dir_name(-30.5)
+        assert name == "lat_neg30_5"
+        assert "-" not in name
+        # Must not collide with the positive fractional cell.
+        assert name != sweep._lat_dir_name(30.5)

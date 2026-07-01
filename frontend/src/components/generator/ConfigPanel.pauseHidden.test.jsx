@@ -1,11 +1,14 @@
 /**
  * ConfigPanel — pause/resume visibility per runType.
  *
- * Regression lock for fix-auto-subprocess-control FIX #6: AUTO runs are a
- * detached Nautilus subprocess with no pause/resume mechanism (backend now
- * rejects with HTTP 501 — see generator_routes.py _is_auto_run). The AUTO
- * pause/resume button block was removed from ConfigPanel; only STOP remains
- * for runType === 'auto'. LLM runs keep their pause/resume block untouched.
+ * Regression lock for fix-auto-subprocess-control FIX #6, extended by
+ * JD Round 3 G2: AUTO and MANUAL runs are both a detached Nautilus subprocess
+ * with no pause/resume mechanism (backend rejects both with HTTP 501 — see
+ * generator_routes.py _is_subprocess_run). ConfigPanel's pause/resume button
+ * block only renders for runType === 'llm' — AUTO and MANUAL both fall
+ * through to STOP-only, which already covered MANUAL correctly before this
+ * round (the button condition was never AUTO-only). This file locks that
+ * MANUAL stays hidden too, not just AUTO.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
@@ -52,6 +55,18 @@ describe('ConfigPanel — pause/resume visibility', () => {
       status: 'paused',
       runType: 'auto',
       runId: 'gen_1234567890',
+    })
+    render(<ConfigPanel />)
+    expect(screen.queryByText(/PAUSAR/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/REANUDAR/)).not.toBeInTheDocument()
+    expect(screen.getByText(/DETENER/)).toBeInTheDocument()
+  })
+
+  it('runType=manual: NO renderiza PAUSAR/REANUDAR, solo DETENER (JD Round 3 G2)', () => {
+    useGeneratorStore.setState({
+      status: 'generating',
+      runType: 'manual',
+      runId: 'gen_manual_1234567890',
     })
     render(<ConfigPanel />)
     expect(screen.queryByText(/PAUSAR/)).not.toBeInTheDocument()

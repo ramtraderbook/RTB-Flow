@@ -2171,9 +2171,10 @@ export default function ConfigPanel() {
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-          {/* AUTO runs are a subprocess with no pause/resume mechanism
-              (backend rejects with HTTP 501 — see generator_routes.py
-              _is_auto_run). Only STOP is offered for runType === 'auto'. */}
+          {/* AUTO and MANUAL both run as a detached Nautilus subprocess with
+              no pause/resume mechanism (backend rejects both with HTTP 501
+              — see generator_routes.py _is_subprocess_run). Only STOP is
+              offered for runType 'auto'/'manual'; only 'llm' gets pause. */}
           {runType === 'llm' && (
             status === 'paused' ? (
               <button

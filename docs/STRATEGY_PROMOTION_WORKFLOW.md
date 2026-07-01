@@ -176,6 +176,21 @@ Output: `results/latency_stress/<strategy>_<from>_<to>/SUMMARY.md` (degradation
 table + verdict) and `summary.json`. See `docs/NAUTILUS_BACKTESTER_USAGE.md` §
 "Latency Stress Sweep (promotion playbook)".
 
+**Exit code contract (for CI/automation — no need to parse `SUMMARY.md`):**
+
+| Exit code | Meaning |
+|---|---|
+| `0` | PASS — passes the latency gate at the conservative tier |
+| `1` | FAIL — sign flip or PnL retention below policy at the conservative tier |
+| `2` | Argument error — e.g. `--latencies` missing `0`, missing a latency `> 0`, or missing a latency `>= CONSERVATIVE_TIER_MS` (50 ms default). The sweep never runs. |
+| `3` | INCONCLUSIVE — baseline produced 0 trades or non-positive net PnL; there is no positive edge to stress, so no PASS/FAIL verdict can be trusted |
+
+`--latencies` must ALWAYS include `0` (the baseline) AND at least one latency
+`>= CONSERVATIVE_TIER_MS`. A sweep entirely below the conservative tier (e.g.
+`--latencies 0,30` with the 50 ms default) is rejected up front (exit `2`)
+rather than silently judging the verdict at the lower tier — a promotion-grade
+PASS must never be quietly downgraded to weaker evidence.
+
 **Gate (judged at the conservative tier — the run at/above 50 ms; 80 ms with the
 default sweep):** a finalist PASSES only when, versus the zero-latency baseline:
 - **No sign flip** — net PnL stays positive, and
