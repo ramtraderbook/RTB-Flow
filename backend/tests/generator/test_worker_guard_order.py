@@ -109,9 +109,11 @@ def test_error_status_recognized_as_terminal_by_stop_run():
     stop_run): 'error' must be a member, 'failed' deliberately is not (that
     asymmetry is the actual bug fixed by FIX #5 — kept honest here so a
     future edit to the terminal-check tuple doesn't silently regress it)."""
-    STOP_RUN_TERMINAL_STATUSES = ("completed", "stopped", "error")
-    assert "error" in STOP_RUN_TERMINAL_STATUSES
-    assert "failed" not in STOP_RUN_TERMINAL_STATUSES
+    # Import the REAL terminal-status set stop_run uses, so a future edit to it in
+    # the source is caught here instead of drifting from a hardcoded copy.
+    from backend.api.generator_routes import TERMINAL_RUN_STATUSES
+    assert "error" in TERMINAL_RUN_STATUSES
+    assert "failed" not in TERMINAL_RUN_STATUSES
 
 
 def test_guard_reject_message_reaches_error_message_column():

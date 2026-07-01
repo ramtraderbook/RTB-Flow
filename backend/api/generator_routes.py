@@ -41,6 +41,12 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/generator", tags=["generator"])
 
+# Run states that stop_run treats as already-terminal (no-op stop). A run marked
+# with any OTHER status (e.g. the legacy 'failed' — see FIX #5) would be seen as
+# still-active and could not be stopped/recognized, hence this is the single
+# source of truth for terminal recognition (imported by tests to prevent drift).
+TERMINAL_RUN_STATUSES = ("completed", "stopped", "error")
+
 # ── Singleton references (inyectados desde main.py) ───────────────────────────
 
 _engine: Any | None = None      # GeneratorEngine
@@ -966,7 +972,7 @@ async def stop_run(body: StopBody) -> dict:
             )
     else:
         db_status = run_row.get("status", "")
-        if db_status in ("completed", "stopped", "error"):
+        if db_status in TERMINAL_RUN_STATUSES:
             return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
 
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
@@ -1787,7 +1793,7 @@ async def stop_llm_run(run_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
 
     db_status = run_row.get("status", "")
-    if db_status in ("completed", "stopped", "error"):
+    if db_status in TERMINAL_RUN_STATUSES:
         return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
 
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
