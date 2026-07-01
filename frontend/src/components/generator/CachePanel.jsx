@@ -436,14 +436,14 @@ function CachePanel() {
         </div>
       </div>
 
-      {/* Nautilus Cache Build (PR2) — for Generator use_nautilus / mass batch SCREENING.
+      {/* Nautilus Cache Build (PR2) — for Generator screening (Nautilus) / mass batch SCREENING.
           Reuses the same form fields (workers/chunk/warmup) for simplicity.
           Posts to /api/cache/build-nautilus (triggers venv-nautilus + build_cache_nautilus.py).
           Coverage via /api/cache/nautilus-status (leverages check_nautilus_cache_coverage).
           Jobs appear in shared /jobs + log tail. Result class is always SCREENING; validate finalists with fresh replay.
       */}
       <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed #334155' }}>
-        <div style={{ ...styles.title, color: '#60a5fa', marginBottom: 6 }}>Nautilus Cache Build (SCREENING only — Generator /run use_nautilus=true)</div>
+        <div style={{ ...styles.title, color: '#60a5fa', marginBottom: 6 }}>Nautilus Cache Build (SCREENING only — Generator screening (Nautilus))</div>
         <div style={styles.formRow}>
           <button
             style={{ ...styles.btn, background: '#3b82f6' }}
