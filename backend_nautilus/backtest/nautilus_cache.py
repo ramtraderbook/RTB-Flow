@@ -20,6 +20,7 @@ from backend_nautilus.backtest.cache import (
     RegistrySnapshot,
     _compute_hash_for_backend_nautilus,
     _engine_order_hash,
+    actor_plan_with_imbalance_warmup,
     resolve_nautilus_cache_context,
 )
 from backend_nautilus.backtest.cache_build_core import (
@@ -258,6 +259,8 @@ def build_nautilus_cache(
     chunk_days: int = 30,
     warmup_days: int = 14,
     execution_mode: str = "compat_fixed_slippage",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
     force: bool = False,
     verbose: bool = False,
 ) -> CacheBuildReport:
@@ -324,19 +327,26 @@ def build_nautilus_cache(
         slippage_pct=0.01,
         taker_fee=0.00055,
         data_dir=str(data_path),
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
 
     storage = CacheStorage(cache_path)
     plan = full_actor_plan()
     assert_full_canonical_plan(plan)  # guard (A2): raises CacheBuildPlanError if plan is not full-canonical
-    context = resolve_nautilus_cache_context(
-        symbol=symbol,
-        execution_mode=execution_mode,
-        actor_plan={
+    actor_plan_metadata = actor_plan_with_imbalance_warmup(
+        {
             "runtime_plan": "full_canonical",
             "plan_source": "actor_planner.full_actor_plan",
             "plan": plan.to_metadata(),
         },
+        enabled=imbalance_warmup_enabled,
+        lookback_days=imbalance_warmup_lookback_days,
+    )
+    context = resolve_nautilus_cache_context(
+        symbol=symbol,
+        execution_mode=execution_mode,
+        actor_plan=actor_plan_metadata,
     )
     total_cached, total_ticks = 0, 0
     t0 = _time.monotonic()

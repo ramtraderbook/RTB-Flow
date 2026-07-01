@@ -47,6 +47,35 @@ def default_actor_plan_metadata() -> dict[str, Any]:
         return dict(DEFAULT_ACTOR_PLAN_METADATA)
 
 
+def imbalance_warmup_actor_plan_metadata(*, enabled: bool, lookback_days: int) -> dict[str, Any]:
+    """Return cache-key metadata for optional Imbalance aggTrades warmup."""
+    if enabled and lookback_days <= 0:
+        raise ValueError("lookback_days must be > 0 when imbalance warmup is enabled")
+    return {
+        "enabled": bool(enabled),
+        "lookback_days": int(lookback_days) if enabled else 0,
+        "source": "aggTrades",
+        "boundary": "timestamp<replay_start_ms",
+    }
+
+
+def actor_plan_with_imbalance_warmup(
+    actor_plan: dict[str, Any],
+    *,
+    enabled: bool,
+    lookback_days: int,
+) -> dict[str, Any]:
+    """Attach Imbalance warmup settings to actor-plan metadata when enabled."""
+    if not enabled:
+        return dict(actor_plan)
+    metadata = dict(actor_plan)
+    metadata["imbalance_warmup"] = imbalance_warmup_actor_plan_metadata(
+        enabled=True,
+        lookback_days=lookback_days,
+    )
+    return metadata
+
+
 class CacheContractError(RuntimeError):
     """Base class for Nautilus-native cache contract failures."""
 
@@ -154,8 +183,9 @@ def _compute_hash_for_backend_nautilus() -> str:
     data/oi_lookup.py seed warmup state (OHLCV/OI aggregation) for VWAP,
     vwap_multiperiod, volume_profile, price_levels, bar_stats, and the OI
     tracker/signals. cache_build_core.py owns chunk_with_warmup() (the
-    warmup-window math) and the canonical-plan guard — all of these directly
-    shape cached or warmup-seeded published values.
+    warmup-window math) and the canonical-plan guard. data_loader.py and
+    config.py own optional Imbalance aggTrades warmup selection/config — all
+    of these directly shape cached or warmup-seeded published values.
 
     Deliberately excludes the entire backtest/ dir to avoid volatile churn from
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
@@ -191,6 +221,8 @@ def _compute_hash_for_backend_nautilus() -> str:
         project_root / "backend_nautilus" / "data" / "klines_1d.py",
         project_root / "backend_nautilus" / "data" / "oi_lookup.py",
         project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
+        project_root / "backend_nautilus" / "backtest" / "data_loader.py",
+        project_root / "backend_nautilus" / "backtest" / "config.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())

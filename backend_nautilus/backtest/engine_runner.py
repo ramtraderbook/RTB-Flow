@@ -57,6 +57,33 @@ from nautilus_trader.common.actor import Actor
 logger = logging.getLogger(__name__)
 
 
+def _resolve_imbalance_warmup_trades(
+    *,
+    data_dir: Path,
+    replay_start_ms: int,
+    symbol: str,
+    enabled: bool,
+    lookback_days: int,
+    explicit_trades: Any = None,
+) -> Any:
+    """Resolve optional Imbalance aggTrades warmup rows for actor construction."""
+    if explicit_trades is not None:
+        return explicit_trades
+    if not enabled:
+        return None
+    if lookback_days <= 0:
+        raise ValueError("imbalance_warmup_lookback_days must be > 0 when warmup is enabled")
+
+    from backend_nautilus.backtest.data_loader import DataLoader
+
+    df = DataLoader(data_dir=str(data_dir)).load_agg_trades_before(
+        replay_start_ms=replay_start_ms,
+        lookback_days=lookback_days,
+        symbol=symbol,
+    )
+    return df.to_dict("records")
+
+
 def _experimental_minimal_plan_enabled() -> bool:
     """Return True only when experimental strategy-specific actor plans are allowed."""
     return os.environ.get("RTB_NAUTILUS_EXPERIMENTAL_MINIMAL_PLAN", "").lower() in {
@@ -402,6 +429,9 @@ def build_registry_and_actors(
     trader_id: str = "RUNNER-001",
     verbose: bool = False,
     imbalance_warmup_trades: Any = None,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
+    symbol: str = "btcusdt",
 ) -> tuple:
     """Instantiate, register, and seed all 23 Actors.
 
@@ -606,10 +636,18 @@ def build_registry_and_actors(
     # ── 13. ImbalanceActor ────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding ImbalanceActor...", flush=True)
+    resolved_imbalance_warmup_trades = _resolve_imbalance_warmup_trades(
+        data_dir=Path(data_dir),
+        replay_start_ms=replay_start_ms,
+        symbol=symbol,
+        enabled=imbalance_warmup_enabled,
+        lookback_days=imbalance_warmup_lookback_days,
+        explicit_trades=imbalance_warmup_trades,
+    )
     imbalance_actor = reg(ImbalanceActor(
         registry=registry,
         data_dir=data_dir,
-        imbalance_warmup_trades=imbalance_warmup_trades,
+        imbalance_warmup_trades=resolved_imbalance_warmup_trades,
         replay_start_ms=replay_start_ms,
     ))
     try:
@@ -916,6 +954,14 @@ def build_raw_actors_and_strategy(
         strategies_dir,
         strategy_name=getattr(backtest_config, "strategy_name", None),
     )
+    resolved_imbalance_warmup_trades = _resolve_imbalance_warmup_trades(
+        data_dir=Path(data_dir),
+        replay_start_ms=replay_start_ms,
+        symbol=getattr(backtest_config, "symbol", "btcusdt"),
+        enabled=bool(getattr(backtest_config, "imbalance_warmup_enabled", False)),
+        lookback_days=int(getattr(backtest_config, "imbalance_warmup_lookback_days", 0)),
+        explicit_trades=getattr(backtest_config, "imbalance_warmup_trades", None),
+    )
 
     # Determine which actor names are needed
     if actor_plan is not None:
@@ -947,12 +993,12 @@ def build_raw_actors_and_strategy(
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
-            ("ImbalanceActor", ImbalanceActor(
-                registry=registry,
-                data_dir=data_dir,
-                imbalance_warmup_trades=getattr(backtest_config, "imbalance_warmup_trades", None),
-                replay_start_ms=replay_start_ms,
-            )),
+        ("ImbalanceActor", ImbalanceActor(
+            registry=registry,
+            data_dir=data_dir,
+            imbalance_warmup_trades=resolved_imbalance_warmup_trades,
+            replay_start_ms=replay_start_ms,
+        )),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
         ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),

@@ -66,6 +66,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
     p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
     p.add_argument(
+        "--imbalance-warmup-days",
+        type=int,
+        default=0,
+        help=(
+            "Opt-in Imbalance aggTrades pre-start warmup lookback in UTC days. "
+            "Default 0 keeps cold behavior."
+        ),
+    )
+    p.add_argument(
         "--workers",
         type=int,
         default=min(8, os.cpu_count() or 4),
@@ -183,6 +192,7 @@ def _build_chunk(
         CacheKey,
         DayCache,
         RegistrySnapshot,
+        actor_plan_with_imbalance_warmup,
         resolve_nautilus_cache_context,
     )
     from backend_nautilus.backtest.actor_planner import full_actor_plan
@@ -213,14 +223,19 @@ def _build_chunk(
     assert_full_canonical_plan(plan)  # guard (A2): raises CacheBuildPlanError si el plan no es full-canonical
     # cache_verify.py también llama full_actor_plan() pero es read-only (no escribe cache)
     # — el guard se omite deliberadamente allí (ver design §4 / spec escenario read-only).
-    cache_context = resolve_nautilus_cache_context(
-        symbol=args.symbol,
-        execution_mode="compat_fixed_slippage",
-        actor_plan={
+    actor_plan_metadata = actor_plan_with_imbalance_warmup(
+        {
             "runtime_plan": "full_canonical",
             "plan_source": "actor_planner.full_actor_plan",
             "plan": plan.to_metadata(),
         },
+        enabled=args.imbalance_warmup_days > 0,
+        lookback_days=args.imbalance_warmup_days,
+    )
+    cache_context = resolve_nautilus_cache_context(
+        symbol=args.symbol,
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_metadata,
     )
     storage = CacheStorage(Path(args.cache_dir))
 
@@ -279,6 +294,8 @@ def _build_chunk(
         slippage_pct=0.01,
         taker_fee=0.00055,
         data_dir=str(DATA_DIR),
+        imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
+        imbalance_warmup_lookback_days=args.imbalance_warmup_days,
     )
 
     actors, strat = build_raw_actors_and_strategy(
@@ -564,14 +581,32 @@ def _write_build_report(
 
 
 def main() -> None:
-    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.cache import (
+        actor_plan_with_imbalance_warmup,
+        resolve_nautilus_cache_context,
+    )
 
     args = parse_args()
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 
     days = _parse_dates(args.date_from, args.date_to)
-    cache_context = resolve_nautilus_cache_context(symbol=args.symbol, execution_mode="compat_fixed_slippage")
+    plan = full_actor_plan()
+    actor_plan_metadata = actor_plan_with_imbalance_warmup(
+        {
+            "runtime_plan": "full_canonical",
+            "plan_source": "actor_planner.full_actor_plan",
+            "plan": plan.to_metadata(),
+        },
+        enabled=args.imbalance_warmup_days > 0,
+        lookback_days=args.imbalance_warmup_days,
+    )
+    cache_context = resolve_nautilus_cache_context(
+        symbol=args.symbol,
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_metadata,
+    )
 
     print(f"\nIndicator Cache Builder — Nautilus")
     print(f"  Range:   {args.date_from} → {args.date_to} ({len(days)} days)")
@@ -580,6 +615,8 @@ def main() -> None:
     print(f"  Mode:    {cache_context.execution_mode}")
     print(f"  Code:    {cache_context.code_hash}")
     print(f"  Plan:    {cache_context.actor_plan_hash} (full canonical)")
+    if args.imbalance_warmup_days > 0:
+        print(f"  Imbalance warmup: aggTrades {args.imbalance_warmup_days}d, boundary timestamp<replay_start_ms")
     if args.strategy:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 

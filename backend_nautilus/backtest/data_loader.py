@@ -46,6 +46,54 @@ class DataLoader:
         """Carga aggTrades de múltiples Parquets concatenados y ordenados por timestamp."""
         return self._load_range(date_from, date_to, symbol, "aggTrades", "timestamp")
 
+    def load_agg_trades_before(
+        self,
+        *,
+        replay_start_ms: int,
+        lookback_days: int,
+        symbol: str = "btcusdt",
+    ) -> pd.DataFrame:
+        """Load a bounded pre-start aggTrades window for deterministic warmup.
+
+        Candidate files are selected by UTC day from
+        ``replay_start_ms - lookback_days`` through the replay-start UTC day
+        inclusive. Rows are filtered after loading with the strict fidelity
+        boundary ``warmup_start_ms <= timestamp < replay_start_ms`` so same-day
+        pre-start trades are included and replay-window/future trades are never
+        seeded.
+        """
+        if lookback_days <= 0:
+            return pd.DataFrame(columns=list(self._AVAILABILITY_SCHEMA_COLUMNS["aggTrades"]))
+
+        day_ms = 86_400_000
+        warmup_start_ms = int(replay_start_ms) - int(lookback_days) * day_ms
+        start_day = self._utc_date_from_ms(warmup_start_ms)
+        replay_day = self._utc_date_from_ms(int(replay_start_ms))
+        dir_path = self._get_dir(symbol, "aggTrades")
+
+        frames: list[pd.DataFrame] = []
+        for date_str in self._date_range(start_day, replay_day):
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if not os.path.exists(path):
+                logger.debug("Archivo aggTrades warmup no encontrado: %s", path)
+                continue
+            try:
+                frames.append(pd.read_parquet(path))
+            except Exception as exc:
+                logger.error("Error leyendo aggTrades warmup %s: %s", path, exc)
+
+        if not frames:
+            return pd.DataFrame(columns=list(self._AVAILABILITY_SCHEMA_COLUMNS["aggTrades"]))
+
+        combined = pd.concat(frames, ignore_index=True)
+        if "timestamp" not in combined.columns:
+            return pd.DataFrame(columns=list(self._AVAILABILITY_SCHEMA_COLUMNS["aggTrades"]))
+
+        timestamps = combined["timestamp"].astype("int64")
+        combined = combined[(timestamps >= warmup_start_ms) & (timestamps < int(replay_start_ms))]
+        combined = combined.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        return combined
+
     def load_klines_1m(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
     ) -> pd.DataFrame:
@@ -382,6 +430,13 @@ class DataLoader:
             result.append(current.strftime("%Y-%m-%d"))
             current += datetime.timedelta(days=1)
         return result
+
+    @staticmethod
+    def _utc_date_from_ms(timestamp_ms: int) -> str:
+        """Return the UTC date string for a millisecond timestamp."""
+        epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+        dt = epoch + datetime.timedelta(milliseconds=timestamp_ms)
+        return dt.date().isoformat()
 
     def _get_dir(self, symbol: str, data_type: str) -> str:
         """Retorna path completo: data_dir/symbol/data_type/"""

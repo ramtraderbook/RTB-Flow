@@ -18,8 +18,11 @@ from backend_nautilus.backtest.cache import (
     CacheStorage,
     DayCache,
     RegistrySnapshot,
+    actor_plan_hash,
+    actor_plan_with_imbalance_warmup,
     default_actor_plan_hash,
     default_actor_plan_metadata,
+    imbalance_warmup_actor_plan_metadata,
     resolve_nautilus_cache_context,
 )
 from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
@@ -90,6 +93,44 @@ def test_default_actor_plan_hash_matches_full_canonical_metadata():
     assert context.actor_plan == default_actor_plan_metadata()
     assert context.actor_plan["plan_source"] == "actor_planner.full_actor_plan"
     assert isinstance(context.actor_plan["plan"], dict)
+
+
+def test_imbalance_warmup_metadata_changes_cache_actor_plan_hash():
+    base = default_actor_plan_metadata()
+    cold_context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(base, enabled=False, lookback_days=0),
+    )
+    warm_1d_context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(base, enabled=True, lookback_days=1),
+    )
+    warm_2d_context = resolve_nautilus_cache_context(
+        symbol="btcusdt",
+        execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan_with_imbalance_warmup(base, enabled=True, lookback_days=2),
+    )
+
+    assert cold_context.actor_plan_hash == actor_plan_hash(base)
+    assert warm_1d_context.actor_plan["imbalance_warmup"] == {
+        "enabled": True,
+        "lookback_days": 1,
+        "source": "aggTrades",
+        "boundary": "timestamp<replay_start_ms",
+    }
+    assert cold_context.actor_plan_hash != warm_1d_context.actor_plan_hash
+    assert warm_1d_context.actor_plan_hash != warm_2d_context.actor_plan_hash
+    assert CacheKey.from_context(cold_context, date="2026-03-10").file_name() != CacheKey.from_context(
+        warm_1d_context,
+        date="2026-03-10",
+    ).file_name()
+
+
+def test_imbalance_warmup_cache_metadata_requires_positive_lookback_when_enabled():
+    with pytest.raises(ValueError, match="lookback"):
+        imbalance_warmup_actor_plan_metadata(enabled=True, lookback_days=0)
 
 
 def test_canonical_day_cache_roundtrip_persists_schema_source_and_metadata(tmp_path):

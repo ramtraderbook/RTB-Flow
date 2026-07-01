@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import pandas as pd
+import pytest
+
+from backend_nautilus.backtest.engine_runner import _resolve_imbalance_warmup_trades
 from backend_nautilus.indicators.orderflow.imbalance import ImbalanceCalculator
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
 from backend_nautilus.indicators.orderflow.imbalance_warmup import warm_imbalance_from_aggtrades
@@ -137,3 +141,63 @@ def test_actor_constructor_can_apply_optional_warmup() -> None:
 
     assert actor._imbalance_warmup_result is not None
     assert actor._imbalance_warmup_result.processed_trades == 2
+
+
+def test_engine_warmup_resolution_preserves_explicit_injected_trades(tmp_path) -> None:
+    explicit = [_trade(1)]
+
+    resolved = _resolve_imbalance_warmup_trades(
+        data_dir=tmp_path,
+        replay_start_ms=600_000,
+        symbol="btcusdt",
+        enabled=True,
+        lookback_days=1,
+        explicit_trades=explicit,
+    )
+
+    assert resolved is explicit
+
+
+def test_engine_warmup_resolution_loads_bounded_parquet_rows(tmp_path) -> None:
+    agg_dir = tmp_path / "btcusdt" / "aggTrades"
+    agg_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "timestamp": [599_999, 600_000],
+            "price": [84_000.0, 84_001.0],
+            "quantity": [0.1, 0.2],
+            "is_buyer_maker": [False, True],
+        }
+    ).to_parquet(agg_dir / "1970-01-01.parquet", index=False)
+
+    resolved = _resolve_imbalance_warmup_trades(
+        data_dir=tmp_path,
+        replay_start_ms=600_000,
+        symbol="btcusdt",
+        enabled=True,
+        lookback_days=1,
+    )
+
+    assert [row["timestamp"] for row in resolved] == [599_999]
+    assert resolved[0]["price"] == 84_000.0
+
+
+def test_engine_warmup_resolution_disabled_keeps_cold_default(tmp_path) -> None:
+    assert _resolve_imbalance_warmup_trades(
+        data_dir=tmp_path,
+        replay_start_ms=600_000,
+        symbol="btcusdt",
+        enabled=False,
+        lookback_days=0,
+    ) is None
+
+
+def test_engine_warmup_resolution_requires_bounded_lookback_when_enabled(tmp_path) -> None:
+    with pytest.raises(ValueError, match="lookback"):
+        _resolve_imbalance_warmup_trades(
+            data_dir=tmp_path,
+            replay_start_ms=600_000,
+            symbol="btcusdt",
+            enabled=True,
+            lookback_days=0,
+        )

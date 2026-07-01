@@ -88,7 +88,74 @@ pytest backend_nautilus/tests/test_imbalance_warmup.py \
 - `build_registry_and_actors(..., imbalance_warmup_trades=None)` can pass preloaded warmup trades.
 - `build_raw_actors_and_strategy()` can pass `backtest_config.imbalance_warmup_trades` if present.
 
-### Remaining Slice 2 work
+## Slice 2 — Loader / Cache Identity Completion
 
-- Real parquet loader/window selection is not wired yet.
-- Cache identity handling for warmup settings remains pending before cache builds can use this by default.
+Status: complete.
+
+### Files changed
+
+- `backend_nautilus/backtest/config.py`
+- `backend_nautilus/backtest/data_loader.py`
+- `backend_nautilus/backtest/engine_runner.py`
+- `backend_nautilus/backtest/cache.py`
+- `backend_nautilus/backtest/nautilus_cache.py`
+- `scripts/build_cache_nautilus.py`
+- `backend_nautilus/tests/test_data_loader.py`
+- `backend_nautilus/tests/test_imbalance_warmup.py`
+- `backend_nautilus/tests/test_cache_contract.py`
+- `openspec/changes/imbalance-aggtrade-warmup/tasks.md`
+
+### Implemented contracts
+
+- Added typed `BacktestConfig` fields:
+  - `imbalance_warmup_enabled: bool = False`
+  - `imbalance_warmup_lookback_days: int = 0`
+  - `imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None`
+- Added `DataLoader.load_agg_trades_before()` with bounded UTC-day candidate loading.
+- Loader includes same-day pre-start rows and filters after loading with `warmup_start_ms <= timestamp < replay_start_ms`.
+- Engine runner preserves explicit injected warmup trades, keeps default cold behavior, and loads parquet rows only when warmup is enabled.
+- Cache actor-plan metadata includes Imbalance warmup settings when enabled, changing `actor_plan_hash` and cache filenames across enabled/lookback settings.
+- Cache code hash now includes `data_loader.py` and `config.py` because those files shape warmed cache outputs.
+- `scripts/build_cache_nautilus.py` exposes opt-in `--imbalance-warmup-days`; default `0` preserves cold cache behavior.
+
+### TDD / regression evidence
+
+Initial focused test run exposed two issues and was fixed:
+
+```text
+pytest backend_nautilus/tests/test_data_loader.py backend_nautilus/tests/test_imbalance_warmup.py backend_nautilus/tests/test_cache_contract.py -q
+2 failed, 36 passed
+```
+
+GREEN focused suite:
+
+```text
+pytest backend_nautilus/tests/test_data_loader.py backend_nautilus/tests/test_imbalance_warmup.py backend_nautilus/tests/test_cache_contract.py -q
+38 passed in 2.00s
+```
+
+Regression/fidelity:
+
+```text
+pytest backend_nautilus/tests/test_cache_key_from_context.py \
+  backend_nautilus/tests/test_cache_build_core_chunk_math.py \
+  backend_nautilus/tests/test_imbalance_parity.py \
+  backend_nautilus/tests/test_warmup_boundary_fidelity.py \
+  backend_nautilus/tests/test_no_wall_clock_backtest_paths.py -q
+32 passed in 159.55s (0:02:39)
+```
+
+CLI cache identity dry-run:
+
+```text
+python scripts/build_cache_nautilus.py --from 2026-03-01 --to 2026-03-01 --imbalance-warmup-days 2 --dry-run
+Plan: f7bf7ab944c116b0 (full canonical)
+Imbalance warmup: aggTrades 2d, boundary timestamp<replay_start_ms
+```
+
+Static checks:
+
+```text
+git diff --check
+python -m py_compile backend_nautilus/backtest/config.py backend_nautilus/backtest/data_loader.py backend_nautilus/backtest/engine_runner.py backend_nautilus/backtest/cache.py backend_nautilus/backtest/nautilus_cache.py scripts/build_cache_nautilus.py
+```

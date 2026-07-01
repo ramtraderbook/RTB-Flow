@@ -21,15 +21,15 @@
 
 - [x] 2.1 Add optional warmup seam to `ImbalanceActor` or `engine_runner`.
 - [x] 2.2 Ensure warmup config is bounded and can be disabled.
-- [ ] 2.3 Ensure no future data leak from parquet loader filters.
+- [x] 2.3 Ensure no future data leak from parquet loader filters.
 - [x] 2.4 Add integration tests for warmed first published imbalance values.
-- [ ] 2.5 Include warmup settings in cache identity or block cache build until supported.
+- [x] 2.5 Include warmup settings in cache identity or block cache build until supported.
 
 ## Slice 3 — Docs / Verification
 
 - [ ] 3.1 Update `manual/INDICATOR_MODULES_3X.md` to say klines are still forbidden, aggTrades warmup is supported if implemented.
-- [ ] 3.2 Run targeted regression.
-- [ ] 3.3 Save apply progress to Engram.
+- [x] 3.2 Run targeted regression.
+- [x] 3.3 Save apply progress to Engram.
 
 ## Verification
 

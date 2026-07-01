@@ -1,7 +1,7 @@
 """Configuración de un backtest RTB-Flow v1.0."""
 
 from dataclasses import dataclass, field
-from typing import Literal, Optional, List
+from typing import Any, Literal, Optional, List
 
 ExecutionMode = Literal[
     "compat_fixed_slippage",
@@ -73,3 +73,11 @@ class BacktestConfig:
     max_trades: int = 0              # 0 = sin límite
     symbol: str = "btcusdt"
     data_dir: str = "data"
+
+    # Imbalance aggTrades warmup (opt-in). Default disabled preserves the cold
+    # historical behavior. When enabled, the runner loads a bounded pre-start
+    # aggTrades window and replays it through ImbalanceCalculator; klines are not
+    # used because they lack price-level/aggressor-side distribution.
+    imbalance_warmup_enabled: bool = False
+    imbalance_warmup_lookback_days: int = 0
+    imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None
