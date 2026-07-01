@@ -3732,6 +3732,77 @@ Regla de oro:
 
 ---
 
+### 3.11 AggTradeOrderFlowExtras — VPIN, POI y Unfinished Auctions (Nautilus)
+
+> **Estado:** módulo nuevo en el motor canónico Nautilus. Consume solo `aggTrades`; no depende de Depth/DOM ni de liquidaciones `forceOrder`.
+
+Este actor agrega indicadores de Order Flow que eran huecos del benchmark OSS pero son viables con datos trade-by-trade:
+
+- **VPIN (`vpin_*`)**: toxicidad de flujo informado mediante buckets de volumen fijo.
+- **VPIN toxicity gate**: clasificación `LOW / NORMAL / HIGH / EXTREME` para bloquear condiciones mean-reversion cuando el flujo está tóxico.
+- **POI (`poi_*`)**: Point of Imbalance trade-footprint por bins de `$10`.
+- **Unfinished Auctions (`unfinished_auction_*`)**: extremos high/low de barra con volumen agresivo de ambos lados.
+
+#### VPIN
+
+El cálculo es volume-synchronized, no time-synchronized:
+
+```text
+V = 50 BTC por bucket
+N = 50 buckets
+VPIN = mean(abs(buy_vol_i - sell_vol_i) / V) sobre los últimos N buckets
+```
+
+Un trade que cruza el límite del bucket se divide de forma determinística entre el bucket que cierra y el que abre, conservando el mismo lado agresor. Durante warmup:
+
+- `vpin_value` = `None` hasta completar 50 buckets.
+- `vpin_percentile`, `vpin_toxicity_active`, `vpin_toxicity_level` = `None` hasta completar 100 buckets.
+
+La toxicidad se clasifica por percentil:
+
+| Nivel | Percentil |
+|-------|-----------|
+| `LOW` | `< 50` |
+| `NORMAL` | `50–89` |
+| `HIGH` | `90–98` |
+| `EXTREME` | `>= 99` |
+
+`vpin_toxicity_active` es `True` para `HIGH` o `EXTREME`.
+
+#### POI — Point of Imbalance
+
+POI usa la misma granularidad footprint de `$10` por nivel de precio, pero mantiene estado propio para no depender de `FootprintActor` ni de su orden de publicación.
+
+Para cada barra cerrada por timeframe:
+
+```text
+dominant_vol = max(buy_vol, sell_vol) por nivel
+threshold = 2.0 * median(dominant_volumes)
+POI buy = buy_vol dominante y buy_vol > threshold
+POI sell = sell_vol dominante y sell_vol > threshold
+```
+
+Publica hasta 20 zonas por lado, ordenadas de forma determinística por volumen dominante y precio.
+
+#### Unfinished Auctions
+
+La definición es **trade-footprint**, no DOM:
+
+- `unfinished_auction_high_{tf}` es `True` si el bin del high de la barra tiene `buy_vol > 0` y `sell_vol > 0`.
+- `unfinished_auction_low_{tf}` es `True` si el bin del low de la barra tiene `buy_vol > 0` y `sell_vol > 0`.
+
+Esto indica actividad ejecutada de ambos lados en el extremo; no afirma nada sobre liquidez pasiva/resting book.
+
+#### Contrato de fidelidad
+
+- No usa `time.time()`, `time.monotonic()` ni `datetime.now()`.
+- VPIN publica por cierre de bucket de volumen.
+- POI/Unfinished Auctions publican por cierre de barra.
+- Warmup publica `None`, nunca ceros o `False` fabricados.
+- En YAML, `None` queda como condición no cumplida.
+
+---
+
 ## 4. Módulo 3.2 — Profundidad (DepthModule)
 
 El **DepthModule** analiza el orderbook pasivo, respondiendo: **¿Dónde está el dinero grande pasivo?** Es el módulo más directamente relacionado con la detección de paredes de liquidez, spoofing, y acumulación institucional.

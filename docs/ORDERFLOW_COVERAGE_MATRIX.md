@@ -5,7 +5,7 @@ coverage in the canonical Nautilus engine. This matrix documents every indicator
 family, its Nautilus port status, value type, semantic definition, absent-data
 behavior, and canonical status.
 
-**Last updated**: 2026-06-30 (canonical-orderflow-coverage / PR4)
+**Last updated**: 2026-06-30 (orderflow-aggtrade-indicators)
 
 ---
 
@@ -40,6 +40,9 @@ behavior, and canonical status.
 | `level_rejection_*` | LevelRejectionActor | ✅ ported | float / dict | None (warmup) | CANONICAL | Level rejection signals |
 | `oi_squeeze_*`, `oi_alignment_*`, `oi_longs_*`, `oi_shorts_*` | OISignalsActor | ✅ ported | float / str | None (warmup) | CANONICAL | OI-derived signals from OISignalsActor |
 | `liq_*` | LiquidationActor | ✅ ported (PR1) | float / str / dict | None (no forceOrder data) | CANONICAL | Liquidation cascade indicators. 145-key parity. Ported in canonical-orderflow-coverage PR1. |
+| `vpin_*` | AggTradeOrderFlowExtrasActor | ✅ ported | float / bool / str | None (warmup) | CANONICAL | VPIN volume-bucket toxicity metrics from aggTrades only. `V=50 BTC`, `N=50`, toxicity active at percentile >= 90. |
+| `poi_*` | AggTradeOrderFlowExtrasActor | ✅ ported | int / list / float | None (warmup) | CANONICAL | Trade-footprint POI zones from `$10` price-level bins. No Depth/DOM dependency. |
+| `unfinished_auction_*` | AggTradeOrderFlowExtrasActor | ✅ ported | bool / float | None (warmup/empty) | CANONICAL | Trade-footprint two-sided high/low bin heuristic; not DOM resting-liquidity semantics. |
 
 ## Módulo 3.2 — Depth (NOT PORTED)
 
@@ -101,10 +104,10 @@ definitions (naming, classification, signal interpretation). Until then:
 | Module | Total Families | Ported | Not Ported | Coverage |
 |---|---|---|---|---|
 | 3.0 General | 11 | 11 | 0 | 100% |
-| 3.1 OrderFlow | 11 | 11 | 0 | 100% |
+| 3.1 OrderFlow | 14 | 14 | 0 | 100% |
 | 3.2 Depth | 14 | 0 | 14 | 0% |
 | 3.3 Technical | 1 | 1 | 0 | 100% |
-| **Total** | **37** | **23** | **14** | **62.2%** |
+| **Total** | **40** | **26** | **14** | **65.0%** |
 
 > **Note**: The 14 unported Módulo 3.2 (Depth) families require BookTracker Nautilus.
 > Depth indicators are available in the legacy engine (`backend/`) but not in the

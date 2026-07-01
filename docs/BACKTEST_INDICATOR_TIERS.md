@@ -41,6 +41,9 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - Naked VPOC nearest (count, distance, bars)
 - OI signals (squeeze, divergence)
 - Liquidations (`liq_*`) cuando hay forceOrder histórico grabado; sin data publica `None` y no dispara condiciones.
+- VPIN (`vpin_*`) desde aggTrades: bucket fijo de 50 BTC, ventana 50 buckets, percentil/gate de toxicidad; durante warmup publica `None`.
+- POI (`poi_*`) desde footprint trade-based: zonas por bin de $10 con volumen dominante > 2× mediana; no usa Depth/DOM.
+- Unfinished Auctions (`unfinished_auction_*`) desde footprint trade-based: extremo high/low con volumen agresivo de ambos lados; no es semántica DOM.
 
 **Modo a usar:** `precise` o `full` (ambos hacen trade-aware replay). `fast` también sirve pero con menor fidelidad de order flow.
 
