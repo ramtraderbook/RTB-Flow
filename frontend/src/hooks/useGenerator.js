@@ -378,14 +378,19 @@ export const useGeneratorStore = create((set, get) => ({
       return
     }
     try {
-      await fetch(`${API}/pause`, {
+      const res = await fetch(`${API}/pause`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: runId }),
       })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.detail || `HTTP ${res.status}`)
+      }
       get().showToast('Pause solicitado — se pausará al terminar la estrategia actual', 'info')
     } catch (err) {
       console.error('[Generator] Error al pausar run:', err)
+      get().showToast(err.message || 'Error al solicitar pause', 'error')
     }
   },
 
@@ -404,14 +409,19 @@ export const useGeneratorStore = create((set, get) => ({
       return
     }
     try {
-      await fetch(`${API}/resume`, {
+      const res = await fetch(`${API}/resume`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: runId }),
       })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.detail || `HTTP ${res.status}`)
+      }
       get().showToast('Reanudando generación...', 'success')
     } catch (err) {
       console.error('[Generator] Error al reanudar run:', err)
+      get().showToast(err.message || 'Error al reanudar', 'error')
     }
   },
 
