@@ -124,10 +124,13 @@ def _load_metrics(out_dir: Path) -> dict[str, Any]:
 def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[str, Any]) -> Optional[str]:
     """Validate a reused (--skip-existing) metrics.json actually matches the requested cell.
 
-    metrics.json does not record the strategy name or leverage, so those two fields
-    cannot be fingerprinted here — everything else that IS recorded and could silently
-    make a stale cell look valid (latency tier, execution mode, exit model, requested
-    window length) IS checked. Returns a human-readable mismatch reason, or None if OK.
+    metrics.json does not currently record the strategy name, so that field cannot be
+    fingerprinted here — everything else that IS recorded and could silently make a
+    stale cell look valid (latency tier, execution mode, exit model, requested window
+    length, leverage when present) IS checked. Leverage is checked only if the reused
+    metrics.json actually recorded it (it does not today); its absence is not itself a
+    mismatch, so a missing field is skipped gracefully instead of raising. Returns a
+    human-readable mismatch reason, or None if OK.
     """
     lat = m.get("latency_model_ms") or {}
     got_latency = lat.get("base")
@@ -149,6 +152,13 @@ def _fingerprint_mismatch(args: argparse.Namespace, latency_ms: float, m: dict[s
         expected_days = len(_date_span(args.date_from, args.date_to))
         if int(days_requested) != expected_days:
             return f"days_requested={days_requested!r} != expected {expected_days} (window {args.date_from}..{args.date_to})"
+
+    # leverage is not recorded by every metrics.json today; only check it when present
+    # so old/valid reuses without the field don't spuriously fail.
+    got_leverage = m.get("leverage")
+    if got_leverage is not None and args.leverage is not None:
+        if int(got_leverage) != int(args.leverage):
+            return f"leverage={got_leverage!r} != requested {args.leverage}"
 
     return None
 
@@ -357,6 +367,16 @@ def _render_md(meta: dict[str, Any], cells: list[dict[str, Any]],
     return "\n".join(lines)
 
 
+def _exit_code_for_verdict(verdict: Optional[dict[str, Any]]) -> int:
+    """Map a promotion verdict to the process exit code: PASS=0, FAIL=1, INCONCLUSIVE=3."""
+    passes = verdict.get("passes_latency_gate") if verdict is not None else None
+    if passes is None:
+        return 3
+    if passes is False:
+        return 1
+    return 0
+
+
 def main() -> int:
     # Windows consoles default to cp1252; the SUMMARY.md echo contains non-ASCII
     # (→, ≥). Force UTF-8 stdout so the final print never crashes after the runs.
@@ -438,12 +458,7 @@ def main() -> int:
 
     # Exit code reflects the promotion gate so CI/automation can trust it without
     # parsing SUMMARY.md: PASS=0, FAIL=1, INCONCLUSIVE=3.
-    passes = verdict.get("passes_latency_gate")
-    if passes is None:
-        return 3
-    if passes is False:
-        return 1
-    return 0
+    return _exit_code_for_verdict(verdict)
 
 
 if __name__ == "__main__":

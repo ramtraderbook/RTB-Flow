@@ -160,22 +160,19 @@ class TestMainLatenciesValidation:
 # ---------------------------------------------------------------------------
 
 class TestExitCodeMapping:
+    """Exercises the REAL mapping used by main() — no local re-implementation."""
+
     def test_pass_maps_to_zero(self):
         verdict = {"passes_latency_gate": True}
-        assert (0 if verdict["passes_latency_gate"] else None) == 0
+        assert sweep._exit_code_for_verdict(verdict) == 0
 
-    def test_fail_and_inconclusive_codes(self):
-        # Mirror the mapping implemented at the end of main(): PASS=0, FAIL=1, INCONCLUSIVE=3.
-        def _map(passes):
-            if passes is None:
-                return 3
-            if passes is False:
-                return 1
-            return 0
+    def test_fail_maps_to_one(self):
+        verdict = {"passes_latency_gate": False}
+        assert sweep._exit_code_for_verdict(verdict) == 1
 
-        assert _map(True) == 0
-        assert _map(False) == 1
-        assert _map(None) == 3
+    def test_inconclusive_maps_to_three(self):
+        verdict = {"passes_latency_gate": None}
+        assert sweep._exit_code_for_verdict(verdict) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -183,11 +180,12 @@ class TestExitCodeMapping:
 # ---------------------------------------------------------------------------
 
 class TestFingerprintMismatch:
-    def _args(self, native_bracket_exits=False):
+    def _args(self, native_bracket_exits=False, leverage=None):
         return argparse.Namespace(
             date_from="2026-03-01",
             date_to="2026-03-02",
             native_bracket_exits=native_bracket_exits,
+            leverage=leverage,
         )
 
     def test_matching_metrics_pass(self):
@@ -229,3 +227,36 @@ class TestFingerprintMismatch:
             "days_requested": 99,  # window is only 2 days
         }
         assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_leverage_absent_in_metrics_is_not_a_mismatch(self):
+        # metrics.json does not record leverage today — absence must not crash or fail.
+        args = self._args(leverage=5)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
+
+    def test_leverage_mismatch_detected_when_recorded(self):
+        args = self._args(leverage=10)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "leverage": 5,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is not None
+
+    def test_leverage_match_when_recorded(self):
+        args = self._args(leverage=5)
+        m = {
+            "latency_model_ms": {"base": 80.0},
+            "execution_mode": "nautilus_trade_fill",
+            "exit_model": "bar_close_heuristic",
+            "days_requested": 2,
+            "leverage": 5,
+        }
+        assert sweep._fingerprint_mismatch(args, 80.0, m) is None
