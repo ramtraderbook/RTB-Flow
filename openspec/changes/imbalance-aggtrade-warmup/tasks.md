@@ -19,10 +19,10 @@
 
 ## Slice 2 — Actor / Engine Wiring
 
-- [ ] 2.1 Add optional warmup seam to `ImbalanceActor` or `engine_runner`.
-- [ ] 2.2 Ensure warmup config is bounded and can be disabled.
+- [x] 2.1 Add optional warmup seam to `ImbalanceActor` or `engine_runner`.
+- [x] 2.2 Ensure warmup config is bounded and can be disabled.
 - [ ] 2.3 Ensure no future data leak from parquet loader filters.
-- [ ] 2.4 Add integration tests for warmed first published imbalance values.
+- [x] 2.4 Add integration tests for warmed first published imbalance values.
 - [ ] 2.5 Include warmup settings in cache identity or block cache build until supported.
 
 ## Slice 3 — Docs / Verification

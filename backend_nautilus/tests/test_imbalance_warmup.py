@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from backend_nautilus.indicators.orderflow.imbalance import ImbalanceCalculator
+from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
 from backend_nautilus.indicators.orderflow.imbalance_warmup import warm_imbalance_from_aggtrades
+from backend_nautilus.registry.adapter import RegistryAdapter
 
 
 def _trade(ts_ms: int, price: float = 84_000.0, quantity: float = 1.0, *, buyer_aggressive: bool = True) -> dict:
@@ -103,3 +105,35 @@ def test_no_warmup_trades_returns_cold_status() -> None:
     assert result.closed_periods == {"5m": 0}
     assert result.status == "cold_no_trades"
     assert result.calculator.get_all_indicators("5m")["imbalance_buy_percentile_5m"] is None
+
+
+def test_actor_seed_from_aggtrades_warms_calculator_history() -> None:
+    actor = ImbalanceActor(registry=RegistryAdapter())
+    trades = [
+        _trade(10_000, price=84_000.0),
+        _trade(310_000, price=84_010.0),
+        _trade(610_000, price=84_020.0),
+    ]
+
+    result = actor.seed_from_aggtrades(trades, replay_start_ms=900_000, timeframes=("5m",))
+    actor._calc.add_trade({"price": 84_030.0, "quantity": 1.0, "is_buyer_maker": False})
+    actor._calc.close_period("5m")
+
+    assert result.status == "warmed"
+    assert result.processed_trades == 3
+    snap = actor._calc.get_all_indicators("5m")
+    assert snap["imbalance_buy_percentile_5m"] is not None
+
+
+def test_actor_constructor_can_apply_optional_warmup() -> None:
+    actor = ImbalanceActor(
+        registry=RegistryAdapter(),
+        imbalance_warmup_trades=[
+            _trade(10_000, price=84_000.0),
+            _trade(310_000, price=84_010.0),
+        ],
+        replay_start_ms=600_000,
+    )
+
+    assert actor._imbalance_warmup_result is not None
+    assert actor._imbalance_warmup_result.processed_trades == 2

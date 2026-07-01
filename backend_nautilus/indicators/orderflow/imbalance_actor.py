@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.core.data import Data as NautilusData
@@ -32,6 +32,10 @@ from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
 from backend_nautilus.indicators.orderflow.imbalance import ImbalanceCalculator
+from backend_nautilus.indicators.orderflow.imbalance_warmup import (
+    ImbalanceWarmupResult,
+    warm_imbalance_from_aggtrades,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -105,14 +109,39 @@ class ImbalanceActor(Actor):
         self,
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        imbalance_warmup_trades: Iterable[dict] | None = None,
+        replay_start_ms: int = 0,
     ) -> None:
         super().__init__()
         self._registry = registry
         self._data_dir = Path(data_dir)
 
         self._calc = ImbalanceCalculator()
+        self._imbalance_warmup_result: ImbalanceWarmupResult | None = None
+        if imbalance_warmup_trades is not None:
+            self.seed_from_aggtrades(
+                imbalance_warmup_trades,
+                replay_start_ms=replay_start_ms,
+            )
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
+
+    def seed_from_aggtrades(
+        self,
+        trades: Iterable[dict],
+        *,
+        replay_start_ms: int,
+        timeframes: Sequence[str] = _ALL_TFS,
+    ) -> ImbalanceWarmupResult:
+        """Warm calculator history from prior aggTrades without kline approximation."""
+        result = warm_imbalance_from_aggtrades(
+            trades,
+            replay_start_ms=replay_start_ms,
+            timeframes=timeframes,
+        )
+        self._calc = result.calculator
+        self._imbalance_warmup_result = result
+        return result
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -401,6 +401,7 @@ def build_registry_and_actors(
     instrument_id: Any,
     trader_id: str = "RUNNER-001",
     verbose: bool = False,
+    imbalance_warmup_trades: Any = None,
 ) -> tuple:
     """Instantiate, register, and seed all 23 Actors.
 
@@ -605,7 +606,12 @@ def build_registry_and_actors(
     # ── 13. ImbalanceActor ────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding ImbalanceActor...", flush=True)
-    imbalance_actor = reg(ImbalanceActor(registry=registry, data_dir=data_dir))
+    imbalance_actor = reg(ImbalanceActor(
+        registry=registry,
+        data_dir=data_dir,
+        imbalance_warmup_trades=imbalance_warmup_trades,
+        replay_start_ms=replay_start_ms,
+    ))
     try:
         for tf in _ALL_TFS:
             imbalance_actor._bar_types[tf] = _imb_bar(instrument_id, tf)
@@ -941,7 +947,12 @@ def build_raw_actors_and_strategy(
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
-        ("ImbalanceActor", ImbalanceActor(registry=registry, data_dir=data_dir)),
+            ("ImbalanceActor", ImbalanceActor(
+                registry=registry,
+                data_dir=data_dir,
+                imbalance_warmup_trades=getattr(backtest_config, "imbalance_warmup_trades", None),
+                replay_start_ms=replay_start_ms,
+            )),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
         ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
