@@ -205,6 +205,23 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         storage = GeneratorStorage(db_wrapper)
         # No llamamos initialize() — la DB ya está migrada por el backend principal
 
+        # 6b. D5 guard — legacy engine retired. A `generator_runs` row persisted
+        # BEFORE this change could still carry use_nautilus=false in config_json.
+        # This subprocess has no HTTP context (can't return 400), so the
+        # equivalent loud rejection is: mark the run failed with the same
+        # retirement message and never call engine.run_llm(use_nautilus=False).
+        from backend.generator.engine_policy import (
+            LEGACY_ENGINE_RETIRED_MSG,
+            is_legacy_engine_requested,
+        )
+        if is_legacy_engine_requested(use_nautilus):
+            logger.error(
+                "Run %s persisted with use_nautilus=false — legacy engine retired.",
+                run_id,
+            )
+            await storage.mark_run_failed(run_id, LEGACY_ENGINE_RETIRED_MSG)
+            return
+
         # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
         from backend.backtest.replay import BacktestReplay
         from backend.generator.engine import GeneratorEngine

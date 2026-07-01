@@ -32,6 +32,10 @@ from backend.generator.nautilus_indicator_gate import (
     find_unsupported_nautilus_indicators,
     build_unsupported_error_message,
 )
+from backend.generator.engine_policy import (
+    LEGACY_ENGINE_RETIRED_MSG,
+    is_legacy_engine_requested,
+)
 
 logger = get_logger(__name__)
 
@@ -62,6 +66,16 @@ def _get_storage():
     if _storage is None:
         raise HTTPException(status_code=503, detail="GeneratorStorage no inicializado")
     return _storage
+
+
+def _reject_legacy_engine_or_400(use_nautilus: bool) -> None:
+    """Fail loud (HTTP 400) when the retired legacy engine is requested.
+
+    MUST be called at the top of every dispatch endpoint, BEFORE any DB write
+    or run-state (`_current_run_id`) mutation.
+    """
+    if is_legacy_engine_requested(use_nautilus):
+        raise HTTPException(status_code=400, detail=LEGACY_ENGINE_RETIRED_MSG)
 
 
 # ── Estado del run actual ─────────────────────────────────────────────────────
@@ -630,87 +644,6 @@ async def _run_in_background(config, run_id: str) -> None:
             engine._progress_callbacks.clear()
 
 
-async def _run_llm_in_background(run_config, designer_config, run_id: str) -> None:
-    """Corre el LLM loop en background y persiste el resultado en SQLite."""
-    global _current_run_id, _current_task
-
-    engine = _engine
-    storage = _storage
-
-    try:
-        # NOTE: this in-process path is currently unused (the live route spawns a
-        # subprocess worker). It has no Nautilus venv/cache preflight, so it pins
-        # use_nautilus=False to keep its original Legacy intent and avoid a surprise
-        # Nautilus run (now the default) without preflight if ever revived. Wire the
-        # preflight before enabling Nautilus here.
-        summary = await engine.run_llm(run_config, designer_config, storage, use_nautilus=False)
-
-        # Calcular stop_reason y status final (usados tanto en DB como en WS)
-        stop_reason_val = summary.stop_reason.value if summary.stop_reason else None
-        final_status_val = "stopped" if summary.stop_reason and summary.stop_reason.value in (
-            "stopped", "error"
-        ) else "completed"
-
-        # Persistir resultado final
-        if storage:
-            try:
-                await storage.mark_run_completed(
-                    run_id=run_id,
-                    final_status=final_status_val,
-                    best_fitness=summary.best_fitness,
-                    passed_count=summary.passed_count,
-                    failed_count=summary.failed_count,
-                    stop_reason=stop_reason_val,
-                )
-            except Exception as exc:
-                logger.error("Error finalizando run LLM %s en DB: %s", run_id, exc)
-
-        # Broadcast WS con resumen final
-        if _ws_manager:
-            try:
-                _ws_manager.send_generator_progress({
-                    "run_id": run_id,
-                    "status": final_status_val,
-                    "run_type": "llm",
-                    "iteration": summary.total_iterations,
-                    "total_iterations": run_config.max_iterations,
-                    "passed": summary.total_passed,
-                    "failed": summary.total_failed,
-                    "best_fitness": summary.best_fitness,
-                    "cost_usd": summary.total_cost_usd,
-                    "stop_reason": stop_reason_val,
-                    "elapsed_seconds": round(summary.elapsed_seconds, 2),
-                })
-            except Exception:
-                pass
-
-    except Exception as exc:
-        logger.error("Error en background LLM run %s: %s", run_id, exc)
-
-        if storage:
-            try:
-                await storage.mark_run_failed(run_id, str(exc))
-            except Exception:
-                pass
-
-        if _ws_manager:
-            try:
-                _ws_manager.send_generator_progress({
-                    "run_id": run_id,
-                    "status": "error",
-                    "run_type": "llm",
-                    "error_message": str(exc),
-                })
-            except Exception:
-                pass
-    finally:
-        _current_run_id = None
-        _current_task = None
-        if engine:
-            engine._progress_callbacks.clear()
-            engine._activity_callbacks.clear()
-
-
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @router.post("/run")
@@ -727,14 +660,15 @@ async def start_run(body: RunBody) -> dict:
             detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /stop primero.",
         )
 
+    _reject_legacy_engine_or_400(body.use_nautilus)
+
     engine = _get_engine()
     config = _body_to_generator_config(body)
 
     # Resolve Nautilus venv BEFORE any run state is set — raises HTTP 400 if missing.
     # NEVER falls back to sys.executable; venv isolation from backend_nautilus is mandatory.
-    if body.use_nautilus:
-        venv_python = _get_nautilus_venv_python()
-        _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
+    venv_python = _get_nautilus_venv_python()
+    _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
 
     if config.mode == "manual":
         _validate_manual_yaml_or_raise(config.manual_yaml or "")
@@ -761,146 +695,117 @@ async def start_run(body: RunBody) -> dict:
         raise HTTPException(status_code=500, detail=str(exc))
 
     # ── Nautilus dispatch — early return when use_nautilus=True ──────────────────
-    if body.use_nautilus:
-        import dataclasses as _dc
-        run_id = anticipated_run_id
-        config_dict = {
-            "mode": "auto",
-            "date_from": body.date_from,
-            "date_to": body.date_to,
-            "initial_capital": body.initial_capital,
-            "leverage": body.leverage,
-            "slippage_pct": body.slippage_pct,
-            "taker_fee": body.taker_fee,
-            # Nautilus worker reads fees_pct as PERCENT (0.055 = 0.00055 fraction);
-            # stage taker_fee * 100 so non-default fees reach the worker.
-            "fees_pct": body.taker_fee * 100,
-            "maker_fee": body.maker_fee,
-            "combinator": _dc.asdict(config.combinator),
-            # Operator fitness filters — forwarded to the Nautilus worker so Cribado
-            # screening applies the SAME thresholds as the legacy engine (the worker
-            # reads these top-level keys; without them it silently used defaults).
-            "min_profit_factor": body.min_profit_factor,
-            "max_drawdown_pct": body.max_drawdown_pct,
-            "min_trades": body.min_trades,
-            "min_win_rate": body.min_win_rate,
-            "max_consecutive_losses": body.max_consecutive_losses,
-            "min_avg_trade_pnl": body.min_avg_trade_pnl,
-            "max_stagnation_pct": body.max_stagnation_pct,
-            # SCREENING metadata — inviolable contract for any cache-backed dispatch.
-            "result_class": "SCREENING",
-            "cache_mode": "nautilus_native",
-            "cache_source": "nautilus_native",
-            "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
-            "generated_strategies": [
-                {
-                    "name": str(s.get("name") or f"{run_id}_{i}"),
-                    "yaml": yaml.dump(s, allow_unicode=True, default_flow_style=False),
-                }
-                for i, s in enumerate(strategies)
-            ],
-        }
-        config_json = json.dumps(config_dict, default=str)
+    import dataclasses as _dc
+    run_id = anticipated_run_id
+    config_dict = {
+        "mode": "auto",
+        "date_from": body.date_from,
+        "date_to": body.date_to,
+        "initial_capital": body.initial_capital,
+        "leverage": body.leverage,
+        "slippage_pct": body.slippage_pct,
+        "taker_fee": body.taker_fee,
+        # Nautilus worker reads fees_pct as PERCENT (0.055 = 0.00055 fraction);
+        # stage taker_fee * 100 so non-default fees reach the worker.
+        "fees_pct": body.taker_fee * 100,
+        "maker_fee": body.maker_fee,
+        "combinator": _dc.asdict(config.combinator),
+        # Operator fitness filters — forwarded to the Nautilus worker so Cribado
+        # screening applies the SAME thresholds as the legacy engine (the worker
+        # reads these top-level keys; without them it silently used defaults).
+        "min_profit_factor": body.min_profit_factor,
+        "max_drawdown_pct": body.max_drawdown_pct,
+        "min_trades": body.min_trades,
+        "min_win_rate": body.min_win_rate,
+        "max_consecutive_losses": body.max_consecutive_losses,
+        "min_avg_trade_pnl": body.min_avg_trade_pnl,
+        "max_stagnation_pct": body.max_stagnation_pct,
+        # SCREENING metadata — inviolable contract for any cache-backed dispatch.
+        "result_class": "SCREENING",
+        "cache_mode": "nautilus_native",
+        "cache_source": "nautilus_native",
+        "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
+        "generated_strategies": [
+            {
+                "name": str(s.get("name") or f"{run_id}_{i}"),
+                "yaml": yaml.dump(s, allow_unicode=True, default_flow_style=False),
+            }
+            for i, s in enumerate(strategies)
+        ],
+    }
+    config_json = json.dumps(config_dict, default=str)
 
-        storage = _get_storage()
+    storage = _get_storage()
+    try:
+        await storage.save_manual_run_config(
+            run_id=run_id,
+            config_json=config_json,
+            date_from=body.date_from,
+            date_to=body.date_to,
+            initial_capital=body.initial_capital,
+            leverage=body.leverage,
+            backtest_mode=config.combinator.backtest_mode,
+        )
+    except Exception as exc:
+        logger.error("Error persistiendo auto nautilus run config en DB: %s", exc)
+        _current_run_id = None
+        raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+
+    from backend.storage.database import DB_PATH as _DB_PATH
+    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+    _current_process = n_proc
+
+    async def _watch_auto_nautilus() -> None:
+        global _current_run_id, _current_task, _current_process
         try:
-            await storage.save_manual_run_config(
-                run_id=run_id,
-                config_json=config_json,
-                date_from=body.date_from,
-                date_to=body.date_to,
-                initial_capital=body.initial_capital,
-                leverage=body.leverage,
-                backtest_mode=config.combinator.backtest_mode,
-            )
+            ret = await asyncio.to_thread(n_proc.wait)
+            logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
+            if _ws_manager and _storage is not None:
+                try:
+                    if ret != 0:
+                        try:
+                            await _storage.mark_run_stopped(run_id)
+                        except Exception:
+                            pass
+                    run_detail = await _storage.get_run_detail(run_id)
+                    if run_detail:
+                        _ws_manager.send_generator_progress({
+                            "run_id": run_id,
+                            "status": run_detail.get("status", "stopped"),
+                            "run_type": "auto",
+                            "total_strategies": run_detail.get("total_generated", 0),
+                            "tested": run_detail.get("total_tested", 0),
+                            "passed": run_detail.get("total_passed", 0),
+                            "failed": run_detail.get("total_failed", 0),
+                            "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
+                            "estimated_remaining_seconds": 0,
+                            "current_strategy": "",
+                        })
+                except Exception:
+                    pass
         except Exception as exc:
-            logger.error("Error persistiendo auto nautilus run config en DB: %s", exc)
-            _current_run_id = None
-            raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
+            logger.error("Error in Nautilus auto worker watcher run=%s: %s", run_id, exc)
+        finally:
+            if _current_run_id == run_id:
+                _current_run_id = None
+                _current_task = None
+                _current_process = None
 
-        from backend.storage.database import DB_PATH as _DB_PATH
-        db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
-        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
-        _current_process = n_proc
-
-        async def _watch_auto_nautilus() -> None:
-            global _current_run_id, _current_task, _current_process
-            try:
-                ret = await asyncio.to_thread(n_proc.wait)
-                logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
-                if _ws_manager and _storage is not None:
-                    try:
-                        if ret != 0:
-                            try:
-                                await _storage.mark_run_stopped(run_id)
-                            except Exception:
-                                pass
-                        run_detail = await _storage.get_run_detail(run_id)
-                        if run_detail:
-                            _ws_manager.send_generator_progress({
-                                "run_id": run_id,
-                                "status": run_detail.get("status", "stopped"),
-                                "run_type": "auto",
-                                "total_strategies": run_detail.get("total_generated", 0),
-                                "tested": run_detail.get("total_tested", 0),
-                                "passed": run_detail.get("total_passed", 0),
-                                "failed": run_detail.get("total_failed", 0),
-                                "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
-                                "estimated_remaining_seconds": 0,
-                                "current_strategy": "",
-                            })
-                    except Exception:
-                        pass
-            except Exception as exc:
-                logger.error("Error in Nautilus auto worker watcher run=%s: %s", run_id, exc)
-            finally:
-                if _current_run_id == run_id:
-                    _current_run_id = None
-                    _current_task = None
-                    _current_process = None
-
-        _current_task = asyncio.create_task(
-            _watch_auto_nautilus(),
-            name=f"watch-nautilus-auto-{run_id}",
-        )
-        logger.info(
-            "Nautilus auto worker %s launched PID=%s total_strategies=%s — logs: %s",
-            run_id, n_proc.pid, total, n_log_path,
-        )
-        return {
-            "run_id": run_id,
-            "status": "started",
-            "mode": "nautilus_auto",
-            "subprocess_pid": n_proc.pid,
-            "total_strategies": total,
-        }
-
-    # Registrar callback de progreso WebSocket (fire-and-forget)
-    def _ws_progress_callback(progress_data: dict) -> None:
-        if _ws_manager:
-            try:
-                _ws_manager.send_generator_progress(progress_data)
-            except Exception:
-                pass
-
-    # Limpiar callbacks anteriores y registrar el nuevo
-    engine._progress_callbacks.clear()
-    engine.register_progress_callback(_ws_progress_callback)
-
-    # Iniciar en background (in-process, flujo combinator/auto).
-    # _current_task = tarea asyncio que ejecuta _run_in_background() directamente
-    # en el event loop. No hay subprocess; _current_process permanece None.
-    task = asyncio.create_task(
-        _run_in_background(config, anticipated_run_id),
-        name=f"generator-run-{anticipated_run_id}",
+    _current_task = asyncio.create_task(
+        _watch_auto_nautilus(),
+        name=f"watch-nautilus-auto-{run_id}",
     )
-    _current_task = task
-
+    logger.info(
+        "Nautilus auto worker %s launched PID=%s total_strategies=%s — logs: %s",
+        run_id, n_proc.pid, total, n_log_path,
+    )
     return {
-        "run_id": anticipated_run_id,
+        "run_id": run_id,
         "status": "started",
+        "mode": "nautilus_auto",
+        "subprocess_pid": n_proc.pid,
         "total_strategies": total,
-        "mode": config.mode,
     }
 
 
@@ -934,6 +839,8 @@ async def run_manual(body: RunManualBody) -> dict:
             detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /stop primero.",
         )
 
+    _reject_legacy_engine_or_400(body.use_nautilus)
+
     storage = _get_storage()
     engine = _get_engine()
 
@@ -946,28 +853,26 @@ async def run_manual(body: RunManualBody) -> dict:
     _validate_manual_yaml_or_raise(body.yaml_content)
 
     # Validate Nautilus venv and cache coverage BEFORE any DB write — raises HTTP 400 if missing
-    if body.use_nautilus:
-        venv_python = _get_nautilus_venv_python()
-        _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
+    venv_python = _get_nautilus_venv_python()
+    _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
 
-        # Change 2: Depth/liq pre-flight gate — block MANUAL strategies with unsupported indicators
-        # before writing to DB or spawning any subprocess. NEVER silently fall back to Legacy.
-        _unsupported = find_unsupported_nautilus_indicators(body.yaml_content)
-        if _unsupported:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "error": "NAUTILUS_UNSUPPORTED_INDICATORS",
-                    "message": build_unsupported_error_message(_unsupported),
-                    "unsupported_indicators": _unsupported,
-                    "result_class": "SCREENING",
-                    "no_fallback": True,
-                    "fix": (
-                        "Toggle the Nautilus engine OFF to use the Legacy engine, "
-                        "or remove the unsupported depth/liq_* conditions from the strategy."
-                    ),
-                },
-            )
+    # Change 2: Depth/liq pre-flight gate — block MANUAL strategies with unsupported indicators
+    # before writing to DB or spawning any subprocess. NEVER silently fall back to Legacy.
+    _unsupported = find_unsupported_nautilus_indicators(body.yaml_content)
+    if _unsupported:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "NAUTILUS_UNSUPPORTED_INDICATORS",
+                "message": build_unsupported_error_message(_unsupported),
+                "unsupported_indicators": _unsupported,
+                "result_class": "SCREENING",
+                "no_fallback": True,
+                "fix": (
+                    "Remove the unsupported depth/liq_* conditions from the strategy."
+                ),
+            },
+        )
 
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
@@ -999,18 +904,17 @@ async def run_manual(body: RunManualBody) -> dict:
         "max_stagnation_pct": 100.0,
     }
     # SCREENING metadata + generated_strategies for Nautilus worker (single YAML from manual input)
-    if body.use_nautilus:
-        config_dict["result_class"] = "SCREENING"
-        config_dict["cache_mode"] = "nautilus_native"
-        config_dict["cache_source"] = "nautilus_native"
-        config_dict["result_usage"] = "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
-        try:
-            _yd = yaml.safe_load(body.yaml_content) or {}
-        except Exception:
-            _yd = {}
-        config_dict["generated_strategies"] = [
-            {"name": str(_yd.get("name") or run_id), "yaml": body.yaml_content}
-        ]
+    config_dict["result_class"] = "SCREENING"
+    config_dict["cache_mode"] = "nautilus_native"
+    config_dict["cache_source"] = "nautilus_native"
+    config_dict["result_usage"] = "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
+    try:
+        _yd = yaml.safe_load(body.yaml_content) or {}
+    except Exception:
+        _yd = {}
+    config_dict["generated_strategies"] = [
+        {"name": str(_yd.get("name") or run_id), "yaml": body.yaml_content}
+    ]
     config_json = json.dumps(config_dict, default=str)
 
     # Persistir run pending en DB ANTES de spawnear el worker
@@ -1033,122 +937,23 @@ async def run_manual(body: RunManualBody) -> dict:
     db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
     data_dir = getattr(engine, "data_dir", "data")
 
-    # ── Nautilus dispatch — early return (legacy path below is untouched) ─────
-    if body.use_nautilus:
-        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
-        _current_run_id = run_id
-        _current_process = n_proc
-
-        async def _watch_nautilus_subprocess() -> None:
-            global _current_run_id, _current_task, _current_process
-            try:
-                ret = await asyncio.to_thread(n_proc.wait)
-                logger.info("Nautilus worker %s exited returncode=%s", run_id, ret)
-                if _ws_manager and _storage is not None:
-                    try:
-                        if ret != 0:
-                            try:
-                                await _storage.mark_run_stopped(run_id)
-                            except Exception:
-                                pass
-                        run_detail = await _storage.get_run_detail(run_id)
-                        if run_detail:
-                            _ws_manager.send_generator_progress({
-                                "run_id": run_id,
-                                "status": run_detail.get("status", "stopped"),
-                                "run_type": "manual",
-                                "total_strategies": run_detail.get("total_generated", 0),
-                                "tested": run_detail.get("total_tested", 0),
-                                "passed": run_detail.get("total_passed", 0),
-                                "failed": run_detail.get("total_failed", 0),
-                                "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
-                                "estimated_remaining_seconds": 0,
-                                "current_strategy": "",
-                            })
-                    except Exception:
-                        pass
-            except Exception as exc:
-                logger.error("Error in Nautilus worker watcher run=%s: %s", run_id, exc)
-            finally:
-                if _current_run_id == run_id:
-                    _current_run_id = None
-                    _current_task = None
-                    _current_process = None
-
-        _current_task = asyncio.create_task(
-            _watch_nautilus_subprocess(),
-            name=f"watch-nautilus-{run_id}",
-        )
-        logger.info(
-            "Nautilus worker %s launched PID=%s — logs: %s",
-            run_id, n_proc.pid, n_log_path,
-        )
-        return {
-            "run_id": run_id,
-            "status": "started",
-            "mode": "nautilus_manual",
-            "subprocess_pid": n_proc.pid,
-        }
-
-    # ── Legacy worker subprocess (use_nautilus=False — byte-for-byte unchanged) ─
-    cmd = [
-        sys.executable, "-m", "backend.generator.worker_manual",
-        run_id,
-        "--db-path", db_path,
-        "--data-dir", data_dir,
-    ]
-
-    logs_dir = os.path.join(os.getcwd(), "logs")
-    os.makedirs(logs_dir, exist_ok=True)
-    worker_log_path = os.path.join(logs_dir, f"manual_worker_{run_id}.log")
-
-    try:
-        worker_log_fh = open(worker_log_path, "w", encoding="utf-8", buffering=1)
-    except OSError as exc:
-        logger.warning("No se pudo abrir log file para manual worker %s: %s — usando DEVNULL", run_id, exc)
-        worker_log_fh = None
-
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=os.getcwd(),
-            stdout=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
-            stderr=worker_log_fh if worker_log_fh is not None else subprocess.DEVNULL,
-        )
-        if worker_log_fh is not None:
-            worker_log_fh.close()
-    except Exception as exc:
-        if worker_log_fh is not None:
-            try:
-                worker_log_fh.close()
-            except Exception:
-                pass
-        logger.error("Error lanzando manual worker subprocess: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Error al lanzar worker: {exc}")
-
+    # ── Nautilus dispatch (legacy engine retired — always Nautilus) ───────────
+    n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
     _current_run_id = run_id
-    _current_process = proc
+    _current_process = n_proc
 
-    # Tarea watcher ligera: espera que el subprocess termine y limpia estado global
-    async def _watch_manual_subprocess() -> None:
+    async def _watch_nautilus_subprocess() -> None:
         global _current_run_id, _current_task, _current_process
         try:
-            ret = await asyncio.to_thread(proc.wait)
-            logger.info(
-                "Manual worker subprocess terminó — run_id=%s returncode=%s",
-                run_id, ret,
-            )
+            ret = await asyncio.to_thread(n_proc.wait)
+            logger.info("Nautilus worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
-                    # Si el proceso terminó con error (SIGTERM/kill) y la DB todavía
-                    # muestra in_progress, marcar como stopped explícitamente para que
-                    # el frontend no quede en estado de "run activo" indefinidamente.
                     if ret != 0:
                         try:
                             await _storage.mark_run_stopped(run_id)
-                        except Exception as exc:
-                            logger.warning("No se pudo marcar run %s como stopped tras terminación forzada: %s", run_id, exc)
-
+                        except Exception:
+                            pass
                     run_detail = await _storage.get_run_detail(run_id)
                     if run_detail:
                         _ws_manager.send_generator_progress({
@@ -1166,31 +971,26 @@ async def run_manual(body: RunManualBody) -> dict:
                 except Exception:
                     pass
         except Exception as exc:
-            logger.error("Error en watcher manual subprocess: %s", exc)
+            logger.error("Error in Nautilus worker watcher run=%s: %s", run_id, exc)
         finally:
             if _current_run_id == run_id:
                 _current_run_id = None
                 _current_task = None
                 _current_process = None
 
-    # _current_task = tarea watcher liviana (mismo patrón que LLM).
-    # El trabajo real corre en el subprocess backend.generator.worker_manual.
-    task = asyncio.create_task(
-        _watch_manual_subprocess(),
-        name=f"watch-manual-{run_id}",
+    _current_task = asyncio.create_task(
+        _watch_nautilus_subprocess(),
+        name=f"watch-nautilus-{run_id}",
     )
-    _current_task = task
-
     logger.info(
-        "Manual run %s lanzado en subprocess PID=%s — logs en %s",
-        run_id, proc.pid, worker_log_path,
+        "Nautilus worker %s launched PID=%s — logs: %s",
+        run_id, n_proc.pid, n_log_path,
     )
-
     return {
         "run_id": run_id,
         "status": "started",
-        "mode": "manual",
-        "subprocess_pid": proc.pid,
+        "mode": "nautilus_manual",
+        "subprocess_pid": n_proc.pid,
     }
 
 
@@ -1757,6 +1557,8 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /llm/runs/{{id}}/stop primero.",
         )
 
+    _reject_legacy_engine_or_400(body.use_nautilus)
+
     engine = _get_engine()
     storage = _get_storage()
 
@@ -1776,12 +1578,11 @@ async def start_llm_run(body: LLMRunBody) -> dict:
 
     # Validate Nautilus venv BEFORE any DB write — raises HTTP 400 if missing.
     # venv isolation from backend_nautilus is mandatory.
-    if body.use_nautilus:
-        _get_nautilus_venv_python()
-        # Same cache-coverage preflight as AUTO/MANUAL: fail loud (HTTP 400 with
-        # missing_dates + build_command) BEFORE spawning the worker, instead of
-        # letting every iteration die with NAUTILUS_CACHE_MISSING deep in the loop.
-        _ensure_nautilus_cache_coverage_or_400(run_config.date_from, run_config.date_to)
+    _get_nautilus_venv_python()
+    # Same cache-coverage preflight as AUTO/MANUAL: fail loud (HTTP 400 with
+    # missing_dates + build_command) BEFORE spawning the worker, instead of
+    # letting every iteration die with NAUTILUS_CACHE_MISSING deep in the loop.
+    _ensure_nautilus_cache_coverage_or_400(run_config.date_from, run_config.date_to)
 
     # Validar antes de persistir
     errors = run_config.validate()
