@@ -103,6 +103,21 @@ _WALL_ACTOR_KEYS: frozenset[str] = frozenset({
     "wall_total_bid_qty", "wall_total_ask_qty",
 })
 
+# All 14 stacking key names StackingActor publishes (slice 2 PR2, design
+# §4.3/§7): 11 recoverable + the 3 refreshing_* keys (published as None).
+# ALL 14 must route to StackingActor — including refreshing_* — so a
+# strategy referencing refreshing_active gets an honest None rather than
+# falling into "unsupported". Checked BEFORE the `_DEPTH_PREFIXES`
+# carve-out because `sat_` and `stacking_` prefixes would otherwise
+# wrongly intercept `sat_on_bid`/`sat_on_offer`/`stacking_*`.
+_STACKING_ACTOR_KEYS: frozenset[str] = frozenset({
+    "stacking_bid_volume_5m", "stacking_ask_volume_5m",
+    "stacking_bid_count_5m", "stacking_ask_count_5m", "stacking_dominant",
+    "stacking_significant_last", "stacking_near_price", "stacking_zones",
+    "stacking_direction_signal", "sat_on_bid", "sat_on_offer",
+    "refreshing_levels", "refreshing_active", "refreshing_side",
+})
+
 # Trust tier surfaced on depth-actor plan entries so downstream tooling never
 # mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
 DEPTH_ACTOR_TRUST_TIER: str = "SCREENING"
@@ -157,6 +172,8 @@ class ActorPlan:
             tiers["DepthSnapshotActor"] = DEPTH_ACTOR_TRUST_TIER
         if "WallActor" in self.actors:
             tiers["WallActor"] = DEPTH_ACTOR_TRUST_TIER
+        if "StackingActor" in self.actors:
+            tiers["StackingActor"] = DEPTH_ACTOR_TRUST_TIER
         return tiers
 
     @property
@@ -276,6 +293,8 @@ def plan_for_strategies(
             compat_actors.append("DepthSnapshotActor")
         if any("WallActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("WallActor")
+        if any("StackingActor" in _actors_for_ref(ref) for ref in refs):
+            compat_actors.append("StackingActor")
         return ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
@@ -300,6 +319,8 @@ def plan_for_strategies(
         ordered_actors.append("DepthSnapshotActor")
     if "WallActor" in actor_set:
         ordered_actors.append("WallActor")
+    if "StackingActor" in actor_set:
+        ordered_actors.append("StackingActor")
 
     return ActorPlan(
         actors=ordered_actors,
@@ -327,6 +348,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if key in _WALL_ACTOR_KEYS:
         return {"WallActor"}
+
+    if key in _STACKING_ACTOR_KEYS:
+        return {"StackingActor"}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()
