@@ -4,8 +4,11 @@ Wall-clock discipline:
 - ImbalanceCalculator has NO time.time() calls — no wall-clock leak risk.
 - close_period() is called on_bar with bar.ts_event (sim-time) for reset.
 - All 80 keys (16 per TF × 5 TFs) published on_bar.
-- Intra-bar live keys use sim-time throttling only (tick.ts_event), mirroring
-  FootprintActor._publish_live_indicators() exactly — no time.time()/monotonic().
+- Intra-bar live keys use sim-time throttling only (tick.ts_event). The
+  throttle mechanism mirrors FootprintActor._publish_live_indicators()
+  exactly (same constant value, init pattern, ts_event // 1_000_000
+  conversion, and `<` guard) — no time.time()/monotonic(). TF-scoping and
+  tick-admission otherwise differ between the two actors.
 
 Subscriptions:
 - TradeTick: for add_trade + intrabar live publish
@@ -173,6 +176,13 @@ class ImbalanceActor(Actor):
     # ------------------------------------------------------------------
 
     def on_trade_tick(self, tick: TradeTick) -> None:
+        # Synthetic close ticks are injected only to let Nautilus match a
+        # reduce-only native smoke close. They are execution plumbing, not market
+        # footprint data, and can arrive after bar actors advanced their active
+        # periods. Do not feed them into ImbalanceCalculator.
+        if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+            return
+
         is_buyer_maker = (tick.aggressor_side == AggressorSide.SELLER)
         trade_dict = {
             "price": float(tick.price),
@@ -187,9 +197,12 @@ class ImbalanceActor(Actor):
     def _publish_live_indicators(self, sim_ts_ms: int) -> None:
         """Publish intrabar live imbalance keys using sim-time throttling.
 
-        Mirrors FootprintActor._publish_live_indicators() exactly: sim-time
-        only, no wall-clock. get_current_indicators returns {} if a TF has
-        <5 active bins, so nothing is published for that TF yet.
+        The throttle mechanism (constant, init sign, ts_event//1_000_000
+        conversion, `<` guard) mirrors FootprintActor._publish_live_indicators()
+        exactly — sim-time only, no wall-clock. TF-scoping and tick-admission
+        are not identical between the two actors. get_current_indicators
+        returns {} if a TF has <5 active bins, so nothing is published for
+        that TF yet.
         """
         if sim_ts_ms - self._last_live_publish_ts_ms < IMBALANCE_LIVE_PUBLISH_THROTTLE_MS:
             return
