@@ -162,20 +162,18 @@ function Accordion({ title, children, defaultOpen = false, markdown = false }) {
   const [open, setOpen] = useState(defaultOpen)
 
   return (
-    <div className="rounded mb-2" style={{ border: '1px solid #1e293b' }}>
+    <div className="rounded mb-2 border border-border">
       <button
-        className="w-full flex items-center justify-between px-4 py-2 text-left text-sm font-semibold"
-        style={{ backgroundColor: '#111827', color: '#94a3b8' }}
+        className="w-full flex items-center justify-between px-4 py-2 text-left text-sm font-semibold bg-panel text-fg-dim"
         onClick={() => setOpen((o) => !o)}
       >
         <span>{title}</span>
-        <span style={{ color: '#475569', fontSize: '12px' }}>{open ? '▲' : '▼'}</span>
+        <span className="text-fg-muted" style={{ fontSize: '12px' }}>{open ? '▲' : '▼'}</span>
       </button>
       {open && (
         <div
-          className="px-4 py-3 font-mono text-xs overflow-x-auto"
+          className="px-4 py-3 font-mono text-xs overflow-x-auto bg-panel-alt"
           style={{
-            backgroundColor: '#0d1117',
             color: '#cbd5e1',
             lineHeight: '1.6',
             whiteSpace: markdown ? 'normal' : 'pre-wrap',
@@ -204,7 +202,7 @@ function ScenarioBar({ scenarios }) {
   return (
     <div className="mb-3">
       <div className="flex items-center justify-between mb-1.5">
-        <span className="text-xs font-semibold" style={{ color: '#475569' }}>
+        <span className="text-xs font-semibold text-fg-muted">
           🎲 Probabilidad de escenario
         </span>
         {total !== 100 && (
@@ -214,7 +212,7 @@ function ScenarioBar({ scenarios }) {
         )}
       </div>
       {/* Barra apilada */}
-      <div className="flex rounded overflow-hidden" style={{ height: '22px', border: '1px solid #1e293b' }}>
+      <div className="flex rounded overflow-hidden border border-border" style={{ height: '22px' }}>
         {segs.map((s) => (
           <div
             key={s.key}
@@ -232,7 +230,7 @@ function ScenarioBar({ scenarios }) {
         {segs.map((s) => (
           <div key={s.key} className="flex items-center gap-1.5">
             <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: s.color, display: 'inline-block' }} />
-            <span className="text-xs font-mono" style={{ color: '#94a3b8' }}>
+            <span className="text-xs font-mono text-fg-dim">
               {s.label} <span style={{ color: s.color, fontWeight: 700 }}>{s.pct}%</span>
             </span>
           </div>
@@ -335,14 +333,14 @@ function ScorecardBadge({ scorecard }) {
     <div className="rounded p-3 mb-3" style={{ backgroundColor: c.bg, border: `1px solid ${c.color}40` }}>
       <div className="flex items-center justify-between mb-1">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold" style={{ color: '#475569' }}>
+          <span className="text-xs font-semibold text-fg-muted">
             📊 Call anterior:
           </span>
           <span className="text-xs font-mono font-bold px-2 py-0.5 rounded" style={{ color: c.color, backgroundColor: `${c.color}18`, border: `1px solid ${c.color}40` }}>
             {c.icon} {c.label}
           </span>
           {scorecard.evaluated_direction && (
-            <span className="text-xs font-mono" style={{ color: '#475569' }}>
+            <span className="text-xs font-mono text-fg-muted">
               ({scorecard.evaluated_direction})
             </span>
           )}
@@ -358,7 +356,7 @@ function ScorecardBadge({ scorecard }) {
         </span>
       </div>
       {scorecard.detail && (
-        <p className="text-xs font-mono" style={{ color: '#94a3b8', lineHeight: '1.5' }}>
+        <p className="text-xs font-mono text-fg-dim" style={{ lineHeight: '1.5' }}>
           {scorecard.detail}
         </p>
       )}
@@ -405,8 +403,8 @@ function ExecutiveSummary({ executive }) {
 function ExecRow({ label, value, children }) {
   return (
     <>
-      <span className="py-0.5 font-semibold" style={{ color: '#475569' }}>{label}</span>
-      <span className="py-0.5" style={{ color: '#94a3b8' }}>
+      <span className="py-0.5 font-semibold text-fg-muted">{label}</span>
+      <span className="py-0.5 text-fg-dim">
         {children || value || <span style={{ color: '#334155' }}>N/D</span>}
       </span>
     </>
@@ -534,18 +532,14 @@ function EvidenceBlocks({ blocks, navigate }) {
   }
 
   return (
-    <div
-      className="rounded"
-      style={{ border: '1px solid #1e293b' }}
-    >
+    <div className="rounded border border-border">
       {/* Header colapsable */}
       <button
-        className="w-full flex items-center justify-between px-4 py-2 text-left"
-        style={{ backgroundColor: '#111827' }}
+        className="w-full flex items-center justify-between px-4 py-2 text-left bg-panel"
         onClick={() => setOpen((v) => !v)}
       >
         <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold" style={{ color: '#94a3b8' }}>
+          <span className="text-sm font-semibold text-fg-dim">
             🔗 Evidencia Trazable
           </span>
           <span
@@ -555,19 +549,19 @@ function EvidenceBlocks({ blocks, navigate }) {
             {verifiable} verificables
           </span>
           <span
-            className="text-xs font-mono px-2 py-0.5 rounded"
-            style={{ backgroundColor: '#0f172a', color: '#475569', border: '1px solid #1e293b' }}
+            className="text-xs font-mono px-2 py-0.5 rounded text-fg-muted border border-border"
+            style={{ backgroundColor: '#0f172a' }}
           >
             {sections} secciones
           </span>
         </div>
-        <span style={{ color: '#475569', fontSize: '12px' }}>{open ? '▲' : '▼'}</span>
+        <span className="text-fg-muted" style={{ fontSize: '12px' }}>{open ? '▲' : '▼'}</span>
       </button>
 
       {open && (
-        <div className="px-4 py-3" style={{ backgroundColor: '#0d1117' }}>
+        <div className="px-4 py-3 bg-panel-alt">
           {/* Leyenda */}
-          <div className="flex items-center gap-3 mb-3" style={{ fontSize: '10px', color: '#475569', fontFamily: 'monospace' }}>
+          <div className="flex items-center gap-3 mb-3 text-fg-muted" style={{ fontSize: '10px', fontFamily: 'monospace' }}>
             <span style={{ color: '#22d3ee' }}>↗ verificable en dashboard</span>
             <span>~ solo via snapshot</span>
             <span>·</span>
@@ -590,11 +584,11 @@ function EvidenceBlocks({ blocks, navigate }) {
           </div>
 
           {/* Footer info */}
-          <div className="mt-3 pt-2" style={{ borderTop: '1px solid #1e293b' }}>
+          <div className="mt-3 pt-2 border-t border-border">
             <p style={{ fontSize: '10px', color: '#334155', fontFamily: 'monospace' }}>
               {total} indicadores enviados a Claude en este análisis.
               Los no verificables ({total - verifiable}) están disponibles via{' '}
-              <code style={{ color: '#475569' }}>GET /api/analysis/snapshot</code>.
+              <code className="text-fg-muted">GET /api/analysis/snapshot</code>.
             </p>
           </div>
         </div>
@@ -639,7 +633,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
     return (
       <div className="flex flex-col items-center justify-center py-16 gap-2">
         <span className="animate-spin text-2xl">⟳</span>
-        <p className="text-xs" style={{ color: '#475569' }}>Cargando historial...</p>
+        <p className="text-xs text-fg-muted">Cargando historial...</p>
       </div>
     )
   }
@@ -649,7 +643,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
       <div className="flex flex-col items-center justify-center py-16 gap-3">
         <span style={{ fontSize: '40px' }}>🗂️</span>
         <p className="text-sm text-center" style={{ color: '#334155', maxWidth: '280px' }}>
-          Sin análisis en el historial. Genera el primero con el botón <strong style={{ color: '#475569' }}>Generar Análisis</strong>.
+          Sin análisis en el historial. Genera el primero con el botón <strong className="text-fg-muted">Generar Análisis</strong>.
         </p>
         <button
           onClick={onBack}
@@ -665,10 +659,10 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
   return (
     <div className="flex flex-col gap-1 p-5">
       <div className="flex items-center justify-between mb-3">
-        <span className="text-sm font-semibold" style={{ color: '#94a3b8' }}>
+        <span className="text-sm font-semibold text-fg-dim">
           🗂️ Historial de Análisis
         </span>
-        <span className="text-xs font-mono px-2 py-0.5 rounded" style={{ backgroundColor: '#0f172a', color: '#475569', border: '1px solid #1e293b' }}>
+        <span className="text-xs font-mono px-2 py-0.5 rounded text-fg-muted border border-border" style={{ backgroundColor: '#0f172a' }}>
           {history.length} / 10
         </span>
       </div>
@@ -683,7 +677,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
         const recent = history.slice(0, Math.min(history.length, 5)).reverse()
         return (
           <div className="mb-3 px-1">
-            <p className="text-xs mb-1.5" style={{ color: '#475569' }}>Evolución de sesgo (más antiguo → más reciente)</p>
+            <p className="text-xs mb-1.5 text-fg-muted">Evolución de sesgo (más antiguo → más reciente)</p>
             <div className="flex items-center gap-1.5 flex-wrap">
               {recent.map((item, i) => {
                 const dir = item.executive?.direction || 'N/D'
@@ -728,11 +722,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
           <button
             key={idx}
             onClick={() => onLoad(idx)}
-            className="w-full text-left rounded p-3 transition-colors"
-            style={{
-              backgroundColor: '#111827',
-              border: '1px solid #1e293b',
-            }}
+            className="w-full text-left rounded p-3 transition-colors bg-panel border border-border"
             onMouseEnter={(e) => {
               e.currentTarget.style.backgroundColor = '#1a2332'
               e.currentTarget.style.borderColor = '#3b82f650'
@@ -744,7 +734,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
           >
             {/* Fila 1: timestamp + dirección + confianza */}
             <div className="flex items-center justify-between mb-1">
-              <span className="font-mono text-xs" style={{ color: '#475569' }}>
+              <span className="font-mono text-xs text-fg-muted">
                 #{idx + 1} · {fmtDateTime(item.generated_at)}
               </span>
               <div className="flex items-center gap-2">
@@ -883,17 +873,17 @@ export default function AIAnalysisPanel() {
 
   return (
     <div
-      className="flex flex-col h-full overflow-y-auto"
-      style={{ backgroundColor: '#0a0e17', color: '#e2e8f0' }}
+      className="flex flex-col h-full overflow-y-auto text-fg"
+      style={{ backgroundColor: '#0a0e17' }}
     >
       {/* ── HEADER ─────────────────────────────────────────────────────── */}
       <div
-        className="flex items-center justify-between px-5 py-3 sticky top-0 z-10"
-        style={{ backgroundColor: '#0d1320', borderBottom: '1px solid #1e293b' }}
+        className="flex items-center justify-between px-5 py-3 sticky top-0 z-10 border-b border-border"
+        style={{ backgroundColor: '#0d1320' }}
       >
         <div className="flex items-center gap-3">
           <div className="w-1.5 h-5 rounded" style={{ backgroundColor: '#3b82f6' }} />
-          <span className="font-semibold tracking-widest text-sm" style={{ color: '#94a3b8' }}>
+          <span className="font-semibold tracking-widest text-sm text-fg-dim">
             🤖 AI ANALYSIS ENGINE
           </span>
         </div>
@@ -901,7 +891,7 @@ export default function AIAnalysisPanel() {
         {/* Botones de vista + estado */}
         <div className="flex items-center gap-2">
           {isLoading && (
-            <span className="text-xs font-mono animate-pulse" style={{ color: '#475569' }}>
+            <span className="text-xs font-mono animate-pulse text-fg-muted">
               ⏳ Analizando...
             </span>
           )}
@@ -939,7 +929,7 @@ export default function AIAnalysisPanel() {
         className="flex items-center gap-2 px-5 py-1.5"
         style={{ backgroundColor: '#0a0f1a', borderBottom: '1px solid #1e293b20' }}
       >
-        <span style={{ fontSize: '10px', color: '#475569', fontFamily: 'monospace' }}>
+        <span className="text-fg-muted" style={{ fontSize: '10px', fontFamily: 'monospace' }}>
           Lectura personal · No automatiza señales ni ejecución
         </span>
       </div>
@@ -958,7 +948,7 @@ export default function AIAnalysisPanel() {
       <div className="flex flex-col gap-3 px-5 pt-4 pb-2" style={{ borderTop: view === VIEWS.HISTORY ? '1px solid #1e293b' : 'none', marginTop: view === VIEWS.HISTORY ? 'auto' : '0' }}>
         <div>
           <div className="flex items-end justify-between mb-1">
-            <label className="text-xs font-semibold" style={{ color: '#475569' }}>
+            <label className="text-xs font-semibold text-fg-muted">
               Contexto adicional (opcional)
             </label>
             <span className="text-xs font-mono" style={{ color: '#334155' }}>
@@ -970,13 +960,8 @@ export default function AIAnalysisPanel() {
             onChange={(e) => setUserContext(e.target.value.slice(0, 500))}
             placeholder="Eventos macro, noticias, sesión de mercado, sesgo previo..."
             rows={2}
-            className="w-full rounded px-3 py-2 text-xs font-mono resize-none"
-            style={{
-              backgroundColor: '#111827',
-              border: '1px solid #1e293b',
-              color: '#94a3b8',
-              outline: 'none',
-            }}
+            className="w-full rounded px-3 py-2 text-xs font-mono resize-none bg-panel border border-border text-fg-dim"
+            style={{ outline: 'none' }}
           />
 
           {/* Selector de modelo y temperatura */}
@@ -988,13 +973,8 @@ export default function AIAnalysisPanel() {
                 <select
                   value={selectedModel || ''}
                   onChange={(e) => handleSelectModel(e.target.value)}
-                  className="rounded px-2 py-1 text-xs font-mono"
-                  style={{
-                    backgroundColor: '#111827',
-                    border: '1px solid #1e293b',
-                    color: '#94a3b8',
-                    outline: 'none',
-                  }}
+                  className="rounded px-2 py-1 text-xs font-mono bg-panel border border-border text-fg-dim"
+                  style={{ outline: 'none' }}
                 >
                   {models.map((m) => (
                     <option key={m.id} value={m.id}>{m.label}</option>
@@ -1007,8 +987,7 @@ export default function AIAnalysisPanel() {
                 <div className="flex items-center justify-between">
                   <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
                   <span
-                    className="text-xs font-mono"
-                    style={{ color: '#475569' }}
+                    className="text-xs font-mono text-fg-muted"
                     title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
                   >
                     {selectedTemperature?.toFixed(1) ?? '–'}
@@ -1104,8 +1083,8 @@ export default function AIAnalysisPanel() {
             {analysis && !isLoading && (
               <button
                 onClick={clearAnalysis}
-                className="px-3 py-2 rounded text-xs transition-colors"
-                style={{ backgroundColor: '#1e293b', color: '#475569', border: '1px solid #334155' }}
+                className="px-3 py-2 rounded text-xs transition-colors text-fg-muted"
+                style={{ backgroundColor: '#1e293b', border: '1px solid #334155' }}
               >
                 Limpiar
               </button>
@@ -1123,7 +1102,7 @@ export default function AIAnalysisPanel() {
           <div className="flex flex-col items-center justify-center py-16 gap-3">
             <span style={{ fontSize: '48px' }}>📈</span>
             <p className="text-sm text-center" style={{ color: '#334155', maxWidth: '300px' }}>
-              Sin análisis previo. Añade contexto opcional y haz clic en <strong style={{ color: '#475569' }}>Generar Análisis</strong>.
+              Sin análisis previo. Añade contexto opcional y haz clic en <strong className="text-fg-muted">Generar Análisis</strong>.
             </p>
           </div>
         )}
@@ -1134,8 +1113,7 @@ export default function AIAnalysisPanel() {
             {[1, 2, 3, 4].map((i) => (
               <div
                 key={i}
-                className="rounded h-12"
-                style={{ backgroundColor: '#111827' }}
+                className="rounded h-12 bg-panel"
               />
             ))}
             <p className="text-center text-xs" style={{ color: '#334155' }}>
@@ -1218,22 +1196,18 @@ export default function AIAnalysisPanel() {
             />
 
             {/* Tweets (colapsable) */}
-            <div
-              className="rounded"
-              style={{ border: '1px solid #1e293b' }}
-            >
+            <div className="rounded border border-border">
               <button
-                className="w-full flex items-center justify-between px-4 py-2 text-left"
-                style={{ backgroundColor: '#111827' }}
+                className="w-full flex items-center justify-between px-4 py-2 text-left bg-panel"
                 onClick={() => setTweetsExpanded((v) => !v)}
               >
-                <span className="text-sm font-semibold" style={{ color: '#94a3b8' }}>
+                <span className="text-sm font-semibold text-fg-dim">
                   🐦 Tweets de Análisis
                 </span>
-                <span style={{ color: '#475569', fontSize: '12px' }}>{tweetsExpanded ? '▲' : '▼'}</span>
+                <span className="text-fg-muted" style={{ fontSize: '12px' }}>{tweetsExpanded ? '▲' : '▼'}</span>
               </button>
               {tweetsExpanded && (
-                <div className="px-4 py-3" style={{ backgroundColor: '#0d1117' }}>
+                <div className="px-4 py-3 bg-panel-alt">
                   <TweetPanel tweets={analysis.tweets} parseWarnings={analysis.parse_warnings} />
                 </div>
               )}
