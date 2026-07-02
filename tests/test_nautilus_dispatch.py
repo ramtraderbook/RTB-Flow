@@ -253,7 +253,7 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     mock_proc = _make_mock_proc()
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc) as mock_popen, \
-         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None) as mock_coverage, \
          patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run", json={
@@ -291,6 +291,7 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     config_json = R._storage.save_manual_run_config.call_args.kwargs.get("config_json")
     cfg = _json.loads(config_json)
     assert cfg.get("imbalance_warmup_days") == 3
+    assert mock_coverage.call_args.kwargs["imbalance_warmup_days"] == 3
 
 
 # ── W2: Auto mode Nautilus with missing venv → HTTP 400, no fallback ──────────

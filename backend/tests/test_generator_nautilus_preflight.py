@@ -112,7 +112,7 @@ def test_auto_nautilus_400_on_partial_gap():
     """1.5 — /run with use_nautilus=true gets 400 when pre-flight finds gaps."""
     _inject_fake_storage_and_engine()
 
-    def _fake_coverage(date_from, date_to):
+    def _fake_coverage(date_from, date_to, **_kwargs):
         from fastapi import HTTPException
         raise HTTPException(
             status_code=400,
@@ -134,7 +134,8 @@ def test_auto_nautilus_400_on_partial_gap():
         )
 
     app = _make_app()
-    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage):
+    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value="/fake/venv/python"):
         with TestClient(app) as client:
             resp = client.post(
                 "/api/generator/run",
@@ -165,7 +166,7 @@ def test_auto_nautilus_200_on_full_coverage():
         return_value="/fake/venv/python",
     )
 
-    def _fake_coverage(date_from, date_to):
+    def _fake_coverage(date_from, date_to, **_kwargs):
         return None  # no-op — coverage OK
 
     app = _make_app()
@@ -186,7 +187,7 @@ def test_manual_nautilus_400_on_gap():
     """1.7 — /run-manual with use_nautilus=true gets 400 on coverage gap."""
     storage, engine = _inject_fake_storage_and_engine()
 
-    def _fake_coverage(date_from, date_to):
+    def _fake_coverage(date_from, date_to, **_kwargs):
         from fastapi import HTTPException
         raise HTTPException(
             status_code=400,
@@ -216,7 +217,9 @@ def test_manual_nautilus_400_on_gap():
     # Reset save_manual_run_config call count before test
     storage.save_manual_run_config.reset_mock()
     app = _make_app()
-    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage), yaml_validator_patch:
+    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value="/fake/venv/python"), \
+         yaml_validator_patch:
         with TestClient(app) as client:
             resp = client.post(
                 "/api/generator/run-manual",
@@ -256,7 +259,7 @@ def test_coverage_build_command_includes_missing_range():
     """1.9 — The 400 `build_command` covers the exact missing range."""
     _inject_fake_storage_and_engine()
 
-    def _fake_coverage(date_from, date_to):
+    def _fake_coverage(date_from, date_to, **_kwargs):
         from fastapi import HTTPException
         raise HTTPException(
             status_code=400,
@@ -278,7 +281,8 @@ def test_coverage_build_command_includes_missing_range():
         )
 
     app = _make_app()
-    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage):
+    with patch(_COVERAGE_TARGET, side_effect=_fake_coverage), \
+         patch("backend.api.generator_routes._get_nautilus_venv_python", return_value="/fake/venv/python"):
         with TestClient(app) as client:
             resp = client.post(
                 "/api/generator/run",
@@ -306,7 +310,7 @@ def test_screening_metadata_in_200_response():
         return_value="/fake/venv/python",
     )
 
-    def _fake_coverage(date_from, date_to):
+    def _fake_coverage(date_from, date_to, **_kwargs):
         return None
 
     storage.save_manual_run_config.reset_mock()
