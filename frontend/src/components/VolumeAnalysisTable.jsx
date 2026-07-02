@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
@@ -276,12 +276,12 @@ export default function VolumeAnalysisTable() {
   }))
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <div className="rounded bg-panel-alt border border-border" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* Header */}
-      <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+      <div className="px-4 py-2 flex items-center justify-between border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#a78bfa' }} />
-          <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             VOLUME ANALYSIS
           </span>
         </div>
@@ -290,11 +290,9 @@ export default function VolumeAnalysisTable() {
       {/* Column Headers */}
       <div className="font-mono text-xs" style={{ flex: 1 }}>
         <div
-          className="grid px-3 py-1 font-semibold"
+          className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted"
           style={{
             gridTemplateColumns: '2.5fr 3fr 3fr 2fr 1.5fr 2fr 3fr',
-            borderBottom: '1px solid #1e293b',
-            color: '#475569',
           }}
         >
           <span>TF</span>

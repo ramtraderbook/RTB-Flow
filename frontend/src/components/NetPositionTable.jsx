@@ -9,7 +9,6 @@ const BLUE = '#3b82f6'
 const YELLOW = '#f59e0b'
 const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
-const BG = '#111827'
 const BG_ALT = '#1a2332'
 
 const TOOLTIP_TOP_TRADERS = (
@@ -88,7 +87,7 @@ function DivergencePanel({ divergence }) {
       <div className="flex items-center gap-2 mb-1">
         <span className="text-xs font-semibold" style={{ color }}>{label}</span>
       </div>
-      <div className="text-xs mb-2" style={{ color: GRAY }}>
+      <div className="text-xs mb-2 text-fg-dim">
         <span>{desc}</span>
       </div>
       <div className="flex gap-4 text-xs font-mono">
@@ -116,18 +115,15 @@ export default function NetPositionTable() {
   const isExtreme = percentile7d != null && (percentile7d >= 90 || percentile7d <= 10)
 
   return (
-    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
+    <div className="rounded bg-panel border border-border">
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center justify-between"
-        style={{ borderBottom: `1px solid ${BORDER}` }}
-      >
+      <div className="px-4 py-2 flex items-center justify-between border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#38bdf8' }} />
-          <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             TOP TRADERS L/S
           </span>
-          <span className="text-[10px]" style={{ color: GRAY }}>
+          <span className="text-[10px] text-fg-dim">
             <InfoTooltip label="?" content={TOOLTIP_TOP_TRADERS} align="left" />
           </span>
         </div>
@@ -159,12 +155,12 @@ export default function NetPositionTable() {
 
         {/* Section 2: Trends */}
         <div className="grid grid-cols-2 gap-2">
-          <div className="p-2 rounded flex justify-between items-center" style={{ backgroundColor: BG_ALT, border: `1px solid ${BORDER}` }}>
-            <span className="text-xs" style={{ color: GRAY }}>Whales 1H</span>
+          <div className="p-2 rounded flex justify-between items-center border border-border" style={{ backgroundColor: BG_ALT }}>
+            <span className="text-xs text-fg-dim">Whales 1H</span>
             <TrendBadge trend={trend1h} />
           </div>
-          <div className="p-2 rounded flex justify-between items-center" style={{ backgroundColor: BG_ALT, border: `1px solid ${BORDER}` }}>
-            <span className="text-xs" style={{ color: GRAY }}>Whales 4H</span>
+          <div className="p-2 rounded flex justify-between items-center border border-border" style={{ backgroundColor: BG_ALT }}>
+            <span className="text-xs text-fg-dim">Whales 4H</span>
             <TrendBadge trend={trend4h} />
           </div>
         </div>
@@ -172,7 +168,7 @@ export default function NetPositionTable() {
         {/* Section 3: Percentile */}
         <div>
           <div className="flex justify-between text-xs mb-1">
-            <span style={{ color: GRAY }}>Percentil Semanal (7D)</span>
+            <span className="text-fg-dim">Percentil Semanal (7D)</span>
             <span className="font-mono" style={{ color: isExtreme ? YELLOW : BLUE }}>
               {percentile7d != null ? `${formatNumber(percentile7d, 1)}%` : '—'}
             </span>
@@ -184,7 +180,7 @@ export default function NetPositionTable() {
 
         {/* Section 4: Divergence */}
         <div>
-          <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: GRAY }}>
+          <div className="text-xs font-semibold uppercase tracking-wider text-fg-dim">
             Comportamiento vs Precio (4H)
           </div>
           <DivergencePanel divergence={general['net_divergence']} />

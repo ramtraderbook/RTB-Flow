@@ -279,8 +279,8 @@ export default function WhalePercentiles() {
 
   return (
     <div
-      className="rounded"
-      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', width: '100%' }}
+      className="rounded bg-panel-alt border border-border"
+      style={{ width: '100%' }}
     >
       {/* Header */}
       <div
@@ -288,7 +288,7 @@ export default function WhalePercentiles() {
         style={{ borderBottom: '2px solid #1e3a5f' }}
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
-        <span style={{ color: '#94a3b8', fontSize: '11px', fontWeight: 700, letterSpacing: '0.08em' }}>
+        <span className="text-fg-dim" style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '0.08em' }}>
           ACTIVIDAD WHALE — PERCENTILES
         </span>
       </div>
@@ -301,12 +301,10 @@ export default function WhalePercentiles() {
         <>
           {/* Column headers */}
           <div
-            className="grid px-3 py-1.5 font-mono font-semibold"
+            className="grid px-3 py-1.5 font-mono font-semibold border-b border-border text-fg-muted"
             style={{
               gridTemplateColumns: '36px 1fr 1fr 1fr 80px 60px',
-              color: '#475569',
               fontSize: '11px',
-              borderBottom: '1px solid #1e293b',
             }}
           >
             <span><ColumnTooltip label="VNT" content={TOOLTIP_VNT} align="left" /></span>

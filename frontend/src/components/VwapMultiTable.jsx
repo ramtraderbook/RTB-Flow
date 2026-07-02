@@ -113,14 +113,14 @@ export default function VwapMultiTable() {
   const hasAnyTap = periodTaps.some((pt) => pt.taps.length > 0)
 
   return (
-    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', display: 'flex', flexDirection: 'column' }}>
+    <div className="rounded bg-panel border border-border" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <style>{tapStyle}</style>
 
       {/* Header */}
-      <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
+      <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: C.purple }} />
-        <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>VWAP</span>
-        <span className="text-[10px]" style={{ color: C.muted }}>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">VWAP</span>
+        <span className="text-[10px] text-fg-muted">
           <InfoTooltip label="?" content={TOOLTIP_VWAP} align="left" />
         </span>
       </div>
@@ -128,12 +128,10 @@ export default function VwapMultiTable() {
       <div className="font-mono text-xs" style={{ flex: 1 }}>
         {/* Columnas header */}
         <div
-          className="grid px-3 py-1 tracking-widest"
+          className="grid px-3 py-1 tracking-widest border-b border-border text-fg-muted"
           style={{
             gridTemplateColumns: '70px 110px 70px 110px 1fr 1fr',
             gap: '6px',
-            borderBottom: `1px solid ${C.border}`,
-            color: C.muted,
             fontSize: '9px',
             fontWeight: 600,
           }}
@@ -169,12 +167,9 @@ export default function VwapMultiTable() {
             <div key={p.key}>
               {showSeparator && (
                 <div
-                  className="px-3 py-0.5 text-center tracking-widest"
+                  className="px-3 py-0.5 text-center tracking-widest border-b border-border bg-panel-alt text-fg-muted"
                   style={{
-                    color: C.muted,
                     fontSize: '8px',
-                    borderBottom: `1px solid ${C.border}`,
-                    backgroundColor: C.bgHeader,
                     fontWeight: 600,
                     letterSpacing: '2px',
                   }}
@@ -193,7 +188,7 @@ export default function VwapMultiTable() {
                 }}
               >
                 {/* Periodo */}
-                <span className="font-semibold" style={{ color: C.label, fontSize: '11px' }}>
+                <span className="font-semibold text-fg-dim" style={{ fontSize: '11px' }}>
                   {p.label}
                 </span>
 
@@ -234,9 +229,8 @@ export default function VwapMultiTable() {
       {/* Section: Tap Alerts */}
       {hasAnyTap && (
         <div
-          className="px-3 py-2"
+          className="px-3 py-2 border-t border-border"
           style={{
-            borderTop: `1px solid ${C.border}`,
             backgroundColor: C.bgAlert,
             animation: 'tapPulse 1.5s ease-in-out infinite',
           }}

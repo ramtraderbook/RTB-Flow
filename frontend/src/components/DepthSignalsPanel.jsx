@@ -18,14 +18,6 @@ function fmtUSD(val) {
   return `$${formatNumber(n, 0)}`
 }
 
-function dirColor(dir) {
-  if (!dir) return '#475569'
-  const d = dir.toString().toUpperCase()
-  if (d === 'BID' || d === 'BUY' || d === 'BULLISH' || d === 'UP') return '#22c55e'
-  if (d === 'ASK' || d === 'SELL' || d === 'BEARISH' || d === 'DOWN') return '#ef4444'
-  return '#eab308'
-}
-
 // ── Row builders ─────────────────────────────────────────────────────────────
 
 function buildPulling(d) {
@@ -267,14 +259,11 @@ export default function DepthSignalsPanel() {
   const activeCount = rows.filter((r) => r.status !== '—').length
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
+    <div className="rounded bg-panel-alt border border-border">
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2 flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#a855f7' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">DEPTH SIGNALS — PROFUNDIDAD</span>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">DEPTH SIGNALS — PROFUNDIDAD</span>
         {activeCount > 0 && (
           <span
             className="ml-auto text-xs font-bold"
@@ -294,11 +283,9 @@ export default function DepthSignalsPanel() {
       <div className="font-mono text-xs">
         {/* Column headers */}
         <div
-          className="grid px-3 py-1 font-semibold"
+          className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted"
           style={{
             gridTemplateColumns: '90px 1fr 110px',
-            borderBottom: '1px solid #1e293b',
-            color: '#475569',
           }}
         >
           <span>Indicador</span>

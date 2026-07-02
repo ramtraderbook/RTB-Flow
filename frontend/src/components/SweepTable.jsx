@@ -101,23 +101,19 @@ export default function SweepTable() {
 
   return (
     <div
-      className="rounded"
+      className="rounded bg-panel-alt"
       style={{
-        backgroundColor: '#0d1117',
-        border: anyActive ? '1px solid #f59e0b' : '1px solid #1e293b',
+        border: anyActive ? '1px solid #f59e0b' : '1px solid var(--color-border)',
       }}
     >
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center justify-between flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center justify-between flex-shrink-0 border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22d3ee' }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             SWEEPS
           </span>
-          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+          <span className="text-[10px] text-fg-dim">
             <InfoTooltip label="?" content={TOOLTIP_SWEEPS} align="left" />
           </span>
         </div>
@@ -134,8 +130,8 @@ export default function SweepTable() {
       {/* Panel del último sweep activo */}
       {sweepDetected && (
         <div
-          className="px-3 py-2 font-mono"
-          style={{ borderBottom: '1px solid #1e293b', backgroundColor: 'rgba(245,158,11,0.04)' }}
+          className="px-3 py-2 font-mono border-b border-border"
+          style={{ backgroundColor: 'rgba(245,158,11,0.04)' }}
         >
           <div className="flex items-center gap-3 flex-wrap" style={{ fontSize: '11px' }}>
             {/* Dirección */}
@@ -172,7 +168,7 @@ export default function SweepTable() {
       )}
 
       {/* Panel multi-ventana con percentiles */}
-      <div style={{ borderBottom: '1px solid #1e293b' }}>
+      <div className="border-b border-border">
         {/* Header columnas */}
         <div
           className="grid px-3 py-0.5 font-mono font-semibold"
@@ -241,10 +237,9 @@ export default function SweepTable() {
         <div className="font-mono" style={{ fontSize: '10px' }}>
           {/* Header tabla */}
           <div
-            className="grid px-3 py-0.5 font-semibold"
+            className="grid px-3 py-0.5 font-semibold border-b border-border"
             style={{
               gridTemplateColumns: '56px 72px 60px 58px 38px',
-              borderBottom: '1px solid #1e293b',
               color: '#334155',
               fontSize: '9px',
               letterSpacing: '0.05em',

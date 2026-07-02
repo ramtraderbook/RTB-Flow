@@ -12,7 +12,6 @@ const BLUE = '#3b82f6'
 const YELLOW = '#f59e0b'
 const GRAY = '#94a3b8'
 const BORDER = '#1e293b'
-const BG = '#0d1117'
 const BG_ALT = '#1a2332'
 
 const TOOLTIP_LIQUIDATIONS_OF = (
@@ -146,11 +145,11 @@ export default function LiquidationsEnhanced() {
   const latestWindow = rows.find((row) => row.totalCount > 0) || rows[0]
 
   return (
-    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
-      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: `1px solid ${BORDER}` }}>
+    <div className="rounded bg-panel-alt border border-border">
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#e11d48' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">LIQUIDATIONS (OF)</span>
-        <span className="text-[10px]" style={{ color: GRAY }}>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">LIQUIDATIONS (OF)</span>
+        <span className="text-[10px] text-fg-dim">
           <InfoTooltip label="?" content={TOOLTIP_LIQUIDATIONS_OF} align="left" />
         </span>
         {cascadeActive && (
