@@ -130,6 +130,32 @@ def test_depth_indicator_is_unsupported_in_precise():
     assert plan.unsupported == [IndicatorRef("depth", "dom_bid_wall_nearest", None)]
 
 
+def test_compat_mode_appends_depth_actor_for_dom_strategy():
+    # A dom_* key maps to DepthSnapshotActor, which is additive/gated (not in
+    # FULL_ACTOR_ORDER). COMPAT mode must append it too, otherwise the plan
+    # reports dom_* supported while never building the publishing actor.
+    plan = plan_for_strategies(
+        [_strategy(_cond("depth", "dom_imbalance_pct"))],
+        planner_mode=PlannerMode.COMPAT,
+    )
+    assert "DepthSnapshotActor" in plan.actors
+    assert plan.unsupported == []
+    # The 22 canonical actors stay intact, DepthSnapshotActor appended after them.
+    assert plan.actors[: len(FULL_ACTOR_ORDER)] == list(FULL_ACTOR_ORDER)
+    assert plan.actors[-1] == "DepthSnapshotActor"
+
+
+def test_compat_mode_non_depth_strategy_stays_canonical():
+    # No dom_* reference → COMPAT plan is exactly the canonical FULL_ACTOR_ORDER,
+    # with no DepthSnapshotActor leaking in.
+    plan = plan_for_strategies(
+        [_strategy(_cond("orderflow", "delta", "5m"))],
+        planner_mode=PlannerMode.COMPAT,
+    )
+    assert plan.actors == list(FULL_ACTOR_ORDER)
+    assert "DepthSnapshotActor" not in plan.actors
+
+
 def test_depth_indicator_allowed_in_full_mode_but_no_actor_until_depth_port():
     plan = plan_for_strategies([_strategy(_cond("depth", "dom_bid_wall_nearest"))], mode="full")
     assert plan.unsupported == []
@@ -559,13 +585,17 @@ def test_metadata_includes_actor_dependencies_manifest():
 
 
 def test_compat_mode_uses_full_plan_but_flags_unsupported():
-    """compat mode uses full canonical plan (all 23 actors) but flags unsupported indicators."""
+    """compat mode uses full canonical plan + gated DepthSnapshotActor, flags unsupported."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 23  # full canonical plan in compat mode
+    # 23 canonical + DepthSnapshotActor: momentum_long references dom_imbalance_pct,
+    # so the gated depth actor is appended in compat mode too (else the plan would
+    # report dom_* supported while never building the publishing actor).
+    assert len(plan.actors) == 24
+    assert "DepthSnapshotActor" in plan.actors
     assert len(plan.unsupported) > 0  # still reports unsupported indicators (depth only)
 
 
@@ -642,11 +672,12 @@ def test_liq_short_volume_1h_maps_to_liquidation_actor():
 
 
 def test_compat_mode_uses_full_plan_with_liquidation_actor():
-    """compat mode uses full canonical plan (23 actors) and flags only depth as unsupported."""
+    """compat mode uses full canonical plan + gated DepthSnapshotActor, flags depth as unsupported."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 23  # full canonical plan in compat mode
+    assert len(plan.actors) == 24  # 23 canonical + gated DepthSnapshotActor (dom_imbalance_pct)
     assert "LiquidationActor" in plan.actors
+    assert "DepthSnapshotActor" in plan.actors
