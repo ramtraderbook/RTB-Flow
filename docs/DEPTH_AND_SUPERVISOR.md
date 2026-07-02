@@ -59,6 +59,66 @@ python scripts/depth_recorder_cli.py status             # Estado, rango disponib
 python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archivos anteriores
 ```
 
+## DepthL2RawRecorder (diffs L2 crudos + checkpoints) — `backend/recorder/depth_l2_raw_recorder.py`
+
+- **Activación:** manual via API únicamente (no hay CLI dedicado — usar `curl`/HTTP directo,
+  ver endpoints abajo). `start()` NO se llama en el startup ni en el supervisor.
+- **Qué graba:** DOS streams separados, con los IDs de secuencia REALES de Binance
+  (`U`/`u`/`pu`, no sintetizados):
+  - `diff/YYYY-MM-DD.parquet` — un row por mensaje `@depth@100ms` APLICADO
+  - `checkpoint/YYYY-MM-DD.parquet` — un row por snapshot completo del book
+    (`get_book_snapshot()`), a cadencia configurable (`checkpoint_interval_s`, default 1.0s)
+  - Checkpoint + diffs subsiguientes permiten reconstruir el book en cualquier punto
+    de la sesión sin reproducir todo desde el inicio.
+- **Formato:** nested list-columns (`bid_prices`/`bid_qtys`/`ask_prices`/`ask_qtys` como
+  `list<float>`), validado empíricamente (round-trip pyarrow snappy, ancho variable,
+  lado vacío, qty=0 — ver tests).
+- **Storage:** `data/btcusdt/depth_l2_raw/{diff,checkpoint}/YYYY-MM-DD.parquet`
+- **Cadencia de checkpoint:** gateada por el TIMESTAMP DEL EVENTO (`depth["timestamp"]`,
+  sim-time/trade-clock), NO wall-clock — determinístico, cumple la regla de fidelity.
+- **Config (defaults):** `checkpoint_interval_s=1.0, retention_days=7, level_cap=0
+  (uncapped), buffer_size=2000, fmt="nested"`.
+- **Hot path:** `on_depth(diff_message, book_snapshot_or_none)` es estrictamente O(1)
+  (append a buffers en memoria, cero I/O). El caller (`backend/main.py`) decide con
+  `checkpoint_due()` si arma el snapshot — evita pagar `get_book_snapshot()` en cada tick.
+- **Single-writer safety:** marker atómico propio en `depth_l2_raw/.writer_lock`
+  (independiente del de `DepthHFRecorder`/`DepthRecorder` — no los toca ni los lee).
+- **Sidecar recovery:** mismo patrón que `DepthHFRecorder` — Parquet existente corrupto
+  nunca se sobreescribe, los datos nuevos van a un sidecar `.recovery_*.parquet`.
+- **Retención:** rolling-window configurable (`retention_days`), prune en ambos
+  subdirectorios (`diff/` + `checkpoint/`).
+- **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
+  orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
+- **API:**
+  - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo)
+  - `POST /api/recorder/depth-l2-raw/stop` — detiene + flush final → resumen de sesión
+  - `GET /api/recorder/depth-l2-raw/status` — estado + buffers pendientes + config
+  - `DELETE /api/recorder/depth-l2-raw/clean?before=YYYY-MM-DD` — elimina archivos anteriores
+
+### Spike de medición: `scripts/measure_l2_raw_size.py`
+
+Script **USER-RUN** (NO ejecutable por un agente en esta sesión — requiere horario de
+mercado real y una conexión WS en vivo). Reutiliza el mismo tap point que el recorder
+(REST snapshot init + `@depth@100ms` vía `DOMProcessor`), pero NO toca `backend/main.py`,
+no adquiere ningún `.writer_lock`, y escribe solo en un directorio temporal efímero — no
+en el directorio de producción.
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+    scripts/measure_l2_raw_size.py --minutes 30 --checkpoint-secs 1 --cap 0
+```
+
+El reporte imprime:
+- **bytes/día extrapolados** para el archivo DIFF y el CHECKPOINT (formato nested)
+- **distribución de niveles por checkpoint** (p50/p95/p99/max) → para fijar `level_cap`
+- **distribución de ancho por diff** (niveles cambiados) → para dimensionar el archivo DIFF
+
+Con esos números reales, ajustar `retention_days` / `checkpoint_interval_s` / `level_cap`
+en la config del `DepthL2RawRecorder` (constructor o `start()` del control surface) —
+**NO requiere cambio de código**, solo config. El spike **NO bloquea** el ship del
+recorder con sus defaults documentados (`checkpoint_interval_s=1.0, retention_days=7,
+level_cap=0`); solo refina esos defaults post-deployment.
+
 ### Notas técnicas de ambos recorders
 - Los dos recorders son INDEPENDIENTES y pueden correr simultáneamente
 - BookTracker es el CORE del Módulo 3.2: compara snapshots consecutivos del orderbook
