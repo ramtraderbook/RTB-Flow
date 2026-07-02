@@ -45,6 +45,7 @@ DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices"
 CHECKPOINT_COLS = ["timestamp", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 _LIST_COLS = ["bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 WRITER_MARKER_CORRUPT_GRACE_S = 5.0
+PERIODIC_FLUSH_INTERVAL_S = 300  # 5 minutos — housekeeping, no decisión de indicadores
 
 
 class DepthL2RawRecorder:
@@ -101,6 +102,20 @@ class DepthL2RawRecorder:
         self._inflight_executor_futures: set[asyncio.Future] = set()
         self._stop_failure: dict | None = None
 
+        self._last_periodic_flush_s: int = 0
+        self._periodic_flush_task: asyncio.Task | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """True mientras el recorder está activo (entre start() y stop()).
+
+        Gate público de solo lectura para que el caller (backend/main.py)
+        pueda decidir si el tap del hot path debe correr — incluye el costo
+        de checkpoint_due()/get_book_snapshot() que solo tiene sentido
+        cuando el recorder está efectivamente grabando.
+        """
+        return self._running
+
     # ── Gate de checkpoint (sim-time / event-time, NO wall-clock) ──────────
 
     def checkpoint_due(self, event_timestamp_ms: int) -> bool:
@@ -152,17 +167,38 @@ class DepthL2RawRecorder:
                     self._flush_async(), name="depth-l2-raw-flush"
                 )
 
+        # Flush periódico: red de seguridad ante crash, independiente del
+        # tamaño del buffer. Portado de DepthHFRecorder.on_depth() — mismo
+        # patrón: housekeeping (no decisión de indicadores), por eso wall-
+        # clock acá es aceptable (ver fidelity carve-out de CLAUDE.md).
+        # Usa _periodic_flush_task (separado de _flush_task por buffer lleno)
+        # para que no compitan por la misma variable de task.
+        now_s = int(time.time())
+        if (now_s - self._last_periodic_flush_s) >= PERIODIC_FLUSH_INTERVAL_S:
+            if (self._diff_buffer or self._checkpoint_buffer) and (
+                self._periodic_flush_task is None or self._periodic_flush_task.done()
+            ):
+                self._last_periodic_flush_s = now_s
+                self._periodic_flush_task = asyncio.create_task(
+                    self._flush_async(), name="depth-l2-raw-periodic-flush"
+                )
+                logger.debug(
+                    "DepthL2RawRecorder: flush periódico disparado (%d diffs, %d checkpoints en buffer)",
+                    len(self._diff_buffer), len(self._checkpoint_buffer),
+                )
+
     # ── Construcción de rows (llamado solo desde on_depth, sigue siendo O(1)) ──
 
     @staticmethod
     def _diff_row(diff_message: dict[str, Any]) -> dict:
         bids = diff_message.get("bids") or []
         asks = diff_message.get("asks") or []
+        pu_raw = diff_message.get("prev_final_update_id")
         return {
             "timestamp": int(diff_message.get("timestamp", 0) or 0),
             "U": int(diff_message.get("first_update_id", 0) or 0),
             "u": int(diff_message.get("final_update_id", 0) or 0),
-            "pu": int(diff_message.get("prev_final_update_id", -1) or -1),
+            "pu": int(pu_raw) if pu_raw is not None else -1,
             "bid_prices": [float(p) for p, _ in bids],
             "bid_qtys": [float(q) for _, q in bids],
             "ask_prices": [float(p) for p, _ in asks],
@@ -438,6 +474,7 @@ class DepthL2RawRecorder:
         self._session_diffs = 0
         self._session_checkpoints = 0
         self._last_checkpoint_ts_ms = None
+        self._last_periodic_flush_s = 0
         logger.info(
             "DepthL2RawRecorder iniciado — diff/checkpoint_interval_s=%.1f → %s",
             self._checkpoint_interval_s, self._base_dir,
@@ -452,6 +489,7 @@ class DepthL2RawRecorder:
 
         await self._drain_flush_tasks()
         self._flush_task = None
+        self._periodic_flush_task = None
 
         try:
             await self._flush_async(raise_on_error=True)
@@ -517,13 +555,14 @@ class DepthL2RawRecorder:
 
     async def _drain_flush_tasks(self) -> None:
         current = asyncio.current_task()
-        if self._flush_task is not None and not self._flush_task.done() and self._flush_task is not current:
-            try:
-                await self._flush_task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                logger.warning("DepthL2RawRecorder: flush task falló durante el drenaje — %s", exc)
+        for task in (self._flush_task, self._periodic_flush_task):
+            if task is not None and not task.done() and task is not current:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.warning("DepthL2RawRecorder: flush task falló durante el drenaje — %s", exc)
 
         if self._inflight_executor_futures:
             pending = tuple(self._inflight_executor_futures)
@@ -536,6 +575,7 @@ class DepthL2RawRecorder:
         else:
             await self._drain_flush_tasks()
             self._flush_task = None
+            self._periodic_flush_task = None
             if self._diff_buffer or self._checkpoint_buffer:
                 logger.info(
                     "DepthL2RawRecorder shutdown: flushing %d diffs / %d checkpoints pendientes",

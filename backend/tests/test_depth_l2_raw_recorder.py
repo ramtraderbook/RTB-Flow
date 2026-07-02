@@ -102,6 +102,9 @@ def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
     ejecución de executor durante la llamada — eso solo pasa en flush."""
     rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
     rec._running = True
+    # Evita que dispare el flush periódico (housekeeping, cubierto por su
+    # propio test) — este test valida específicamente el gate por buffer_size.
+    rec._last_periodic_flush_s = int(time.time())
 
     executor_calls: list = []
 
@@ -312,6 +315,86 @@ def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() 
 
         assert recon_bids == truth_bids
         assert recon_asks == truth_asks
+
+
+# ── 8. Post-stop inert (regression guard for the main.py tap gate) ─────
+
+def test_is_running_false_after_stop_and_on_depth_stays_noop() -> None:
+    """Regresión: after stop(), `is_running` must gate the main.py tap so
+    checkpoint_due()/get_book_snapshot() stop running on every tick. Also
+    verifies on_depth() remains a no-op post-stop (buffer stays empty)."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+
+            assert rec.is_running is False  # never started
+
+            ok = await rec.start()
+            assert ok is True
+            assert rec.is_running is True
+
+            await rec.stop()
+            assert rec.is_running is False
+
+            # El guard real en backend/main.py es:
+            #   if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
+            # Con is_running=False, ese guard debe ser falso — el tap queda inerte.
+            assert not (rec is not None and rec.is_running)
+
+            rec.on_depth(_diff_msg(5_000, 1, 0, bids=[[50000.0, 1.0]]))
+            assert rec._diff_buffer == []
+            assert rec._checkpoint_buffer == []
+
+    asyncio.run(run())
+
+
+# ── 9. Periodic flush safety net ────────────────────────────────────────
+
+def test_periodic_flush_persists_buffer_below_buffer_size_threshold() -> None:
+    """El flush periódico debe persistir filas bufferizadas aunque el buffer
+    esté muy por debajo de `buffer_size` — red de seguridad ante stalls del
+    stream (portado de DepthHFRecorder.PERIODIC_FLUSH_INTERVAL_S)."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt", buffer_size=1_000_000)
+            os.makedirs(rec._diff_dir, exist_ok=True)
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+            rec._running = True
+
+            # Forzar que el próximo on_depth dispare el flush periódico
+            # (housekeeping wall-clock, igual que DepthHFRecorder).
+            rec._last_periodic_flush_s = 0
+
+            diff = _diff_msg(1768478400000, 1, 0, bids=[[50000.0, 1.0]])
+            rec.on_depth(diff, None)
+
+            assert len(rec._diff_buffer) == 1  # aún no limpiado (buffer_size gigante)
+            assert rec._periodic_flush_task is not None
+
+            await rec._periodic_flush_task
+
+            assert rec._diff_buffer == []  # flush periódico limpió el buffer
+            diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
+            assert os.path.exists(diff_path)
+
+    asyncio.run(run())
+
+
+# ── 10. pu=0 preservation (falsy-zero coercion regression) ─────────────
+
+def test_diff_row_preserves_legitimate_pu_zero() -> None:
+    """pu=0 es un prev_final_update_id legítimo — no debe reescribirse a -1
+    por coerción `or` sobre valores falsy."""
+    diff = _diff_msg(1000, 5, 0)  # pu=0 explícito
+    row = DepthL2RawRecorder._diff_row(diff)
+    assert row["pu"] == 0
+
+    diff_missing = {
+        "timestamp": 1000, "first_update_id": 4, "final_update_id": 5,
+        "bids": [], "asks": [],
+    }  # sin prev_final_update_id -> debe caer a -1
+    row_missing = DepthL2RawRecorder._diff_row(diff_missing)
+    assert row_missing["pu"] == -1
 
 
 # ── 7. Regression guard — no interference with DepthHFRecorder ─────────
