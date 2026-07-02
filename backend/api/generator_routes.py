@@ -1721,6 +1721,7 @@ async def start_llm_run(body: LLMRunBody) -> dict:
                 registry=runtime_registry,
                 modules=allowed_modules,
                 backtest_mode=run_config.backtest_mode,
+                use_nautilus=body.use_nautilus,
             )
             run_config.catalog_snapshot["allowed_catalog"] = {
                 mod: [

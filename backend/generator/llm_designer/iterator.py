@@ -232,7 +232,9 @@ class StrategyIterator:
 
         # Componentes del loop
         self._parser = ResponseParser()
-        self._prompt_builder = PromptBuilder(run_config, designer_config, indicator_registry=indicator_registry)
+        self._prompt_builder = PromptBuilder(
+            run_config, designer_config, indicator_registry=indicator_registry, use_nautilus=use_nautilus,
+        )
         self._ctx_manager = ContextManager(self._provider, designer_config)
         self._fitness_eval = FitnessEvaluator(filters=_make_fitness_filters(run_config))
 
@@ -1437,6 +1439,7 @@ class StrategyIterator:
                     yaml_dict,
                     allowed_modules=allowed_modules,
                     indicator_registry=self._indicator_registry,
+                    use_nautilus=self._use_nautilus,
                 )
             else:
                 # Sin registry: validar nombres contra el catálogo semántico
@@ -2074,6 +2077,7 @@ class StrategyIterator:
                     yaml_dict,
                     allowed_modules=_allowed_modules,
                     indicator_registry=_indicator_registry,
+                    use_nautilus=self._use_nautilus,
                 )
             else:
                 # Sin registry: usar catálogo semántico para revalidar

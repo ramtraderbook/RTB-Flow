@@ -382,6 +382,19 @@ Si cualquier required falla, no hay señal.
 Son indicadores de soporte que añaden confianza.
 El convergence_score = required_passed + optional_passed se usa para position sizing.
 
+**Gate de toxicidad (ejemplo — VPIN):** un `required_condition` también sirve como gate
+binario (bloquear entrada). Un valor `None` (indicador aún en warmup) SIEMPRE evalúa a
+`False` en un required condition, sin importar el operador → fail-closed durante warmup,
+sin campo `on_missing`:
+```yaml
+- module: "orderflow"
+  indicator: "vpin_toxicity_active"
+  operator: "=="
+  value: false
+  description: "VPIN toxicity gate — bloquea si flujo informado HIGH/EXTREME (o warmup)"
+```
+Ver `backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml` para el ejemplo completo.
+
 ### ⑧ description — Descripción legible
 ```yaml
 description: "Delta spike comprador en 5m (>100 BTC)"

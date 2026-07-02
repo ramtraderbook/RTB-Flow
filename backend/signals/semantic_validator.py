@@ -172,6 +172,51 @@ def load_semantic_catalog(catalog_path: str | None = None) -> dict[str, dict[str
     return lookup
 
 
+def load_semantic_catalog_module_map(catalog_path: str | None = None) -> dict[str, str]:
+    """Carga el catálogo semántico y retorna {nombre: módulo_de_origen}.
+
+    `load_semantic_catalog()` aplana todos los módulos (`orderflow:`,
+    `general:`, `depth:`, ...) en un único lookup por nombre, descartando de
+    qué módulo viene cada entrada — el YAML solo la conserva como la clave
+    top-level bajo la que está anidada. Este helper preserva esa asociación
+    para permitir validación module-aware (change: nautilus-vpin-indicator,
+    fix JD F-B — ver strategy_validator._semantic_catalog_names_fallback()).
+
+    Args:
+        catalog_path: Ruta opcional al YAML del catálogo (igual que
+                      load_semantic_catalog()).
+
+    Returns:
+        dict nombre → nombre del módulo top-level bajo el que está definido
+        (ej: {"vpin_toxicity_active": "orderflow"}).
+
+    Raises:
+        FileNotFoundError: Si el archivo no existe.
+        yaml.YAMLError: Si el YAML es inválido.
+    """
+    path = catalog_path or _DEFAULT_CATALOG_PATH
+    abs_path = os.path.abspath(path)
+
+    with open(abs_path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"El catálogo semántico no tiene el formato esperado (dict raíz): {abs_path}")
+
+    module_map: dict[str, str] = {}
+    for module_key, entries in raw.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and name.strip():
+                module_map[name.strip()] = module_key
+
+    return module_map
+
+
 # ── Helpers internos ───────────────────────────────────────────────────────────
 
 

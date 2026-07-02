@@ -41,7 +41,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - Naked VPOC nearest (count, distance, bars)
 - OI signals (squeeze, divergence)
 - Liquidations (`liq_*`) cuando hay forceOrder histórico grabado; sin data publica `None` y no dispara condiciones.
-- VPIN (`vpin_*`) desde aggTrades: bucket fijo de 50 BTC, ventana 50 buckets, percentil/gate de toxicidad; durante warmup publica `None`.
+- VPIN (`vpin_*`) desde aggTrades: bucket fijo de 50 BTC, ventana 50 buckets, percentil/gate de toxicidad; durante warmup publica `None`. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_event`). Gate de entrada de ejemplo (fail-closed en warmup, cero código nuevo del evaluador) en `backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml`.
 - POI (`poi_*`) desde footprint trade-based: zonas por bin de $10 con volumen dominante > 2× mediana; no usa Depth/DOM.
 - Unfinished Auctions (`unfinished_auction_*`) desde footprint trade-based: extremo high/low con volumen agresivo de ambos lados; no es semántica DOM.
 

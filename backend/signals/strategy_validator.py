@@ -15,6 +15,71 @@ logger = get_logger("signals.validator")
 
 VALID_OPERATORS = {">", "<", ">=", "<=", "==", "!="}
 
+# Cache module-level del catálogo semántico usado como fallback de
+# validate_strategy_dict_strict() (ver _semantic_catalog_names_fallback más
+# abajo) — evita releer semantic_catalog.yaml en cada condición validada.
+_SEMANTIC_CATALOG_NAMES_CACHE: "set[str] | None" = None
+
+# Cache module-level {nombre: módulo_de_origen} usado para el chequeo
+# module-aware del fallback (fix JD F-B, change: nautilus-vpin-indicator).
+_SEMANTIC_CATALOG_MODULE_MAP_CACHE: "dict[str, str] | None" = None
+
+
+def _semantic_catalog_names_fallback() -> "set[str]":
+    """Nombres conocidos del catálogo semántico (semantic_catalog.yaml), usado
+    como fallback de existencia en validate_strategy_dict_strict() (change:
+    nautilus-vpin-indicator PR3).
+
+    Por qué: algunos indicadores (ej. VPIN, publicado por el actor Nautilus
+    AggTradeExtrasActor) nunca se registran en el IndicatorRegistry legacy —
+    ese registry solo conoce lo que el motor Legacy calcula. Sin este
+    fallback, validate_strategy_dict_strict() (la ruta de validación REAL en
+    producción cuando indicator_registry no es None — ver
+    backend/generator/worker.py) rechaza cualquier indicador Nautilus-only por
+    ausencia en el registry, aunque esté publicado y documentado en
+    semantic_catalog.yaml.
+    """
+    global _SEMANTIC_CATALOG_NAMES_CACHE
+    if _SEMANTIC_CATALOG_NAMES_CACHE is None:
+        try:
+            from backend.signals.semantic_validator import load_semantic_catalog
+            _SEMANTIC_CATALOG_NAMES_CACHE = set(load_semantic_catalog().keys())
+        except Exception as exc:
+            logger.warning(
+                "No se pudo cargar semantic_catalog.yaml para el fallback de "
+                "validate_strategy_dict_strict: %s", exc,
+            )
+            _SEMANTIC_CATALOG_NAMES_CACHE = set()
+    return _SEMANTIC_CATALOG_NAMES_CACHE
+
+
+def _semantic_catalog_module_fallback() -> "dict[str, str]":
+    """{nombre: módulo_de_origen} del catálogo semántico — usado para
+    re-chequear que el `module` declarado en la condición YAML coincida con
+    el módulo REAL de origen del indicador (fix JD F-B, change:
+    nautilus-vpin-indicator).
+
+    Por qué: `_semantic_catalog_names_fallback()` solo confirma que el
+    NOMBRE existe en algún lado del catálogo semántico — pero el catálogo
+    aplana orderflow/general/depth en un único set, así que un indicador
+    orderflow-only (ej: vpin_toxicity_active) mal-tageado con
+    `module: "general"` en el YAML pasaba silenciosamente. Sin este chequeo,
+    la condición resuelve a None en runtime (módulo equivocado) → HOLD
+    permanente sin ningún error visible en validación.
+    """
+    global _SEMANTIC_CATALOG_MODULE_MAP_CACHE
+    if _SEMANTIC_CATALOG_MODULE_MAP_CACHE is None:
+        try:
+            from backend.signals.semantic_validator import load_semantic_catalog_module_map
+            _SEMANTIC_CATALOG_MODULE_MAP_CACHE = load_semantic_catalog_module_map()
+        except Exception as exc:
+            logger.warning(
+                "No se pudo cargar el module map de semantic_catalog.yaml para "
+                "el fallback module-aware de validate_strategy_dict_strict: %s", exc,
+            )
+            _SEMANTIC_CATALOG_MODULE_MAP_CACHE = {}
+    return _SEMANTIC_CATALOG_MODULE_MAP_CACHE
+
 
 def validate_strategy(
     strategy: Strategy, registry: "IndicatorRegistry"
@@ -233,6 +298,7 @@ def validate_strategy_dict_strict(
     yaml_dict: dict,
     allowed_modules: list[str],
     indicator_registry: "IndicatorRegistry",
+    use_nautilus: bool = True,
 ) -> list[str]:
     """Validación estricta del dict YAML: estructura + indicadores en registry + módulos permitidos.
 
@@ -247,6 +313,16 @@ def validate_strategy_dict_strict(
         yaml_dict:          dict parseado del YAML (post yaml.safe_load).
         allowed_modules:    módulos habilitados para este run (ej: ['general', 'orderflow']).
         indicator_registry: IndicatorRegistry con módulos registrados y sus indicadores.
+        use_nautilus:       True (default) si este run apunta al motor Nautilus (canónico).
+                             Cuando es False (motor Legacy), el fallback al catálogo
+                             semántico se desactiva por completo — el motor Legacy solo
+                             conoce lo que hay en `indicator_registry`; indicadores
+                             Nautilus-only (ej: VPIN, publicados por
+                             AggTradeExtrasActor y nunca registrados en el registry
+                             legacy) NUNCA se computan ahí, así que aceptarlos vía el
+                             catálogo semántico produciría una estrategia validada pero
+                             muerta (0 señales silenciosas). Fix JD F-A, change:
+                             nautilus-vpin-indicator.
 
     Returns:
         list[str]: errores encontrados con paths detallados. Lista vacía = válido.
@@ -367,11 +443,47 @@ def validate_strategy_dict_strict(
                     # Intentamos: indicador exacto, o indicador + "_" + tf
                     found = _indicator_exists_in_module(mod_obj, indicator, timeframe)
                     if not found:
-                        tf_hint = f" (timeframe={timeframe})" if timeframe else ""
-                        errors.append(
-                            f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el módulo "
-                            f"'{module}' del registry"
-                        )
+                        # Fallback (PR3 nautilus-vpin-indicator): el indicador
+                        # puede ser Nautilus-only (nunca se registra en el
+                        # IndicatorRegistry legacy) pero SÍ estar publicado y
+                        # documentado en semantic_catalog.yaml — no rechazar
+                        # a ciegas por ausencia en el registry.
+                        #
+                        # Engine-aware (fix JD F-A): este fallback SOLO existe
+                        # para indicadores que el motor Legacy nunca calcula
+                        # (por eso no están en el registry). Si el run apunta
+                        # al motor Legacy (use_nautilus=False), el fallback se
+                        # desactiva — el motor Legacy solo conoce lo que hay
+                        # en el registry real.
+                        in_semantic_catalog = False
+                        matched_name: str | None = None
+                        if use_nautilus:
+                            semantic_names = _semantic_catalog_names_fallback()
+                            if indicator in semantic_names:
+                                matched_name = indicator
+                            elif bool(timeframe) and f"{indicator}_{timeframe}" in semantic_names:
+                                matched_name = f"{indicator}_{timeframe}"
+
+                            if matched_name is not None:
+                                # Module-aware (fix JD F-B): el catálogo
+                                # semántico aplana orderflow/general/depth en
+                                # un único set de nombres — sin este chequeo,
+                                # un indicador mal-tageado con el módulo
+                                # incorrecto (ej: vpin_toxicity_active con
+                                # module="general", siendo en realidad
+                                # orderflow) pasaba silenciosamente y luego
+                                # resolvía a None en runtime.
+                                semantic_modules = _semantic_catalog_module_fallback()
+                                entry_module = semantic_modules.get(matched_name)
+                                in_semantic_catalog = (
+                                    entry_module is None or entry_module == module
+                                )
+                        if not in_semantic_catalog:
+                            tf_hint = f" (timeframe={timeframe})" if timeframe else ""
+                            errors.append(
+                                f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el módulo "
+                                f"'{module}' del registry"
+                            )
                 # Si el módulo no existe en el registry no duplicamos error (ya lo detecta validate_strategy_dict)
 
     return errors

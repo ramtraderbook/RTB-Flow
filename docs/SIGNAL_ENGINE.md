@@ -204,6 +204,23 @@ Si una condición del YAML referencia el módulo `depth` y ese módulo no existe
 - El state del frontend es anidado: `indicators: { general: {}, orderflow: {}, depth: {} }`.
 - Alertas P1 (absorción, squeeze, cascada, sweep) llegan como mensajes WS separados.
 
+### Patrón: gate de toxicidad de flujo (VPIN, A-08)
+
+Un gate de toxicidad (bloquear entradas cuando el flujo informado está HIGH/EXTREME) se
+expresa como una `required_condition` plana — no requiere código nuevo en `TriggerEvaluator`.
+Un valor `None` (warmup, `vpin_percentile`/`vpin_toxicity_active` aún sin sembrar) siempre
+evalúa a `False` en un required condition → **fail-closed** durante el warmup, sin campo
+`on_missing`. Ver `backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml`:
+
+```yaml
+required_conditions:
+  - module: "orderflow"
+    indicator: "vpin_toxicity_active"
+    operator: "=="
+    value: false
+    description: "VPIN toxicity gate — bloquea si flujo informado HIGH/EXTREME (o warmup)"
+```
+
 ---
 
 ## Conexión a Binance
