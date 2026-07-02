@@ -99,16 +99,16 @@ export default function CVDTable() {
   })
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflowX: 'auto', overflowY: 'hidden' }}>
+    <div className="rounded flex flex-col w-full h-full bg-panel-alt border border-border overflow-x-auto overflow-y-hidden">
       <div style={{ minWidth: PANEL_MIN_WIDTH, minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
         {/* Header */}
-        <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+        <div className="px-4 py-2 flex items-center justify-between border-b border-border">
           <div className="flex items-center gap-2">
             <div className="w-1 h-4 rounded" style={{ backgroundColor: '#14b8a6' }} />
-            <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+            <span className="text-sm font-semibold tracking-widest text-fg-dim">
               CUMULATIVE VOLUME DELTA
             </span>
-            <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+            <span className="text-[10px] text-fg-dim">
               <InfoTooltip label="?" content={TOOLTIP_CVD} align="left" />
             </span>
           </div>
@@ -116,12 +116,9 @@ export default function CVDTable() {
 
         {/* Column Headers */}
         <div
-          className="grid px-3 py-1 font-semibold"
+          className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted text-[10px]"
           style={{
             gridTemplateColumns: CVD_GRID_COLUMNS,
-            borderBottom: '1px solid #1e293b',
-            color: '#475569',
-            fontSize: '10px',
             letterSpacing: '0.05em',
           }}
         >
