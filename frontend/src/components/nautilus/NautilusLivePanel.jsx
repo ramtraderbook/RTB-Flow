@@ -27,13 +27,13 @@ import { formatNumber, formatUSD, formatPercent2 } from '../../utils/format'
 
 const CARD = {
   background: '#0d1320',
-  border: '1px solid #1e293b',
+  border: '1px solid var(--color-border)',
   borderRadius: 6,
   padding: '12px 14px',
 }
 
 const LABEL = { color: '#64748b', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
-const VALUE = { color: '#e2e8f0', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
+const VALUE = { color: 'var(--color-fg)', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
 
 function fmtUptime(s) {
   if (!s && s !== 0) return '—'
@@ -64,7 +64,7 @@ function StatusBar({ state, isConnected }) {
     return (
       <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
         <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#475569' }} />
-        <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em' }}>
+        <span className="text-fg-muted" style={{ fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em' }}>
           CONNECTING...
         </span>
       </div>
@@ -96,17 +96,17 @@ function StatusBar({ state, isConnected }) {
           LIVE
         </span>
       </div>
-      <span style={{ color: '#94a3b8', fontFamily: 'monospace', fontSize: 11 }}>
-        strategy: <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{state.strategy}</span>
+      <span className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: 11 }}>
+        strategy: <span className="text-fg" style={{ fontWeight: 600 }}>{state.strategy}</span>
       </span>
       <span style={{ color: modeColor, fontFamily: 'monospace', fontSize: 11, fontWeight: 600 }}>{mode}</span>
-      <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11 }}>
-        uptime: <span style={{ color: '#94a3b8' }}>{fmtUptime(state.uptime_s)}</span>
+      <span className="text-fg-muted" style={{ fontFamily: 'monospace', fontSize: 11 }}>
+        uptime: <span className="text-fg-dim">{fmtUptime(state.uptime_s)}</span>
       </span>
-      <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11 }}>
-        last hb: <span style={{ color: '#94a3b8' }}>{fmtTs(state.heartbeat_ts)}</span>
+      <span className="text-fg-muted" style={{ fontFamily: 'monospace', fontSize: 11 }}>
+        last hb: <span className="text-fg-dim">{fmtTs(state.heartbeat_ts)}</span>
       </span>
-      <span style={{ color: '#475569', fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
+      <span className="text-fg-muted" style={{ fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
         trades: <span style={{ color: '#a78bfa', fontWeight: 600 }}>{(state.trade_history ?? state.recent_trades ?? []).length}</span>
         {' · '}
         signals: <span style={{ color: '#93c5fd', fontWeight: 600 }}>{(state.signal_log ?? []).length}</span>
@@ -311,8 +311,8 @@ function BottomTabs({ state }) {
     fontFamily: 'monospace',
     fontSize: 11,
     fontWeight: active ? 700 : 400,
-    color: active ? '#e2e8f0' : '#64748b',
-    background: active ? '#1e293b' : 'transparent',
+    color: active ? 'var(--color-fg)' : '#64748b',
+    background: active ? 'var(--color-border)' : 'transparent',
     border: 'none',
     borderRadius: '4px 4px 0 0',
     cursor: 'pointer',
@@ -324,9 +324,8 @@ function BottomTabs({ state }) {
   return (
     <div style={{ ...CARD, padding: 0 }}>
       {/* Tab bar */}
-      <div style={{
+      <div className="border-b border-border" style={{
         display: 'flex',
-        borderBottom: '1px solid #1e293b',
         padding: '0 12px',
         gap: 4,
         background: '#0a0f1a',
@@ -404,10 +403,10 @@ export default function NautilusLivePanel({ sessionId = null }) {
           <BottomTabs state={state} />
         </>
       ) : (
-        <div style={{
+        <div className="text-fg-muted" style={{
           ...CARD,
           display: 'flex', alignItems: 'center', justifyContent: 'center',
-          height: 200, color: '#475569', fontFamily: 'monospace', fontSize: 13,
+          height: 200, fontFamily: 'monospace', fontSize: 13,
         }}>
           {isConnected ? 'Waiting for engine data...' : 'Connecting to backend...'}
         </div>

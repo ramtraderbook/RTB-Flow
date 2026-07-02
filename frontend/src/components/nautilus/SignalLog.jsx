@@ -62,8 +62,7 @@ function SignalItem({ sig }) {
   )
 
   return (
-    <div style={{
-      borderBottom: '1px solid #1e293b',
+    <div className="border-b border-border" style={{
       padding: '6px 0',
     }}>
       {/* Collapsed header row */}
@@ -92,12 +91,12 @@ function SignalItem({ sig }) {
         </span>
 
         {/* Strategy name */}
-        <span style={{ color: '#94a3b8', fontFamily: 'monospace', fontSize: 10, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <span className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: 10, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {sig.strategy}
         </span>
 
         {/* Price */}
-        <span style={{ color: '#e2e8f0', fontFamily: 'monospace', fontSize: 11, fontWeight: 600, minWidth: 80, textAlign: 'right' }}>
+        <span className="text-fg" style={{ fontFamily: 'monospace', fontSize: 11, fontWeight: 600, minWidth: 80, textAlign: 'right' }}>
           ${formatNumber(sig.price, 2)}
         </span>
 
@@ -108,7 +107,7 @@ function SignalItem({ sig }) {
 
         {/* Expand chevron */}
         {hasEval && (
-          <span style={{ color: '#475569', fontSize: 10, marginLeft: 2 }}>
+          <span className="text-fg-muted" style={{ fontSize: 10, marginLeft: 2 }}>
             {expanded ? '▲' : '▼'}
           </span>
         )}
@@ -140,7 +139,7 @@ function SignalItem({ sig }) {
             </div>
           )}
           {sig.evaluation.reason && (
-            <div style={{ ...LABEL, fontSize: 9, marginTop: 4, color: '#475569' }}>
+            <div style={{ ...LABEL, fontSize: 9, marginTop: 4, color: 'var(--color-fg-muted)' }}>
               reason: {sig.evaluation.reason}
             </div>
           )}
@@ -158,7 +157,7 @@ export default function SignalLog({ signals = [] }) {
 
   if (displayed.length === 0) {
     return (
-      <div style={{ padding: '24px 0', textAlign: 'center', color: '#475569', fontFamily: 'monospace', fontSize: 12 }}>
+      <div className="text-fg-muted" style={{ padding: '24px 0', textAlign: 'center', fontFamily: 'monospace', fontSize: 12 }}>
         No signals yet — waiting for engine to trigger
       </div>
     )
@@ -171,7 +170,7 @@ export default function SignalLog({ signals = [] }) {
           <SignalItem key={`${sig.ts}-${i}`} sig={sig} />
         ))}
         {signals.length > MAX_DISPLAY && (
-          <div style={{ padding: '8px 0', textAlign: 'center', color: '#475569', fontFamily: 'monospace', fontSize: 10 }}>
+          <div className="text-fg-muted" style={{ padding: '8px 0', textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}>
             Showing last {MAX_DISPLAY} of {signals.length} signals
           </div>
         )}

@@ -92,7 +92,6 @@ const S = {
     top: 0,
     zIndex: 10,
     background: '#0f172a',
-    borderBottom: '1px solid #1e293b',
   },
   th: (active, sortable, align) => ({
     padding: '5px 6px',
@@ -111,7 +110,7 @@ const S = {
     height: ROW_H,
     display: 'grid',
     gridTemplateColumns: GRID,
-    background: odd ? '#0d1117' : 'transparent',
+    background: odd ? 'var(--color-panel-alt)' : 'transparent',
     borderBottom: '1px solid #1e293b22',
   }),
   td: (align = 'left') => ({
@@ -139,9 +138,7 @@ const S = {
   },
   select: {
     background: '#0d1320',
-    border: '1px solid #1e293b',
     borderRadius: 4,
-    color: '#94a3b8',
     fontFamily: 'monospace',
     fontSize: 11,
     padding: '3px 6px',
@@ -173,7 +170,7 @@ function renderCell(col, t) {
     case 'exit_price':
       return <span>{fmtPrice(t.exit_price)}</span>
     case 'position_size_usdt':
-      return <span style={{ color: '#e2e8f0' }}>{formatNumber(t.position_size_usdt, 2)}</span>
+      return <span className="text-fg">{formatNumber(t.position_size_usdt, 2)}</span>
     case 'exit_reason':
       return (
         <span style={{
@@ -197,7 +194,7 @@ function renderCell(col, t) {
         </span>
       )
     case 'duration_seconds':
-      return <span style={{ color: '#94a3b8' }}>{formatDuration(t.duration_seconds)}</span>
+      return <span className="text-fg-dim">{formatDuration(t.duration_seconds)}</span>
     case 'max_adverse':
       return <span style={{ color: t.max_adverse < 0 ? '#f43f5e' : '#94a3b8' }}>{formatPnl(t.max_adverse)}</span>
     case 'max_favorable':
@@ -274,6 +271,7 @@ export default function TradesDetailTable({ trades = [] }) {
       <div style={S.toolbar}>
         <span style={{ color: '#64748b' }}>REASON:</span>
         <select
+          className="border border-border text-fg-dim"
           style={S.select}
           value={reasonFilter}
           onChange={(e) => setReasonFilter(e.target.value)}
@@ -282,7 +280,7 @@ export default function TradesDetailTable({ trades = [] }) {
             <option key={r} value={r}>{r}</option>
           ))}
         </select>
-        <span style={{ color: '#475569', marginLeft: 'auto' }}>
+        <span className="text-fg-muted" style={{ marginLeft: 'auto' }}>
           {sorted.length} / {trades.length} trades
         </span>
       </div>
@@ -290,7 +288,7 @@ export default function TradesDetailTable({ trades = [] }) {
       <div ref={parentRef} style={S.scrollBox}>
         <div style={S.inner}>
           {/* Header */}
-          <div style={S.header}>
+          <div className="border-b border-border" style={S.header}>
             {COLUMNS.map((col) => {
               const active = sortField === col.key
               return (

@@ -19,7 +19,6 @@ import { formatNumber, formatPnl, formatPct } from '../../utils/formatNumber'
 
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '14px',
@@ -645,7 +644,7 @@ export default function NautilusPanel() {
   }
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       <div style={S.title}>
         <span style={{ color: '#818cf8' }}>N</span>
         <span>Nautilus Backtester</span>
@@ -1068,7 +1067,7 @@ export default function NautilusPanel() {
               {result.report_text && (
                 <>
                   <div style={S.section}>REPORT</div>
-                  <div style={{ ...S.logBox, maxHeight: 200, color: '#94a3b8' }}>
+                  <div style={{ ...S.logBox, maxHeight: 200, color: 'var(--color-fg-dim)' }}>
                     {result.report_text}
                   </div>
                 </>
