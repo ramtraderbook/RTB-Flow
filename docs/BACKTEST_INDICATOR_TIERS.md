@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*` y `bid_walls`/`ask_walls`/`nearest_*_wall`/... (3.2 DOM + WALLS) → portados, pero SCREENING-only (Cribado), no promoción. Resto de 3.2 (pulling/stacking/spoofing/...) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/... y `stacking_*`/`sat_on_*` (3.2 DOM + WALLS + STACKING) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). Resto de 3.2 (pulling/spoofing/layering/...) → deuda técnica, no usar.**
 
 ---
 
@@ -127,13 +127,40 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 
 **Trust tier: SCREENING-only** — mismo régimen que `dom_*` (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
 
-**Stacking (`stacking_*`/`sat_on_*`/`refreshing_*`) sigue como deuda técnica** hasta el PR2 de este slice (`StackingActor` + `BucketDeltaTracker`, no incluido en este PR).
+---
+
+## Módulo 3.2 STACKING (`stacking_*`/`sat_on_*`/`refreshing_*`) — Nautilus, SCREENING-only
+
+**11 keys recuperables + 3 keys `None`** desde `BucketedDepthSnapshot` (mismo actor planner slice que DOM/WALLS, `StackingActor` en `backend_nautilus/indicators/depth/stacking_actor.py`, con el cálculo de deltas delegado a `BucketDeltaTracker` en `backend_nautilus/indicators/depth/bucket_delta_tracker.py`):
+
+| Key | Backtest (bucketed) | Live (WS raw book + trades) |
+|---|---|---|
+| `stacking_bid_volume_5m` | ✅ real | ✅ real |
+| `stacking_ask_volume_5m` | ✅ real | ✅ real |
+| `stacking_bid_count_5m` | ✅ real | ✅ real |
+| `stacking_ask_count_5m` | ✅ real | ✅ real |
+| `stacking_dominant` | ✅ real | ✅ real |
+| `stacking_significant_last` | ✅ real | ✅ real |
+| `stacking_near_price` | ✅ real (viene de `mark_price` grabado) | ✅ real |
+| `stacking_zones` | ✅ real | ✅ real |
+| `stacking_direction_signal` | ✅ real | ✅ real |
+| `sat_on_bid` | ✅ real | ✅ real |
+| `sat_on_offer` | ✅ real | ✅ real |
+| `refreshing_levels` | ❌ `None` — necesita correlación EXECUTION/REMOVED_LEVEL contra el stream de trades, sin suscripción a trades en este actor | ✅ real |
+| `refreshing_active` | ❌ `None` — idem `refreshing_levels` | ✅ real |
+| `refreshing_side` | ❌ `None` — idem `refreshing_levels` | ✅ real |
+
+Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuelven a `None` en el registry (una estrategia YAML que los referencia queda con esa condición no cumplida, no con un valor inventado), y el actor emite un warning de cobertura **una sola vez** por corrida: `depth(backtest): refreshing_levels/refreshing_active/refreshing_side unavailable -> None (no raw-trade subscription, no EXECUTION correlation)`.
+
+**Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM. **Threshold DIFERENTE al legacy `StackingDetector`**: `StackingActor` deriva significancia con el mismo umbral z-score-MAD adaptativo que WALLS (`z >= Z_SIG=2.0` sobre la población de deltas positivos del snapshot actual, con piso absoluto `SIG_FLOOR_BTC=0.5` cuando la población no alcanza `MIN_POPULATION`), en vez de las constantes estáticas del legacy (`STACKING_SIGNIFICANT_BTC=0.5` fijo). Por diseño, la parity contra legacy es un chequeo suelto (mismo orden de magnitud sobre las keys derivadas de deltas), **no** igualdad exacta — ver `backend_nautilus/tests/test_stacking_parity.py`.
+
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
 
 ---
 
-## Tier 3 — DEUDA TÉCNICA (no usar) (~123 indicadores)
+## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)
 
-**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `stacking_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall` YA portado, ver sección arriba). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
+**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall` y `stacking_*`/`sat_on_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
 
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
 - El modo `full` del backtester Legacy (depth solo se procesa ahí).
