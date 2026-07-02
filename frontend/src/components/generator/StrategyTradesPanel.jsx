@@ -12,7 +12,7 @@ import useStrategyTrades from '../../hooks/useStrategyTrades'
 import VirtualizedTradesTable from './VirtualizedTradesTable'
 import TradeDetailDrawer from './TradeDetailDrawer'
 import { useState } from 'react'
-import { formatPnl, formatPct, formatDuration } from '../../utils/formatNumber'
+import { formatPnl, formatDuration } from '../../utils/formatNumber'
 import { formatNumber } from '../../utils/formatNumber'
 
 // ── Colores semánticos ────────────────────────────────────────────────────────
@@ -23,9 +23,7 @@ const wrColor  = (v) => v >= 55 ? '#22c55e' : v >= 45 ? '#f59e0b' : '#ef4444'
 
 function StatCard({ label, value, color, hint }) {
   return (
-    <div style={{
-      background: '#0d1117',
-      border: '1px solid #1e293b',
+    <div className="bg-panel-alt border border-border" style={{
       borderRadius: 6,
       padding: '8px 12px',
       minWidth: 110,
@@ -230,9 +228,7 @@ export default function StrategyTradesPanel({
   } = useStrategyTrades(strategyId, { pageSize: 100 })
 
   return (
-    <div style={{
-      background: '#111827',
-      border: '1px solid #1e293b',
+    <div className="bg-panel border border-border" style={{
       borderRadius: 8,
       padding: '14px 16px',
       fontFamily: 'monospace',

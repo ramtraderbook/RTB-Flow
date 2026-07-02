@@ -299,14 +299,12 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }) {
       </div>
 
       {/* Código YAML */}
-      <div style={{
+      <div className="border border-border text-fg-dim" style={{
         background: '#020617',
-        border: '1px solid #1e293b',
         borderRadius: 4,
         padding: '10px 12px',
         fontFamily: 'monospace',
         fontSize: 10,
-        color: '#94a3b8',
         maxHeight: 260,
         overflowY: 'auto',
         whiteSpace: 'pre',
@@ -380,7 +378,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 })
           <span style={{ color: '#93c5fd', fontWeight: 'bold', fontSize: 13 }}>
             {strategy?.strategy_name || '—'}
           </span>
-          <span style={{ color: '#475569', fontSize: 10, marginLeft: 10 }}>
+          <span className="text-fg-muted" style={{ fontSize: 10, marginLeft: 10 }}>
             ID #{strategy?.id} | {strategy?.direction} | {fit?.backtest_mode?.toUpperCase()}
           </span>
         </div>

@@ -10,7 +10,6 @@ import LLMReasoningPanel from './LLMReasoningPanel'
 
 const S = {
   empty: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '32px 16px',
@@ -38,7 +37,6 @@ const S = {
     display: 'flex',
     flexDirection: 'column',
     gap: 6,
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 6,
     padding: '10px 12px',
@@ -194,7 +192,7 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
   }
 
   return (
-    <div style={S.progressSection}>
+    <div className="bg-panel" style={S.progressSection}>
       {/* Header row: titulo + elapsed */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
         <span style={{ color: '#9ca3af', fontSize: 10, letterSpacing: '0.05em' }}>PROGRESO LLM</span>
@@ -385,7 +383,7 @@ export default function LLMResultsPanel() {
 
   if (!runId) {
     return (
-      <div style={S.empty}>
+      <div className="bg-panel" style={S.empty}>
         Configura un run LLM y presiona "Iniciar LLM" para empezar.
       </div>
     )

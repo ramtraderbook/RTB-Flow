@@ -24,7 +24,7 @@ const S = {
     gap: 12,
   },
   title: { color: '#93c5fd', fontWeight: 'bold', fontSize: 13 },
-  subtitle: { color: '#475569', fontSize: 10, marginLeft: 10 },
+  subtitle: { fontSize: 10, marginLeft: 10 },
   tabs: { display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' },
   tab: (active) => ({
     background: active ? '#1e293b' : 'transparent',
@@ -313,7 +313,7 @@ export default function LLMReasoningPanel({ iteration }) {
       <div style={S.header}>
         <div>
           <span style={S.title}>{iteration.strategy_name || '—'}</span>
-          <span style={S.subtitle}>
+          <span className="text-fg-muted" style={S.subtitle}>
             ITER #{iteration.iteration ?? iteration.iteration_number ?? '—'} | {m.direction} | {(m.backtest_mode || '—').toString().toUpperCase()}
           </span>
         </div>

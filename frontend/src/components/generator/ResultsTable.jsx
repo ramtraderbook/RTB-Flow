@@ -8,11 +8,6 @@ import StrategyTradesPanel from './StrategyTradesPanel'
 
 const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
 const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
-const fmtSign = (v, d = 2) => {
-  if (v == null) return '—'
-  const s = v >= 0 ? '+' : ''
-  return `${s}${formatNumber(v, d)}`
-}
 
 // ── Colores condicionales ─────────────────────────────────────────────────────
 
@@ -76,7 +71,6 @@ const COLUMNS = [
 
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '12px 14px',
@@ -439,7 +433,7 @@ export default function ResultsTable() {
   // ── Render ───────────────────────────────────────────────────────────────
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       <div style={S.header}>
         <div style={S.title}>
           Estrategias
@@ -510,7 +504,7 @@ export default function ResultsTable() {
               border: '1px solid #475569', borderRadius: 4, padding: '2px 4px', fontSize: 12,
             }}
           />
-          <span style={{ color: '#94a3b8', fontSize: 11 }}>
+          <span className="text-fg-dim" style={{ fontSize: 11 }}>
             de {screeningCount} SCREENING · con Replay Nautilus fresco
           </span>
           <button

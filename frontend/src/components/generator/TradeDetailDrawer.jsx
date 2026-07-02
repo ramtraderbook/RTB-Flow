@@ -10,8 +10,6 @@ import {
 } from '../../utils/formatNumber'
 
 const C = {
-  bg: '#111827',
-  alt: '#0d1117',
   border: '#1e293b',
   text: '#e2e8f0',
   muted: '#94a3b8',
@@ -66,8 +64,8 @@ function Badge({ children, color }) {
 
 function Section({ title, children }) {
   return (
-    <section style={{ background: C.alt, border: `1px solid ${C.border}`, borderRadius: 6, padding: 10 }}>
-      <div style={{ color: C.dim, fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', marginBottom: 8 }}>
+    <section className="bg-panel-alt border border-border" style={{ borderRadius: 6, padding: 10 }}>
+      <div className="text-fg-muted" style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', marginBottom: 8 }}>
         {title}
       </div>
       {children}
@@ -91,10 +89,10 @@ function ExcursionBar({ label, value, color, scaleMax, negative = false }) {
   return (
     <div style={{ marginBottom: 8 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-        <span style={{ color: C.muted }}>{label}</span>
+        <span className="text-fg-dim">{label}</span>
         <span style={{ color }}>{money(value, { sign: !negative })}</span>
       </div>
-      <div style={{ height: 8, background: '#020617', borderRadius: 999, overflow: 'hidden', border: `1px solid ${C.border}` }}>
+      <div className="border border-border" style={{ height: 8, background: '#020617', borderRadius: 999, overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${width}%`, background: color, opacity: 0.9 }} />
       </div>
     </div>
@@ -131,16 +129,14 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
         @keyframes rtbDrawerFade { from { opacity: 0; } to { opacity: 1; } }
       `}</style>
       <aside
+        className="bg-panel border-l border-border text-fg"
         style={{
           position: 'absolute',
           top: 0,
           right: 0,
           width: 'min(480px, 96vw)',
           height: '100%',
-          background: C.bg,
-          borderLeft: `1px solid ${C.border}`,
           boxShadow: '-18px 0 40px rgba(0,0,0,0.45)',
-          color: C.text,
           fontFamily: 'monospace',
           overflowY: 'auto',
           padding: 16,
@@ -150,10 +146,10 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
       >
         <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div>
-            <div style={{ color: C.text, fontSize: 14, fontWeight: 800 }}>Trade #{trade.trade_idx}</div>
-            <div style={{ color: C.dim, fontSize: 10 }}>ID {trade.trade_id ?? trade.id}</div>
+            <div className="text-fg" style={{ fontSize: 14, fontWeight: 800 }}>Trade #{trade.trade_idx}</div>
+            <div className="text-fg-muted" style={{ fontSize: 10 }}>ID {trade.trade_id ?? trade.id}</div>
           </div>
-          <button onClick={onClose} style={{ background: 'transparent', border: `1px solid ${C.border}`, color: C.muted, borderRadius: 4, padding: '4px 8px', cursor: 'pointer' }}>✕</button>
+          <button onClick={onClose} className="border border-border text-fg-dim" style={{ background: 'transparent', borderRadius: 4, padding: '4px 8px', cursor: 'pointer' }}>✕</button>
         </header>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -178,7 +174,7 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
             <Field label="Entry fee" value={money(trade.entry_fee, { negative: true })} color="#fca5a5" />
             <Field label="Exit fee" value={money(trade.exit_fee, { negative: true })} color="#fca5a5" />
             <Field label="Total fees" value={money(trade.fees, { negative: true })} color="#fca5a5" />
-            <div style={{ height: 1, background: C.border, margin: '6px 0' }} />
+            <div className="bg-border" style={{ height: 1, margin: '6px 0' }} />
             <Field label="PnL Net" value={`${money(trade.pnl_net, { sign: true })}  (${formatPct(trade.pnl_pct)})`} color={pnlColor(trade.pnl_net)} strong />
           </Section>
 

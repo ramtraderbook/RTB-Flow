@@ -8,7 +8,6 @@ import { useState, useEffect, useRef } from 'react'
 
 const styles = {
   panel: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: 12,
@@ -108,7 +107,6 @@ const styles = {
     fontFamily: 'monospace',
     fontSize: 9,
     background: '#020617',
-    color: '#94a3b8',
     padding: 6,
     marginTop: 6,
     borderRadius: 3,
@@ -285,7 +283,7 @@ function CachePanel() {
 
   if (!status) {
     return (
-      <div style={styles.panel}>
+      <div className="bg-panel" style={styles.panel}>
         <div style={styles.header}>
           <div style={styles.title}>Indicator Cache</div>
         </div>
@@ -309,7 +307,7 @@ function CachePanel() {
   const isActive = job?.status === 'running' || job?.status === 'queued'
 
   return (
-    <div style={styles.panel}>
+    <div className="bg-panel" style={styles.panel}>
       <div style={styles.header}>
         <div style={styles.title}>Indicator Cache · {status.symbol} {status.mode}</div>
         <button style={styles.btnSecondary} onClick={fetchStatus} disabled={busy}>↻</button>
@@ -459,7 +457,7 @@ function CachePanel() {
         </div>
         {/* Nautilus coverage summary (populated from /nautilus-status) */}
         {nautilusStatus && (
-          <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 4 }}>
+          <div className="text-fg-dim" style={{ fontSize: 10, marginTop: 4 }}>
             Nautilus coverage: {nautilusStatus.has_full_coverage ? 'FULL' : `${(nautilusStatus.uncovered_dates || []).length} gaps`} 
             {nautilusStatus.build_command && ` · cmd: ${nautilusStatus.build_command}`}
           </div>
