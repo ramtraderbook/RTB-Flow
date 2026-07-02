@@ -92,6 +92,17 @@ _DOM_ACTOR_KEYS: frozenset[str] = frozenset({
     "dom_best_bid", "dom_spread", "dom_spread_ticks",
 })
 
+# The 13 wall key names WallActor publishes (slice 2 PR1, design §3.3/§7).
+# Checked BEFORE the `_DEPTH_PREFIXES` carve-out because `nearest_bid_wall`/
+# `nearest_ask_wall` would otherwise wrongly match the `nearest_` prefix and
+# fall through to unsupported.
+_WALL_ACTOR_KEYS: frozenset[str] = frozenset({
+    "bid_walls", "ask_walls", "bid_wall_count", "ask_wall_count",
+    "bid_wall_near_price", "ask_wall_near_price", "nearest_bid_wall",
+    "nearest_ask_wall", "wall_dominant", "thick_wall_bid", "thick_wall_ask",
+    "wall_total_bid_qty", "wall_total_ask_qty",
+})
+
 # Trust tier surfaced on depth-actor plan entries so downstream tooling never
 # mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
 DEPTH_ACTOR_TRUST_TIER: str = "SCREENING"
@@ -136,14 +147,17 @@ class ActorPlan:
         """Trust tier metadata per actor — SCREENING-only actors flagged here.
 
         Downstream tooling (result metadata, promotion gates) must never
-        mistake DepthSnapshotActor's bucketed-DOM coverage for VALIDATED
-        (design D2/D6). Only DepthSnapshotActor carries a non-default tier
-        in this slice; absence of an entry means the default (VALIDATED-
+        mistake DepthSnapshotActor's bucketed-DOM coverage (or WallActor's
+        bucket-floor wall coverage, slice 2 PR1) for VALIDATED (design
+        D2/D6, §7). Absence of an entry means the default (VALIDATED-
         eligible) canonical tier applies.
         """
+        tiers: dict[str, str] = {}
         if "DepthSnapshotActor" in self.actors:
-            return {"DepthSnapshotActor": DEPTH_ACTOR_TRUST_TIER}
-        return {}
+            tiers["DepthSnapshotActor"] = DEPTH_ACTOR_TRUST_TIER
+        if "WallActor" in self.actors:
+            tiers["WallActor"] = DEPTH_ACTOR_TRUST_TIER
+        return tiers
 
     @property
     def coverage_pct(self) -> float:
@@ -260,6 +274,8 @@ def plan_for_strategies(
         compat_actors = list(FULL_ACTOR_ORDER)
         if any("DepthSnapshotActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("DepthSnapshotActor")
+        if any("WallActor" in _actors_for_ref(ref) for ref in refs):
+            compat_actors.append("WallActor")
         return ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
@@ -282,6 +298,8 @@ def plan_for_strategies(
     ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
     if "DepthSnapshotActor" in actor_set:
         ordered_actors.append("DepthSnapshotActor")
+    if "WallActor" in actor_set:
+        ordered_actors.append("WallActor")
 
     return ActorPlan(
         actors=ordered_actors,
@@ -306,6 +324,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if key in _DOM_ACTOR_KEYS:
         return {"DepthSnapshotActor"}
+
+    if key in _WALL_ACTOR_KEYS:
+        return {"WallActor"}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()

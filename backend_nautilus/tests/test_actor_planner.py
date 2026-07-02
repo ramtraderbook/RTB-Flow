@@ -64,10 +64,10 @@ def _plan_for(name: str, mode: str = "precise"):
 # Actors present in IMPLICIT_CONTEXT_ACTORS that are also mapped by indicator refs.
 # Explicit actors needed by strategies beyond the implicit set.
 STRATEGY_EXPLICIT_ACTORS: dict[str, set[str]] = {
-    "momentum_long": {"AbsorptionActor", "DepthSnapshotActor"},
+    "momentum_long": {"AbsorptionActor", "DepthSnapshotActor", "WallActor"},
     "institutional_divergence_long": set(),
     "trapped_squeeze_long": {"TrappedActor", "DepthSnapshotActor"},
-    "sweep_continuation_long": {"SweepActor", "AggressiveOrderTrackerActor"},
+    "sweep_continuation_long": {"SweepActor", "AggressiveOrderTrackerActor", "WallActor"},
     "absorption_fade_long": {"AbsorptionActor"},
     "squeeze_breakout": set(),
     "vpoc_4h_breakout_long": {"VwapMultiperiodActor", "GeneralAccumulatorsActor"},
@@ -191,13 +191,14 @@ def test_dependency_plan_includes_strategy_explicit_actors(strategy_name):
 def test_dependency_plan_is_subset_of_full_plan(strategy_name):
     """Dependency plan must be a subset of full plan — never contain extra actors.
 
-    DepthSnapshotActor is the one intentional exception: it is additive/gated
-    (design D2/D6), NOT part of FULL_ACTOR_ORDER's canonical 22, and appended
-    only when a strategy references a dom_* key DepthSnapshotActor publishes.
+    DepthSnapshotActor and WallActor are the intentional exceptions: both are
+    additive/gated (design D2/D6, slice 2 §7), NOT part of FULL_ACTOR_ORDER's
+    canonical 22, and appended only when a strategy references a key they
+    publish (dom_* / wall keys respectively).
     """
     plan = _plan_for(strategy_name)
     full_set = set(full_actor_plan().actors)
-    plan_set = set(plan.actors) - {"DepthSnapshotActor"}
+    plan_set = set(plan.actors) - {"DepthSnapshotActor", "WallActor"}
     extra = plan_set - full_set
     assert not extra, (
         f"'{strategy_name}' dependency plan has actors NOT in full plan: {extra}"
@@ -241,25 +242,36 @@ def test_ordering_delta_before_oi_signals(strategy_name):
 def test_ordering_respects_full_actor_order(strategy_name):
     """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER.
 
-    DepthSnapshotActor is order-independent (design "Append the depth actor
-    after the 22 canonical actors") — it is not in FULL_ACTOR_ORDER, so it is
-    excluded from this check and instead asserted to always be last.
+    DepthSnapshotActor and WallActor are order-independent (design "Append the
+    depth actor after the 22 canonical actors" / slice 2 §7) — neither is in
+    FULL_ACTOR_ORDER, so both are excluded from this check and instead
+    asserted to trail the canonical actors, in append order (Depth before
+    Wall — mirrors actor_planner.py's append sequence).
     """
     plan = _plan_for(strategy_name)
     full_map = {actor: i for i, actor in enumerate(FULL_ACTOR_ORDER)}
+    trailing_actors = {"DepthSnapshotActor", "WallActor"}
     prev_idx = -1
+    trailing_seen: list[str] = []
     for actor in plan.actors:
-        if actor == "DepthSnapshotActor":
-            assert plan.actors[-1] == "DepthSnapshotActor", (
-                f"'{strategy_name}': DepthSnapshotActor must be appended last"
-            )
+        if actor in trailing_actors:
+            trailing_seen.append(actor)
             continue
+        assert not trailing_seen, (
+            f"'{strategy_name}': canonical actor '{actor}' appears after "
+            f"trailing actor(s) {trailing_seen} — must be appended last"
+        )
         cur_idx = full_map[actor]
         assert cur_idx > prev_idx, (
             f"'{strategy_name}': actor '{actor}' at FULL_ORDER idx {cur_idx} "
             f"appears after prev idx {prev_idx} — plan ordering violated"
         )
         prev_idx = cur_idx
+    # Trailing actors, when present, must appear in append order (Depth, Wall).
+    expected_trailing = [a for a in ("DepthSnapshotActor", "WallActor") if a in trailing_seen]
+    assert trailing_seen == expected_trailing, (
+        f"'{strategy_name}': trailing actor order {trailing_seen} != expected {expected_trailing}"
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -267,14 +279,18 @@ def test_ordering_respects_full_actor_order(strategy_name):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def test_momentum_long_depth_indicators_unsupported_in_precise_liq_not():
-    """momentum_long uses sat_on_bid, nearest_bid_wall — still flagged (not
-    implemented by DepthSnapshotActor, D7 program-level scope).
+    """momentum_long uses sat_on_bid — still flagged (not implemented until
+    StackingActor ports it, slice 2 PR2, program-level scope).
     dom_imbalance_pct is NOW supported (DepthSnapshotActor, design D2).
+    nearest_bid_wall is NOW supported (WallActor, slice 2 PR1, design §3.3).
     liq_cascade_active is NOW supported (LiquidationActor ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
     assert "sat_on_bid" in unsupported_keys
-    assert "nearest_bid_wall" in unsupported_keys
+    # nearest_bid_wall is NO LONGER unsupported (WallActor, slice 2 PR1)
+    assert "nearest_bid_wall" not in unsupported_keys, (
+        "nearest_bid_wall should NOT be unsupported after WallActor port"
+    )
     # dom_imbalance_pct is NO LONGER unsupported
     assert "dom_imbalance_pct" not in unsupported_keys, (
         "dom_imbalance_pct should NOT be unsupported after DepthSnapshotActor port"
@@ -308,12 +324,13 @@ def test_depth_indicators_not_unsupported_in_full_mode():
 
 
 def test_mixed_depth_and_orderflow_unsupported_in_precise_liq_not():
-    """Strategy with depth and orderflow indicators — dom_imbalance_pct and
-    liq_* no longer unsupported; sat_on_bid/nearest_bid_wall still are."""
+    """Strategy with depth and orderflow indicators — dom_imbalance_pct,
+    nearest_bid_wall, and liq_* no longer unsupported; sat_on_bid still is
+    (StackingActor, slice 2 PR2, not yet ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
     assert "sat_on_bid" in unsupported_keys
-    assert "nearest_bid_wall" in unsupported_keys
+    assert "nearest_bid_wall" not in unsupported_keys
     assert "dom_imbalance_pct" not in unsupported_keys
     # liq_cascade_active is NO LONGER unsupported
     assert "liq_cascade_active" not in unsupported_keys
@@ -585,18 +602,21 @@ def test_metadata_includes_actor_dependencies_manifest():
 
 
 def test_compat_mode_uses_full_plan_but_flags_unsupported():
-    """compat mode uses full canonical plan + gated DepthSnapshotActor, flags unsupported."""
+    """compat mode uses full canonical plan + gated DepthSnapshotActor/WallActor,
+    flags unsupported."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 23 canonical + DepthSnapshotActor: momentum_long references dom_imbalance_pct,
-    # so the gated depth actor is appended in compat mode too (else the plan would
-    # report dom_* supported while never building the publishing actor).
-    assert len(plan.actors) == 24
+    # 23 canonical + DepthSnapshotActor + WallActor: momentum_long references
+    # dom_imbalance_pct and nearest_bid_wall, so both gated depth actors are
+    # appended in compat mode too (else the plan would report those keys
+    # supported while never building the publishing actors).
+    assert len(plan.actors) == 25
     assert "DepthSnapshotActor" in plan.actors
-    assert len(plan.unsupported) > 0  # still reports unsupported indicators (depth only)
+    assert "WallActor" in plan.actors
+    assert len(plan.unsupported) > 0  # still reports unsupported indicators (sat_on_bid)
 
 
 def test_full_actor_plan_validation_status_is_validated():
@@ -672,12 +692,16 @@ def test_liq_short_volume_1h_maps_to_liquidation_actor():
 
 
 def test_compat_mode_uses_full_plan_with_liquidation_actor():
-    """compat mode uses full canonical plan + gated DepthSnapshotActor, flags depth as unsupported."""
+    """compat mode uses full canonical plan + gated DepthSnapshotActor/WallActor,
+    flags remaining depth (sat_on_bid) as unsupported."""
     plan = plan_for_strategies(
         [_load_strategy("momentum_long")],
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    assert len(plan.actors) == 24  # 23 canonical + gated DepthSnapshotActor (dom_imbalance_pct)
+    # 23 canonical + gated DepthSnapshotActor (dom_imbalance_pct) + gated
+    # WallActor (nearest_bid_wall).
+    assert len(plan.actors) == 25
     assert "LiquidationActor" in plan.actors
     assert "DepthSnapshotActor" in plan.actors
+    assert "WallActor" in plan.actors
