@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useTfLink, tfHighlight } from '../hooks/useTfLink'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
@@ -82,6 +83,7 @@ function diagonalBadge(dBuy, dSell) {
 
 export default function ImbalanceTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const { hoveredTf, rowProps } = useTfLink()
 
   const anyStacked = TIMEFRAMES.some(
     (tf) => of[`imbalance_stacked_buy_${tf}`] || of[`imbalance_stacked_sell_${tf}`]
@@ -179,11 +181,14 @@ export default function ImbalanceTable() {
                 {/* Main row */}
                 <div
                   className="grid px-3 py-1 items-center"
+                  {...rowProps(tf)}
                   style={{
                     gridTemplateColumns: '38px 44px 44px 48px 60px 54px 54px',
                     backgroundColor: rowHighlight,
                     borderBottom: '1px solid #0d1520',
                     fontSize: '11px',
+                    transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
+                    ...tfHighlight(tf === hoveredTf, tf),
                   }}
                 >
                   {/* TF */}
