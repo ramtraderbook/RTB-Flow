@@ -44,18 +44,17 @@ export default function Footer() {
 
   return (
     <footer
-      className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-between px-5"
+      className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-between px-5 border-t border-border"
       style={{
         backgroundColor: '#0d1320',
-        borderTop: '1px solid #1e293b',
         height: '32px',
       }}
     >
-      <span className="font-mono text-sm" style={{ color: '#475569' }}>
+      <span className="font-mono text-sm text-fg-muted">
         UTC {utcTime}
       </span>
-      <span className="font-mono text-sm" style={{ color: '#475569' }}>
-        Msgs/s: <span style={{ color: '#94a3b8' }}>{tradesPerSec}</span>
+      <span className="font-mono text-sm text-fg-muted">
+        Msgs/s: <span className="text-fg-dim">{tradesPerSec}</span>
       </span>
       <span className="text-sm" style={{ color: '#334155' }}>
         RamTraderBook Flow v1.0

@@ -3,10 +3,7 @@ import { formatNumber } from '../utils/format'
 import useStore from '../hooks/useStore'
 
 // ── Constantes visuales ────────────────────────────────────────────────────
-const BG          = '#111827'
-const BG_HEADER   = '#0d1117'
 const BORDER      = '#1e293b'
-const TEXT        = '#e2e8f0'
 const TEXT_DIM    = '#94a3b8'
 const GREEN       = '#22c55e'
 const RED         = '#ef4444'
@@ -54,7 +51,7 @@ function formatQty(qty) {
 
 // ── Fila ───────────────────────────────────────────────────────────────────
 
-function ChangeRow({ row, side, maxActivity }) {
+function ChangeRow({ row, maxActivity }) {
   const { price, added, subtracted } = row
   const addedPct = maxActivity > 0 ? Math.min(100, (added / maxActivity) * 100) : 0
   const subPct   = maxActivity > 0 ? Math.min(100, (subtracted / maxActivity) * 100) : 0
@@ -62,23 +59,20 @@ function ChangeRow({ row, side, maxActivity }) {
   return (
     <tr>
       {/* Price */}
-      <td style={{
-        color: TEXT_DIM,
+      <td className="border-b border-border text-fg-dim" style={{
         fontFamily: 'monospace',
         fontSize: '10px',
         padding: '2px 4px',
         textAlign: 'left',
         whiteSpace: 'nowrap',
-        borderBottom: `1px solid ${BORDER}`,
       }}>
         {formatPrice(price)}
       </td>
 
       {/* Added — barra a la izquierda con texto a la derecha */}
-      <td style={{
+      <td className="border-b border-border" style={{
         padding: '0',
         position: 'relative',
-        borderBottom: `1px solid ${BORDER}`,
         height: 18,
       }}>
         {added > 0 && (
@@ -105,10 +99,9 @@ function ChangeRow({ row, side, maxActivity }) {
       </td>
 
       {/* Subtracted — barra a la izquierda con texto a la izquierda */}
-      <td style={{
+      <td className="border-b border-border" style={{
         padding: '0',
         position: 'relative',
-        borderBottom: `1px solid ${BORDER}`,
         height: 18,
       }}>
         {subtracted > 0 && (
@@ -156,39 +149,34 @@ function SideHeader({ side }) {
   const color = side === 'bid' ? GREEN : RED
   const label = side === 'bid' ? 'BID' : 'ASK'
   return (
-    <tr style={{ background: BG_HEADER }}>
-      <th style={{
+    <tr className="bg-panel-alt">
+      <th className="border-b border-border" style={{
         color,
         fontSize: '9px',
         fontWeight: 700,
         padding: '3px 4px',
         textAlign: 'left',
         letterSpacing: '0.08em',
-        borderBottom: `1px solid ${BORDER}`,
       }}>
         {label}
       </th>
-      <th style={{
-        color: TEXT_DIM,
+      <th className="border-b border-border text-fg-dim" style={{
         fontSize: '9px',
         fontWeight: 500,
         padding: '3px 4px',
         textAlign: 'right',
         letterSpacing: '0.05em',
         textTransform: 'uppercase',
-        borderBottom: `1px solid ${BORDER}`,
       }}>
         ADDED
       </th>
-      <th style={{
-        color: TEXT_DIM,
+      <th className="border-b border-border text-fg-dim" style={{
         fontSize: '9px',
         fontWeight: 500,
         padding: '3px 4px',
         textAlign: 'left',
         letterSpacing: '0.05em',
         textTransform: 'uppercase',
-        borderBottom: `1px solid ${BORDER}`,
       }}>
         SUBTRACTED
       </th>
@@ -326,10 +314,8 @@ export default function OrderBookChangesTable() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}>
       {/* Selector de window y bucket */}
-      <div style={{
+      <div className="border-b border-border bg-panel-alt" style={{
         padding: '4px 8px',
-        borderBottom: `1px solid ${BORDER}`,
-        background: BG_HEADER,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'flex-end',
@@ -347,10 +333,9 @@ export default function OrderBookChangesTable() {
         <button
           onClick={centerOnPrice}
           title="Centrar en precio actual"
+          className="border border-border text-fg-dim"
           style={{
             background:    'transparent',
-            color:         TEXT_DIM,
-            border:        `1px solid ${BORDER}`,
             borderRadius:  '3px',
             padding:       '1px 5px',
             fontSize:      '10px',
@@ -413,10 +398,9 @@ export default function OrderBookChangesTable() {
 
       {/* Aviso de gaps de grabación — solo si la ventana efectiva << solicitada */}
       {showWindowWarning && (
-        <div style={{
+        <div className="border-b border-border" style={{
           padding: '3px 8px',
           background: 'rgba(245,158,11,0.08)',
-          borderBottom: `1px solid ${BORDER}`,
           color: PIVOT_COLOR,
           fontSize: '9px',
           fontFamily: 'monospace',
@@ -429,9 +413,9 @@ export default function OrderBookChangesTable() {
       )}
 
       {/* Cuerpo */}
-      <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', background: BG }}>
+      <div ref={scrollRef} className="bg-panel" style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
         {!hasData && !loading && (
-          <div style={{ color: TEXT_DIM, fontSize: '10px', padding: '12px 8px', textAlign: 'center', fontStyle: 'italic' }}>
+          <div className="text-fg-dim" style={{ fontSize: '10px', padding: '12px 8px', textAlign: 'center', fontStyle: 'italic' }}>
             {error ? `Error: ${error}` : (data.snapshotCount < 2
               ? `Sin datos suficientes — ${data.snapshotCount} snapshot${data.snapshotCount === 1 ? '' : 's'} continuo${data.snapshotCount === 1 ? '' : 's'} en ventana (total ${data.totalSnapshotsInWindow})`
               : 'Sin cambios netos significativos en la ventana')}
@@ -452,7 +436,7 @@ export default function OrderBookChangesTable() {
             <tbody>
               {sortedAsks.length === 0 ? (
                 <tr>
-                  <td colSpan={3} style={{ color: TEXT_DIM, fontSize: '10px', padding: '4px', textAlign: 'center', fontStyle: 'italic' }}>
+                  <td colSpan={3} className="text-fg-dim" style={{ fontSize: '10px', padding: '4px', textAlign: 'center', fontStyle: 'italic' }}>
                     Sin cambios ask
                   </td>
                 </tr>
@@ -473,7 +457,7 @@ export default function OrderBookChangesTable() {
               <SideHeader side="bid" />
               {sortedBids.length === 0 ? (
                 <tr>
-                  <td colSpan={3} style={{ color: TEXT_DIM, fontSize: '10px', padding: '4px', textAlign: 'center', fontStyle: 'italic' }}>
+                  <td colSpan={3} className="text-fg-dim" style={{ fontSize: '10px', padding: '4px', textAlign: 'center', fontStyle: 'italic' }}>
                     Sin cambios bid
                   </td>
                 </tr>

@@ -10,7 +10,6 @@ const API = '/api'
 
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '12px 16px',
@@ -122,7 +121,6 @@ export default function BacktestPanel() {
     startBacktest,
     cancelBacktest,
     loadStatus,
-    reset,
   } = useBacktestStore()
 
   const isRunning = status === 'running'
@@ -262,7 +260,7 @@ export default function BacktestPanel() {
   const trades = result?.trades || []
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       {/* Header */}
       <div style={S.header}>
         <span style={S.title}>📊 BACKTESTING</span>

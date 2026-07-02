@@ -186,16 +186,15 @@ export default function AggressiveOrders({
 
   return (
     <div
-      className="rounded flex flex-col"
-      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%' }}
+      className="rounded flex flex-col bg-panel-alt border border-border"
+      style={{ height: '100%' }}
     >
       {/* Header */}
       <div
-        className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap"
-        style={{ borderBottom: '1px solid #1e293b' }}
+        className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap border-b border-border"
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#3b82f6' }} />
-        <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">
+        <span className="text-xs font-semibold tracking-widest text-fg-dim">
           {title}
         </span>
         {tapePaused && (
@@ -265,10 +264,9 @@ export default function AggressiveOrders({
 
       {/* Column headers */}
       <div
-        className="grid font-mono flex-shrink-0 px-2 py-1"
+        className="grid font-mono flex-shrink-0 px-2 py-1 border-b border-border"
         style={{
           gridTemplateColumns: '65px 1fr 65px 55px 55px',
-          borderBottom: '1px solid #1e293b',
           color: '#334155',
           fontSize: '9px',
           fontWeight: 700,
@@ -347,12 +345,11 @@ export default function AggressiveOrders({
 
       {/* Footer */}
       <div
-        className="px-3 py-1 font-mono text-xs flex-shrink-0 flex justify-between items-center"
-        style={{ borderTop: '1px solid #1e293b', color: '#94a3b8' }}
+        className="px-3 py-1 font-mono text-xs flex-shrink-0 flex justify-between items-center border-t border-border text-fg-dim"
       >
-        <span style={{ color: '#475569' }}>Mostrando: {filteredOrders.length}</span>
+        <span className="text-fg-muted">Mostrando: {filteredOrders.length}</span>
         <DataAgeBadge timestamp={orders[0]?.timestamp} />
-        <span style={{ color: '#475569' }}>Total: {orders.length}</span>
+        <span className="text-fg-muted">Total: {orders.length}</span>
       </div>
     </div>
   )
