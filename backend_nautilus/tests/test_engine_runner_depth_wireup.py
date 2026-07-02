@@ -95,7 +95,11 @@ class TestDepthActorGatedInclusion:
         )
 
         assert not any(isinstance(a, DepthSnapshotActor) for a in actors)
-        assert len(actors) == 22, f"Expected 22 canonical actors, got {len(actors)}"
+        # 23 canonical actors (FULL_ACTOR_ORDER) — stale "22" predates the
+        # LiquidationActor port (canonical-orderflow-coverage); unrelated to
+        # this slice's WallActor wiring, corrected here since it blocks the
+        # depth-actor-wireup regression suite.
+        assert len(actors) == 23, f"Expected 23 canonical actors, got {len(actors)}"
 
 
 class TestAddDepthDataToEngine:
