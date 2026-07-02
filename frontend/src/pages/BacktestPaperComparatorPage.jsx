@@ -81,7 +81,7 @@ export default function BacktestPaperComparatorPage() {
   const windowMismatch = bothSelected && !windowsOverlap(selectedRun, selectedSession)
 
   return (
-    <div style={S.page}>
+    <div className="text-fg" style={S.page}>
       <h1 style={S.title}>BACKTEST vs PAPER — COMPARADOR</h1>
 
       <div style={S.pickers}>
@@ -132,7 +132,7 @@ export default function BacktestPaperComparatorPage() {
 }
 
 const S = {
-  page: { padding: '16px 20px', height: '100%', overflowY: 'auto', color: '#e2e8f0' },
+  page: { padding: '16px 20px', height: '100%', overflowY: 'auto' },
   title: {
     fontFamily: 'monospace',
     fontSize: 14,

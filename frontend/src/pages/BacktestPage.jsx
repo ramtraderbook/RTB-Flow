@@ -53,8 +53,8 @@ export default function BacktestPage() {
 
       {/* Análisis de Sensibilidad — próximo paso */}
       <div
+        className="bg-panel"
         style={{
-          background: '#111827',
           border: '1px dashed #1f2937',
           borderRadius: 8,
           padding: '20px 16px',
@@ -74,8 +74,8 @@ export default function BacktestPage() {
 
       {/* Análisis de Robustez — próximo paso */}
       <div
+        className="bg-panel"
         style={{
-          background: '#111827',
           border: '1px dashed #1f2937',
           borderRadius: 8,
           padding: '20px 16px',
