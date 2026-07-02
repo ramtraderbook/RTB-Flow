@@ -64,9 +64,9 @@ def _plan_for(name: str, mode: str = "precise"):
 # Actors present in IMPLICIT_CONTEXT_ACTORS that are also mapped by indicator refs.
 # Explicit actors needed by strategies beyond the implicit set.
 STRATEGY_EXPLICIT_ACTORS: dict[str, set[str]] = {
-    "momentum_long": {"AbsorptionActor"},
+    "momentum_long": {"AbsorptionActor", "DepthSnapshotActor"},
     "institutional_divergence_long": set(),
-    "trapped_squeeze_long": {"TrappedActor"},
+    "trapped_squeeze_long": {"TrappedActor", "DepthSnapshotActor"},
     "sweep_continuation_long": {"SweepActor", "AggressiveOrderTrackerActor"},
     "absorption_fade_long": {"AbsorptionActor"},
     "squeeze_breakout": set(),
@@ -163,10 +163,15 @@ def test_dependency_plan_includes_strategy_explicit_actors(strategy_name):
 
 @pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
 def test_dependency_plan_is_subset_of_full_plan(strategy_name):
-    """Dependency plan must be a subset of full plan — never contain extra actors."""
+    """Dependency plan must be a subset of full plan — never contain extra actors.
+
+    DepthSnapshotActor is the one intentional exception: it is additive/gated
+    (design D2/D6), NOT part of FULL_ACTOR_ORDER's canonical 22, and appended
+    only when a strategy references a dom_* key DepthSnapshotActor publishes.
+    """
     plan = _plan_for(strategy_name)
     full_set = set(full_actor_plan().actors)
-    plan_set = set(plan.actors)
+    plan_set = set(plan.actors) - {"DepthSnapshotActor"}
     extra = plan_set - full_set
     assert not extra, (
         f"'{strategy_name}' dependency plan has actors NOT in full plan: {extra}"
@@ -208,11 +213,21 @@ def test_ordering_delta_before_oi_signals(strategy_name):
 
 @pytest.mark.parametrize("strategy_name", ALL_TESTED_STRATEGIES)
 def test_ordering_respects_full_actor_order(strategy_name):
-    """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER."""
+    """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER.
+
+    DepthSnapshotActor is order-independent (design "Append the depth actor
+    after the 22 canonical actors") — it is not in FULL_ACTOR_ORDER, so it is
+    excluded from this check and instead asserted to always be last.
+    """
     plan = _plan_for(strategy_name)
     full_map = {actor: i for i, actor in enumerate(FULL_ACTOR_ORDER)}
     prev_idx = -1
     for actor in plan.actors:
+        if actor == "DepthSnapshotActor":
+            assert plan.actors[-1] == "DepthSnapshotActor", (
+                f"'{strategy_name}': DepthSnapshotActor must be appended last"
+            )
+            continue
         cur_idx = full_map[actor]
         assert cur_idx > prev_idx, (
             f"'{strategy_name}': actor '{actor}' at FULL_ORDER idx {cur_idx} "
@@ -226,13 +241,18 @@ def test_ordering_respects_full_actor_order(strategy_name):
 # ══════════════════════════════════════════════════════════════════════════════
 
 def test_momentum_long_depth_indicators_unsupported_in_precise_liq_not():
-    """momentum_long uses dom_*, sat_on_bid, nearest_bid_wall — flagged.
+    """momentum_long uses sat_on_bid, nearest_bid_wall — still flagged (not
+    implemented by DepthSnapshotActor, D7 program-level scope).
+    dom_imbalance_pct is NOW supported (DepthSnapshotActor, design D2).
     liq_cascade_active is NOW supported (LiquidationActor ported)."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
-    assert "dom_imbalance_pct" in unsupported_keys
     assert "sat_on_bid" in unsupported_keys
     assert "nearest_bid_wall" in unsupported_keys
+    # dom_imbalance_pct is NO LONGER unsupported
+    assert "dom_imbalance_pct" not in unsupported_keys, (
+        "dom_imbalance_pct should NOT be unsupported after DepthSnapshotActor port"
+    )
     # liq_cascade_active is NO LONGER unsupported
     assert "liq_cascade_active" not in unsupported_keys, (
         f"liq_cascade_active should NOT be unsupported after LiquidationActor port"
@@ -262,12 +282,13 @@ def test_depth_indicators_not_unsupported_in_full_mode():
 
 
 def test_mixed_depth_and_orderflow_unsupported_in_precise_liq_not():
-    """Strategy with depth and orderflow indicators — liq_* no longer unsupported."""
+    """Strategy with depth and orderflow indicators — dom_imbalance_pct and
+    liq_* no longer unsupported; sat_on_bid/nearest_bid_wall still are."""
     plan = _plan_for("momentum_long", mode="precise")
     unsupported_keys = {ref.key for ref in plan.unsupported}
-    assert "dom_imbalance_pct" in unsupported_keys
     assert "sat_on_bid" in unsupported_keys
     assert "nearest_bid_wall" in unsupported_keys
+    assert "dom_imbalance_pct" not in unsupported_keys
     # liq_cascade_active is NO LONGER unsupported
     assert "liq_cascade_active" not in unsupported_keys
 
@@ -580,10 +601,13 @@ def test_liquidation_actor_present_in_full_plan():
 
 
 def test_strategy_with_liq_and_depth_still_warning():
-    """Strategy using both liq_* AND depth indicators is still WARNING (depth unported)."""
+    """Strategy using liq_* AND a depth indicator NOT implemented by
+    DepthSnapshotActor (sat_on_bid — D7 program-level scope) is still WARNING.
+    dom_imbalance_pct itself is now supported (DepthSnapshotActor, design D2)
+    — see test_strategy_with_liq_and_dom_only_validated for that case."""
     strat = _strategy(
         _cond("orderflow", "liq_cascade_active"),
-        _cond("depth", "dom_imbalance_pct"),
+        _cond("depth", "sat_on_bid"),
     )
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     assert plan.validation_status == "WARNING", (
@@ -592,8 +616,23 @@ def test_strategy_with_liq_and_depth_still_warning():
     # liq_* should NOT be in unsupported
     unsupported_keys = {ref.key for ref in plan.unsupported}
     assert "liq_cascade_active" not in unsupported_keys
-    # depth should still be unsupported
-    assert "dom_imbalance_pct" in unsupported_keys
+    # sat_on_bid (not implemented by DepthSnapshotActor) should still be unsupported
+    assert "sat_on_bid" in unsupported_keys
+
+
+def test_strategy_with_liq_and_dom_only_validated():
+    """Strategy using liq_* AND dom_imbalance_pct (both supported) is VALIDATED —
+    proves DepthSnapshotActor is pulled in and dom_imbalance_pct resolves."""
+    strat = _strategy(
+        _cond("orderflow", "liq_cascade_active"),
+        _cond("depth", "dom_imbalance_pct"),
+    )
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED", (
+        f"Expected VALIDATED for liq+dom strategy, got {plan.validation_status}"
+    )
+    assert "DepthSnapshotActor" in plan.actors
+    assert plan.actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
 
 
 def test_liq_short_volume_1h_maps_to_liquidation_actor():

@@ -1011,6 +1011,17 @@ def build_raw_actors_and_strategy(
 
     actors = [factory for name, factory in actor_factories if _include(name)]
 
+    # DepthSnapshotActor — additive/gated ONLY (design D2/D6). Never included
+    # via the "actor_plan is None → use all actors" fallback: it must be
+    # explicitly present in actor_plan.actors (a dom_*-referencing strategy
+    # pulled it in via actor_planner.py's dependency-aware plan). This keeps
+    # the canonical 22-actor plan intact for every non-depth build, including
+    # callers that pass actor_plan=None.
+    if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
+        from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
+
+        actors.append(DepthSnapshotActor(registry=registry))
+
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
     # Backtest callers pass None → fall through to backtest_config attribute.
@@ -1035,6 +1046,39 @@ def build_raw_actors_and_strategy(
     if verbose:
         logger.info("Built %d raw Nautilus actors + strategy", len(actors))
     return actors, strategy
+
+
+def add_depth_data_to_engine(
+    engine: Any,
+    data_dir: str,
+    symbol: str,
+    date_from: str,
+    date_to: str,
+) -> int:
+    """Feed `BucketedDepthSnapshot` into a native `BacktestEngine` (native path).
+
+    Loads depth via `DataLoader.load_depth()` (already sorted by `ts_init`,
+    Task 3.1/PR1) and calls `engine.add_data(...)` — the engine sorts/
+    interleaves by `ts_init` with trades/bars automatically, the same
+    mechanism already used for `engine.add_data(trade_ticks_from_df(...))`
+    (`cache_build_core.py`). No manual merge-sort or `run_replay_loop` change
+    is needed for depth in this slice (design D4 consequence).
+
+    Caller is responsible for constructing `engine` and having already added
+    trades/bars; this only adds the depth stream. Missing depth_snapshots
+    parquet for the range is not an error — `load_depth()` returns an empty
+    list and this function is then a no-op (spec "Missing depth data does not
+    break trade replay").
+
+    Returns the number of `BucketedDepthSnapshot` instances added.
+    """
+    from backend_nautilus.backtest.data_loader import DataLoader
+
+    loader = DataLoader(data_dir=str(data_dir))
+    depths = loader.load_depth(date_from, date_to, symbol=symbol)
+    if depths:
+        engine.add_data(depths, sort=False)
+    return len(depths)
 
 
 # ── Replay loop ────────────────────────────────────────────────────────────────
