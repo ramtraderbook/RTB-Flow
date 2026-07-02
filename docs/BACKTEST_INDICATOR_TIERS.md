@@ -80,6 +80,25 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 
 ---
 
+## Módulo 3.2 Depth — matriz de estado (de un vistazo)
+
+> **Antes de escribir un YAML de depth, mirá esto.** Es la fuente única de qué indicadores del Módulo 3.2 podés usar HOY vs cuáles todavía no. Detalle por detector en las secciones de abajo. Estado espejado en Engram (`project/module-3.2-depth-nautilus-status`).
+
+| Detector | Estado | ¿Usable en YAML hoy? | Qué lo define |
+|----------|--------|----------------------|---------------|
+| **DOM** (`dom_*`) | ✅ **LISTO** (screening) | Sí — 8 keys reales + 3 en `None` (best_bid/spread/spread_ticks) | Portado; data bucketeada $100 |
+| **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
+| **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`) | Portado; ventana 5min sim-time |
+| `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
+| `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
+| `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — sin fuente para backtest |
+
+**Regla de oro:** ✅ LISTO = DOM + walls + stacking → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
+
+**Trust tier — TODO 3.2 es SCREENING-only.** Sirve para filtrar candidatos (Cribado, "¿genera señales?"), **NO** para promover a VALIDATED/paper/testnet/real hasta que exista P1.3 (fills book-aware). Ver `docs/NAUTILUS_STATUS.md` §4.2 por qué P1.3 está diferido y su gatillo.
+
+---
+
 ## Módulo 3.2 DOM (`dom_*`) — Nautilus, SCREENING-only
 
 **Fuente de datos: DOM agregado bucketed en $100, no L2 crudo.** `data/btcusdt/depth_snapshots/*.parquet` es grabado por `backend/recorder/depth_hf_recorder.py` desde `DOMProcessor` (`backend/indicators/depth/dom.py`, `GROUP_SIZE=100`) — verificado empíricamente contra el parquet real: los precios grabados son múltiplos exactos de $100 con gaps (`70200, 70100, 70000, ...`), y es común que `bid_price_0 == ask_price_0` (ambos lados comparten el bucket del mid). Cada "nivel" grabado es un bucket de $100, **no** un rung crudo del order book (finding Engram #2300). El actor Nautilus (`DepthSnapshotActor`, `backend_nautilus/indicators/depth/depth_actor.py`) consume `BucketedDepthSnapshot` — un tipo de dato Nautilus propio (`@customdataclass`) — y NO usa `OrderBookDepth10` nativo (que asumiría rungs crudos con spread real de top-of-book, dato que esta fuente no tiene).
