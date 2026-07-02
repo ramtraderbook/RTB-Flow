@@ -15,7 +15,6 @@ import { useState, useEffect } from 'react'
 
 const CARD = {
   background: '#0d1320',
-  border: '1px solid #1e293b',
   borderRadius: 6,
   padding: '10px 14px',
 }
@@ -24,7 +23,6 @@ const INPUT = {
   background: '#0a0f1a',
   border: '1px solid #334155',
   borderRadius: 4,
-  color: '#e2e8f0',
   fontFamily: 'monospace',
   fontSize: 12,
   padding: '5px 8px',
@@ -103,12 +101,13 @@ export default function ControlBar({ state }) {
   }
 
   return (
-    <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
+    <div className="border border-border" style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
       {/* Strategy selector */}
       <select
         value={selectedStrategy}
         onChange={e => setSelectedStrategy(e.target.value)}
         disabled={isRunning || stopping}
+        className="text-fg"
         style={{ ...INPUT, minWidth: 210, opacity: (isRunning || stopping) ? 0.5 : 1, cursor: (isRunning || stopping) ? 'not-allowed' : 'pointer' }}
       >
         <option value="">— Seleccionar estrategia —</option>
@@ -124,6 +123,7 @@ export default function ControlBar({ state }) {
         disabled={isRunning || stopping}
         min={0}
         step={100}
+        className="text-fg"
         style={{ ...INPUT, width: 140, opacity: (isRunning || stopping) ? 0.5 : 1 }}
         aria-label="Capital"
       />

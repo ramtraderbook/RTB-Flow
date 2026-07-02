@@ -18,7 +18,6 @@ import { useMemo } from 'react'
 
 const CARD = {
   background: '#0d1320',
-  border: '1px solid #1e293b',
   borderRadius: 6,
   padding: '12px 14px',
   marginBottom: 8,
@@ -123,7 +122,7 @@ function SessionRow({ session, selected, onSelect }) {
         style={{
           fontFamily: 'monospace',
           fontSize: 12,
-          color: isSelected ? '#e2e8f0' : '#94a3b8',
+          color: isSelected ? 'var(--color-fg)' : 'var(--color-fg-dim)',
           fontWeight: isSelected ? 700 : 400,
           flex: '1 1 auto',
           overflow: 'hidden',
@@ -139,10 +138,10 @@ function SessionRow({ session, selected, onSelect }) {
 
       {/* Capital */}
       <span
+        className="text-fg-dim"
         style={{
           fontFamily: 'monospace',
           fontSize: 11,
-          color: '#94a3b8',
           minWidth: 80,
           textAlign: 'right',
         }}
@@ -188,7 +187,7 @@ export default function SessionSelector({ sessions, selectedId, onSelect, isLoad
 
   if (isLoading) {
     return (
-      <div style={{ ...CARD, color: '#475569', fontFamily: 'monospace', fontSize: 12 }}>
+      <div className="border border-border text-fg-muted" style={{ ...CARD, fontFamily: 'monospace', fontSize: 12 }}>
         Scanning sessions...
       </div>
     )
@@ -196,22 +195,22 @@ export default function SessionSelector({ sessions, selectedId, onSelect, isLoad
 
   if (sorted.length === 0) {
     return (
-      <div style={{ ...CARD, color: '#475569', fontFamily: 'monospace', fontSize: 12 }}>
+      <div className="border border-border text-fg-muted" style={{ ...CARD, fontFamily: 'monospace', fontSize: 12 }}>
         No sessions found.
       </div>
     )
   }
 
   return (
-    <div style={CARD}>
+    <div className="border border-border" style={CARD}>
       {/* Header row */}
       <div
+        className="border-b border-border"
         style={{
           display: 'flex',
           alignItems: 'center',
           gap: 12,
           padding: '0 10px 6px',
-          borderBottom: '1px solid #1e293b',
           marginBottom: 6,
         }}
       >

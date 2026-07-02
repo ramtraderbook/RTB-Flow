@@ -28,16 +28,15 @@ function CustomTooltip({ active, payload, label }) {
   const d = payload[0]?.payload
   if (!d) return null
   return (
-    <div style={{
+    <div className="border border-border" style={{
       background: '#0d1320',
-      border: '1px solid #1e293b',
       borderRadius: 6,
       padding: '8px 12px',
       fontFamily: 'monospace',
       fontSize: 11,
     }}>
       <div style={{ color: '#64748b', marginBottom: 4 }}>{fmtAxisTime(d.ts_ms)}</div>
-      <div style={{ color: '#e2e8f0' }}>O: ${formatNumber(d.open, 2)}</div>
+      <div className="text-fg">O: ${formatNumber(d.open, 2)}</div>
       <div style={{ color: '#22c55e' }}>H: ${formatNumber(d.high, 2)}</div>
       <div style={{ color: '#f43f5e' }}>L: ${formatNumber(d.low, 2)}</div>
       <div style={{ color: '#93c5fd', fontWeight: 700 }}>C: ${formatNumber(d.close, 2)}</div>
@@ -70,9 +69,9 @@ export default function OHLCChart({ bars = [], indicators = {} }) {
 
   if (data.length === 0) {
     return (
-      <div style={{
+      <div className="text-fg-muted" style={{
         display: 'flex', alignItems: 'center', justifyContent: 'center',
-        height: 220, color: '#475569', fontFamily: 'monospace', fontSize: 12,
+        height: 220, fontFamily: 'monospace', fontSize: 12,
       }}>
         Waiting for price data...
       </div>
@@ -82,18 +81,18 @@ export default function OHLCChart({ bars = [], indicators = {} }) {
   return (
     <ResponsiveContainer width="100%" height={220}>
       <LineChart data={data} margin={{ top: 4, right: 12, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+        <CartesianGrid strokeDasharray="3 3" stroke="var(--color-border)" />
         <XAxis
           dataKey="ts_ms"
           tickFormatter={fmtAxisTime}
-          tick={{ fill: '#475569', fontSize: 9, fontFamily: 'monospace' }}
+          tick={{ fill: 'var(--color-fg-muted)', fontSize: 9, fontFamily: 'monospace' }}
           tickLine={false}
           interval="preserveStartEnd"
         />
         <YAxis
           domain={[minY, maxY]}
           tickFormatter={(v) => `$${formatNumber(v, 0)}`}
-          tick={{ fill: '#475569', fontSize: 9, fontFamily: 'monospace' }}
+          tick={{ fill: 'var(--color-fg-muted)', fontSize: 9, fontFamily: 'monospace' }}
           tickLine={false}
           axisLine={false}
           width={64}

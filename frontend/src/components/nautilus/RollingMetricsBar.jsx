@@ -10,7 +10,6 @@ import { formatNumber } from '../../utils/format'
 
 const CARD = {
   background: '#0d1320',
-  border: '1px solid #1e293b',
   borderRadius: 6,
   padding: '10px 14px',
   flex: 1,
@@ -50,10 +49,10 @@ function fmtDuration(s) {
 
 function MetricCard({ label, value, color = '#e2e8f0', sub }) {
   return (
-    <div style={CARD}>
+    <div className="border border-border" style={CARD}>
       <div style={LABEL}>{label}</div>
       <div style={{ ...VALUE, color }}>{value}</div>
-      {sub && <div style={{ color: '#475569', fontSize: 10, fontFamily: 'monospace', marginTop: 2 }}>{sub}</div>}
+      {sub && <div className="text-fg-muted" style={{ fontSize: 10, fontFamily: 'monospace', marginTop: 2 }}>{sub}</div>}
     </div>
   )
 }
