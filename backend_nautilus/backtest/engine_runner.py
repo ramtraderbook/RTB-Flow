@@ -1040,6 +1040,16 @@ def build_raw_actors_and_strategy(
 
         actors.append(StackingActor(registry=registry))
 
+    # ExhaustionActor — additive/gated ONLY (design §7, slice 2 PR3), mirrors
+    # the DepthSnapshotActor/WallActor/StackingActor appends above. Never
+    # included via the "actor_plan is None -> use all actors" fallback; must
+    # be explicitly pulled in by an exhaustion-key-referencing strategy via
+    # actor_planner.py.
+    if actor_plan is not None and "ExhaustionActor" in set(actor_plan.actors):
+        from backend_nautilus.indicators.depth.exhaustion_actor import ExhaustionActor
+
+        actors.append(ExhaustionActor(registry=registry))
+
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
     # Backtest callers pass None → fall through to backtest_config attribute.
