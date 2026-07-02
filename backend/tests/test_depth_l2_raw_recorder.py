@@ -410,3 +410,88 @@ def test_no_interference_with_depth_hf_recorder_locks_and_dirs() -> None:
 
         assert l2._base_dir != hf._depth_dir
         assert l2._writer_marker_path != hf._writer_marker_path
+
+
+# ── 9. Env-configurable retention/checkpoint/level_cap (VPS tuning) ────
+
+def test_env_config_absent_returns_empty_dict(monkeypatch) -> None:
+    """Sin env vars seteadas, el helper no override-ea nada — se preservan
+    los defaults de DepthL2RawRecorder (retention_days=7, checkpoint=1.0,
+    level_cap=0)."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    assert _depth_l2_raw_recorder_config_from_env() == {}
+
+
+def test_env_config_retention_days_honored(monkeypatch) -> None:
+    """DEPTH_L2_RAW_RETENTION_DAYS=30 → recorder instanciado con
+    retention_days=30 (tuning de VPS sin tocar código)."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "30")
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert config == {"retention_days": 30}
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._retention_days == 30
+    # Defaults preservados para lo que no vino de env
+    assert rec._checkpoint_interval_s == 1.0
+    assert rec._level_cap == 0
+
+
+def test_env_config_all_three_honored(monkeypatch) -> None:
+    """Las 3 env vars combinadas se propagan al constructor del recorder."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "90")
+    monkeypatch.setenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", "2.5")
+    monkeypatch.setenv("DEPTH_L2_RAW_LEVEL_CAP", "50")
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert config == {
+        "retention_days": 90,
+        "checkpoint_interval_s": 2.5,
+        "level_cap": 50,
+    }
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._retention_days == 90
+    assert rec._checkpoint_interval_s == 2.5
+    assert rec._level_cap == 50
+
+
+def test_env_config_invalid_value_falls_back_to_default(monkeypatch, caplog) -> None:
+    """Un valor no parseable no crashea — se omite del dict override (default
+    del constructor queda vigente) y se loguea un warning."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "not-a-number")
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "retention_days" not in config
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._retention_days == 7  # default preservado
+
+
+def test_status_surfaces_effective_config(tmp_path) -> None:
+    """get_status() ya expone retention_days/checkpoint_interval_s/level_cap
+    bajo 'config' — el operador puede verificar en el VPS qué está corriendo
+    sin adivinar."""
+    rec = DepthL2RawRecorder(
+        data_dir=str(tmp_path), symbol="btcusdt",
+        retention_days=45, checkpoint_interval_s=3.0, level_cap=20,
+    )
+    status = rec.get_status()
+    assert status["config"]["retention_days"] == 45
+    assert status["config"]["checkpoint_interval_s"] == 3.0
+    assert status["config"]["level_cap"] == 20
