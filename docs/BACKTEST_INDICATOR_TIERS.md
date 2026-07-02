@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*` (3.2 DOM) → portado, pero SCREENING-only (Cribado), no promoción. Resto de 3.2 (pulling/stacking/walls/spoofing/...) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*` y `bid_walls`/`ask_walls`/`nearest_*_wall`/... (3.2 DOM + WALLS) → portados, pero SCREENING-only (Cribado), no promoción. Resto de 3.2 (pulling/stacking/spoofing/...) → deuda técnica, no usar.**
 
 ---
 
@@ -117,9 +117,23 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 
 ---
 
+## Módulo 3.2 WALLS (`bid_walls`/`ask_walls`/`nearest_*_wall`/...) — Nautilus, SCREENING-only
+
+**13 keys, TODAS recuperables** desde `BucketedDepthSnapshot` (mismo actor planner slice que DOM, `WallActor` en `backend_nautilus/indicators/depth/wall_actor.py`): `bid_walls`, `ask_walls`, `bid_wall_count`, `ask_wall_count`, `bid_wall_near_price`, `ask_wall_near_price`, `nearest_bid_wall`, `nearest_ask_wall`, `wall_dominant`, `thick_wall_bid`, `thick_wall_ask`, `wall_total_bid_qty`, `wall_total_ask_qty`.
+
+**Granularidad bucket-floor, no precio exacto.** Cada wall vive a un precio que es el PISO de un bucket $100 (`_bucket(price)`), no un precio crudo del book — misma asimetría real-qty/bucket-floor-price que `dom_best_ask` en el DOM slice. Si más adelante se graba L2 crudo, walls exactos por precio son la mejora futura natural.
+
+**Threshold DIFERENTE al legacy `WallDetector`.** El legacy usa constantes estáticas (`WALL_THRESHOLD_ABS=5.0 BTC`, `avg + 2σ`) tuneadas sobre la población de precios crudos. `WallActor` usa un umbral z-score-MAD adaptativo (`sigma_eq = max(1.4826×MAD, 0.01)`, wall si `z >= Z_WALL=2.0`, thick wall si 3+ buckets consecutivos con `z >= Z_THICK=1.5`), calcado del modelo vivo de `PassiveLevelTracker` — estadísticamente más sólido sobre sumas por bucket. Por diseño, esto significa que la parity contra legacy es un chequeo suelto (mismo orden de magnitud), **no** igualdad exacta — ver `backend_nautilus/tests/test_walls_parity.py`.
+
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*` (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+
+**Stacking (`stacking_*`/`sat_on_*`/`refreshing_*`) sigue como deuda técnica** hasta el PR2 de este slice (`StackingActor` + `BucketDeltaTracker`, no incluido en este PR).
+
+---
+
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~123 indicadores)
 
-**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `stacking_*`, `walls_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus. Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
+**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `stacking_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall` YA portado, ver sección arriba). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
 
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
 - El modo `full` del backtester Legacy (depth solo se procesa ahí).
