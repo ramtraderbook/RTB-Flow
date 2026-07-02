@@ -1,5 +1,5 @@
 /**
- * useSparklineSampler.js — muestrea indicadores hacia el sparklineStore.
+ * useSparklineSampler.ts — muestrea indicadores hacia el sparklineStore.
  *
  * Suscripción imperativa a useStore (como useSignalDetector): en cada cambio de
  * indicators, empuja los valores actuales de las claves trackeadas al ring
@@ -10,12 +10,15 @@
 
 import { useEffect } from 'react'
 import useStore from './useStore'
-import useSparklineStore from '../stores/sparklineStore'
+import useSparklineStore, { type Snapshot } from '../stores/sparklineStore'
 
-export default function useSparklineSampler() {
+export default function useSparklineSampler(): void {
   useEffect(() => {
     const sample = useSparklineStore.getState().sample
-    const snap = (st) => ({ of: st.indicators?.orderflow, oi: st.oi })
+    const snap = (st: ReturnType<typeof useStore.getState>): Snapshot => ({
+      of: st.indicators?.orderflow,
+      oi: st.oi,
+    })
     // Sembrar con el snapshot actual al montar.
     sample(snap(useStore.getState()))
 

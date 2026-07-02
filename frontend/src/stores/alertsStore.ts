@@ -1,5 +1,5 @@
 /**
- * alertsStore.js — estado de las alertas del dashboard (toasts + config).
+ * alertsStore.ts — estado de las alertas del dashboard (toasts + config).
  *
  * - config: master mute + por-detector { toast, sound }. Persistido en
  *   localStorage para que las preferencias sobrevivan recargas.
@@ -16,14 +16,43 @@ import { ALERT_ORDER } from '../components/alerts/alertDefs'
 const STORAGE_KEY = 'rtb.alerts.config.v1'
 const MAX_TOASTS = 6
 
-function defaultDetectors() {
-  const d = {}
-  for (const id of ALERT_ORDER) d[id] = { toast: true, sound: true }
+interface DetectorChannels {
+  toast: boolean
+  sound: boolean
+}
+
+type Detectors = Record<string, DetectorChannels>
+
+export interface Toast {
+  id: number
+  ts: number
+  [key: string]: unknown
+}
+
+interface AlertsConfig {
+  masterMuted: boolean
+  detectors: Detectors
+}
+
+interface AlertsState extends AlertsConfig {
+  toasts: Toast[]
+
+  pushToast: (toast: Omit<Toast, 'id' | 'ts'>) => number
+  dismissToast: (id: number) => void
+  clearToasts: () => void
+  toggleMaster: () => void
+  toggleChannel: (detectorId: string, channel: keyof DetectorChannels) => void
+  isChannelActive: (detectorId: string, channel: keyof DetectorChannels) => boolean
+}
+
+function defaultDetectors(): Detectors {
+  const d: Detectors = {}
+  for (const id of ALERT_ORDER as string[]) d[id] = { toast: true, sound: true }
   return d
 }
 
-function loadConfig() {
-  const base = { masterMuted: false, detectors: defaultDetectors() }
+function loadConfig(): AlertsConfig {
+  const base: AlertsConfig = { masterMuted: false, detectors: defaultDetectors() }
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return base
@@ -39,7 +68,7 @@ function loadConfig() {
   }
 }
 
-function persist(state) {
+function persist(state: AlertsConfig): void {
   try {
     localStorage.setItem(
       STORAGE_KEY,
@@ -52,7 +81,7 @@ function persist(state) {
 
 let _toastSeq = 0
 
-const useAlertsStore = create((set, get) => ({
+const useAlertsStore = create<AlertsState>()((set, get) => ({
   ...loadConfig(),
   toasts: [],
 

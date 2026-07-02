@@ -1,5 +1,5 @@
 /**
- * useHotkeys.js — hook genérico de atajos de teclado globales.
+ * useHotkeys.ts — hook genérico de atajos de teclado globales.
  *
  * Uso:
  *   useHotkeys({
@@ -19,7 +19,16 @@
 
 import { useEffect, useRef } from 'react'
 
-export default function useHotkeys(bindings, { enabled = true } = {}) {
+export type HotkeyBindings = Record<string, (e: KeyboardEvent) => void>
+
+export interface UseHotkeysOptions {
+  enabled?: boolean
+}
+
+export default function useHotkeys(
+  bindings: HotkeyBindings,
+  { enabled = true }: UseHotkeysOptions = {}
+): void {
   const bindingsRef = useRef(bindings)
 
   // Mantener el ref con la última versión de las bindings sin re-registrar el
@@ -31,8 +40,8 @@ export default function useHotkeys(bindings, { enabled = true } = {}) {
   useEffect(() => {
     if (!enabled) return
 
-    const handler = (e) => {
-      const t = e.target
+    const handler = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
 

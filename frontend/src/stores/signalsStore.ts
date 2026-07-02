@@ -6,9 +6,33 @@
 import { create } from 'zustand'
 
 const MAX_SIGNALS = 500
-const LEVELS = ['CRITICAL', 'IMPORTANT', 'INFO']
+const LEVELS = ['CRITICAL', 'IMPORTANT', 'INFO'] as const
 
-const useSignalsStore = create((set, get) => ({
+type SignalLevel = (typeof LEVELS)[number]
+
+export interface Signal {
+  level: SignalLevel
+  [key: string]: unknown
+}
+
+type SignalFilters = Record<SignalLevel, boolean>
+
+interface SignalCounts extends Record<SignalLevel, number> {
+  total: number
+}
+
+interface SignalsState {
+  signals: Signal[]
+  filters: SignalFilters
+
+  push: (signal: Signal) => void
+  clear: () => void
+  toggleLevel: (level: string) => void
+  getFiltered: () => Signal[]
+  getCounts: () => SignalCounts
+}
+
+const useSignalsStore = create<SignalsState>()((set, get) => ({
   signals: [],
   filters: { CRITICAL: true, IMPORTANT: true, INFO: true },
 
@@ -24,11 +48,11 @@ const useSignalsStore = create((set, get) => ({
   },
 
   toggleLevel(level) {
-    if (!LEVELS.includes(level)) return
+    if (!LEVELS.includes(level as SignalLevel)) return
     set((state) => ({
       filters: {
         ...state.filters,
-        [level]: !state.filters[level],
+        [level]: !state.filters[level as SignalLevel],
       },
     }))
   },
@@ -46,7 +70,7 @@ const useSignalsStore = create((set, get) => ({
         acc.total += 1
         return acc
       },
-      { CRITICAL: 0, IMPORTANT: 0, INFO: 0, total: 0 }
+      { CRITICAL: 0, IMPORTANT: 0, INFO: 0, total: 0 } as SignalCounts
     )
   },
 }))
