@@ -1,17 +1,116 @@
 @import "tailwindcss";
 
+/*
+ * Design tokens — single source of truth for the RTB-Flow visual system.
+ * Mirrors docs/FRONTEND_STYLE_GUIDE.md. In Tailwind v4 every token declared
+ * inside @theme is emitted as a CSS custom property AND generates utility
+ * classes (e.g. `--color-panel` -> `bg-panel`/`text-panel`/`border-panel`,
+ * `--font-mono` -> `font-mono`). Timeframe colors keep utils/colors.js as the
+ * runtime source for dynamic (JS) lookups; these tokens are the CSS mirror.
+ *
+ * NOTE (Phase 1): this block only creates the vocabulary. Components are
+ * migrated inline->class incrementally (Header, DomTable first). Do not mass
+ * rewrite inline styles here.
+ */
+@theme {
+  /* === Timeframe colors (text) — see Style Guide §1 === */
+  --color-tf-5m: #34d399;   /* esmeralda — Scalping   (5m / 8h)  */
+  --color-tf-15m: #22d3ee;  /* cyan/teal — Intradía   (15m / 16h)*/
+  --color-tf-1h: #60a5fa;   /* azul      — Intradía-L (1h / 1d)  */
+  --color-tf-4h: #a78bfa;   /* púrpura   — Contexto/IA(4h / 7d)  */
+  --color-tf-1d: #fb923c;   /* naranja   — Macro/IA   (1D / 1m)  */
+
+  /* Timeframe badge backgrounds */
+  --color-tf-5m-bg: #0a2a20;
+  --color-tf-15m-bg: #0a2a30;
+  --color-tf-1h-bg: #1e3a5f;
+  --color-tf-4h-bg: #2d1f4a;
+  --color-tf-1d-bg: #3a2015;
+
+  /* === Semantic (trading logic) — Style Guide §2 === */
+  --color-positive: #22c55e; /* compras, delta+, alcista        */
+  --color-negative: #ef4444; /* ventas, delta-, bajista         */
+  --color-neutral: #94a3b8;  /* sin sesgo, FLAT                 */
+  --color-warning: #f59e0b;  /* alerta, datos insuficientes     */
+
+  /* Intensity variants (backgrounds/bars only, never decision text) */
+  --color-positive-bright: #4ade80;
+  --color-positive-deep: #166534;
+  --color-negative-bright: #f87171;
+  --color-negative-deep: #7f1d1d;
+  --color-warning-bright: #fbbf24;
+  --color-warning-deep: #451a03;
+
+  /* === Market mode — Style Guide §3 === */
+  --color-mode-bullish: #22c55e;
+  --color-mode-bearish: #ef4444;
+  --color-mode-range: #f59e0b;
+  --color-mode-transition: #a855f7;
+
+  /* === Trading signals — Style Guide §4 === */
+  --color-signal-long: #22c55e;
+  --color-signal-short: #ef4444;
+  --color-signal-close-long: #10b981;
+  --color-signal-close-short: #f97316;
+
+  /* === DOM / order flow — Style Guide §6 === */
+  --color-dom-bid: #3b82f6;   /* bids (passive buy)  */
+  --color-dom-ask: #f43f5e;   /* asks (passive sell) */
+  --color-dom-buy: #22c55e;   /* aggressive buys     */
+  --color-dom-sell: #ef4444;  /* aggressive sells    */
+  --color-dom-price: #f59e0b; /* current price / whale */
+
+  /* === Depth / Módulo 3.2 — Style Guide §7 === */
+  --color-depth-spoofing: #eab308;
+  --color-depth-layering: #f97316;
+  --color-depth-flipping: #22d3ee;
+  --color-depth-sat-bid: #22c55e;
+  --color-depth-sat-offer: #ef4444;
+  --color-depth-channeling: #93c5fd;
+
+  /* === UI chrome (structure, not data) — Style Guide §8 === */
+  --color-bg: #0a0e17;          /* app background        */
+  --color-panel: #111827;       /* panel background      */
+  --color-panel-alt: #0d1117;   /* secondary panel       */
+  --color-row-alt: #1a2332;     /* alternate row         */
+  --color-border: #1e293b;      /* default border        */
+  --color-border-row: #0d1520;  /* row border            */
+  --color-text: #e2e8f0;        /* primary text          */
+  --color-text-secondary: #94a3b8;
+  --color-text-muted: #475569;  /* muted / column headers */
+
+  /* Alias de texto legibles para utilidades (text-fg / text-fg-dim / text-fg-muted) */
+  --color-fg: #e2e8f0;
+  --color-fg-dim: #94a3b8;
+  --color-fg-muted: #475569;
+
+  /* Interactive chrome accents */
+  --color-scrollbar-thumb: #334155;
+  --color-scrollbar-thumb-hover: #475569;
+  --color-focus-ring: #3b82f6;
+
+  /* === Typography — Style Guide §9 === */
+  --font-sans: 'Inter', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+/*
+ * Legacy aliases — kept so existing references inside this stylesheet and any
+ * `var(--bg-primary)` usages keep working while migration proceeds. Prefer the
+ * @theme tokens above in new code.
+ */
 :root {
-  --bg-primary: #0a0e17;
-  --bg-secondary: #111827;
-  --bg-row-alt: #1a2332;
-  --border: #1e293b;
-  --text-primary: #e2e8f0;
-  --text-secondary: #94a3b8;
-  --green: #22c55e;
-  --red: #ef4444;
-  --blue: #3b82f6;
-  --yellow: #f59e0b;
-  --purple: #a78bfa;
+  --bg-primary: var(--color-bg);
+  --bg-secondary: var(--color-panel);
+  --bg-row-alt: var(--color-row-alt);
+  --border: var(--color-border);
+  --text-primary: var(--color-text);
+  --text-secondary: var(--color-text-secondary);
+  --green: var(--color-positive);
+  --red: var(--color-negative);
+  --blue: var(--color-dom-bid);
+  --yellow: var(--color-warning);
+  --purple: var(--color-tf-4h);
 }
 
 * {
@@ -22,9 +121,9 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--bg-primary);
-  color: var(--text-primary);
-  font-family: 'Inter', sans-serif;
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.5;
   height: 100%;
@@ -40,19 +139,19 @@ body {
   height: 5px;
 }
 ::-webkit-scrollbar-track {
-  background: var(--bg-secondary);
+  background: var(--color-panel);
 }
 ::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: var(--color-scrollbar-thumb);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: var(--color-scrollbar-thumb-hover);
 }
 
 /* Mono font utility */
 .font-mono {
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
 }
 
 /* Flash animation for new rows */

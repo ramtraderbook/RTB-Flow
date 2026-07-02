@@ -1,6 +1,9 @@
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
+import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -37,7 +40,7 @@ const ACCUM_WINDOW = {
 
 // Colores por timeframe para la badge — definidos en utils/colors.js
 const ROLE_COLORS = TF_ROLE_COLORS
-const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1fr) minmax(96px, 1.15fr) minmax(64px, 0.9fr) minmax(64px, 0.9fr) minmax(88px, 1fr)'
+const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1fr) minmax(96px, 1.15fr) 60px minmax(64px, 0.9fr) minmax(64px, 0.9fr) minmax(88px, 1fr)'
 
 function fmtBTC(val) {
   if (val === null || val === undefined) return '—'
@@ -101,7 +104,9 @@ function nBarsColor(n, window) {
 
 export default function DeltaEnhancedTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
-  const PANEL_MIN_WIDTH = '600px'
+  const { hoveredTf, rowProps } = useTfLink()
+  const buffers = useSparklineStore((s) => s.buffers)
+  const PANEL_MIN_WIDTH = '660px'
 
   const rows = TIMEFRAMES.map((tf) => {
     const win = ACCUM_WINDOW[tf]
@@ -157,6 +162,7 @@ export default function DeltaEnhancedTable() {
           <span className="text-right pr-1">Delta</span>
           <span className="text-right pr-1">D.Actual</span>
           <span className="text-right pr-1">Acum Ventana</span>
+          <span className="text-center">Trend</span>
           <span className="text-right pr-1">Ratio</span>
           <span className="text-right pr-1">Fuerza%</span>
           <span className="text-center">Dominio</span>
@@ -174,12 +180,15 @@ export default function DeltaEnhancedTable() {
               {/* Fila principal */}
               <div
                 className="grid px-3 py-1 items-center"
+                {...rowProps(tf)}
                 style={{
                   gridTemplateColumns: DELTA_GRID_COLUMNS,
                   backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                   borderBottom: '1px solid #0d1520',
                   fontSize: '11px',
                   fontFamily: 'monospace',
+                  transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
+                  ...tfHighlight(tf === hoveredTf, tf),
                 }}
               >
               {/* TF + badge de rol */}
@@ -221,6 +230,11 @@ export default function DeltaEnhancedTable() {
                 >
                   {fmtDelta(accum)}
                 </span>
+              </div>
+
+              {/* Sparkline del delta por-barra (en vivo, dinámico) */}
+              <div className="flex items-center justify-center">
+                <Sparkline data={buffers[`delta_${tf}`]} />
               </div>
 
               {/* Ratio delta/volumen de la ventana */}

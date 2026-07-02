@@ -1,4 +1,5 @@
 import useStore from '../hooks/useStore'
+import { useTfLink, tfHighlight } from '../hooks/useTfLink'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
@@ -70,6 +71,7 @@ function clusterBadge(buyCluster, sellCluster, strength) {
 
 export default function AbsorptionTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const { hoveredTf, rowProps } = useTfLink()
 
   const absorptionActive = TIMEFRAMES.some((tf) => of[`absorption_active_${tf}`])
 
@@ -148,6 +150,7 @@ export default function AbsorptionTable() {
             <div
               key={tf}
               className="grid px-3 py-1 items-center"
+              {...rowProps(tf)}
               style={{
                 gridTemplateColumns: '38px 1fr 1fr 72px 60px',
                 backgroundColor: (buyCluster || sellCluster)
@@ -155,6 +158,8 @@ export default function AbsorptionTable() {
                   : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                 borderBottom: '1px solid #0d1520',
                 fontSize: '11px',
+                transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
+                ...tfHighlight(tf === hoveredTf, tf),
               }}
             >
               {/* TF con color por rol */}

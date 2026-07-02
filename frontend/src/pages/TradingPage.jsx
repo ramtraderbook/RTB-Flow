@@ -1,5 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import useHotkeys from '../hooks/useHotkeys'
+import useUiStore from '../stores/uiStore'
+import { COLUMN_TRACKS } from '../config/layoutPresets'
+import HotkeysHelp from '../components/HotkeysHelp'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
@@ -178,10 +182,92 @@ const pickerBtn = {
 // is always present when the scroll fires.
 const COL5_REVEAL_BATCH = 3
 
+// Mapa panelId → columna del dashboard (para revelar la columna en deep-links).
+const PANEL_TO_COLUMN = {
+  'panel-aggressive': 1,
+  'panel-dom': 2, 'panel-obdepth': 2,
+  'panel-footprint-live': 3, 'panel-passive-levels': 3,
+  'panel-signals': 4, 'panel-volume': 4, 'panel-trades': 4,
+}
+function columnForPanel(panelId) {
+  if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId]
+  // Los paneles de col5 viven en COLUMN5_TABLES.
+  if (COLUMN5_TABLES.some((t) => t.panelId === panelId)) return 5
+  return null
+}
+
+// Resalta brevemente una columna del dashboard y la trae a la vista (scroll
+// horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
+function focusColumn(n) {
+  const el = document.querySelector(`[data-col="${n}"]`)
+  if (!el) return
+  el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  el.style.outline = '2px solid #3b82f6'
+  el.style.outlineOffset = '-2px'
+  el.style.transition = 'outline 0.3s ease'
+  setTimeout(() => {
+    el.style.outline = ''
+    el.style.outlineOffset = ''
+    el.style.transition = ''
+  }, 1200)
+}
+
 export default function TradingPage() {
   const location = useLocation()
   const col5Ref = useRef(null)
   const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
+  const [helpOpen, setHelpOpen] = useState(false)
+  // Focus mode: columna a pantalla completa (null = layout normal). activeCol
+  // recuerda la última columna seleccionada con 1-5 para que `f` sepa cuál enfocar.
+  const [focusedCol, setFocusedCol] = useState(null)
+  const [activeCol, setActiveCol] = useState(1)
+  const toggleTapePaused = useUiStore((s) => s.toggleTapePaused)
+
+  // Columnas visibles (presets por rol / toggles). Grid dinámico + responsive:
+  // solo se renderizan las visibles y el template se arma con sus tracks; la
+  // última visible crece (1fr) para llenar el ancho.
+  const colVisible = useUiStore((s) => s.colVisible)
+  const visibleCols = useMemo(() => [1, 2, 3, 4, 5].filter((n) => colVisible[n]), [colVisible])
+  const gridTemplateColumns = useMemo(() => {
+    if (visibleCols.length === 0) return '1fr'
+    return visibleCols
+      .map((n, i) => (i === visibleCols.length - 1 ? `minmax(${COLUMN_TRACKS[n].min}, 1fr)` : COLUMN_TRACKS[n].track))
+      .join(' ')
+  }, [visibleCols])
+
+  // Foco efectivo: si la columna enfocada quedó oculta (cambio de preset), el
+  // foco se ignora en render (sin sincronizar estado en un effect).
+  const effectiveFocusedCol = focusedCol !== null && colVisible[focusedCol] ? focusedCol : null
+
+  // Selecciona una columna (1-5) solo si está visible: si hay foco activo, cambia
+  // el foco a esa columna; si no, hace scroll + highlight.
+  const selectColumn = (n) => {
+    if (!colVisible[n]) return
+    setActiveCol(n)
+    if (focusedCol !== null) setFocusedCol(n)
+    else focusColumn(n)
+  }
+
+  // Enfoca la columna activa si está visible; si no, la primera visible.
+  const toggleFocus = () => setFocusedCol((c) => {
+    if (c !== null) return null
+    return colVisible[activeCol] ? activeCol : (visibleCols[0] ?? null)
+  })
+
+  // Atajos: 1-5 seleccionan/enfocan columnas, f alterna pantalla completa,
+  // Space pausa el tape, ? abre la ayuda, Escape sale del foco o cierra la ayuda.
+  useHotkeys({
+    '1': () => selectColumn(1),
+    '2': () => selectColumn(2),
+    '3': () => selectColumn(3),
+    '4': () => selectColumn(4),
+    '5': () => selectColumn(5),
+    'f': toggleFocus,
+    'F': toggleFocus,
+    ' ': () => toggleTapePaused(),
+    '?': () => setHelpOpen((o) => !o),
+    'Escape': () => { if (focusedCol !== null) setFocusedCol(null); else setHelpOpen(false) },
+  })
 
   useEffect(() => {
     try {
@@ -242,6 +328,10 @@ export default function TradingPage() {
     const hash = location.hash // ej: "#panel-cvd"
     if (!hash) return
     const panelId = hash.slice(1)
+
+    // Revelar la columna contenedora si un preset la tiene oculta (no-op si ya visible).
+    const col = columnForPanel(panelId)
+    if (col) useUiStore.getState().showColumn(col)
 
     // Si es un panel de col5 oculto, habilitarlo (no-op si ya está visible).
     const col5Match = COLUMN5_TABLES.find((t) => t.panelId === panelId)
@@ -304,19 +394,19 @@ export default function TradingPage() {
       >
         <div
           className="responsive-grid"
+          data-focused={effectiveFocusedCol ?? undefined}
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '340px minmax(420px, 490px) minmax(400px, 500px) minmax(480px, 540px) minmax(760px, 1fr)',
+            gridTemplateColumns,
             gap: '8px',
             padding: '8px',
             width: '100%',
-            minWidth: '2400px',
             boxSizing: 'border-box',
           }}
         >
           {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
-          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: colVisible[1] ? 'flex' : 'none', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
               <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
@@ -332,7 +422,7 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 2 — DOM + OB Depth */}
-          <div className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
+          <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: colVisible[2] ? 'flex' : 'none', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
             <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
               <DomTable />
             </div>
@@ -342,8 +432,8 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
-          <div id="col-3-stack" className="fixed-dashboard-column" style={{
-            display: 'flex',
+          <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
+            display: colVisible[3] ? 'flex' : 'none',
             flexDirection: 'column',
             height: '100%',
             gap: '8px',
@@ -359,8 +449,8 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
-          <div id="col-signals-stack" className="fixed-dashboard-column" style={{
-            display: 'flex',
+          <div id="col-signals-stack" data-col="4" className="fixed-dashboard-column" style={{
+            display: colVisible[4] ? 'flex' : 'none',
             flexDirection: 'column',
             height: '100%',
             gap: '8px',
@@ -381,9 +471,10 @@ export default function TradingPage() {
           {/* Columna 5 — Indicadores configurables por el usuario */}
           <div
             ref={col5Ref}
+            data-col="5"
             className="indicator-column-container"
             style={{
-              display: 'flex',
+              display: colVisible[5] ? 'flex' : 'none',
               flexDirection: 'column',
               gap: '8px',
               overflowY: 'auto',
@@ -405,6 +496,26 @@ export default function TradingPage() {
       <style>{`
         .fixed-dashboard-column {
           flex-shrink: 0;
+        }
+
+        /* Focus mode: una columna a pantalla completa, el resto oculto.
+           Los !important son necesarios para ganarle a los estilos inline
+           (width/minWidth/display) de cada wrapper de columna. */
+        .responsive-grid[data-focused] {
+          grid-template-columns: 1fr !important;
+          min-width: 0 !important;
+        }
+        .responsive-grid[data-focused] > [data-col] {
+          display: none !important;
+        }
+        .responsive-grid[data-focused="1"] > [data-col="1"],
+        .responsive-grid[data-focused="2"] > [data-col="2"],
+        .responsive-grid[data-focused="3"] > [data-col="3"],
+        .responsive-grid[data-focused="4"] > [data-col="4"],
+        .responsive-grid[data-focused="5"] > [data-col="5"] {
+          display: flex !important;
+          width: 100% !important;
+          min-width: 0 !important;
         }
 
         .indicator-panel-shell {
@@ -442,6 +553,40 @@ export default function TradingPage() {
           }
         }
       `}</style>
+
+      {effectiveFocusedCol !== null && (
+        <div
+          className="font-mono"
+          style={{
+            position: 'fixed',
+            top: 70,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 100000,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '4px 12px',
+            fontSize: '11px',
+            color: 'var(--color-text)',
+            background: 'var(--color-panel-alt)',
+            border: '1px solid var(--color-focus-ring)',
+            borderRadius: 6,
+            boxShadow: '0 6px 20px rgba(0,0,0,0.6)',
+          }}
+        >
+          <span>⛶ Foco: columna {effectiveFocusedCol}</span>
+          <button
+            type="button"
+            onClick={() => setFocusedCol(null)}
+            style={{ color: 'var(--color-text-secondary)', background: 'transparent', border: '1px solid var(--color-border)', borderRadius: 4, cursor: 'pointer', fontSize: '10px', padding: '1px 6px' }}
+          >
+            Esc / f para salir
+          </button>
+        </div>
+      )}
+
+      <HotkeysHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
     </>
   )
 }

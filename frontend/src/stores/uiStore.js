@@ -1,0 +1,89 @@
+/**
+ * uiStore.js — estado transversal de UI (no de mercado).
+ *
+ * - tapePaused: congela el render del tape (ÓRDENES AGRESIVAS) sobre el último
+ *   snapshot. UI-only: el store de mercado sigue acumulando por debajo.
+ * - colVisible: qué columnas del dashboard (1-5) se muestran. Los presets por
+ *   rol y los toggles individuales lo modifican. Persistido en localStorage.
+ *
+ * Responsive: en vez de encoger las 5 columnas hasta ilegibilidad en pantallas
+ * angostas (el contenido tiene mínimos reales, ej. DOM ~446px), se muestran
+ * MENOS columnas vía preset. En el primer load sin preferencia, se elige un
+ * preset acorde al ancho de pantalla para que sea usable en 1920px de una.
+ */
+
+import { create } from 'zustand'
+import { LAYOUT_PRESETS, presetForWidth } from '../config/layoutPresets'
+
+const STORAGE_KEY = 'rtb.dashboard.colVisible.v1'
+const ALL_COLS = [1, 2, 3, 4, 5]
+
+function allVisible() {
+  return { 1: true, 2: true, 3: true, 4: true, 5: true }
+}
+
+function loadColVisible() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') {
+        // Merge defensivo: columnas faltantes caen visibles.
+        return { ...allVisible(), ...parsed }
+      }
+    }
+  } catch { /* ignore */ }
+  // Primer load: preset según ancho de pantalla (usable en 1920 de entrada).
+  const w = typeof window !== 'undefined' ? window.innerWidth : 2560
+  const preset = LAYOUT_PRESETS[presetForWidth(w)] ?? LAYOUT_PRESETS.full
+  const cv = {}
+  for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
+  return cv
+}
+
+function persist(colVisible) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(colVisible))
+  } catch { /* ignore */ }
+}
+
+const useUiStore = create((set) => ({
+  tapePaused: false,
+  toggleTapePaused: () => set((s) => ({ tapePaused: !s.tapePaused })),
+  setTapePaused: (val) => set({ tapePaused: !!val }),
+
+  // TF linking: timeframe resaltado al pasar el mouse por una fila por-TF.
+  // Todas las tablas por-TF resaltan la misma TF a la vez (scanning cross-panel).
+  hoveredTf: null,
+  setHoveredTf: (tf) => set((s) => (s.hoveredTf === tf ? s : { hoveredTf: tf })),
+
+  colVisible: loadColVisible(),
+
+  // Aplica un preset por rol (setea el set completo de columnas visibles).
+  applyPreset: (name) => set(() => {
+    const preset = LAYOUT_PRESETS[name] ?? LAYOUT_PRESETS.full
+    const cv = {}
+    for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
+    persist(cv)
+    return { colVisible: cv }
+  }),
+
+  // Toggle individual de una columna (fine control sobre el preset).
+  // No permite ocultar la última columna visible (evita dashboard vacío).
+  toggleColumn: (n) => set((s) => {
+    const next = { ...s.colVisible, [n]: !s.colVisible[n] }
+    if (!ALL_COLS.some((c) => next[c])) return s
+    persist(next)
+    return { colVisible: next }
+  }),
+
+  // Fuerza visible una columna (ej. deep-link a un panel de una columna oculta).
+  showColumn: (n) => set((s) => {
+    if (s.colVisible[n]) return s
+    const next = { ...s.colVisible, [n]: true }
+    persist(next)
+    return { colVisible: next }
+  }),
+}))
+
+export default useUiStore

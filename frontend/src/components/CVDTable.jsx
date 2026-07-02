@@ -1,6 +1,9 @@
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
+import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -37,7 +40,7 @@ const ACCUM_WINDOW = {
   '1D':  { label: '1m',  role: 'Macro/IA' },
 }
 
-const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
+const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) 60px minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
 
 function fmtBTC(val) {
   if (!val && val !== 0) return '—'
@@ -81,7 +84,9 @@ function divergenceBadge(div, strength) {
 
 export default function CVDTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
-  const PANEL_MIN_WIDTH = '520px'
+  const { hoveredTf, rowProps } = useTfLink()
+  const buffers = useSparklineStore((s) => s.buffers)
+  const PANEL_MIN_WIDTH = '580px'
 
   const rows = TIMEFRAMES.map((tf) => {
     const cvd = of[`cvd_${tf}`]
@@ -122,6 +127,7 @@ export default function CVDTable() {
         >
           <span>TF</span>
           <span className="text-right pr-1">CVD</span>
+          <span className="text-center">Trend</span>
           <span className="text-right pr-1">Delta</span>
           <span className="text-right pr-1">Cambio</span>
           <span className="text-center">Dirección</span>
@@ -130,7 +136,7 @@ export default function CVDTable() {
 
         {/* Rows */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-          {rows.map(({ tf, win, cvd, change, direction, divergence, divStrength, divBarsAgo }, i) => {
+          {rows.map(({ tf, cvd, change, direction, divergence, divStrength, divBarsAgo }, i) => {
             const dir = directionBadge(direction)
             const div = divergenceBadge(divergence, divStrength)
             const cvdColor = cvd == null ? '#475569' : cvd > 0 ? '#22c55e' : cvd < 0 ? '#ef4444' : '#64748b'
@@ -143,12 +149,15 @@ export default function CVDTable() {
                 {/* Fila principal */}
                 <div
                   className="grid px-3 py-1 items-center"
+                  {...rowProps(tf)}
                   style={{
                     gridTemplateColumns: CVD_GRID_COLUMNS,
                     backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                     borderBottom: '1px solid #0d1520',
                     fontSize: '11px',
                     fontFamily: 'monospace',
+                    transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
+                    ...tfHighlight(tf === hoveredTf, tf),
                   }}
                 >
                   {/* TF */}
@@ -158,6 +167,11 @@ export default function CVDTable() {
                   <span className="text-right pr-1" style={{ color: cvdColor, fontWeight: 600 }}>
                     {fmtCVD(cvd)}
                   </span>
+
+                  {/* Sparkline de tendencia del CVD (acumulado en vivo) */}
+                  <div className="flex items-center justify-center">
+                    <Sparkline data={buffers[`cvd_${tf}`]} />
+                  </div>
 
                   {/* Delta barra actual */}
                   <span className="text-right pr-1" style={{ color: deltaColor }}>

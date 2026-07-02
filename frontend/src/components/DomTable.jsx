@@ -279,18 +279,15 @@ export default function DomTable() {
 
   if (!hasData) {
     return (
-      <div
-        className="rounded flex flex-col h-full"
-        style={{ backgroundColor: '#111827', border: '1px solid #1e293b', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}
-      >
-        <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: '1px solid #1e293b' }}>
-          <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22c55e' }} />
-          <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">DOM</span>
+      <div className={`rounded flex flex-col h-full border border-border bg-panel transition-opacity duration-300 ${connected ? '' : 'opacity-[0.55]'}`}>
+        <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
+          <div className="w-1 h-4 rounded bg-positive" />
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">DOM</span>
           {!connected && (
-            <span style={{ color: '#f59e0b', fontSize: '9px', fontWeight: 600 }}>Reconectando…</span>
+            <span className="text-warning text-[9px] font-semibold">Reconectando…</span>
           )}
         </div>
-        <div className="flex-1 flex items-center justify-center text-sm" style={{ color: '#475569' }}>
+        <div className="flex-1 flex items-center justify-center text-sm text-fg-muted">
           Esperando datos del DOM...
         </div>
       </div>
@@ -298,19 +295,13 @@ export default function DomTable() {
   }
 
   return (
-    <div
-      className="rounded flex flex-col"
-      style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b', height: '100%', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}
-    >
+    <div className={`rounded flex flex-col h-full border border-border bg-panel-alt transition-opacity duration-300 ${connected ? '' : 'opacity-[0.55]'}`}>
       {/* Header with group size selector */}
-      <div
-        className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
-        <div className="w-1 h-4 rounded" style={{ backgroundColor: '#22c55e' }} />
-        <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">DOM</span>
+      <div className="px-2 py-1.5 flex items-center gap-1 flex-shrink-0 flex-wrap border-b border-border">
+        <div className="w-1 h-4 rounded bg-positive" />
+        <span className="text-xs font-semibold tracking-widest text-fg-dim">DOM</span>
         {!connected && (
-          <span style={{ color: '#f59e0b', fontSize: '9px', fontWeight: 600 }}>Reconectando…</span>
+          <span className="text-warning text-[9px] font-semibold">Reconectando…</span>
         )}
 
         <div className="flex items-center gap-0.5 ml-auto">
@@ -656,12 +647,9 @@ export default function DomTable() {
       </div>
 
       {/* Footer totals */}
-      <div
-        className="px-3 py-1.5 font-mono text-xs flex-shrink-0 flex justify-between items-center"
-        style={{ borderTop: '1px solid #1e293b', color: '#94a3b8' }}
-      >
-        <span style={{ color: '#3b82f6' }}>Bid: {formatQty(dom.bid_total)}</span>
-        <span style={{ color: '#475569' }}>
+      <div className="px-3 py-1.5 font-mono text-xs flex-shrink-0 flex justify-between items-center border-t border-border text-fg-dim">
+        <span className="text-dom-bid">Bid: {formatQty(dom.bid_total)}</span>
+        <span className="text-fg-muted">
           Ratio: {dom.ratio != null ? formatNumber(dom.ratio, 2) : '—'}
           {dom.footprint_start && (
             <span style={{ marginLeft: 8, color: '#334155' }}>
@@ -669,7 +657,7 @@ export default function DomTable() {
             </span>
           )}
         </span>
-        <span style={{ color: '#f43f5e' }}>Ask: {formatQty(dom.ask_total)}</span>
+        <span className="text-dom-ask">Ask: {formatQty(dom.ask_total)}</span>
       </div>
     </div>
   )
