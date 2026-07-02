@@ -80,6 +80,22 @@ IMPLICIT_CONTEXT_ACTORS: frozenset[str] = frozenset({
 DEPTH_MODULE = "depth"
 TECHNICAL_MODULE = "technical"
 
+# The 11 canonical DOM key names DepthSnapshotActor actually publishes (8
+# recoverable + 3 None-with-warning, design D2). ONLY these exact keys map to
+# DepthSnapshotActor — other "dom_*"-prefixed-looking or other depth-module
+# indicators (sat_on_bid, nearest_bid_wall, dom_bid_wall_nearest, walls_*,
+# etc.) are NOT implemented by this actor and stay unsupported in precise
+# mode (D7 program-level scope — not part of this slice).
+_DOM_ACTOR_KEYS: frozenset[str] = frozenset({
+    "dom_levels", "dom_bid_total", "dom_ask_total", "dom_ratio",
+    "dom_imbalance_pct", "dom_pressure", "dom_mid_price", "dom_best_ask",
+    "dom_best_bid", "dom_spread", "dom_spread_ticks",
+})
+
+# Trust tier surfaced on depth-actor plan entries so downstream tooling never
+# mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
+DEPTH_ACTOR_TRUST_TIER: str = "SCREENING"
+
 
 @dataclass(frozen=True)
 class IndicatorRef:
@@ -116,6 +132,20 @@ class ActorPlan:
         return "VALIDATED"
 
     @property
+    def actor_trust_tiers(self) -> dict[str, str]:
+        """Trust tier metadata per actor — SCREENING-only actors flagged here.
+
+        Downstream tooling (result metadata, promotion gates) must never
+        mistake DepthSnapshotActor's bucketed-DOM coverage for VALIDATED
+        (design D2/D6). Only DepthSnapshotActor carries a non-default tier
+        in this slice; absence of an entry means the default (VALIDATED-
+        eligible) canonical tier applies.
+        """
+        if "DepthSnapshotActor" in self.actors:
+            return {"DepthSnapshotActor": DEPTH_ACTOR_TRUST_TIER}
+        return {}
+
+    @property
     def coverage_pct(self) -> float:
         total = len(self.indicator_refs)
         if total == 0:
@@ -145,6 +175,7 @@ class ActorPlan:
             "validation_status": self.validation_status,
             "planner_mode": self.planner_mode.value,
             "coverage_pct": self.coverage_pct,
+            "actor_trust_tiers": self.actor_trust_tiers,
         }
 
     def actor_dependencies(self) -> dict:
@@ -207,14 +238,18 @@ def plan_for_strategies(
     unsupported: list[IndicatorRef] = []
 
     for ref in refs:
-        if ref.module == DEPTH_MODULE and mode != "full":
-            unsupported.append(ref)
-            continue
+        # Check actor mapping FIRST — the 11 canonical dom_* keys now map to
+        # DepthSnapshotActor (design D2) and are supported regardless of mode.
+        # Everything else keeps the legacy depth-module carve-out: unsupported
+        # in precise mode, pass-through (not flagged) in full mode.
         actors = _actors_for_ref(ref)
-        if not actors:
-            if ref.module != DEPTH_MODULE:
+        if actors:
+            continue
+        if ref.module == DEPTH_MODULE:
+            if mode != "full":
                 unsupported.append(ref)
             continue
+        unsupported.append(ref)
 
     if planner_mode == PlannerMode.COMPAT:
         return ActorPlan(
@@ -227,15 +262,21 @@ def plan_for_strategies(
 
     actor_set: set[str] = set(IMPLICIT_CONTEXT_ACTORS if include_context else ())
     for ref in refs:
-        if ref.module == DEPTH_MODULE and mode != "full":
-            continue
         actors = _actors_for_ref(ref)
         if not actors:
             continue
         actor_set.update(actors)
 
+    # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
+    # (canonical 22-actor plan stays intact for non-depth builds). Append it
+    # after the 22 canonical actors when a dom_*-referencing strategy pulled
+    # it in (design "Append the depth actor after the 22 canonical actors").
+    ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
+    if "DepthSnapshotActor" in actor_set:
+        ordered_actors.append("DepthSnapshotActor")
+
     return ActorPlan(
-        actors=[actor for actor in FULL_ACTOR_ORDER if actor in actor_set],
+        actors=ordered_actors,
         indicator_refs=refs,
         implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
         unsupported=unsupported,
@@ -254,6 +295,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if ref.module == TECHNICAL_MODULE or _has_any_prefix(key, _TECHNICAL_PREFIXES):
         return {"TechnicalIndicatorsActor"}
+
+    if key in _DOM_ACTOR_KEYS:
+        return {"DepthSnapshotActor"}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()
