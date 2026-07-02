@@ -68,6 +68,8 @@ interface DOMState {
   bid_total: number
   ask_total: number
   ratio: number
+  footprint?: Record<string, any>
+  footprint_start?: number
 }
 
 interface IndicatorsState {

@@ -8,7 +8,7 @@ const DEFAULT_GROUP = 10  // Debe coincidir con DOM_BASE_GROUP del backend ($10)
 const DOM_RENDER_THROTTLE_MS = 750
 
 // ── Helpers ────────────────────────────────────────────────────────
-function formatQty(val) {
+function formatQty(val: number | null | undefined) {
   if (!val || val === 0) return ''
   if (val >= 1000) return `${formatNumber(val / 1000, 1)}K`
   if (val >= 100) return formatNumber(val, 0)
@@ -16,7 +16,7 @@ function formatQty(val) {
   return formatNumber(val, 2)
 }
 
-function formatElapsed(footprintStart, now) {
+function formatElapsed(footprintStart: number | null | undefined, now: number) {
   if (!footprintStart) return ''
   const secs = Math.max(0, now - Math.floor(footprintStart))
   const h = Math.floor(secs / 3600)
@@ -26,7 +26,7 @@ function formatElapsed(footprintStart, now) {
 }
 
 // Helper para barra de volumen (color gris neutro)
-function volBarBg(volume, maxVol) {
+function volBarBg(volume: number | null | undefined, maxVol: number | null | undefined) {
   if (!volume || !maxVol || volume === 0) return 'transparent'
   const intensity = Math.min(volume / maxVol, 1) * 0.35
   return `rgba(148, 163, 184, ${intensity})`  // gray-400 con opacidad
@@ -36,30 +36,30 @@ function volBarBg(volume, maxVol) {
  * Agrupa niveles crudos del backend en buckets del tamaño indicado.
  * También reagrupa footprint data (buys/sells por nivel).
  */
-function groupRawLevels(rawBids, rawAsks, footprint, groupSize, currentPrice, maxLevels = 40) {
+function groupRawLevels(rawBids: any, rawAsks: any, footprint: Record<string, any> | null | undefined, groupSize: number, currentPrice: number, maxLevels = 40) {
   if (!currentPrice) return { askLevels: [], bidLevels: [] }
 
   const gs = groupSize
   const currentBucket = Math.floor(currentPrice / gs) * gs
 
   // Agrupar asks en buckets
-  const askBuckets = {}
+  const askBuckets: Record<number, number> = {}
   for (const [price, qty] of rawAsks) {
     const key = Math.floor(price / gs) * gs
     askBuckets[key] = (askBuckets[key] || 0) + qty
   }
 
   // Agrupar bids en buckets
-  const bidBuckets = {}
+  const bidBuckets: Record<number, number> = {}
   for (const [price, qty] of rawBids) {
     const key = Math.floor(price / gs) * gs
     bidBuckets[key] = (bidBuckets[key] || 0) + qty
   }
 
   // Agrupar footprint en buckets
-  const fpBuckets = {}  // key → {buys, sells}
+  const fpBuckets: Record<number, { buys: number; sells: number }> = {}  // key → {buys, sells}
   if (footprint) {
-    for (const [priceStr, [buys, sells]] of Object.entries(footprint)) {
+    for (const [priceStr, [buys, sells]] of Object.entries(footprint) as [string, [number, number]][]) {
       const price = Number(priceStr)
       const key = Math.floor(price / gs) * gs
       if (!fpBuckets[key]) fpBuckets[key] = { buys: 0, sells: 0 }

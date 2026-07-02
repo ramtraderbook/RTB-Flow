@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { CSSProperties } from 'react'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
@@ -28,7 +29,7 @@ const FOOTPRINT_TFS = [
 ]
 
 const GRID_COLUMNS = '58px repeat(3, minmax(0, 1fr))'
-const SHARP_TEXT = {
+const SHARP_TEXT: CSSProperties = {
   WebkitFontSmoothing: 'antialiased',
   MozOsxFontSmoothing: 'grayscale',
   textRendering: 'geometricPrecision',
