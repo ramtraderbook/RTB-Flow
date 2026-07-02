@@ -147,9 +147,9 @@ function TableVisibilityPicker({ visible, setVisible }) {
           }}
         >
           <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
-            <button type="button" onClick={showOnlyDefault} style={pickerBtn}>Solo default</button>
-            <button type="button" onClick={showAll} style={pickerBtn}>Mostrar todo</button>
-            <button type="button" onClick={hideAll} style={pickerBtn}>Ocultar todo</button>
+            <button type="button" className="bg-border" onClick={showOnlyDefault} style={pickerBtn}>Solo default</button>
+            <button type="button" className="bg-border" onClick={showAll} style={pickerBtn}>Mostrar todo</button>
+            <button type="button" className="bg-border" onClick={hideAll} style={pickerBtn}>Ocultar todo</button>
           </div>
           {Object.entries(grouped).map(([group, items]) => (
             <div key={group} style={{ marginBottom: 8 }}>
@@ -172,7 +172,6 @@ const pickerBtn = {
   fontFamily: 'monospace',
   fontSize: '0.68rem',
   padding: '3px 8px',
-  background: '#1e293b',
   border: '1px solid #334155',
   borderRadius: 3,
   color: '#cbd5e1',

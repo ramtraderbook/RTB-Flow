@@ -20,8 +20,8 @@ class NautilusErrorBoundary extends Component {
     if (this.state.error) {
       return (
         <div
+          className="bg-panel"
           style={{
-            background: '#111827',
             border: '1px solid #7f1d1d',
             borderRadius: 8,
             color: '#e5e7eb',
