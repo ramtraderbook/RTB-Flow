@@ -2,7 +2,18 @@ import { create } from 'zustand'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
-const defaultMetric = () => ({
+interface Metric {
+  delta: number
+  delta_cumulative: number
+  vwap: number
+  buy_vol: number
+  sell_vol: number
+  period_start: number
+  // Otros campos dinámicos (timeframe, etc.) según el normalizador del WS.
+  [key: string]: any
+}
+
+const defaultMetric = (): Metric => ({
   delta: 0,
   delta_cumulative: 0,
   vwap: 0,
@@ -11,10 +22,148 @@ const defaultMetric = () => ({
   period_start: 0,
 })
 
-const defaultMetrics = () =>
+const defaultMetrics = (): Record<string, Metric> =>
   Object.fromEntries(TIMEFRAMES.map((tf) => [tf, defaultMetric()]))
 
-const useStore = create((set) => ({
+interface PriceState {
+  last: number
+  mark: number
+  funding_rate: number
+  next_funding: number
+}
+
+interface OIDivergence {
+  type: string
+  signal: string
+  oi_change_pct: number
+  price_change_pct: number
+}
+
+interface OIFlush {
+  detected: boolean
+  magnitude_pct: number
+  direction: string | null
+  window_minutes: number
+}
+
+interface OIState {
+  value: number
+  trend_1h: string
+  trend_4h: string
+  change_1h_pct: number | null
+  change_4h_pct: number | null
+  change_day_pct: number | null
+  high_24h: number
+  low_24h: number
+  percentile_24h: number | null
+  percentile_week: number | null
+  divergence: OIDivergence
+  flush: OIFlush
+  timestamp: number
+}
+
+interface DOMState {
+  bids: any[]
+  asks: any[]
+  bid_total: number
+  ask_total: number
+  ratio: number
+}
+
+interface IndicatorsState {
+  general: Record<string, any>
+  orderflow: Record<string, any>
+  depth: Record<string, any>
+  [key: string]: any
+}
+
+interface SignalEngineState {
+  market_mode: string
+  mode_since: number
+  strategies_active: number
+  position_open: any
+  position_strategy: any
+  last_evaluation_time: number
+}
+
+export interface State {
+  // Precio
+  price: PriceState
+
+  // Métricas por timeframe
+  metrics: Record<string, Metric>
+
+  // Open Interest
+  oi: OIState
+
+  // DOM — raw format: {bids: [[p,q],...], asks: [[p,q],...], bid_total, ask_total, ratio}
+  dom: DOMState
+
+  // Órdenes agresivas (últimas 200 — todas >= 0.01 BTC)
+  aggressiveOrders: any[]
+
+  // Órdenes whale (últimas 100 — todas >= 1 BTC, array independiente)
+  whaleOrders: any[]
+
+  // Liquidaciones (últimas 100)
+  liquidations: any[]
+  liquidationSummary: any
+  liquidationSummaries: Record<string, any>
+
+  // Indicadores — nested by module
+  indicators: IndicatorsState
+
+  // Alertas P1 (máx 20)
+  orderflowAlerts: any[]
+
+  // Alertas Depth (máx 10)
+  depthAlerts: any[]
+
+  // Motor de señales
+  signalEngine: SignalEngineState
+  signals: any[]      // historial de señales (máx 50)
+  lastSignal: any      // última señal emitida
+
+  // Estado de conexión
+  connected: boolean
+  connectedAt: number
+  lastHeartbeatAt: number
+  lastMarketDataAt: number
+  lastUpdate: number
+  wsMsgCount: number
+
+  // Paso 7 — Generator (Zustand slice para WS progress)
+  generatorProgress: any
+  updateGeneratorProgress: (data: any) => void
+
+  // LLM activity (step-level granular events)
+  llmActivity: any
+  updateLLMActivity: (data: any) => void
+
+  // Actions
+  updatePrice: (data: any) => void
+  updateMetrics: (tf: string, data: any) => void
+  updateOI: (data: any) => void
+  updateDOM: (data: any) => void
+  addAggressiveOrdersBatch: (orders: any[]) => void
+  addWhaleOrdersBatch: (orders: any[]) => void
+  addLiquidation: (liq: any) => void
+  addOrderflowAlert: (alert: any) => void
+  addDepthAlert: (alert: any) => void
+  loadModuleIndicators: (module: string, data: any) => void
+  updateModuleIndicators: (module: string, data: any) => void
+  updateIndicators: (data: Record<string, any>) => void
+  loadIndicators: (data: Record<string, any>) => void
+  updateSignalEngine: (data: any) => void
+  addSignal: (signal: any) => void
+  setConnected: (val: boolean) => void
+  touchConnection: () => void
+  touchHeartbeat: (timestamp?: number) => void
+  touchMarketData: (timestamp?: number) => void
+  loadSnapshot: (data: any) => void
+}
+
+const useStore = create<State>()((set) => ({
   // Precio
   price: { last: 0, mark: 0, funding_rate: 0, next_funding: 0 },
 
@@ -201,7 +350,7 @@ const useStore = create((set) => ({
   // loadSnapshot recibe datos ya normalizados desde useWebSocket.js
   loadSnapshot: (data) => {
     const now = Date.now()
-    const update = { connected: true, lastUpdate: now }
+    const update: Record<string, any> = { connected: true, lastUpdate: now }
     let hasMarketData = false
 
     if (data.price) {
@@ -218,7 +367,7 @@ const useStore = create((set) => ({
     }
     if (data.aggressiveOrders) {
       update.aggressiveOrders = data.aggressiveOrders.slice(0, 200)
-      update.whaleOrders = data.aggressiveOrders.filter((o) => o.quantity >= 1.0).slice(0, 100)
+      update.whaleOrders = data.aggressiveOrders.filter((o: any) => o.quantity >= 1.0).slice(0, 100)
     }
     if (data.aggressiveOrders && data.aggressiveOrders.length > 0) hasMarketData = true
     if (data.liquidations)
@@ -229,7 +378,7 @@ const useStore = create((set) => ({
 
     if (data.indicators) {
       const snap = data.indicators
-      const merged = { general: {}, orderflow: {}, depth: {} }
+      const merged: Record<string, any> = { general: {}, orderflow: {}, depth: {} }
       if (snap.general && Object.keys(snap.general).length > 0) {
         merged.general = snap.general
         hasMarketData = true
@@ -252,7 +401,7 @@ const useStore = create((set) => ({
       update.metrics = defaultMetrics()
       for (const [tf, val] of Object.entries(data.metrics)) {
         if (update.metrics[tf] !== undefined) {
-          update.metrics[tf] = { ...update.metrics[tf], ...val }
+          update.metrics[tf] = { ...update.metrics[tf], ...(val as object) }
           hasMarketData = true
         }
       }
@@ -268,7 +417,7 @@ const useStore = create((set) => ({
 
 // Exponer store globalmente para debugging en desarrollo
 if (typeof window !== 'undefined' && import.meta.env.DEV) {
-  window.store = useStore
+  ;(window as any).store = useStore
 }
 
 export default useStore

@@ -20,7 +20,7 @@ const INDICATOR_FLUSH_INTERVAL = 150
 // ── Normalización backend → store ────────────────────────────────────────────
 // El backend usa nombres distintos a los del store. Mapeamos aquí.
 
-function normalizePrice(d) {
+function normalizePrice(d: any) {
   return {
     last: d.price ?? 0,
     mark: d.mark_price ?? 0,
@@ -29,7 +29,7 @@ function normalizePrice(d) {
   }
 }
 
-function normalizeDelta(d) {
+function normalizeDelta(d: any) {
   return {
     timeframe: d.timeframe,
     delta: d.delta ?? 0,
@@ -41,7 +41,7 @@ function normalizeDelta(d) {
   }
 }
 
-function normalizeOI(d) {
+function normalizeOI(d: any) {
   return {
     value: d.oi_current ?? d.oi ?? 0,
     trend_1h: d.oi_trend_1h ?? 'flat',
@@ -59,7 +59,7 @@ function normalizeOI(d) {
   }
 }
 
-function normalizeTrade(d) {
+function normalizeTrade(d: any) {
   return {
     _seq: ++_itemSeq,
     price: d.price ?? 0,
@@ -70,7 +70,7 @@ function normalizeTrade(d) {
   }
 }
 
-function normalizeLiquidation(d) {
+function normalizeLiquidation(d: any) {
   return {
     _seq: ++_itemSeq,
     price: d.price ?? 0,
@@ -104,7 +104,7 @@ function normalizeLiquidation(d) {
   }
 }
 
-function normalizeWsUrl(rawUrl) {
+function normalizeWsUrl(rawUrl: unknown): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null
 
   const trimmed = rawUrl.trim()
@@ -137,8 +137,8 @@ function normalizeWsUrl(rawUrl) {
   }
 }
 
-function buildWsCandidates() {
-  const candidates = []
+function buildWsCandidates(): string[] {
+  const candidates: (string | null)[] = []
   const envUrl = normalizeWsUrl(import.meta.env.VITE_WS_URL)
   if (envUrl) candidates.push(envUrl)
 
@@ -165,22 +165,22 @@ function buildWsCandidates() {
     candidates.push('ws://127.0.0.1:8000/api/ws')
   }
 
-  return [...new Set(candidates.filter(Boolean))]
+  return [...new Set(candidates.filter(Boolean))] as string[]
 }
 
 // ── Hook ─────────────────────────────────────────────────────────────────────
 
 export default function useWebSocket() {
-  const wsRef = useRef(null)
-  const wsCandidatesRef = useRef(buildWsCandidates())
-  const reconnectTimer = useRef(null)
-  const connectTimeoutTimer = useRef(null)
-  const heartbeatTimer = useRef(null)
-  const watchdogTimer = useRef(null)
-  const tradeBufferRef = useRef([])
-  const tradeFlushTimerRef = useRef(null)
-  const indicatorBufferRef = useRef(null)
-  const indicatorFlushTimerRef = useRef(null)
+  const wsRef = useRef<WebSocket | null>(null)
+  const wsCandidatesRef = useRef<string[]>(buildWsCandidates())
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const connectTimeoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const heartbeatTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const watchdogTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const tradeBufferRef = useRef<any[]>([])
+  const tradeFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const indicatorBufferRef = useRef<Record<string, any> | null>(null)
+  const indicatorFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const socketIdRef = useRef(0)
   const activeCandidateIndexRef = useRef(0)
   const shouldReconnectRef = useRef(true)
@@ -227,7 +227,7 @@ export default function useWebSocket() {
     tradeBufferRef.current = []
     const store = useStore.getState()
     store.addAggressiveOrdersBatch(buffered)
-    const whales = buffered.filter((o) => o.quantity >= 1.0)
+    const whales = buffered.filter((o: any) => o.quantity >= 1.0)
     if (whales.length) store.addWhaleOrdersBatch(whales)
   }
 
@@ -267,7 +267,7 @@ export default function useWebSocket() {
     }, INDICATOR_FLUSH_INTERVAL)
   }
 
-  const releaseSocket = (socket, { close = false, code = 1000, reason = 'cleanup' } = {}) => {
+  const releaseSocket = (socket: WebSocket | null, { close = false, code = 1000, reason = 'cleanup' }: { close?: boolean, code?: number, reason?: string } = {}) => {
     if (!socket) return
 
     socket.onclose = null
@@ -310,7 +310,8 @@ export default function useWebSocket() {
     return activeCandidateIndexRef.current
   }
 
-  const scheduleReconnect = () => {
+  const scheduleReconnect = (reason?: string) => {
+    void reason
     if (!shouldReconnectRef.current) return
 
     clearReconnectTimer()
@@ -321,7 +322,7 @@ export default function useWebSocket() {
     }, RECONNECT_DELAY)
   }
 
-  const failConnection = (reason, socket, socketId, error = null) => {
+  const failConnection = (reason: string, socket: WebSocket | null, socketId: number, error: any = null) => {
     if (socketId !== socketIdRef.current) return
 
     flushAggressiveOrdersBuffer()
@@ -351,7 +352,7 @@ export default function useWebSocket() {
     scheduleReconnect(reason)
   }
 
-  const connect = ({ force = false } = {}) => {
+  const connect = ({ force = false }: { force?: boolean } = {}) => {
     if (!shouldReconnectRef.current) return
 
     const candidates = wsCandidatesRef.current
@@ -434,7 +435,7 @@ export default function useWebSocket() {
       ws.onmessage = (event) => {
         if (socketId !== socketIdRef.current) return
 
-        let msg
+        let msg: any
         try {
           msg = JSON.parse(event.data)
         } catch (err) {
@@ -500,11 +501,11 @@ export default function useWebSocket() {
             // arriving within the same 150ms flush window are all preserved.
             s.touchMarketData()
             const prev = indicatorBufferRef.current || {}
-            const merged = { ...prev }
+            const merged: Record<string, any> = { ...prev }
             for (const [k, v] of Object.entries(data)) {
               if (v && typeof v === 'object' && !Array.isArray(v)
                   && merged[k] && typeof merged[k] === 'object') {
-                merged[k] = { ...merged[k], ...v }
+                merged[k] = { ...merged[k], ...(v as object) }
               } else {
                 merged[k] = v
               }
@@ -554,7 +555,7 @@ export default function useWebSocket() {
             break
 
           case 'snapshot': {
-            const snap = {}
+            const snap: Record<string, any> = {}
 
             // Precio (en snapshot, price es el float directo, no un objeto)
             snap.price = normalizePrice({
