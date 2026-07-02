@@ -8,7 +8,7 @@ import useBacktestStore from '../hooks/useBacktestStore'
 
 const API = '/api'
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -548,7 +548,7 @@ export default function BacktestPanel() {
                 <>
                   <div style={S.section}>Por Razón de Salida</div>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 8 }}>
-                    {Object.entries(m.by_exit_reason).map(([reason, d]) => (
+                    {Object.entries(m.by_exit_reason).map(([reason, d]: [string, any]) => (
                       <div key={reason} style={{ ...S.metric, minWidth: 80 }}>
                         <div style={S.metricValue(wRate(d.win_rate))}>{reason}</div>
                         <div style={S.metricLabel}>{d.count} · {fmt(d.win_rate, 0)}% WR · {fmtPnl(d.total_pnl)}</div>
@@ -784,7 +784,7 @@ const CHART_STYLE = {
   tooltip: { background: '#0f172a', border: '1px solid #374151', borderRadius: 4, fontFamily: 'monospace', fontSize: 11, color: '#e5e7eb' },
 }
 
-function ChartTooltip({ active, payload, label, prefix = '', suffix = '' }) {
+function ChartTooltip({ active, payload, label, prefix = '', suffix = '' }: { active?: any; payload?: any; label?: any; prefix?: string; suffix?: string }) {
   if (!active || !payload?.length) return null
   return (
     <div style={CHART_STYLE.tooltip}>

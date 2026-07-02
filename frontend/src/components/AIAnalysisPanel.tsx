@@ -400,7 +400,7 @@ function ExecutiveSummary({ executive }) {
   )
 }
 
-function ExecRow({ label, value, children }) {
+function ExecRow({ label, value, children }: { label: any; value?: any; children?: any }) {
   return (
     <>
       <span className="py-0.5 font-semibold text-fg-muted">{label}</span>
@@ -508,14 +508,14 @@ function EvidenceBlocks({ blocks, navigate }) {
   const [open, setOpen] = useState(false)
 
   // Agrupar por frontend_section
-  const grouped = useMemo(() => {
+  const grouped: Record<string, any[]> = useMemo(() => {
     if (!blocks?.length) return {}
-    return blocks.reduce((acc, b) => {
+    return blocks.reduce((acc: Record<string, any[]>, b: any) => {
       const sec = b.frontend_section
       if (!acc[sec]) acc[sec] = []
       acc[sec].push(b)
       return acc
-    }, {})
+    }, {} as Record<string, any[]>)
   }, [blocks])
 
   const total = blocks?.length || 0
