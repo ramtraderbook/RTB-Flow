@@ -1573,6 +1573,434 @@ class TestConfirmStop:
         routes.set_app_state(None)
 
 
+class TestEnsureL2RawRecorder:
+    """_ensure_l2_raw_recorder() mirrors _ensure_recorder() for the L2RawRecorder."""
+
+    def test_ensure_l2_raw_recorder_exists(self):
+        from scripts.supervisor import _ensure_l2_raw_recorder
+        assert callable(_ensure_l2_raw_recorder)
+
+    def test_ensure_l2_raw_recorder_returns_true_when_already_running(self, monkeypatch):
+        from scripts.supervisor import _ensure_l2_raw_recorder
+
+        post_calls: list[str] = []
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=5, **kw: {"running": True} if path == "/recorder/depth-l2-raw/status" else None,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=15, **kw: post_calls.append(path) or (200, {"status": "started"}),
+        )
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert _ensure_l2_raw_recorder({}) is True
+        assert post_calls == [], "must not POST /start when already running"
+
+    def test_ensure_l2_raw_recorder_starts_when_not_running(self, monkeypatch):
+        """Manual-start endpoint gets auto-started by the supervisor (lazy instantiation)."""
+        from scripts.supervisor import _ensure_l2_raw_recorder
+
+        post_calls: list[str] = []
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=5, **kw: {"status": "not_initialized", "running": False},
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=15, **kw: post_calls.append(path) or (200, {"status": "started"}),
+        )
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert _ensure_l2_raw_recorder({}) is True
+        assert post_calls == ["/recorder/depth-l2-raw/start"]
+
+    def test_ensure_l2_raw_recorder_treats_409_as_success(self, monkeypatch):
+        from scripts.supervisor import _ensure_l2_raw_recorder
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=5, **kw: {"running": False},
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=15, **kw: (409, {"detail": "already active"}),
+        )
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert _ensure_l2_raw_recorder({}) is True
+
+    def test_ensure_l2_raw_recorder_skips_when_untrusted(self, monkeypatch):
+        from scripts.supervisor import _ensure_l2_raw_recorder
+
+        get_calls: list[str] = []
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (False, 9999))
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=5, **kw: get_calls.append(path) or {"running": True},
+        )
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert _ensure_l2_raw_recorder({}) is False
+        assert get_calls == [], "must never poll L2 status on untrusted occupant"
+
+    def test_ensure_l2_raw_recorder_fails_after_retries_exhausted(self, monkeypatch):
+        from scripts.supervisor import _ensure_l2_raw_recorder
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=5, **kw: {"running": False},
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=15, **kw: (500, {"detail": "boom"}),
+        )
+        monkeypatch.setattr("scripts.supervisor.RECORDER_RETRY_COUNT", 2)
+        monkeypatch.setattr("scripts.supervisor.RECORDER_RETRY_WAIT_S", 0)
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert _ensure_l2_raw_recorder({}) is False
+
+
+class TestL2RawRecorderWarmupAutoStart:
+    """Touchpoint 1: L2 auto-start is attempted right after HFRecorder during warm-up."""
+
+    def _base_state(self) -> dict:
+        return {
+            "supervisor_pid": None,
+            "started_at": None,
+            "backend_pid": None,
+            "frontend_pid": None,
+            "restart_count": 0,
+            "last_restart": None,
+            "last_restart_reason": None,
+            "restart_timestamps": [],
+            "hot_path_degraded_count": 0,
+            "backend_no_response_count": 0,
+            "cooldown_count": 0,
+            "in_cooldown": False,
+            "cooldown_until": None,
+            "recorder_status_timeout_count": 0,
+            "recorder_not_running_count": 0,
+            "l2_recorder_status_timeout_count": 0,
+            "l2_recorder_not_running_count": 0,
+        }
+
+    def test_startup_healthy_backend_calls_ensure_l2_raw_recorder_after_hf(self, monkeypatch):
+        """During the healthy-at-startup branch, L2 must be ensured right after HFRecorder."""
+        import scripts.supervisor as supervisor
+
+        state = self._base_state()
+        calls: list[str] = []
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                return {"healthy": True}
+            return {"running": False}
+
+        monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *args, **kwargs: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: calls.append("hf") or True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: calls.append("l2") or True)
+        monkeypatch.setattr(
+            "scripts.supervisor._ensure_frontend",
+            lambda current: setattr(supervisor, "_stop_flag", True),
+        )
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+
+        supervisor._stop_flag = False
+        supervisor._run_supervisor_loop()
+
+        assert calls == ["hf", "l2"], "L2 must be ensured right after HFRecorder during warm-up"
+
+
+class TestL2RawRecorderRestartOnDeath:
+    """Touchpoint 2: a dead L2RawRecorder is relaunched via the same debounce mechanism
+    used for HFRecorder — silent death means permanent loss of a capture-or-lose-forever
+    stream, so this restart-on-death path is critical."""
+
+    def _base_state(self) -> dict:
+        return {
+            "supervisor_pid": None,
+            "started_at": None,
+            "backend_pid": None,
+            "frontend_pid": None,
+            "restart_count": 0,
+            "last_restart": None,
+            "last_restart_reason": None,
+            "restart_timestamps": [],
+            "hot_path_degraded_count": 0,
+            "backend_no_response_count": 0,
+            "cooldown_count": 0,
+            "in_cooldown": False,
+            "cooldown_until": None,
+            "recorder_status_timeout_count": 0,
+            "recorder_not_running_count": 0,
+            "l2_recorder_status_timeout_count": 0,
+            "l2_recorder_not_running_count": 0,
+        }
+
+    def test_l2_recorder_not_running_restarts_after_consecutive_fails_threshold(self, monkeypatch):
+        """L2 running=false for L2_RECORDER_RESTART_CONSECUTIVE_FAILS consecutive cycles
+        triggers _ensure_l2_raw_recorder — same debounce contract as the HFRecorder.
+
+        Note: _ensure_l2_raw_recorder is also called once unconditionally during startup
+        warm-up (see TestL2RawRecorderWarmupAutoStart) — this test isolates the MAIN-LOOP
+        debounce-triggered calls by tracking a "post-startup" phase marker (flipped by
+        _ensure_frontend, which fires exactly once right after warm-up completes).
+        """
+        import scripts.supervisor as supervisor
+
+        state = self._base_state()
+        phase = {"post_startup": False}
+        loop_l2_calls = [0]
+        loop_hf_calls = [0]
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                return {"healthy": True}
+            if path == "/recorder/depth-hf/status":
+                return {"running": True}  # HFRecorder healthy — must not trigger HF restart
+            if path == "/recorder/depth-l2-raw/status":
+                return {"running": False}  # L2 dead every cycle
+            return {"running": False}
+
+        def fake_ensure_l2(current):
+            if phase["post_startup"]:
+                loop_l2_calls[0] += 1
+                setattr(supervisor, "_stop_flag", True)
+            return True
+
+        def fake_ensure_hf(current):
+            if phase["post_startup"]:
+                loop_hf_calls[0] += 1
+            return True
+
+        def mark_post_startup(current):
+            phase["post_startup"] = True
+
+        monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *args, **kwargs: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", fake_ensure_hf)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", fake_ensure_l2)
+        monkeypatch.setattr("scripts.supervisor._ensure_frontend", mark_post_startup)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
+        monkeypatch.setattr("scripts.supervisor.L2_RECORDER_RESTART_CONSECUTIVE_FAILS", 2)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+
+        supervisor._stop_flag = False
+        supervisor._run_supervisor_loop()
+
+        assert loop_l2_calls[0] == 1, "restart must fire exactly once the debounce threshold is reached"
+        assert loop_hf_calls[0] == 0, "HFRecorder must never be restarted — it reports running=True"
+        assert state["l2_recorder_not_running_count"] == 0, "counter must reset after triggering restart"
+
+    def test_l2_recorder_below_threshold_does_not_restart(self, monkeypatch):
+        """Below L2_RECORDER_RESTART_CONSECUTIVE_FAILS, no restart — tolerates transient blips.
+
+        Same post-startup phase isolation as the threshold test above.
+        """
+        import scripts.supervisor as supervisor
+
+        state = self._base_state()
+        phase = {"post_startup": False}
+        loop_l2_calls = [0]
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                return {"healthy": True}
+            if path == "/recorder/depth-hf/status":
+                return {"running": True}
+            if path == "/recorder/depth-l2-raw/status":
+                return {"running": False}
+            return {"running": False}
+
+        def fake_ensure_l2(current):
+            if phase["post_startup"]:
+                loop_l2_calls[0] += 1
+            return True
+
+        def mark_post_startup(current):
+            phase["post_startup"] = True
+
+        def stop_after_first_cycle(current):
+            # _log_periodic_status runs at the END of the healthy-branch handling
+            # (after the L2 debounce block), only inside the main loop — never
+            # during startup warm-up. Stopping here isolates exactly one
+            # post-startup cycle.
+            setattr(supervisor, "_stop_flag", True)
+
+        monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *args, **kwargs: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", fake_ensure_l2)
+        monkeypatch.setattr("scripts.supervisor._ensure_frontend", mark_post_startup)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
+        monkeypatch.setattr("scripts.supervisor.STATUS_LOG_INTERVAL_S", 0)
+        monkeypatch.setattr("scripts.supervisor._log_periodic_status", stop_after_first_cycle)
+        monkeypatch.setattr("scripts.supervisor.L2_RECORDER_RESTART_CONSECUTIVE_FAILS", 2)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+
+        supervisor._stop_flag = False
+        supervisor._run_supervisor_loop()
+
+        assert loop_l2_calls[0] == 0, "single cycle below the debounce threshold must not restart"
+        assert state["l2_recorder_not_running_count"] == 1
+
+
+class TestConfirmStopL2RawRecorder:
+    """Touchpoint 3: confirm_stop() flushes the L2RawRecorder after the HFRecorder,
+    before destructive teardown. HFRecorder behavior must remain unchanged."""
+
+    def test_confirm_stop_flushes_l2_after_hf_success(self, monkeypatch):
+        """Happy path: HF flush confirms stopped, then L2 flush confirms stopped too."""
+        from scripts.supervisor import confirm_stop
+
+        post_calls: list[str] = []
+        get_calls: list[str] = []
+
+        def fake_post(path, timeout=10):
+            post_calls.append(path)
+            return 200, {"status": "stopped", "session_snapshots": 3, "session_diffs": 5, "session_checkpoints": 1}
+
+        def fake_get(path, timeout=3):
+            get_calls.append(path)
+            return {"running": False, "writer_lock": False, "dirty_buffer": False, "stop_failed": False}
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert confirm_stop({"backend_pid": 12345}, max_wait_s=2.0) is True
+        assert post_calls == ["/recorder/depth-hf/stop", "/recorder/depth-l2-raw/stop"]
+        assert get_calls == ["/recorder/depth-hf/status", "/recorder/depth-l2-raw/status"]
+
+    def test_confirm_stop_skips_l2_when_hf_flush_unsafe(self, monkeypatch):
+        """If the HFRecorder flush fails/unsafe, L2 must never be touched (short-circuit)."""
+        from scripts.supervisor import confirm_stop
+
+        post_calls: list[str] = []
+
+        def fake_post(path, timeout=10):
+            post_calls.append(path)
+            return 500, {"status": "stop_failed"}
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get",
+            lambda path, timeout=3: (_ for _ in ()).throw(AssertionError("must not poll status when HF flush fails")),
+        )
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert confirm_stop({"backend_pid": 12345}, max_wait_s=1.0) is False
+        assert post_calls == ["/recorder/depth-hf/stop"], "L2 stop must not be called when HF flush is unsafe"
+
+    def test_confirm_stop_treats_l2_not_initialized_as_safe(self, monkeypatch):
+        """L2 is lazy/manual-start: if it was never started, /stop returns 503 and the
+        subsequent status poll reports not_initialized — both must be treated as safe
+        (nothing to flush), not as a failure."""
+        from scripts.supervisor import confirm_stop
+
+        def fake_post(path, timeout=10):
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 0}
+            return 503, {"detail": "DepthL2RawRecorder no inicializado"}
+
+        def fake_get(path, timeout=3):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False, "writer_lock": False, "dirty_buffer": False, "stop_failed": False}
+            return {"status": "not_initialized", "running": False}
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert confirm_stop({"backend_pid": 12345}, max_wait_s=1.0) is True
+
+    def test_confirm_stop_treats_l2_dirty_status_as_unsafe(self, monkeypatch):
+        """A non-running L2 recorder with pending diff/checkpoint buffers is unsafe."""
+        from scripts.supervisor import confirm_stop
+
+        status_calls: list[str] = []
+
+        def fake_post(path, timeout=10):
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 0}
+            return 409, {"detail": "already stopped"}
+
+        def fake_get(path, timeout=3):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False, "writer_lock": False, "dirty_buffer": False, "stop_failed": False}
+            status_calls.append(path)
+            return {
+                "running": False,
+                "status": "stopped",
+                "writer_lock": False,
+                "dirty_buffer": True,
+                "pending_diff_count": 3,
+                "pending_checkpoint_count": 0,
+            }
+
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor.logger", __import__("logging").getLogger("test"))
+
+        assert confirm_stop({"backend_pid": 12345}, max_wait_s=1.0) is False
+        assert status_calls == ["/recorder/depth-l2-raw/status"]
+
+    def test_is_safe_l2_recorder_stopped_status_helper(self):
+        from scripts.supervisor import _is_safe_l2_recorder_stopped_status
+
+        assert _is_safe_l2_recorder_stopped_status(None) is False
+        assert _is_safe_l2_recorder_stopped_status({"running": True}) is False
+        assert _is_safe_l2_recorder_stopped_status({"running": False}) is True
+        assert _is_safe_l2_recorder_stopped_status(
+            {"running": False, "pending_diff_count": 1}
+        ) is False
+        assert _is_safe_l2_recorder_stopped_status(
+            {"running": False, "pending_checkpoint_count": 2}
+        ) is False
+        assert _is_safe_l2_recorder_stopped_status(
+            {"running": False, "writer_lock": True}
+        ) is False
+        assert _is_safe_l2_recorder_stopped_status(
+            {"running": False, "stop_failed": True}
+        ) is False
+
+
 class TestOrphanSweep:
     """Stale DepthHF writer marker cleaned when holder PID is dead."""
 
