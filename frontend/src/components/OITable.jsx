@@ -181,14 +181,11 @@ export default function OITable() {
   })()
 
   return (
-    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
+    <div className="rounded bg-panel border border-border">
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2"
-        style={{ borderBottom: `1px solid ${BORDER}` }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: YELLOW }} />
-        <span className="text-sm font-semibold tracking-widest" style={{ color: GRAY }}>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">
           OPEN INTEREST
         </span>
         <span className="text-[10px]" style={{ color: GRAY }}>
