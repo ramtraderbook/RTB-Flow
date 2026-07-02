@@ -1022,6 +1022,15 @@ def build_raw_actors_and_strategy(
 
         actors.append(DepthSnapshotActor(registry=registry))
 
+    # WallActor — additive/gated ONLY (design §7, slice 2 PR1), mirrors the
+    # DepthSnapshotActor append above. Never included via the "actor_plan is
+    # None -> use all actors" fallback; must be explicitly pulled in by a
+    # wall-key-referencing strategy via actor_planner.py.
+    if actor_plan is not None and "WallActor" in set(actor_plan.actors):
+        from backend_nautilus.indicators.depth.wall_actor import WallActor
+
+        actors.append(WallActor(registry=registry))
+
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
     # Backtest callers pass None → fall through to backtest_config attribute.
