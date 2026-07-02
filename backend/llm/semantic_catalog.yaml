@@ -6452,6 +6452,43 @@ orderflow:
       Valor crudo de VPIN (promedio del desequilibrio buy/sell en buckets de volumen
       fijo, ventana rolling). None hasta completar la ventana rolling de buckets.
 
+  # --- Trade Velocity (motor Nautilus — TradeVelocityActor, buckets fijos de
+  # 10s sim-time, stream global sin sufijo TF) ---
+  - name: "trade_velocity_rate"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Trades por segundo del último bucket de 10s sim-time cerrado (stream
+      global, sin sufijo TF). No es un duplicado de trades_{tf}_zscore
+      (bar-close) — expone ráfagas intrabar que un cierre de barra 5m/15m no
+      captura.
+  - name: "trade_velocity_z"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: trigger
+    data_type: float
+    semantic_description: >
+      Z-score de trade_velocity_rate contra su baseline rolling (180 buckets
+      de 10s = 30min). None durante warmup (< 180 buckets cerrados); 0.0 si
+      el baseline está flat (std=0) pero ya completó warmup.
+    typical_thresholds:
+      burst: "> 2.0"
+      dead: "< -2.0"
+    interpretation: >
+      Z alto = ráfaga de actividad (posible inicio de movimiento impulsivo);
+      z muy negativo = actividad anormalmente baja (mercado dormido).
+  - name: "trade_velocity_bucket_count"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad total de buckets de 10s cerrados desde el inicio del stream.
+      Visibilidad de warmup — trade_velocity_z es None mientras
+      trade_velocity_bucket_count < 180.
+
   # --- Flow EMA (motor Nautilus — FlowEmaActor, EMA de delta_{tf} al cierre de barra) ---
   - name: "flow_ema_5m"
     horizon: scalping
