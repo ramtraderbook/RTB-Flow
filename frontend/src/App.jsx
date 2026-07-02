@@ -13,6 +13,7 @@ import AnalysisPage from './pages/AnalysisPage'
 import GeneratorPage from './pages/GeneratorPage'
 import NautilusPage from './pages/NautilusPage'
 import NautilusLivePage from './pages/NautilusLivePage'
+import BacktestPaperComparatorPage from './pages/BacktestPaperComparatorPage'
 
 export default function App() {
   useWebSocket()
@@ -49,6 +50,7 @@ export default function App() {
           <Route path="/generator" element={<GeneratorPage />} />
           <Route path="/nautilus" element={<NautilusPage />} />
           <Route path="/nautilus/live" element={<NautilusLivePage />} />
+          <Route path="/nautilus/compare" element={<BacktestPaperComparatorPage />} />
         </Routes>
       </main>
 
