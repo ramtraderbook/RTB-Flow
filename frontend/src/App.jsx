@@ -3,6 +3,7 @@ import useWebSocket from './hooks/useWebSocket'
 import useStore from './hooks/useStore'
 import useSignalDetector from './hooks/useSignalDetector'
 import useAlertDetector from './hooks/useAlertDetector'
+import useSparklineSampler from './hooks/useSparklineSampler'
 import Header from './components/Header'
 import Footer from './components/Footer'
 import ToastStack from './components/alerts/ToastStack'
@@ -17,6 +18,7 @@ export default function App() {
   useWebSocket()
   useSignalDetector()
   useAlertDetector()
+  useSparklineSampler()
   const connected = useStore((s) => s.connected)
 
   return (

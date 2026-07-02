@@ -2,6 +2,8 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -38,7 +40,7 @@ const ACCUM_WINDOW = {
   '1D':  { label: '1m',  role: 'Macro/IA' },
 }
 
-const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
+const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) 60px minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
 
 function fmtBTC(val) {
   if (!val && val !== 0) return '—'
@@ -83,7 +85,8 @@ function divergenceBadge(div, strength) {
 export default function CVDTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const { hoveredTf, rowProps } = useTfLink()
-  const PANEL_MIN_WIDTH = '520px'
+  const buffers = useSparklineStore((s) => s.buffers)
+  const PANEL_MIN_WIDTH = '580px'
 
   const rows = TIMEFRAMES.map((tf) => {
     const cvd = of[`cvd_${tf}`]
@@ -124,6 +127,7 @@ export default function CVDTable() {
         >
           <span>TF</span>
           <span className="text-right pr-1">CVD</span>
+          <span className="text-center">Trend</span>
           <span className="text-right pr-1">Delta</span>
           <span className="text-right pr-1">Cambio</span>
           <span className="text-center">Dirección</span>
@@ -163,6 +167,11 @@ export default function CVDTable() {
                   <span className="text-right pr-1" style={{ color: cvdColor, fontWeight: 600 }}>
                     {fmtCVD(cvd)}
                   </span>
+
+                  {/* Sparkline de tendencia del CVD (acumulado en vivo) */}
+                  <div className="flex items-center justify-center">
+                    <Sparkline data={buffers[`cvd_${tf}`]} />
+                  </div>
 
                   {/* Delta barra actual */}
                   <span className="text-right pr-1" style={{ color: deltaColor }}>

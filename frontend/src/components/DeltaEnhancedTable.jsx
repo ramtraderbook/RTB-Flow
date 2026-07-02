@@ -2,6 +2,8 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
 import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -38,7 +40,7 @@ const ACCUM_WINDOW = {
 
 // Colores por timeframe para la badge — definidos en utils/colors.js
 const ROLE_COLORS = TF_ROLE_COLORS
-const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1fr) minmax(96px, 1.15fr) minmax(64px, 0.9fr) minmax(64px, 0.9fr) minmax(88px, 1fr)'
+const DELTA_GRID_COLUMNS = 'minmax(64px, 1.1fr) minmax(72px, 1fr) minmax(72px, 1fr) minmax(96px, 1.15fr) 60px minmax(64px, 0.9fr) minmax(64px, 0.9fr) minmax(88px, 1fr)'
 
 function fmtBTC(val) {
   if (val === null || val === undefined) return '—'
@@ -103,7 +105,8 @@ function nBarsColor(n, window) {
 export default function DeltaEnhancedTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const { hoveredTf, rowProps } = useTfLink()
-  const PANEL_MIN_WIDTH = '600px'
+  const buffers = useSparklineStore((s) => s.buffers)
+  const PANEL_MIN_WIDTH = '660px'
 
   const rows = TIMEFRAMES.map((tf) => {
     const win = ACCUM_WINDOW[tf]
@@ -159,6 +162,7 @@ export default function DeltaEnhancedTable() {
           <span className="text-right pr-1">Delta</span>
           <span className="text-right pr-1">D.Actual</span>
           <span className="text-right pr-1">Acum Ventana</span>
+          <span className="text-center">Trend</span>
           <span className="text-right pr-1">Ratio</span>
           <span className="text-right pr-1">Fuerza%</span>
           <span className="text-center">Dominio</span>
@@ -226,6 +230,11 @@ export default function DeltaEnhancedTable() {
                 >
                   {fmtDelta(accum)}
                 </span>
+              </div>
+
+              {/* Sparkline de tendencia del delta acumulado (en vivo) */}
+              <div className="flex items-center justify-center">
+                <Sparkline data={buffers[`delta_accum_24bars_${tf}`]} />
               </div>
 
               {/* Ratio delta/volumen de la ventana */}
