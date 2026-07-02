@@ -92,6 +92,7 @@ def _merge_nautilus_only_bridge_entries(
     result: dict[str, list[dict]],
     modules: list[str],
     backtest_mode: str,
+    use_nautilus: bool = True,
 ) -> None:
     """Fusiona in-place en `result` los indicadores Nautilus-only del bridge
     (ver _NAUTILUS_ONLY_BRIDGE_NAMES) cuyo módulo esté en `modules` y sean
@@ -99,7 +100,16 @@ def _merge_nautilus_only_bridge_entries(
     actor que los computa (Nautilus) vive fuera del registry legacy — sus
     metadatos (tipo, descripción) se leen de semantic_catalog.yaml, la misma
     fuente que ya usa la validación (load_semantic_catalog()).
+
+    Engine-aware (fix JD F-A, change: nautilus-vpin-indicator): estas
+    entradas son Nautilus-only por definición — el actor que las computa
+    (AggTradeExtrasActor) NUNCA corre en el motor Legacy. Si `use_nautilus`
+    es False (motor Legacy), no se ofrecen: publicarlas ahí produciría una
+    estrategia que valida pero nunca genera señales (el indicador siempre
+    resuelve a None/ausente en ese motor).
     """
+    if not use_nautilus:
+        return
     if not _NAUTILUS_ONLY_BRIDGE_NAMES:
         return
 
@@ -228,6 +238,7 @@ def build_allowed_catalog_from_registry(
     modules: list[str],
     backtest_mode: str = "precise",
     has_liquidation_data: bool = False,
+    use_nautilus: bool = True,
 ) -> dict[str, list[dict]]:
     """Construye el catálogo ÚNICAMENTE desde el IndicatorRegistry en runtime.
 
@@ -245,6 +256,11 @@ def build_allowed_catalog_from_registry(
         has_liquidation_data: True si hay datos de liquidaciones grabados para
             el rango. Cuando es True, los indicadores liq_* permanecen en el
             catálogo. Cuando es False, se excluyen.
+        use_nautilus: True (default, motor canónico) si este run apunta al
+            motor Nautilus. Cuando es False (motor Legacy), los indicadores
+            Nautilus-only del bridge (ver _NAUTILUS_ONLY_BRIDGE_NAMES, ej:
+            VPIN) NO se ofrecen — ese motor nunca los computa. Fix JD F-A,
+            change: nautilus-vpin-indicator.
 
     Returns:
         Dict {module_name: [{"name", "module", "type", "description"}, ...]}
@@ -341,7 +357,7 @@ def build_allowed_catalog_from_registry(
         if entries:
             result[mod_name] = entries
 
-    _merge_nautilus_only_bridge_entries(result, modules, backtest_mode)
+    _merge_nautilus_only_bridge_entries(result, modules, backtest_mode, use_nautilus=use_nautilus)
 
     return result
 

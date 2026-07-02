@@ -65,10 +65,16 @@ class PromptBuilder:
         run_config: LLMRunConfig,
         designer_config: DesignerConfig,
         indicator_registry: "IndicatorRegistry | None" = None,
+        use_nautilus: bool = True,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
         self._indicator_registry = indicator_registry
+        # Nautilus Cribado is the canonical engine (mirrors StrategyIterator's
+        # default) — used to gate Nautilus-only bridge indicators (ej: VPIN)
+        # out of the catalog when this run targets the retired Legacy engine.
+        # Fix JD F-A, change: nautilus-vpin-indicator.
+        self._use_nautilus = use_nautilus
 
         # Cache de templates
         self._system_tpl = _load_template("system_prompt.txt")
@@ -670,6 +676,7 @@ class PromptBuilder:
             registry=self._indicator_registry,
             modules=modules,
             backtest_mode=backtest_mode,
+            use_nautilus=self._use_nautilus,
         )
 
         # Guardar en catalog_snapshot para persistencia/audit
