@@ -2001,6 +2001,194 @@ class TestConfirmStopL2RawRecorder:
         ) is False
 
 
+class TestCmdStopFlushesL2RawRecorder:
+    """cmd_stop() CLI path (`python scripts/supervisor.py stop`) must flush BOTH
+    HFRecorder and L2RawRecorder — this is the exact command an operator runs on
+    the VPS, so a missing L2 flush means silent loss of buffered diffs/checkpoints
+    (capture-or-lose-forever data)."""
+
+    def _base_state(self) -> dict:
+        return {
+            "backend_pid": 22222,
+            "frontend_pid": 11111,
+            "supervisor_pid": 33333,
+            "in_cooldown": False,
+            "cooldown_until": None,
+        }
+
+    def test_cmd_stop_flushes_both_recorders_happy_path(self, monkeypatch, capsys):
+        """Both HF and L2 get POSTed /stop, in order, with output confirming each."""
+        from scripts.supervisor import cmd_stop
+
+        post_calls: list[str] = []
+
+        def fake_post(path, timeout=35):
+            post_calls.append(path)
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 42}
+            return 200, {"status": "stopped", "session_diffs": 100, "session_checkpoints": 7}
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 22222))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._wait_for_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr("scripts.supervisor._wait_for_l2_raw_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert post_calls == ["/recorder/depth-hf/stop", "/recorder/depth-l2-raw/stop"]
+        assert "hfrecorder detenido" in out.lower()
+        assert "42" in out
+        assert "l2rawrecorder detenido" in out.lower()
+        assert "100" in out and "7" in out
+
+    def test_cmd_stop_flushes_l2_when_hf_not_active(self, monkeypatch, capsys):
+        """Even when HF was not active (404/409), the L2 flush must still be attempted."""
+        from scripts.supervisor import cmd_stop
+
+        post_calls: list[str] = []
+
+        def fake_post(path, timeout=35):
+            post_calls.append(path)
+            if path == "/recorder/depth-hf/stop":
+                return 409, {"detail": "not active"}
+            return 200, {"status": "stopped", "session_diffs": 3, "session_checkpoints": 1}
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 22222))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._wait_for_l2_raw_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert post_calls == ["/recorder/depth-hf/stop", "/recorder/depth-l2-raw/stop"]
+        assert "hfrecorder no estaba activo" in out.lower()
+        assert "l2rawrecorder detenido" in out.lower()
+
+    def test_cmd_stop_treats_l2_not_initialized_as_not_active(self, monkeypatch, capsys):
+        """L2 lazy/manual-start: /stop returning 503 (never instantiated) is reported
+        as 'not active', not as a failure — mirrors the HF 404/409 handling."""
+        from scripts.supervisor import cmd_stop
+
+        def fake_post(path, timeout=35):
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 0}
+            return 503, {"detail": "DepthL2RawRecorder no inicializado"}
+
+        wait_l2_calls: list[bool] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 22222))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._wait_for_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_for_l2_raw_recorder_stopped",
+            lambda state, max_wait_s=30: wait_l2_calls.append(True) or True,
+        )
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert "l2rawrecorder no estaba activo/inicializado" in out.lower()
+        assert wait_l2_calls == [], "must not poll status when L2 was never initialized (503)"
+
+    def test_cmd_stop_aborts_when_l2_recorder_stop_state_is_unsafe(self, monkeypatch, capsys):
+        """L2 flush confirming an unsafe/dirty state must abort the destructive teardown
+        exactly like the HFRecorder does — no kills should happen."""
+        from scripts.supervisor import cmd_stop
+
+        killed_pids: list[int] = []
+
+        def fake_post(path, timeout=35):
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 0}
+            return 200, {"status": "stopped", "session_diffs": 0, "session_checkpoints": 0}
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 22222))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._wait_for_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr("scripts.supervisor._wait_for_l2_raw_recorder_stopped", lambda state, max_wait_s=30: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert killed_pids == [], "must not kill anything when L2 flush is unsafe/unconfirmed"
+        assert "l2rawrecorder quedó en estado inseguro" in out.lower()
+        assert "abortando shutdown manual" in out.lower()
+
+    def test_cmd_stop_untrusted_occupant_skips_both_recorder_flushes(self, monkeypatch, capsys):
+        """The untrusted-occupant guard must gate BOTH recorders — no POST at all."""
+        from scripts.supervisor import cmd_stop
+
+        post_calls: list[str] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (False, 9999))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=35: post_calls.append(path) or (200, {"status": "stopped"}),
+        )
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert post_calls == [], "untrusted occupant must block flush of BOTH recorders"
+        assert "no se controlan procesos no confiables" in out.lower()
+
+
 class TestOrphanSweep:
     """Stale DepthHF writer marker cleaned when holder PID is dead."""
 

@@ -1482,6 +1482,41 @@ def _wait_for_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
     return False
 
 
+def _wait_for_l2_raw_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
+    """Polling hasta confirmar que el L2RawRecorder dejó de grabar o se agota el tiempo.
+
+    Mirror de _wait_for_recorder_stopped() para el L2RawRecorder — usado por
+    cmd_stop() (CLI manual `stop`) tras el flush del HFRecorder.
+    """
+    backend_pid = state.get("backend_pid")
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        if backend_pid and not _pid_alive(backend_pid):
+            logger.info("El proceso backend (PID %d) ya no está corriendo — omitiendo espera", backend_pid)
+            return False
+        data = _trusted_get("/recorder/depth-l2-raw/status", timeout=5)
+        if _is_safe_l2_recorder_stopped_status(data):
+            logger.info("L2RawRecorder confirmó estado detenido")
+            return True
+        if data is not None and not data.get("running", True):
+            logger.warning(
+                "L2RawRecorder reporta detenido pero en estado inseguro "
+                "(status=%s, writer_lock=%s, dirty_buffer=%s, pending_diff_count=%s, "
+                "pending_checkpoint_count=%s)",
+                data.get("status"),
+                data.get("writer_lock"),
+                data.get("dirty_buffer"),
+                data.get("pending_diff_count"),
+                data.get("pending_checkpoint_count"),
+            )
+            return False
+        if data is None:
+            logger.debug("Esperando respuesta de status del L2RawRecorder (backend ocupado flusheando)...")
+        time.sleep(2)
+    logger.warning("L2RawRecorder no confirmó parada en %ds — continuando apagado", int(max_wait_s))
+    return False
+
+
 def _graceful_shutdown(state: dict) -> None:
     """Flush del recorder → kill frontend → kill backend.
 
@@ -2156,6 +2191,29 @@ def cmd_stop() -> None:
             stopped_safely = _wait_for_recorder_stopped(state, max_wait_s=30)
             if not stopped_safely:
                 print("  ⚠️  HFRecorder quedó en estado inseguro o no confirmó parada limpia.")
+                print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
+                return
+
+        print("  Flusheando L2RawRecorder (puede tardar hasta 30s)...")
+        l2_code, l2_body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=35)
+        should_confirm_l2_stop = True
+        if l2_code == 200:
+            diffs = (l2_body or {}).get("session_diffs", 0)
+            ckpts = (l2_body or {}).get("session_checkpoints", 0)
+            print(f"  L2RawRecorder detenido — {_fmt_n(diffs)} diffs / {_fmt_n(ckpts)} checkpoints guardados.")
+        elif l2_code in (404, 409, 503):
+            print("  L2RawRecorder no estaba activo/inicializado.")
+            should_confirm_l2_stop = False
+        elif l2_code == 0:
+            print("  Backend no disponible — no se pudo flushear el L2RawRecorder.")
+        else:
+            print(f"  L2RawRecorder stop: HTTP {l2_code}")
+
+        # Polling hasta confirmar parada del L2RawRecorder (máx 30s)
+        if should_confirm_l2_stop:
+            l2_stopped_safely = _wait_for_l2_raw_recorder_stopped(state, max_wait_s=30)
+            if not l2_stopped_safely:
+                print("  ⚠️  L2RawRecorder quedó en estado inseguro o no confirmó parada limpia.")
                 print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
                 return
     else:
