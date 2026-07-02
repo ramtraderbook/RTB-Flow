@@ -97,20 +97,19 @@ export default function AbsorptionTable() {
 
   return (
     <div
-      className="rounded"
+      className="rounded bg-panel-alt"
       style={{
-        backgroundColor: '#0d1117',
-        border: absorptionActive ? '1px solid #f59e0b' : '1px solid #1e293b',
+        border: absorptionActive ? '1px solid #f59e0b' : '1px solid var(--color-border)',
       }}
     >
       {/* Header */}
-      <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+      <div className="px-4 py-2 flex items-center justify-between border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#fb923c' }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             ABSORCIÓN
           </span>
-          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+          <span className="text-[10px] text-fg-dim">
             <InfoTooltip label="?" content={TOOLTIP_ABSORPTION} align="left" />
           </span>
         </div>
@@ -124,14 +123,11 @@ export default function AbsorptionTable() {
         )}
       </div>
 
-      {/* Column Headers */}
+      {/* Column Headers — grid alineado con las filas (6 tracks, incluye Trend) */}
       <div
-        className="grid px-3 py-1 font-semibold"
+        className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted text-[10px]"
         style={{
-          gridTemplateColumns: '38px 1fr 1fr 72px 60px',
-          borderBottom: '1px solid #1e293b',
-          color: '#475569',
-          fontSize: '10px',
+          gridTemplateColumns: '38px 52px 1fr 1fr 72px 60px',
           letterSpacing: '0.05em',
         }}
       >
