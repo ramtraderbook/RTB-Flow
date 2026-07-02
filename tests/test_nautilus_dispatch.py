@@ -183,7 +183,7 @@ def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
 
     with patch("backend.api.generator_routes.subprocess.Popen", return_value=mock_proc), \
          patch("backend.api.generator_routes._validate_manual_yaml_or_raise", return_value=None), \
-         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None), \
+         patch("backend.api.generator_routes._ensure_nautilus_cache_coverage_or_400", return_value=None) as mock_coverage, \
          patch("backend.api.generator_routes._get_nautilus_venv_python", return_value=fake_python):
 
         resp = client.post("/api/generator/run-manual", json={
@@ -202,6 +202,7 @@ def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
         f"fees_pct must be taker_fee*100 (PERCENT), got: {cfg.get('fees_pct')}"
     )
     assert cfg.get("imbalance_warmup_days") == 2
+    assert mock_coverage.call_args.kwargs["imbalance_warmup_days"] == 2
 
 
 # ── Phase 3.5: Nautilus dispatch with missing/unconfigured venv ───────────────
