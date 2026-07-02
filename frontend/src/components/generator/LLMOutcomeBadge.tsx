@@ -1,6 +1,6 @@
 // ── Outcome metadata ──────────────────────────────────────────────────────────
 
-const OUTCOME_META = {
+const OUTCOME_META: Record<string, any> = {
   pass:          { bg: '#0a2a20', border: '#22c55e', fg: '#22c55e', label: 'PASS', title: 'Estrategia aprobada: pasó backtest y filtros de fitness.' },
   fail_fitness:  { bg: '#2a1f0a', border: '#fbbf24', fg: '#fbbf24', label: 'FAIL FIT', title: 'Backtest ejecutó, pero no pasó filtros de fitness: PF, WR, trades, DD, etc.' },
   near_miss:     { bg: '#1a2a1a', border: '#86efac', fg: '#86efac', label: 'NEAR MISS', title: 'Casi pasa: falló pocos filtros de fitness. Vale la pena revisar.' },
@@ -16,7 +16,7 @@ const OUTCOME_META = {
   validating:    { bg: '#1a1a0a', border: '#a78bfa', fg: '#c4b5fd', label: 'VALIDATING', title: 'Validando YAML, reglas semánticas y arquetipo.' },
 }
 
-function parseMaybeArray(value) {
+function parseMaybeArray(value: any): any[] {
   if (Array.isArray(value)) return value
   if (typeof value !== 'string' || !value.trim()) return []
   try {
@@ -27,7 +27,7 @@ function parseMaybeArray(value) {
   }
 }
 
-function firstRejectionSummary(iter) {
+function firstRejectionSummary(iter: any) {
   const raw = iter?.rejection_details
   if (typeof raw !== 'string' || !raw.trim()) return ''
   try {
@@ -38,7 +38,7 @@ function firstRejectionSummary(iter) {
   }
 }
 
-function buildTooltip(meta, iter, failures) {
+function buildTooltip(meta: any, iter: any, failures: any[]) {
   const parts = [meta.title]
   const rejection = firstRejectionSummary(iter)
   const firstFailure = failures[0]
@@ -51,7 +51,7 @@ function buildTooltip(meta, iter, failures) {
  * Infiere el outcome para runs antiguos que no tienen la columna outcome persisted.
  * Solo se usa cuando outcome es null/undefined.
  */
-function inferOutcome(iter) {
+function inferOutcome(iter: any) {
   const { fitness_score, passes_filters, filter_failures, total_trades } = iter
   if (passes_filters === 1 || passes_filters === true) return 'pass'
   if (fitness_score != null) return 'fail_fitness'
@@ -64,7 +64,7 @@ function inferOutcome(iter) {
  * Near-miss: fail_fitness con solo 1 filtro fallando.
  * Estas estrategias están "a un paso" de pasar — valiosas para ajustar targets.
  */
-function isNearMiss(iter, outcome) {
+function isNearMiss(iter: any, outcome: any) {
   if (outcome !== 'fail_fitness') return false
   const failures = parseMaybeArray(iter?.filter_failures)
   return failures.length === 1
@@ -72,7 +72,7 @@ function isNearMiss(iter, outcome) {
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function LLMOutcomeBadge({ outcome, iter }) {
+export default function LLMOutcomeBadge({ outcome, iter }: { outcome?: any; iter?: any }) {
   const resolved = outcome || (iter ? inferOutcome(iter) : 'skipped')
 
   // Near-miss override: fail_fitness con exactamente 1 filtro fallando

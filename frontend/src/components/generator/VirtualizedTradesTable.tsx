@@ -19,9 +19,9 @@ import { formatNumber } from '../../utils/formatNumber'
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
-const dirColor = (d) => d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#94a3b8'
-const pnlColor = (v) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
-const reasonColor = (r) => {
+const dirColor = (d: any) => d === 'LONG' ? '#22c55e' : d === 'SHORT' ? '#ef4444' : '#94a3b8'
+const pnlColor = (v: any) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
+const reasonColor = (r: any) => {
   if (!r) return '#94a3b8'
   if (r.includes('take_profit')) return '#22c55e'
   if (r.includes('stop') || r.includes('loss')) return '#ef4444'
@@ -53,7 +53,7 @@ const OVERSCAN = 10
 const GRID_TEMPLATE = COLUMNS.map((c) => `${c.width}px`).join(' ')
 const MIN_WIDTH = COLUMNS.reduce((sum, c) => sum + c.width, 0)
 
-const S = {
+const S: Record<string, any> = {
   container: {
     position: 'relative',
     width: '100%',
@@ -137,7 +137,7 @@ const S = {
 
 // ── Formateo de celda por columna ─────────────────────────────────────────────
 
-function renderCell(col, trade) {
+function renderCell(col: any, trade: any) {
   switch (col.key) {
     case 'trade_idx':
       return <span style={{ color: '#4b5563' }}>{trade.trade_idx ?? '—'}</span>
@@ -198,6 +198,17 @@ function renderCell(col, trade) {
 
 // ── Componente ────────────────────────────────────────────────────────────────
 
+interface VirtualizedTradesTableProps {
+  trades: any[]
+  total?: any
+  loading?: any
+  hasMore?: any
+  sort: any
+  setSort: any
+  loadMore: any
+  onSelectTrade?: any
+}
+
 export default function VirtualizedTradesTable({
   trades,
   total,
@@ -207,9 +218,9 @@ export default function VirtualizedTradesTable({
   setSort,
   loadMore,
   onSelectTrade,
-}) {
-  const parentRef = useRef(null)
-  const sentinelRef = useRef(null)
+}: VirtualizedTradesTableProps) {
+  const parentRef = useRef<any>(null)
+  const sentinelRef = useRef<any>(null)
 
   const rowVirtualizer = useVirtualizer({
     count: trades.length,

@@ -8,7 +8,7 @@ import LLMReasoningPanel from './LLMReasoningPanel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   empty: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -84,7 +84,7 @@ const S = {
   },
 }
 
-const STEP_LABELS = {
+const STEP_LABELS: Record<string, any> = {
   prompting: 'prompting LLM',
   parsing: 'parsing YAML',
   validating: 'validating',
@@ -98,7 +98,7 @@ const STALE_THRESHOLD_MS = 90_000
 const ACTIVE_STATES = new Set(['generating', 'backtesting', 'started'])
 const TERMINAL_STATES = new Set(['completed', 'stopped', 'failed', 'error'])
 
-function fmtSeconds(s) {
+function fmtSeconds(s: any) {
   if (!s || s <= 0) return '0s'
   const m = Math.floor(s / 60)
   const sec = Math.round(s % 60)
@@ -128,9 +128,9 @@ function Spinner() {
 
 // ── Progress bars + activity ───────────────────────────────────────────────────
 
-function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivity, elapsedSeconds }) {
-  const lastActivityTs = useRef(null)
-  const [staleSecs, setStaleSecs] = useState(null)
+function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivity, elapsedSeconds }: { runStatus?: any; iterCount?: any; passedCount?: any; status?: any; llmActivity?: any; elapsedSeconds?: any }) {
+  const lastActivityTs = useRef<any>(null)
+  const [staleSecs, setStaleSecs] = useState<any>(null)
 
   const targetPassed = runStatus?.target_passed ?? null
   const maxIter = runStatus?.max_iterations ?? null
@@ -260,14 +260,14 @@ export default function LLMResultsPanel() {
   const { runId, llmIterations, llmTopResults, loadLLMIterations, loadLLMTop, activeRunStartTs } = useGeneratorStore()
   const status = useGeneratorStore((s) => s.status)
   const llmActivity = useStore((s) => s.llmActivity)
-  const [runStatus, setRunStatus] = useState(null)
+  const [runStatus, setRunStatus] = useState<any>(null)
   const [onlyPassed, setOnlyPassed] = useState(false)
-  const [displayIterations, setDisplayIterations] = useState([])
-  const [selectedIteration, setSelectedIteration] = useState(null)
+  const [displayIterations, setDisplayIterations] = useState<any[]>([])
+  const [selectedIteration, setSelectedIteration] = useState<any>(null)
 
   // ── Cronómetro client-side para LLM ────────────────────────────────────────
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
-  const timerRef = useRef(null)
+  const timerRef = useRef<any>(null)
 
   const fetchRunStatus = useCallback(async () => {
     if (!runId) return
@@ -324,7 +324,7 @@ export default function LLMResultsPanel() {
   }, [status, activeRunStartTs]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Reset local state cuando cambia el runId a un run nuevo activo ────────
-  const prevRunIdRef = useRef(null)
+  const prevRunIdRef = useRef<any>(null)
   useEffect(() => {
     const isNewRun = runId && runId !== prevRunIdRef.current && ACTIVE_STATES.has(status)
     if (isNewRun) {
@@ -369,7 +369,7 @@ export default function LLMResultsPanel() {
     }
   }, [llmIterations, onlyPassed])
 
-  function handleSelectIteration(iter) {
+  function handleSelectIteration(iter: any) {
     setSelectedIteration((prev) => (prev?.id === iter.id ? null : iter))
   }
 

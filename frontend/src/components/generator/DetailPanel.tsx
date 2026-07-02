@@ -8,22 +8,22 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
 
-const fmt  = (v, d = 2) => v == null ? '—' : formatNumber(v, d)
-const fmtPct = (v) => v == null ? '—' : `${formatNumber(v, 1)}%`
-const fmtSign = (v, d = 2) => {
+const fmt  = (v: any, d = 2) => v == null ? '—' : formatNumber(v, d)
+const fmtPct = (v: any) => v == null ? '—' : `${formatNumber(v, 1)}%`
+const fmtSign = (v: any, d = 2) => {
   if (v == null) return '—'
   const s = v >= 0 ? '+' : ''
   return `${s}${formatNumber(v, d)}`
 }
 
-const pfColor    = (v) => v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171'
-const wrColor    = (v) => v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171'
-const ddColor    = (v) => { const a = Math.abs(v || 0); return a < 5 ? '#4ade80' : a < 10 ? '#fbbf24' : '#f87171' }
-const fitColor   = (v) => v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171'
-const sharpeColor= (v) => v >= 1 ? '#4ade80' : v >= 0 ? '#fbbf24' : '#f87171'
-const pnlColor   = (v) => (v || 0) >= 0 ? '#4ade80' : '#f87171'
+const pfColor    = (v: any) => v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171'
+const wrColor    = (v: any) => v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171'
+const ddColor    = (v: any) => { const a = Math.abs(v || 0); return a < 5 ? '#4ade80' : a < 10 ? '#fbbf24' : '#f87171' }
+const fitColor   = (v: any) => v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171'
+const sharpeColor= (v: any) => v >= 1 ? '#4ade80' : v >= 0 ? '#fbbf24' : '#f87171'
+const pnlColor   = (v: any) => (v || 0) >= 0 ? '#4ade80' : '#f87171'
 
-function fmtLabel(ms) {
+function fmtLabel(ms: any) {
   if (!ms) return ''
   try {
     const d = new Date(ms)
@@ -33,7 +33,7 @@ function fmtLabel(ms) {
 
 // ── Tooltip del gráfico ───────────────────────────────────────────────────────
 
-function ChartTooltip({ active, payload }) {
+function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
   if (!active || !payload || !payload.length) return null
   const pt = payload[0]?.payload || {}
   return (
@@ -62,7 +62,7 @@ function ChartTooltip({ active, payload }) {
 
 // ── Métrica card ──────────────────────────────────────────────────────────────
 
-function MetricCard({ label, value, color }) {
+function MetricCard({ label, value, color }: { label?: any; value?: any; color?: any }) {
   return (
     <div style={{
       background: '#0f172a',
@@ -80,7 +80,7 @@ function MetricCard({ label, value, color }) {
 
 // ── Sección 1: Métricas ───────────────────────────────────────────────────────
 
-function MetricsGrid({ s, fit }) {
+function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
   const rows = [
     [
       { label: 'Net Profit',      value: `$${fmt(s.net_profit)}`,              color: pnlColor(s.net_profit) },
@@ -123,13 +123,13 @@ function MetricsGrid({ s, fit }) {
 
 // ── Sección 2: Equity Curve ───────────────────────────────────────────────────
 
-function EquityCurveChart({ equityCurve, initialCapital }) {
+function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]; initialCapital?: any }) {
   const data = useMemo(() => {
     if (!equityCurve || equityCurve.length === 0) return []
     const step = Math.max(1, Math.floor(equityCurve.length / 300))
     return equityCurve
-      .filter((_, i) => i % step === 0 || i === equityCurve.length - 1)
-      .map((pt) => ({
+      .filter((_: any, i: number) => i % step === 0 || i === equityCurve.length - 1)
+      .map((pt: any) => ({
         ...pt,
         label: fmtLabel(pt.timestamp),
       }))
@@ -193,7 +193,7 @@ function EquityCurveChart({ equityCurve, initialCapital }) {
 
 // ── Sección 3: Exit Reasons ───────────────────────────────────────────────────
 
-function ExitReasonsPanel({ exitReasons }) {
+function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
     return (
       <div style={{ color: '#4b5563', fontSize: 11, padding: '8px 0' }}>
@@ -202,8 +202,8 @@ function ExitReasonsPanel({ exitReasons }) {
     )
   }
 
-  const entries = Object.entries(exitReasons)
-    .sort((a, b) => b[1].count - a[1].count)
+  const entries: [string, any][] = Object.entries(exitReasons)
+    .sort((a: any, b: any) => b[1].count - a[1].count)
 
   const maxCount = Math.max(...entries.map(([, v]) => v.count))
 
@@ -247,7 +247,7 @@ function ExitReasonsPanel({ exitReasons }) {
 
 // ── Sección 4: YAML Preview ───────────────────────────────────────────────────
 
-function YamlPanel({ yaml, strategyId, strategyName, onClose }) {
+function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; strategyId?: any; strategyName?: any; onClose?: any }) {
   const [copied, setCopied] = useState(false)
   const [saving, setSaving] = useState(false)
   const [confirmSave, setConfirmSave] = useState(false)
@@ -316,7 +316,7 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }) {
   )
 }
 
-function btnStyle(color) {
+function btnStyle(color: any): Record<string, any> {
   return {
     background: 'transparent',
     border: `1px solid ${color}44`,
@@ -331,7 +331,7 @@ function btnStyle(color) {
 
 // ── Sección header ────────────────────────────────────────────────────────────
 
-function SectionHeader({ title }) {
+function SectionHeader({ title }: { title?: any }) {
   return (
     <div style={{
       color: '#6b7280',
@@ -350,7 +350,7 @@ function SectionHeader({ title }) {
 
 // ── Componente principal ──────────────────────────────────────────────────────
 
-export default function DetailPanel({ strategy, onClose, initialCapital = 500 }) {
+export default function DetailPanel({ strategy, onClose, initialCapital = 500 }: { strategy?: any; onClose?: any; initialCapital?: any }) {
   // strategy = respuesta de GET /api/generator/strategies/{id}
   // Campos clave:
   //   .equity_curve_json  → lista de puntos {timestamp, equity, peak, drawdown_pct, pnl_net}

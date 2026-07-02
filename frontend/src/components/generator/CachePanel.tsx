@@ -6,7 +6,7 @@
  */
 import { useState, useEffect, useRef } from 'react'
 
-const styles = {
+const styles: Record<string, any> = {
   panel: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -123,17 +123,17 @@ function todayUtcIso() {
 }
 
 function CachePanel() {
-  const [status, setStatus] = useState(null)
-  const [job, setJob] = useState(null)
+  const [status, setStatus] = useState<any>(null)
+  const [job, setJob] = useState<any>(null)
   const [dateFrom, setDateFrom] = useState('2026-01-01')
   const [dateTo, setDateTo] = useState(todayUtcIso())
-  const [workers, setWorkers] = useState(8)
-  const [chunkDays, setChunkDays] = useState(30)
-  const [warmupDays, setWarmupDays] = useState(14)
-  const [error, setError] = useState(null)
+  const [workers, setWorkers] = useState<any>(8)
+  const [chunkDays, setChunkDays] = useState<any>(30)
+  const [warmupDays, setWarmupDays] = useState<any>(14)
+  const [error, setError] = useState<any>(null)
   const [busy, setBusy] = useState(false)
-  const [nautilusStatus, setNautilusStatus] = useState(null)
-  const pollTimer = useRef(null)
+  const [nautilusStatus, setNautilusStatus] = useState<any>(null)
+  const pollTimer = useRef<any>(null)
 
   const fetchStatus = async () => {
     try {

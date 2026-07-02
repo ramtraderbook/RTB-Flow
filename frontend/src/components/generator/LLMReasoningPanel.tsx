@@ -5,7 +5,7 @@ import {
 } from 'recharts'
 import { formatNumber } from '../../utils/format'
 
-const S = {
+const S: Record<string, any> = {
   panel: {
     background: '#0a0f1a',
     border: '1px solid #1e3a5f',
@@ -107,21 +107,21 @@ const S = {
   reasonRow: { display: 'flex', flexDirection: 'column', gap: 5 },
 }
 
-const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
-const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
-const fmtUSD = (v) => (v == null ? '—' : `$${formatNumber(v, 2)}`)
+const fmt = (v: any, d = 2) => (v == null ? '—' : formatNumber(v, d))
+const fmtPct = (v: any) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
+const fmtUSD = (v: any) => (v == null ? '—' : `$${formatNumber(v, 2)}`)
 
-const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
-const wrColor = (v) => (v == null ? '#6b7280' : v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
-const ddColor = (v) => {
+const pfColor = (v: any) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+const wrColor = (v: any) => (v == null ? '#6b7280' : v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
+const ddColor = (v: any) => {
   if (v == null) return '#6b7280'
   const abs = Math.abs(v)
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
 }
-const fitColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
-const pnlColor = (v) => (v == null ? '#6b7280' : v >= 0 ? '#4ade80' : '#f87171')
+const fitColor = (v: any) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const pnlColor = (v: any) => (v == null ? '#6b7280' : v >= 0 ? '#4ade80' : '#f87171')
 
-function fmtLabel(ms) {
+function fmtLabel(ms: any) {
   if (!ms) return ''
   try {
     const d = new Date(ms)
@@ -131,7 +131,7 @@ function fmtLabel(ms) {
   }
 }
 
-function ChartTooltip({ active, payload }) {
+function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
   if (!active || !payload || !payload.length) return null
   const pt = payload[0]?.payload || {}
   return (
@@ -158,7 +158,7 @@ function ChartTooltip({ active, payload }) {
   )
 }
 
-function MetricCard({ label, value, color }) {
+function MetricCard({ label, value, color }: { label?: any; value?: any; color?: any }) {
   return (
     <div style={S.metricCard}>
       <div style={S.metricLabel}>{label}</div>
@@ -167,16 +167,16 @@ function MetricCard({ label, value, color }) {
   )
 }
 
-function SectionHeader({ title }) {
+function SectionHeader({ title }: { title?: any }) {
   return <div style={S.sectionHeader}>{title}</div>
 }
 
-function ExitReasonsPanel({ exitReasons }) {
+function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
     return <div style={S.empty}>Sin datos de exit reasons</div>
   }
 
-  const entries = Object.entries(exitReasons).sort((a, b) => (b[1]?.count || 0) - (a[1]?.count || 0))
+  const entries: [string, any][] = Object.entries(exitReasons).sort((a: any, b: any) => (b[1]?.count || 0) - (a[1]?.count || 0))
   const maxCount = Math.max(...entries.map(([, stats]) => stats?.count || 0), 1)
 
   return (
@@ -207,13 +207,13 @@ function ExitReasonsPanel({ exitReasons }) {
   )
 }
 
-function EquityCurvePanel({ equityCurve, initialCapital = 1000 }) {
+function EquityCurvePanel({ equityCurve, initialCapital = 1000 }: { equityCurve?: any[]; initialCapital?: any }) {
   const data = useMemo(() => {
     if (!equityCurve || equityCurve.length === 0) return []
     const step = Math.max(1, Math.floor(equityCurve.length / 300))
     return equityCurve
-      .filter((_, i) => i % step === 0 || i === equityCurve.length - 1)
-      .map((pt) => ({
+      .filter((_: any, i: number) => i % step === 0 || i === equityCurve.length - 1)
+      .map((pt: any) => ({
         ...pt,
         label: fmtLabel(pt.timestamp),
       }))
@@ -223,8 +223,8 @@ function EquityCurvePanel({ equityCurve, initialCapital = 1000 }) {
     return <div style={S.empty}>Sin datos de equity curve</div>
   }
 
-  const minEq = Math.min(...data.map((d) => d.equity))
-  const maxEq = Math.max(...data.map((d) => d.equity))
+  const minEq = Math.min(...data.map((d: any) => d.equity))
+  const maxEq = Math.max(...data.map((d: any) => d.equity))
   const padding = (maxEq - minEq) * 0.05 || 1
   const yMin = Math.floor(minEq - padding)
   const yMax = Math.ceil(maxEq + padding)
@@ -265,7 +265,7 @@ function EquityCurvePanel({ equityCurve, initialCapital = 1000 }) {
   )
 }
 
-export default function LLMReasoningPanel({ iteration }) {
+export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
   const [tab, setTab] = useState('overview')
 
   const breakdown = useMemo(() => iteration?.metrics || {}, [iteration])

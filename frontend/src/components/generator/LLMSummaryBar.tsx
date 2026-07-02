@@ -3,7 +3,7 @@ import { formatNumber } from '../../utils/format'
 // ── Stop reason metadata ───────────────────────────────────────────────────────
 // early: true = terminó ANTES de MAX_ITERATIONS por razón interna del loop
 
-const STOP_REASON_META = {
+const STOP_REASON_META: Record<string, any> = {
   target_reached:   { color: '#22c55e', label: 'Target alcanzado',           icon: '✓', early: false, hint: 'El run alcanzó las estrategias aprobadas requeridas.' },
   max_iterations:   { color: '#3b82f6', label: 'Completado',                 icon: '✓', early: false, hint: 'El run completó todas las iteraciones configuradas.' },
   budget_exceeded:  { color: '#fbbf24', label: 'Budget agotado',             icon: '⚠', early: true,  hint: 'El run se detuvo porque superó el presupuesto USD configurado.' },
@@ -15,7 +15,7 @@ const STOP_REASON_META = {
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   bar: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -48,7 +48,7 @@ const S = {
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function LLMSummaryBar({ runStatus, iterations }) {
+export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: any; iterations?: any[] }) {
   if (!runStatus) return null
 
   const iters = iterations || []

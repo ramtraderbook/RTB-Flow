@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -112,7 +112,7 @@ const S = {
   emptyMsg: { color: '#4b5563', fontSize: 11, padding: '12px 0', textAlign: 'center' },
 }
 
-const STATUS_COLOR = {
+const STATUS_COLOR: Record<string, any> = {
   completed: '#22c55e',
   stopped: '#f59e0b',
   error: '#ef4444',
@@ -120,19 +120,19 @@ const STATUS_COLOR = {
   backtesting: '#a78bfa',
 }
 
-const TYPE_BADGE_META = {
+const TYPE_BADGE_META: Record<string, any> = {
   llm:     { bg: '#2d1f4a', color: '#a78bfa', label: 'LLM' },
   manual:  { bg: '#0a2a30', color: '#22d3ee', label: 'MANUAL' },
   auto:    { bg: '#1e3a5f', color: '#60a5fa', label: 'AUTO' },
 }
 
-function getTypeMeta(runId) {
+function getTypeMeta(runId: any) {
   if (runId?.startsWith('llm_')) return TYPE_BADGE_META.llm
   if (runId?.startsWith('gen_manual_')) return TYPE_BADGE_META.manual
   return TYPE_BADGE_META.auto
 }
 
-function fmtDate(iso) {
+function fmtDate(iso: any) {
   if (!iso) return '—'
   try {
     const d = new Date(iso)
@@ -141,7 +141,7 @@ function fmtDate(iso) {
   } catch { return iso }
 }
 
-function fmtElapsed(seconds) {
+function fmtElapsed(seconds: any) {
   if (!seconds) return '—'
   const m = Math.floor(seconds / 60)
   const s = Math.round(seconds % 60)

@@ -3,7 +3,7 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -160,10 +160,10 @@ const S = {
 
 // ── Chips multi-select ────────────────────────────────────────────────────────
 
-function ChipSelect({ options, value, onChange, color }) {
+function ChipSelect({ options, value, onChange, color }: { options: any[]; value: any[]; onChange: any; color?: any }) {
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-      {options.map((opt) => {
+      {options.map((opt: any) => {
         const isActive = value.includes(opt.value)
         return (
           <button
@@ -172,7 +172,7 @@ function ChipSelect({ options, value, onChange, color }) {
             onClick={() => {
               if (isActive) {
                 if (value.length === 1) return // al menos 1
-                onChange(value.filter((v) => v !== opt.value))
+                onChange(value.filter((v: any) => v !== opt.value))
               } else {
                 onChange([...value, opt.value])
               }
@@ -188,7 +188,7 @@ function ChipSelect({ options, value, onChange, color }) {
 
 // ── Toggle ────────────────────────────────────────────────────────────────────
 
-function Toggle({ value, onChange }) {
+function Toggle({ value, onChange }: { value?: any; onChange: any }) {
   return (
     <div style={S.toggle(value)} onClick={() => onChange(!value)}>
       <div style={S.toggleThumb(value)} />
@@ -196,7 +196,7 @@ function Toggle({ value, onChange }) {
   )
 }
 
-function SoundNotificationControl({ enabled, onChange }) {
+function SoundNotificationControl({ enabled, onChange }: { enabled?: any; onChange: any }) {
   return (
     <div
       style={{
@@ -762,15 +762,15 @@ function LLMConfigSection() {
   const config = useGeneratorStore((s) => s.config)
   const setConfig = useGeneratorStore((s) => s.setConfig)
 
-  const exitConstraints = llm.exit_constraints || {}
-  const exitRange = (key, fallback, legacyKey = null) => {
+  const exitConstraints: Record<string, any> = llm.exit_constraints || {}
+  const exitRange = (key: any, fallback: any, legacyKey: any = null) => {
     const value = exitConstraints[key] ?? (legacyKey ? exitConstraints[legacyKey] : undefined)
     return Array.isArray(value) ? value : fallback
   }
-  const setExitConstraints = (partial) => {
+  const setExitConstraints = (partial: any) => {
     setLLMConfig({ exit_constraints: { ...exitConstraints, ...partial } })
   }
-  const setExitRangeValue = (key, index, rawValue, fallback, legacyKey = null) => {
+  const setExitRangeValue = (key: any, index: any, rawValue: any, fallback: any, legacyKey: any = null) => {
     const next = [...exitRange(key, fallback, legacyKey)]
     next[index] = Number(rawValue)
     setExitConstraints({ [key]: next })
@@ -811,7 +811,7 @@ function LLMConfigSection() {
         // Resetear fechas si están fuera del rango disponible
         const from = config.date_from
         const to = config.date_to
-        const updates = {}
+        const updates: Record<string, any> = {}
         if (from < d.min_date || from > d.max_date) updates.date_from = d.min_date
         if (to > d.max_date || to < d.min_date) updates.date_to = d.max_date
         if (Object.keys(updates).length > 0) setConfig(updates)

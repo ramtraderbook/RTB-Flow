@@ -6,16 +6,16 @@ import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Utilidades de formato ─────────────────────────────────────────────────────
 
-const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
-const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
+const fmt = (v: any, d = 2) => (v == null ? '—' : formatNumber(v, d))
+const fmtPct = (v: any) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
 
 // ── Colores condicionales ─────────────────────────────────────────────────────
 
-const pfColor = (v) => (v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
-const wrColor = (v) => (v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
-const fitnessColor = (v) => (v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
-const dirColor = (d) => (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
-const ddColor = (v) => {
+const pfColor = (v: any) => (v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+const wrColor = (v: any) => (v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
+const fitnessColor = (v: any) => (v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const dirColor = (d: any) => (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
+const ddColor = (v: any) => {
   const abs = Math.abs(v || 0)
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
 }
@@ -27,7 +27,7 @@ const ddColor = (v) => {
 // `eval_not_clean(...)` entry in filter_failures. Detect it so the UI can flag the
 // headline metrics instead of showing partial numbers as if they were trustworthy.
 
-const parseFailures = (raw) => {
+const parseFailures = (raw: any): any[] => {
   if (Array.isArray(raw)) return raw
   if (typeof raw === 'string' && raw) {
     try {
@@ -40,9 +40,9 @@ const parseFailures = (raw) => {
   return []
 }
 
-const isEvalNotClean = (s) =>
+const isEvalNotClean = (s: any) =>
   parseFailures(s?.filter_failures).some(
-    (f) => typeof f === 'string' && f.startsWith('eval_not_clean'),
+    (f: any) => typeof f === 'string' && f.startsWith('eval_not_clean'),
   )
 
 // Style + render wrapper for a metric cell whose value is unreliable (partial eval).
@@ -69,7 +69,7 @@ const COLUMNS = [
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -326,7 +326,7 @@ export default function ResultsTable() {
       const MAX_POLLS = 120 // ~6 minutes
       let finalStatus = null
       for (let i = 0; i < MAX_POLLS; i++) {
-        let st = {}
+        let st: any = {}
         try {
           const stResp = await fetch(`/api/nautilus/backtest/runs/${freshRunId}/status`)
           st = stResp.ok ? await stResp.json() : {}

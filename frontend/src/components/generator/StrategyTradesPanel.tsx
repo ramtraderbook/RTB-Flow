@@ -17,11 +17,11 @@ import { formatNumber } from '../../utils/formatNumber'
 
 // ── Colores semánticos ────────────────────────────────────────────────────────
 
-const pnlColor = (v) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
-const wrColor  = (v) => v >= 55 ? '#22c55e' : v >= 45 ? '#f59e0b' : '#ef4444'
+const pnlColor = (v: any) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
+const wrColor  = (v: any) => v >= 55 ? '#22c55e' : v >= 45 ? '#f59e0b' : '#ef4444'
 // ── StatsBar ──────────────────────────────────────────────────────────────────
 
-function StatCard({ label, value, color, hint }) {
+function StatCard({ label, value, color, hint }: { label?: any; value?: any; color?: any; hint?: any }) {
   return (
     <div className="bg-panel-alt border border-border" style={{
       borderRadius: 6,
@@ -38,7 +38,7 @@ function StatCard({ label, value, color, hint }) {
   )
 }
 
-function StatsBar({ stats }) {
+function StatsBar({ stats }: { stats?: any }) {
   if (!stats) {
     return (
       <div style={{ color: '#4b5563', fontFamily: 'monospace', fontSize: 11, padding: '8px 0' }}>
@@ -95,7 +95,7 @@ function StatsBar({ stats }) {
 
 // ── FilterBar ─────────────────────────────────────────────────────────────────
 
-const selectStyle = {
+const selectStyle: Record<string, any> = {
   background: '#0d1117',
   border: '1px solid #1e293b',
   borderRadius: 4,
@@ -106,7 +106,7 @@ const selectStyle = {
   cursor: 'pointer',
 }
 
-function FilterBar({ filters, setFilters, total, stats }) {
+function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFilters: any; total?: any; stats?: any }) {
   const exitReasons = Object.keys(stats?.exit_reasons || {})
   const marketModes = Object.keys(stats?.by_market_mode || {})
   const resultButtons = [
@@ -205,13 +205,20 @@ function FilterBar({ filters, setFilters, total, stats }) {
 
 // ── StrategyTradesPanel ───────────────────────────────────────────────────────
 
+interface StrategyTradesPanelProps {
+  strategyId: any
+  strategyName?: any
+  onClose?: any
+  onSelectTrade?: any
+}
+
 export default function StrategyTradesPanel({
   strategyId,
   strategyName,
   onClose,
   onSelectTrade,
-}) {
-  const [selectedTrade, setSelectedTrade] = useState(null)
+}: StrategyTradesPanelProps) {
+  const [selectedTrade, setSelectedTrade] = useState<any>(null)
   const {
     trades,
     total,
