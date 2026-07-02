@@ -118,6 +118,17 @@ _STACKING_ACTOR_KEYS: frozenset[str] = frozenset({
     "refreshing_levels", "refreshing_active", "refreshing_side",
 })
 
+# All 7 exhaustion key names ExhaustionActor publishes (slice 2 PR3). All 7
+# are recoverable (no None-degradation needed). Checked BEFORE the
+# `_DEPTH_PREFIXES` carve-out because `exhaustion_signal` is LITERALLY a
+# whole-key entry in `_DEPTH_PREFIXES` (not a prefix match) — without this
+# explicit check-first it would wrongly route to unsupported.
+_EXHAUSTION_ACTOR_KEYS: frozenset[str] = frozenset({
+    "exhaustion_above", "exhaustion_below", "exhaustion_above_zones",
+    "exhaustion_below_zones", "exhaustion_nearest_above",
+    "exhaustion_nearest_below", "exhaustion_signal",
+})
+
 # Trust tier surfaced on depth-actor plan entries so downstream tooling never
 # mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
 DEPTH_ACTOR_TRUST_TIER: str = "SCREENING"
@@ -174,6 +185,8 @@ class ActorPlan:
             tiers["WallActor"] = DEPTH_ACTOR_TRUST_TIER
         if "StackingActor" in self.actors:
             tiers["StackingActor"] = DEPTH_ACTOR_TRUST_TIER
+        if "ExhaustionActor" in self.actors:
+            tiers["ExhaustionActor"] = DEPTH_ACTOR_TRUST_TIER
         return tiers
 
     @property
@@ -295,6 +308,8 @@ def plan_for_strategies(
             compat_actors.append("WallActor")
         if any("StackingActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("StackingActor")
+        if any("ExhaustionActor" in _actors_for_ref(ref) for ref in refs):
+            compat_actors.append("ExhaustionActor")
         return ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
@@ -321,6 +336,8 @@ def plan_for_strategies(
         ordered_actors.append("WallActor")
     if "StackingActor" in actor_set:
         ordered_actors.append("StackingActor")
+    if "ExhaustionActor" in actor_set:
+        ordered_actors.append("ExhaustionActor")
 
     return ActorPlan(
         actors=ordered_actors,
@@ -351,6 +368,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if key in _STACKING_ACTOR_KEYS:
         return {"StackingActor"}
+
+    if key in _EXHAUSTION_ACTOR_KEYS:
+        return {"ExhaustionActor"}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()

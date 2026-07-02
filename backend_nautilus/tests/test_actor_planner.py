@@ -191,15 +191,17 @@ def test_dependency_plan_includes_strategy_explicit_actors(strategy_name):
 def test_dependency_plan_is_subset_of_full_plan(strategy_name):
     """Dependency plan must be a subset of full plan — never contain extra actors.
 
-    DepthSnapshotActor, WallActor and StackingActor are the intentional
-    exceptions: all three are additive/gated (design D2/D6, slice 2 §7), NOT
-    part of FULL_ACTOR_ORDER's canonical 22, and appended only when a
-    strategy references a key they publish (dom_* / wall / stacking keys
-    respectively).
+    DepthSnapshotActor, WallActor, StackingActor and ExhaustionActor are the
+    intentional exceptions: all four are additive/gated (design D2/D6, slice
+    2 §7), NOT part of FULL_ACTOR_ORDER's canonical 22, and appended only
+    when a strategy references a key they publish (dom_* / wall / stacking /
+    exhaustion keys respectively).
     """
     plan = _plan_for(strategy_name)
     full_set = set(full_actor_plan().actors)
-    plan_set = set(plan.actors) - {"DepthSnapshotActor", "WallActor", "StackingActor"}
+    plan_set = set(plan.actors) - {
+        "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
+    }
     extra = plan_set - full_set
     assert not extra, (
         f"'{strategy_name}' dependency plan has actors NOT in full plan: {extra}"
@@ -243,16 +245,16 @@ def test_ordering_delta_before_oi_signals(strategy_name):
 def test_ordering_respects_full_actor_order(strategy_name):
     """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER.
 
-    DepthSnapshotActor, WallActor and StackingActor are order-independent
-    (design "Append the depth actor after the 22 canonical actors" / slice 2
-    §7) — none is in FULL_ACTOR_ORDER, so all three are excluded from this
-    check and instead asserted to trail the canonical actors, in append
-    order (Depth, then Wall, then Stacking — mirrors actor_planner.py's
-    append sequence).
+    DepthSnapshotActor, WallActor, StackingActor and ExhaustionActor are
+    order-independent (design "Append the depth actor after the 22 canonical
+    actors" / slice 2 §7) — none is in FULL_ACTOR_ORDER, so all four are
+    excluded from this check and instead asserted to trail the canonical
+    actors, in append order (Depth, then Wall, then Stacking, then
+    Exhaustion — mirrors actor_planner.py's append sequence).
     """
     plan = _plan_for(strategy_name)
     full_map = {actor: i for i, actor in enumerate(FULL_ACTOR_ORDER)}
-    trailing_actors = {"DepthSnapshotActor", "WallActor", "StackingActor"}
+    trailing_actors = {"DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor"}
     prev_idx = -1
     trailing_seen: list[str] = []
     for actor in plan.actors:
@@ -269,9 +271,10 @@ def test_ordering_respects_full_actor_order(strategy_name):
             f"appears after prev idx {prev_idx} — plan ordering violated"
         )
         prev_idx = cur_idx
-    # Trailing actors, when present, must appear in append order (Depth, Wall, Stacking).
+    # Trailing actors, when present, must appear in append order (Depth, Wall, Stacking, Exhaustion).
     expected_trailing = [
-        a for a in ("DepthSnapshotActor", "WallActor", "StackingActor") if a in trailing_seen
+        a for a in ("DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor")
+        if a in trailing_seen
     ]
     assert trailing_seen == expected_trailing, (
         f"'{strategy_name}': trailing actor order {trailing_seen} != expected {expected_trailing}"
@@ -722,3 +725,56 @@ def test_compat_mode_uses_full_plan_with_liquidation_actor():
     assert "DepthSnapshotActor" in plan.actors
     assert "WallActor" in plan.actors
     assert "StackingActor" in plan.actors
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ExhaustionActor (slice 2 PR3) — all 7 keys, incl. the exhaustion_signal
+# whole-key entry in _DEPTH_PREFIXES that must be checked-first.
+# ══════════════════════════════════════════════════════════════════════════════
+
+_EXHAUSTION_KEYS = (
+    "exhaustion_above", "exhaustion_below", "exhaustion_above_zones",
+    "exhaustion_below_zones", "exhaustion_nearest_above",
+    "exhaustion_nearest_below", "exhaustion_signal",
+)
+
+
+@pytest.mark.parametrize("key", _EXHAUSTION_KEYS)
+def test_exhaustion_keys_map_to_exhaustion_actor(key):
+    """All 7 exhaustion keys route to ExhaustionActor, not unsupported."""
+    actors = _actors_for_ref(IndicatorRef("depth", key))
+    assert actors == {"ExhaustionActor"}, (
+        f"'{key}' should map to ExhaustionActor, got {actors}"
+    )
+
+
+def test_exhaustion_signal_does_not_fall_into_depth_prefixes_carveout():
+    """exhaustion_signal is a whole-key entry in _DEPTH_PREFIXES — without the
+    explicit check-first in `_actors_for_ref`, it would wrongly route to the
+    unsupported depth carve-out (empty actor set) instead of ExhaustionActor."""
+    actors = _actors_for_ref(IndicatorRef("depth", "exhaustion_signal"))
+    assert actors == {"ExhaustionActor"}
+
+
+def test_strategy_with_exhaustion_signal_pulls_in_exhaustion_actor_and_is_validated():
+    strat = _strategy(_cond("depth", "exhaustion_signal"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED"
+    assert "ExhaustionActor" in plan.actors
+    assert plan.actor_trust_tiers == {"ExhaustionActor": "SCREENING"}
+    unsupported_keys = {ref.key for ref in plan.unsupported}
+    assert "exhaustion_signal" not in unsupported_keys
+
+
+def test_canonical_full_actor_plan_unchanged_by_exhaustion_port():
+    """ExhaustionActor is additive/gated — NOT part of FULL_ACTOR_ORDER, so the
+    canonical 22-actor plan must stay intact."""
+    plan = full_actor_plan()
+    assert "ExhaustionActor" not in plan.actors
+    assert len(plan.actors) == len(FULL_ACTOR_ORDER)
+
+
+def test_compat_mode_includes_exhaustion_actor_when_referenced():
+    strat = _strategy(_cond("depth", "exhaustion_signal"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.COMPAT)
+    assert "ExhaustionActor" in plan.actors
