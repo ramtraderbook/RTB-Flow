@@ -252,8 +252,16 @@ def plan_for_strategies(
         unsupported.append(ref)
 
     if planner_mode == PlannerMode.COMPAT:
+        # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER.
+        # If a dom_*-referencing strategy is planned in COMPAT mode, append it
+        # too; otherwise the plan would report dom_* as supported while never
+        # building the actor that publishes those keys (same append the
+        # non-COMPAT path does below).
+        compat_actors = list(FULL_ACTOR_ORDER)
+        if any("DepthSnapshotActor" in _actors_for_ref(ref) for ref in refs):
+            compat_actors.append("DepthSnapshotActor")
         return ActorPlan(
-            actors=list(FULL_ACTOR_ORDER),
+            actors=compat_actors,
             indicator_refs=refs,
             implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
             unsupported=unsupported,
