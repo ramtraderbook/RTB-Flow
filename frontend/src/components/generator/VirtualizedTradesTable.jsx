@@ -76,7 +76,6 @@ const S = {
     top: 0,
     zIndex: 10,
     background: '#0f172a',
-    borderBottom: '1px solid #1e293b',
   },
   th: (active, sortable, align) => ({
     padding: '5px 6px',
@@ -249,7 +248,7 @@ export default function VirtualizedTradesTable({
       <div ref={parentRef} style={S.scrollBox}>
         <div style={S.inner}>
           {/* Header row (sticky) — single grid */}
-          <div style={S.headerRow}>
+          <div className="border-b border-border" style={S.headerRow}>
             {COLUMNS.map((col) => {
               const isActive = sort.field === col.key
               return (

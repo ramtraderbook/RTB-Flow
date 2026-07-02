@@ -3,7 +3,6 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     fontFamily: 'monospace',
@@ -181,7 +180,7 @@ export default function RunHistory() {
   }
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       <button style={S.headerBtn} onClick={() => setOpen((v) => !v)}>
         <div style={S.title}>
           Historial de Runs

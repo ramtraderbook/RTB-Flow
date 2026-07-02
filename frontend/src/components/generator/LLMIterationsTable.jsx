@@ -8,7 +8,6 @@ import StrategyTradesPanel from './StrategyTradesPanel'
 
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '12px 14px',
@@ -140,7 +139,7 @@ export default function LLMIterationsTable({ iterations }) {
 
   if (!iterations || iterations.length === 0) {
     return (
-      <div style={S.wrap}>
+      <div className="bg-panel" style={S.wrap}>
         <div style={S.header}>
           <div style={S.title}>Iteraciones</div>
         </div>
@@ -152,7 +151,7 @@ export default function LLMIterationsTable({ iterations }) {
   const sorted = [...iterations].sort((a, b) => (a.iteration_number ?? 0) - (b.iteration_number ?? 0))
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       <div style={S.header}>
         <div style={S.title}>
           Iteraciones

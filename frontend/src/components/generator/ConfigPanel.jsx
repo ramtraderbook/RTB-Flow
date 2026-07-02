@@ -5,7 +5,6 @@ import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/gen
 // ── Estilos ───────────────────────────────────────────────────────────────────
 const S = {
   wrap: {
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 8,
     padding: '12px 14px',
@@ -1591,7 +1590,7 @@ export default function ConfigPanel() {
   // ── Render ───────────────────────────────────────────────────────────────
 
   return (
-    <div style={S.wrap}>
+    <div className="bg-panel" style={S.wrap}>
       <div style={S.title}>Generador de Estrategias</div>
 
       {/* Tabs */}

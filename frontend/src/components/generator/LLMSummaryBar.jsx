@@ -21,7 +21,6 @@ const S = {
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 12,
-    background: '#111827',
     border: '1px solid #1f2937',
     borderRadius: 6,
     padding: '8px 12px',
@@ -89,7 +88,7 @@ export default function LLMSummaryBar({ runStatus, iterations }) {
   const stopMeta = stopReason ? STOP_REASON_META[stopReason] : null
 
   return (
-    <div style={S.bar}>
+    <div className="bg-panel" style={S.bar}>
       {/* Iters */}
       <div style={S.chip}>
         <span style={S.chipLabel}>Iters</span>

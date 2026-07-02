@@ -26,16 +26,14 @@ function shortTime(ms) {
 function CustomTooltip({ active, payload, label }) {
   if (!active || !payload?.length) return null
   return (
-    <div style={{
-      background: '#0d1117',
-      border: '1px solid #1e293b',
+    <div className="bg-panel-alt border border-border" style={{
       borderRadius: 4,
       padding: '6px 8px',
       color: '#e5e7eb',
       fontFamily: 'monospace',
       fontSize: 11,
     }}>
-      <div style={{ color: '#94a3b8', marginBottom: 2 }}>{shortTime(label)}</div>
+      <div className="text-fg-dim" style={{ marginBottom: 2 }}>{shortTime(label)}</div>
       <div style={{ color: '#22d3ee' }}>{formatPrice(payload[0].value)}</div>
     </div>
   )
@@ -44,14 +42,11 @@ function CustomTooltip({ active, payload, label }) {
 export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor = '#22c55e' }) {
   if (!curve || curve.length === 0) {
     return (
-      <div style={{
+      <div className="bg-panel-alt border border-border text-fg-muted" style={{
         height: 220,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        color: '#475569',
-        background: '#0d1117',
-        border: '1px solid #1e293b',
         borderRadius: 6,
         fontFamily: 'monospace',
         fontSize: 12,
@@ -64,10 +59,10 @@ export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor
   const data = curve.map(([ts, equity]) => ({ ts, equity }))
 
   return (
-    <div style={{ height: 280, background: '#0d1117', border: '1px solid #1e293b', borderRadius: 6, padding: 8 }}>
+    <div className="bg-panel-alt border border-border" style={{ height: 280, borderRadius: 6, padding: 8 }}>
       <ResponsiveContainer width="100%" height="100%">
         <LineChart data={data} margin={{ top: 12, right: 10, bottom: 6, left: 0 }}>
-          <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" />
+          <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" />
           <XAxis
             dataKey="ts"
             type="number"
