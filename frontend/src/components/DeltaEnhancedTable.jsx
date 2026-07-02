@@ -232,9 +232,9 @@ export default function DeltaEnhancedTable() {
                 </span>
               </div>
 
-              {/* Sparkline de tendencia del delta acumulado (en vivo) */}
+              {/* Sparkline del delta por-barra (en vivo, dinámico) */}
               <div className="flex items-center justify-center">
-                <Sparkline data={buffers[`delta_accum_24bars_${tf}`]} />
+                <Sparkline data={buffers[`delta_${tf}`]} />
               </div>
 
               {/* Ratio delta/volumen de la ventana */}

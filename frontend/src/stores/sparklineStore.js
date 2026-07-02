@@ -13,10 +13,12 @@ import { create } from 'zustand'
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 const MAX_SAMPLES = 48
 
-// Claves de indicators.orderflow a trackear (CVD y Delta acumulado por TF).
+// Claves de indicators.orderflow a trackear por TF:
+//   cvd_{tf}   → curva acumulada del CVD (tendencia lenta, por naturaleza)
+//   delta_{tf} → delta por-barra (se mueve mucho más → sparkline dinámico)
 export const TRACKED_KEYS = TIMEFRAMES.flatMap((tf) => [
   `cvd_${tf}`,
-  `delta_accum_24bars_${tf}`,
+  `delta_${tf}`,
 ])
 
 const useSparklineStore = create((set) => ({
