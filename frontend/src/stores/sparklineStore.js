@@ -1,11 +1,13 @@
 /**
  * sparklineStore.js — historia rodante (ring buffers) para sparklines en vivo.
  *
- * El backend NO manda series temporales de CVD/Delta (solo el valor actual por
- * TF). Para dibujar un sparkline acumulamos client-side: en cada update de
- * indicadores, el sampler (useSparklineSampler) empuja el valor actual de las
- * claves trackeadas. Consecuencia: el sparkline arranca vacío al cargar la
- * página y muestra la TENDENCIA RECIENTE en vivo (no histórico).
+ * El backend NO manda series temporales (solo el valor actual por TF). Para
+ * dibujar un sparkline acumulamos client-side: en cada update de indicadores el
+ * sampler (useSparklineSampler) empuja el valor de cada serie. Consecuencia:
+ * arranca vacío al cargar y muestra la TENDENCIA RECIENTE en vivo (no histórico).
+ *
+ * Cada serie tiene un getter sobre indicators.orderflow, así se pueden trackear
+ * valores DERIVADOS (ej. net = buy - sell) además de claves crudas.
  */
 
 import { create } from 'zustand'
@@ -13,30 +15,41 @@ import { create } from 'zustand'
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 const MAX_SAMPLES = 48
 
-// Claves de indicators.orderflow a trackear por TF:
-//   cvd_{tf}   → curva acumulada del CVD (tendencia lenta, por naturaleza)
-//   delta_{tf} → delta por-barra (se mueve mucho más → sparkline dinámico)
-export const TRACKED_KEYS = TIMEFRAMES.flatMap((tf) => [
-  `cvd_${tf}`,
-  `delta_${tf}`,
+function netOf(a, b) {
+  const av = Number(a)
+  const bv = Number(b)
+  if (!Number.isFinite(av) || !Number.isFinite(bv)) return null
+  return av - bv
+}
+
+// Series a trackear por TF (id del buffer + getter sobre orderflow):
+//   cvd_{tf}        → curva acumulada del CVD (tendencia lenta)
+//   delta_{tf}      → delta por-barra (dinámico)
+//   imb_net_{tf}    → net imbalance (buy_count - sell_count)
+//   absorp_net_{tf} → net absorción (buy - sell)
+export const SPARK_SERIES = TIMEFRAMES.flatMap((tf) => [
+  { id: `cvd_${tf}`, get: (of) => of[`cvd_${tf}`] },
+  { id: `delta_${tf}`, get: (of) => of[`delta_${tf}`] },
+  { id: `imb_net_${tf}`, get: (of) => netOf(of[`imbalance_buy_count_${tf}`], of[`imbalance_sell_count_${tf}`]) },
+  { id: `absorp_net_${tf}`, get: (of) => netOf(of[`absorption_buy_${tf}`], of[`absorption_sell_${tf}`]) },
 ])
 
 const useSparklineStore = create((set) => ({
-  buffers: {}, // key -> number[]
+  buffers: {}, // id -> number[]
 
-  /** Empuja el valor actual de cada clave trackeada desde indicators.orderflow. */
+  /** Empuja el valor actual de cada serie desde indicators.orderflow. */
   sample: (of) => set((s) => {
     if (!of) return s
     let changed = false
     const buffers = { ...s.buffers }
-    for (const key of TRACKED_KEYS) {
-      const v = of[key]
+    for (const serie of SPARK_SERIES) {
+      const v = serie.get(of)
       if (v == null || !Number.isFinite(v)) continue
-      const prev = buffers[key] || []
-      // Un sample por tick (el sampler ya se dispara solo cuando cambian los
-      // indicadores). Se pushea aunque el valor no cambie: así un valor estable
-      // dibuja una línea plana en vez de quedar en placeholder para siempre.
-      buffers[key] = prev.length >= MAX_SAMPLES ? [...prev.slice(1), v] : [...prev, v]
+      const prev = buffers[serie.id] || []
+      // Un sample por tick (el sampler ya se dispara solo al cambiar indicadores).
+      // Se pushea aunque el valor no cambie: un valor estable dibuja línea plana
+      // en vez de quedar en placeholder para siempre.
+      buffers[serie.id] = prev.length >= MAX_SAMPLES ? [...prev.slice(1), v] : [...prev, v]
       changed = true
     }
     return changed ? { buffers } : s

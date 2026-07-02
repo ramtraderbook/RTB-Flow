@@ -1,5 +1,7 @@
 import useStore from '../hooks/useStore'
 import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
@@ -72,6 +74,7 @@ function clusterBadge(buyCluster, sellCluster, strength) {
 export default function AbsorptionTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const { hoveredTf, rowProps } = useTfLink()
+  const buffers = useSparklineStore((s) => s.buffers)
 
   const absorptionActive = TIMEFRAMES.some((tf) => of[`absorption_active_${tf}`])
 
@@ -133,6 +136,7 @@ export default function AbsorptionTable() {
         }}
       >
         <span>TF</span>
+        <span className="text-center">Trend</span>
         <span className="text-center">Compra</span>
         <span className="text-center">Venta</span>
         <span className="text-center">Cluster</span>
@@ -152,7 +156,7 @@ export default function AbsorptionTable() {
               className="grid px-3 py-1 items-center"
               {...rowProps(tf)}
               style={{
-                gridTemplateColumns: '38px 1fr 1fr 72px 60px',
+                gridTemplateColumns: '38px 52px 1fr 1fr 72px 60px',
                 backgroundColor: (buyCluster || sellCluster)
                   ? 'rgba(245,158,11,0.04)'
                   : i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
@@ -164,6 +168,11 @@ export default function AbsorptionTable() {
             >
               {/* TF con color por rol */}
               <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
+
+              {/* Sparkline: net absorción (buy - sell) en vivo */}
+              <div className="flex items-center justify-center">
+                <Sparkline data={buffers[`absorp_net_${tf}`]} width={46} />
+              </div>
 
               {/* Absorción Compra */}
               <div className="flex justify-center">
