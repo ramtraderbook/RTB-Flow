@@ -148,9 +148,19 @@ class TestVpinValidationPath:
         """validate_strategy_dict_strict requiere un IndicatorRegistry legacy con el
         módulo 'orderflow' registrado; sin uno, la función simplemente omite la
         verificación de existencia (no puede afirmar nada sobre VPIN). Esto documenta
-        que NO es la ruta usada para validar VPIN — la ruta real es
+        que, SIN registry, NO es la ruta usada para validar VPIN — esa ruta es
         validate_strategy_dict_with_catalog (ver _validate_manual_yaml_or_raise en
         backend/api/generator_routes.py e iterator.py fallback sin registry).
+
+        NOTA (PR3, change: nautilus-vpin-indicator): en producción
+        (backend/generator/worker.py) indicator_registry NUNCA es None —
+        siempre se construye un IndicatorRegistry legacy real. Ese es el
+        branch que efectivamente se ejecuta, y desde PR3
+        validate_strategy_dict_strict() SÍ acepta VPIN ahí (fallback al
+        catálogo semántico cuando el indicador no está en el registry legacy).
+        Ver tests/test_vpin_llm_bridge.py::TestVpinStrictValidatorFallback
+        para el caso con registry real (NO None) — la cobertura completa del
+        camino de producción vive ahí, no en este test.
         """
         yaml_dict = _minimal_strategy("vpin_toxicity_active")
         # indicator_registry=None → validate_strategy_dict_strict no puede confirmar
