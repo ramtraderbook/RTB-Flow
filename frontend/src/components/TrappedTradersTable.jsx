@@ -2,6 +2,7 @@ import { useState } from 'react'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
+import { useTfLink } from '../hooks/useTfLink'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -152,6 +153,7 @@ function ZoneList({ zones, side }) {
 export default function TrappedTradersTable() {
   const [activeTF, setActiveTF] = useState('5m')
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const { hoveredTf, rowProps } = useTfLink()
 
   // Read TF-specific indicators
   const longsActive    = of[`trapped_longs_active_${activeTF}`]
@@ -204,11 +206,16 @@ export default function TrappedTradersTable() {
           <button
             key={tf}
             onClick={() => setActiveTF(tf)}
+            {...rowProps(tf)}
             className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition-colors"
             style={{
               backgroundColor: activeTF === tf ? tfColor(tf) + '22' : 'transparent',
               color: activeTF === tf ? tfColor(tf) : '#475569',
               border: activeTF === tf ? `1px solid ${tfColor(tf)}55` : '1px solid transparent',
+              // TF linking: si otra tabla resalta este TF, marcar el botón (sin pisar el activo).
+              ...(hoveredTf === tf && activeTF !== tf
+                ? { backgroundColor: tfColor(tf) + '14', color: tfColor(tf), border: `1px solid ${tfColor(tf)}33` }
+                : {}),
             }}
           >
             {tf}

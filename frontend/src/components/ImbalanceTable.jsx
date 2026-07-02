@@ -1,5 +1,7 @@
 import useStore from '../hooks/useStore'
 import { useTfLink, tfHighlight } from '../hooks/useTfLink'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
@@ -84,6 +86,7 @@ function diagonalBadge(dBuy, dSell) {
 export default function ImbalanceTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
   const { hoveredTf, rowProps } = useTfLink()
+  const buffers = useSparklineStore((s) => s.buffers)
 
   const anyStacked = TIMEFRAMES.some(
     (tf) => of[`imbalance_stacked_buy_${tf}`] || of[`imbalance_stacked_sell_${tf}`]
@@ -144,7 +147,7 @@ export default function ImbalanceTable() {
       <div
         className="grid px-3 py-1 font-semibold"
         style={{
-          gridTemplateColumns: '38px 44px 44px 48px 60px 54px 54px',
+          gridTemplateColumns: '38px 52px 44px 44px 48px 60px 54px 54px',
           borderBottom: '1px solid #1e293b',
           color: '#475569',
           fontSize: '10px',
@@ -152,6 +155,7 @@ export default function ImbalanceTable() {
         }}
       >
         <span>TF</span>
+        <span className="text-center">Trend</span>
         <span className="text-center">B Cnt</span>
         <span className="text-center">S Cnt</span>
         <span className="text-center">Stacked</span>
@@ -183,7 +187,7 @@ export default function ImbalanceTable() {
                   className="grid px-3 py-1 items-center"
                   {...rowProps(tf)}
                   style={{
-                    gridTemplateColumns: '38px 44px 44px 48px 60px 54px 54px',
+                    gridTemplateColumns: '38px 52px 44px 44px 48px 60px 54px 54px',
                     backgroundColor: rowHighlight,
                     borderBottom: '1px solid #0d1520',
                     fontSize: '11px',
@@ -193,6 +197,11 @@ export default function ImbalanceTable() {
                 >
                   {/* TF */}
                   <span style={{ color: tfColor(tf), fontWeight: 600 }}>{tf}</span>
+
+                  {/* Sparkline: net imbalance (buy - sell) en vivo */}
+                  <div className="flex items-center justify-center">
+                    <Sparkline data={buffers[`imb_net_${tf}`]} width={46} />
+                  </div>
 
                   {/* Buy count + percentile */}
                   <div className="flex flex-col items-center leading-none">
