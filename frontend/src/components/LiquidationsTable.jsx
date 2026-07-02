@@ -10,8 +10,6 @@ const RED = '#ef4444'
 const YELLOW = '#f59e0b'
 const BLUE = '#3b82f6'
 const GRAY = '#94a3b8'
-const BORDER = '#1e293b'
-const BG = '#111827'
 const BG_ALT = '#1a2332'
 
 const TOOLTIP_RAW_LIQUIDATIONS = (
@@ -79,10 +77,10 @@ export default function LiquidationsTable() {
   })
 
   return (
-    <div className="rounded flex flex-col" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
-      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0" style={{ borderBottom: `1px solid ${BORDER}` }}>
+    <div className="rounded flex flex-col bg-panel border border-border">
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: RED }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">RAW LIQUIDATIONS</span>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">RAW LIQUIDATIONS</span>
         <span className="text-[10px]" style={{ color: GRAY }}>
           <InfoTooltip label="?" content={TOOLTIP_RAW_LIQUIDATIONS} align="left" />
         </span>
@@ -103,11 +101,9 @@ export default function LiquidationsTable() {
       </div>
 
       <div
-        className="grid font-mono text-[10px] px-2 py-1 flex-shrink-0 uppercase tracking-wider"
+        className="grid font-mono text-[10px] px-2 py-1 flex-shrink-0 uppercase tracking-wider border-b border-border text-fg-muted"
         style={{
           gridTemplateColumns: '64px 84px 74px 74px 92px 94px 74px',
-          borderBottom: `1px solid ${BORDER}`,
-          color: '#475569',
         }}
       >
         <span>Time</span>

@@ -4,10 +4,7 @@ import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 import { formatNumber } from '../utils/format'
 
 // ── Constantes visuales ────────────────────────────────────────────────────
-const BG           = '#111827'
-const BG_HEADER    = '#0d1117'
 const BORDER       = '#1e293b'
-const TEXT         = '#e2e8f0'
 const TEXT_DIM     = '#94a3b8'
 const GREEN        = '#22c55e'
 const RED          = '#ef4444'
@@ -347,26 +344,26 @@ function LevelRow({ level, side }) {
 
   return (
     <tr style={{ background: bg }}>
-      <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', whiteSpace: 'nowrap' }}>
+      <td className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', whiteSpace: 'nowrap' }}>
         {formatPrice(level.price)}
       </td>
       <td style={{ color: sideColor, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {formatQty(level.qty)}
       </td>
-      <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+      <td className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {formatQty(peakQty)}
       </td>
       <td style={{ color: peakAgeCol, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {peakAgeStr}
       </td>
-      <td style={{ background: pctBg, color: TEXT, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+      <td className="text-fg" style={{ background: pctBg, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {pctText}
       </td>
-      <td style={{ color: TEXT, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+      <td className="text-fg" style={{ fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
         {formatZScore(z)}{' '}
         <span style={{ color: trend.color, fontWeight: 700 }}>{trend.symbol}</span>
       </td>
-      <td style={{ color: TEXT_DIM, fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+      <td className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: '10px', padding: '2px 4px', textAlign: 'right', whiteSpace: 'nowrap' }}>
         {persist}
       </td>
     </tr>
@@ -393,27 +390,27 @@ function HeaderRows({ side }) {
   const label = side === 'bid' ? 'BIDS' : 'ASKS'
   return (
     <>
-      <tr style={{ borderBottom: `1px solid ${BORDER}` }}>
-        <th colSpan={7} style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', background: BG_HEADER, letterSpacing: '0.08em' }}>
+      <tr className="border-b border-border">
+        <th colSpan={7} className="bg-panel-alt" style={{ color, fontSize: '9px', fontWeight: 700, padding: '2px 4px', textAlign: 'left', letterSpacing: '0.08em' }}>
           {label}
         </th>
       </tr>
-      <tr style={{ background: BG_HEADER }}>
-        <th style={thStyle}>Precio</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>Qty</th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>
+      <tr className="bg-panel-alt">
+        <th className="text-fg-dim" style={thStyle}>Precio</th>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>Qty</th>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>
           <ColumnTooltip label="Peak" content={TOOLTIP_PEAK} align="right" />
         </th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>
           <ColumnTooltip label="Peak Age" content={TOOLTIP_PEAK_AGE} align="right" />
         </th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>
           <ColumnTooltip label="%" content={TOOLTIP_PCT} align="right" />
         </th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>
           <ColumnTooltip label="z↕" content={TOOLTIP_Z} align="right" />
         </th>
-        <th style={{ ...thStyle, textAlign: 'right' }}>
+        <th className="text-fg-dim" style={{ ...thStyle, textAlign: 'right' }}>
           <ColumnTooltip label="Persist." content={TOOLTIP_PERSIST} align="right" />
         </th>
       </tr>
@@ -430,7 +427,6 @@ function TableHeader({ side }) {
 }
 
 const thStyle = {
-  color: TEXT_DIM,
   fontSize: '9px',
   fontWeight: 500,
   padding: '2px 4px',
@@ -504,8 +500,8 @@ export default function PassiveLevelsTable() {
 
   return (
     <div
+      className="bg-panel"
       style={{
-        background: BG,
         height: '100%',
         display: 'flex',
         flexDirection: 'column',
@@ -515,10 +511,8 @@ export default function PassiveLevelsTable() {
       }}
     >
       {/* Header — selector de preset (sin título, el tab ya lo provee) */}
-      <div style={{
+      <div className="border-b border-border bg-panel-alt" style={{
         padding: '4px 8px',
-        borderBottom: `1px solid ${BORDER}`,
-        background: BG_HEADER,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'flex-end',
@@ -576,7 +570,7 @@ export default function PassiveLevelsTable() {
           <tbody>
             {sortedAsks.length === 0 ? (
               <tr>
-                <td colSpan={7} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={7} className="text-fg-dim" style={{ fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles ask
                 </td>
               </tr>
@@ -599,7 +593,7 @@ export default function PassiveLevelsTable() {
             <HeaderRows side="bid" />
             {sortedBids.length === 0 ? (
               <tr>
-                <td colSpan={7} style={{ color: TEXT_DIM, fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
+                <td colSpan={7} className="text-fg-dim" style={{ fontSize: '10px', padding: '6px 4px', textAlign: 'center', fontStyle: 'italic' }}>
                   Sin niveles bid
                 </td>
               </tr>

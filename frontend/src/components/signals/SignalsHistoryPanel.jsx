@@ -100,22 +100,16 @@ export default function SignalsHistoryPanel() {
 
   return (
     <div
-      className="rounded flex flex-col"
-      style={{
-        backgroundColor: '#0d1117',
-        border: '1px solid #1e293b',
-        height: '100%',
-      }}
+      className="rounded flex flex-col bg-panel-alt border border-border"
+      style={{ height: '100%' }}
     >
       {/* ── Header ── */}
       <div
-        className="px-4 py-2 flex items-center gap-2 flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
+        className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border"
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#60a5fa' }} />
         <span
-          className="text-sm font-semibold tracking-widest"
-          style={{ color: '#94a3b8', fontFamily: 'Inter, sans-serif' }}
+          className="text-sm font-semibold tracking-widest text-fg-dim"
         >
           HISTÓRICO DE SEÑALES
         </span>
@@ -130,8 +124,7 @@ export default function SignalsHistoryPanel() {
 
       {/* ── Barra de filtros ── */}
       <div
-        className="px-3 py-2 flex items-center gap-2 flex-wrap flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
+        className="px-3 py-2 flex items-center gap-2 flex-wrap flex-shrink-0 border-b border-border"
       >
         {(['CRITICAL', 'IMPORTANT', 'INFO']).map((level) => {
           const s = LEVEL_STYLES[level]
@@ -171,11 +164,10 @@ export default function SignalsHistoryPanel() {
       {/* ── Header de columnas (fuera del scroll, alineado con las filas) ── */}
       {visible.length > 0 && (
         <div
-          className="grid text-xs flex-shrink-0"
+          className="grid text-xs flex-shrink-0 border-b border-border"
           style={{
             gridTemplateColumns: ROW_GRID,
             backgroundColor: '#0a0e17',
-            borderBottom: '1px solid #1e293b',
           }}
         >
           <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>HORA</span>
@@ -293,11 +285,9 @@ export default function SignalsHistoryPanel() {
 
       {/* ── Footer ── */}
       <div
-        className="px-4 py-1.5 flex-shrink-0 text-[11px] flex items-center justify-between"
+        className="px-4 py-1.5 flex-shrink-0 text-[11px] flex items-center justify-between border-t border-border"
         style={{
-          borderTop: '1px solid #1e293b',
           color: '#4b5563',
-          fontFamily: 'Inter, sans-serif',
         }}
       >
         <span>Mostrando {visible.length} de {signals.length}</span>

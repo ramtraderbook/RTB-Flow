@@ -52,12 +52,12 @@ export default function PersistentWallsTable() {
   const hasData = quality !== 'INSUFFICIENT'
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
+    <div className="rounded bg-panel-alt border border-border">
       {/* Header */}
-      <div className="px-4 py-2 flex items-center gap-2 justify-between" style={{ borderBottom: '1px solid #1e293b' }}>
+      <div className="px-4 py-2 flex items-center gap-2 justify-between border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
-          <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">Muros Persistentes (24h)</span>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">Muros Persistentes (24h)</span>
         </div>
         {/* Badge de calidad */}
         <span
@@ -77,11 +77,9 @@ export default function PersistentWallsTable() {
         <div className="font-mono text-xs">
           {/* Encabezado */}
           <div
-            className="grid px-3 py-1 font-semibold tracking-widest"
+            className="grid px-3 py-1 font-semibold tracking-widest border-b border-border text-fg-muted"
             style={{
               gridTemplateColumns: '40px 90px 48px 64px 72px 70px',
-              borderBottom: '1px solid #1e293b',
-              color: '#475569',
             }}
           >
             <span>Lado</span>
@@ -124,8 +122,8 @@ export default function PersistentWallsTable() {
 
           {/* Totales */}
           <div
-            className="px-3 py-1 flex justify-between"
-            style={{ borderTop: '1px solid #1e293b', color: '#334155', fontSize: '10px' }}
+            className="px-3 py-1 flex justify-between border-t border-border"
+            style={{ color: '#334155', fontSize: '10px' }}
           >
             <span>ASK persistentes: <span style={{ color: askCount > 0 ? '#f43f5e' : '#334155' }}>{askCount}</span></span>
             <span>BID persistentes: <span style={{ color: bidCount > 0 ? '#22c55e' : '#334155' }}>{bidCount}</span></span>
@@ -163,7 +161,7 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
       <span className="text-right pr-1" style={{ color: '#cbd5e1' }}>
         ${fmtPrice(price)}
       </span>
-      <span className="text-right pr-1" style={{ color: '#94a3b8' }}>
+      <span className="text-right pr-1 text-fg-dim">
         {fmtStrength(strength)}
       </span>
       <span className="text-right pr-1" style={{ color: '#64748b' }}>

@@ -9,26 +9,23 @@ export default function VwapTable() {
 
   return (
     <div
-      className="rounded"
-      style={{ backgroundColor: '#111827', border: '1px solid #1e293b' }}
+      className="rounded bg-panel border border-border"
     >
       <div
-        className="px-4 py-2 flex items-center gap-2"
-        style={{ borderBottom: '1px solid #1e293b' }}
+        className="px-4 py-2 flex items-center gap-2 border-b border-border"
       >
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#a78bfa' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">
           VWAP
         </span>
       </div>
       <table className="w-full font-mono text-sm">
         <thead>
-          <tr style={{ borderBottom: '1px solid #1e293b' }}>
+          <tr className="border-b border-border">
             {['TF', 'VWAP', 'Precio', 'Desviación'].map((h) => (
               <th
                 key={h}
-                className="px-4 py-2 text-left font-medium"
-                style={{ color: '#475569' }}
+                className="px-4 py-2 text-left font-medium text-fg-muted"
               >
                 {h}
               </th>
@@ -48,12 +45,12 @@ export default function VwapTable() {
             return (
               <tr
                 key={tf}
+                className="border-b border-border"
                 style={{
                   backgroundColor: i % 2 === 1 ? '#1a2332' : 'transparent',
-                  borderBottom: '1px solid #1e293b',
                 }}
               >
-                <td className="px-4 py-2 font-semibold" style={{ color: '#94a3b8' }}>
+                <td className="px-4 py-2 font-semibold text-fg-dim">
                   {tf}
                 </td>
                 <td className="px-4 py-2" style={{ color: '#a78bfa' }}>

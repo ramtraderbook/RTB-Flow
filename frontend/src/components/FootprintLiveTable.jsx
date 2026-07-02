@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
@@ -16,7 +16,6 @@ const C = {
   dimLabel: '#94a3b8',
   border: '#1e293b',
   borderDark: '#0f172a',
-  bgPanel: '#111827',
 }
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
@@ -332,14 +331,14 @@ export default function FootprintLiveTable() {
   ]
 
   return (
-    <div className="rounded" style={{ ...SHARP_TEXT, backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <div className="rounded bg-panel border border-border" style={{ ...SHARP_TEXT, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div style={{ minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
-        <div className="px-4 py-2 flex items-center justify-between" style={{ borderBottom: `1px solid ${C.border}` }}>
+        <div className="px-4 py-2 flex items-center justify-between border-b border-border">
           <div className="flex items-center gap-2">
             <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
             <div>
               <div className="text-sm font-bold tracking-widest" style={{ color: '#e5edf8' }}>ORDER FLOW SNAPSHOT</div>
-              <div className="text-[9px] uppercase tracking-wider" style={{ color: C.dimLabel }}>Footprint + contexto</div>
+              <div className="text-[9px] uppercase tracking-wider text-fg-dim">Footprint + contexto</div>
             </div>
           </div>
           <div className="text-right text-[10px] font-mono" style={{ ...SHARP_TEXT }}>
@@ -348,7 +347,7 @@ export default function FootprintLiveTable() {
           </div>
         </div>
 
-        <div className="grid px-3 py-1 font-bold" style={{ gridTemplateColumns: GRID_COLUMNS, borderBottom: `1px solid ${C.border}`, color: C.dimLabel, fontSize: '9.5px', letterSpacing: '0.035em' }}>
+        <div className="grid px-3 py-1 font-bold border-b border-border text-fg-dim" style={{ gridTemplateColumns: GRID_COLUMNS, fontSize: '9.5px', letterSpacing: '0.035em' }}>
           <span>Métrica</span>
           {FOOTPRINT_TFS.map(({ key, label, role }) => (
             <span key={key} className="text-right" style={{ color: TF_ROLE_COLORS[role]?.text || tfColor(key) }}>{label}</span>
@@ -375,17 +374,15 @@ export default function FootprintLiveTable() {
           })}
 
           <div
-            className="px-3 py-1.5 flex items-center justify-between"
+            className="px-3 py-1.5 flex items-center justify-between border-t border-b border-border"
             style={{
-              borderTop: `1px solid ${C.border}`,
-              borderBottom: `1px solid ${C.border}`,
               backgroundColor: 'rgba(56,189,248,0.06)',
             }}
           >
             <span className="text-[9.5px] uppercase tracking-wider font-bold" style={{ color: C.blue }}>
               Contexto global
             </span>
-            <span className="text-[8.5px] uppercase tracking-wider font-semibold" style={{ color: C.dimLabel }}>
+            <span className="text-[8.5px] uppercase tracking-wider font-semibold text-fg-dim">
               No depende de TF
             </span>
           </div>
