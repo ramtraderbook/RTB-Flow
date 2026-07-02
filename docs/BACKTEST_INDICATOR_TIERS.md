@@ -90,11 +90,10 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
 | **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`) | Portado; ventana 5min sim-time |
 | **EXHAUSTION** (`exhaustion_*`) | ✅ **LISTO** (screening) | Sí — 7 keys, todas reales | Portado; umbral legacy `mean*0.2` verbatim (scale-invariant, bucket-safe) |
-| **`pay_movement`** | 🟢 **PORTABLE con caveat (sin hacer)** | No aún — portable sobre buckets, con más laburo | Bucket-feasible, **NO** bloqueado por L2 crudo, PERO necesita (a) un actor **dual-stream depth+trade** (los actores 3.2 actuales son single-stream, sin `TradeTick`) + (b) aceptar una aproximación de correlación trade↔bucket a $100 para distinguir PULLING vs EXECUTION |
 | `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
+| **`pay_movement`** | ⏳ **PENDIENTE** (reclasificado — antes "portable-ya") | **NO** — su núcleo se rompe sobre buckets | Necesita **L2 crudo**, NO es portable-ya. Su semántica es spoof detection vía pull+stack con gate de distancia **$10–$200** ("nivel cercano pero distinto"). En buckets de $100 los adyacentes están a exactamente $100 → el gate **se colapsa** a "mismo bucket vs el de al lado", destruyendo el núcleo — independiente de la aproximación de trades. Las 7 keys afectadas. Ver explore Engram #2387, decisión #2389 |
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
-| `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — sin fuente para backtest |
 
 **Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
 
