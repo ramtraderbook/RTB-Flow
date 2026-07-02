@@ -19,7 +19,21 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 const API = '/api/generator'
 const DEFAULT_PAGE = 100
 
-function buildQuery(params) {
+export interface TradeFilters {
+  pnl_filter: string
+  exit_reason: string
+  direction: string
+  market_mode: string
+  is_partial: string | boolean
+  [key: string]: any
+}
+
+export interface TradeSort {
+  field: string
+  order: 'asc' | 'desc'
+}
+
+function buildQuery(params: Record<string, any>): string {
   const q = new URLSearchParams()
   Object.entries(params).forEach(([k, v]) => {
     if (v !== null && v !== undefined && v !== '') q.set(k, v)
@@ -27,24 +41,46 @@ function buildQuery(params) {
   return q.toString() ? `?${q}` : ''
 }
 
-function errorMessage(status) {
+function errorMessage(status: number): string {
   if (status === 404) return 'Estrategia no encontrada.'
   if (status === 422) return 'Parámetros inválidos en la consulta.'
   if (status === 503) return 'Backend no disponible. Reintentá en un momento.'
   return `Error HTTP ${status}.`
 }
 
-export default function useStrategyTrades(strategyId, { pageSize = DEFAULT_PAGE } = {}) {
+export interface UseStrategyTradesOptions {
+  pageSize?: number
+}
+
+export interface UseStrategyTradesResult {
+  trades: any[]
+  total: number
+  stats: any
+  loading: boolean
+  error: string | null
+  hasMore: boolean
+  filters: TradeFilters
+  setFilters: (partial: Partial<TradeFilters>) => void
+  sort: TradeSort
+  setSort: (next: string | Partial<TradeSort>) => void
+  loadMore: () => Promise<void>
+  reload: () => void
+}
+
+export default function useStrategyTrades(
+  strategyId: string | number | null | undefined,
+  { pageSize = DEFAULT_PAGE }: UseStrategyTradesOptions = {}
+): UseStrategyTradesResult {
   const effectivePageSize = Math.min(pageSize, DEFAULT_PAGE)
-  const [trades, setTrades] = useState([])
+  const [trades, setTrades] = useState<any[]>([])
   const [total, setTotal] = useState(0)
-  const [stats, setStats] = useState(null)
+  const [stats, setStats] = useState<any>(null)
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [error, setError] = useState(null)
+  const [error, setError] = useState<string | null>(null)
   const [offset, setOffset] = useState(0)
 
-  const [filters, setFiltersRaw] = useState({
+  const [filters, setFiltersRaw] = useState<TradeFilters>({
     pnl_filter: '',
     exit_reason: '',
     direction: '',
@@ -52,19 +88,19 @@ export default function useStrategyTrades(strategyId, { pageSize = DEFAULT_PAGE 
     is_partial: '',
   })
 
-  const [sort, setSortRaw] = useState({
+  const [sort, setSortRaw] = useState<TradeSort>({
     field: 'trade_idx',
     order: 'asc',
   })
 
   // Ref para AbortController de lista
-  const abortRef = useRef(null)
+  const abortRef = useRef<AbortController | null>(null)
 
-  const setFilters = useCallback((partial) => {
+  const setFilters = useCallback((partial: Partial<TradeFilters>) => {
     setFiltersRaw((prev) => ({ ...prev, ...partial }))
   }, [])
 
-  const setSort = useCallback((next) => {
+  const setSort = useCallback((next: string | Partial<TradeSort>) => {
     setSortRaw((prev) => {
       if (typeof next === 'string') {
         return {
@@ -93,7 +129,7 @@ export default function useStrategyTrades(strategyId, { pageSize = DEFAULT_PAGE 
 
   // Fetch página de trades
   const fetchTrades = useCallback(
-    async (currentOffset, reset, signal) => {
+    async (currentOffset: number, reset: boolean, signal?: AbortSignal) => {
       if (!strategyId) return
       const params = {
         offset: currentOffset,
@@ -119,7 +155,7 @@ export default function useStrategyTrades(strategyId, { pageSize = DEFAULT_PAGE 
         }
         setTotal(data.total ?? 0)
         setError(null)
-      } catch (err) {
+      } catch (err: any) {
         if (err.name === 'AbortError') return
         setError(err.message)
       }

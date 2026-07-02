@@ -16,14 +16,19 @@ const THROTTLE_MS = 250  // max 4 updates/s
 
 const BASE_URL = `http://${window.location.hostname}:8000`
 
-export default function useNautilusSessionState(sessionId) {
-  const [state, setState] = useState(null)
+export interface UseNautilusSessionStateResult {
+  state: any | null
+  isConnected: boolean
+}
+
+export default function useNautilusSessionState(sessionId: string | null): UseNautilusSessionStateResult {
+  const [state, setState] = useState<any | null>(null)
   const [isConnected, setIsConnected] = useState(false)
 
   const mountedRef = useRef(true)
   const lastUpdateRef = useRef(0)
-  const pendingRef = useRef(null)
-  const throttleTimer = useRef(null)
+  const pendingRef = useRef<any | null>(null)
+  const throttleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const flushPending = useCallback(() => {
     if (pendingRef.current !== null && mountedRef.current) {
@@ -34,7 +39,7 @@ export default function useNautilusSessionState(sessionId) {
     lastUpdateRef.current = Date.now()
   }, [])
 
-  const applySnapshot = useCallback((snapshot) => {
+  const applySnapshot = useCallback((snapshot: any) => {
     if (!mountedRef.current) return
 
     // Treat offline/absent as null so the panel shows the waiting placeholder
@@ -77,7 +82,7 @@ export default function useNautilusSessionState(sessionId) {
       return () => { active = false }
     }
 
-    let intervalId = null
+    let intervalId: ReturnType<typeof setInterval> | null = null
 
     const fetchState = async () => {
       try {

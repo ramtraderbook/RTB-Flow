@@ -17,16 +17,21 @@ const BACKOFF_BASE_MS = 1_000
 const BACKOFF_MAX_MS = 30_000
 const BACKOFF_MULTIPLIER = 2
 
-export default function useNautilusLive() {
-  const [state, setState] = useState(null)
+export interface UseNautilusLiveResult {
+  state: any | null
+  isConnected: boolean
+}
+
+export default function useNautilusLive(): UseNautilusLiveResult {
+  const [state, setState] = useState<any | null>(null)
   const [isConnected, setIsConnected] = useState(false)
 
-  const wsRef = useRef(null)
-  const reconnectTimer = useRef(null)
+  const wsRef = useRef<WebSocket | null>(null)
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const backoffRef = useRef(BACKOFF_BASE_MS)
   const lastUpdateRef = useRef(0)
-  const pendingRef = useRef(null)
-  const throttleTimer = useRef(null)
+  const pendingRef = useRef<any | null>(null)
+  const throttleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
 
   const flushPending = useCallback(() => {
@@ -38,7 +43,7 @@ export default function useNautilusLive() {
     lastUpdateRef.current = Date.now()
   }, [])
 
-  const handleMessage = useCallback((data) => {
+  const handleMessage = useCallback((data: any) => {
     if (!mountedRef.current) return
 
     if (data.type === 'offline') {

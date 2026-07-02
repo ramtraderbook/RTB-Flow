@@ -13,7 +13,41 @@ import { create } from 'zustand'
 
 const API = '/api/backtest'
 
-export const useBacktestStore = create((set, get) => ({
+export type BacktestStatus = 'idle' | 'running' | 'completed' | 'error' | 'cancelled'
+
+export interface BacktestConfig {
+  strategy_name?: string
+  date_from?: string
+  date_to?: string
+  mode?: string
+  initial_capital?: number
+  leverage?: number
+  slippage_pct?: number
+  symbol?: string
+  data_dir?: string
+  save_to_db?: boolean
+  sizing_mode?: string
+  fixed_usd_amount?: number
+  [key: string]: any
+}
+
+export interface BacktestStoreState {
+  jobId: string | null
+  status: BacktestStatus
+  progress: number
+  message: string
+  result: any
+  error: string | null
+  config: BacktestConfig | null
+
+  syncProgress: (data: any) => void
+  startBacktest: (config: BacktestConfig) => Promise<void>
+  cancelBacktest: () => Promise<void>
+  loadStatus: () => Promise<void>
+  reset: () => void
+}
+
+export const useBacktestStore = create<BacktestStoreState>((set, get) => ({
   // ── Estado del job ─────────────────────────────────────────────────────────
   jobId: null,
   status: 'idle',       // 'idle' | 'running' | 'completed' | 'error' | 'cancelled'
@@ -26,7 +60,7 @@ export const useBacktestStore = create((set, get) => ({
   // ── Sync desde WebSocket ────────────────────────────────────────────────────
 
   syncProgress: (data) => {
-    const updates = {}
+    const updates: Partial<BacktestStoreState> = {}
 
     if (data.job_id !== undefined) updates.jobId = data.job_id
     if (data.status !== undefined) updates.status = data.status
@@ -66,8 +100,8 @@ export const useBacktestStore = create((set, get) => ({
       // Construir query params
       const params = new URLSearchParams({
         strategy_name: config.strategy_name || 'all',
-        date_from: config.date_from,
-        date_to: config.date_to,
+        date_from: config.date_from || '',
+        date_to: config.date_to || '',
         mode: config.mode || 'fast',
         initial_capital: String(config.initial_capital || 500),
         leverage: String(config.leverage || 5),
@@ -88,7 +122,7 @@ export const useBacktestStore = create((set, get) => ({
 
       set({ jobId: data.job_id, status: 'running' })
 
-    } catch (err) {
+    } catch (err: any) {
       set({ status: 'error', error: err.message })
     }
   },
