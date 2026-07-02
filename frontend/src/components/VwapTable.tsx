@@ -34,7 +34,7 @@ export default function VwapTable() {
         </thead>
         <tbody>
           {TIMEFRAMES.map((tf, i) => {
-            const m = metrics[tf] || {}
+            const m: Record<string, any> = metrics[tf] || {}
             const vwap = m.vwap || 0
             const price = currentPrice || 0
             const dev = vwap > 0 ? ((price - vwap) / vwap) * 100 : 0
