@@ -439,11 +439,13 @@ def test_dependency_plan_guard_validated_runs_reduced_warning_falls_back():
     # compat always forces the full plan (dependency NOT active)
     assert not (PlannerMode.COMPAT != PlannerMode.COMPAT)
 
-    warn = list(load_strategies(str(STRATEGIES_DIR), strategy_name="momentum_long").values())
+    warn = list(load_strategies(str(STRATEGIES_DIR), strategy_name="absorption_fade_long").values())
     warn_plan = plan_for_strategies(
         warn, mode="precise", include_context=True, planner_mode=PlannerMode.WARN
     )
-    # momentum_long references liq_*/depth → NOT VALIDATED → full-plan fallback
+    # absorption_fade_long references passive_absorption_active (Depth 3.2, NOT
+    # ported) → NOT VALIDATED → full-plan fallback. (momentum_long became fully
+    # VALIDATED once DOM/walls/stacking landed, so it no longer exercises WARNING.)
     assert warn_plan.validation_status != "VALIDATED"
     assert not (PlannerMode.WARN != PlannerMode.COMPAT and warn_plan.validation_status == "VALIDATED")
 
