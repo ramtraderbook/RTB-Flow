@@ -332,6 +332,107 @@ def test_get_session_state_per_session_offline_when_stale(client, tmp_path):
     assert resp.json()["status"] == "offline"
 
 
+# ── paper-trade-persistence: offline snapshot round-trips with trade_history ──
+
+def _offline_snapshot_with_trades() -> dict:
+    """Simulate the FULL final snapshot write_final_snapshot() persists on
+    graceful shutdown: status='offline' but with the full trade_history[]
+    (including the final force-closed trade appended by on_stop())."""
+    return {
+        "status": "offline",
+        "strategy": "momentum_long",
+        "capital": 1042.50,
+        "pnl_pct": 4.25,
+        "position": None,
+        "heartbeat_ts": int(time.time() * 1000),
+        "trade_history": [
+            {
+                "id": "t1",
+                "entry_time": "2026-07-01T10:00:00Z",
+                "exit_time": "2026-07-01T10:30:00Z",
+                "entry_price": 60000.0,
+                "entry_price_raw": 60000.0,
+                "exit_price": 60300.0,
+                "exit_price_raw": 60300.0,
+                "pnl_net": 30.0,
+                "pnl_pct": 0.5,
+                "duration_seconds": 1800,
+                "convergence_score": 3,
+                "market_mode": "TRENDING_BULLISH",
+                "is_partial": False,
+            },
+            {
+                # The FINAL trade appended by on_stop()'s close_all_positions() —
+                # this is exactly what was being dropped by the old slim-sentinel
+                # stop() write before the paper-trade-persistence fix.
+                "id": "t2_final_forced_close",
+                "entry_time": "2026-07-01T11:00:00Z",
+                "exit_time": "2026-07-01T11:05:00Z",
+                "entry_price": 60300.0,
+                "entry_price_raw": 60300.0,
+                "exit_price": 60250.0,
+                "exit_price_raw": 60250.0,
+                "pnl_net": -12.5,
+                "pnl_pct": -0.08,
+                "duration_seconds": 300,
+                "convergence_score": 2,
+                "market_mode": "RANGE",
+                "is_partial": False,
+            },
+        ],
+    }
+
+
+def test_list_sessions_offline_session_visible(client, tmp_path):
+    """An offline session (persisted by write_final_snapshot) is listed with
+    status='offline'."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "momentum_long_20260701_100000"
+    snap_path = sessions_dir / session_id / "snapshot.json"
+    _write_json(snap_path, _offline_snapshot_with_trades())
+    legacy_file = tmp_path / "no_legacy.json"
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir), \
+         patch.object(mod, "_SNAPSHOT_FILE", legacy_file):
+        resp = client.get("/api/nautilus/live/sessions")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    assert data[0]["session_id"] == session_id
+    assert data[0]["status"] == "offline"
+
+
+def test_get_session_state_offline_returns_full_trade_history(client, tmp_path):
+    """GET /sessions/{id}/state round-trips the FULL offline snapshot unchanged,
+    including trade_history with the final force-closed trade — guards the
+    'offline bypasses _OFFLINE_RESPONSE sentinel' behavior get_session_state()
+    relies on (offline is NOT in _ALIVE_STATUSES, so the staleness check that
+    would otherwise collapse it to {"status": "offline"} never triggers)."""
+    import backend_nautilus.api.live_routes as mod
+    sessions_dir = tmp_path / "sessions"
+    session_id = "momentum_long_20260701_100000"
+    snap_path = sessions_dir / session_id / "snapshot.json"
+    snapshot = _offline_snapshot_with_trades()
+    _write_json(snap_path, snapshot)
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.get(f"/api/nautilus/live/sessions/{session_id}/state")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "offline"
+    assert data["capital"] == 1042.50
+    assert "trade_history" in data
+    assert len(data["trade_history"]) == 2
+    final_trade = data["trade_history"][1]
+    assert final_trade["id"] == "t2_final_forced_close"
+    assert final_trade["entry_price"] == 60300.0
+    assert final_trade["exit_price"] == 60250.0
+    assert final_trade["pnl_net"] == -12.5
+
+
 def test_get_session_state_per_session_offline_when_missing(client, tmp_path):
     """GET /sessions/{id}/state returns offline when the session directory is absent."""
     import backend_nautilus.api.live_routes as mod

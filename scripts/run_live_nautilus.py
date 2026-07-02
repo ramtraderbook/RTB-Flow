@@ -1026,19 +1026,36 @@ class _PublisherThread(threading.Thread):
                 self._log.debug("Publisher error: %s", exc)
 
     def stop(self) -> None:
-        """Signal stop and write offline status."""
+        """Signal the 500ms publisher loop to stop. Does NOT write a snapshot.
+
+        The authoritative final snapshot (full, status='offline') is written by
+        write_final_snapshot() from main()'s finally block AFTER node.stop(), so
+        the final force-closed trade appended by on_stop() is included. Writing
+        a slim sentinel here (as before) would overwrite the full snapshot and
+        discard trade_history at the exact moment persistence matters most.
+        """
         self._stop_event.set()
+
+    def write_final_snapshot(self) -> None:
+        """Persist the authoritative FULL final snapshot (status='offline').
+
+        Must be called AFTER node.stop() (which force-closes any open native
+        position via on_stop()/close_all_positions(), appending the final trade
+        to the native ledger) and AFTER publisher.join() (so the 500ms daemon
+        loop cannot race and overwrite this write with a stale 'running'
+        snapshot). Best-effort: never raises, so shutdown always completes.
+        """
         try:
-            offline = {
-                "status": "offline",
-                "strategy": self._args.strategy,
-                "heartbeat_ts": int(time.time() * 1000),
-                "uptime_s": int(time.time() - self._start_ts),
-                "pid": os.getpid(),  # for orphan detection after backend restart
-            }
-            _atomic_write_json(self._SNAPSHOT_FILE, offline, indent=None)
-        except Exception:
-            pass
+            snapshot = self._build_snapshot()  # re-reads native ledger incl. final trade
+            snapshot["status"] = "offline"
+            snapshot["heartbeat_ts"] = int(time.time() * 1000)
+            _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
+            self._log.info(
+                "Final offline snapshot persisted: %d trades",
+                len(snapshot.get("trade_history", [])),
+            )
+        except Exception as exc:
+            self._log.warning("Could not persist final offline snapshot: %s", exc)
 
 
 # ── OI REST polling thread ────────────────────────────────────────────────────
@@ -1859,6 +1876,7 @@ def main() -> None:
         if oi_poller is not None:
             oi_poller.stop()
         publisher.stop()
+        publisher.join(timeout=2.0)
 
         # ADR-005 (SDD-3): on graceful shutdown, on_stop() closes any open native
         # position via close_all_positions() before the node disposes, which updates
@@ -1906,6 +1924,11 @@ def main() -> None:
             position_data = None
 
         _save_state(_state_file, args.strategy, final_capital, position_data)
+
+        # Persist the FULL final snapshot (status='offline', includes the final
+        # force-closed trade appended by on_stop) so /sessions/{id}/state serves
+        # this stopped session's trade_history to the Backtest-vs-Paper comparator.
+        publisher.write_final_snapshot()
 
         # Flush LiveTradeRecorder before dispose — ensures in-memory buffer is written
         # to parquet even on SIGINT paths where on_stop() may not have been called yet.
