@@ -417,7 +417,7 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_twenty_three_actors():
+def test_full_actor_plan_has_twenty_four_actors():
     """Sanity: FULL_ACTOR_ORDER has exactly 24 actors after FlowEmaActor port."""
     assert len(FULL_ACTOR_ORDER) == 24, (
         f"Expected 24 actors after FlowEmaActor port, got {len(FULL_ACTOR_ORDER)}"
@@ -529,6 +529,24 @@ def test_oi_longs_entering_requires_delta_and_oi_signals():
     """oi_longs_* indicators need DeltaActor (dependency) + OISignalsActor."""
     actors = _actors_for_ref(IndicatorRef("orderflow", "oi_longs_entering", "4h"))
     assert actors == {"DeltaActor", "OISignalsActor"}
+
+
+def test_flow_ema_requires_delta_actor_dependency():
+    """flow_ema_* consumes DeltaSnapshot published by DeltaActor — selecting a
+    flow_ema_*-only strategy must always pull in DeltaActor too, even with
+    include_context=False, otherwise FlowEmaActor is built+subscribed but
+    never receives data (silently stays None forever)."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "flow_ema", "5m"))
+    assert actors == {"FlowEmaActor", "DeltaActor"}
+
+
+def test_flow_ema_only_strategy_pulls_delta_actor_without_context():
+    plan = plan_for_strategies(
+        [_strategy(_cond("orderflow", "flow_ema", "5m"))],
+        include_context=False,
+    )
+    assert "DeltaActor" in plan.actors
+    assert "FlowEmaActor" in plan.actors
 
 
 def test_aggtrade_extras_prefixes_require_aggtrade_extras_actor():
