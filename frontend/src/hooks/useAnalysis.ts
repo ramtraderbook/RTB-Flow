@@ -1,28 +1,69 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction } from 'react'
 
 const API_BASE = 'http://localhost:8000'
 
-export default function useAnalysis() {
-  const [analysis, setAnalysis] = useState(null)
+// AI Analysis REST payloads are intentionally loosely typed — shape is
+// defined by the backend LLM pipeline and can evolve without a hard contract.
+export type AnalysisResult = Record<string, any>
+
+export interface ModelOption {
+  id: string
+  label: string
+  input_cost?: number
+  output_cost?: number
+  context_window?: number
+  temp_recommended?: number
+  temp_note?: string
+  [key: string]: any
+}
+
+export interface UseAnalysisReturn {
+  analysis: AnalysisResult | null
+  isLoading: boolean
+  error: string | null
+  lastGeneratedAt: string | null
+  latestGeneratedAt: string | null
+  userContext: string
+  useMemory: boolean
+  history: AnalysisResult[]
+  historyLoading: boolean
+  models: ModelOption[]
+  defaultModelId: string | null
+  selectedModel: string | null
+  selectedTemperature: number | null
+  modelsError: string | null
+  generateAnalysis: () => Promise<boolean>
+  setUserContext: (value: string) => void
+  setUseMemory: Dispatch<SetStateAction<boolean>>
+  handleSelectModel: (modelId: string) => void
+  setSelectedTemperature: (value: number) => void
+  clearAnalysis: () => void
+  cancelAnalysis: () => Promise<void>
+  loadHistoryItem: (index: number) => Promise<void>
+  refreshHistory: () => Promise<void>
+}
+
+export default function useAnalysis(): UseAnalysisReturn {
+  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
   const [isLoading, setIsLoading] = useState(false)
-  const [error, setError] = useState(null)
-  const [lastGeneratedAt, setLastGeneratedAt] = useState(null)
+  const [error, setError] = useState<string | null>(null)
+  const [lastGeneratedAt, setLastGeneratedAt] = useState<string | null>(null)
   // latestGeneratedAt: solo se actualiza cuando generateAnalysis tiene éxito
   // (no al cargar desde historial) — usado para el badge "viendo historial"
-  const [latestGeneratedAt, setLatestGeneratedAt] = useState(null)
+  const [latestGeneratedAt, setLatestGeneratedAt] = useState<string | null>(null)
   const [userContext, setUserContext] = useState('')
   const [useMemory, setUseMemory] = useState(true)
-  const [history, setHistory] = useState([])
+  const [history, setHistory] = useState<AnalysisResult[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
 
   // Catálogo de modelos (cargado desde backend)
-  const [models, setModels] = useState([])
-  const [defaultModelId, setDefaultModelId] = useState(null)
-  const [selectedModel, setSelectedModel] = useState(null)
-  const [selectedTemperature, setSelectedTemperature] = useState(null)
-  const [modelsError, setModelsError] = useState(null)
+  const [models, setModels] = useState<ModelOption[]>([])
+  const [defaultModelId, setDefaultModelId] = useState<string | null>(null)
+  const [selectedModel, setSelectedModel] = useState<string | null>(null)
+  const [selectedTemperature, setSelectedTemperature] = useState<number | null>(null)
+  const [modelsError, setModelsError] = useState<string | null>(null)
 
-  const pollRef = useRef(null)
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // ── Fetch helpers ────────────────────────────────────────────────────────
 
@@ -35,7 +76,7 @@ export default function useAnalysis() {
         setModels(data.models || [])
         setDefaultModelId(data.default || null)
         setSelectedModel((prev) => prev || data.default || null)
-        const defaultMeta = (data.models || []).find((m) => m.id === data.default)
+        const defaultMeta = (data.models || []).find((m: ModelOption) => m.id === data.default)
         if (defaultMeta) {
           setSelectedTemperature((prev) => prev ?? defaultMeta.temp_recommended)
         }
@@ -47,10 +88,10 @@ export default function useAnalysis() {
     }
   }, [])
 
-  const handleSelectModel = useCallback((modelId) => {
+  const handleSelectModel = useCallback((modelId: string) => {
     setSelectedModel(modelId)
     const meta = models.find((m) => m.id === modelId)
-    if (meta) setSelectedTemperature(meta.temp_recommended)
+    if (meta) setSelectedTemperature(meta.temp_recommended ?? null)
   }, [models])
 
   const fetchLastAnalysis = useCallback(async () => {
@@ -81,7 +122,7 @@ export default function useAnalysis() {
     }
   }, [])
 
-  const loadHistoryItem = useCallback(async (index) => {
+  const loadHistoryItem = useCallback(async (index: number) => {
     try {
       const res = await fetch(`${API_BASE}/api/analysis/history/${index}`)
       if (res.ok) {
@@ -114,7 +155,7 @@ export default function useAnalysis() {
         if (!res.ok) return
         const data = await res.json()
         if (!data.in_progress) {
-          clearInterval(pollRef.current)
+          if (pollRef.current) clearInterval(pollRef.current)
           pollRef.current = null
           setIsLoading(false)
           setError(null)
@@ -160,11 +201,11 @@ export default function useAnalysis() {
 
   // ── Acciones ─────────────────────────────────────────────────────────────
 
-  const generateAnalysis = useCallback(async () => {
+  const generateAnalysis = useCallback(async (): Promise<boolean> => {
     setIsLoading(true)
     setError(null)
 
-    const body = { user_context: userContext, use_memory: useMemory }
+    const body: Record<string, any> = { user_context: userContext, use_memory: useMemory }
     if (selectedModel) body.model = selectedModel
     if (selectedTemperature !== null && selectedTemperature !== undefined) {
       body.temperature = selectedTemperature
@@ -218,7 +259,7 @@ export default function useAnalysis() {
       setIsLoading(false)
       return true
 
-    } catch (err) {
+    } catch (err: any) {
       clearTimeout(timeoutId)
       if (err?.name === 'AbortError') {
         // Timeout de 6 min — el backend sigue corriendo, iniciar poll
