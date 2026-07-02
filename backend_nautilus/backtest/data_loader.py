@@ -144,6 +144,65 @@ class DataLoader:
             date_from, date_to, symbol, "depth_snapshots", "timestamp"
         )
 
+    def iter_depth(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ):
+        """Genera BucketedDepthSnapshot por fila de depth_snapshots para el rango.
+
+        Delega la conversion a `bucketed_depth_from_df()` (catalog_helpers) —
+        un solo punto de verdad para leer los buckets ($100) grabados por el
+        recorder, sin truncar (design D1). Si no hay parquet de
+        depth_snapshots para ninguna fecha del rango, no yieldea nada y NO
+        lanza excepcion — el stream de depth queda vacio pero la carga de
+        aggTrades no se ve afectada (spec "Missing depth data does not break
+        trade replay").
+
+        Yields:
+            BucketedDepthSnapshot, en el orden de lectura de cada parquet
+            (usualmente ya ordenado por timestamp dentro del archivo).
+        """
+        from backend_nautilus.data.catalog_helpers import bucketed_depth_from_df, make_instrument
+
+        dates = self._date_range(date_from, date_to)
+        dir_path = self._get_dir(symbol, "depth_snapshots")
+        instrument = make_instrument()
+
+        found_any = False
+        for date_str in dates:
+            path = os.path.join(dir_path, f"{date_str}.parquet")
+            if not os.path.exists(path):
+                logger.debug("Archivo depth_snapshots no encontrado: %s", path)
+                continue
+            found_any = True
+            try:
+                df = pd.read_parquet(path)
+            except Exception as exc:
+                logger.error("Error leyendo depth_snapshots %s: %s", path, exc)
+                continue
+            if "timestamp" in df.columns:
+                df = df.sort_values("timestamp").reset_index(drop=True)
+            for depth in bucketed_depth_from_df(df, instrument):
+                yield depth
+
+        if not found_any:
+            logger.info(
+                "Sin depth_snapshots para %s->%s (%s) — stream de depth vacio "
+                "(carga de aggTrades no afectada).",
+                date_from, date_to, symbol,
+            )
+
+    def load_depth(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> list:
+        """Materializa iter_depth() en una lista ordenada por ts_init.
+
+        Lista lista para `engine.add_data(...)` (motor nativo Nautilus). Rango
+        sin depth_snapshots -> lista vacia, nunca excepcion.
+        """
+        depths = list(self.iter_depth(date_from, date_to, symbol))
+        depths.sort(key=lambda d: d.ts_init)
+        return depths
+
     def load_liquidations(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
     ) -> pd.DataFrame:
