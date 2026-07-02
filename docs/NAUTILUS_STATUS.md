@@ -78,6 +78,43 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 
 ---
 
+## 4.1 Escalera de fidelidad de ejecución (cuándo usar cada modo)
+
+Nautilus es un motor de fidelidad **configurable**: soporta varios niveles de simulación de fills y vos elegís según la estrategia y la data. RTB-Flow lo expone como `--execution-mode`. **Regla de oro: usá la fidelidad que tu estrategia necesita, no más.**
+
+| Escalón | Modo | Qué hace | Cuándo usarlo |
+|---------|------|----------|---------------|
+| 1 · baseline | `compat_fixed_slippage` | Fills con slippage fijo (`TradeSimulator`). Determinístico, barato. | Solo regresión/baseline. **Nunca** para decidir edge. |
+| 2 · default ✅ | `nautilus_trade_fill` | Fills nativos del `SimulatedExchange` a nivel trade/vela + event ledger real. | **La mayoría de las estrategias.** Fiel para todo lo que no pelee la punta del libro (swing, intradía, targets razonables en BTC líquido). |
+| 3 · L2 ⏳ | `nautilus_l2_fill` (≡ "P1.3") | Fills que matchean contra el **libro L2 real**: la orden come niveles, slippage real, parciales, camina el libro. | **Solo microestructura**: scalping de spread apretado, tamaño que mueve el libro, y estrategias de **depth**. Ahí el fill ES el edge. |
+
+**Nautilus YA trae la maquinaria del escalón 3** (`SimulatedExchange` + `BookType.L2_MBP` + `OrderBookDepth10`/`OrderBookDelta`). Por eso "P1.3" **no es construir un motor de fills** — es *enchufar* nuestra data L2 al motor que ya existe y **validarlo**.
+
+## 4.2 Por qué `nautilus_l2_fill` (P1.3) está DIFERIDO (decisión de timing, no de incapacidad)
+
+Full rationale en Engram `project/p13-l2-fill-deferral-rationale`.
+
+**La secuencia manda — estamos en el paso 1 de 4, y P1.3 es el paso 4:**
+
+1. **Screening de depth** (walls/stacking) — ← acá estamos hoy.
+2. Encontrar una estrategia de depth que muestre **edge real** en screening.
+3. Validar el finalista en **paper/testnet** (fills reales — sin P1.3).
+4. **P1.3** — solo si depth se vuelve un pilar Y el paper te frena la iteración.
+
+Construir P1.3 ahora sería fabricar fills de precisión para estrategias de depth **que todavía no existen**. Y no hay con qué validarlo: el recorder de L2 crudo (`DepthL2RawRecorder`) recién se mergeó y aún no acumuló un solo día de data — validarías contra nada.
+
+**El gatillo — CUÁNDO sí construirlo** (los tres a la vez):
+
+1. walls/stacking (u otro depth) produce una estrategia que screening confirma con **edge**, Y
+2. el recorder tiene **semanas de data L2 cruda** acumulada, Y
+3. estás **quemando demasiado tiempo en paper** validando finalistas de depth.
+
+Hasta entonces, **paper/testnet cubre la fidelidad de fills** para los finalistas de depth.
+
+**Techo conocido:** la parte de *queue-position* de P1.3 es **imposible** en el stream público de Binance (no expone order IDs). Aun un P1.3 "completo" daría fills book-aware pero **no** posición-en-fila real.
+
+---
+
 ## 5. Roadmap por fases
 
 - **Phase 1 — Cutover de ejecución nativa** ✅ DONE (2026-06-05). `YAMLSignalStrategy → submit_order() → SimulatedExchange`; eventos `OrderFilled → PositionOpened → PositionClosed`.
