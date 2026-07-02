@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/... y `stacking_*`/`sat_on_*` (3.2 DOM + WALLS + STACKING) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). Resto de 3.2 (pulling/spoofing/layering/...) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). Resto de 3.2 (pulling/spoofing/layering/...) → deuda técnica, no usar.**
 
 ---
 
@@ -89,14 +89,14 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 | **DOM** (`dom_*`) | ✅ **LISTO** (screening) | Sí — 8 keys reales + 3 en `None` (best_bid/spread/spread_ticks) | Portado; data bucketeada $100 |
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
 | **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`) | Portado; ventana 5min sim-time |
-| **`exhaustion`** | 🟢 **PORTABLE YA (sin hacer)** | No aún — pero se puede portar sobre buckets **sin data nueva** | `update(bids, asks, mid_price)` — misma firma que DOM/walls (agregado puro por snapshot, sin trades). Slice mecánico como walls/stacking. **NO** bloqueado por L2 crudo |
+| **EXHAUSTION** (`exhaustion_*`) | ✅ **LISTO** (screening) | Sí — 7 keys, todas reales | Portado; umbral legacy `mean*0.2` verbatim (scale-invariant, bucket-safe) |
 | **`pay_movement`** | 🟢 **PORTABLE con caveat (sin hacer)** | No aún — portable sobre buckets, con más laburo | Bucket-feasible, **NO** bloqueado por L2 crudo, PERO necesita (a) un actor **dual-stream depth+trade** (los actores 3.2 actuales son single-stream, sin `TradeTick`) + (b) aceptar una aproximación de correlación trade↔bucket a $100 para distinguir PULLING vs EXECUTION |
 | `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — sin fuente para backtest |
 
-**Regla de oro:** ✅ LISTO = DOM + walls + stacking → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
+**Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
 
 **Trust tier — TODO 3.2 es SCREENING-only.** Sirve para filtrar candidatos (Cribado, "¿genera señales?"), **NO** para promover a VALIDATED/paper/testnet/real hasta que exista P1.3 (fills book-aware). Ver `docs/NAUTILUS_STATUS.md` §4.2 por qué P1.3 está diferido y su gatillo.
 
@@ -180,9 +180,23 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 ---
 
+## Módulo 3.2 EXHAUSTION (`exhaustion_*`) — Nautilus, SCREENING-only
+
+**7 keys, TODAS recuperables** desde `BucketedDepthSnapshot` (mismo actor planner slice que DOM/WALLS/STACKING, `ExhaustionActor` en `backend_nautilus/indicators/depth/exhaustion_actor.py`): `exhaustion_above`, `exhaustion_below`, `exhaustion_above_zones`, `exhaustion_below_zones`, `exhaustion_nearest_above`, `exhaustion_nearest_below`, `exhaustion_signal`.
+
+**Umbral IGUAL al legacy `ExhaustionDetector`, verbatim.** A diferencia de WALLS/STACKING (que migraron a z-score-MAD adaptativo), `ExhaustionActor` mantiene el umbral estático legacy `mean(qtys) * EXHAUSTION_RATIO` (`EXHAUSTION_RATIO=0.2`, `CONSECUTIVE_LEVELS=3`) sin cambios — es escala-invariante (la media de la población escala con el tamaño del bucket), así que funciona sobre datos bucketed en $100 sin re-tuneo. Por eso la parity contra legacy es **igualdad exacta**, no un chequeo suelto — ver `backend_nautilus/tests/test_exhaustion_parity.py`.
+
+**STATELESS entre snapshots** — a diferencia de `WallActor`/`StackingActor` (que mantienen dicts de estado para `first_seen`/`last_seen`/age), `ExhaustionActor` no guarda estado: cada publicación es una función pura del snapshot actual, igual que el detector legacy.
+
+**Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM/STACKING (las zonas de agotamiento arrancan/terminan en el piso de un bucket $100, no en un precio crudo del book).
+
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS/STACKING (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+
+---
+
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)
 
-**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall` y `stacking_*`/`sat_on_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
+**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall`, `stacking_*`/`sat_on_*` y `exhaustion_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
 
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
 - El modo `full` del backtester Legacy (depth solo se procesa ahí).
