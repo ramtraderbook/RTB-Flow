@@ -7,7 +7,10 @@ for conversion to prevent fidelity drift.
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
+
+import pandas as pd
 
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, QuoteTick, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
@@ -16,6 +19,10 @@ from nautilus_trader.model.instruments import CryptoPerpetual
 from nautilus_trader.model.objects import Money, Price, Quantity
 from nautilus_trader.model.currencies import BTC, USDT
 from nautilus_trader.test_kit.providers import TestInstrumentProvider
+
+from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+
+logger = logging.getLogger(__name__)
 
 
 # Canonical instrument — must match engine_runner.py
@@ -157,3 +164,88 @@ def bars_from_df(df, instrument) -> list[Bar]:
                 )
             )
     return bars
+
+
+# ---------------------------------------------------------------------------
+# Depth (Modulo 3.2 port, slice 1) — depth_snapshots parquet -> BucketedDepthSnapshot
+# ---------------------------------------------------------------------------
+#
+# El DepthRecorder graba hasta 20 buckets/lado (bid_price_0..19, bid_qty_0..19,
+# ask_price_0..19, ask_qty_0..19) por snapshot. Esta data NO es L2 crudo: es
+# DOM agregado bucketed en $100 (GROUP_SIZE=100, backend/indicators/depth/dom.py)
+# — cada "nivel" grabado es un bucket de $100, no un rung crudo del order book
+# (verificado empiricamente contra el parquet real: precios exactos multiplos
+# de $100 con gaps; finding Engram #2300). Por eso la conversion NO usa
+# el tipo nativo de Nautilus para 10 niveles crudos de order book (que asume
+# rungs crudos con spread real de top-of-book) — usa `BucketedDepthSnapshot`,
+# que carga los buckets tal cual, sin truncar (design D1).
+#
+# Buckets vacios/padding: el recorder rellena con price=0.0/qty=0.0 los
+# indices que no tienen bucket real (menos de 20/lado esa fila). Esta
+# conversion descarta esos buckets-padding en vez de propagarlos como
+# niveles fantasma (spec "no dropping, no phantom padding").
+
+
+def _valid_buckets(row, side: str) -> tuple[list[float], list[float]]:
+    """Lee hasta 20 buckets/lado de una fila y descarta el padding price<=0/qty<=0.
+
+    `side` es "bid" o "ask". No trunca ni reordena buckets reales — solo
+    filtra el relleno que el recorder usa cuando una fila tiene menos de
+    20 buckets reales de ese lado.
+    """
+    prices: list[float] = []
+    qtys: list[float] = []
+    for i in range(20):
+        price = getattr(row, f"{side}_price_{i}")
+        qty = getattr(row, f"{side}_qty_{i}")
+        if price is None or qty is None or pd.isna(price) or pd.isna(qty):
+            continue
+        price_f = float(price)
+        qty_f = float(qty)
+        if price_f <= 0 or qty_f <= 0:
+            continue
+        prices.append(price_f)
+        qtys.append(qty_f)
+    return prices, qtys
+
+
+def _bucketed_depth_from_row(row, instrument) -> BucketedDepthSnapshot:
+    bid_prices, bid_qtys = _valid_buckets(row, "bid")
+    ask_prices, ask_qtys = _valid_buckets(row, "ask")
+
+    ts_ms = int(row.timestamp)
+    ts_ns = ts_ms * 1_000_000
+
+    return BucketedDepthSnapshot(
+        instrument_id=instrument.id,
+        bid_prices=bid_prices,
+        bid_qtys=bid_qtys,
+        ask_prices=ask_prices,
+        ask_qtys=ask_qtys,
+        mark_price=float(row.mark_price),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def bucketed_depth_from_df(row_or_df, instrument=None):
+    """Convierte fila(s) de depth_snapshots ($100-bucketed DOM) a BucketedDepthSnapshot.
+
+    Acepta una fila (namedtuple de `df.itertuples()`) -> retorna un solo
+    `BucketedDepthSnapshot`, o un DataFrame completo -> retorna
+    `list[BucketedDepthSnapshot]` (uno por fila, orden preservado).
+
+    Cada bucket real presente en la fila (hasta 20/lado) se lleva verbatim —
+    sin truncar y sin propagar el relleno price=0.0/qty=0.0 del recorder como
+    niveles fantasma (design D1).
+    """
+    if instrument is None:
+        instrument = make_instrument()
+
+    if isinstance(row_or_df, pd.DataFrame):
+        return [
+            _bucketed_depth_from_row(row, instrument)
+            for row in row_or_df.itertuples(index=False)
+        ]
+
+    return _bucketed_depth_from_row(row_or_df, instrument)
