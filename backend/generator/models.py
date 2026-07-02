@@ -252,6 +252,7 @@ class LLMRunConfig:
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
+    imbalance_warmup_days: int = 0
     label: str = ""
     stop_reason: str | None = None
     """Razón de detención del loop (StopReason.value), persistida al completar."""
@@ -394,6 +395,7 @@ class LLMRunConfig:
             "slippage_pct": self.slippage_pct,
             "taker_fee": self.taker_fee,
             "maker_fee": self.maker_fee,
+            "imbalance_warmup_days": self.imbalance_warmup_days,
             "label": self.label,
             "archetype": self.archetype,
             "enabled_archetypes": self.enabled_archetypes,
@@ -456,6 +458,7 @@ class LLMRunConfig:
             slippage_pct=float(payload.get("slippage_pct", 0.01)),
             taker_fee=float(payload.get("taker_fee", 0.00055)),
             maker_fee=float(payload.get("maker_fee", 0.00020)),
+            imbalance_warmup_days=int(payload.get("imbalance_warmup_days", 0) or 0),
             label=payload.get("label", ""),
             stop_reason=row.get("stop_reason") or payload.get("stop_reason"),
             archetype=_field("archetype", payload.get("archetype", None)) or None,

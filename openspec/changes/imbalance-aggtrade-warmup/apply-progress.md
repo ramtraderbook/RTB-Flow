@@ -214,3 +214,32 @@ pytest backend_nautilus/tests/test_nautilus_batch_worker.py::test_worker_forward
 git diff --check
 python -m py_compile scripts/run_batch_nautilus.py scripts/run_backtest_nautilus.py \n  backend_nautilus/generator/nautilus_batch_worker.py \n  backend_nautilus/backtest/nautilus_cache_evaluator.py
 ```
+
+## Review Fix — Generator Dispatch Warmup Propagation
+
+Status: complete.
+
+### Files changed
+
+- `backend/api/generator_routes.py`
+- `backend/generator/models.py`
+- `backend/generator/llm_designer/iterator.py`
+- `backend_nautilus/backtest/cache.py`
+- `backend_nautilus/tests/test_cache_contract.py`
+- `tests/test_nautilus_dispatch.py`
+
+### Evidence
+
+Extended warmed cache identity propagation through Generator API/manual/auto/LLM config producers and cache coverage preflight. `check_nautilus_cache_coverage()` now resolves the warmed actor-plan identity and prints the matching build command.
+
+```text
+pytest backend_nautilus/tests/test_cache_contract.py \n  backend_nautilus/tests/test_nautilus_batch_worker.py::test_worker_forwards_imbalance_warmup_days_to_cache_evaluator \n  backend_nautilus/tests/test_batch_evaluator.py -q
+35 passed, 3 skipped in 1.93s
+```
+
+```text
+git diff --check
+python -m py_compile backend_nautilus/backtest/cache.py \n  backend_nautilus/generator/nautilus_batch_worker.py \n  backend/generator/models.py backend/generator/llm_designer/iterator.py \n  backend/api/generator_routes.py scripts/run_batch_nautilus.py
+```
+
+Note: root `tests/test_nautilus_dispatch.py` requires backend env/secrets and cache coverage fixtures; focused direct run failed in this temp worktree because Binance keys/cache were absent, before endpoint assertions could validate. The edited assertions are retained for the project test environment.

@@ -881,6 +881,7 @@ class StrategyIterator:
             "leverage": self._run.leverage,
             "slippage_pct": self._run.slippage_pct,
             "fees_pct": self._run.taker_fee * 100,
+            "imbalance_warmup_days": self._run.imbalance_warmup_days,
             "min_profit_factor": _ff.min_profit_factor,
             "max_drawdown_pct": _ff.max_drawdown_pct,
             "min_trades": _ff.min_trades,

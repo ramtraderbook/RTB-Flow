@@ -137,6 +137,7 @@ class RunBody(BaseModel):
     max_stagnation_pct: float = 30.0
     seed: int | None = None
     shuffle: bool = True
+    imbalance_warmup_days: int = 0
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
 
 
@@ -150,6 +151,7 @@ class RunManualBody(BaseModel):
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
+    imbalance_warmup_days: int = 0
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
 
 
@@ -208,6 +210,7 @@ class LLMRunConfigBody(BaseModel):
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
     maker_fee: float = 0.00020
+    imbalance_warmup_days: int = 0
     label: str = ""
     source: str = "web"
     use_memory: bool = False
@@ -322,6 +325,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
+        imbalance_warmup_days=rc.imbalance_warmup_days,
         label=rc.label,
         use_memory=rc.use_memory,
         memory_top_n=rc.memory_top_n,
@@ -469,7 +473,12 @@ def _launch_nautilus_worker(
     return proc, log_path
 
 
-def _ensure_nautilus_cache_coverage_or_400(date_from: str, date_to: str) -> None:
+def _ensure_nautilus_cache_coverage_or_400(
+    date_from: str,
+    date_to: str,
+    *,
+    imbalance_warmup_days: int = 0,
+) -> None:
     """Pre-flight: verify Nautilus-native cache covers the full date range.
 
     Raises HTTPException(400) with ``missing_dates`` and ``build_command``
@@ -536,6 +545,8 @@ def _ensure_nautilus_cache_coverage_or_400(date_from: str, date_to: str) -> None
             date_to=date_to,
             symbol="btcusdt",
             cache_dir=cache_dir,
+            imbalance_warmup_enabled=imbalance_warmup_days > 0,
+            imbalance_warmup_lookback_days=imbalance_warmup_days,
         )
     except CacheContractError as exc:
         raise HTTPException(
@@ -601,7 +612,11 @@ async def start_run(body: RunBody) -> dict:
     # Resolve Nautilus venv BEFORE any run state is set — raises HTTP 400 if missing.
     # NEVER falls back to sys.executable; venv isolation from backend_nautilus is mandatory.
     venv_python = _get_nautilus_venv_python()
-    _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
+    _ensure_nautilus_cache_coverage_or_400(
+        body.date_from,
+        body.date_to,
+        imbalance_warmup_days=body.imbalance_warmup_days,
+    )
 
     if config.mode == "manual":
         _validate_manual_yaml_or_raise(config.manual_yaml or "")
@@ -642,6 +657,7 @@ async def start_run(body: RunBody) -> dict:
         # stage taker_fee * 100 so non-default fees reach the worker.
         "fees_pct": body.taker_fee * 100,
         "maker_fee": body.maker_fee,
+        "imbalance_warmup_days": body.imbalance_warmup_days,
         "combinator": _dc.asdict(config.combinator),
         # Operator fitness filters — forwarded to the Nautilus worker so Cribado
         # screening applies the SAME thresholds as the legacy engine (the worker
@@ -816,7 +832,11 @@ async def run_manual(body: RunManualBody) -> dict:
 
     # Validate Nautilus venv and cache coverage BEFORE any DB write — raises HTTP 400 if missing
     venv_python = _get_nautilus_venv_python()
-    _ensure_nautilus_cache_coverage_or_400(body.date_from, body.date_to)
+    _ensure_nautilus_cache_coverage_or_400(
+        body.date_from,
+        body.date_to,
+        imbalance_warmup_days=body.imbalance_warmup_days,
+    )
 
     # Change 2: Depth/liq pre-flight gate — block MANUAL strategies with unsupported indicators
     # before writing to DB or spawning any subprocess. NEVER silently fall back to Legacy.
@@ -852,6 +872,7 @@ async def run_manual(body: RunManualBody) -> dict:
         # stage taker_fee * 100 so non-default fees reach the worker.
         "fees_pct": body.taker_fee * 100,
         "maker_fee": body.maker_fee,
+        "imbalance_warmup_days": body.imbalance_warmup_days,
         "combinator": _dc.asdict(config.combinator),
         # Manual = single strategy: forward the SAME permissive filters the legacy
         # manual path uses (_manual_body_to_generator_config) so the Cribado worker
@@ -1672,7 +1693,11 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     # Same cache-coverage preflight as AUTO/MANUAL: fail loud (HTTP 400 with
     # missing_dates + build_command) BEFORE spawning the worker, instead of
     # letting every iteration die with NAUTILUS_CACHE_MISSING deep in the loop.
-    _ensure_nautilus_cache_coverage_or_400(run_config.date_from, run_config.date_to)
+    _ensure_nautilus_cache_coverage_or_400(
+        run_config.date_from,
+        run_config.date_to,
+        imbalance_warmup_days=run_config.imbalance_warmup_days,
+    )
 
     # Validar antes de persistir
     errors = run_config.validate()

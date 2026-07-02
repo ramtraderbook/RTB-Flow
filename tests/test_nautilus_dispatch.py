@@ -190,6 +190,7 @@ def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
             "yaml_content": MINIMAL_YAML,
             "use_nautilus": True,
             "taker_fee": 0.0004,
+            "imbalance_warmup_days": 2,
         })
 
     assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
@@ -200,6 +201,7 @@ def test_dispatch_manual_stages_fees_pct_as_percent(tmp_path):
     assert cfg.get("fees_pct") == pytest.approx(0.0004 * 100), (
         f"fees_pct must be taker_fee*100 (PERCENT), got: {cfg.get('fees_pct')}"
     )
+    assert cfg.get("imbalance_warmup_days") == 2
 
 
 # ── Phase 3.5: Nautilus dispatch with missing/unconfigured venv ───────────────
@@ -257,6 +259,7 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
         resp = client.post("/api/generator/run", json={
             "mode": "auto",
             "use_nautilus": True,
+            "imbalance_warmup_days": 3,
         })
 
     assert resp.status_code == 200, (
@@ -283,6 +286,11 @@ def test_dispatch_auto_nautilus_spawns_worker(tmp_path):
     assert "backend_nautilus.generator.nautilus_batch_worker" not in sys.modules, (
         "backend_nautilus must not be imported into the main process (venv isolation)"
     )
+
+    import json as _json
+    config_json = R._storage.save_manual_run_config.call_args.kwargs.get("config_json")
+    cfg = _json.loads(config_json)
+    assert cfg.get("imbalance_warmup_days") == 3
 
 
 # ── W2: Auto mode Nautilus with missing venv → HTTP 400, no fallback ──────────

@@ -913,6 +913,8 @@ def check_nautilus_cache_coverage(
     *,
     symbol: str = "btcusdt",
     cache_dir: Path = CACHE_DIR_DEFAULT,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> CacheCoverageReport:
     """Pre-flight: verify Nautilus-native cache covers every day in [date_from, date_to].
 
@@ -920,9 +922,15 @@ def check_nautilus_cache_coverage(
     Returns a CacheCoverageReport with the list of uncovered dates and the exact
     ``build_cache_nautilus.py`` command the operator must run to fill the gap.
     """
+    actor_plan = actor_plan_with_imbalance_warmup(
+        default_actor_plan_metadata(),
+        enabled=imbalance_warmup_enabled,
+        lookback_days=imbalance_warmup_lookback_days,
+    )
     context = resolve_nautilus_cache_context(
         symbol=symbol,
         execution_mode="compat_fixed_slippage",
+        actor_plan=actor_plan,
     )
     storage = CacheStorage(cache_dir)
 
@@ -954,15 +962,19 @@ def check_nautilus_cache_coverage(
             uncovered.append(d)
 
     # Build the exact CLI command for the missing range
+    warmup_flag = (
+        f" --imbalance-warmup-days {imbalance_warmup_lookback_days}"
+        if imbalance_warmup_enabled else ""
+    )
     if uncovered:
         first_missing = uncovered[0]
         last_missing = uncovered[-1]
         cmd = (
             f"python scripts/build_cache_nautilus.py "
-            f"--from {first_missing} --to {last_missing}"
+            f"--from {first_missing} --to {last_missing}{warmup_flag}"
         )
     else:
-        cmd = f"python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}"
+        cmd = f"python scripts/build_cache_nautilus.py --from {date_from} --to {date_to}{warmup_flag}"
 
     return CacheCoverageReport(
         uncovered_dates=uncovered,

@@ -20,6 +20,7 @@ from backend_nautilus.backtest.cache import (
     RegistrySnapshot,
     actor_plan_hash,
     actor_plan_with_imbalance_warmup,
+    check_nautilus_cache_coverage,
     default_actor_plan_hash,
     default_actor_plan_metadata,
     imbalance_warmup_actor_plan_metadata,
@@ -32,10 +33,7 @@ from backend_nautilus.backtest.nautilus_cache_evaluator import (
 
 # Import the new coverage checker — it does NOT exist yet (RED phase).
 # pylint: disable=import-error,no-name-in-module
-from backend_nautilus.backtest.cache import (
-    CacheCoverageReport,
-    check_nautilus_cache_coverage,
-)
+from backend_nautilus.backtest.cache import CacheCoverageReport
 
 
 STRATEGIES_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
@@ -134,6 +132,20 @@ def test_imbalance_warmup_metadata_changes_cache_actor_plan_hash():
 def test_imbalance_warmup_cache_metadata_requires_positive_lookback_when_enabled():
     with pytest.raises(ValueError, match="lookback"):
         imbalance_warmup_actor_plan_metadata(enabled=True, lookback_days=0)
+
+
+def test_cache_coverage_uses_imbalance_warmup_identity_and_build_command(tmp_path):
+    report = check_nautilus_cache_coverage(
+        "2026-03-10",
+        "2026-03-10",
+        cache_dir=tmp_path,
+        imbalance_warmup_enabled=True,
+        imbalance_warmup_lookback_days=4,
+    )
+
+    assert report.uncovered_dates == ["2026-03-10"]
+    assert report.resolved_context.actor_plan["imbalance_warmup"]["lookback_days"] == 4
+    assert "--imbalance-warmup-days 4" in report.build_command
 
 
 def test_evaluator_can_load_imbalance_warmup_cache_identity(tmp_path):
