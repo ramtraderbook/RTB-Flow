@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 23 actors: 11 General + 10 OrderFlow + 1 Technical + Strategy.
+Currently wires 24 actors: 11 General + 11 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (
@@ -433,7 +433,7 @@ def build_registry_and_actors(
     imbalance_warmup_lookback_days: int = 0,
     symbol: str = "btcusdt",
 ) -> tuple:
-    """Instantiate, register, and seed all 23 Actors.
+    """Instantiate, register, and seed all 24 Actors.
 
     Returns:
         (registry, actors_with_bar, actors_tick)
@@ -473,6 +473,7 @@ def build_registry_and_actors(
     # OrderFlow Actors
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
     from backend_nautilus.indicators.orderflow.aggressive_actor import (
         AggressiveOrderTrackerActor, _make_bar_type_agg as _agg_bar,
     )
@@ -613,6 +614,16 @@ def build_registry_and_actors(
     delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False))
     delta_actor._setup_bar_types()
     delta_actor._seed_all(replay_start_ms)
+
+    # ── 10b. FlowEmaActor ─────────────────────────────────────────────────────
+    # Consumes DeltaSnapshot via subscribe_data/on_data (message bus, FR-CF-1) —
+    # not on_bar/on_trade_tick, so it is NOT added to actors_with_bar/actors_tick.
+    # Must go through the real Actor.start() lifecycle (not a bare on_start()
+    # call) so handle_data() forwards messages once the FSM is RUNNING.
+    if verbose:
+        print("[RUNNER] Starting FlowEmaActor...", flush=True)
+    flow_ema_actor = reg(FlowEmaActor(registry=registry))
+    flow_ema_actor.start()
 
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
@@ -903,10 +914,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 23 actors is used.
+    Otherwise, the full canonical set of 24 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    23-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    24-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -934,6 +945,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
     from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
     from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
     from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
@@ -991,6 +1003,7 @@ def build_raw_actors_and_strategy(
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("FlowEmaActor", FlowEmaActor(registry=registry)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
         ("ImbalanceActor", ImbalanceActor(

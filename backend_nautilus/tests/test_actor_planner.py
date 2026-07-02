@@ -418,9 +418,9 @@ def test_implicit_actors_subset_of_full_order():
 
 
 def test_full_actor_plan_has_twenty_three_actors():
-    """Sanity: FULL_ACTOR_ORDER has exactly 23 actors after AggTrade extras port."""
-    assert len(FULL_ACTOR_ORDER) == 23, (
-        f"Expected 23 actors after AggTradeOrderFlowExtrasActor port, got {len(FULL_ACTOR_ORDER)}"
+    """Sanity: FULL_ACTOR_ORDER has exactly 24 actors after FlowEmaActor port."""
+    assert len(FULL_ACTOR_ORDER) == 24, (
+        f"Expected 24 actors after FlowEmaActor port, got {len(FULL_ACTOR_ORDER)}"
     )
     assert "LiquidationActor" in FULL_ACTOR_ORDER, (
         "LiquidationActor must be in FULL_ACTOR_ORDER"
@@ -628,9 +628,11 @@ def test_compat_mode_uses_full_plan_but_flags_unsupported():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 23 canonical + StackingActor: absorption_fade_long references sat_on_bid
-    # (now supported by StackingActor). passive_absorption_active stays
-    # unsupported (Depth Módulo 3.2 not ported).
+    # 24 canonical (incl. FlowEmaActor) + StackingActor: absorption_fade_long
+    # references sat_on_bid (now supported by StackingActor), and no dom_*/
+    # wall keys, so only the one gated depth actor is appended. passive_
+    # absorption_active stays unsupported (Depth Módulo 3.2 not ported).
+    assert len(plan.actors) == 25
     assert "StackingActor" in plan.actors
     assert len(plan.unsupported) > 0  # still reports unsupported indicators (passive_absorption_active)
 
@@ -718,9 +720,11 @@ def test_compat_mode_uses_full_plan_with_liquidation_actor():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 23 canonical + gated DepthSnapshotActor (dom_imbalance_pct) + gated
-    # WallActor (nearest_bid_wall) + gated StackingActor (sat_on_bid).
-    assert len(plan.actors) == 26
+    # 24 canonical (incl. FlowEmaActor) + gated DepthSnapshotActor
+    # (dom_imbalance_pct) + gated WallActor (nearest_bid_wall) + gated
+    # StackingActor (sat_on_bid) — momentum_long references all three gated
+    # depth key families.
+    assert len(plan.actors) == 27
     assert "LiquidationActor" in plan.actors
     assert "DepthSnapshotActor" in plan.actors
     assert "WallActor" in plan.actors

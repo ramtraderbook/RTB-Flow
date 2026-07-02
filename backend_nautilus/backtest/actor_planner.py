@@ -48,6 +48,7 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "NetPositionsActor",
     "CVDActor",
     "DeltaActor",
+    "FlowEmaActor",
     "AggressiveOrderTrackerActor",
     "AbsorptionActor",
     "ImbalanceActor",
@@ -395,6 +396,8 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"CVDActor"}
     if _has_any_prefix(key, ("delta_",)):
         return {"DeltaActor"}
+    if _has_any_prefix(key, ("flow_ema_",)):
+        return {"FlowEmaActor"}
     if _has_any_prefix(key, ("aggressive_",)):
         return {"AggressiveOrderTrackerActor"}
     if _has_any_prefix(key, ("absorption_",)):
