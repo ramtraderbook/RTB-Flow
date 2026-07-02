@@ -84,11 +84,12 @@ def test_stacking_sequence_captures_a_row_per_processed_snapshot():
 
 @pytest.mark.skipif(not _DATA_AVAILABLE, reason="real depth_snapshots fixture data absent")
 def test_stacking_window_state_is_deterministic_across_full_5min_window():
-    """Runs a window long enough (>300s) to exercise the deque(maxlen=2000)
-    eviction boundary (StackingActor._events) and asserts the accumulated
-    tracker/window state is still bit-identical between two runs — the
-    stateful accumulation is exactly what makes this stronger than PR1's
-    stateless determinism test."""
+    """Runs a window long enough (>300s) to exercise the time-based eviction
+    boundary (StackingActor._events, `popleft()` while stale past
+    WINDOW_SECONDS) and asserts the accumulated tracker/window state is
+    still bit-identical between two runs — the stateful accumulation is
+    exactly what makes this stronger than PR1's stateless determinism
+    test."""
     df = _load_real_window(n_rows=400)
 
     run_1 = _run_pipeline_and_capture_sequence(df)

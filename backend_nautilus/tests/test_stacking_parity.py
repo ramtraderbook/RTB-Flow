@@ -100,11 +100,10 @@ class _RefStackingState:
 
     def __init__(self) -> None:
         self._tracker = BucketDeltaTracker()
-        # Same bound as StackingActor._events (design §4.2, T2.2) — the
-        # reference must mirror the maxlen cap, not treat history as
-        # unbounded, otherwise it silently diverges on busy real windows
-        # where >2000 deltas accumulate inside the 5-min sim-time window.
-        self._events: deque[dict] = deque(maxlen=2000)
+        # Unbounded, time-evicted — same as StackingActor._events (design
+        # §4.2, T2.2): eviction is purely a sim-time cutoff, never a count
+        # cap, so this must mirror popleft-while-stale, not maxlen.
+        self._events: deque[dict] = deque()
 
     def update(self, bid_pop: dict[float, float], ask_pop: dict[float, float], ts_event_ns: int, mark_price: float) -> dict:
         deltas = self._tracker.update(bid_pop, ask_pop)
@@ -119,7 +118,9 @@ class _RefStackingState:
             })
 
         cutoff_ns = ts_event_ns - int(WINDOW_SECONDS * 1e9)
-        view = [e for e in self._events if e["ts_event_ns"] >= cutoff_ns]
+        while self._events and self._events[0]["ts_event_ns"] < cutoff_ns:
+            self._events.popleft()
+        view = list(self._events)
         return self._compute(view, mark_price)
 
     @staticmethod
@@ -383,3 +384,43 @@ class TestStructuralStackingParityRealData:
 
         assert math.isclose(registry.get("stacking_bid_volume_5m"), direct_bid_volume, rel_tol=1e-9)
         assert math.isclose(registry.get("stacking_ask_volume_5m"), direct_ask_volume, rel_tol=1e-9)
+
+    def test_window_is_time_evicted_not_count_capped_on_busy_real_data(self):
+        """Regression for the count-cap bug: on the real busy fixture (300
+        rows -> thousands of deltas well inside the 5-min sim-time window),
+        the retained event window must be bounded by TIME (WINDOW_SECONDS),
+        never by a fixed event count. If `StackingActor._events` were still
+        `deque(maxlen=2000)`, the 2000-cap would bind before the 300s cutoff
+        on this fixture and the oldest retained event would be much younger
+        than the full window span -> this assertion would fail."""
+        df = _load_real_window()
+        instrument = make_instrument()
+        registry = RegistryAdapter()
+        actor = StackingActor(registry=registry)
+
+        last_ts_event_ns = None
+        for row in df.itertuples(index=False):
+            snapshot = bucketed_depth_from_df(row, instrument)
+            actor.on_data(snapshot)
+            last_ts_event_ns = snapshot.ts_event
+
+        events = actor._events
+        assert len(events) > 0, "no events accumulated from the real fixture window"
+
+        total_events = len(events)
+        oldest_ts_ns = events[0].ts_event_ns
+        span_s = (last_ts_event_ns - oldest_ts_ns) / 1e9
+
+        # Teeth: with the old `deque(maxlen=2000)` bug, the fixture's dense
+        # delta stream (>2000 deltas well inside 5 min) would cap `events` at
+        # 2000 and the retained span would collapse to well under ~150s. A
+        # genuine time-evicted window must be allowed to hold MORE than 2000
+        # events and span close to the full WINDOW_SECONDS (300s).
+        assert total_events > 2000, (
+            f"event count {total_events} did not exceed the old count-cap (2000) — "
+            "fixture may no longer be dense enough to exercise the regression"
+        )
+        assert span_s > 150.0, (
+            f"retained window span {span_s:.1f}s is truncated well below the "
+            f"{WINDOW_SECONDS:.0f}s sim-time window — looks count-capped, not time-evicted"
+        )
