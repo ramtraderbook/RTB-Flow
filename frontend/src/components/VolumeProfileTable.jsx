@@ -98,10 +98,9 @@ function TapAlertRow({ label, color, isActive }) {
   if (!isActive) return null
   return (
     <div
-      className="px-3 py-1.5 flex items-center gap-2"
+      className="px-3 py-1.5 flex items-center gap-2 border-t border-border"
       style={{
         backgroundColor: color === 'yellow' ? C.bgAlert : 'rgba(167, 139, 250, 0.15)',
-        borderTop: `1px solid ${C.border}`,
         animation: 'tapPulse 1.5s ease-in-out infinite',
       }}
     >
@@ -159,15 +158,15 @@ export default function VolumeProfileTable() {
   }
 
   return (
-    <div className="rounded" style={{ backgroundColor: C.bgPanel, border: `1px solid ${C.border}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflowX: 'auto', overflowY: 'hidden' }}>
+    <div className="rounded bg-panel border border-border" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflowX: 'auto', overflowY: 'hidden' }}>
       <div style={{ minWidth: PANEL_MIN_WIDTH, minHeight: '100%', display: 'flex', flexDirection: 'column' }}>
         <style>{tapStyle}</style>
 
         {/* Header */}
-        <div className="px-4 py-2 flex items-center gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
+        <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: C.yellow }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: C.label }}>Volume Profile</span>
-          <span className="text-[10px]" style={{ color: C.muted }}>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">Volume Profile</span>
+          <span className="text-[10px] text-fg-muted">
             <InfoTooltip label="?" content={TOOLTIP_VOLUME_PROFILE} align="left" />
           </span>
         </div>
@@ -176,11 +175,9 @@ export default function VolumeProfileTable() {
         <div className="font-mono text-xs" style={{ flex: 1 }}>
           {/* Columnas */}
           <div
-            className="grid px-3 py-1 tracking-widest"
+            className="grid px-3 py-1 tracking-widest border-b border-border text-fg-muted"
             style={{
               gridTemplateColumns: VP_GRID_COLUMNS,
-              borderBottom: `1px solid ${C.border}`,
-              color: C.muted,
               fontSize: '9px',
               fontWeight: 600,
             }}
@@ -199,12 +196,9 @@ export default function VolumeProfileTable() {
 
           {/* Separador */}
           <div
-            className="px-3 py-0.5 text-center tracking-widest"
+            className="px-3 py-0.5 text-center tracking-widest border-b border-border bg-panel-alt text-fg-muted"
             style={{
-              color: C.muted,
               fontSize: '8px',
-              borderBottom: `1px solid ${C.border}`,
-              backgroundColor: C.bgHeader,
               fontWeight: 600,
               letterSpacing: '2px',
             }}
@@ -226,11 +220,8 @@ export default function VolumeProfileTable() {
         )}
 
         {/* Section 3: Naked VPOCs Summary */}
-        <div
-          className="px-3 py-2"
-          style={{ borderTop: `1px solid ${C.border}` }}
-        >
-          <div className="text-[10px] font-semibold tracking-widest mb-1" style={{ color: C.muted }}>
+        <div className="px-3 py-2 border-t border-border">
+          <div className="text-[10px] font-semibold tracking-widest mb-1 text-fg-muted">
             NAKED VPOCs
           </div>
 
@@ -239,7 +230,7 @@ export default function VolumeProfileTable() {
             <div className="flex items-center gap-3 mb-1 text-[10px]">
               <span style={{ color: C.dimLabel }}>Más cercano:</span>
               <span className="font-mono" style={{ color: C.yellow }}>{fmtPrice(nearest.price)}</span>
-              <span style={{ color: C.label }}>({nearest.timeframe})</span>
+              <span className="text-fg-dim">({nearest.timeframe})</span>
               <span style={{ color: C.dimLabel }}>{nearest.distance_usd != null ? `$${nearest.distance_usd.toLocaleString('es-AR')}` : ''}</span>
               <span style={{ color: C.dimLabel }}>{fmtAge(nearest.age_days)}</span>
             </div>
@@ -247,9 +238,9 @@ export default function VolumeProfileTable() {
 
           {/* Counts */}
           <div className="flex gap-4 text-[10px]">
-            <span style={{ color: C.label }}>Daily: <span style={{ color: C.yellow }}>{dailyCount}</span></span>
-            <span style={{ color: C.label }}>Weekly: <span style={{ color: C.yellow }}>{weeklyCount}</span></span>
-            <span style={{ color: C.label }}>Monthly: <span style={{ color: C.yellow }}>{monthlyCount}</span></span>
+            <span className="text-fg-dim">Daily: <span style={{ color: C.yellow }}>{dailyCount}</span></span>
+            <span className="text-fg-dim">Weekly: <span style={{ color: C.yellow }}>{weeklyCount}</span></span>
+            <span className="text-fg-dim">Monthly: <span style={{ color: C.yellow }}>{monthlyCount}</span></span>
           </div>
         </div>
       </div>

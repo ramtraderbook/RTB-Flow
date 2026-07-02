@@ -2,9 +2,6 @@ import { useState } from 'react'
 import PassiveLevelsTable from './PassiveLevelsTable'
 import OrderBookChangesTable from './OrderBookChangesTable'
 
-const BG          = '#111827'
-const BG_HEADER   = '#0d1117'
-const BORDER      = '#1e293b'
 const TEXT_DIM    = '#94a3b8'
 const ACTIVE_BG   = '#1e3a5f'
 const ACTIVE_FG   = '#60a5fa'
@@ -30,9 +27,7 @@ export default function DomPanel() {
   }
 
   return (
-    <div style={{
-      background: BG,
-      border: `1px solid ${BORDER}`,
+    <div className="bg-panel border border-border" style={{
       borderRadius: '6px',
       height: '100%',
       display: 'flex',
@@ -40,11 +35,9 @@ export default function DomPanel() {
       overflow: 'hidden',
     }}>
       {/* Tab switcher arriba */}
-      <div style={{
+      <div className="bg-panel-alt border-b border-border" style={{
         display: 'flex',
         gap: '0',
-        background: BG_HEADER,
-        borderBottom: `1px solid ${BORDER}`,
         flexShrink: 0,
       }}>
         {TABS.map((t) => {

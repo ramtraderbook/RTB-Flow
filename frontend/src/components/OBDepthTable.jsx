@@ -67,15 +67,12 @@ export default function OBDepthTable() {
   const globalPressure = fmtGlobalPressure(depth['ob_depth_pressure'])
 
   return (
-    <div className="rounded" style={{ backgroundColor: '#0d1117', border: '1px solid #1e293b' }}>
+    <div className="rounded bg-panel-alt border border-border">
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2 flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#38bdf8' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">OB DEPTH — LIQUIDEZ</span>
-        <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">OB DEPTH — LIQUIDEZ</span>
+        <span className="text-[10px] text-fg-dim">
           <InfoTooltip label="?" content={TOOLTIP_OB_DEPTH} align="left" />
         </span>
         {globalPressure && (
@@ -97,11 +94,9 @@ export default function OBDepthTable() {
       <div className="font-mono text-xs">
         {/* Column headers */}
         <div
-          className="grid px-3 py-1 font-semibold"
+          className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted"
           style={{
             gridTemplateColumns: '50px 1fr 1fr 60px 80px',
-            borderBottom: '1px solid #1e293b',
-            color: '#475569',
           }}
         >
           <span>Prof.</span>
@@ -152,10 +147,7 @@ export default function OBDepthTable() {
       </div>
 
       {/* Footer — spread / mid */}
-      <div
-        className="px-3 py-1 text-xs flex gap-4"
-        style={{ borderTop: '1px solid #1e293b', color: '#475569' }}
-      >
+      <div className="px-3 py-1 text-xs flex gap-4 border-t border-border text-fg-muted">
         <span>
           Spread:{' '}
           <span style={{ color: '#94a3b8' }}>

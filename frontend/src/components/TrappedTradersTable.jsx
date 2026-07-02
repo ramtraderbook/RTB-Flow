@@ -176,32 +176,26 @@ export default function TrappedTradersTable() {
   const borderSeverity = severity === 'EXTREME' || severity === 'STRONG'
   const borderColor = borderSeverity
     ? (severity === 'EXTREME' ? '#ef4444' : '#f59e0b')
-    : '#1e293b'
+    : 'var(--color-border)'
 
   return (
     <div
-      className="rounded"
-      style={{ backgroundColor: '#0d1117', border: `1px solid ${borderColor}` }}
+      className="rounded bg-panel-alt"
+      style={{ border: `1px solid ${borderColor}` }}
     >
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2 flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#8b5cf6' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">
           TRADERS ATRAPADOS
         </span>
-        <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+        <span className="text-[10px] text-fg-dim">
           <InfoTooltip label="?" content={TOOLTIP_TRAPPED} align="left" />
         </span>
       </div>
 
       {/* TF Selector */}
-      <div
-        className="flex items-center gap-1 px-3 py-1.5"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="flex items-center gap-1 px-3 py-1.5 border-b border-border">
         {TIMEFRAMES.map((tf) => (
           <button
             key={tf}
@@ -224,16 +218,13 @@ export default function TrappedTradersTable() {
       </div>
 
       {!hasData ? (
-        <div className="px-4 py-3 text-xs text-center" style={{ color: '#475569' }}>
+        <div className="px-4 py-3 text-xs text-center text-fg-muted">
           Sin traders atrapados detectados
         </div>
       ) : (
         <>
           {/* Summary Section */}
-          <div
-            className="grid grid-cols-2 gap-x-4 gap-y-1 px-3 py-2"
-            style={{ borderBottom: '1px solid #1e293b' }}
-          >
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1 px-3 py-2 border-b border-border">
             {/* Longs summary */}
             <div className="flex items-center gap-2">
               <span className="text-[10px] uppercase tracking-wider" style={{ color: '#22c55e' }}>
@@ -273,8 +264,8 @@ export default function TrappedTradersTable() {
           <div className="font-mono text-xs">
             {/* Column headers */}
             <div
-              className="grid px-3 py-1"
-              style={{ gridTemplateColumns: '90px 65px 55px 55px', borderBottom: '1px solid #1e293b', color: '#475569', fontSize: '10px' }}
+              className="grid px-3 py-1 border-b border-border text-fg-muted"
+              style={{ gridTemplateColumns: '90px 65px 55px 55px', fontSize: '10px' }}
             >
               <span>Nivel ($)</span>
               <span className="text-right pr-2">Vol (BTC)</span>
@@ -284,8 +275,8 @@ export default function TrappedTradersTable() {
 
             {/* Longs Atrapados */}
             <div
-              className="px-3 py-1 text-xs font-semibold"
-              style={{ color: '#22c55e', backgroundColor: '#0a1a10', borderBottom: '1px solid #1e293b' }}
+              className="px-3 py-1 text-xs font-semibold border-b border-border"
+              style={{ color: '#22c55e', backgroundColor: '#0a1a10' }}
             >
               Longs Atrapados
             </div>
@@ -293,8 +284,8 @@ export default function TrappedTradersTable() {
 
             {/* Shorts Atrapados */}
             <div
-              className="px-3 py-1 text-xs font-semibold"
-              style={{ color: '#ef4444', backgroundColor: '#1a0a0a', borderBottom: '1px solid #1e293b' }}
+              className="px-3 py-1 text-xs font-semibold border-b border-border"
+              style={{ color: '#ef4444', backgroundColor: '#1a0a0a' }}
             >
               Shorts Atrapados
             </div>
@@ -303,10 +294,7 @@ export default function TrappedTradersTable() {
 
           {/* Max loss footer */}
           {maxLossPct > 0 && (
-            <div
-              className="px-3 py-1.5 flex items-center justify-between"
-              style={{ borderTop: '1px solid #1e293b' }}
-            >
+            <div className="px-3 py-1.5 flex items-center justify-between border-t border-border">
               <span className="text-[10px]" style={{ color: '#64748b' }}>Pérdida máx.</span>
               <span className="font-mono text-xs font-bold" style={{ color: '#ef4444' }}>
                 {fmtPct(maxLossPct)}

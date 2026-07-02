@@ -102,19 +102,15 @@ export default function DepthAlertsPanel() {
 
   return (
     <div
-      className="rounded"
+      className="rounded bg-panel-alt"
       style={{
-        backgroundColor: '#0d1117',
-        border: hasAlerts ? '1px solid #9333ea' : '1px solid #1e293b',
+        border: hasAlerts ? '1px solid #9333ea' : '1px solid var(--color-border)',
       }}
     >
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2 flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 flex-shrink-0 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: '#c084fc' }} />
-        <span className="text-sm font-semibold tracking-widest text-[#94a3b8]">DEPTH ALERTS — BOOK MANIPULATION</span>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">DEPTH ALERTS — BOOK MANIPULATION</span>
         {hasAlerts && (
           <span
             className="ml-auto text-xs font-bold"
@@ -131,7 +127,7 @@ export default function DepthAlertsPanel() {
       </div>
 
       {!hasAlerts ? (
-        <div className="px-4 py-3 text-xs text-center font-mono" style={{ color: '#475569' }}>
+        <div className="px-4 py-3 text-xs text-center font-mono text-fg-muted">
           Sin alertas de profundidad
         </div>
       ) : (

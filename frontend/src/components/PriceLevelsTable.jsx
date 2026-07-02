@@ -12,7 +12,6 @@ const PURPLE = '#a78bfa'
 const GRAY = '#94a3b8'
 const GRAY_DIM = '#475569'
 const BORDER = '#1e293b'
-const BG = '#0d1117'
 const BG_ROW = '#0d1520'
 
 const PERIODS = [
@@ -150,24 +149,21 @@ export default function PriceLevelsTable() {
   }
 
   return (
-    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}`, height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+    <div className="rounded bg-panel-alt border border-border" style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* ── Header ───────────────────────────────────────────── */}
-      <div
-        className="px-4 py-2 flex items-center gap-2 justify-between"
-        style={{ borderBottom: `1px solid ${BORDER}` }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 justify-between border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: ORANGE }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: GRAY }}>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             PRICE LEVELS
           </span>
-          <span className="text-[10px]" style={{ color: GRAY_DIM }}>
+          <span className="text-[10px] text-fg-muted">
             <InfoTooltip label="?" content={TOOLTIP_PRICE_LEVELS} align="left" />
           </span>
         </div>
         <div className="flex items-center gap-3">
           {dailyPct != null && (
-            <span className="text-xs" style={{ color: GRAY_DIM }}>
+            <span className="text-xs text-fg-muted">
               Pos: <span style={{ color: YELLOW }}>{formatNumber(dailyPct, 1)}%</span>
             </span>
           )}
@@ -186,11 +182,9 @@ export default function PriceLevelsTable() {
       <div className="font-mono text-xs" style={{ flex: 1 }}>
         {/* Column headers */}
         <div
-          className="grid px-3 py-1 font-semibold"
+          className="grid px-3 py-1 font-semibold border-b border-border text-fg-muted"
           style={{
             gridTemplateColumns: '3fr 3.5fr 1.5fr 3.5fr 1.5fr 2.5fr',
-            borderBottom: `1px solid ${BORDER}`,
-            color: GRAY_DIM,
           }}
         >
           <span>Periodo</span>
@@ -310,9 +304,9 @@ export default function PriceLevelsTable() {
 
       {/* ── Panel de Señales Activas ────────────────────────── */}
       {activeSignals.length > 0 && (
-        <div style={{ borderTop: `1px solid ${BORDER}` }}>
+        <div className="border-t border-border">
           <div className="px-3 py-1.5">
-            <div className="text-[10px] font-semibold tracking-wider mb-1.5" style={{ color: GRAY_DIM }}>
+            <div className="text-[10px] font-semibold tracking-wider mb-1.5 text-fg-muted">
               BREAKOUT SIGNALS
             </div>
             <div className="flex flex-wrap gap-1.5">
