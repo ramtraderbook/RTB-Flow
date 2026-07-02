@@ -519,7 +519,7 @@ function detectAutoPhase(status, currentStrategy) {
   return 'generating'
 }
 
-function AutoPanel({ status, progress, elapsed, runType }) {
+function AutoPanel({ status, progress, elapsed, runType }: { status?: any; progress?: any; elapsed?: any; runType?: any }) {
   const isActive = ACTIVE_STATES.has(status)
   const p = progress || {}
   const phase = detectAutoPhase(status, p.current_strategy)

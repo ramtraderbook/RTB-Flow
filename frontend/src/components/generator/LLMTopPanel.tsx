@@ -2,7 +2,7 @@ import { formatNumber } from '../../utils/format'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -76,7 +76,7 @@ const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function LLMTopPanel({ topResults, onSelectIteration }) {
+export default function LLMTopPanel({ topResults, onSelectIteration }: { topResults?: any[]; onSelectIteration?: any }) {
   if (!topResults || topResults.length === 0) {
     return (
       <div style={S.wrap}>

@@ -6,7 +6,7 @@ import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -70,13 +70,13 @@ const S = {
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
-const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
-const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
-const fmtUSD = (v) => (v == null ? '—' : `$${formatNumber(v, 3)}`)
-const fmtMs = (v) => (v == null ? '—' : `${formatNumber(v / 1000, 1)}s`)
-const fmtTokens = (v) => (v == null ? '—' : formatNumber(v, 0))
+const fmt = (v: any, d = 2) => (v == null ? '—' : formatNumber(v, d))
+const fmtPct = (v: any) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
+const fmtUSD = (v: any) => (v == null ? '—' : `$${formatNumber(v, 3)}`)
+const fmtMs = (v: any) => (v == null ? '—' : `${formatNumber(v / 1000, 1)}s`)
+const fmtTokens = (v: any) => (v == null ? '—' : formatNumber(v, 0))
 
-function parseFitnessBreakdown(iter) {
+function parseFitnessBreakdown(iter: any): Record<string, any> {
   if (!iter?.fitness_breakdown_json) return {}
   const raw = iter.fitness_breakdown_json
   // El backend puede deserializar el JSON antes de enviarlo (objeto) o dejarlo como string
@@ -88,10 +88,10 @@ function parseFitnessBreakdown(iter) {
   }
 }
 
-const pnlColor = (v) => (v == null ? '#6b7280' : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : '#6b7280')
-const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
-const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
-const ddColor = (v) => {
+const pnlColor = (v: any) => (v == null ? '#6b7280' : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : '#6b7280')
+const pfColor = (v: any) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+const fitnessColor = (v: any) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const ddColor = (v: any) => {
   if (v == null) return '#6b7280'
   const abs = Math.abs(v)
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
@@ -99,7 +99,7 @@ const ddColor = (v) => {
 
 // ── Download YAML helper ────────────────────────────────────────────────────────
 
-function downloadYaml(iteration) {
+function downloadYaml(iteration: any) {
   if (!iteration.yaml_content) return
   const blob = new Blob([iteration.yaml_content], { type: 'text/yaml' })
   const url = URL.createObjectURL(blob)
@@ -133,9 +133,9 @@ const COLUMNS = [
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function LLMIterationsTable({ iterations }) {
-  const [expandedId, setExpandedId] = useState(null)
-  const [tradesPanel, setTradesPanel] = useState(null) // { id, name }
+export default function LLMIterationsTable({ iterations }: { iterations?: any[] }) {
+  const [expandedId, setExpandedId] = useState<any>(null)
+  const [tradesPanel, setTradesPanel] = useState<any>(null) // { id, name }
 
   if (!iterations || iterations.length === 0) {
     return (

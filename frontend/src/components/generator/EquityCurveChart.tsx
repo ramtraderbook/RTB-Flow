@@ -10,7 +10,7 @@ import {
 } from 'recharts'
 import { formatNumber, formatPrice } from '../../utils/formatNumber'
 
-function shortTime(ms) {
+function shortTime(ms: any) {
   if (!ms) return '—'
   const d = new Date(ms)
   if (isNaN(d.getTime())) return '—'
@@ -23,7 +23,7 @@ function shortTime(ms) {
   }).format(d)
 }
 
-function CustomTooltip({ active, payload, label }) {
+function CustomTooltip({ active, payload, label }: { active?: any; payload?: any; label?: any }) {
   if (!active || !payload?.length) return null
   return (
     <div className="bg-panel-alt border border-border" style={{
@@ -39,7 +39,14 @@ function CustomTooltip({ active, payload, label }) {
   )
 }
 
-export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor = '#22c55e' }) {
+interface EquityCurveChartProps {
+  curve?: any
+  entryTime?: any
+  exitTime?: any
+  exitColor?: string
+}
+
+export default function EquityCurveChart({ curve, entryTime, exitTime, exitColor = '#22c55e' }: EquityCurveChartProps) {
   if (!curve || curve.length === 0) {
     return (
       <div className="bg-panel-alt border border-border text-fg-muted" style={{
