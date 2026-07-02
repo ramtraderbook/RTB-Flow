@@ -495,8 +495,8 @@ export default function PassiveLevelsTable() {
   // ── Ordenamiento ───────────────────────────────────────────────────
   // ASKs: descendente por precio (más alto arriba)
   // BIDs: descendente por precio (más alto arriba, más cercano al precio actual)
-  const sortedAsks = [...(asks ?? [])].sort((a, b) => b.price - a.price)
-  const sortedBids = [...(bids ?? [])].sort((a, b) => b.price - a.price)
+  const sortedAsks = [...((asks ?? []) as any[])].sort((a, b) => b.price - a.price)
+  const sortedBids = [...((bids ?? []) as any[])].sort((a, b) => b.price - a.price)
 
   return (
     <div

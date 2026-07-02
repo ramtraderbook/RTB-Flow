@@ -51,7 +51,7 @@ function formatQty(qty) {
 
 // ── Fila ───────────────────────────────────────────────────────────────────
 
-function ChangeRow({ row, maxActivity }) {
+function ChangeRow({ row, maxActivity }: { row: any; side?: string; maxActivity: number }) {
   const { price, added, subtracted } = row
   const addedPct = maxActivity > 0 ? Math.min(100, (added / maxActivity) * 100) : 0
   const subPct   = maxActivity > 0 ? Math.min(100, (subtracted / maxActivity) * 100) : 0
