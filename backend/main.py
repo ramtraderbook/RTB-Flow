@@ -31,6 +31,7 @@ from backend.indicators.orderflow import OrderFlowModule
 from backend.indicators.depth import DepthModule
 from backend.recorder.depth_recorder import DepthRecorder
 from backend.recorder.depth_hf_recorder import DepthHFRecorder
+from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
 from backend.recorder.liquidation_recorder import LiquidationRecorder
 from backend.indicators.depth.wall_persistence import WallPersistenceAnalyzer
 from backend.ai_analysis.module import AIAnalysisModule
@@ -118,6 +119,9 @@ class AppState:
         self.depth_recorder: DepthRecorder | None = None
         # DepthHFRecorder 1s/Parquet (acumulación para backtest modo full)
         self.depth_hf_recorder: DepthHFRecorder | None = None
+        # DepthL2RawRecorder — diffs L2 crudos (U/u/pu reales) + checkpoints.
+        # Manual-start only (no auto-start en app startup ni en el supervisor).
+        self.depth_l2_raw_recorder: DepthL2RawRecorder | None = None
         # LiquidationRecorder — graba forceOrder a Parquet diario (para backtest liq_*)
         self.liquidation_recorder: LiquidationRecorder | None = None
 
@@ -423,6 +427,12 @@ class AppState:
                 if self.depth_hf_recorder:
                     with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
                         self.depth_hf_recorder.on_depth()
+
+                if self.depth_l2_raw_recorder:
+                    checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
+                    snapshot = self.dom_processor.get_book_snapshot() if checkpoint_due else None
+                    with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
+                        self.depth_l2_raw_recorder.on_depth(depth, snapshot)
 
                 now = time.monotonic()
                 dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
@@ -1391,6 +1401,10 @@ async def lifespan(app: FastAPI):
     # Flush DepthHFRecorder 1s/Parquet (si estaba grabando o hay datos en buffer)
     if state.depth_hf_recorder:
         await state.depth_hf_recorder.shutdown()
+
+    # Flush DepthL2RawRecorder (manual-start; solo si fue iniciado via API/CLI)
+    if state.depth_l2_raw_recorder:
+        await state.depth_l2_raw_recorder.shutdown()
 
     # Flush LiquidationRecorder (siempre activo — persistir buffer pendiente)
     if state.liquidation_recorder:
