@@ -10,7 +10,15 @@ const UP = '#22c55e'
 const DOWN = '#ef4444'
 const FLAT = '#475569'
 
-export default function Sparkline({ data, width = 56, height = 16, color, strokeWidth = 1.25 }) {
+interface SparklineProps {
+  data?: number[]
+  width?: number
+  height?: number
+  color?: string
+  strokeWidth?: number
+}
+
+export default function Sparkline({ data, width = 56, height = 16, color, strokeWidth = 1.25 }: SparklineProps) {
   const n = data?.length ?? 0
 
   if (n < 2) {
@@ -23,7 +31,7 @@ export default function Sparkline({ data, width = 56, height = 16, color, stroke
 
   let min = Infinity
   let max = -Infinity
-  for (const v of data) {
+  for (const v of data as number[]) {
     if (v < min) min = v
     if (v > max) max = v
   }

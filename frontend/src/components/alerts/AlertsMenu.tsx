@@ -9,7 +9,7 @@ import { ALERT_DEFS, ALERT_ORDER } from './alertDefs'
  */
 export default function AlertsMenu() {
   const [open, setOpen] = useState(false)
-  const wrapRef = useRef(null)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
 
   const masterMuted = useAlertsStore((s) => s.masterMuted)
   const detectors = useAlertsStore((s) => s.detectors)
@@ -18,8 +18,8 @@ export default function AlertsMenu() {
 
   useEffect(() => {
     if (!open) return
-    const onDoc = (e) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
+    const onDoc = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
@@ -85,7 +85,7 @@ export default function AlertsMenu() {
 
           {ALERT_ORDER.map((id) => {
             const def = ALERT_DEFS[id]
-            const cfg = detectors[id] || { toast: true, sound: true }
+            const cfg = (detectors as any)[id] || { toast: true, sound: true }
             return (
               <div
                 key={id}
@@ -96,14 +96,14 @@ export default function AlertsMenu() {
                   {def.icon} {def.label}
                 </span>
                 <span className="flex justify-center">
-                  <input type="checkbox" checked={!!cfg.toast} onChange={() => toggleChannel(id, 'toast')} />
+                  <input type="checkbox" checked={!!cfg.toast} onChange={() => toggleChannel(id, 'toast' as any)} />
                 </span>
                 <span className="flex justify-center">
                   <input
                     type="checkbox"
                     checked={!!cfg.sound}
                     disabled={masterMuted}
-                    onChange={() => toggleChannel(id, 'sound')}
+                    onChange={() => toggleChannel(id, 'sound' as any)}
                   />
                 </span>
               </div>

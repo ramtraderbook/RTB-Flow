@@ -42,27 +42,27 @@ const ACCUM_WINDOW = {
 
 const CVD_GRID_COLUMNS = 'minmax(52px, 0.9fr) minmax(72px, 1fr) 60px minmax(68px, 0.95fr) minmax(68px, 0.95fr) minmax(92px, 1.05fr) minmax(104px, 1.1fr)'
 
-function fmtBTC(val) {
+function fmtBTC(val: number | null | undefined): string {
   if (!val && val !== 0) return '—'
   const abs = Math.abs(val)
   if (abs >= 1000) return `${formatNumber(val / 1000, 1)}K`
   return formatNumber(val, 2)
 }
 
-function fmtCVD(val) {
+function fmtCVD(val: number | null | undefined): string {
   if (val === null || val === undefined) return '—'
   const sign = val > 0 ? '+' : ''
   return `${sign}${fmtBTC(val)}`
 }
 
-function directionBadge(dir) {
+function directionBadge(dir: string | null | undefined) {
   if (!dir) return { text: '—', color: '#64748b', bg: 'transparent', icon: '→' }
   if (dir === 'RISING') return { text: 'RISING', color: '#22c55e', bg: 'rgba(34,197,94,0.1)', icon: '↑' }
   if (dir === 'FALLING') return { text: 'FALLING', color: '#ef4444', bg: 'rgba(239,68,68,0.1)', icon: '↓' }
   return { text: 'FLAT', color: '#94a3b8', bg: 'rgba(148,163,184,0.08)', icon: '→' }
 }
 
-function divergenceBadge(div, strength) {
+function divergenceBadge(div: string | null | undefined, strength: string | null | undefined) {
   if (!div) return { text: '—', color: '#475569', bg: 'transparent' }
   const isStrong = strength === 'STRONG'
   if (div === 'BULLISH') {
@@ -83,7 +83,7 @@ function divergenceBadge(div, strength) {
 }
 
 export default function CVDTable() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of: Record<string, any> = useStore(useShallow((s: any) => s.indicators?.orderflow || {}))
   const { hoveredTf, rowProps } = useTfLink()
   const buffers = useSparklineStore((s) => s.buffers)
   const PANEL_MIN_WIDTH = '580px'

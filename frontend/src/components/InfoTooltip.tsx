@@ -1,10 +1,17 @@
 import { useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
-export default function InfoTooltip({ label = '?', content, align = 'right' }) {
+interface InfoTooltipProps {
+  label?: string
+  content?: ReactNode
+  align?: 'right' | 'left'
+}
+
+export default function InfoTooltip({ label = '?', content, align = 'right' }: InfoTooltipProps) {
   const [visible, setVisible] = useState(false)
   const [coords, setCoords] = useState({ top: 0, left: 0 })
-  const ref = useRef(null)
+  const ref = useRef<HTMLSpanElement | null>(null)
 
   const show = () => {
     if (ref.current) {

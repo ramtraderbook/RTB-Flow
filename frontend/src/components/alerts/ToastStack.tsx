@@ -26,7 +26,7 @@ export default function ToastStack() {
         pointerEvents: 'none',
       }}
     >
-      {toasts.map((toast) => (
+      {toasts.map((toast: any) => (
         <AlertToast key={toast.id} toast={toast} onDismiss={dismissToast} />
       ))}
     </div>,

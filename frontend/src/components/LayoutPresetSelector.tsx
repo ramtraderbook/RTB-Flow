@@ -3,7 +3,7 @@ import useUiStore from '../stores/uiStore'
 import { LAYOUT_PRESETS, PRESET_ORDER, matchPreset } from '../config/layoutPresets'
 
 // Etiquetas cortas de cada columna del dashboard para los toggles individuales.
-const COLUMN_LABELS = {
+const COLUMN_LABELS: Record<number, string> = {
   1: 'Tape · Órdenes agresivas',
   2: 'DOM · Profundidad',
   3: 'Footprint · Passive',
@@ -17,7 +17,7 @@ const COLUMN_LABELS = {
  */
 export default function LayoutPresetSelector() {
   const [open, setOpen] = useState(false)
-  const wrapRef = useRef(null)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
 
   const colVisible = useUiStore((s) => s.colVisible)
   const applyPreset = useUiStore((s) => s.applyPreset)
@@ -25,15 +25,15 @@ export default function LayoutPresetSelector() {
 
   useEffect(() => {
     if (!open) return
-    const onDoc = (e) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
+    const onDoc = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
     }
     document.addEventListener('mousedown', onDoc)
     return () => document.removeEventListener('mousedown', onDoc)
   }, [open])
 
   const active = matchPreset(colVisible)
-  const visibleCount = [1, 2, 3, 4, 5].filter((n) => colVisible[n]).length
+  const visibleCount = [1, 2, 3, 4, 5].filter((n) => (colVisible as any)[n]).length
 
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
@@ -53,7 +53,7 @@ export default function LayoutPresetSelector() {
           cursor: 'pointer',
         }}
       >
-        ⧉ {active ? LAYOUT_PRESETS[active].label : `Custom (${visibleCount})`}
+        ⧉ {active ? (LAYOUT_PRESETS as any)[active].label : `Custom (${visibleCount})`}
       </button>
 
       {open && (
@@ -78,7 +78,7 @@ export default function LayoutPresetSelector() {
             Presets por rol
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, paddingBottom: 10, borderBottom: '1px solid var(--color-border)' }}>
-            {PRESET_ORDER.map((name) => {
+            {PRESET_ORDER.map((name: string) => {
               const isActive = active === name
               return (
                 <button
@@ -96,7 +96,7 @@ export default function LayoutPresetSelector() {
                     cursor: 'pointer',
                   }}
                 >
-                  {LAYOUT_PRESETS[name].label}
+                  {(LAYOUT_PRESETS as any)[name].label}
                 </button>
               )
             })}
@@ -107,7 +107,7 @@ export default function LayoutPresetSelector() {
           </div>
           {[1, 2, 3, 4, 5].map((n) => (
             <label key={n} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 2px', cursor: 'pointer' }}>
-              <input type="checkbox" checked={!!colVisible[n]} onChange={() => toggleColumn(n)} />
+              <input type="checkbox" checked={!!(colVisible as any)[n]} onChange={() => toggleColumn(n as any)} />
               <span style={{ color: 'var(--color-text-muted)', width: 12 }}>{n}</span>
               <span>{COLUMN_LABELS[n]}</span>
             </label>
