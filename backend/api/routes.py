@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 
 from backend.config import TIMEFRAMES
+from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
 from backend.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -1432,6 +1433,74 @@ async def clean_depth_hf_recorder(
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", before):
         raise HTTPException(status_code=400, detail="Formato de fecha inválido. Use YYYY-MM-DD")
     return await _app_state.depth_hf_recorder.delete_before(before)
+
+
+# ── DepthL2RawRecorder — diffs L2 crudos + checkpoints — Control ──────
+#
+# Manual-start only: NO se instancia en app startup ni en el supervisor.
+# `start()` crea la instancia bajo demanda (si no existe) y la deja viva en
+# `_app_state.depth_l2_raw_recorder`. `stop()` hace flush final y la libera.
+
+@router.post("/recorder/depth-l2-raw/start")
+async def start_depth_l2_raw_recorder() -> dict:
+    """Inicia el DepthL2RawRecorder (diffs L2 crudos + checkpoints → Parquet).
+
+    Instancia el recorder bajo demanda si todavía no existe. Retorna 409 si
+    ya está grabando.
+    """
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="Backend no inicializado")
+    if _app_state.depth_l2_raw_recorder is None:
+        _app_state.depth_l2_raw_recorder = DepthL2RawRecorder(
+            data_dir="data", symbol=getattr(_app_state, "symbol", "btcusdt"),
+        )
+    l2 = _app_state.depth_l2_raw_recorder
+    if l2._running:
+        since = l2._recording_since.strftime("%H:%M:%S UTC") if l2._recording_since else "—"
+        raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
+    started = await l2.start()
+    if not started:
+        raise HTTPException(status_code=409, detail="No se pudo iniciar el recorder (writer_lock ocupado)")
+    from datetime import datetime, timezone
+    return {
+        "status": "started",
+        "recording_since": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.post("/recorder/depth-l2-raw/stop")
+async def stop_depth_l2_raw_recorder() -> dict:
+    """Detiene el DepthL2RawRecorder y hace flush final de ambos buffers."""
+    if not _app_state or not _app_state.depth_l2_raw_recorder:
+        raise HTTPException(status_code=503, detail="DepthL2RawRecorder no inicializado")
+    l2 = _app_state.depth_l2_raw_recorder
+    if not l2._running:
+        raise HTTPException(status_code=409, detail="El recorder no está activo")
+    result = await l2.stop()
+    if result.get("status") != "stopped":
+        raise HTTPException(status_code=500, detail=result)
+    return result
+
+
+@router.get("/recorder/depth-l2-raw/status")
+async def get_depth_l2_raw_recorder_status() -> dict:
+    """Estado del DepthL2RawRecorder: sesión actual, buffers, writer_lock, config."""
+    if not _app_state or not _app_state.depth_l2_raw_recorder:
+        return {"status": "not_initialized", "running": False}
+    return _app_state.depth_l2_raw_recorder.get_status()
+
+
+@router.delete("/recorder/depth-l2-raw/clean")
+async def clean_depth_l2_raw_recorder(
+    before: str = Query(..., description="Eliminar archivos anteriores a esta fecha (YYYY-MM-DD)"),
+) -> dict:
+    """Elimina archivos Parquet (diff/ + checkpoint/) anteriores a la fecha indicada."""
+    if not _app_state or not _app_state.depth_l2_raw_recorder:
+        raise HTTPException(status_code=503, detail="DepthL2RawRecorder no inicializado")
+    import re
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", before):
+        raise HTTPException(status_code=400, detail="Formato de fecha inválido. Use YYYY-MM-DD")
+    return await _app_state.depth_l2_raw_recorder.delete_before(before)
 
 
 # ── Freshness endpoints ──────────────────────────────────────────────────
