@@ -428,7 +428,7 @@ class AppState:
                     with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
                         self.depth_hf_recorder.on_depth()
 
-                if self.depth_l2_raw_recorder:
+                if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
                     checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
                     snapshot = self.dom_processor.get_book_snapshot() if checkpoint_due else None
                     with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
