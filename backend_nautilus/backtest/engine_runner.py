@@ -1028,7 +1028,7 @@ def build_raw_actors_and_strategy(
     # via the "actor_plan is None → use all actors" fallback: it must be
     # explicitly present in actor_plan.actors (a dom_*-referencing strategy
     # pulled it in via actor_planner.py's dependency-aware plan). This keeps
-    # the canonical 22-actor plan intact for every non-depth build, including
+    # the canonical 24-actor plan intact for every non-depth build, including
     # callers that pass actor_plan=None.
     if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor

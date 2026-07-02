@@ -277,7 +277,7 @@ def plan_for_strategies(
     planner_mode controls the gate:
       - strict: dependency plan, unsupported indicators BLOCK the backtest.
       - warn:    dependency plan, unsupported indicators allow but mark WARNING.
-      - compat:  full canonical plan (all 19 actors), warns if unsupported exist.
+      - compat:  full canonical plan (all 24 actors), warns if unsupported exist.
     """
     refs = collect_indicator_refs(strategies)
     unsupported: list[IndicatorRef] = []
@@ -327,9 +327,9 @@ def plan_for_strategies(
         actor_set.update(actors)
 
     # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
-    # (canonical 22-actor plan stays intact for non-depth builds). Append it
-    # after the 22 canonical actors when a dom_*-referencing strategy pulled
-    # it in (design "Append the depth actor after the 22 canonical actors").
+    # (canonical 24-actor plan stays intact for non-depth builds). Append it
+    # after the 24 canonical actors when a dom_*-referencing strategy pulled
+    # it in (design "Append the depth actor after the 24 canonical actors").
     ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
     if "DepthSnapshotActor" in actor_set:
         ordered_actors.append("DepthSnapshotActor")
@@ -397,7 +397,7 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
     if _has_any_prefix(key, ("delta_",)):
         return {"DeltaActor"}
     if _has_any_prefix(key, ("flow_ema_",)):
-        return {"FlowEmaActor"}
+        return {"FlowEmaActor", "DeltaActor"}
     if _has_any_prefix(key, ("aggressive_",)):
         return {"AggressiveOrderTrackerActor"}
     if _has_any_prefix(key, ("absorption_",)):
