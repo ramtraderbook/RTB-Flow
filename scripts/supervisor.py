@@ -73,6 +73,11 @@ PORT_KILL_WAIT_S = 3         # espera tras matar proceso en puerto 8000
 # backtest pesado, lag del event loop) y el endpoint /recorder/depth-hf/status no
 # responde a tiempo. Valor 2 = 2 ciclos × 30s = 60s de tolerancia mínima.
 RECORDER_RESTART_CONSECUTIVE_FAILS = 2
+# Debounce del L2RawRecorder — mismo umbral y misma razón que el del
+# HFRecorder (ver arriba), aplicado con contadores de estado independientes
+# (l2_recorder_status_timeout_count / l2_recorder_not_running_count) para
+# no mezclar la salud de ambos recorders.
+L2_RECORDER_RESTART_CONSECUTIVE_FAILS = RECORDER_RESTART_CONSECUTIVE_FAILS
 
 # ── No-response backoff ──────────────────────────────────────────────────────
 # When the backend stops responding entirely (health check returns None), the
@@ -150,6 +155,8 @@ def _load_state() -> dict:
             state.setdefault("backend_no_response_count", 0)
             state.setdefault("recorder_status_timeout_count", 0)
             state.setdefault("recorder_not_running_count", 0)
+            state.setdefault("l2_recorder_status_timeout_count", 0)
+            state.setdefault("l2_recorder_not_running_count", 0)
             state.setdefault("last_restart_reason", None)
             return state
         except Exception:
@@ -170,6 +177,8 @@ def _load_state() -> dict:
         "cooldown_until": None,
         "recorder_status_timeout_count": 0,
         "recorder_not_running_count": 0,
+        "l2_recorder_status_timeout_count": 0,
+        "l2_recorder_not_running_count": 0,
     }
 
 
@@ -868,6 +877,62 @@ def _ensure_recorder(state: dict) -> bool:
     return False
 
 
+def _ensure_l2_raw_recorder(state: dict) -> bool:
+    """Inicia el DepthL2RawRecorder si no está corriendo. Reintenta hasta RECORDER_RETRY_COUNT veces.
+
+    Mirror de ``_ensure_recorder`` (HFRecorder) para el L2RawRecorder. Este
+    recorder es manual-start por diseño (``backend/api/routes.py`` lo
+    instancia recién ante el primer POST /start) — el supervisor es lo que
+    convierte eso en auto-start, para que el operador no tenga que acordarse
+    de arrancarlo a mano en cada boot del backend.
+
+    Gated behind _is_port_8000_trusted(): never starts or polls a recorder
+    on an untrusted sibling/clone backend occupying port 8000.
+    """
+    trusted, occupant = _is_port_8000_trusted()
+    if not _should_query_trusted_backend(trusted, occupant):
+        if occupant is not None:
+            logger.warning(
+                "L2RawRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
+                "proyecto (%s). Omitiendo inicio/control del recorder.",
+                occupant, ROOT_DIR,
+            )
+        return False
+
+    for attempt in range(1, RECORDER_RETRY_COUNT + 1):
+        data = _trusted_get("/recorder/depth-l2-raw/status")
+        if data is None:
+            logger.warning(
+                "L2RawRecorder: backend no disponible (intento %d/%d)", attempt, RECORDER_RETRY_COUNT
+            )
+            if attempt < RECORDER_RETRY_COUNT:
+                time.sleep(RECORDER_RETRY_WAIT_S)
+            continue
+
+        if data.get("running"):
+            if attempt == 1:
+                logger.info("L2RawRecorder: ya está grabando")
+            return True
+
+        code, _ = _trusted_post("/recorder/depth-l2-raw/start")
+        if code == 200:
+            logger.info("L2RawRecorder: iniciado exitosamente")
+            return True
+        elif code == 409:
+            logger.info("L2RawRecorder: ya estaba activo (409)")
+            return True
+        else:
+            logger.warning(
+                "L2RawRecorder: fallo al iniciar (HTTP %d, intento %d/%d)",
+                code, attempt, RECORDER_RETRY_COUNT,
+            )
+            if attempt < RECORDER_RETRY_COUNT:
+                time.sleep(RECORDER_RETRY_WAIT_S)
+
+    logger.error("L2RawRecorder: no se pudo iniciar después de %d intentos", RECORDER_RETRY_COUNT)
+    return False
+
+
 def _ensure_frontend(state: dict) -> None:
     """Arranca el frontend si el puerto 5173 no está ocupado.
 
@@ -1059,6 +1124,7 @@ def _log_periodic_status(state: dict) -> None:
         logger.info("[STATUS] Backend no disponible")
         return
 
+    l2_data = _trusted_get("/recorder/depth-l2-raw/status", timeout=10)
     scheduler_data = _trusted_get("/scheduler/stats", timeout=5)
 
     running = data.get("running", False)
@@ -1083,14 +1149,25 @@ def _log_periodic_status(state: dict) -> None:
             f"cycles={int(scheduler_data.get('cycles_total', 0))}"
         )
 
+    if l2_data is not None and l2_data.get("running"):
+        l2_status_str = (
+            f"GRABANDO ({l2_data.get('current_session_diffs', 0)} diffs, "
+            f"{l2_data.get('current_session_checkpoints', 0)} ckpts)"
+        )
+    elif l2_data is not None:
+        l2_status_str = "DETENIDO"
+    else:
+        l2_status_str = "desconocido"
+
     logger.info(
         "[STATUS] Recorder: %s | Sesión: %s (%d snaps) | Total: %d snaps (%.1f MB) | "
-        "Frontend: %s | Scheduler: %s | Reinicios: %d",
+        "L2RawRecorder: %s | Frontend: %s | Scheduler: %s | Reinicios: %d",
         "GRABANDO" if running else "DETENIDO",
         dur_str,
         session_snaps,
         total_snaps,
         total_mb,
+        l2_status_str,
         f"PID {fe_pid}" if fe_alive else "no disponible",
         scheduler_status,
         state.get("restart_count", 0),
@@ -1113,20 +1190,21 @@ def _compute_no_response_backoff(consecutive_failures: int) -> float:
 
 # ── confirm_stop (unified flush-before-teardown) ─────────────────────────────
 def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
-    """Flush the DepthHF recorder and confirm it has stopped before teardown.
+    """Flush del DepthHF recorder + DepthL2Raw recorder y confirmar detenidos antes del teardown.
 
     Unified helper that replaces the scattered flush + wait-for-stop patterns
     in _restart_backend and _graceful_shutdown.  Gates behind port trust:
     never flushes or controls a recorder on an untrusted occupant.
 
+    Flushes BOTH capture-or-lose-forever streams sequentially — HFRecorder
+    first (unchanged), then L2RawRecorder — and only reports success if BOTH
+    confirm a safe stopped state. If the HF flush fails/unsafe, the L2 flush
+    is skipped entirely (short-circuit, same as before this recorder existed).
+
     Returns:
-        True if recorder confirmed stopped (or was not running).
-        False if untrusted, unresponsive, or timeout.
+        True if both recorders confirmed stopped (or were not running).
+        False if untrusted, unresponsive, or either recorder times out / is unsafe.
     """
-
-    def _is_safe_stopped_status(data: dict | None) -> bool:
-        return _is_safe_recorder_stopped_status(data)
-
     trusted, occupant = _is_port_8000_trusted()
     if not _should_query_trusted_backend(trusted, occupant):
         if occupant is not None:
@@ -1136,6 +1214,23 @@ def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
                 occupant, ROOT_DIR,
             )
         return False
+
+    if not _confirm_stop_hf_recorder(state, max_wait_s):
+        return False
+
+    return _confirm_stop_l2_raw_recorder(state, max_wait_s)
+
+
+def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
+    """Flush the DepthHF recorder and confirm it has stopped before teardown.
+
+    Body extracted from the previous single-recorder confirm_stop() — logic
+    unchanged. The outer port-trust gate lives in confirm_stop(); per-call
+    trust revalidation still happens naturally inside _trusted_get/_trusted_post.
+    """
+
+    def _is_safe_stopped_status(data: dict | None) -> bool:
+        return _is_safe_recorder_stopped_status(data)
 
     # Attempt stop
     code, body = _trusted_post("/recorder/depth-hf/stop", timeout=min(10, max_wait_s))
@@ -1192,12 +1287,97 @@ def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
     return False
 
 
+def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
+    """Flush the DepthL2Raw recorder and confirm it has stopped before teardown.
+
+    Mirrors _confirm_stop_hf_recorder(). The L2RawRecorder is manual-start /
+    lazily instantiated (backend/api/routes.py), so if it was never started
+    its /stop endpoint returns 503 (not-initialized) — treated the same as
+    the HFRecorder's 404/409 "not active" case, not as a failure.
+    """
+    code, body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=min(10, max_wait_s))
+    if code == 200:
+        if (body or {}).get("status") != "stopped":
+            logger.warning(
+                "confirm_stop: L2RawRecorder stop devolvió éxito HTTP pero status inseguro=%s",
+                (body or {}).get("status"),
+            )
+            return False
+        diffs = (body or {}).get("session_diffs", 0)
+        ckpts = (body or {}).get("session_checkpoints", 0)
+        logger.info(
+            "confirm_stop: L2RawRecorder flush exitoso (%d diffs, %d checkpoints)", diffs, ckpts
+        )
+    elif code in (404, 409, 503):
+        logger.debug("confirm_stop: L2RawRecorder no estaba activo/inicializado")
+    elif code == 0:
+        logger.warning("confirm_stop: backend no disponible para flush del L2RawRecorder")
+        return False
+    else:
+        logger.warning(
+            "confirm_stop: L2RawRecorder stop devolvió HTTP %d (status=%s)",
+            code,
+            (body or {}).get("status"),
+        )
+        return False
+
+    deadline = time.time() + max_wait_s
+    backend_pid = state.get("backend_pid")
+    while time.time() < deadline:
+        if backend_pid and not _pid_alive(backend_pid):
+            logger.debug("confirm_stop: backend murió durante la espera del L2RawRecorder")
+            return False
+        data = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
+        if _is_safe_l2_recorder_stopped_status(data):
+            logger.info("confirm_stop: L2RawRecorder confirmó detenido")
+            return True
+        if data is not None and not data.get("running", True):
+            logger.warning(
+                "confirm_stop: L2RawRecorder reporta detenido pero en estado inseguro "
+                "(status=%s, writer_lock=%s, dirty_buffer=%s, pending_diff_count=%s, "
+                "pending_checkpoint_count=%s)",
+                data.get("status"),
+                data.get("writer_lock"),
+                data.get("dirty_buffer"),
+                data.get("pending_diff_count"),
+                data.get("pending_checkpoint_count"),
+            )
+            return False
+        if data is None:
+            logger.debug("confirm_stop: esperando status del L2RawRecorder...")
+        time.sleep(1.5)
+    logger.warning(
+        "confirm_stop: L2RawRecorder no confirmó parada en %ds — continuando",
+        int(max_wait_s),
+    )
+    return False
+
+
 def _is_safe_recorder_stopped_status(data: dict | None) -> bool:
     """True only when the recorder is stopped and no unsafe persistence state remains."""
     if not data or data.get("running", True):
         return False
     pending_buffer_count = data.get("pending_buffer_count", 0) or 0
     dirty_buffer = bool(data.get("dirty_buffer")) or pending_buffer_count > 0
+    stop_failed = bool(data.get("stop_failed")) or data.get("status") == "stop_failed"
+    writer_lock = bool(data.get("writer_lock"))
+    return not (dirty_buffer or stop_failed or writer_lock)
+
+
+def _is_safe_l2_recorder_stopped_status(data: dict | None) -> bool:
+    """True only when the L2RawRecorder is stopped and no unsafe persistence state remains.
+
+    Mirrors _is_safe_recorder_stopped_status() but checks the L2RawRecorder's
+    two-buffer shape (pending_diff_count + pending_checkpoint_count) instead
+    of the HFRecorder's single pending_buffer_count key.
+    """
+    if not data or data.get("running", True):
+        return False
+    pending_diff_count = data.get("pending_diff_count", 0) or 0
+    pending_checkpoint_count = data.get("pending_checkpoint_count", 0) or 0
+    dirty_buffer = (
+        bool(data.get("dirty_buffer")) or (pending_diff_count + pending_checkpoint_count) > 0
+    )
     stop_failed = bool(data.get("stop_failed")) or data.get("status") == "stop_failed"
     writer_lock = bool(data.get("writer_lock"))
     return not (dirty_buffer or stop_failed or writer_lock)
@@ -1433,6 +1613,7 @@ def _run_supervisor_loop() -> None:
                 _save_state(state)
                 logger.info("Backend ya corriendo (PID %d) — no se necesita reinicio", listening_pid)
                 _ensure_recorder(state)
+                _ensure_l2_raw_recorder(state)
         elif backend_trust.status == "untrusted":
             logger.warning(
                 "PID %d en puerto 8000 responde /health/hot-path pero NO pertenece a este "
@@ -1449,6 +1630,7 @@ def _run_supervisor_loop() -> None:
         else:
             logger.info("Backend ya corriendo (sin PID rastreado) — no se necesita reinicio")
             _ensure_recorder(state)
+            _ensure_l2_raw_recorder(state)
     elif data is not None:
         # Trust gate: skip restart if the degraded backend on port 8000 is not
         # project-owned (e.g. sibling clone or manual launch without --app-dir).
@@ -1475,6 +1657,7 @@ def _run_supervisor_loop() -> None:
                 state["last_restart"] = _now_iso()
                 _save_state(state)
                 _ensure_recorder(state)
+                _ensure_l2_raw_recorder(state)
             else:
                 logger.error(
                     "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
@@ -1493,6 +1676,7 @@ def _run_supervisor_loop() -> None:
                 state["last_restart"] = _now_iso()
                 _save_state(state)
                 _ensure_recorder(state)
+                _ensure_l2_raw_recorder(state)
             else:
                 logger.error("No se pudo iniciar el backend en el arranque — se reintentará en el próximo ciclo")
 
@@ -1614,6 +1798,54 @@ def _run_supervisor_loop() -> None:
                             fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
                         )
 
+                # ── L2RawRecorder monitor (independent debounce, mirrors HFRecorder above) ──
+                l2_rec_data = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
+                if l2_rec_data is not None and l2_rec_data.get("running"):
+                    # Recorder confirma que está grabando — resetear todos los contadores
+                    if state.get("l2_recorder_not_running_count", 0) > 0:
+                        state["l2_recorder_not_running_count"] = 0
+                        _save_state(state)
+                    if state.get("l2_recorder_status_timeout_count", 0) > 0:
+                        state["l2_recorder_status_timeout_count"] = 0
+                        _save_state(state)
+                elif l2_rec_data is None:
+                    # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
+                    fails = state.get("l2_recorder_status_timeout_count", 0) + 1
+                    state["l2_recorder_status_timeout_count"] = fails
+                    _save_state(state)
+                    logger.debug(
+                        "L2RawRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
+                        fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
+                    )
+                    if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
+                        logger.warning(
+                            "L2RawRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
+                            fails,
+                        )
+                        state["l2_recorder_status_timeout_count"] = 0
+                        _save_state(state)
+                        _ensure_l2_raw_recorder(state)
+                else:
+                    # l2_rec_data disponible pero running=False — recorder realmente detenido.
+                    # Silent death = pérdida permanente del stream (capture-or-lose-forever),
+                    # por eso el mismo debounce/relanzamiento que el HFRecorder.
+                    fails = state.get("l2_recorder_not_running_count", 0) + 1
+                    state["l2_recorder_not_running_count"] = fails
+                    _save_state(state)
+                    if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
+                        logger.warning(
+                            "L2RawRecorder detenido (%d ciclos consecutivos) — reiniciando...",
+                            fails,
+                        )
+                        state["l2_recorder_not_running_count"] = 0
+                        _save_state(state)
+                        _ensure_l2_raw_recorder(state)
+                    else:
+                        logger.info(
+                            "L2RawRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
+                            fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
+                        )
+
                 if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
                     _log_periodic_status(state)
                     last_status_log_ts = now
@@ -1640,6 +1872,7 @@ def _run_supervisor_loop() -> None:
                             "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                         )
                         _ensure_recorder(state)
+                        _ensure_l2_raw_recorder(state)
                     else:
                         logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
                         _save_state(state)
@@ -1669,6 +1902,7 @@ def _run_supervisor_loop() -> None:
                         "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                     )
                     _ensure_recorder(state)
+                    _ensure_l2_raw_recorder(state)
                 else:
                     logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
                     _save_state(state)
@@ -1706,6 +1940,7 @@ def _run_supervisor_loop() -> None:
                     "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
                 )
                 _ensure_recorder(state)
+                _ensure_l2_raw_recorder(state)
             else:
                 logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
                 _save_state(state)
@@ -1837,6 +2072,33 @@ def cmd_status() -> None:
             print(" HFRecorder:  🔴 DETENIDO")
     else:
         print(" HFRecorder:  ⚠️  Desconocido (backend no disponible)")
+
+    # L2RawRecorder — mismo gate de trust que HFRecorder arriba (data is None
+    # ya implica puerto no confiable / backend caído / recorder no consultable).
+    if data is not None:
+        l2_data = _trusted_get("/recorder/depth-l2-raw/status", timeout=5)
+    else:
+        l2_data = None
+
+    if l2_data is not None:
+        l2_running = l2_data.get("running", False)
+        if l2_running:
+            l2_dur = l2_data.get("current_session_duration_minutes", 0)
+            lh, lm = int(l2_dur // 60), int(l2_dur % 60)
+            l2_dur_str = f"{lh}h {lm:02d}min" if lh else f"{lm}min"
+            session_diffs = l2_data.get("current_session_diffs", 0)
+            session_ckpts = l2_data.get("current_session_checkpoints", 0)
+            l2_config = l2_data.get("config", {})
+            print(f" L2RawRecorder: 🟢 GRABANDO — {l2_dur_str} continuas")
+            print(f"              Diffs sesión: {_fmt_n(session_diffs)} · Checkpoints: {_fmt_n(session_ckpts)}")
+            print(
+                f"              Retention: {l2_config.get('retention_days', '—')}d · "
+                f"Checkpoint interval: {l2_config.get('checkpoint_interval_s', '—')}s"
+            )
+        else:
+            print(" L2RawRecorder: 🔴 DETENIDO")
+    else:
+        print(" L2RawRecorder: ⚠️  Desconocido (backend no disponible)")
 
     # Reinicios
     restarts = state.get("restart_count", 0)
