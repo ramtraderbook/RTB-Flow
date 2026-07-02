@@ -1,11 +1,36 @@
 import { create } from 'zustand'
 
+export type PassiveLevel = unknown
+
+export interface PassiveLevelsUpdatePayload {
+  ts?: number
+  current_price?: number
+  preset?: string
+  bucket_size?: number
+  window_pct?: number
+  bids?: PassiveLevel[]
+  asks?: PassiveLevel[]
+}
+
+interface PassiveLevelsState {
+  bids: PassiveLevel[]
+  asks: PassiveLevel[]
+  currentPrice: number
+  preset: string
+  lastUpdateTs: number
+  stale: boolean
+
+  applyPassiveLevelsUpdate: (payload: PassiveLevelsUpdatePayload | null | undefined) => void
+  setPreset: (preset: string) => void
+  markStale: (isStale: boolean) => void
+}
+
 /**
  * Store Zustand para Passive Levels (muros pasivos detectados por z-score MAD).
  * Shape del store: { bids, asks, currentPrice, preset, lastUpdateTs, stale }
  * Acceder SIEMPRE con selectores específicos — no suscribirse al store completo.
  */
-const usePassiveLevelsStore = create((set, get) => ({
+const usePassiveLevelsStore = create<PassiveLevelsState>()((set, get) => ({
   bids: [],
   asks: [],
   currentPrice: 0,

@@ -1,5 +1,5 @@
 /**
- * uiStore.js — estado transversal de UI (no de mercado).
+ * uiStore.ts — estado transversal de UI (no de mercado).
  *
  * - tapePaused: congela el render del tape (ÓRDENES AGRESIVAS) sobre el último
  *   snapshot. UI-only: el store de mercado sigue acumulando por debajo.
@@ -16,13 +16,31 @@ import { create } from 'zustand'
 import { LAYOUT_PRESETS, presetForWidth } from '../config/layoutPresets'
 
 const STORAGE_KEY = 'rtb.dashboard.colVisible.v1'
-const ALL_COLS = [1, 2, 3, 4, 5]
+const ALL_COLS = [1, 2, 3, 4, 5] as const
 
-function allVisible() {
+type ColumnId = (typeof ALL_COLS)[number]
+type ColVisible = Record<ColumnId, boolean>
+
+interface UiState {
+  tapePaused: boolean
+  toggleTapePaused: () => void
+  setTapePaused: (val: boolean) => void
+
+  hoveredTf: string | null
+  setHoveredTf: (tf: string | null) => void
+
+  colVisible: ColVisible
+
+  applyPreset: (name: string) => void
+  toggleColumn: (n: ColumnId) => void
+  showColumn: (n: ColumnId) => void
+}
+
+function allVisible(): ColVisible {
   return { 1: true, 2: true, 3: true, 4: true, 5: true }
 }
 
-function loadColVisible() {
+function loadColVisible(): ColVisible {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
@@ -36,18 +54,18 @@ function loadColVisible() {
   // Primer load: preset según ancho de pantalla (usable en 1920 de entrada).
   const w = typeof window !== 'undefined' ? window.innerWidth : 2560
   const preset = LAYOUT_PRESETS[presetForWidth(w)] ?? LAYOUT_PRESETS.full
-  const cv = {}
+  const cv = {} as ColVisible
   for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
   return cv
 }
 
-function persist(colVisible) {
+function persist(colVisible: ColVisible): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(colVisible))
   } catch { /* ignore */ }
 }
 
-const useUiStore = create((set) => ({
+const useUiStore = create<UiState>()((set) => ({
   tapePaused: false,
   toggleTapePaused: () => set((s) => ({ tapePaused: !s.tapePaused })),
   setTapePaused: (val) => set({ tapePaused: !!val }),
@@ -62,7 +80,7 @@ const useUiStore = create((set) => ({
   // Aplica un preset por rol (setea el set completo de columnas visibles).
   applyPreset: (name) => set(() => {
     const preset = LAYOUT_PRESETS[name] ?? LAYOUT_PRESETS.full
-    const cv = {}
+    const cv = {} as ColVisible
     for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
     persist(cv)
     return { colVisible: cv }

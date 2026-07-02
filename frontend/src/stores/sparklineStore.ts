@@ -1,5 +1,5 @@
 /**
- * sparklineStore.js — historia rodante (ring buffers) para sparklines en vivo.
+ * sparklineStore.ts — historia rodante (ring buffers) para sparklines en vivo.
  *
  * El backend NO manda series temporales (solo el valor actual por TF). Para
  * dibujar un sparkline acumulamos client-side: en cada update de indicadores el
@@ -16,7 +16,18 @@ import { create } from 'zustand'
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 const MAX_SAMPLES = 48
 
-function netOf(a, b) {
+export interface Snapshot {
+  of: Record<string, number>
+  // NOTE: OI payload shape is external/dynamic — `any` here is intentional, see CLAUDE.md pragmatic typing note.
+  oi: any
+}
+
+interface SparkSeries {
+  id: string
+  get: (snapshot: Snapshot) => number | null | undefined
+}
+
+function netOf(a: unknown, b: unknown): number | null {
   const av = Number(a)
   const bv = Number(b)
   if (!Number.isFinite(av) || !Number.isFinite(bv)) return null
@@ -29,17 +40,22 @@ function netOf(a, b) {
 //   imb_net_{tf}    → net imbalance (buy_count - sell_count)
 //   absorp_net_{tf} → net absorción (buy - sell)
 //   oi_value        → open interest crudo (métrica global, no por-TF)
-export const SPARK_SERIES = [
+export const SPARK_SERIES: SparkSeries[] = [
   ...TIMEFRAMES.flatMap((tf) => [
-    { id: `cvd_${tf}`, get: ({ of }) => of[`cvd_${tf}`] },
-    { id: `delta_${tf}`, get: ({ of }) => of[`delta_${tf}`] },
-    { id: `imb_net_${tf}`, get: ({ of }) => netOf(of[`imbalance_buy_count_${tf}`], of[`imbalance_sell_count_${tf}`]) },
-    { id: `absorp_net_${tf}`, get: ({ of }) => netOf(of[`absorption_buy_${tf}`], of[`absorption_sell_${tf}`]) },
+    { id: `cvd_${tf}`, get: ({ of }: Snapshot) => of[`cvd_${tf}`] },
+    { id: `delta_${tf}`, get: ({ of }: Snapshot) => of[`delta_${tf}`] },
+    { id: `imb_net_${tf}`, get: ({ of }: Snapshot) => netOf(of[`imbalance_buy_count_${tf}`], of[`imbalance_sell_count_${tf}`]) },
+    { id: `absorp_net_${tf}`, get: ({ of }: Snapshot) => netOf(of[`absorption_buy_${tf}`], of[`absorption_sell_${tf}`]) },
   ]),
-  { id: 'oi_value', get: ({ oi }) => oi?.value },
+  { id: 'oi_value', get: ({ oi }: Snapshot) => oi?.value },
 ]
 
-const useSparklineStore = create((set) => ({
+interface SparklineState {
+  buffers: Record<string, number[]>
+  sample: (snapshot: Snapshot | null | undefined) => void
+}
+
+const useSparklineStore = create<SparklineState>()((set) => ({
   buffers: {}, // id -> number[]
 
   /** Empuja el valor actual de cada serie desde un snapshot { of, oi }. */
