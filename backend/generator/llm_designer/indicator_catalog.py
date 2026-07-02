@@ -68,6 +68,77 @@ _MODULE_MODES: dict[str, list[str]] = {
     "depth": ["full"],
 }
 
+# ─── Bridge: indicadores Nautilus-only (change: nautilus-vpin-indicator, PR3) ─
+#
+# build_allowed_catalog_from_registry() construye el catálogo EXCLUSIVAMENTE
+# desde el IndicatorRegistry legacy. Indicadores que solo existen como actor
+# Nautilus (ej: VPIN — backend_nautilus/indicators/orderflow/aggtrade_extras.py)
+# nunca se registran ahí, así que nunca aparecerían en el menú del LLM aunque
+# ya estén disponibles y validados vía semantic_catalog.yaml.
+#
+# Option A1 (allowlist explícita, ver sdd/nautilus-vpin-indicator/llm-bridge-design):
+# lista chica y manual — bajo blast radius, evita exponer indicadores Nautilus
+# no probados. Agregar acá + confirmar la entrada en semantic_catalog.yaml es
+# el mecanismo para bridgear un futuro indicador Nautilus-only nuevo.
+_NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
+    "vpin_toxicity_active": "orderflow",
+    "vpin_toxicity_level": "orderflow",
+    "vpin_percentile": "orderflow",
+    "vpin_value": "orderflow",
+}
+
+
+def _merge_nautilus_only_bridge_entries(
+    result: dict[str, list[dict]],
+    modules: list[str],
+    backtest_mode: str,
+) -> None:
+    """Fusiona in-place en `result` los indicadores Nautilus-only del bridge
+    (ver _NAUTILUS_ONLY_BRIDGE_NAMES) cuyo módulo esté en `modules` y sean
+    compatibles con `backtest_mode`. No requieren IndicatorRegistry porque el
+    actor que los computa (Nautilus) vive fuera del registry legacy — sus
+    metadatos (tipo, descripción) se leen de semantic_catalog.yaml, la misma
+    fuente que ya usa la validación (load_semantic_catalog()).
+    """
+    if not _NAUTILUS_ONLY_BRIDGE_NAMES:
+        return
+
+    try:
+        from backend.signals.semantic_validator import load_semantic_catalog
+        semantic_lookup = load_semantic_catalog()
+    except Exception as exc:
+        logger.warning(
+            "No se pudo cargar semantic_catalog.yaml para el bridge Nautilus-only: %s", exc,
+        )
+        return
+
+    for name, mod_name in sorted(_NAUTILUS_ONLY_BRIDGE_NAMES.items()):
+        if mod_name not in modules:
+            continue
+        allowed_modes = _MODULE_MODES.get(mod_name, ["fast", "precise", "full"])
+        if backtest_mode not in allowed_modes:
+            continue
+
+        entry = semantic_lookup.get(name)
+        if not entry:
+            logger.warning(
+                "Bridge Nautilus-only: '%s' no está en semantic_catalog.yaml — se omite.", name,
+            )
+            continue
+
+        bucket = result.setdefault(mod_name, [])
+        if any(e.get("name") == name for e in bucket):
+            continue  # ya presente (ej: alguien lo agregó también al legacy)
+
+        description = (entry.get("semantic_description") or "").strip()
+        bucket.append({
+            "name": name,
+            "module": mod_name,
+            "type": entry.get("data_type") or "str",
+            "description": description or f"Indicador {name} (Nautilus-only)",
+            "backtest_modes": allowed_modes,
+        })
+
 
 def _infer_type_from_value(value: object) -> str | None:
     """Infiere el tipo de un indicador desde su valor actual (puede ser None)."""
@@ -269,6 +340,8 @@ def build_allowed_catalog_from_registry(
 
         if entries:
             result[mod_name] = entries
+
+    _merge_nautilus_only_bridge_entries(result, modules, backtest_mode)
 
     return result
 

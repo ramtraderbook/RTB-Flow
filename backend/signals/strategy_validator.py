@@ -15,6 +15,39 @@ logger = get_logger("signals.validator")
 
 VALID_OPERATORS = {">", "<", ">=", "<=", "==", "!="}
 
+# Cache module-level del catálogo semántico usado como fallback de
+# validate_strategy_dict_strict() (ver _semantic_catalog_names_fallback más
+# abajo) — evita releer semantic_catalog.yaml en cada condición validada.
+_SEMANTIC_CATALOG_NAMES_CACHE: "set[str] | None" = None
+
+
+def _semantic_catalog_names_fallback() -> "set[str]":
+    """Nombres conocidos del catálogo semántico (semantic_catalog.yaml), usado
+    como fallback de existencia en validate_strategy_dict_strict() (change:
+    nautilus-vpin-indicator PR3).
+
+    Por qué: algunos indicadores (ej. VPIN, publicado por el actor Nautilus
+    AggTradeExtrasActor) nunca se registran en el IndicatorRegistry legacy —
+    ese registry solo conoce lo que el motor Legacy calcula. Sin este
+    fallback, validate_strategy_dict_strict() (la ruta de validación REAL en
+    producción cuando indicator_registry no es None — ver
+    backend/generator/worker.py) rechaza cualquier indicador Nautilus-only por
+    ausencia en el registry, aunque esté publicado y documentado en
+    semantic_catalog.yaml.
+    """
+    global _SEMANTIC_CATALOG_NAMES_CACHE
+    if _SEMANTIC_CATALOG_NAMES_CACHE is None:
+        try:
+            from backend.signals.semantic_validator import load_semantic_catalog
+            _SEMANTIC_CATALOG_NAMES_CACHE = set(load_semantic_catalog().keys())
+        except Exception as exc:
+            logger.warning(
+                "No se pudo cargar semantic_catalog.yaml para el fallback de "
+                "validate_strategy_dict_strict: %s", exc,
+            )
+            _SEMANTIC_CATALOG_NAMES_CACHE = set()
+    return _SEMANTIC_CATALOG_NAMES_CACHE
+
 
 def validate_strategy(
     strategy: Strategy, registry: "IndicatorRegistry"
@@ -367,11 +400,21 @@ def validate_strategy_dict_strict(
                     # Intentamos: indicador exacto, o indicador + "_" + tf
                     found = _indicator_exists_in_module(mod_obj, indicator, timeframe)
                     if not found:
-                        tf_hint = f" (timeframe={timeframe})" if timeframe else ""
-                        errors.append(
-                            f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el módulo "
-                            f"'{module}' del registry"
+                        # Fallback (PR3 nautilus-vpin-indicator): el indicador
+                        # puede ser Nautilus-only (nunca se registra en el
+                        # IndicatorRegistry legacy) pero SÍ estar publicado y
+                        # documentado en semantic_catalog.yaml — no rechazar
+                        # a ciegas por ausencia en el registry.
+                        semantic_names = _semantic_catalog_names_fallback()
+                        in_semantic_catalog = indicator in semantic_names or (
+                            bool(timeframe) and f"{indicator}_{timeframe}" in semantic_names
                         )
+                        if not in_semantic_catalog:
+                            tf_hint = f" (timeframe={timeframe})" if timeframe else ""
+                            errors.append(
+                                f"{ctx}.indicator='{indicator}'{tf_hint} no existe en el módulo "
+                                f"'{module}' del registry"
+                            )
                 # Si el módulo no existe en el registry no duplicamos error (ya lo detecta validate_strategy_dict)
 
     return errors
