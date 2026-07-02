@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. Depth (3.2) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*` (3.2 DOM) → portado, pero SCREENING-only (Cribado), no promoción. Resto de 3.2 (pulling/stacking/walls/spoofing/...) → deuda técnica, no usar.**
 
 ---
 
@@ -80,16 +80,53 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 
 ---
 
+## Módulo 3.2 DOM (`dom_*`) — Nautilus, SCREENING-only
+
+**Fuente de datos: DOM agregado bucketed en $100, no L2 crudo.** `data/btcusdt/depth_snapshots/*.parquet` es grabado por `backend/recorder/depth_hf_recorder.py` desde `DOMProcessor` (`backend/indicators/depth/dom.py`, `GROUP_SIZE=100`) — verificado empíricamente contra el parquet real: los precios grabados son múltiplos exactos de $100 con gaps (`70200, 70100, 70000, ...`), y es común que `bid_price_0 == ask_price_0` (ambos lados comparten el bucket del mid). Cada "nivel" grabado es un bucket de $100, **no** un rung crudo del order book (finding Engram #2300). El actor Nautilus (`DepthSnapshotActor`, `backend_nautilus/indicators/depth/depth_actor.py`) consume `BucketedDepthSnapshot` — un tipo de dato Nautilus propio (`@customdataclass`) — y NO usa `OrderBookDepth10` nativo (que asumiría rungs crudos con spread real de top-of-book, dato que esta fuente no tiene).
+
+**8 keys recuperables (valores reales) + 3 keys `None` (no recuperables desde buckets):**
+
+| Key | Backtest (bucketed) | Live (WS raw book) |
+|---|---|---|
+| `dom_levels` | ✅ agregado real por bucket $100 | ✅ real |
+| `dom_bid_total` | ✅ real | ✅ real |
+| `dom_ask_total` | ✅ real | ✅ real |
+| `dom_ratio` | ✅ real | ✅ real |
+| `dom_imbalance_pct` | ✅ real | ✅ real |
+| `dom_pressure` | ✅ real | ✅ real |
+| `dom_mid_price` | ✅ real (viene de `mark_price` grabado, NO del piso de bucket colapsado) | ✅ real |
+| `dom_best_ask` | ⚠️ bucket-granular — el `price` es el piso del bucket ask más cercano al mid (NO un best-ask crudo); la `qty` sí es un agregado real de ese bucket | ✅ real (rung crudo) |
+| `dom_best_bid` | ❌ `None` — necesita best-bid crudo, no grabado en buckets | ✅ real |
+| `dom_spread` | ❌ `None` — necesita spread crudo top-of-book, no grabado | ✅ real |
+| `dom_spread_ticks` | ❌ `None` — idem `dom_spread` | ✅ real |
+
+Los 3 keys no recuperables **nunca** se fabrican con un valor fantasma (piso de bucket, cero, etc.) — resuelven a `None` en el registry (una estrategia YAML que los referencia queda con esa condición no cumplida, no con un valor inventado), y el actor emite un warning de cobertura **una sola vez** por corrida: `depth(backtest): dom_best_bid/dom_spread/dom_spread_ticks unavailable from bucketed source -> None (raw L2 not recorded)`.
+
+**Trust tier: SCREENING-only.** `dom_*` es usable en Cribado (filtrar candidatos, "¿genera señales?") vía el actor planner (`trust_tier: "SCREENING"` en `actor_planner.py`), pero **NO** es válido para promoción a VALIDATED/paper/testnet/real hasta que el motor tenga fills book-aware (P1.3, deuda de largo plazo) — el mismo ladder de dos pasos que rige el resto del backtester (Cribado filtra, Replay Nautilus confirma PnL) no cubre a `dom_*` porque el dato de entrada mismo (buckets, no libro crudo) es insuficiente para un fill fiel.
+
+**Componentes excluidos de este slice (deuda técnica, live-only):**
+
+| Componente | Depende de | Fallback en backtest |
+|---|---|---|
+| `ob_depth` (OB Depth REST 5%/10%) | Polling REST 30s en vivo, sin histórico grabado | `None` + warning de cobertura, una sola vez |
+| `wall_persistence` / `passive_level_tracker` | Historial 14 días en SQLite (solo live) | `None` + warning de cobertura, una sola vez |
+
+Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado del piso de bucket — `None` explícito + warning visible, el mismo patrón que el under-seeding de OI histórico (ver `manual/INDICATOR_MODULES_3X.md`).
+
+**Otros ~14 detectores sub-bucket** (spoofing, layering, flipping, LTHT/absorción pasiva, queue-position, price-heatmap) — la resolución de cuáles son factibles sobre datos bucketed es una decisión de programa pendiente (Engram #2301, propuesta separada de captura de L2 crudo), **no** parte de este slice.
+
+---
+
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~123 indicadores)
 
-**Módulo 3.2 Depth completo.** `dom_*`, `pulling_*`, `stacking_*`, `walls_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
+**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `stacking_*`, `walls_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus. Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
 
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
-- El modo `full` del backtester (depth solo se procesa ahí).
+- El modo `full` del backtester Legacy (depth solo se procesa ahí).
 
-Por decisión actual de prioridades **no se está trabajando**. El catálogo filtrado en modo `precise` no los ofrece. En modo `full` los ofrece si hay data — pero entendé que la fidelidad del replay depth es limitada (1s/20 niveles vs WS continuo).
+Por decisión actual de prioridades **no se está trabajando**. En Nautilus, `dom_*` (arriba) ya está portado y usable en Cribado; el resto de esta familia sigue sin portar.
 
-Si en el futuro querés usarlos: validá la cobertura empírica con `scripts/audit_indicator_coverage.py --mode full` y leé `docs/DEPTH_AND_SUPERVISOR.md`.
+Si en el futuro querés usarlos en el motor Legacy: validá la cobertura empírica con `scripts/audit_indicator_coverage.py --mode full` y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 
 ---
 
