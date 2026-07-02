@@ -142,7 +142,8 @@ class StackingActor(Actor):
         self._registry = registry
         self._last_publish_s: float = float("-inf")
         self._tracker = BucketDeltaTracker()
-        self._events: deque[StackingEvent] = deque(maxlen=2000)
+        # Unbounded container — time-evicted below (never count-capped).
+        self._events: deque[StackingEvent] = deque()
         self._warned: bool = False
 
     # ------------------------------------------------------------------
@@ -184,7 +185,9 @@ class StackingActor(Actor):
             )
 
         cutoff_ns = data.ts_event - int(WINDOW_SECONDS * 1e9)
-        view = [e for e in self._events if e.ts_event_ns >= cutoff_ns]
+        while self._events and self._events[0].ts_event_ns < cutoff_ns:
+            self._events.popleft()
+        view = list(self._events)
 
         self._publish(view, float(data.mark_price))
 
