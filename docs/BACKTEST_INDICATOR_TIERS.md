@@ -89,8 +89,11 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 | **DOM** (`dom_*`) | ✅ **LISTO** (screening) | Sí — 8 keys reales + 3 en `None` (best_bid/spread/spread_ticks) | Portado; data bucketeada $100 |
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
 | **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`) | Portado; ventana 5min sim-time |
+| **`exhaustion`** | 🟢 **PORTABLE YA (sin hacer)** | No aún — pero se puede portar sobre buckets **sin data nueva** | `update(bids, asks, mid_price)` — misma firma que DOM/walls (agregado puro por snapshot, sin trades). Slice mecánico como walls/stacking. **NO** bloqueado por L2 crudo |
+| **`pay_movement`** | 🟢 **PORTABLE con caveat (sin hacer)** | No aún — portable sobre buckets, con más laburo | Bucket-feasible, **NO** bloqueado por L2 crudo, PERO necesita (a) un actor **dual-stream depth+trade** (los actores 3.2 actuales son single-stream, sin `TradeTick`) + (b) aceptar una aproximación de correlación trade↔bucket a $100 para distinguir PULLING vs EXECUTION |
 | `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
+| `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — sin fuente para backtest |
 
 **Regla de oro:** ✅ LISTO = DOM + walls + stacking → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
