@@ -4,6 +4,7 @@ import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import HotkeysHelp from '../components/HotkeysHelp'
+import ErrorBoundary from '../components/ErrorBoundary'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
@@ -56,7 +57,9 @@ const Col5TableCell = memo(function Col5TableCell({ t }) {
   const Cmp = t.Component
   return (
     <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
-      <Cmp />
+      <ErrorBoundary name={t.label}>
+        <Cmp />
+      </ErrorBoundary>
     </div>
   )
 })
@@ -409,25 +412,35 @@ export default function TradingPage() {
           <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: colVisible[1] ? 'flex' : 'none', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
-              <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
+              <ErrorBoundary name="Órdenes Agresivas">
+                <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
+              </ErrorBoundary>
             </div>
             {/* Tabla pequeña: solo whales ≥ 1 BTC */}
             <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
-              <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
+              <ErrorBoundary name="Whales ≥ 1 BTC">
+                <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
+              </ErrorBoundary>
             </div>
             {/* Panel de percentiles whale */}
             <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>
-              <WhalePercentiles />
+              <ErrorBoundary name="Whale Percentiles">
+                <WhalePercentiles />
+              </ErrorBoundary>
             </div>
           </div>
 
           {/* Columna 2 — DOM + OB Depth */}
           <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: colVisible[2] ? 'flex' : 'none', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
             <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
-              <DomTable />
+              <ErrorBoundary name="DOM">
+                <DomTable />
+              </ErrorBoundary>
             </div>
             <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
-              <OBDepthTable />
+              <ErrorBoundary name="OB Depth">
+                <OBDepthTable />
+              </ErrorBoundary>
             </div>
           </div>
 
@@ -441,10 +454,14 @@ export default function TradingPage() {
             minWidth: '400px',
           }}>
             <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
-              <FootprintLiveTable />
+              <ErrorBoundary name="Live Footprint">
+                <FootprintLiveTable />
+              </ErrorBoundary>
             </div>
             <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
-              <DomPanel />
+              <ErrorBoundary name="Passive Levels">
+                <DomPanel />
+              </ErrorBoundary>
             </div>
           </div>
 
@@ -458,13 +475,19 @@ export default function TradingPage() {
             minWidth: '480px',
           }}>
             <div id="panel-signals" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-              <SignalsHistoryPanel />
+              <ErrorBoundary name="Histórico de Señales">
+                <SignalsHistoryPanel />
+              </ErrorBoundary>
             </div>
             <div id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
-              <VolumeAnalysisTable />
+              <ErrorBoundary name="Volume Analysis">
+                <VolumeAnalysisTable />
+              </ErrorBoundary>
             </div>
             <div id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
-              <TradeActivityTable />
+              <ErrorBoundary name="Trade Activity">
+                <TradeActivityTable />
+              </ErrorBoundary>
             </div>
           </div>
 
