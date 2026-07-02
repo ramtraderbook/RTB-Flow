@@ -1,0 +1,670 @@
+"""DepthL2RawRecorder — Graba diffs L2 crudos (U/u/pu reales) + checkpoints periódicos.
+
+Captura DOS streams separados, en formato Parquet nested list-columns
+(formato validado empíricamente — ver Engram #2330, no re-validar):
+
+    data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
+    data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+
+- diff/: un row por mensaje @depth@100ms APLICADO, con los IDs de secuencia
+  Binance reales (U/u/pu) preservados tal cual llegan — NO sintetizados.
+- checkpoint/: un row por snapshot completo del book (get_book_snapshot()),
+  a cadencia configurable, para poder reconstruir el book sin reproducir
+  toda la sesión desde el inicio.
+
+Diff + checkpoints permiten reconstruir el estado del book en cualquier
+punto de la sesión (checkpoint más cercano + diffs subsiguientes aplicados).
+
+NO reemplaza a DepthHFRecorder (agregado $100, 1 snapshot/s) ni a
+DepthRecorder (30s/SQLite) — coexiste en directorio propio, con su propio
+`.writer_lock`, sin tocar ninguno de los dos.
+
+Queue-position (por-orden) está fuera de alcance: este recorder NO modela
+ni persiste identificadores de orden individuales.
+
+NO se inicia automáticamente con el backend. Requiere start() explícito
+(via API o CLI) — ver Task 3 / control surface.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
+CHECKPOINT_COLS = ["timestamp", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
+_LIST_COLS = ["bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
+WRITER_MARKER_CORRUPT_GRACE_S = 5.0
+
+
+class DepthL2RawRecorder:
+    """Graba diffs L2 crudos (con U/u/pu reales) + checkpoints periódicos del book.
+
+    Formato de salida: Parquet snappy, nested list-columns, dos archivos por día
+        data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
+        data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+
+    NO se inicia automáticamente con el backend.
+    Requiere llamada explícita a start() (via API o CLI, ver Task 3).
+
+    Uso:
+        recorder = DepthL2RawRecorder()
+        # Desde API/CLI: await recorder.start() / await recorder.stop()
+        # En el hot path (backend/main.py):
+        #   checkpoint_due = recorder.checkpoint_due(depth["timestamp"])
+        #   snapshot = dom.get_book_snapshot() if checkpoint_due else None
+        #   recorder.on_depth(depth, snapshot)   # O(1), sin I/O
+        # En shutdown: await recorder.shutdown()  # flush si hay datos
+    """
+
+    def __init__(
+        self,
+        data_dir: str = "data",
+        symbol: str = "btcusdt",
+        checkpoint_interval_s: float = 1.0,
+        retention_days: int = 7,
+        level_cap: int = 0,
+        buffer_size: int = 2000,
+        fmt: str = "nested",
+    ) -> None:
+        if fmt != "nested":
+            raise ValueError(f"DepthL2RawRecorder: formato no soportado '{fmt}' (solo 'nested')")
+        self._data_dir = data_dir
+        self._symbol = symbol.lower()
+        self._checkpoint_interval_s = checkpoint_interval_s
+        self._retention_days = retention_days
+        self._level_cap = level_cap
+        self._buffer_size = buffer_size
+        self._fmt = fmt
+
+        self._diff_buffer: list[dict] = []
+        self._checkpoint_buffer: list[dict] = []
+        self._last_checkpoint_ts_ms: int | None = None
+
+        self._running: bool = False
+        self._recording_since: datetime | None = None
+        self._session_diffs: int = 0
+        self._session_checkpoints: int = 0
+
+        self._flush_task: asyncio.Task | None = None
+        self._flush_lock: asyncio.Lock = asyncio.Lock()
+        self._inflight_executor_futures: set[asyncio.Future] = set()
+        self._stop_failure: dict | None = None
+
+    # ── Gate de checkpoint (sim-time / event-time, NO wall-clock) ──────────
+
+    def checkpoint_due(self, event_timestamp_ms: int) -> bool:
+        """O(1): decide si el próximo on_depth debe llevar snapshot de checkpoint.
+
+        Usa el timestamp del EVENTO (mensaje @depth@100ms de Binance), no
+        wall-clock — determinístico en backtest/replay, idéntico en live
+        porque el timestamp del evento avanza con cada mensaje (regla de
+        fidelity de CLAUDE.md: sim-time / trade-clock semantics).
+        """
+        ts = int(event_timestamp_ms or 0)
+        if self._last_checkpoint_ts_ms is None:
+            return True
+        interval_ms = int(self._checkpoint_interval_s * 1000)
+        return (ts - self._last_checkpoint_ts_ms) >= interval_ms
+
+    # ── Callback del stream (HOT PATH — debe ser O(1), sin I/O) ────────────
+
+    def on_depth(self, diff_message: dict[str, Any], book_snapshot: dict | None = None) -> None:
+        """Llamar desde el handler depth de main.py por cada diff APLICADO.
+
+        `diff_message`: dict ya parseado/aplicado (parse_depth), con
+        timestamp, first_update_id (U), final_update_id (u),
+        prev_final_update_id (pu), bids, asks — IDs reales, no sintetizados.
+
+        `book_snapshot`: solo cuando `checkpoint_due()` dio True (el caller
+        decide y arma el snapshot solo en ese caso, para no pagar el costo
+        de get_book_snapshot() en cada tick).
+
+        Estrictamente O(1): solo appends a listas en memoria. Ningún I/O,
+        ningún acceso a disco, ningún trabajo de pandas/parquet en esta
+        llamada — eso ocurre exclusivamente en el flush (executor).
+        """
+        if not self._running:
+            return
+
+        self._diff_buffer.append(self._diff_row(diff_message))
+        self._session_diffs += 1
+
+        if book_snapshot is not None:
+            ts = int(diff_message.get("timestamp", 0) or 0)
+            self._last_checkpoint_ts_ms = ts
+            self._checkpoint_buffer.append(self._checkpoint_row(book_snapshot, ts))
+            self._session_checkpoints += 1
+
+        if len(self._diff_buffer) >= self._buffer_size or len(self._checkpoint_buffer) >= self._buffer_size:
+            if self._flush_task is None or self._flush_task.done():
+                self._flush_task = asyncio.create_task(
+                    self._flush_async(), name="depth-l2-raw-flush"
+                )
+
+    # ── Construcción de rows (llamado solo desde on_depth, sigue siendo O(1)) ──
+
+    @staticmethod
+    def _diff_row(diff_message: dict[str, Any]) -> dict:
+        bids = diff_message.get("bids") or []
+        asks = diff_message.get("asks") or []
+        return {
+            "timestamp": int(diff_message.get("timestamp", 0) or 0),
+            "U": int(diff_message.get("first_update_id", 0) or 0),
+            "u": int(diff_message.get("final_update_id", 0) or 0),
+            "pu": int(diff_message.get("prev_final_update_id", -1) or -1),
+            "bid_prices": [float(p) for p, _ in bids],
+            "bid_qtys": [float(q) for _, q in bids],
+            "ask_prices": [float(p) for p, _ in asks],
+            "ask_qtys": [float(q) for _, q in asks],
+        }
+
+    def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int) -> dict:
+        bids = sorted(book_snapshot.get("bids") or [], key=lambda x: x[0], reverse=True)
+        asks = sorted(book_snapshot.get("asks") or [], key=lambda x: x[0])
+        if self._level_cap > 0:
+            bids = bids[: self._level_cap]
+            asks = asks[: self._level_cap]
+        return {
+            "timestamp": event_ts_ms,
+            "bid_prices": [float(p) for p, _ in bids],
+            "bid_qtys": [float(q) for _, q in bids],
+            "ask_prices": [float(p) for p, _ in asks],
+            "ask_qtys": [float(q) for _, q in asks],
+        }
+
+    # ── Flush a disco ──────────────────────────────────────────────────────
+
+    async def _flush_async(self, *, raise_on_error: bool = False) -> None:
+        """Mueve ambos buffers a disco. Write-then-clear: solo se limpia lo escrito.
+
+        Protegido por `_flush_lock`: nunca dos flushes en paralelo sobre los
+        mismos Parquet diarios.
+        """
+        async with self._flush_lock:
+            if not self._diff_buffer and not self._checkpoint_buffer:
+                return
+            diff_buf = self._diff_buffer.copy()
+            ckpt_buf = self._checkpoint_buffer.copy()
+            n_diff, n_ckpt = len(diff_buf), len(ckpt_buf)
+            try:
+                await self._run_write_parquet_in_executor(diff_buf, ckpt_buf)
+            except Exception as exc:
+                logger.error(
+                    "DepthL2RawRecorder error en flush (%d diffs, %d checkpoints quedan en buffer): %s",
+                    len(self._diff_buffer), len(self._checkpoint_buffer), exc,
+                )
+                if raise_on_error:
+                    raise
+                return
+            del self._diff_buffer[:n_diff]
+            del self._checkpoint_buffer[:n_ckpt]
+
+    async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, self._write_parquet, diff_rows, ckpt_rows)
+        self._inflight_executor_futures.add(future)
+        try:
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                await asyncio.shield(future)
+                return
+        finally:
+            self._inflight_executor_futures.discard(future)
+
+    def _write_parquet(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
+        """Escribe/append filas a los Parquet diarios de diff/ y checkpoint/.
+
+        Nunca sobreescribe un Parquet existente si falla la lectura — si el
+        existente está corrupto, los datos nuevos van a un sidecar de
+        recuperación (`.recovery_<ns>.parquet`), mismo patrón que
+        DepthHFRecorder. Todas las escrituras: temp file + atomic replace.
+        """
+        if diff_rows:
+            self._write_rows_by_date(diff_rows, self._diff_dir, DIFF_COLS)
+        if ckpt_rows:
+            self._write_rows_by_date(ckpt_rows, self._checkpoint_dir, CHECKPOINT_COLS)
+
+    def _write_rows_by_date(self, rows: list[dict], out_dir: str, cols: list[str]) -> None:
+        by_date: dict[str, list[dict]] = defaultdict(list)
+        for row in rows:
+            date_str = datetime.fromtimestamp(
+                row["timestamp"] / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
+            by_date[date_str].append(row)
+
+        for date_str, date_rows in by_date.items():
+            path = os.path.join(out_dir, f"{date_str}.parquet")
+            new_df = pd.DataFrame(date_rows, columns=cols)
+
+            if os.path.exists(path):
+                try:
+                    existing = self._read_parquet_normalized(path)
+                    combined = pd.concat([existing, new_df], ignore_index=True)
+                    # Gotcha 2 (Engram #2330): dedup SOLO por subset=["timestamp"] —
+                    # drop_duplicates() con todas las columnas revienta con
+                    # TypeError: unhashable type en las columnas lista.
+                    combined.drop_duplicates(subset=["timestamp"], inplace=True)
+                    combined.sort_values("timestamp", inplace=True)
+                    combined.reset_index(drop=True, inplace=True)
+                except Exception as exc:
+                    recovery_ns = time.time_ns()
+                    sidecar = os.path.join(out_dir, f"{date_str}.recovery_{recovery_ns}.parquet")
+                    if os.path.exists(sidecar):
+                        for seq in range(1, 1000):
+                            alt = os.path.join(out_dir, f"{date_str}.recovery_{recovery_ns}_{seq}.parquet")
+                            if not os.path.exists(alt):
+                                sidecar = alt
+                                break
+                    logger.error(
+                        "DepthL2RawRecorder: Parquet existente corrupto %s: %s — "
+                        "NO se sobreescribe. Nuevos datos en sidecar: %s",
+                        path, exc, sidecar,
+                    )
+                    self._atomic_write(new_df, sidecar, out_dir)
+                    logger.debug(
+                        "DepthL2RawRecorder: %d filas en sidecar %s (día %s, original corrupto)",
+                        len(new_df), os.path.basename(sidecar), date_str,
+                    )
+                    continue
+            else:
+                combined = new_df
+
+            self._atomic_write(combined, path, out_dir)
+            logger.debug("DepthL2RawRecorder: %d filas en %s", len(combined), path)
+
+    @staticmethod
+    def _atomic_write(df: pd.DataFrame, path: str, tmp_dir: str) -> None:
+        fd, tmp = tempfile.mkstemp(suffix=".parquet", dir=tmp_dir)
+        os.close(fd)
+        try:
+            df.to_parquet(tmp, compression="snappy", index=False)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _read_parquet_normalized(path: str) -> pd.DataFrame:
+        """Lee un Parquet nested y normaliza las list-columns.
+
+        Gotcha 1 (Engram #2330): las columnas lista vuelven como
+        `numpy.ndarray`, no `list` — se normalizan a `list` en TODAS las
+        lecturas para mantener una convención consistente.
+        """
+        df = pd.read_parquet(path)
+        for col in _LIST_COLS:
+            if col in df.columns:
+                df[col] = df[col].apply(lambda v: list(v) if v is not None else [])
+        return df
+
+    # ── Control (start / stop / shutdown) ───────────────────────────────────
+
+    def _normalize_writer_marker_metadata(self, metadata: object) -> tuple[dict | None, int | None]:
+        if not isinstance(metadata, dict):
+            return None, None
+        raw_pid = metadata.get("pid")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            return metadata, None
+        if pid <= 0:
+            return metadata, None
+        return metadata, pid
+
+    def _create_writer_marker(self, marker_path: str, json_module) -> None:
+        fd = os.open(marker_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json_module.dump({
+                "pid": os.getpid(),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            }, f)
+
+    def _replace_stale_writer_marker(self, marker_path: str, json_module) -> bool:
+        try:
+            os.remove(marker_path)
+        except OSError:
+            pass
+        try:
+            self._create_writer_marker(marker_path, json_module)
+            return True
+        except FileExistsError:
+            return False
+
+    def _marker_is_fresh(self, marker_path: str) -> bool:
+        try:
+            age_s = max(0.0, time.time() - os.path.getmtime(marker_path))
+        except OSError:
+            return False
+        return age_s < WRITER_MARKER_CORRUPT_GRACE_S
+
+    async def start(self) -> bool:
+        """Inicia grabación. Retorna False si ya activo o writer_lock ocupado.
+
+        Adquiere marker atómico propio (O_CREAT|O_EXCL) en
+        depth_l2_raw/.writer_lock — independiente de los locks de
+        DepthHFRecorder y DepthRecorder, no los toca ni los lee.
+        """
+        import json as _json
+
+        if self._running:
+            return False
+
+        os.makedirs(self._diff_dir, exist_ok=True)
+        os.makedirs(self._checkpoint_dir, exist_ok=True)
+
+        marker_path = self._writer_marker_path
+        try:
+            self._create_writer_marker(marker_path, _json)
+        except FileExistsError:
+            try:
+                with open(marker_path, encoding="utf-8") as mf:
+                    raw_existing = _json.loads(mf.read())
+                existing, holder_pid = self._normalize_writer_marker_metadata(raw_existing)
+                if holder_pid is not None:
+                    try:
+                        import subprocess as _sp
+                        result = _sp.run(
+                            ["tasklist", "/FI", f"PID eq {holder_pid}", "/NH"],
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        pid_alive = str(holder_pid) in result.stdout
+                    except Exception:
+                        pid_alive = False
+
+                    if pid_alive:
+                        logger.error(
+                            "DepthL2RawRecorder: writer marker ocupado por PID %d (vivo desde %s). "
+                            "start() rechazado.",
+                            holder_pid, (existing or {}).get("started_at", "desconocido"),
+                        )
+                        return False
+                    logger.warning(
+                        "DepthL2RawRecorder: writer marker stale (PID %d muerto) — removiendo y adquiriendo",
+                        holder_pid,
+                    )
+                    if not self._replace_stale_writer_marker(marker_path, _json):
+                        logger.error(
+                            "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
+                        )
+                        return False
+                else:
+                    if self._marker_is_fresh(marker_path):
+                        logger.warning(
+                            "DepthL2RawRecorder: writer marker parcial/corrupto pero fresco — "
+                            "preservando y rechazando start()"
+                        )
+                        return False
+                    logger.warning("DepthL2RawRecorder: writer marker corrupto (sin PID) — removiendo")
+                    if not self._replace_stale_writer_marker(marker_path, _json):
+                        logger.error(
+                            "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
+                        )
+                        return False
+            except (OSError, ValueError, KeyError):
+                if self._marker_is_fresh(marker_path):
+                    logger.warning(
+                        "DepthL2RawRecorder: writer marker parcial/corrupto pero fresco — "
+                        "preservando y rechazando start()"
+                    )
+                    return False
+                logger.warning("DepthL2RawRecorder: writer marker corrupto — removiendo")
+                if not self._replace_stale_writer_marker(marker_path, _json):
+                    logger.error(
+                        "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
+                    )
+                    return False
+
+        logger.info("DepthL2RawRecorder: writer marker adquirido (PID %d)", os.getpid())
+
+        self._log_recovery_sidecars()
+
+        self._running = True
+        self._recording_since = datetime.now(timezone.utc)
+        self._session_diffs = 0
+        self._session_checkpoints = 0
+        self._last_checkpoint_ts_ms = None
+        logger.info(
+            "DepthL2RawRecorder iniciado — diff/checkpoint_interval_s=%.1f → %s",
+            self._checkpoint_interval_s, self._base_dir,
+        )
+        return True
+
+    async def stop(self) -> dict:
+        """Detiene grabación, flush final, libera writer marker. Retorna resumen."""
+        if not self._running and not self._stop_failure:
+            return {"status": "already_stopped"}
+        self._running = False
+
+        await self._drain_flush_tasks()
+        self._flush_task = None
+
+        try:
+            await self._flush_async(raise_on_error=True)
+        except Exception as exc:
+            pending_diff = len(self._diff_buffer)
+            pending_ckpt = len(self._checkpoint_buffer)
+            self._stop_failure = {
+                "status": "stop_failed",
+                "reason": "final_flush_failed",
+                "error": str(exc),
+                "pending_diff_count": pending_diff,
+                "pending_checkpoint_count": pending_ckpt,
+                "dirty_buffer": (pending_diff + pending_ckpt) > 0,
+                "writer_lock_released": False,
+            }
+            logger.error(
+                "DepthL2RawRecorder stop falló: flush final no persistió %d diffs / %d checkpoints: %s",
+                pending_diff, pending_ckpt, exc,
+            )
+            return dict(self._stop_failure)
+
+        duration_min = 0.0
+        if self._recording_since:
+            duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
+
+        self._release_writer_marker()
+        self._stop_failure = None
+
+        summary = {
+            "status": "stopped",
+            "session_duration_minutes": round(duration_min, 1),
+            "session_diffs": self._session_diffs,
+            "session_checkpoints": self._session_checkpoints,
+            "diff_dir": self._diff_dir,
+            "checkpoint_dir": self._checkpoint_dir,
+        }
+        logger.info(
+            "DepthL2RawRecorder detenido: %d diffs, %d checkpoints (%.1f min)",
+            self._session_diffs, self._session_checkpoints, duration_min,
+        )
+        return summary
+
+    def _release_writer_marker(self) -> None:
+        marker_path = self._writer_marker_path
+        if os.path.exists(marker_path):
+            try:
+                with open(marker_path, encoding="utf-8") as fh:
+                    raw_marker_data = json.load(fh)
+                marker_data, marker_pid = self._normalize_writer_marker_metadata(raw_marker_data)
+                if marker_pid is None:
+                    logger.warning("DepthL2RawRecorder: writer marker preservado — metadata inválida")
+                    return
+                if marker_pid != os.getpid():
+                    logger.warning(
+                        "DepthL2RawRecorder: writer marker preservado — pertenece al PID %d, no al actual %d",
+                        marker_pid, os.getpid(),
+                    )
+                    return
+                os.remove(marker_path)
+                logger.debug("DepthL2RawRecorder: writer marker liberado")
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                logger.warning("DepthL2RawRecorder: no se pudo verificar/liberar writer marker — %s", exc)
+
+    async def _drain_flush_tasks(self) -> None:
+        current = asyncio.current_task()
+        if self._flush_task is not None and not self._flush_task.done() and self._flush_task is not current:
+            try:
+                await self._flush_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("DepthL2RawRecorder: flush task falló durante el drenaje — %s", exc)
+
+        if self._inflight_executor_futures:
+            pending = tuple(self._inflight_executor_futures)
+            await asyncio.gather(*(asyncio.shield(future) for future in pending), return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        """Flush de seguridad al cerrar el backend."""
+        if self._running:
+            await self.stop()
+        else:
+            await self._drain_flush_tasks()
+            self._flush_task = None
+            if self._diff_buffer or self._checkpoint_buffer:
+                logger.info(
+                    "DepthL2RawRecorder shutdown: flushing %d diffs / %d checkpoints pendientes",
+                    len(self._diff_buffer), len(self._checkpoint_buffer),
+                )
+                await self._flush_async()
+
+    # ── Retención / prune ────────────────────────────────────────────────────
+
+    async def delete_before(self, before_date: str | None = None) -> dict:
+        """Elimina archivos Parquet (diff/ + checkpoint/) anteriores a before_date.
+
+        Args:
+            before_date: Fecha límite exclusiva (YYYY-MM-DD). Si es None, se
+                calcula desde `retention_days` (hoy - retention_days), UTC.
+
+        Housekeeping de retención — NO afecta valores de indicadores
+        publicados ni decisiones del signal_engine, por eso usar wall-clock
+        acá (fecha de hoy) no viola la regla de fidelity (que aplica a
+        decisiones que afectan la salida del pipeline de indicadores).
+
+        Returns:
+            {deleted_files, freed_mb, remaining_files} (agregado diff+checkpoint)
+        """
+        if before_date is None:
+            from datetime import timedelta
+            cutoff = datetime.now(timezone.utc) - timedelta(days=self._retention_days)
+            before_date = cutoff.strftime("%Y-%m-%d")
+
+        deleted = 0
+        freed_bytes = 0
+        remaining = 0
+        for subdir in (self._diff_dir, self._checkpoint_dir):
+            if not os.path.isdir(subdir):
+                continue
+            for fname in sorted(os.listdir(subdir)):
+                if not self._is_canonical_day_parquet(fname):
+                    continue
+                date_str = fname.replace(".parquet", "")
+                fpath = os.path.join(subdir, fname)
+                if date_str < before_date:
+                    freed_bytes += os.path.getsize(fpath)
+                    os.remove(fpath)
+                    deleted += 1
+                    logger.info("DepthL2RawRecorder: eliminado %s", fpath)
+                else:
+                    remaining += 1
+
+        return {
+            "deleted_files": deleted,
+            "freed_mb": round(freed_bytes / 1024 / 1024, 2),
+            "remaining_files": remaining,
+        }
+
+    # ── Status / Info ─────────────────────────────────────────────────────
+
+    def get_status(self) -> dict:
+        duration_min = 0.0
+        if self._running and self._recording_since:
+            duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
+
+        writer_lock = os.path.exists(self._writer_marker_path)
+        stop_failed = self._stop_failure is not None
+        status = "running" if self._running else ("stop_failed" if stop_failed else "stopped")
+
+        return {
+            "status": status,
+            "running": self._running,
+            "stop_failed": stop_failed,
+            "stop_failure_reason": (self._stop_failure or {}).get("reason"),
+            "recording_since": (
+                self._recording_since.isoformat() if (self._running and self._recording_since) else None
+            ),
+            "current_session_diffs": self._session_diffs if self._running else 0,
+            "current_session_checkpoints": self._session_checkpoints if self._running else 0,
+            "current_session_duration_minutes": round(duration_min, 1),
+            "writer_lock": writer_lock,
+            "pending_diff_count": len(self._diff_buffer),
+            "pending_checkpoint_count": len(self._checkpoint_buffer),
+            "dirty_buffer": (len(self._diff_buffer) + len(self._checkpoint_buffer)) > 0,
+            "config": {
+                "checkpoint_interval_s": self._checkpoint_interval_s,
+                "retention_days": self._retention_days,
+                "level_cap": self._level_cap,
+                "buffer_size": self._buffer_size,
+                "fmt": self._fmt,
+            },
+            "diff_dir": self._diff_dir,
+            "checkpoint_dir": self._checkpoint_dir,
+        }
+
+    @property
+    def _base_dir(self) -> str:
+        return os.path.join(self._data_dir, self._symbol, "depth_l2_raw")
+
+    @property
+    def _diff_dir(self) -> str:
+        return os.path.join(self._base_dir, "diff")
+
+    @property
+    def _checkpoint_dir(self) -> str:
+        return os.path.join(self._base_dir, "checkpoint")
+
+    @property
+    def _writer_marker_path(self) -> str:
+        return os.path.join(self._base_dir, ".writer_lock")
+
+    def _log_recovery_sidecars(self) -> None:
+        if not os.path.isdir(self._base_dir):
+            return
+        sidecars_found = 0
+        for subdir in (self._diff_dir, self._checkpoint_dir):
+            if not os.path.isdir(subdir):
+                continue
+            for fname in sorted(os.listdir(subdir)):
+                if "recovery_" not in fname or not fname.endswith(".parquet"):
+                    continue
+                logger.warning(
+                    "DepthL2RawRecorder: recovery sidecar encontrado — %s. "
+                    "Revisar y eliminar manualmente. NO se auto-mergea.",
+                    os.path.join(subdir, fname),
+                )
+                sidecars_found += 1
+        if sidecars_found:
+            logger.warning(
+                "DepthL2RawRecorder: %d recovery sidecar(s) pendientes de revisión manual",
+                sidecars_found,
+            )
+
+    @staticmethod
+    def _is_canonical_day_parquet(fname: str) -> bool:
+        return fname.endswith(".parquet") and ".recovery_" not in fname
