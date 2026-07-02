@@ -1,0 +1,173 @@
+"""Tests for the paper-trade-persistence graceful-shutdown fix in
+scripts/run_live_nautilus.py.
+
+Guards the ORDERING bug: the pre-fix _PublisherThread.stop() overwrote
+snapshot.json with a slim {"status": "offline"} sentinel, discarding
+trade_history at the exact moment a graceful shutdown force-closes any open
+position (on_stop() -> close_all_positions(), appending the final trade).
+
+This module imports scripts/run_live_nautilus.py directly. Only the
+top-level imports (stdlib) are required — nautilus_trader imports inside the
+module are function-local, so this does NOT require the .venv-nautilus
+interpreter to import successfully. It is still recommended to run these
+tests under .venv-nautilus per docs/NAUTILUS_BACKTESTER_USAGE.md conventions.
+
+Run:
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+        -m pytest backend_nautilus/tests/test_live_shutdown_persistence.py -q --tb=short
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+def _load_module():
+    """Import scripts/run_live_nautilus.py as a standalone module.
+
+    scripts/ is not normally a package, so we add its parent (worktree root)
+    and the scripts dir itself to sys.path for the duration of the import.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    scripts_dir = repo_root / "scripts"
+    added = []
+    for p in (str(repo_root), str(scripts_dir)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+            added.append(p)
+    try:
+        return importlib.import_module("run_live_nautilus")
+    finally:
+        for p in added:
+            sys.path.remove(p)
+
+
+@pytest.fixture(scope="module")
+def rln():
+    return _load_module()
+
+
+class _FakeRegistry:
+    def get(self, key):
+        return None
+
+
+def _make_publisher(rln_mod, snapshot_path: Path, ledger: list):
+    """Build a _PublisherThread wired to a fake native-ledger strategy.
+
+    _sim=None routes _build_snapshot() down the nautilus_trade_fill (native)
+    path, reading trade_history from native_trades_for_metrics() — exactly
+    the path a real paper session uses.
+    """
+    strategy = SimpleNamespace(
+        _sim=None,
+        _native_current_equity=1042.50,
+        _current_position=None,
+        signals=[],
+        native_trades_for_metrics=lambda: list(ledger),
+        is_exit_wedged=lambda: False,
+    )
+    args = argparse.Namespace(strategy="momentum_long", testnet=True, session_id="test_session")
+    publisher = rln_mod._PublisherThread(
+        strategy=strategy,
+        registry=_FakeRegistry(),
+        args=args,
+        start_ts=time.time(),
+        initial_capital=1000.0,
+        snapshot_file=str(snapshot_path),
+        snapshot_file_tmp=str(snapshot_path) + ".tmp",
+        reconciliation=None,
+    )
+    return publisher
+
+
+def test_stop_does_not_write_snapshot(rln, tmp_path):
+    """publisher.stop() must NOT touch snapshot.json — proves the destructive
+    slim-sentinel write was removed."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger = [{"id": 1, "pnl_net": 10.0, "duration_seconds": 60}]
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+
+    publisher.stop()
+
+    assert not snapshot_path.exists(), (
+        "stop() must not write a snapshot — write_final_snapshot() is the "
+        "sole authoritative writer, called AFTER node.stop()"
+    )
+    assert publisher._stop_event.is_set()
+
+
+def test_write_final_snapshot_after_stop_includes_trade_appended_post_stop(rln, tmp_path):
+    """The final trade appended to the ledger AFTER publisher.stop() (simulating
+    on_stop()'s close_all_positions()) must still land in the persisted
+    offline snapshot when write_final_snapshot() runs afterwards. This is the
+    ordering-bug regression guard."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger = [{"id": 1, "pnl_net": 10.0, "duration_seconds": 60}]
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+
+    # 1) Graceful shutdown signals stop() first — must not write anything.
+    publisher.stop()
+    assert not snapshot_path.exists()
+
+    # 2) node.stop() fires on_stop() -> close_all_positions(), appending the
+    #    FINAL forced-close trade to the native ledger AFTER publisher.stop().
+    ledger.append({
+        "id": 2,
+        "pnl_net": -12.5,
+        "duration_seconds": 300,
+    })
+
+    # 3) main()'s finally block calls write_final_snapshot() AFTER node.stop().
+    publisher.write_final_snapshot()
+
+    assert snapshot_path.exists()
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert data["status"] == "offline"
+    trade_ids = [t["id"] for t in data["trade_history"]]
+    assert trade_ids == [1, 2], (
+        f"Expected both trades (including the post-stop() final trade), got {trade_ids}"
+    )
+    assert data["trade_history"][1]["pnl_net"] == -12.5, (
+        "The post-stop() final trade's pnl_net must be captured intact"
+    )
+
+
+def test_write_final_snapshot_never_raises_on_broken_strategy(rln, tmp_path):
+    """write_final_snapshot() is best-effort: even if _build_snapshot() raises
+    internally, the method itself must not propagate an exception so shutdown
+    always completes."""
+    snapshot_path = tmp_path / "snapshot.json"
+
+    class _BrokenStrategy:
+        _sim = None
+
+        def native_trades_for_metrics(self):
+            raise RuntimeError("boom")
+
+    args = argparse.Namespace(strategy="momentum_long", testnet=True, session_id="test_session")
+    publisher = rln._PublisherThread(
+        strategy=_BrokenStrategy(),
+        registry=_FakeRegistry(),
+        args=args,
+        start_ts=time.time(),
+        initial_capital=1000.0,
+        snapshot_file=str(snapshot_path),
+        snapshot_file_tmp=str(snapshot_path) + ".tmp",
+        reconciliation=None,
+    )
+
+    # Must not raise — _build_snapshot() catches the ledger-read exception
+    # internally and falls back to an empty trade_history.
+    publisher.write_final_snapshot()
+
+    assert snapshot_path.exists()
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert data["status"] == "offline"

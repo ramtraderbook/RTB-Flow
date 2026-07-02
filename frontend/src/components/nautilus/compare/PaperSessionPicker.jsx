@@ -1,9 +1,12 @@
 /**
- * PaperSessionPicker — selects one RUNNING Nautilus paper session.
+ * PaperSessionPicker — selects one Nautilus paper session, RUNNING or
+ * stopped/offline (offline sessions now persist their full trade_history on
+ * graceful shutdown — see scripts/run_live_nautilus.py _PublisherThread).
  *
- * Reuses useNautilusSessions() (list of running sessions) and
+ * Reuses useNautilusSessions() (list of running + offline sessions) and
  * useNautilusSessionState(sessionId) (per-session snapshot, trade_history).
- * No new backend endpoint (locked non-goal).
+ * No new backend endpoint — /sessions/{id}/state already serves offline
+ * snapshots as-is.
  *
  * Props:
  *   selectedSessionId — currently selected session_id (or null)
@@ -26,12 +29,15 @@ function fmtSessionStart(sessionId) {
 
 export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTradesChange }) {
   const { sessions, isLoading } = useNautilusSessions()
-  const running = useMemo(() => sessions.filter((s) => s.status === 'running'), [sessions])
+  const selectable = useMemo(
+    () => sessions.filter((s) => s.status === 'running' || s.status === 'offline'),
+    [sessions],
+  )
   const { state } = useNautilusSessionState(selectedSessionId || null)
 
   const selectedSummary = useMemo(
-    () => running.find((s) => s.session_id === selectedSessionId) || null,
-    [running, selectedSessionId],
+    () => selectable.find((s) => s.session_id === selectedSessionId) || null,
+    [selectable, selectedSessionId],
   )
 
   // Propagate trade_history whenever the polled state changes for the selected session.
@@ -53,8 +59,8 @@ export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTr
     return <div style={S.hint}>Cargando sesiones paper…</div>
   }
 
-  if (running.length === 0) {
-    return <div style={S.empty}>No hay sesiones paper en ejecución.</div>
+  if (selectable.length === 0) {
+    return <div style={S.empty}>No hay sesiones paper (en ejecución o detenidas).</div>
   }
 
   return (
@@ -62,11 +68,13 @@ export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTr
       <label style={S.label}>SESIÓN PAPER</label>
       <select style={S.select} value={selectedSessionId || ''} onChange={handleChange}>
         <option value="">— seleccionar sesión —</option>
-        {running.map((s) => {
+        {selectable.map((s) => {
           const start = fmtSessionStart(s.session_id)
+          const indicator = s.status === 'running' ? '●' : '○'
+          const label = s.status === 'running' ? 'inicio' : 'detenida'
           return (
             <option key={s.session_id} value={s.session_id}>
-              {s.strategy || s.session_id}{start ? ` · inicio ${start}` : ''}
+              {indicator} {s.strategy || s.session_id}{start ? ` · ${label} ${start}` : ''}
             </option>
           )
         })}
