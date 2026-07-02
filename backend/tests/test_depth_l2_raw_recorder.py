@@ -483,6 +483,89 @@ def test_env_config_invalid_value_falls_back_to_default(monkeypatch, caplog) -> 
     assert rec._retention_days == 7  # default preservado
 
 
+def test_env_config_negative_retention_days_falls_back_to_default(monkeypatch) -> None:
+    """A negative retention pushes delete_before()'s cutoff into the future,
+    which would delete ALL dated files on a later manual /clean call — a
+    typo on the VPS must not be able to destroy data. Must warn + fall back."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "-5")
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "retention_days" not in config
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._retention_days == 7  # default preservado
+
+
+def test_env_config_zero_retention_days_falls_back_to_default(monkeypatch) -> None:
+    """retention_days=0 is also out of bounds (must be > 0, not >= 0)."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "0")
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "retention_days" not in config
+
+
+def test_env_config_zero_checkpoint_interval_falls_back_to_default(monkeypatch) -> None:
+    """checkpoint_interval_s must be > 0 — zero/negative breaks checkpoint cadence."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.setenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", "0")
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "checkpoint_interval_s" not in config
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._checkpoint_interval_s == 1.0  # default preservado
+
+
+def test_env_config_negative_checkpoint_interval_falls_back_to_default(monkeypatch) -> None:
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.setenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", "-1.5")
+    monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "checkpoint_interval_s" not in config
+
+
+def test_env_config_negative_level_cap_falls_back_to_default(monkeypatch) -> None:
+    """level_cap must be >= 0 (0 = uncapped) — negative has no valid meaning."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.setenv("DEPTH_L2_RAW_LEVEL_CAP", "-10")
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert "level_cap" not in config
+
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
+    assert rec._level_cap == 0  # default preservado
+
+
+def test_env_config_zero_level_cap_is_valid(monkeypatch) -> None:
+    """level_cap=0 is the documented 'uncapped' default — must NOT be rejected
+    (bound is >= 0, not > 0)."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
+    monkeypatch.setenv("DEPTH_L2_RAW_LEVEL_CAP", "0")
+
+    config = _depth_l2_raw_recorder_config_from_env()
+    assert config == {"level_cap": 0}
+
+
 def test_status_surfaces_effective_config(tmp_path) -> None:
     """get_status() ya expone retention_days/checkpoint_interval_s/level_cap
     bajo 'config' — el operador puede verificar en el VPS qué está corriendo
