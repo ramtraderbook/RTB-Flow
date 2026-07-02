@@ -6,8 +6,9 @@
  * sampler (useSparklineSampler) empuja el valor de cada serie. Consecuencia:
  * arranca vacío al cargar y muestra la TENDENCIA RECIENTE en vivo (no histórico).
  *
- * Cada serie tiene un getter sobre indicators.orderflow, así se pueden trackear
- * valores DERIVADOS (ej. net = buy - sell) además de claves crudas.
+ * Cada serie tiene un getter sobre un snapshot { of, oi } (orderflow + objeto oi),
+ * así se pueden trackear valores DERIVADOS (ej. net = buy - sell) y de otras
+ * fuentes (ej. oi.value) además de claves crudas de orderflow.
  */
 
 import { create } from 'zustand'
@@ -22,28 +23,32 @@ function netOf(a, b) {
   return av - bv
 }
 
-// Series a trackear por TF (id del buffer + getter sobre orderflow):
+// Series a trackear (id del buffer + getter sobre el snapshot { of, oi }):
 //   cvd_{tf}        → curva acumulada del CVD (tendencia lenta)
 //   delta_{tf}      → delta por-barra (dinámico)
 //   imb_net_{tf}    → net imbalance (buy_count - sell_count)
 //   absorp_net_{tf} → net absorción (buy - sell)
-export const SPARK_SERIES = TIMEFRAMES.flatMap((tf) => [
-  { id: `cvd_${tf}`, get: (of) => of[`cvd_${tf}`] },
-  { id: `delta_${tf}`, get: (of) => of[`delta_${tf}`] },
-  { id: `imb_net_${tf}`, get: (of) => netOf(of[`imbalance_buy_count_${tf}`], of[`imbalance_sell_count_${tf}`]) },
-  { id: `absorp_net_${tf}`, get: (of) => netOf(of[`absorption_buy_${tf}`], of[`absorption_sell_${tf}`]) },
-])
+//   oi_value        → open interest crudo (métrica global, no por-TF)
+export const SPARK_SERIES = [
+  ...TIMEFRAMES.flatMap((tf) => [
+    { id: `cvd_${tf}`, get: ({ of }) => of[`cvd_${tf}`] },
+    { id: `delta_${tf}`, get: ({ of }) => of[`delta_${tf}`] },
+    { id: `imb_net_${tf}`, get: ({ of }) => netOf(of[`imbalance_buy_count_${tf}`], of[`imbalance_sell_count_${tf}`]) },
+    { id: `absorp_net_${tf}`, get: ({ of }) => netOf(of[`absorption_buy_${tf}`], of[`absorption_sell_${tf}`]) },
+  ]),
+  { id: 'oi_value', get: ({ oi }) => oi?.value },
+]
 
 const useSparklineStore = create((set) => ({
   buffers: {}, // id -> number[]
 
-  /** Empuja el valor actual de cada serie desde indicators.orderflow. */
-  sample: (of) => set((s) => {
-    if (!of) return s
+  /** Empuja el valor actual de cada serie desde un snapshot { of, oi }. */
+  sample: (snapshot) => set((s) => {
+    if (!snapshot || !snapshot.of) return s
     let changed = false
     const buffers = { ...s.buffers }
     for (const serie of SPARK_SERIES) {
-      const v = serie.get(of)
+      const v = serie.get(snapshot)
       if (v == null || !Number.isFinite(v)) continue
       const prev = buffers[serie.id] || []
       // Un sample por tick (el sampler ya se dispara solo al cambiar indicadores).

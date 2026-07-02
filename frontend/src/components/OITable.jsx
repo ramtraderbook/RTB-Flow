@@ -1,4 +1,6 @@
 import useStore from '../hooks/useStore'
+import useSparklineStore from '../stores/sparklineStore'
+import Sparkline from './Sparkline'
 import { formatNumber, formatTimeMs } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
 
@@ -166,6 +168,7 @@ function FlushPanel({ flush }) {
 
 export default function OITable() {
   const oi = useStore((s) => s.oi)
+  const oiSpark = useSparklineStore((s) => s.buffers.oi_value)
 
   // Colors for change values
   const changeColor = (val) => (val >= 0 ? GREEN : RED)
@@ -178,14 +181,11 @@ export default function OITable() {
   })()
 
   return (
-    <div className="rounded" style={{ backgroundColor: BG, border: `1px solid ${BORDER}` }}>
+    <div className="rounded bg-panel border border-border">
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center gap-2"
-        style={{ borderBottom: `1px solid ${BORDER}` }}
-      >
+      <div className="px-4 py-2 flex items-center gap-2 border-b border-border">
         <div className="w-1 h-4 rounded" style={{ backgroundColor: YELLOW }} />
-        <span className="text-sm font-semibold tracking-widest" style={{ color: GRAY }}>
+        <span className="text-sm font-semibold tracking-widest text-fg-dim">
           OPEN INTEREST
         </span>
         <span className="text-[10px]" style={{ color: GRAY }}>
@@ -201,6 +201,10 @@ export default function OITable() {
               {formatNumber(oi.value, 2)}
             </span>
             <span className="text-xs" style={{ color: GRAY }}>BTC</span>
+            {/* Sparkline de tendencia del OI (acumulado en vivo) */}
+            <span className="ml-auto self-center" title="Tendencia OI (en vivo)">
+              <Sparkline data={oiSpark} width={80} height={18} />
+            </span>
           </div>
 
           {/* 24h Range Bar */}

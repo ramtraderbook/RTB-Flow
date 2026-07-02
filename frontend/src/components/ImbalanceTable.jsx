@@ -110,26 +110,19 @@ export default function ImbalanceTable() {
 
   return (
     <div
-      className="rounded"
+      className="rounded flex flex-col h-full bg-panel-alt"
       style={{
-        backgroundColor: '#0d1117',
-        border: anyStacked ? '1px solid #22c55e' : '1px solid #1e293b',
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
+        border: anyStacked ? '1px solid #22c55e' : '1px solid var(--color-border)',
       }}
     >
       {/* Header */}
-      <div
-        className="px-4 py-2 flex items-center justify-between flex-shrink-0"
-        style={{ borderBottom: '1px solid #1e293b' }}
-      >
+      <div className="px-4 py-2 flex items-center justify-between flex-shrink-0 border-b border-border">
         <div className="flex items-center gap-2">
           <div className="w-1 h-4 rounded" style={{ backgroundColor: '#f59e0b' }} />
-          <span className="text-sm font-semibold tracking-widest" style={{ color: '#94a3b8' }}>
+          <span className="text-sm font-semibold tracking-widest text-fg-dim">
             IMBALANCE
           </span>
-          <span className="text-[10px]" style={{ color: '#94a3b8' }}>
+          <span className="text-[10px] text-fg-dim">
             <InfoTooltip label="?" content={TOOLTIP_IMBALANCE} align="left" />
           </span>
         </div>

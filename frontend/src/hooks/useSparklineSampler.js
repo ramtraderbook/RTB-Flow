@@ -15,12 +15,14 @@ import useSparklineStore from '../stores/sparklineStore'
 export default function useSparklineSampler() {
   useEffect(() => {
     const sample = useSparklineStore.getState().sample
+    const snap = (st) => ({ of: st.indicators?.orderflow, oi: st.oi })
     // Sembrar con el snapshot actual al montar.
-    sample(useStore.getState().indicators?.orderflow)
+    sample(snap(useStore.getState()))
 
+    // Re-muestrear cuando cambian indicadores O el objeto oi (fuentes distintas).
     const unsubscribe = useStore.subscribe((state, prev) => {
-      if (state.indicators === prev.indicators) return
-      sample(state.indicators?.orderflow)
+      if (state.indicators === prev.indicators && state.oi === prev.oi) return
+      sample(snap(state))
     })
     return unsubscribe
   }, [])
