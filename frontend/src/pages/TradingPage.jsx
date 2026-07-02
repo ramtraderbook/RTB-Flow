@@ -202,18 +202,33 @@ export default function TradingPage() {
   const col5Ref = useRef(null)
   const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
   const [helpOpen, setHelpOpen] = useState(false)
+  // Focus mode: columna a pantalla completa (null = layout normal). activeCol
+  // recuerda la última columna seleccionada con 1-5 para que `f` sepa cuál enfocar.
+  const [focusedCol, setFocusedCol] = useState(null)
+  const [activeCol, setActiveCol] = useState(1)
   const toggleTapePaused = useUiStore((s) => s.toggleTapePaused)
 
-  // Atajos: 1-5 enfocan columnas, Space pausa el tape, ? abre la ayuda.
+  // Selecciona una columna (1-5): si hay foco activo, cambia el foco a esa
+  // columna; si no, hace scroll + highlight (comportamiento normal).
+  const selectColumn = (n) => {
+    setActiveCol(n)
+    if (focusedCol !== null) setFocusedCol(n)
+    else focusColumn(n)
+  }
+
+  // Atajos: 1-5 seleccionan/enfocan columnas, f alterna pantalla completa,
+  // Space pausa el tape, ? abre la ayuda, Escape sale del foco o cierra la ayuda.
   useHotkeys({
-    '1': () => focusColumn(1),
-    '2': () => focusColumn(2),
-    '3': () => focusColumn(3),
-    '4': () => focusColumn(4),
-    '5': () => focusColumn(5),
+    '1': () => selectColumn(1),
+    '2': () => selectColumn(2),
+    '3': () => selectColumn(3),
+    '4': () => selectColumn(4),
+    '5': () => selectColumn(5),
+    'f': () => setFocusedCol((c) => (c === null ? activeCol : null)),
+    'F': () => setFocusedCol((c) => (c === null ? activeCol : null)),
     ' ': () => toggleTapePaused(),
     '?': () => setHelpOpen((o) => !o),
-    'Escape': () => setHelpOpen(false),
+    'Escape': () => { if (focusedCol !== null) setFocusedCol(null); else setHelpOpen(false) },
   })
 
   useEffect(() => {
@@ -337,6 +352,7 @@ export default function TradingPage() {
       >
         <div
           className="responsive-grid"
+          data-focused={focusedCol ?? undefined}
           style={{
             height: '100%',
             display: 'grid',
@@ -441,6 +457,26 @@ export default function TradingPage() {
           flex-shrink: 0;
         }
 
+        /* Focus mode: una columna a pantalla completa, el resto oculto.
+           Los !important son necesarios para ganarle a los estilos inline
+           (width/minWidth/display) de cada wrapper de columna. */
+        .responsive-grid[data-focused] {
+          grid-template-columns: 1fr !important;
+          min-width: 0 !important;
+        }
+        .responsive-grid[data-focused] > [data-col] {
+          display: none !important;
+        }
+        .responsive-grid[data-focused="1"] > [data-col="1"],
+        .responsive-grid[data-focused="2"] > [data-col="2"],
+        .responsive-grid[data-focused="3"] > [data-col="3"],
+        .responsive-grid[data-focused="4"] > [data-col="4"],
+        .responsive-grid[data-focused="5"] > [data-col="5"] {
+          display: flex !important;
+          width: 100% !important;
+          min-width: 0 !important;
+        }
+
         .indicator-panel-shell {
           min-width: 0;
           width: 100%;
@@ -476,6 +512,38 @@ export default function TradingPage() {
           }
         }
       `}</style>
+
+      {focusedCol !== null && (
+        <div
+          className="font-mono"
+          style={{
+            position: 'fixed',
+            top: 70,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 100000,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '4px 12px',
+            fontSize: '11px',
+            color: 'var(--color-text)',
+            background: 'var(--color-panel-alt)',
+            border: '1px solid var(--color-focus-ring)',
+            borderRadius: 6,
+            boxShadow: '0 6px 20px rgba(0,0,0,0.6)',
+          }}
+        >
+          <span>⛶ Foco: columna {focusedCol}</span>
+          <button
+            type="button"
+            onClick={() => setFocusedCol(null)}
+            style={{ color: 'var(--color-text-secondary)', background: 'transparent', border: '1px solid var(--color-border)', borderRadius: 4, cursor: 'pointer', fontSize: '10px', padding: '1px 6px' }}
+          >
+            Esc / f para salir
+          </button>
+        </div>
+      )}
 
       <HotkeysHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
     </>

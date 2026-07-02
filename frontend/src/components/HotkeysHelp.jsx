@@ -6,8 +6,10 @@ import { createPortal } from 'react-dom'
  */
 
 const SHORTCUTS = [
-  { keys: ['1', '–', '5'], desc: 'Enfocar columna 1 a 5' },
+  { keys: ['1', '–', '5'], desc: 'Seleccionar columna 1 a 5' },
+  { keys: ['f'], desc: 'Columna a pantalla completa (foco)' },
   { keys: ['Space'], desc: 'Pausar / reanudar el tape' },
+  { keys: ['Esc'], desc: 'Salir del foco / cerrar ayuda' },
   { keys: ['?'], desc: 'Mostrar / ocultar esta ayuda' },
 ]
 
