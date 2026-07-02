@@ -42,6 +42,7 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     # ── Módulo 3.1 — Order Flow ──
     CoverageEntry("cvd_*", "3.1", "CVDActor", "test_cvd_parity.py", "ready"),
     CoverageEntry("delta_*", "3.1", "DeltaActor", "test_delta_parity.py", "ready"),
+    CoverageEntry("flow_ema_*", "3.1", "FlowEmaActor", "test_flow_ema_parity.py", "ready", "EMA of bar-close delta_{tf}; no daily reset; cold ~period bars; Nautilus-only."),
     CoverageEntry("aggressive_*", "3.1", "AggressiveOrderTrackerActor", "test_aggressive_parity.py", "ready"),
     CoverageEntry("absorption_*", "3.1", "AbsorptionActor", "test_absorption_parity.py", "ready"),
     CoverageEntry("imbalance_*", "3.1", "ImbalanceActor", "test_imbalance_parity.py", "ready"),

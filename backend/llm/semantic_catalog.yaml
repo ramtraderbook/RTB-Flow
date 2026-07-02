@@ -6452,6 +6452,57 @@ orderflow:
       Valor crudo de VPIN (promedio del desequilibrio buy/sell en buckets de volumen
       fijo, ventana rolling). None hasta completar la ventana rolling de buckets.
 
+  # --- Flow EMA (motor Nautilus — FlowEmaActor, EMA de delta_{tf} al cierre de barra) ---
+  - name: "flow_ema_5m"
+    horizon: scalping
+    family: orderflow_momentum
+    role_hint: trigger
+    data_type: float
+    semantic_description: >
+      EMA (media móvil exponencial) del delta_5m al cierre de cada barra. Menos ruidosa
+      que delta_5m crudo — confirma dirección sostenida del flujo agresor. Sin reset
+      diario (persiste cruzando medianoche UTC). Frío/plano durante los primeros
+      ~96 bar-closes (período de la EMA) hasta alcanzar steady-state.
+    typical_thresholds:
+      strong_buy: "> 50"
+      strong_sell: "< -50"
+    interpretation: >
+      Positivo sostenido = presión compradora persistente; negativo sostenido = presión
+      vendedora persistente. Usar como confirmación de tendencia de flujo, no como señal
+      de reversión puntual (para eso, delta_{tf} crudo o CVD).
+  - name: "flow_ema_15m"
+    horizon: intraday
+    family: orderflow_momentum
+    role_hint: trigger
+    data_type: float
+    semantic_description: >
+      EMA del delta_15m al cierre de cada barra. Sin reset diario. Frío/plano durante
+      los primeros ~64 bar-closes.
+  - name: "flow_ema_1h"
+    horizon: intraday
+    family: orderflow_momentum
+    role_hint: trigger
+    data_type: float
+    semantic_description: >
+      EMA del delta_1h al cierre de cada barra. Sin reset diario. Frío/plano durante
+      los primeros ~24 bar-closes.
+  - name: "flow_ema_4h"
+    horizon: macro_context
+    family: orderflow_momentum
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      EMA del delta_4h al cierre de cada barra. Sin reset diario. Frío/plano durante
+      los primeros ~42 bar-closes.
+  - name: "flow_ema_1D"
+    horizon: macro
+    family: orderflow_momentum
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      EMA del delta_1D al cierre de cada barra. Sin reset diario. Frío/plano durante
+      los primeros ~30 bar-closes.
+
 general:
 
   # --- VolumeAnalyzer — por TF ---
