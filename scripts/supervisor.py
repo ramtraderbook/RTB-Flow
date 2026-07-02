@@ -1930,6 +1930,8 @@ def _run_supervisor_loop() -> None:
                 state["backend_no_response_count"] = 0
                 state["recorder_status_timeout_count"] = 0
                 state["recorder_not_running_count"] = 0
+                state["l2_recorder_status_timeout_count"] = 0
+                state["l2_recorder_not_running_count"] = 0
                 state["last_restart_reason"] = "dead"
                 _save_state(state)
                 if _restart_backend(state, reason="dead"):
@@ -1950,8 +1952,11 @@ def _run_supervisor_loop() -> None:
             state["backend_no_response_count"] = no_resp
             # Reset recorder counters: we can't reach the recorder if the
             # backend is down — stale counts would trigger false restarts.
+            # Applies equally to L2 (independent counters, same reasoning).
             state["recorder_status_timeout_count"] = 0
             state["recorder_not_running_count"] = 0
+            state["l2_recorder_status_timeout_count"] = 0
+            state["l2_recorder_not_running_count"] = 0
             _save_state(state)
 
             backoff_s = _compute_no_response_backoff(no_resp)

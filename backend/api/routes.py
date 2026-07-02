@@ -1449,37 +1449,59 @@ def _depth_l2_raw_recorder_config_from_env() -> dict:
     """Lee retention_days/checkpoint_interval_s/level_cap de env vars.
 
     Permite tunear el recorder en el VPS sin tocar código. Si la env var no
-    está seteada (o no parsea), se usa el default de ``DepthL2RawRecorder``
-    (retention_days=7, checkpoint_interval_s=1.0, level_cap=0) — sin cambio
-    de comportamiento out-of-the-box.
+    está seteada, no parsea, o está fuera de rango, se usa el default de
+    ``DepthL2RawRecorder`` (retention_days=7, checkpoint_interval_s=1.0,
+    level_cap=0) — sin cambio de comportamiento out-of-the-box.
+
+    Bounds (además de parseable):
+        retention_days > 0 — un valor <= 0 empuja el cutoff de
+            ``delete_before()`` al futuro, borrando TODOS los archivos
+            fechados en un `DELETE /recorder/depth-l2-raw/clean` posterior.
+            Un typo del operador en el VPS no debe poder destruir datos.
+        checkpoint_interval_s > 0 — un valor <= 0 rompe la cadencia de
+            checkpoints (división/comparación de intervalos).
+        level_cap >= 0 — 0 significa "sin cap" (ver DepthL2RawRecorder);
+            negativo no tiene significado válido.
     """
     config: dict[str, Any] = {}
 
     raw_retention = os.environ.get("DEPTH_L2_RAW_RETENTION_DAYS")
     if raw_retention is not None:
         try:
-            config["retention_days"] = int(raw_retention)
+            retention_days = int(raw_retention)
+            if retention_days <= 0:
+                raise ValueError("debe ser > 0")
+            config["retention_days"] = retention_days
         except ValueError:
             logger.warning(
-                "DEPTH_L2_RAW_RETENTION_DAYS='%s' no es un entero válido — usando default", raw_retention
+                "DEPTH_L2_RAW_RETENTION_DAYS='%s' no es un entero positivo válido — usando default",
+                raw_retention,
             )
 
     raw_checkpoint = os.environ.get("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S")
     if raw_checkpoint is not None:
         try:
-            config["checkpoint_interval_s"] = float(raw_checkpoint)
+            checkpoint_interval_s = float(raw_checkpoint)
+            if checkpoint_interval_s <= 0:
+                raise ValueError("debe ser > 0")
+            config["checkpoint_interval_s"] = checkpoint_interval_s
         except ValueError:
             logger.warning(
-                "DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S='%s' no es un float válido — usando default", raw_checkpoint
+                "DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S='%s' no es un float positivo válido — usando default",
+                raw_checkpoint,
             )
 
     raw_level_cap = os.environ.get("DEPTH_L2_RAW_LEVEL_CAP")
     if raw_level_cap is not None:
         try:
-            config["level_cap"] = int(raw_level_cap)
+            level_cap = int(raw_level_cap)
+            if level_cap < 0:
+                raise ValueError("debe ser >= 0")
+            config["level_cap"] = level_cap
         except ValueError:
             logger.warning(
-                "DEPTH_L2_RAW_LEVEL_CAP='%s' no es un entero válido — usando default", raw_level_cap
+                "DEPTH_L2_RAW_LEVEL_CAP='%s' no es un entero no-negativo válido — usando default",
+                raw_level_cap,
             )
 
     return config

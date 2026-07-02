@@ -1248,6 +1248,138 @@ class TestNoResponseBackoff:
         assert state["backend_no_response_count"] == 0
         assert all(snapshot.get("backend_no_response_count", 0) == 0 for snapshot in saved_states)
 
+    def test_main_loop_free_port_resets_l2_recorder_counters_too(self, monkeypatch):
+        """Fix A: the free-port/backend-declared-dead branch must reset the L2
+        debounce counters alongside the HF ones — stale L2 counts would fire a
+        spurious restart once the backend recovers (debounce symmetry)."""
+        import scripts.supervisor as supervisor
+
+        state = {
+            "supervisor_pid": None,
+            "started_at": None,
+            "backend_pid": None,
+            "frontend_pid": None,
+            "restart_count": 0,
+            "last_restart": None,
+            "last_restart_reason": None,
+            "restart_timestamps": [],
+            "hot_path_degraded_count": 0,
+            "backend_no_response_count": 0,
+            "cooldown_count": 0,
+            "in_cooldown": False,
+            "cooldown_until": None,
+            "recorder_status_timeout_count": 3,
+            "recorder_not_running_count": 2,
+            "l2_recorder_status_timeout_count": 5,
+            "l2_recorder_not_running_count": 4,
+        }
+        saved_states: list[dict] = []
+        health_calls = [0]
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                health_calls[0] += 1
+                return {"healthy": True} if health_calls[0] == 1 else None
+            return {"running": False}
+
+        def fake_restart(current, initial_startup=False, reason=None):
+            setattr(supervisor, "_stop_flag", True)
+            return False
+
+        def fake_save_state(current):
+            snapshot = dict(current)
+            saved_states.append(snapshot)
+            if snapshot.get("backend_no_response_count", 0) > 0:
+                setattr(supervisor, "_stop_flag", True)
+
+        monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *args, **kwargs: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", fake_save_state)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 and health_calls[0] == 0 else None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
+        monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: True)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+
+        supervisor._stop_flag = False
+        supervisor._run_supervisor_loop()
+
+        assert state["recorder_status_timeout_count"] == 0
+        assert state["recorder_not_running_count"] == 0
+        assert state["l2_recorder_status_timeout_count"] == 0, "L2 timeout counter must reset on declared-dead"
+        assert state["l2_recorder_not_running_count"] == 0, "L2 not-running counter must reset on declared-dead"
+
+    def test_no_response_ceiling_resets_l2_recorder_counters_too(self, monkeypatch):
+        """Fix A: the 'backend completely non-responsive' branch (no-response
+        backoff path, distinct from the free-port branch) must also reset the
+        L2 debounce counters — same 'stale counts would trigger false restarts'
+        reasoning as the HF counters it already reset."""
+        import scripts.supervisor as supervisor
+
+        state = {
+            "supervisor_pid": None,
+            "started_at": None,
+            "backend_pid": None,
+            "frontend_pid": None,
+            "restart_count": 0,
+            "last_restart": None,
+            "last_restart_reason": None,
+            "restart_timestamps": [],
+            "hot_path_degraded_count": 0,
+            "backend_no_response_count": 5,
+            "cooldown_count": 0,
+            "in_cooldown": False,
+            "cooldown_until": None,
+            "recorder_status_timeout_count": 7,
+            "recorder_not_running_count": 4,
+            "l2_recorder_status_timeout_count": 6,
+            "l2_recorder_not_running_count": 3,
+        }
+        health_calls = [0]
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                health_calls[0] += 1
+                if health_calls[0] == 1:
+                    return {"healthy": True}
+                return None
+            return {"running": False}
+
+        def fake_restart(current, initial_startup=False, reason=None):
+            setattr(supervisor, "_stop_flag", True)
+            return False
+
+        monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *args, **kwargs: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
+        monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: True)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+
+        supervisor._stop_flag = False
+        supervisor._run_supervisor_loop()
+
+        assert state["recorder_status_timeout_count"] == 0
+        assert state["recorder_not_running_count"] == 0
+        assert state["l2_recorder_status_timeout_count"] == 0, "L2 timeout counter must reset when backend is unresponsive"
+        assert state["l2_recorder_not_running_count"] == 0, "L2 not-running counter must reset when backend is unresponsive"
+
     def test_no_response_dead_restart_persists_reason(self, monkeypatch):
         """Ceiling-triggered no-response restart persists reason='dead' before restart."""
         import scripts.supervisor as supervisor
