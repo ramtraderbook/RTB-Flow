@@ -4,7 +4,7 @@ import useStore from '../hooks/useStore'
 export default function Footer() {
   const [utcTime, setUtcTime] = useState('')
   const [tradesPerSec, setTradesPerSec] = useState(0)
-  const msgCountRef = useRef(0)
+  const msgCountRef = useRef<number>(0)
 
   // Reloj UTC
   useEffect(() => {
@@ -26,7 +26,7 @@ export default function Footer() {
   // touchConnection + touchHeartbeat/touchMarketData both writing lastUpdate.
   // Footer still re-renders only ~1/s via the setInterval below.
   useEffect(() => {
-    const unsubscribe = useStore.subscribe((state, prevState) => {
+    const unsubscribe = useStore.subscribe((state: any, prevState: any) => {
       if (state.wsMsgCount !== prevState.wsMsgCount) {
         msgCountRef.current += 1
       }

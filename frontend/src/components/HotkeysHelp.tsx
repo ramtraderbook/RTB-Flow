@@ -1,3 +1,4 @@
+import type { ReactNode, MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 
 /**
@@ -13,7 +14,7 @@ const SHORTCUTS = [
   { keys: ['?'], desc: 'Mostrar / ocultar esta ayuda' },
 ]
 
-function Key({ children }) {
+function Key({ children }: { children: ReactNode }) {
   return (
     <kbd
       className="font-mono"
@@ -34,7 +35,12 @@ function Key({ children }) {
   )
 }
 
-export default function HotkeysHelp({ open, onClose }) {
+interface HotkeysHelpProps {
+  open: boolean
+  onClose: () => void
+}
+
+export default function HotkeysHelp({ open, onClose }: HotkeysHelpProps) {
   if (!open || typeof document === 'undefined') return null
 
   return createPortal(
@@ -51,7 +57,7 @@ export default function HotkeysHelp({ open, onClose }) {
       }}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e: MouseEvent) => e.stopPropagation()}
         style={{
           width: 340,
           background: 'var(--color-panel-alt)',

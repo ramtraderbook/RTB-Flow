@@ -11,7 +11,21 @@
  * El orden de ALERT_ORDER define el orden en el panel de config.
  */
 
-export const ALERT_DEFS = {
+export interface AlertSound {
+  freq: number
+  duration: number
+  type: string
+}
+
+export interface AlertDef {
+  id: string
+  label: string
+  icon: string
+  color: string
+  sound: AlertSound
+}
+
+export const ALERT_DEFS: Record<string, AlertDef> = {
   signal: {
     id: 'signal',
     label: 'Señal LONG / SHORT',
@@ -42,4 +56,4 @@ export const ALERT_DEFS = {
   },
 }
 
-export const ALERT_ORDER = ['signal', 'whale', 'cascade', 'spoofing']
+export const ALERT_ORDER: string[] = ['signal', 'whale', 'cascade', 'spoofing']
