@@ -125,6 +125,35 @@ def test_ast_scan_covers_signal_paths():
     assert "backend_nautilus/signals/market_mode.py" not in ALLOWLIST
 
 
+# Depth screening slice (PR3 Task 6.3) — depth_actor.py is already covered by
+# the indicators/ rglob in BACKTEST_PATHS above, but depth_data.py lives under
+# backend_nautilus/data/, outside BACKTEST_PATHS' directory list. Scan both
+# explicitly as individual files so the depth data-in layer is not silently
+# excluded from the fidelity-critical no-wall-clock guard (design D5).
+DEPTH_FILES: tuple[Path, ...] = (
+    PROJECT_ROOT / "backend_nautilus" / "indicators" / "depth" / "depth_actor.py",
+    PROJECT_ROOT / "backend_nautilus" / "data" / "depth_data.py",
+)
+
+
+def test_no_wall_clock_calls_in_depth_actor_and_depth_data():
+    violations: list[str] = []
+    for file in DEPTH_FILES:
+        assert file.exists(), f"expected depth file not found: {file}"
+        rel = file.relative_to(PROJECT_ROOT).as_posix()
+        tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            call = _call_name(node)
+            if call in ASTBannedCallsScanner.banned:
+                violations.append(f"{rel}:{getattr(node, 'lineno', '?')} -> {call}()")
+
+    assert not violations, (
+        "Wall-clock calls found in depth screening files:\n" + "\n".join(sorted(violations))
+    )
+
+
 class TimeLeakError(AssertionError):
     """Raised when a replay decision path touches wall-clock time."""
 
