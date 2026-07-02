@@ -1,6 +1,7 @@
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
+import { useTfLink, tfHighlight } from '../hooks/useTfLink'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 
@@ -101,6 +102,7 @@ function nBarsColor(n, window) {
 
 export default function DeltaEnhancedTable() {
   const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const { hoveredTf, rowProps } = useTfLink()
   const PANEL_MIN_WIDTH = '600px'
 
   const rows = TIMEFRAMES.map((tf) => {
@@ -174,12 +176,15 @@ export default function DeltaEnhancedTable() {
               {/* Fila principal */}
               <div
                 className="grid px-3 py-1 items-center"
+                {...rowProps(tf)}
                 style={{
                   gridTemplateColumns: DELTA_GRID_COLUMNS,
                   backgroundColor: i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent',
                   borderBottom: '1px solid #0d1520',
                   fontSize: '11px',
                   fontFamily: 'monospace',
+                  transition: 'background-color 0.12s ease, box-shadow 0.12s ease',
+                  ...tfHighlight(tf === hoveredTf, tf),
                 }}
               >
               {/* TF + badge de rol */}

@@ -52,6 +52,11 @@ const useUiStore = create((set) => ({
   toggleTapePaused: () => set((s) => ({ tapePaused: !s.tapePaused })),
   setTapePaused: (val) => set({ tapePaused: !!val }),
 
+  // TF linking: timeframe resaltado al pasar el mouse por una fila por-TF.
+  // Todas las tablas por-TF resaltan la misma TF a la vez (scanning cross-panel).
+  hoveredTf: null,
+  setHoveredTf: (tf) => set((s) => (s.hoveredTf === tf ? s : { hoveredTf: tf })),
+
   colVisible: loadColVisible(),
 
   // Aplica un preset por rol (setea el set completo de columnas visibles).
