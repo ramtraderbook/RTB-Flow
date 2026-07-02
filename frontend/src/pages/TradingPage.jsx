@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
+import { COLUMN_TRACKS } from '../config/layoutPresets'
 import HotkeysHelp from '../components/HotkeysHelp'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
@@ -181,6 +182,20 @@ const pickerBtn = {
 // is always present when the scroll fires.
 const COL5_REVEAL_BATCH = 3
 
+// Mapa panelId → columna del dashboard (para revelar la columna en deep-links).
+const PANEL_TO_COLUMN = {
+  'panel-aggressive': 1,
+  'panel-dom': 2, 'panel-obdepth': 2,
+  'panel-footprint-live': 3, 'panel-passive-levels': 3,
+  'panel-signals': 4, 'panel-volume': 4, 'panel-trades': 4,
+}
+function columnForPanel(panelId) {
+  if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId]
+  // Los paneles de col5 viven en COLUMN5_TABLES.
+  if (COLUMN5_TABLES.some((t) => t.panelId === panelId)) return 5
+  return null
+}
+
 // Resalta brevemente una columna del dashboard y la trae a la vista (scroll
 // horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
 function focusColumn(n) {
@@ -208,13 +223,36 @@ export default function TradingPage() {
   const [activeCol, setActiveCol] = useState(1)
   const toggleTapePaused = useUiStore((s) => s.toggleTapePaused)
 
-  // Selecciona una columna (1-5): si hay foco activo, cambia el foco a esa
-  // columna; si no, hace scroll + highlight (comportamiento normal).
+  // Columnas visibles (presets por rol / toggles). Grid dinámico + responsive:
+  // solo se renderizan las visibles y el template se arma con sus tracks; la
+  // última visible crece (1fr) para llenar el ancho.
+  const colVisible = useUiStore((s) => s.colVisible)
+  const visibleCols = useMemo(() => [1, 2, 3, 4, 5].filter((n) => colVisible[n]), [colVisible])
+  const gridTemplateColumns = useMemo(() => {
+    if (visibleCols.length === 0) return '1fr'
+    return visibleCols
+      .map((n, i) => (i === visibleCols.length - 1 ? `minmax(${COLUMN_TRACKS[n].min}, 1fr)` : COLUMN_TRACKS[n].track))
+      .join(' ')
+  }, [visibleCols])
+
+  // Foco efectivo: si la columna enfocada quedó oculta (cambio de preset), el
+  // foco se ignora en render (sin sincronizar estado en un effect).
+  const effectiveFocusedCol = focusedCol !== null && colVisible[focusedCol] ? focusedCol : null
+
+  // Selecciona una columna (1-5) solo si está visible: si hay foco activo, cambia
+  // el foco a esa columna; si no, hace scroll + highlight.
   const selectColumn = (n) => {
+    if (!colVisible[n]) return
     setActiveCol(n)
     if (focusedCol !== null) setFocusedCol(n)
     else focusColumn(n)
   }
+
+  // Enfoca la columna activa si está visible; si no, la primera visible.
+  const toggleFocus = () => setFocusedCol((c) => {
+    if (c !== null) return null
+    return colVisible[activeCol] ? activeCol : (visibleCols[0] ?? null)
+  })
 
   // Atajos: 1-5 seleccionan/enfocan columnas, f alterna pantalla completa,
   // Space pausa el tape, ? abre la ayuda, Escape sale del foco o cierra la ayuda.
@@ -224,8 +262,8 @@ export default function TradingPage() {
     '3': () => selectColumn(3),
     '4': () => selectColumn(4),
     '5': () => selectColumn(5),
-    'f': () => setFocusedCol((c) => (c === null ? activeCol : null)),
-    'F': () => setFocusedCol((c) => (c === null ? activeCol : null)),
+    'f': toggleFocus,
+    'F': toggleFocus,
     ' ': () => toggleTapePaused(),
     '?': () => setHelpOpen((o) => !o),
     'Escape': () => { if (focusedCol !== null) setFocusedCol(null); else setHelpOpen(false) },
@@ -291,6 +329,10 @@ export default function TradingPage() {
     if (!hash) return
     const panelId = hash.slice(1)
 
+    // Revelar la columna contenedora si un preset la tiene oculta (no-op si ya visible).
+    const col = columnForPanel(panelId)
+    if (col) useUiStore.getState().showColumn(col)
+
     // Si es un panel de col5 oculto, habilitarlo (no-op si ya está visible).
     const col5Match = COLUMN5_TABLES.find((t) => t.panelId === panelId)
     if (col5Match) {
@@ -352,20 +394,19 @@ export default function TradingPage() {
       >
         <div
           className="responsive-grid"
-          data-focused={focusedCol ?? undefined}
+          data-focused={effectiveFocusedCol ?? undefined}
           style={{
             height: '100%',
             display: 'grid',
-            gridTemplateColumns: '340px minmax(420px, 490px) minmax(400px, 500px) minmax(480px, 540px) minmax(760px, 1fr)',
+            gridTemplateColumns,
             gap: '8px',
             padding: '8px',
             width: '100%',
-            minWidth: '2400px',
             boxSizing: 'border-box',
           }}
         >
           {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
-          <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: colVisible[1] ? 'flex' : 'none', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
               <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
@@ -381,7 +422,7 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 2 — DOM + OB Depth */}
-          <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
+          <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: colVisible[2] ? 'flex' : 'none', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
             <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
               <DomTable />
             </div>
@@ -392,7 +433,7 @@ export default function TradingPage() {
 
           {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
           <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
-            display: 'flex',
+            display: colVisible[3] ? 'flex' : 'none',
             flexDirection: 'column',
             height: '100%',
             gap: '8px',
@@ -409,7 +450,7 @@ export default function TradingPage() {
 
           {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
           <div id="col-signals-stack" data-col="4" className="fixed-dashboard-column" style={{
-            display: 'flex',
+            display: colVisible[4] ? 'flex' : 'none',
             flexDirection: 'column',
             height: '100%',
             gap: '8px',
@@ -433,7 +474,7 @@ export default function TradingPage() {
             data-col="5"
             className="indicator-column-container"
             style={{
-              display: 'flex',
+              display: colVisible[5] ? 'flex' : 'none',
               flexDirection: 'column',
               gap: '8px',
               overflowY: 'auto',
@@ -513,7 +554,7 @@ export default function TradingPage() {
         }
       `}</style>
 
-      {focusedCol !== null && (
+      {effectiveFocusedCol !== null && (
         <div
           className="font-mono"
           style={{
@@ -534,7 +575,7 @@ export default function TradingPage() {
             boxShadow: '0 6px 20px rgba(0,0,0,0.6)',
           }}
         >
-          <span>⛶ Foco: columna {focusedCol}</span>
+          <span>⛶ Foco: columna {effectiveFocusedCol}</span>
           <button
             type="button"
             onClick={() => setFocusedCol(null)}

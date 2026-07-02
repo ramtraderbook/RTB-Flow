@@ -4,6 +4,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import AlertsMenu from './alerts/AlertsMenu'
+import LayoutPresetSelector from './LayoutPresetSelector'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
 const MARKET_DATA_STALE_TIMEOUT = 90000
@@ -233,6 +234,7 @@ export default function Header() {
 
       {/* Derecha: alertas + estado conexión */}
       <div className="flex items-center gap-3 min-w-[220px] justify-end">
+        <LayoutPresetSelector />
         <AlertsMenu />
         <div className="flex flex-col items-end leading-tight">
           <div className="flex items-center gap-2">
