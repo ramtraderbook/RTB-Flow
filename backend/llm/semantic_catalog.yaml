@@ -6410,6 +6410,48 @@ orderflow:
     semantic_description: >
       Tipo del nivel bajo observación para rechazo.
 
+  # --- VPIN toxicity (motor Nautilus — AggTradeExtrasActor, flujo agregado sin sufijo TF) ---
+  - name: "vpin_toxicity_active"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: filter
+    data_type: bool
+    semantic_description: >
+      True cuando el VPIN (Volume-Synchronized Probability of Informed Trading) percentilado
+      está en nivel HIGH o EXTREME — indica alta probabilidad de flujo informado/tóxico.
+      None durante warmup (bucket_count < 100 = 2x ventana rolling).
+    typical_thresholds:
+      toxic: "== true"
+    interpretation: >
+      True = flujo de órdenes tóxico/informado; usar como filtro de entrada (gate) para
+      evitar entrar contra participantes informados.
+  - name: "vpin_toxicity_level"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Nivel categórico de toxicidad VPIN: LOW | NORMAL | HIGH | EXTREME (thresholds de
+      percentil 50/90/99). None durante warmup.
+  - name: "vpin_percentile"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Percentil (0-100) del VPIN actual contra su historia rolling. None hasta que
+      bucket_count >= 2x ventana rolling (warmup).
+    typical_thresholds:
+      high: ">= 90"
+  - name: "vpin_value"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Valor crudo de VPIN (promedio del desequilibrio buy/sell en buckets de volumen
+      fijo, ventana rolling). None hasta completar la ventana rolling de buckets.
+
 general:
 
   # --- VolumeAnalyzer — por TF ---
