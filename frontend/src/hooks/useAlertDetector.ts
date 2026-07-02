@@ -1,5 +1,5 @@
 /**
- * useAlertDetector.js — detecta eventos de mercado y dispara alertas (toast + sonido).
+ * useAlertDetector.ts — detecta eventos de mercado y dispara alertas (toast + sonido).
  *
  * Detectores:
  *   whale     — nueva orden agresiva ≥ 1 BTC (store.whaleOrders[0])
@@ -28,25 +28,25 @@ import { formatNumber } from '../utils/format'
 // Mínimo entre alertas del mismo detector.
 const THROTTLE_MS = 2500
 
-export default function useAlertDetector() {
+export default function useAlertDetector(): void {
   useEffect(() => {
     const alerts = useAlertsStore.getState()
 
     // Baseline: claves de los eventos ya presentes al montar.
     const init = useStore.getState()
-    let lastWhaleSeq = init.whaleOrders?.[0]?._seq ?? null
-    let lastLiqSeq = init.liquidations?.[0]?._seq ?? null
-    let lastDepthTs = init.depthAlerts?.[0]?.timestamp ?? null
-    let lastSignalRef = init.lastSignal ?? null
+    let lastWhaleSeq: any = init.whaleOrders?.[0]?._seq ?? null
+    let lastLiqSeq: any = init.liquidations?.[0]?._seq ?? null
+    let lastDepthTs: any = init.depthAlerts?.[0]?.timestamp ?? null
+    let lastSignalRef: any = init.lastSignal ?? null
 
-    const lastEmit = {}
+    const lastEmit: Record<string, number> = {}
 
-    function emit(detectorId, message) {
+    function emit(detectorId: string, message: string) {
       const now = Date.now()
       if (now - (lastEmit[detectorId] ?? 0) < THROTTLE_MS) return
       lastEmit[detectorId] = now
 
-      const def = ALERT_DEFS[detectorId]
+      const def = (ALERT_DEFS as Record<string, any>)[detectorId]
       if (!def) return
 
       if (alerts.isChannelActive(detectorId, 'toast')) {

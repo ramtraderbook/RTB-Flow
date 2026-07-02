@@ -15,14 +15,19 @@ const THROTTLE_MS = 250
 
 const BASE_URL = `http://${window.location.hostname}:8000`
 
-export default function useNautilusSessions() {
-  const [sessions, setSessions] = useState([])
+export interface UseNautilusSessionsResult {
+  sessions: any[]
+  isLoading: boolean
+}
+
+export default function useNautilusSessions(): UseNautilusSessionsResult {
+  const [sessions, setSessions] = useState<any[]>([])
   const [isLoading, setIsLoading] = useState(true)
 
   const mountedRef = useRef(true)
   const lastUpdateRef = useRef(0)
-  const pendingRef = useRef(null)
-  const throttleTimer = useRef(null)
+  const pendingRef = useRef<any[] | null>(null)
+  const throttleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const flushPending = useCallback(() => {
     if (pendingRef.current !== null && mountedRef.current) {
@@ -33,7 +38,7 @@ export default function useNautilusSessions() {
     lastUpdateRef.current = Date.now()
   }, [])
 
-  const applySessions = useCallback((list) => {
+  const applySessions = useCallback((list: any[]) => {
     if (!mountedRef.current) return
     const now = Date.now()
     const elapsed = now - lastUpdateRef.current
@@ -56,7 +61,7 @@ export default function useNautilusSessions() {
 
   useEffect(() => {
     mountedRef.current = true
-    let intervalId = null
+    let intervalId: ReturnType<typeof setInterval> | null = null
 
     const fetchSessions = async () => {
       try {

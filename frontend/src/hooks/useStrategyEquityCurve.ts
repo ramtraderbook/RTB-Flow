@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 
 const API = '/api/generator'
-const curveCache = new Map()
+const curveCache = new Map<string, [number, number][]>()
 
-function normalizePoint(point) {
+type EquityPoint = [number, number]
+
+function normalizePoint(point: any): EquityPoint | null {
   if (Array.isArray(point)) {
     const ts = Number(point[0])
     const equity = Number(point[1])
@@ -19,15 +21,21 @@ function normalizePoint(point) {
   return null
 }
 
-function normalizeCurve(raw) {
+function normalizeCurve(raw: any): EquityPoint[] {
   if (!Array.isArray(raw)) return []
-  return raw.map(normalizePoint).filter(Boolean)
+  return raw.map(normalizePoint).filter((p): p is EquityPoint => p !== null)
 }
 
-export default function useStrategyEquityCurve(strategyId) {
-  const [curve, setCurve] = useState([])
+export interface UseStrategyEquityCurveResult {
+  curve: EquityPoint[]
+  loading: boolean
+  error: string | null
+}
+
+export default function useStrategyEquityCurve(strategyId: string | number | null | undefined): UseStrategyEquityCurveResult {
+  const [curve, setCurve] = useState<EquityPoint[]>([])
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState(null)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!strategyId) {
@@ -36,8 +44,9 @@ export default function useStrategyEquityCurve(strategyId) {
       return
     }
 
-    if (curveCache.has(strategyId)) {
-      setCurve(curveCache.get(strategyId))
+    const cacheKey = String(strategyId)
+    if (curveCache.has(cacheKey)) {
+      setCurve(curveCache.get(cacheKey)!)
       setError(null)
       return
     }
@@ -57,7 +66,7 @@ export default function useStrategyEquityCurve(strategyId) {
       })
       .then((data) => {
         const normalized = normalizeCurve(data?.equity_curve_json || data?.equity_curve || [])
-        curveCache.set(strategyId, normalized)
+        curveCache.set(cacheKey, normalized)
         setCurve(normalized)
       })
       .catch((err) => {

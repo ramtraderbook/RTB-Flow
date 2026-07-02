@@ -1,5 +1,5 @@
 /**
- * useSignalDetector.js — Hook que detecta edges en el snapshot y los persiste en signalsStore.
+ * useSignalDetector.ts — Hook que detecta edges en el snapshot y los persiste en signalsStore.
  *
  * Lógica:
  *   - Usa useStore.subscribe (imperativo) en lugar de selectores reactivos.
@@ -19,15 +19,23 @@ import useStore from './useStore'
 import useSignalsStore from '../stores/signalsStore'
 import { signalsCatalog } from '../config/signalsCatalog'
 
+interface Snapshot {
+  indicators: {
+    general: Record<string, any>
+    orderflow: Record<string, any>
+  }
+  oi: Record<string, any>
+}
+
 // Debounce por signalId: mínimo 2 segundos entre señales del mismo id
 const DEBOUNCE_MS = 2000
 
-export default function useSignalDetector() {
+export default function useSignalDetector(): void {
   // Snapshot anterior para comparar edges
-  const prevRef = useRef(null)
+  const prevRef = useRef<Snapshot | null>(null)
 
   // Timestamp de la última emisión por signalId
-  const lastEmitRef = useRef({})
+  const lastEmitRef = useRef<Record<string, number>>({})
 
   useEffect(() => {
     // pushSignal es una acción estable del store — no crea suscripción reactiva
@@ -48,12 +56,12 @@ export default function useSignalDetector() {
       if (prevSnap !== null) {
         const now = Date.now()
 
-        for (const detector of signalsCatalog) {
+        for (const detector of signalsCatalog as any[]) {
           // Debounce: saltar si se emitió recientemente
           const lastEmit = lastEmitRef.current[detector.id] ?? 0
           if (now - lastEmit < DEBOUNCE_MS) continue
 
-          let result = null
+          let result: any = null
           try {
             result = detector.extract(currSnap, prevSnap)
           } catch (err) {
@@ -103,7 +111,7 @@ export default function useSignalDetector() {
  *   snap.indicators.orderflow.*
  *   snap.oi.*
  */
-function buildSnapshot(state) {
+function buildSnapshot(state: { indicators?: any; oi?: any }): Snapshot {
   return {
     indicators: {
       general:   state.indicators?.general  ?? {},

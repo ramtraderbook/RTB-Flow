@@ -18,7 +18,7 @@ const API = '/api/generator'
 const LS_KEY = 'rtbflow_active_llm_run_id'
 const NOTIFICATION_SOUND_LS_KEY = 'rtbflow_generator_notification_sound_enabled'
 
-function getDefaultNotificationSoundEnabled() {
+function getDefaultNotificationSoundEnabled(): boolean {
   try {
     const stored = localStorage.getItem(NOTIFICATION_SOUND_LS_KEY)
     if (stored === 'true') return true
@@ -72,7 +72,7 @@ export const DEFAULT_CONFIG = {
   min_avg_trade_pnl: 0.0,
   max_stagnation_pct: 30.0,
   notification_sound_enabled: getDefaultNotificationSoundEnabled(),
-  seed: null,
+  seed: null as number | null,
   shuffle: true,
   llm: {
     direction: 'LONG',
@@ -96,7 +96,7 @@ export const DEFAULT_CONFIG = {
       context_invalidation: 'deny',
     },
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.2, max_stagnation: 50.0, min_payout: 1.0 },
-    indicator_filters: { modules: ['orderflow'], families: null, exclude: [] },
+    indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
     // claude-haiku-4-5 es 4-5× más rápido y 4× más barato que sonnet para runs iterativos.
     // El usuario puede cambiarlo en la UI; este default protege contra runs de 73-85s/iter.
     provider: 'anthropic',
@@ -117,23 +117,101 @@ export const DEFAULT_CONFIG = {
     memory_top_n: 5,
     memory_mode: 'off',  // 'off' | 'winners' | 'lessons' | 'both'
     // Arquetipos habilitados para round-robin. null = todos los canónicos.
-    enabled_archetypes: null,
+    enabled_archetypes: null as string[] | null,
     dry_run: false,
   },
 }
 
+export type GeneratorConfig = typeof DEFAULT_CONFIG
+
 // ── Store ─────────────────────────────────────────────────────────────────────
 
-export const useGeneratorStore = create((set, get) => ({
+export interface GeneratorStoreState {
   // Estado de ejecución
-  status: 'idle',          // 'idle'|'generating'|'backtesting'|'paused'|'completed'|'stopped'|'error'
-  progress: null,          // GeneratorProgress dict del backend
-  runId: null,
-  runType: null,           // 'auto' | 'manual' | 'llm' | null
+  status: string          // 'idle'|'generating'|'backtesting'|'paused'|'completed'|'stopped'|'error'
+  progress: any            // GeneratorProgress dict del backend
+  runId: string | null
+  runType: string | null   // 'auto' | 'manual' | 'llm' | null
 
   // Resultados del run actual o seleccionado
-  results: [],             // estrategias que pasaron filtros
-  allResults: [],          // todas las evaluadas
+  results: any[]            // estrategias que pasaron filtros
+  allResults: any[]         // todas las evaluadas
+
+  // Historial de runs
+  runHistory: any[]
+  selectedRunId: string | null
+
+  // Config del formulario
+  config: GeneratorConfig
+
+  // UI state
+  loading: boolean
+  error: string | null
+  toast: { msg: string; type: 'success' | 'error' | 'info' } | null
+  sortKey: string
+  sortDir: 'asc' | 'desc'
+  expandedId: any            // strategy id expandido en la tabla
+  showAllResults: boolean    // mostrar todas o solo las que pasaron
+
+  // Estado LLM
+  llmHistory: any[]
+  llmProviders: any[]
+  llmModels: Record<string, any[]>           // { [provider]: [model1, model2, ...] }
+  llmIterations: any[]
+  llmTopResults: any[]
+  llmLoadingProviders: boolean
+  llmLoadingModels: boolean
+
+  // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
+  activeRunStartTs: number | null
+
+  // ── Acciones UI ──────────────────────────────────────────────────────────
+  setConfig: (partial: Record<string, any>) => void
+  setCombinator: (partial: Record<string, any>) => void
+  setLLMConfig: (partial: Record<string, any>) => void
+  setSort: (key: string) => void
+  setExpanded: (id: any) => void
+  setShowAllResults: (v: boolean) => void
+  showToast: (msg: string, type?: 'success' | 'error' | 'info') => void
+  clearResults: () => void
+
+  // ── Sync con WebSocket ─────────────────────────────────────────────────
+  syncProgress: (data: any) => void
+
+  // ── API calls ────────────────────────────────────────────────────────────
+  startRun: (config: any) => Promise<void>
+  runManual: (config: any) => Promise<void>
+  stopRun: () => Promise<void>
+  pauseRun: () => Promise<void>
+  resumeRun: () => Promise<void>
+  loadRun: (runId: string) => Promise<void>
+  loadStatus: () => Promise<void>
+  loadHistory: () => Promise<void>
+  deleteRun: (runId: string) => Promise<void>
+  saveStrategy: (strategyId: any, strategyName?: string) => Promise<void>
+  downloadYaml: (strategyId: any, strategyName?: string) => Promise<void>
+
+  // ── Acciones LLM ─────────────────────────────────────────────────────────
+  selectLLMRun: (runId: string) => void
+  loadLLMProviders: () => Promise<void>
+  loadLLMModels: (provider: string) => Promise<void>
+  startLLMRun: () => Promise<void>
+  stopLLMRun: (runId?: string) => Promise<void>
+  loadLLMHistory: () => Promise<void>
+  loadLLMIterations: (runId: string) => Promise<void>
+  loadLLMTop: (runId: string, limit?: number) => Promise<void>
+}
+
+export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
+  // Estado de ejecución
+  status: 'idle',
+  progress: null,
+  runId: null,
+  runType: null,
+
+  // Resultados del run actual o seleccionado
+  results: [],
+  allResults: [],
 
   // Historial de runs
   runHistory: [],
@@ -145,16 +223,16 @@ export const useGeneratorStore = create((set, get) => ({
   // UI state
   loading: false,
   error: null,
-  toast: null,             // { msg, type: 'success' | 'error' | 'info' }
+  toast: null,
   sortKey: 'fitness_score',
   sortDir: 'desc',
-  expandedId: null,        // strategy id expandido en la tabla
-  showAllResults: false,   // mostrar todas o solo las que pasaron
+  expandedId: null,
+  showAllResults: false,
 
   // Estado LLM
   llmHistory: [],
   llmProviders: [],
-  llmModels: {},           // { [provider]: [model1, model2, ...] }
+  llmModels: {},
   llmIterations: [],
   llmTopResults: [],
   llmLoadingProviders: false,
@@ -276,7 +354,7 @@ export const useGeneratorStore = create((set, get) => ({
       }
       set({ runId: data.run_id, status: 'generating', runType: 'auto', progress: optimisticProgress })
       get().showToast(`Run iniciado: ${data.total_strategies} estrategias a testear`, 'info')
-    } catch (err) {
+    } catch (err: any) {
       set({ error: err.message, status: 'error' })
       get().showToast(err.message, 'error')
     } finally {
@@ -336,7 +414,7 @@ export const useGeneratorStore = create((set, get) => ({
         progress: optimisticProgress,
       })
       get().showToast('Backtest manual iniciado — espera resultados...', 'info')
-    } catch (err) {
+    } catch (err: any) {
       set({ error: err.message, status: 'error' })
       get().showToast(err.message, 'error')
     } finally {
@@ -388,7 +466,7 @@ export const useGeneratorStore = create((set, get) => ({
         throw new Error(data.detail || `HTTP ${res.status}`)
       }
       get().showToast('Pause solicitado — se pausará al terminar la estrategia actual', 'info')
-    } catch (err) {
+    } catch (err: any) {
       console.error('[Generator] Error al pausar run:', err)
       get().showToast(err.message || 'Error al solicitar pause', 'error')
     }
@@ -419,7 +497,7 @@ export const useGeneratorStore = create((set, get) => ({
         throw new Error(data.detail || `HTTP ${res.status}`)
       }
       get().showToast('Reanudando generación...', 'success')
-    } catch (err) {
+    } catch (err: any) {
       console.error('[Generator] Error al reanudar run:', err)
       get().showToast(err.message || 'Error al reanudar', 'error')
     }
@@ -431,7 +509,7 @@ export const useGeneratorStore = create((set, get) => ({
       const res = await fetch(`${API}/runs/${runId}/strategies?passed_only=false`)
       if (!res.ok) throw new Error('Run no encontrado')
       const strategies = await res.json()
-      const passed = strategies.filter((s) => s.passes_filters === 1)
+      const passed = strategies.filter((s: any) => s.passes_filters === 1)
       // En modo manual siempre mostramos todas las estrategias evaluadas
       // (el objetivo es analizar, no filtrar). En auto/llm solo las que pasaron.
       const isManual = get().runType === 'manual'
@@ -440,7 +518,7 @@ export const useGeneratorStore = create((set, get) => ({
         allResults: strategies,
         selectedRunId: runId,
       })
-    } catch (err) {
+    } catch (err: any) {
       set({ error: err.message })
     } finally {
       set({ loading: false })
@@ -534,22 +612,22 @@ export const useGeneratorStore = create((set, get) => ({
         throw new Error(d.detail || 'No se pudo eliminar')
       }
       set((s) => ({
-        runHistory: s.runHistory.filter((r) => r.run_id !== runId),
+        runHistory: s.runHistory.filter((r: any) => r.run_id !== runId),
         ...(s.selectedRunId === runId ? { selectedRunId: null, results: [], allResults: [] } : {}),
       }))
       get().showToast('Run eliminado', 'success')
-    } catch (err) {
+    } catch (err: any) {
       get().showToast(err.message, 'error')
     }
   },
 
-  saveStrategy: async (strategyId, strategyName) => {
+  saveStrategy: async (strategyId, _strategyName) => {
     try {
       const res = await fetch(`${API}/strategies/${strategyId}/save`, { method: 'POST' })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'No se pudo guardar')
       get().showToast(`Guardado en produccion: ${data.path}`, 'success')
-    } catch (err) {
+    } catch (err: any) {
       get().showToast(err.message, 'error')
     }
   },
@@ -568,7 +646,7 @@ export const useGeneratorStore = create((set, get) => ({
       a.click()
       document.body.removeChild(a)
       URL.revokeObjectURL(url)
-    } catch (err) {
+    } catch (err: any) {
       get().showToast(err.message, 'error')
     }
   },
@@ -588,7 +666,7 @@ export const useGeneratorStore = create((set, get) => ({
       if (!res.ok) return
       const data = await res.json()
       // El endpoint devuelve objetos {provider, name, configured, ...}; extraer solo el string del nombre
-      const providers = (data.providers || []).map((p) =>
+      const providers = (data.providers || []).map((p: any) =>
         typeof p === 'string' ? p : p.provider
       )
       set({ llmProviders: providers })
@@ -609,7 +687,7 @@ export const useGeneratorStore = create((set, get) => ({
       if (!res.ok) return
       const data = await res.json()
       // El endpoint devuelve objetos {model, provider, family, ...}; extraer solo el string del modelo
-      const models = (data.models || []).map((m) =>
+      const models = (data.models || []).map((m: any) =>
         typeof m === 'string' ? m : m.model
       )
       set((s) => ({ llmModels: { ...s.llmModels, [provider]: models } }))
@@ -696,7 +774,7 @@ export const useGeneratorStore = create((set, get) => ({
       try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) {}
       const dryLabel = llm.dry_run ? ' (dry-run)' : ''
       get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
-    } catch (err) {
+    } catch (err: any) {
       set({ error: err.message, status: 'error', activeRunStartTs: null })
       get().showToast(err.message, 'error')
     } finally {
@@ -718,7 +796,7 @@ export const useGeneratorStore = create((set, get) => ({
         throw new Error(d.detail || 'Error al detener')
       }
       get().showToast('LLM run detenido', 'info')
-    } catch (err) {
+    } catch (err: any) {
       get().showToast(err.message, 'error')
     }
   },
