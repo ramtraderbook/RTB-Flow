@@ -1,5 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import useHotkeys from '../hooks/useHotkeys'
+import useUiStore from '../stores/uiStore'
+import HotkeysHelp from '../components/HotkeysHelp'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import OITable from '../components/OITable'
@@ -178,10 +181,40 @@ const pickerBtn = {
 // is always present when the scroll fires.
 const COL5_REVEAL_BATCH = 3
 
+// Resalta brevemente una columna del dashboard y la trae a la vista (scroll
+// horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
+function focusColumn(n) {
+  const el = document.querySelector(`[data-col="${n}"]`)
+  if (!el) return
+  el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  el.style.outline = '2px solid #3b82f6'
+  el.style.outlineOffset = '-2px'
+  el.style.transition = 'outline 0.3s ease'
+  setTimeout(() => {
+    el.style.outline = ''
+    el.style.outlineOffset = ''
+    el.style.transition = ''
+  }, 1200)
+}
+
 export default function TradingPage() {
   const location = useLocation()
   const col5Ref = useRef(null)
   const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
+  const [helpOpen, setHelpOpen] = useState(false)
+  const toggleTapePaused = useUiStore((s) => s.toggleTapePaused)
+
+  // Atajos: 1-5 enfocan columnas, Space pausa el tape, ? abre la ayuda.
+  useHotkeys({
+    '1': () => focusColumn(1),
+    '2': () => focusColumn(2),
+    '3': () => focusColumn(3),
+    '4': () => focusColumn(4),
+    '5': () => focusColumn(5),
+    ' ': () => toggleTapePaused(),
+    '?': () => setHelpOpen((o) => !o),
+    'Escape': () => setHelpOpen(false),
+  })
 
   useEffect(() => {
     try {
@@ -316,7 +349,7 @@ export default function TradingPage() {
           }}
         >
           {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
-          <div id="panel-aggressive" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
             <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
               <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
@@ -332,7 +365,7 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 2 — DOM + OB Depth */}
-          <div className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
+          <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
             <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
               <DomTable />
             </div>
@@ -342,7 +375,7 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
-          <div id="col-3-stack" className="fixed-dashboard-column" style={{
+          <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
             display: 'flex',
             flexDirection: 'column',
             height: '100%',
@@ -359,7 +392,7 @@ export default function TradingPage() {
           </div>
 
           {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
-          <div id="col-signals-stack" className="fixed-dashboard-column" style={{
+          <div id="col-signals-stack" data-col="4" className="fixed-dashboard-column" style={{
             display: 'flex',
             flexDirection: 'column',
             height: '100%',
@@ -381,6 +414,7 @@ export default function TradingPage() {
           {/* Columna 5 — Indicadores configurables por el usuario */}
           <div
             ref={col5Ref}
+            data-col="5"
             className="indicator-column-container"
             style={{
               display: 'flex',
@@ -442,6 +476,8 @@ export default function TradingPage() {
           }
         }
       `}</style>
+
+      <HotkeysHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
     </>
   )
 }

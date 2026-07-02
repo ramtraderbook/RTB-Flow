@@ -1,5 +1,11 @@
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import useSignalsStore from '../../stores/signalsStore'
+import DataAgeBadge from '../DataAgeBadge'
+
+// Grid compartido entre el header de columnas y las filas virtualizadas, para
+// que ambos queden perfectamente alineados. HORA · N · INDICADOR · SEÑAL · TF.
+const ROW_GRID = '70px 24px minmax(0, 140px) minmax(200px, 1fr) 56px'
 
 // ── Constantes de estilo ───────────────────────────────────────────────────────
 
@@ -81,6 +87,17 @@ export default function SignalsHistoryPanel() {
     [signals, filters]
   )
 
+  // Virtualización: el buffer de señales llega hasta 500 filas. Solo se montan
+  // las visibles + overscan. Alturas variables (la columna SEÑAL hace wrap) →
+  // medición dinámica con measureElement.
+  const scrollRef = useRef(null)
+  const rowVirtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 28,
+    overscan: 12,
+  })
+
   return (
     <div
       className="rounded flex flex-col"
@@ -151,8 +168,27 @@ export default function SignalsHistoryPanel() {
         </button>
       </div>
 
-      {/* ── Tabla ── */}
+      {/* ── Header de columnas (fuera del scroll, alineado con las filas) ── */}
+      {visible.length > 0 && (
+        <div
+          className="grid text-xs flex-shrink-0"
+          style={{
+            gridTemplateColumns: ROW_GRID,
+            backgroundColor: '#0a0e17',
+            borderBottom: '1px solid #1e293b',
+          }}
+        >
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>HORA</span>
+          <span className="px-1 py-1.5 text-center font-semibold tracking-wider" style={{ color: '#4b5563' }} title="NIVEL">N</span>
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>INDICADOR</span>
+          <span className="px-2 py-1.5 text-left font-semibold tracking-wider" style={{ color: '#4b5563' }}>SEÑAL</span>
+          <span className="px-2 py-1.5 text-center font-semibold tracking-wider" style={{ color: '#4b5563' }}>TF</span>
+        </div>
+      )}
+
+      {/* ── Tabla (filas virtualizadas) ── */}
       <div
+        ref={scrollRef}
         className="overflow-y-auto flex-1"
         style={{ minHeight: 0 }}
       >
@@ -164,145 +200,108 @@ export default function SignalsHistoryPanel() {
             Sin señales para mostrar
           </div>
         ) : (
-          <table className="w-full text-xs" style={{ borderCollapse: 'collapse' }}>
-            {/* Header sticky */}
-            <thead>
-              <tr
-                style={{
-                  backgroundColor: '#0a0e17',
-                  position: 'sticky',
-                  top: 0,
-                  zIndex: 1,
-                }}
-              >
-                <th
-                  className="px-2 py-1.5 text-left font-semibold tracking-wider"
-                  style={{ color: '#4b5563', width: '70px', fontFamily: 'Inter, sans-serif' }}
-                >
-                  HORA
-                </th>
-                <th
-                  className="px-1 py-1.5 text-center font-semibold tracking-wider"
-                  style={{ color: '#4b5563', width: '24px', fontFamily: 'Inter, sans-serif' }}
-                  title="NIVEL"
-                >
-                  N
-                </th>
-                <th
-                  className="px-2 py-1.5 text-left font-semibold tracking-wider"
-                  style={{ color: '#4b5563', fontFamily: 'Inter, sans-serif' }}
-                >
-                  INDICADOR
-                </th>
-                <th
-                  className="px-2 py-1.5 text-left font-semibold tracking-wider"
-                  style={{ color: '#4b5563', fontFamily: 'Inter, sans-serif' }}
-                >
-                  SEÑAL
-                </th>
-                <th
-                  className="px-2 py-1.5 text-center font-semibold tracking-wider"
-                  style={{ color: '#4b5563', width: '50px', fontFamily: 'Inter, sans-serif' }}
-                >
-                  TF
-                </th>
-              </tr>
-            </thead>
+          <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+            {rowVirtualizer.getVirtualItems().map((vi) => {
+              const i = vi.index
+              const sig = visible[i]
+              const ls = LEVEL_STYLES[sig.level] ?? LEVEL_STYLES.INFO
+              // Combinar label + detail si existe
+              const señal = sig.detail
+                ? `${sig.label} · ${sig.detail}`
+                : (sig.label ?? '—')
 
-            <tbody>
-              {visible.map((sig, i) => {
-                const ls = LEVEL_STYLES[sig.level] ?? LEVEL_STYLES.INFO
-                // Combinar label + detail si existe
-                const señal = sig.detail
-                  ? `${sig.label} · ${sig.detail}`
-                  : (sig.label ?? '—')
+              return (
+                <div
+                  key={`${sig.id ?? 'signal'}-${sig.ts ?? i}-${i}`}
+                  data-index={i}
+                  ref={rowVirtualizer.measureElement}
+                  className="grid items-center text-xs transition-colors"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${vi.start}px)`,
+                    gridTemplateColumns: ROW_GRID,
+                    borderLeft: `4px solid ${ls.border}`,
+                    borderBottom: '1px solid #0f1623',
+                    backgroundColor: 'transparent',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.backgroundColor = '#1f2937'
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.backgroundColor = 'transparent'
+                  }}
+                >
+                  {/* HORA */}
+                  <span
+                    className="px-2 py-1.5 font-mono"
+                    style={{ color: '#9ca3af', whiteSpace: 'nowrap' }}
+                  >
+                    {fmtTime(sig.ts)}
+                  </span>
 
-                return (
-                  <tr
-                    key={`${sig.id ?? 'signal'}-${sig.ts ?? i}-${i}`}
-                    className="transition-colors"
+                  {/* NIVEL — círculo de color */}
+                  <span className="px-1 py-1.5 flex justify-center">
+                    <span
+                      className="inline-block rounded-full"
+                      style={{
+                        width: '8px',
+                        height: '8px',
+                        backgroundColor: ls.dot,
+                        flexShrink: 0,
+                      }}
+                    />
+                  </span>
+
+                  {/* INDICADOR */}
+                  <span
+                    className="px-2 py-1.5 font-medium"
                     style={{
-                      borderLeft: `4px solid ${ls.border}`,
-                      borderBottom: '1px solid #0f1623',
-                      backgroundColor: 'transparent',
-                    }}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.backgroundColor = '#1f2937'
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.backgroundColor = 'transparent'
+                      color: '#e5e7eb',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    {/* HORA */}
-                    <td
-                      className="px-2 py-1.5 font-mono"
-                      style={{ color: '#9ca3af', whiteSpace: 'nowrap' }}
-                    >
-                      {fmtTime(sig.ts)}
-                    </td>
+                    {sig.source ?? '—'}
+                  </span>
 
-                    {/* NIVEL — círculo de color */}
-                    <td className="px-1 py-1.5 text-center">
-                      <span
-                        className="inline-block rounded-full"
-                        style={{
-                          width: '8px',
-                          height: '8px',
-                          backgroundColor: ls.dot,
-                          flexShrink: 0,
-                        }}
-                      />
-                    </td>
+                  {/* SEÑAL */}
+                  <span
+                    className="px-2 py-1.5"
+                    style={{
+                      color: '#9ca3af',
+                      whiteSpace: 'normal',
+                      wordBreak: 'break-word',
+                    }}
+                  >
+                    {señal}
+                  </span>
 
-                    {/* INDICADOR */}
-                    <td
-                      className="px-2 py-1.5 font-medium"
-                      style={{
-                        color: '#e5e7eb',
-                        maxWidth: '140px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {sig.source ?? '—'}
-                    </td>
-
-                    {/* SEÑAL */}
-                    <td
-                      className="px-2 py-1.5"
-                      style={{
-                        color: '#9ca3af',
-                        minWidth: '200px',
-                        whiteSpace: 'normal',
-                        wordBreak: 'break-word',
-                      }}
-                    >
-                      {señal}
-                    </td>
-
-                    {/* TF */}
-                    <td className="px-2 py-1.5 text-center">
-                      <TFBadge tf={sig.tf ?? null} />
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+                  {/* TF */}
+                  <span className="px-2 py-1.5 flex justify-center">
+                    <TFBadge tf={sig.tf ?? null} />
+                  </span>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
 
       {/* ── Footer ── */}
       <div
-        className="px-4 py-1.5 flex-shrink-0 text-[11px]"
+        className="px-4 py-1.5 flex-shrink-0 text-[11px] flex items-center justify-between"
         style={{
           borderTop: '1px solid #1e293b',
           color: '#4b5563',
           fontFamily: 'Inter, sans-serif',
         }}
       >
-        Mostrando {visible.length} de {signals.length}
+        <span>Mostrando {visible.length} de {signals.length}</span>
+        <DataAgeBadge timestamp={signals.length ? signals[signals.length - 1].ts : null} />
       </div>
     </div>
   )

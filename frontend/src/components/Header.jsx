@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom'
 import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
+import AlertsMenu from './alerts/AlertsMenu'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
 const MARKET_DATA_STALE_TIMEOUT = 90000
@@ -79,12 +80,8 @@ export default function Header() {
 
   return (
     <header
-      className="fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-5 py-2"
-      style={{
-        backgroundColor: '#0d1320',
-        borderBottom: '1px solid #1e293b',
-        height: '62px',
-      }}
+      className="fixed top-0 left-0 right-0 z-50 flex items-center justify-between px-5 py-2 border-b border-border h-[62px]"
+      style={{ backgroundColor: '#0d1320' }}
     >
       {/* Logo + Nav */}
       <div className="flex items-center gap-4 min-w-[220px]">
@@ -92,7 +89,7 @@ export default function Header() {
           <span className="font-semibold text-base tracking-wider" style={{ color: '#3b82f6' }}>
             RTB-Flow
           </span>
-          <span className="text-sm" style={{ color: '#475569' }}>v1.0</span>
+          <span className="text-sm text-fg-muted">v1.0</span>
         </div>
         <div className="flex items-center" style={{ borderLeft: '1px solid #1e293b', paddingLeft: '12px', gap: '4px' }}>
           <NavLink
@@ -205,21 +202,21 @@ export default function Header() {
       {/* Centro: precio */}
       <div className="flex flex-col items-center">
         <div className="flex items-baseline gap-3">
-          <span className="text-sm font-medium tracking-widest" style={{ color: '#94a3b8' }}>
+          <span className="text-sm font-medium tracking-widest text-fg-dim">
             BTCUSDT PERP
           </span>
-            <span className="font-mono font-semibold text-3xl text-[#e2e8f0]">
+            <span className="font-mono font-semibold text-3xl text-fg">
             {price.last ? formatNumber(price.last, 2) : '—'}
           </span>
         </div>
         <div className="flex items-center gap-5 text-sm font-mono">
-          <span style={{ color: '#94a3b8' }}>
+          <span className="text-fg-dim">
             Mark{' '}
-            <span style={{ color: '#a78bfa' }}>
+            <span className="text-tf-4h">
               {price.mark ? formatNumber(price.mark, 2) : '—'}
             </span>
           </span>
-          <span style={{ color: '#94a3b8', fontSize: '12px' }}>
+          <span className="text-fg-dim text-xs">
             Funding: <span style={{ color: general.funding_rate_current >= 0 ? '#22c55e' : '#f43f5e' }}>
               {general.funding_rate_current != null ? formatNumber(general.funding_rate_current, 4) : price.funding_rate != null ? formatNumber(price.funding_rate, 4) : '0,0000'}%
             </span>
@@ -234,13 +231,16 @@ export default function Header() {
         </div>
       </div>
 
-      {/* Derecha: estado conexión */}
-      <div className="flex flex-col items-end min-w-[220px] justify-end leading-tight">
-        <div className="flex items-center gap-2">
-          <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
-          <span className="text-sm font-semibold" style={{ color: status.color }}>{status.label}</span>
+      {/* Derecha: alertas + estado conexión */}
+      <div className="flex items-center gap-3 min-w-[220px] justify-end">
+        <AlertsMenu />
+        <div className="flex flex-col items-end leading-tight">
+          <div className="flex items-center gap-2">
+            <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
+            <span className="text-sm font-semibold" style={{ color: status.color }}>{status.label}</span>
+          </div>
+          <span className="text-[10px] uppercase tracking-[0.18em]" style={{ color: '#64748b' }}>{status.detail}</span>
         </div>
-        <span className="text-[10px] uppercase tracking-[0.18em]" style={{ color: '#64748b' }}>{status.detail}</span>
       </div>
     </header>
   )

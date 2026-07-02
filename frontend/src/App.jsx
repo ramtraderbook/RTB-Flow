@@ -2,8 +2,10 @@ import { Routes, Route } from 'react-router-dom'
 import useWebSocket from './hooks/useWebSocket'
 import useStore from './hooks/useStore'
 import useSignalDetector from './hooks/useSignalDetector'
+import useAlertDetector from './hooks/useAlertDetector'
 import Header from './components/Header'
 import Footer from './components/Footer'
+import ToastStack from './components/alerts/ToastStack'
 import TradingPage from './pages/TradingPage'
 import BacktestPage from './pages/BacktestPage'
 import AnalysisPage from './pages/AnalysisPage'
@@ -14,6 +16,7 @@ import NautilusLivePage from './pages/NautilusLivePage'
 export default function App() {
   useWebSocket()
   useSignalDetector()
+  useAlertDetector()
   const connected = useStore((s) => s.connected)
 
   return (
@@ -48,6 +51,7 @@ export default function App() {
       </main>
 
       <Footer />
+      <ToastStack />
     </div>
   )
 }

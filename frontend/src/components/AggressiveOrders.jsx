@@ -1,6 +1,9 @@
 import { useState, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import useStore from '../hooks/useStore'
+import useUiStore from '../stores/uiStore'
+import DataAgeBadge from './DataAgeBadge'
 import { formatNumber, formatTimeMs } from '../utils/format'
 
 const THRESHOLDS = [
@@ -133,6 +136,13 @@ export default function AggressiveOrders({
   const [threshold, setThreshold] = useState(defaultThreshold)
   const [inputValue, setInputValue] = useState(String(defaultThreshold))
 
+  // Pausa del tape (UI-only): al pausar, congelamos el último snapshot de
+  // órdenes. El store sigue acumulando por debajo; solo se congela el render.
+  const tapePaused = useUiStore((s) => s.tapePaused)
+  const frozenRef = useRef(orders)
+  if (!tapePaused) frozenRef.current = orders
+  const sourceOrders = tapePaused ? frozenRef.current : orders
+
   // Determina si mostrar input editable: explícito o automático si !showSelector
   const renderInput = showInput || !showSelector
 
@@ -159,9 +169,20 @@ export default function AggressiveOrders({
   }
 
   const filteredOrders = useMemo(
-    () => orders.filter((o) => o.quantity >= threshold),
-    [orders, threshold]
+    () => sourceOrders.filter((o) => o.quantity >= threshold),
+    [sourceOrders, threshold]
   )
+
+  // Virtualización del tape: solo se renderizan las filas visibles + overscan,
+  // así una lista de hasta 200 órdenes no monta 200 nodos por cada update de
+  // alta frecuencia (solo ~visibles). Alturas medidas dinámicamente.
+  const scrollRef = useRef(null)
+  const rowVirtualizer = useVirtualizer({
+    count: filteredOrders.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 20,
+    overscan: 10,
+  })
 
   return (
     <div
@@ -177,6 +198,14 @@ export default function AggressiveOrders({
         <span className="text-xs font-semibold tracking-widest text-[#94a3b8]">
           {title}
         </span>
+        {tapePaused && (
+          <span
+            className="font-mono rounded"
+            style={{ fontSize: '8px', fontWeight: 700, letterSpacing: '0.05em', color: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.12)', padding: '1px 4px' }}
+          >
+            ⏸ PAUSED
+          </span>
+        )}
 
         {showSelector && (
           <div className="flex items-center gap-0.5 ml-auto">
@@ -257,51 +286,62 @@ export default function AggressiveOrders({
         </span>
       </div>
 
-      {/* Rows */}
-      <div className="overflow-y-auto flex-1">
+      {/* Rows (virtualizadas) */}
+      <div ref={scrollRef} className="overflow-y-auto flex-1">
         {filteredOrders.length === 0 ? (
           <div className="flex items-center justify-center h-full text-sm" style={{ color: '#475569' }}>
             Sin órdenes ≥{threshold} BTC
           </div>
         ) : (
-          filteredOrders.map((order, i) => {
-            const isNew   = i === 0
-            const isBuy   = order.side === 'BUY'
-            const isWhale = order.type === 'WHALE' || order.category === 'WHALE'
+          <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
+            {rowVirtualizer.getVirtualItems().map((vi) => {
+              const i = vi.index
+              const order = filteredOrders[i]
+              const isNew   = i === 0
+              const isBuy   = order.side === 'BUY'
+              const isWhale = order.type === 'WHALE' || order.category === 'WHALE'
 
-            return (
-              <div
-                key={order._seq ?? `${order.timestamp}-${order.price}`}
-                className={`grid font-mono items-center ${isNew ? 'flash-new' : ''}`}
-                style={{
-                  gridTemplateColumns: '65px 1fr 65px 55px 55px',
-                  borderBottom: '1px solid #0d1520',
-                  backgroundColor: i % 2 === 1 ? '#1a2332' : 'transparent',
-                  minHeight: '20px',
-                  padding: '0 4px',
-                }}
-              >
-                <span className="text-right pr-1" style={{ color: '#94a3b8', fontSize: '10px' }}>
-                  {formatTimeMs(order.timestamp)}
-                </span>
-                <span className="text-center" style={{ color: '#e2e8f0', fontSize: '10px' }}>
-                  {formatNumber(order.price, 2)}
-                </span>
-                <span
-                  className="text-center font-semibold"
-                  style={{ color: order.quantity >= 0.1 ? '#f59e0b' : '#e2e8f0', fontSize: '10px' }}
+              return (
+                <div
+                  key={order._seq ?? `${order.timestamp}-${order.price}`}
+                  data-index={i}
+                  ref={rowVirtualizer.measureElement}
+                  className={`grid font-mono items-center ${isNew ? 'flash-new' : ''}`}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${vi.start}px)`,
+                    gridTemplateColumns: '65px 1fr 65px 55px 55px',
+                    borderBottom: '1px solid #0d1520',
+                    backgroundColor: i % 2 === 1 ? '#1a2332' : 'transparent',
+                    minHeight: '20px',
+                    padding: '0 4px',
+                  }}
                 >
-                  {formatNumber(order.quantity, 4)}
-                </span>
-                <span className="text-center font-semibold" style={{ color: isBuy ? '#22c55e' : '#ef4444', fontSize: '10px' }}>
-                  {order.side}
-                </span>
-                <span className="text-center font-semibold" style={{ color: isWhale ? '#f59e0b' : '#94a3b8', fontSize: '10px' }}>
-                  {order.type || order.category || ''}
-                </span>
-              </div>
-            )
-          })
+                  <span className="text-right pr-1" style={{ color: '#94a3b8', fontSize: '10px' }}>
+                    {formatTimeMs(order.timestamp)}
+                  </span>
+                  <span className="text-center" style={{ color: '#e2e8f0', fontSize: '10px' }}>
+                    {formatNumber(order.price, 2)}
+                  </span>
+                  <span
+                    className="text-center font-semibold"
+                    style={{ color: order.quantity >= 0.1 ? '#f59e0b' : '#e2e8f0', fontSize: '10px' }}
+                  >
+                    {formatNumber(order.quantity, 4)}
+                  </span>
+                  <span className="text-center font-semibold" style={{ color: isBuy ? '#22c55e' : '#ef4444', fontSize: '10px' }}>
+                    {order.side}
+                  </span>
+                  <span className="text-center font-semibold" style={{ color: isWhale ? '#f59e0b' : '#94a3b8', fontSize: '10px' }}>
+                    {order.type || order.category || ''}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
 
@@ -311,6 +351,7 @@ export default function AggressiveOrders({
         style={{ borderTop: '1px solid #1e293b', color: '#94a3b8' }}
       >
         <span style={{ color: '#475569' }}>Mostrando: {filteredOrders.length}</span>
+        <DataAgeBadge timestamp={orders[0]?.timestamp} />
         <span style={{ color: '#475569' }}>Total: {orders.length}</span>
       </div>
     </div>
