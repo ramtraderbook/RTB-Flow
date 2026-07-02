@@ -1,0 +1,329 @@
+"""Tests del DepthL2RawRecorder: round-trip nested, hot-path non-blocking,
+writer-lock, sidecar recovery, retención, y fidelidad de reconstrucción del
+book vs DOMProcessor (verdad independiente, no snapshot-vs-snapshot del
+mismo code path)."""
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import time
+
+import pandas as pd
+import pytest
+
+from backend.engine.dom import DOMProcessor
+from backend.recorder.depth_l2_raw_recorder import (
+    CHECKPOINT_COLS,
+    DIFF_COLS,
+    DepthL2RawRecorder,
+)
+
+
+def _diff_msg(ts: int, u: int, pu: int, bids=None, asks=None) -> dict:
+    return {
+        "timestamp": ts,
+        "first_update_id": u - 1,
+        "final_update_id": u,
+        "prev_final_update_id": pu,
+        "bids": bids or [],
+        "asks": asks or [],
+    }
+
+
+# ── 1. Nested round-trip ────────────────────────────────────────────────
+
+def test_nested_round_trip_variable_width_empty_side_and_zero_qty() -> None:
+    """Diff/checkpoint rows con ancho variable, lado vacío y qty=0 sobreviven
+    un ciclo write→read intactos (formato nested list-columns)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        ts = 1768478400000  # 2026-01-15T12:00:00Z
+        diff_rows = [
+            {
+                "timestamp": ts,
+                "U": 100, "u": 101, "pu": 99,
+                "bid_prices": [50000.0, 49999.5], "bid_qtys": [1.5, 0.0],
+                "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": ts + 100,
+                "U": 102, "u": 103, "pu": 101,
+                "bid_prices": [], "bid_qtys": [],
+                "ask_prices": [50010.0], "ask_qtys": [2.25],
+            },
+        ]
+        ckpt_rows = [
+            {
+                "timestamp": ts,
+                "bid_prices": [50000.0], "bid_qtys": [1.5],
+                "ask_prices": [50010.0, 50011.0], "ask_qtys": [0.0, 3.0],
+            }
+        ]
+
+        rec._write_parquet(diff_rows, ckpt_rows)
+
+        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
+        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
+        assert os.path.exists(diff_path)
+        assert os.path.exists(ckpt_path)
+
+        diff_df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+        ckpt_df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+
+        assert list(diff_df.columns) == DIFF_COLS
+        assert list(ckpt_df.columns) == CHECKPOINT_COLS
+        assert len(diff_df) == 2
+        assert len(ckpt_df) == 1
+
+        # Convención de normalización: list-columns vuelven como `list` (no ndarray).
+        row0 = diff_df.iloc[0]
+        assert isinstance(row0["bid_prices"], list)
+        assert row0["bid_prices"] == [50000.0, 49999.5]
+        assert row0["bid_qtys"] == [1.5, 0.0]
+        assert row0["ask_prices"] == []  # lado vacío preservado
+        assert row0["ask_qtys"] == []
+
+        row1 = diff_df.iloc[1]
+        assert row1["bid_prices"] == []
+        assert row1["ask_prices"] == [50010.0]
+
+        ckpt0 = ckpt_df.iloc[0]
+        assert ckpt0["ask_qtys"] == [0.0, 3.0]  # qty=0 preservado
+
+
+# ── 2. Non-blocking hot path ────────────────────────────────────────────
+
+def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
+    """on_depth() debe ser O(1): solo appends en memoria. Ningún I/O ni
+    ejecución de executor durante la llamada — eso solo pasa en flush."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
+    rec._running = True
+
+    executor_calls: list = []
+
+    def fake_run_in_executor(*args, **kwargs):
+        executor_calls.append((args, kwargs))
+        raise AssertionError("on_depth NO debe disparar run_in_executor")
+
+    monkeypatch.setattr(
+        asyncio, "get_running_loop",
+        lambda: type("FakeLoop", (), {"run_in_executor": fake_run_in_executor})(),
+    )
+
+    write_calls: list = []
+    monkeypatch.setattr(rec, "_write_parquet", lambda *a, **k: write_calls.append((a, k)))
+
+    for i in range(50):
+        diff = _diff_msg(1000 + i, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]])
+        due = rec.checkpoint_due(diff["timestamp"])
+        snapshot = {"bids": [[50000.0, 1.0]], "asks": [], "timestamp": diff["timestamp"]} if due else None
+        rec.on_depth(diff, snapshot)
+
+    assert len(rec._diff_buffer) == 50
+    assert len(rec._checkpoint_buffer) >= 1  # al menos el primer tick (checkpoint_due inicial True)
+    assert executor_calls == []
+    assert write_calls == []
+    assert not os.path.isdir(os.path.join("unused", "btcusdt"))
+
+
+def test_on_depth_noop_when_not_running() -> None:
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt")
+    rec.on_depth(_diff_msg(1, 1, 0))
+    assert rec._diff_buffer == []
+
+
+def test_checkpoint_due_gates_by_event_timestamp_not_wallclock() -> None:
+    """El gate de checkpoint usa el timestamp del evento (sim-time), no wall-clock."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", checkpoint_interval_s=1.0)
+    assert rec.checkpoint_due(1_000_000) is True  # primer tick siempre due
+    rec._last_checkpoint_ts_ms = 1_000_000
+    assert rec.checkpoint_due(1_000_500) is False  # 500ms < 1000ms interval
+    assert rec.checkpoint_due(1_001_000) is True   # exactamente al límite
+
+
+# ── 3. Writer lock ───────────────────────────────────────────────────────
+
+def test_writer_lock_rejects_second_start_while_first_holds_it() -> None:
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec1 = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            rec2 = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+
+            ok1 = await rec1.start()
+            assert ok1 is True
+            assert os.path.exists(rec1._writer_marker_path)
+
+            ok2 = await rec2.start()
+            assert ok2 is False, "un segundo recorder no debe poder adquirir el mismo writer_lock"
+
+            await rec1.stop()
+            assert not os.path.exists(rec1._writer_marker_path)
+
+    asyncio.run(run())
+
+
+def test_writer_lock_sweeps_stale_pid_and_reacquires() -> None:
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._base_dir, exist_ok=True)
+            # Simular marker de un PID muerto (improbable que exista en la máquina).
+            import json as _json
+            dead_pid = 999999
+            with open(rec._writer_marker_path, "w", encoding="utf-8") as f:
+                _json.dump({"pid": dead_pid, "started_at": "2020-01-01T00:00:00+00:00"}, f)
+
+            ok = await rec.start()
+            assert ok is True, "writer_lock de PID muerto debe ser barrido y readquirido"
+            await rec.stop()
+
+    asyncio.run(run())
+
+
+# ── 4. Sidecar recovery ─────────────────────────────────────────────────
+
+def test_write_parquet_recovery_sidecar_when_diff_file_corrupt() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        date_str = "2026-01-15"
+        corrupt_path = os.path.join(rec._diff_dir, f"{date_str}.parquet")
+        with open(corrupt_path, "wb") as f:
+            f.write(b"garbage not parquet")
+
+        new_rows = [{
+            "timestamp": 1768478400000, "U": 1, "u": 2, "pu": 0,
+            "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+        }]
+        rec._write_parquet(new_rows, [])
+
+        # El corrupto original NO debe sobreescribirse.
+        assert os.path.exists(corrupt_path)
+        with open(corrupt_path, "rb") as f:
+            assert f.read() == b"garbage not parquet"
+
+        sidecars = [
+            f for f in os.listdir(rec._diff_dir)
+            if f.startswith(f"{date_str}.recovery_") and f.endswith(".parquet")
+        ]
+        assert len(sidecars) == 1
+
+
+# ── 5. Retention / prune ────────────────────────────────────────────────
+
+def test_delete_before_prunes_both_diff_and_checkpoint_subdirs() -> None:
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._diff_dir, exist_ok=True)
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+            old_diff = os.path.join(rec._diff_dir, "2026-01-01.parquet")
+            new_diff = os.path.join(rec._diff_dir, "2026-06-01.parquet")
+            old_ckpt = os.path.join(rec._checkpoint_dir, "2026-01-01.parquet")
+            new_ckpt = os.path.join(rec._checkpoint_dir, "2026-06-01.parquet")
+            for p in (old_diff, new_diff, old_ckpt, new_ckpt):
+                pd.DataFrame({"timestamp": [1]}).to_parquet(p)
+
+            result = await rec.delete_before("2026-02-01")
+
+            assert result["deleted_files"] == 2
+            assert not os.path.exists(old_diff)
+            assert not os.path.exists(old_ckpt)
+            assert os.path.exists(new_diff)
+            assert os.path.exists(new_ckpt)
+
+    asyncio.run(run())
+
+
+# ── 6. Integration — book reconstruction fidelity vs DOMProcessor ──────
+
+def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() -> None:
+    """Reconstruye el book aplicando checkpoint + diffs grabados, y compara
+    contra el estado real de un DOMProcessor independiente que procesó la
+    MISMA secuencia — verdad independiente, no comparación snapshot-vs-
+    snapshot del mismo code path."""
+    dom = DOMProcessor()
+    dom.initialize_book(
+        bids=[[50000.0, 1.0], [49990.0, 2.0], [49980.0, 3.0]],
+        asks=[[50010.0, 1.0], [50020.0, 2.0]],
+    )
+
+    diffs = [
+        _diff_msg(1000, 1, None, bids=[[50000.0, 1.5]], asks=[[50010.0, 0.5]]),
+        _diff_msg(1100, 2, 1, bids=[[49990.0, 0.0]], asks=[]),  # elimina nivel
+        _diff_msg(1200, 3, 2, bids=[[49970.0, 4.0]], asks=[[50030.0, 1.2]]),  # nivel nuevo
+    ]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        rec._running = True
+
+        # Checkpoint inicial ANTES de aplicar diffs (estado seed del book).
+        initial_snapshot = dom.get_book_snapshot()
+        ckpt_row = rec._checkpoint_row(initial_snapshot, event_ts_ms=999)
+        recorded_diff_rows = []
+
+        for d in diffs:
+            applied = dom.apply_depth_update(d)
+            assert applied is True
+            recorded_diff_rows.append(rec._diff_row(d))
+
+        rec._write_parquet(recorded_diff_rows, [ckpt_row])
+
+        # Reconstrucción independiente: partir del checkpoint grabado y
+        # reaplicar los diffs grabados, SIN reusar el DOMProcessor original.
+        diff_df = DepthL2RawRecorder._read_parquet_normalized(
+            os.path.join(rec._diff_dir, "1970-01-01.parquet")
+        )
+        ckpt_df = DepthL2RawRecorder._read_parquet_normalized(
+            os.path.join(rec._checkpoint_dir, "1970-01-01.parquet")
+        )
+
+        recon_bids = {
+            p: q for p, q in zip(ckpt_df.iloc[0]["bid_prices"], ckpt_df.iloc[0]["bid_qtys"])
+        }
+        recon_asks = {
+            p: q for p, q in zip(ckpt_df.iloc[0]["ask_prices"], ckpt_df.iloc[0]["ask_qtys"])
+        }
+        for _, row in diff_df.sort_values("timestamp").iterrows():
+            for p, q in zip(row["bid_prices"], row["bid_qtys"]):
+                if q == 0:
+                    recon_bids.pop(p, None)
+                else:
+                    recon_bids[p] = q
+            for p, q in zip(row["ask_prices"], row["ask_qtys"]):
+                if q == 0:
+                    recon_asks.pop(p, None)
+                else:
+                    recon_asks[p] = q
+
+        truth = dom.get_book_snapshot()
+        truth_bids = {p: q for p, q in truth["bids"]}
+        truth_asks = {p: q for p, q in truth["asks"]}
+
+        assert recon_bids == truth_bids
+        assert recon_asks == truth_asks
+
+
+# ── 7. Regression guard — no interference with DepthHFRecorder ─────────
+
+def test_no_interference_with_depth_hf_recorder_locks_and_dirs() -> None:
+    """DepthL2RawRecorder y DepthHFRecorder usan dirs/locks completamente
+    separados — pueden correr concurrentemente sin pisarse."""
+    from backend.recorder.depth_hf_recorder import DepthHFRecorder
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        l2 = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        hf = DepthHFRecorder(data_dir=tmpdir, symbol="btcusdt")
+
+        assert l2._base_dir != hf._depth_dir
+        assert l2._writer_marker_path != hf._writer_marker_path
