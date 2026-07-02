@@ -85,6 +85,12 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "vpin_toxicity_level": "orderflow",
     "vpin_percentile": "orderflow",
     "vpin_value": "orderflow",
+    # change: flow-ema-indicator, PR2 — FlowEmaActor (EMA de delta_{tf} bar-close)
+    "flow_ema_5m": "orderflow",
+    "flow_ema_15m": "orderflow",
+    "flow_ema_1h": "orderflow",
+    "flow_ema_4h": "orderflow",
+    "flow_ema_1D": "orderflow",
 }
 
 
