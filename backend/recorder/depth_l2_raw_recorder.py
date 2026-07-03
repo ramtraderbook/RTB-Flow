@@ -434,7 +434,16 @@ class DepthL2RawRecorder:
                     # que antes (por timestamp, semánticamente correcto ahí).
                     dedup_cols = [c for c in ("timestamp", "U", "u", "pu") if c in combined.columns]
                     combined.drop_duplicates(subset=dedup_cols, inplace=True)
-                    combined.sort_values("timestamp", inplace=True)
+                    # C3: same-ms diffs (several @depth@100ms messages sharing
+                    # one wall-clock millisecond) must land in Binance's real
+                    # sequence order — sorting by `timestamp` alone left ties
+                    # in arrival/concat order, not sequence order, breaking
+                    # reconstruction (P1.3). Sort by the full identity tuple
+                    # when U/u/pu are present (diff/); checkpoint/ has no
+                    # sequence columns, so it falls back to timestamp only
+                    # (semantically correct there — unchanged). `kind="stable"`
+                    # keeps this deterministic across pandas/numpy versions.
+                    combined.sort_values(dedup_cols, kind="stable", inplace=True)
                     combined.reset_index(drop=True, inplace=True)
                 except Exception as exc:
                     recovery_ns = time.time_ns()
@@ -457,7 +466,12 @@ class DepthL2RawRecorder:
                     )
                     continue
             else:
-                combined = new_df
+                # C3: sort applies on the FIRST write too — otherwise a
+                # same-ms burst landing in a fresh file (no existing Parquet
+                # to merge against) would keep whatever arrival order the
+                # in-memory buffer happened to flush in, never sorted at all.
+                sort_cols = [c for c in ("timestamp", "U", "u", "pu") if c in new_df.columns]
+                combined = new_df.sort_values(sort_cols, kind="stable").reset_index(drop=True)
 
             self._atomic_write(combined, path, out_dir)
             logger.debug("DepthL2RawRecorder: %d filas en %s", len(combined), path)

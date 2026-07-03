@@ -849,3 +849,75 @@ def test_flush_write_then_remove_does_not_lose_rows_appended_during_await() -> N
         )
 
     asyncio.run(run())
+
+
+# -- PR4, C3: same-ms diffs must land in (timestamp, U, u, pu) sequence order --
+
+def test_write_parquet_sorts_same_ms_diffs_by_sequence_not_arrival_order() -> None:
+    """C3 regression: within a same-ms burst (several @depth@100ms diffs
+    sharing one wall-clock millisecond), the on-disk order must reflect
+    Binance's real U/u/pu sequence, not the arrival/write order. Sorting by
+    `timestamp` alone (the old behavior) leaves same-ms rows in whatever
+    order they were appended -- reconstruction (P1.3) needs the real sequence.
+    Ordering diffs by (timestamp, U, u, pu) is stable and reconstruction-correct."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        ts = 1768478400000  # 2026-01-15T12:00:00Z -- all three diffs share this ms
+        # Deliberately shuffled -- NOT in U-ascending (real sequence) order.
+        rows = [
+            {
+                "timestamp": ts, "U": 300, "u": 301, "pu": 299,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": ts, "U": 100, "u": 101, "pu": 99,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": ts, "U": 200, "u": 201, "pu": 101,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+        ]
+        rec._write_parquet(rows, [])
+
+        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
+        df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+
+        assert list(df["U"]) == [100, 200, 300], (
+            f"same-ms diffs must land in sequence (U-ascending) order, got: {list(df['U'])}"
+        )
+        assert list(df["u"]) == [101, 201, 301]
+        assert list(df["pu"]) == [99, 101, 299]
+
+
+def test_write_parquet_sorts_checkpoints_by_timestamp_when_no_sequence_cols() -> None:
+    """checkpoint/ has no U/u/pu columns -- sort falls back to timestamp
+    only (semantically correct there, unchanged behavior)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        rows = [
+            {
+                "timestamp": 1768478400300,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": 1768478400100,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": 1768478400200,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            },
+        ]
+        rec._write_parquet([], rows)
+
+        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
+        df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+
+        assert list(df["timestamp"]) == [1768478400100, 1768478400200, 1768478400300]
