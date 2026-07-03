@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 
+import pytest
+
 from backend_nautilus.analysis.wfo.contracts import (
     FoldResult,
     SegmentMetrics,
@@ -108,9 +110,44 @@ def test_median_and_oos_profitable_count_correct():
 
 
 def test_json_round_trip_byte_identical():
-    folds = [_fold(0, 2.0, 1.5), _fold(1, 2.0, -0.5)]
-    report = build_report(folds, identity=_identity(k_folds=2))
-    d = dataclasses.asdict(report)
-    json_a = json.dumps(d, sort_keys=True, default=str)
-    json_b = json.dumps(dataclasses.asdict(report), sort_keys=True, default=str)
+    """Mirrors `test_wfo_folds.py::test_determinism_byte_identical` — calls
+    `build_report` TWICE with identical inputs (not the same object twice)
+    and compares the JSON with `generated_at` stripped, since that field is
+    metadata (ISO8601 timestamp) and intentionally varies between calls."""
+    folds_a = [_fold(0, 2.0, 1.5), _fold(1, 2.0, -0.5)]
+    folds_b = [_fold(0, 2.0, 1.5), _fold(1, 2.0, -0.5)]
+    report_a = build_report(folds_a, identity=_identity(k_folds=2))
+    report_b = build_report(folds_b, identity=_identity(k_folds=2))
+
+    dict_a = dataclasses.asdict(report_a)
+    dict_b = dataclasses.asdict(report_b)
+    dict_a.pop("generated_at")
+    dict_b.pop("generated_at")
+
+    json_a = json.dumps(dict_a, sort_keys=True, default=str)
+    json_b = json.dumps(dict_b, sort_keys=True, default=str)
     assert json_a == json_b
+
+
+def test_verdict_boundary_median_decay_exactly_minus_040_is_not_pass():
+    # median_decay_pct == -0.40 exactly (not > -0.40) -> strict inequality,
+    # so with oos_profitable_count >= 2 this must NOT be PASS (falls to
+    # WARNING because oos_profitable_count >= 1 and -0.40 > -0.60).
+    folds = [_fold(0, 5.0, 3.0), _fold(1, 5.0, 3.0), _fold(2, 5.0, -5.0)]
+    report = build_report(folds, identity=_identity())
+    assert report.median_decay_pct == pytest.approx(-0.40)
+    assert report.oos_profitable_count == 2
+    assert report.verdict == "WARNING"
+
+
+def test_verdict_boundary_median_decay_exactly_minus_060_is_not_warning():
+    # median_decay_pct == -0.60 exactly (not > -0.60) -> strict inequality,
+    # so with oos_profitable_count == 1 this must NOT be WARNING -> FAIL.
+    # fold0: is negative (a losing IS), oos also negative but decay > -0.6.
+    # fold1: not profitable, strongly negative decay (sandwiches from below).
+    # fold2: profitable (oos>0), decay == -0.6 exactly (the median itself).
+    folds = [_fold(0, -2.0, -1.0), _fold(1, 1.0, -5.0), _fold(2, 10.0, 4.0)]
+    report = build_report(folds, identity=_identity())
+    assert report.median_decay_pct == pytest.approx(-0.60)
+    assert report.oos_profitable_count == 1
+    assert report.verdict == "FAIL"

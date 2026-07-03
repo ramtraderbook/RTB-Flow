@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
 import logging
 import os
@@ -136,6 +137,18 @@ def _print_summary(report) -> None:
     print("-" * 72)
 
 
+def _nautilus_trader_importable() -> bool:
+    """Cheap pre-flight sanity check: is `nautilus_trader` importable by the
+    interpreter that will actually launch the replay subprocesses (`run_fold`
+    defaults `python_exe=sys.executable`, i.e. the interpreter running THIS
+    script)? Kept out of the --dry-run path; only checked right before
+    launching real replays."""
+    try:
+        return importlib.util.find_spec("nautilus_trader") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
@@ -162,6 +175,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         return 0
+
+    if not _nautilus_trader_importable():
+        print(
+            "ERROR: 'nautilus_trader' is not importable by this interpreter. "
+            "Run this script with the .venv-nautilus interpreter, e.g.:\n"
+            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe "
+            "scripts/run_wfo_nautilus.py ...",
+            file=sys.stderr,
+        )
+        return 1
 
     if not args.yes:
         prompt = f"Launch {2 * len(folds)} replays (~{est_wall_s / 3600.0:.1f}h)? [y/N] "

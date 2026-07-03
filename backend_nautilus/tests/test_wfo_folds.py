@@ -93,3 +93,45 @@ def test_edge_zero_purge_zero_embargo_still_strict():
         oos_from = date.fromisoformat(fold.oos_from)
         assert is_to < oos_from
         assert fold.gap_days == 1
+
+
+def test_negative_embargo_days_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["embargo_days"] = -1
+    with pytest.raises(WfoError, match="embargo_days"):
+        generate_folds(**kwargs)
+
+
+def test_negative_purge_days_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["purge_days"] = -1
+    with pytest.raises(WfoError, match="purge_days"):
+        generate_folds(**kwargs)
+
+
+def test_purge_days_gte_is_days_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["purge_days"] = kwargs["is_days"]  # purge == is_days -> IS window empty
+    with pytest.raises(WfoError, match="purge_days"):
+        generate_folds(**kwargs)
+
+
+def test_zero_is_days_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["is_days"] = 0
+    with pytest.raises(WfoError, match="is_days"):
+        generate_folds(**kwargs)
+
+
+def test_zero_oos_days_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["oos_days"] = 0
+    with pytest.raises(WfoError, match="oos_days"):
+        generate_folds(**kwargs)
+
+
+def test_zero_k_folds_raises():
+    kwargs = _known_case_kwargs()
+    kwargs["k_folds"] = 0
+    with pytest.raises(WfoError, match="k_folds"):
+        generate_folds(**kwargs)

@@ -124,11 +124,28 @@ def _run_segment(
     timeout_s = seg_days * seconds_per_day * timeout_safety
 
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            encoding="utf-8",
+            errors="replace",
+        )
     except subprocess.TimeoutExpired as exc:
         raise WfoError(
             f"fold {fold_id} {segment_label}: replay timed out after {timeout_s:.0f}s "
             f"(seg_days={seg_days})"
+        ) from exc
+    except (FileNotFoundError, OSError) as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: could not launch replay subprocess "
+            f"(bad interpreter or script path: {python_exe!r} / {_REPLAY_SCRIPT!r}): {exc}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: replay subprocess output could not be "
+            f"decoded as utf-8: {exc}"
         ) from exc
 
     if result.returncode != 0:
@@ -149,6 +166,24 @@ def _run_segment(
 
     # Guardrail de fidelidad #2 — read-back post-run, HARD FAIL, no skippable
     # por ningun flag. Cierra el escape hatch de --planner-mode warn.
+    #
+    # Extension stale-file: los output dirs son deterministicos (sin
+    # timestamp) y `os.makedirs(..., exist_ok=True)` nunca los limpia, asi
+    # que un `metrics.json` valido pero VIEJO (de un run anterior con otro
+    # strategy/segmento) podria aceptarse silenciosamente si el subprocess
+    # actual fallara en escribir de nuevo. Cross-check explicito contra el
+    # segmento/strategy PEDIDOS.
+    metrics_strategy = m.get("strategy")
+    metrics_date_from = m.get("date_from")
+    metrics_date_to = m.get("date_to")
+    if metrics_strategy != strategy or metrics_date_from != seg_from or metrics_date_to != seg_to:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
+            f"requested strategy={strategy!r} date_from={seg_from!r} date_to={seg_to!r}, "
+            f"but read back strategy={metrics_strategy!r} date_from={metrics_date_from!r} "
+            f"date_to={metrics_date_to!r} — refusing a possibly-stale fresh replay read-back"
+        )
+
     execution_mode = m.get("execution_mode")
     if execution_mode != "nautilus_trade_fill":
         raise WfoError(

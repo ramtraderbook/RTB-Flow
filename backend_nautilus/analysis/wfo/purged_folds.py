@@ -39,6 +39,27 @@ def generate_folds(
         WfoError: si el purge/embargo invariant se viola en algun fold, o si
             la ventana total [date_from, date_to] no alcanza para `k_folds`.
     """
+    # Guardrail de fidelidad #0 (explicit raise, NUNCA bare assert): input
+    # validation ANTES de cualquier aritmetica de fechas. El chequeo
+    # geometrico de mas abajo (#3) NO detecta embargo_days negativo (se
+    # cancela algebraicamente porque oos_from se construye con el mismo
+    # embargo_days) ni purge_days >= is_days (ventana IS vacia/invertida).
+    if k_folds < 1:
+        raise WfoError(f"generate_folds: k_folds must be >= 1, got {k_folds}")
+    if is_days < 1:
+        raise WfoError(f"generate_folds: is_days must be >= 1, got {is_days}")
+    if oos_days < 1:
+        raise WfoError(f"generate_folds: oos_days must be >= 1, got {oos_days}")
+    if purge_days < 0:
+        raise WfoError(f"generate_folds: purge_days must be >= 0, got {purge_days}")
+    if embargo_days < 0:
+        raise WfoError(f"generate_folds: embargo_days must be >= 0, got {embargo_days}")
+    if purge_days >= is_days:
+        raise WfoError(
+            f"generate_folds: purge_days ({purge_days}) must be < is_days "
+            f"({is_days}) — purged IS window would be empty or inverted"
+        )
+
     origin_from = date.fromisoformat(date_from)
     origin_to = date.fromisoformat(date_to)
 

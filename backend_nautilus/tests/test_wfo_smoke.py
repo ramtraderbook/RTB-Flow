@@ -30,11 +30,14 @@ def _load_cli_module():
     return module
 
 
-def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float):
+def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float, *, strategy="momentum_long",
+                              date_from="2026-01-01", date_to="2026-01-02"):
     os.makedirs(output_dir, exist_ok=True)
     metrics = {
         "capital": 500.0,
-        "strategy": "momentum_long",
+        "strategy": strategy,
+        "date_from": date_from,
+        "date_to": date_to,
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
         "total_pnl_pct": total_pnl_pct,
@@ -51,17 +54,27 @@ def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float):
         json.dump([], fh)
 
 
+def _write_synthetic_outputs_matching_argv(argv, total_pnl_pct: float):
+    output_dir = argv[argv.index("--output") + 1]
+    strategy = argv[argv.index("--strategy") + 1]
+    date_from = argv[argv.index("--from") + 1]
+    date_to = argv[argv.index("--to") + 1]
+    _write_synthetic_outputs(
+        output_dir, total_pnl_pct, strategy=strategy, date_from=date_from, date_to=date_to
+    )
+    return output_dir
+
+
 def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     cli = _load_cli_module()
 
     call_count = {"n": 0}
 
-    def fake_run(argv, capture_output, text, timeout):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         call_count["n"] += 1
-        output_dir = argv[argv.index("--output") + 1]
         # Alternate pnl so at least 2/3 folds are OOS-profitable -> PASS-ish.
         pnl = 1.5 if call_count["n"] % 2 == 0 else 1.0
-        _write_synthetic_outputs(output_dir, pnl)
+        _write_synthetic_outputs_matching_argv(argv, pnl)
         return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
@@ -110,6 +123,84 @@ def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "fold plan" in captured.out.lower()
     assert "fold 0" in captured.out
+
+
+def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypatch):
+    """A fold failing on its 2nd replay (OOS of fold 0) must abort the whole
+    run: no `wfo.json` is written, and the CLI returns 1."""
+    cli = _load_cli_module()
+
+    call_count = {"n": 0}
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            return subprocess.CompletedProcess(argv, returncode=1, stdout="", stderr="boom")
+        _write_synthetic_outputs_matching_argv(argv, 1.0)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    assert rc == 1
+    assert not os.path.exists(output_path)
+
+
+def test_preflight_missing_nautilus_trader_returns_1_before_launch(monkeypatch):
+    """Cheap pre-flight UX: if `nautilus_trader` isn't importable by the
+    interpreter that will run the replays, abort with a clear error BEFORE
+    the confirmation prompt / any subprocess launch. Must not fire on
+    --dry-run (already covered by test_dry_run_prints_plan_and_launches_nothing)."""
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called when nautilus_trader is missing")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: False)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--yes",
+        ]
+    )
+    assert rc == 1
+
+
+def test_eof_on_stdin_without_yes_aborts_and_launches_nothing(monkeypatch):
+    """Non-interactive invocation (EOF on stdin) without `--yes` must abort
+    with a non-zero return code and must never call the replay subprocess."""
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called when stdin hits EOF")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(""))  # EOF immediately
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+        ]
+    )
+    assert rc != 0
 
 
 @pytest.mark.slow
