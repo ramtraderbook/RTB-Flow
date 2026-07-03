@@ -172,6 +172,22 @@ class TestCorruptRowSkippedWithWarning:
         snaps = bucketed_depth_from_df(df, instrument)
         assert snaps == []
 
+    def test_missing_columns_raises_instead_of_silently_returning_empty_day(self):
+        """G8 (JD Round 3 fix): a systematic schema bug (df missing the
+        expected bid/ask columns entirely -- wrong table, column typo,
+        schema drift) must NOT degrade to a silent "0 depth snapshots this
+        day". `_valid_buckets()`'s bare `getattr(row, ...)` raises
+        AttributeError for EVERY row in that case -- that's structural, not
+        a genuine per-row data corruption, and must propagate loudly
+        instead of being swallowed by the per-row skip-and-continue."""
+        df = _bucketed_df(n_rows=3).drop(
+            columns=[f"bid_price_{i}" for i in range(20)] + [f"bid_qty_{i}" for i in range(20)]
+        )
+        instrument = make_instrument()
+
+        with pytest.raises(AttributeError):
+            bucketed_depth_from_df(df, instrument)
+
     def test_single_row_path_still_raises_on_corrupt_data(self):
         """The single-row call path (used by live/tick consumers, e.g.
         test_dom_parity.py) is UNCHANGED -- it still raises immediately.

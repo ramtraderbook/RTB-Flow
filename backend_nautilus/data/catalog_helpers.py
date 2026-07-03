@@ -278,7 +278,20 @@ def bucketed_depth_from_df(row_or_df, instrument=None):
         for row in row_or_df.itertuples(index=False):
             try:
                 snapshots.append(_bucketed_depth_from_row(row, instrument))
-            except (TypeError, ValueError, AttributeError) as exc:
+            # G8 fix (JD Round 3): AttributeError sacado del catch a propósito.
+            # `_valid_buckets()` usa `getattr(row, f"{side}_price_{i}")` sin
+            # default -- un df que directamente NO TIENE las columnas
+            # esperadas (schema drift, tabla equivocada, typo de columna)
+            # lanza AttributeError para TODAS las filas, no para una fila
+            # puntual con datos basura. Eso es un bug ESTRUCTURAL, no un dato
+            # corrupto genuino, y antes se tragaba silenciosamente como "0
+            # snapshots este día" (skip-per-fila + retorno de `[]` sin
+            # excepción) en un path fidelity-critical de carga de datos de
+            # backtest. TypeError/ValueError (float()/int() sobre basura
+            # real, mark_price no finito) SIGUEN cubiertos acá -- esos son
+            # datos genuinamente corruptos por fila, comportamiento sin
+            # cambios.
+            except (TypeError, ValueError) as exc:
                 skipped += 1
                 if skipped <= _CORRUPT_ROW_LOG_CAP:
                     logger.warning(
