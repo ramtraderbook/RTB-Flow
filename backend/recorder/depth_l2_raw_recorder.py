@@ -109,6 +109,7 @@ class DepthL2RawRecorder:
         self._dropped_diff_count: int = 0
         self._dropped_checkpoint_count: int = 0
         self._last_buffer_drop_log_s: float = 0.0
+        self._hard_cap_breach_logged: bool = False
         self._last_checkpoint_ts_ms: int | None = None
 
         self._running: bool = False
@@ -230,21 +231,40 @@ class DepthL2RawRecorder:
         próximo append descarta la fila más vieja (deque(maxlen=...) lo hace
         internamente en O(1)) — logueamos ANTES de que ocurra para no perder
         el conteo, con rate-limit para no saturar el log bajo backpressure
-        sostenido."""
+        sostenido.
+
+        R2: drop-oldest es la elección deliberada acá (vs. bloquear el hot
+        path o crecer sin límite) — pero para un stream de diffs L2 crudos
+        cuyo valor es la continuidad ininterrumpida de U/u/pu, perder filas
+        en silencio (o solo bajo un WARNING rate-limited que nadie poll-ea)
+        es una red de seguridad débil. Persistir un row "gap marker" para
+        detección determinística de huecos al reconstruir el book queda
+        DIFERIDO — atado a P1.3 (consumo de L2 crudo, todavía no construido)
+        y fuera de alcance de este fix (no cambia el schema del parquet)."""
         if len(buffer) >= buffer.maxlen:
             if kind == "diff":
                 self._dropped_diff_count += 1
             else:
                 self._dropped_checkpoint_count += 1
-            now_s = time.time()
-            if now_s - self._last_buffer_drop_log_s >= BUFFER_DROP_LOG_INTERVAL_S:
-                self._last_buffer_drop_log_s = now_s
-                logger.warning(
-                    "DepthL2RawRecorder: buffer '%s' alcanzó el hard cap (%d) — la persistencia "
-                    "no puede seguir el ritmo, descartando filas más viejas "
-                    "(dropped acumulado: diff=%d, checkpoint=%d)",
+            if not self._hard_cap_breach_logged:
+                self._hard_cap_breach_logged = True
+                self._last_buffer_drop_log_s = time.time()
+                logger.error(
+                    "DepthL2RawRecorder: buffer '%s' alcanzó el hard cap (%d) por primera vez — "
+                    "la persistencia no puede seguir el ritmo (executor atascado / disco lleno?), "
+                    "descartando filas más viejas (dropped acumulado: diff=%d, checkpoint=%d)",
                     kind, buffer.maxlen, self._dropped_diff_count, self._dropped_checkpoint_count,
                 )
+            else:
+                now_s = time.time()
+                if now_s - self._last_buffer_drop_log_s >= BUFFER_DROP_LOG_INTERVAL_S:
+                    self._last_buffer_drop_log_s = now_s
+                    logger.warning(
+                        "DepthL2RawRecorder: buffer '%s' alcanzó el hard cap (%d) — la persistencia "
+                        "no puede seguir el ritmo, descartando filas más viejas "
+                        "(dropped acumulado: diff=%d, checkpoint=%d)",
+                        kind, buffer.maxlen, self._dropped_diff_count, self._dropped_checkpoint_count,
+                    )
         buffer.append(row)
 
     # ── Construcción de rows (llamado solo desde on_depth, sigue siendo O(1)) ──
@@ -488,6 +508,12 @@ class DepthL2RawRecorder:
 
         if self._running:
             return False
+
+        # R1 fix: un restart in-process exitoso no debe arrastrar un
+        # `_stop_failure` de una sesión anterior — si no se limpia acá,
+        # get_status() reporta running=True Y stop_failed=True al mismo
+        # tiempo, una señal de salud stale y contradictoria.
+        self._stop_failure = None
 
         os.makedirs(self._diff_dir, exist_ok=True)
         os.makedirs(self._checkpoint_dir, exist_ok=True)
@@ -735,7 +761,11 @@ class DepthL2RawRecorder:
             duration_min = (datetime.now(timezone.utc) - self._recording_since).total_seconds() / 60
 
         writer_lock = os.path.exists(self._writer_marker_path)
-        stop_failed = self._stop_failure is not None
+        # R1 fix: `stop_failed` solo es una señal válida mientras NO está
+        # corriendo — start() ya limpia `_stop_failure` en su reset, esto es
+        # belt-and-suspenders para que get_status() nunca reporte
+        # running=True y stop_failed=True simultáneamente.
+        stop_failed = (not self._running) and self._stop_failure is not None
         status = "running" if self._running else ("stop_failed" if stop_failed else "stopped")
 
         return {

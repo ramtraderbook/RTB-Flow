@@ -715,3 +715,79 @@ def test_status_surfaces_effective_config(tmp_path) -> None:
     assert status["config"]["retention_days"] == 45
     assert status["config"]["checkpoint_interval_s"] == 3.0
     assert status["config"]["level_cap"] == 20
+
+
+# ── PR3 review R1/R2 — stale stop_failure on restart + loud L2 backpressure ─
+
+def test_start_resets_stop_failure_after_failed_stop_then_restart() -> None:
+    """R1 regression: un stop() fallido deja `_stop_failure` poblado. Si
+    después se llama start() con éxito (in-process restart), get_status()
+    NO debe seguir reportando `stop_failed: True` — era una señal de salud
+    stale y contradictoria (running=True y stop_failed=True al mismo
+    tiempo) en el mismo endpoint que este PR está endureciendo."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            ok = await rec.start()
+            assert ok is True
+
+            rec._diff_buffer.append({
+                "timestamp": 1, "U": 1, "u": 1, "pu": 0,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            })
+
+            async def _failing_write(*_a, **_k):
+                raise RuntimeError("disk full")
+
+            rec._run_write_parquet_in_executor = _failing_write
+
+            result = await rec.stop()
+            assert result["status"] == "stop_failed"
+
+            status_after_failed_stop = rec.get_status()
+            assert status_after_failed_stop["stop_failed"] is True
+
+            rec._run_write_parquet_in_executor = DepthL2RawRecorder._run_write_parquet_in_executor.__get__(rec)
+            restarted = await rec.start()
+            assert restarted is True
+
+            status_after_restart = rec.get_status()
+            assert status_after_restart["running"] is True
+            assert status_after_restart["stop_failed"] is False, (
+                "stop_failed stale no debe sobrevivir a un restart exitoso"
+            )
+            assert status_after_restart["stop_failure_reason"] is None
+
+    asyncio.run(run())
+
+
+def test_buffer_hard_cap_first_breach_logs_at_error_level(monkeypatch, caplog) -> None:
+    """R2: la primera vez que el hard cap se rompe debe loguearse en ERROR
+    (no solo WARNING) — un executor atascado o disco lleno tiene que ser
+    ruidoso, no solo un contador que nadie poll-ea. Los drops subsiguientes
+    siguen en WARNING rate-limited."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=5)
+    rec._running = True
+    rec._last_periodic_flush_s = int(time.time())
+
+    def fake_create_task(coro, **_kwargs):
+        coro.close()
+
+        class _DoneTask:
+            def done(self) -> bool:
+                return True
+
+        return _DoneTask()
+
+    monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+
+    hard_cap = rec._buffer_hard_cap
+
+    caplog.set_level(logging.DEBUG)
+    for i in range(hard_cap + 10):
+        diff = _diff_msg(1000 + i, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]])
+        rec.on_depth(diff, None)
+
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_records) == 1, "el primer breach del hard cap debe loguear ERROR exactamente una vez"
+    assert "hard cap" in error_records[0].message

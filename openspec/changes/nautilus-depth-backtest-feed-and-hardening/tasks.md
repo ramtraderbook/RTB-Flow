@@ -102,6 +102,16 @@ Chain strategy: stacked-to-main. One PR per section below.
 - [x] 3.8 (C6) Update `_last_periodic_flush_s` (~179-186) ONLY after `create_task` succeeds,
       so a failed schedule does not silently delay the next flush 5 min. Test: schedule-fail
       path does not advance the timestamp.
+- [x] 3.8a PR3 review findings fixed: R1 (`start()` now resets `self._stop_failure`
+      so an in-process restart after a failed `stop()` no longer leaves
+      `get_status()` reporting `running: True` and `stop_failed: True`
+      simultaneously; `get_status()` also gates `stop_failed` on
+      `not self._running` as belt-and-suspenders) and R2 (`_append_bounded`
+      now logs the FIRST hard-cap breach at `LOG.error` — not just the
+      rate-limited WARNING — so a stuck executor / full disk is loud;
+      subsequent drops keep the rate-limited WARNING + cumulative counters;
+      persisted gap-marker row for deterministic hole detection stays
+      DEFERRED, tied to P1.3 raw-L2 consumption, not yet built).
 - [ ] 3.9 Open PR3 (stacked-to-main) with Chain Context + dependency diagram (📍 PR3).
       Fresh-context review required (WS live-data handler). If diff breaches 400 lines,
       split C1-C3 (data integrity) from C4-C6 (resource/robustness).
