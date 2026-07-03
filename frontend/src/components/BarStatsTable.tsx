@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 function fmtVol(val) {
   if (!val) return '—'
@@ -18,8 +19,12 @@ function fmtDelta(val) {
 
 const TFS = ['5m', '15m', '1h', '4h', '1D']
 
+// Lee exclusivamente bar_stats_{tf}_current/avg_delta/avg_volume.
+// Prefijo 'bar_stats_' cubre 100%.
+const BAR_STATS_TABLE_PREFIXES = ['bar_stats_']
+
 export default function BarStatsTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, BAR_STATS_TABLE_PREFIXES)))
 
   const rows = TFS.map((tf) => {
     const current = general[`bar_stats_${tf}_current`] || {}

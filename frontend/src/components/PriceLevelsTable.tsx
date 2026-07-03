@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
+import { pickByPrefix } from '../utils/selectors'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -117,8 +118,13 @@ function DistanceBadge({ price, level, side }) {
   )
 }
 
+// Lee exclusivamente price_*: position_daily_pct, prev_high/low_{period},
+// high/low_{period}(+_breakout/_breakout_false/_tap), range_{period}, high/low_daily.
+// Prefijo 'price_' cubre 100%.
+const PRICE_LEVELS_TABLE_PREFIXES = ['price_']
+
 export default function PriceLevelsTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, PRICE_LEVELS_TABLE_PREFIXES)))
   const price = useStore((s) => s.price.last)
   const dailyPct = general['price_position_daily_pct']
 

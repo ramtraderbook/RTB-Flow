@@ -6,8 +6,13 @@ import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
+import { pickByPrefix } from '../utils/selectors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+// Lee exclusivamente absorption_*_{tf} (active, buy/sell, buy/sell streak,
+// buy/sell cluster, buy/sell strength, percentile). Prefijo 'absorption_' cubre 100%.
+const ABSORPTION_TABLE_PREFIXES = ['absorption_']
 
 const TOOLTIP_ABSORPTION = (
   <div>
@@ -72,7 +77,7 @@ function clusterBadge(buyCluster, sellCluster, strength) {
 }
 
 export default function AbsorptionTable() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, ABSORPTION_TABLE_PREFIXES)))
   const { hoveredTf, rowProps } = useTfLink()
   const buffers = useSparklineStore((s) => s.buffers)
 

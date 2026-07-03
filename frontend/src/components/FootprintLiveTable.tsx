@@ -4,6 +4,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { TF_ROLE_COLORS, tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const C = {
   green: '#22c55e',
@@ -27,6 +28,18 @@ const FOOTPRINT_TFS = [
   { key: '4h', label: '4H', role: 'Contexto/IA' },
   { key: '1D', label: '1D', role: 'Macro/IA' },
 ]
+
+// Lee de orderflow: footprint_live_total_buy/sell_{tf}, footprint_live_vpoc_{tf},
+// delta_{tf}, cvd_{tf}, aggressive_percentile_5m/1h. Prefijos cubren 100%.
+const FOOTPRINT_ORDERFLOW_PREFIXES = ['footprint_live_', 'delta_', 'cvd_', 'aggressive_percentile_']
+
+// Lee de general: volume_{tf}, vpoc_{tf/1D/1W/1M}, funding_rate_current,
+// funding_direction, vwap_session/weekly/monthly(+_position), vah_1D/1W/1M,
+// val_1D/1W/1M, net_long_pct, net_short_pct, net_ls_ratio. Prefijos cubren 100%.
+const FOOTPRINT_GENERAL_PREFIXES = ['volume_', 'vpoc_', 'funding_', 'vwap_', 'vah_', 'val_', 'net_']
+
+// Lee de depth: ob_depth_pressure, ob_depth_ratio_2pct/5pct/10pct. Prefijo cubre 100%.
+const FOOTPRINT_DEPTH_PREFIXES = ['ob_depth_']
 
 const GRID_COLUMNS = '58px repeat(3, minmax(0, 1fr))'
 const SHARP_TEXT: CSSProperties = {
@@ -187,9 +200,9 @@ export default function FootprintLiveTable() {
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
   const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
-  const orderflow = useStore(useShallow((s) => s.indicators?.orderflow || {}))
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
-  const depth = useStore(useShallow((s) => s.indicators?.depth || {}))
+  const orderflow = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, FOOTPRINT_ORDERFLOW_PREFIXES)))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, FOOTPRINT_GENERAL_PREFIXES)))
+  const depth = useStore(useShallow((s) => pickByPrefix(s.indicators?.depth || {}, FOOTPRINT_DEPTH_PREFIXES)))
   const oi = useStore((s) => s.oi)
   // Tick cada 1s para que el contador de edad HB/Feed avance en tiempo real.
   // Es el propósito del timer: un re-render/seg de este único componente es

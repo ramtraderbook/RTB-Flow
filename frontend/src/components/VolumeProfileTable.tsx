@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { pickByPrefix } from '../utils/selectors'
 
 /* --- Helpers de formato --- */
 
@@ -110,8 +111,13 @@ function TapAlertRow({ label, color, isActive }) {
   )
 }
 
+// Lee vpoc_{tf}(+_tap/_position), vah_{tf}(+_tap/_position), val_{tf}(+_tap/_position),
+// naked_vpoc_nearest, naked_vpocs_daily/weekly/monthly. 'naked_vpoc' (sin guion final)
+// matchea tanto singular como plural. Prefijos cubren 100%.
+const VOLUME_PROFILE_TABLE_PREFIXES = ['vpoc_', 'vah_', 'val_', 'naked_vpoc']
+
 export default function VolumeProfileTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, VOLUME_PROFILE_TABLE_PREFIXES)))
   const PANEL_MIN_WIDTH = '640px'
 
   /* --- Recopilar taps activos --- */

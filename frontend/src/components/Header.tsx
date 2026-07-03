@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import AlertsMenu from './alerts/AlertsMenu'
 import LayoutPresetSelector from './LayoutPresetSelector'
+import { pickByPrefix } from '../utils/selectors'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
 const MARKET_DATA_STALE_TIMEOUT = 90000
@@ -23,9 +24,14 @@ function fmtCountdown(seconds) {
   return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`
 }
 
+// Lee funding_rate_current, funding_direction y next_funding_countdown_s (OJO:
+// este último NO empieza con 'funding_' sino con 'next_funding_' — por eso el
+// segundo prefijo es obligatorio, no redundante).
+const HEADER_GENERAL_PREFIXES = ['funding_', 'next_funding_']
+
 export default function Header() {
   const price = useStore((s) => s.price)
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, HEADER_GENERAL_PREFIXES)))
   const connected = useStore((s) => s.connected)
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)

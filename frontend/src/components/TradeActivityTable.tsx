@@ -4,8 +4,13 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D', '1W']
+
+// Lee exclusivamente trades_{tf}(+_avg/_zscore/_percentile/_unusual/_increasing/
+// _regime/_vol_divergence/_lookback). Prefijo 'trades_' cubre 100%.
+const TRADE_ACTIVITY_TABLE_PREFIXES = ['trades_']
 
 function regimeColor(regime) {
   switch (regime) {
@@ -254,7 +259,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function TradeActivityTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, TRADE_ACTIVITY_TABLE_PREFIXES)))
 
   const rows = TFS.map((tf) => ({
     tf,

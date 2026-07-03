@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import InfoTooltip from './InfoTooltip'
+import { pickByPrefix } from '../utils/selectors'
 
 const GREEN = '#22c55e'
 const RED = '#ef4444'
@@ -102,8 +103,12 @@ function DivergencePanel({ divergence }) {
   )
 }
 
+// Lee exclusivamente net_*: ls_ratio, long_pct, short_pct, trend_1h/4h,
+// percentile_7d, divergence. Prefijo 'net_' cubre 100%.
+const NET_POSITION_TABLE_PREFIXES = ['net_']
+
 export default function NetPositionTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, NET_POSITION_TABLE_PREFIXES)))
 
   const ratio = general['net_ls_ratio'] ?? null
   const longPct = general['net_long_pct'] ?? null

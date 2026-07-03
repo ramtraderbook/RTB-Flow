@@ -6,8 +6,13 @@ import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+// Lee exclusivamente imbalance_*_{tf} (buy/sell count, percentile, stacked buy/sell
+// [+zone/+count], dominant, trend, diagonal buy/sell). Prefijo 'imbalance_' cubre 100%.
+const IMBALANCE_TABLE_PREFIXES = ['imbalance_']
 
 const TOOLTIP_IMBALANCE = (
   <div>
@@ -84,7 +89,7 @@ function diagonalBadge(dBuy, dSell) {
 }
 
 export default function ImbalanceTable() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, IMBALANCE_TABLE_PREFIXES)))
   const { hoveredTf, rowProps } = useTfLink()
   const buffers = useSparklineStore((s) => s.buffers)
 

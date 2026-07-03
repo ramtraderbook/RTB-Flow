@@ -6,6 +6,11 @@ import useSparklineStore from '../stores/sparklineStore'
 import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
+
+// Lee cvd_{tf}, cvd_change_{tf}, cvd_direction_{tf}, cvd_divergence_{tf}(+_strength/_bars_ago)
+// y delta_{tf}. Prefijos 'cvd_' + 'delta_' cubren el 100% de las claves accedidas.
+const CVD_TABLE_PREFIXES = ['cvd_', 'delta_']
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -83,7 +88,9 @@ function divergenceBadge(div: string | null | undefined, strength: string | null
 }
 
 export default function CVDTable() {
-  const of: Record<string, any> = useStore(useShallow((s: any) => s.indicators?.orderflow || {}))
+  const of: Record<string, any> = useStore(
+    useShallow((s: any) => pickByPrefix(s.indicators?.orderflow || {}, CVD_TABLE_PREFIXES))
+  )
   const { hoveredTf, rowProps } = useTfLink()
   const buffers = useSparklineStore((s) => s.buffers)
   const PANEL_MIN_WIDTH = '580px'

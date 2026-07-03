@@ -3,6 +3,11 @@ import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
 import { tfColor } from '../utils/colors'
+import { pickByPrefix } from '../utils/selectors'
+
+// Lee sweep_detected/direction/volume/price_range/levels/intensity/recent_list y
+// sweep_{count|buy|sell|dominant|percentile}_{tf}. Prefijo 'sweep_' cubre 100%.
+const SWEEP_TABLE_PREFIXES = ['sweep_']
 
 const TOOLTIP_SWEEPS = (
   <div>
@@ -86,7 +91,7 @@ const WINDOWS = [
 ]
 
 export default function SweepTable() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, SWEEP_TABLE_PREFIXES)))
 
   const sweepDetected  = of['sweep_detected']
   const sweepDir       = of['sweep_direction']

@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 /* --- Helpers de formato --- */
 
@@ -96,8 +97,13 @@ function TapBadge({ label, color, isActive }) {
   )
 }
 
+// Lee vwap_{period}(+_tap/_dev/_position/_1sd_upper/_lower/_2sd_upper/_lower[+_tap])
+// y la excepción price_vs_vwap_session_pct (dev del period 'session'). Ambos
+// prefijos cubren el 100% de PERIODS/TAP_KEYS.
+const VWAP_MULTI_TABLE_PREFIXES = ['vwap_', 'price_vs_vwap_']
+
 export default function VwapMultiTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, VWAP_MULTI_TABLE_PREFIXES)))
 
   /* --- Recopilar taps activos por period --- */
   const periodTaps = PERIODS.map((p) => {

@@ -4,8 +4,13 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import { tfColor } from '../utils/colors'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const TFS = ['5m', '15m', '1h', '4h', '1D', '1W']
+
+// Lee exclusivamente volume_{tf}(+_avg/_zscore/_percentile/_unusual/_increasing/
+// _regime/_lookback). Prefijo 'volume_' cubre 100%.
+const VOLUME_ANALYSIS_TABLE_PREFIXES = ['volume_']
 
 // Color coding for regime
 function regimeColor(regime) {
@@ -261,7 +266,7 @@ function ColumnTooltip({ label, content, align = 'right' }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function VolumeAnalysisTable() {
-  const general = useStore(useShallow((s) => s.indicators?.general || {}))
+  const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, VOLUME_ANALYSIS_TABLE_PREFIXES)))
 
   const rows = TFS.map((tf) => ({
     tf,
