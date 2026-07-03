@@ -1,0 +1,150 @@
+"""E2E smoke tests for the Familia B WFO CLI (`scripts/run_wfo_nautilus.py`).
+
+CI-default: mocked end-to-end (`fake_run`), sub-second. NO real replay.
+One `@pytest.mark.slow` test performs a REAL 1-fold/1-day replay via the CLI
+and is excluded from the default scope (see `pytest.ini` marker config /
+manual invocation with `-m slow`).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+_SCRIPT_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "scripts",
+    "run_wfo_nautilus.py",
+)
+
+
+def _load_cli_module():
+    spec = importlib.util.spec_from_file_location("run_wfo_nautilus_under_test", _SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float):
+    os.makedirs(output_dir, exist_ok=True)
+    metrics = {
+        "capital": 500.0,
+        "strategy": "momentum_long",
+        "execution_mode": "nautilus_trade_fill",
+        "validation_status": "VALIDATED",
+        "total_pnl_pct": total_pnl_pct,
+        "total_pnl": total_pnl_pct * 5.0,
+        "total_trades": 4,
+        "win_rate": 0.5,
+        "sharpe_ratio": 0.2,
+    }
+    with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
+        json.dump(metrics, fh)
+    with open(os.path.join(output_dir, "trades.json"), "w", encoding="utf-8") as fh:
+        json.dump([], fh)
+    with open(os.path.join(output_dir, "equity.json"), "w", encoding="utf-8") as fh:
+        json.dump([], fh)
+
+
+def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
+    cli = _load_cli_module()
+
+    call_count = {"n": 0}
+
+    def fake_run(argv, capture_output, text, timeout):
+        call_count["n"] += 1
+        output_dir = argv[argv.index("--output") + 1]
+        # Alternate pnl so at least 2/3 folds are OOS-profitable -> PASS-ish.
+        pnl = 1.5 if call_count["n"] % 2 == 0 else 1.0
+        _write_synthetic_outputs(output_dir, pnl)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("y\n"))
+
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    assert rc == 0
+    assert call_count["n"] == 6  # 3 folds * (IS + OOS)
+
+    with open(output_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    assert report["schema_version"] == "familia_b_wfo/1"
+    assert len(report["folds"]) == 3
+    assert report["verdict"] in ("PASS", "WARNING", "FAIL")
+    assert report["dsr"] is None
+
+
+def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called in --dry-run")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "fold plan" in captured.out.lower()
+    assert "fold 0" in captured.out
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    os.environ.get("RTB_WFO_REAL_SMOKE") != "1",
+    reason="real (non-mocked) replay — opt-in only via RTB_WFO_REAL_SMOKE=1, "
+    "requires real aggTrades data on disk and takes real wall-clock time",
+)
+def test_real_one_fold_one_day_replay_via_cli(tmp_path):
+    """Manual/slow: real 1-fold, 1-IS-day/1-OOS-day replay via the CLI.
+
+    Excluded from the default pytest scope (skipped unless
+    RTB_WFO_REAL_SMOKE=1). Run explicitly with:
+        RTB_WFO_REAL_SMOKE=1 .venv-nautilus/Scripts/python.exe -m pytest \\
+            backend_nautilus/tests/test_wfo_smoke.py -m slow -v
+    Requires real aggTrades data on disk for the chosen window.
+    """
+    cli = _load_cli_module()
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-03-01",
+            "--to", "2026-03-03",
+            "--k-folds", "1",
+            "--is-days", "1",
+            "--oos-days", "1",
+            "--purge-days", "0",
+            "--embargo-days", "0",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    assert rc == 0
+    with open(output_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    assert report["folds"][0]["is_metrics"]["execution_mode"] == "nautilus_trade_fill"
+    assert report["folds"][0]["oos_metrics"]["execution_mode"] == "nautilus_trade_fill"
