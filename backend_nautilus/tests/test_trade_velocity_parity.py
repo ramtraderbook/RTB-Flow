@@ -181,7 +181,8 @@ def test_large_gap_bounded_loop_matches_unbounded_end_state():
     expected_total_closed = 1 + LARGE_GAP  # real bucket + LARGE_GAP zero buckets
     assert calc_large._closed_bucket_count == expected_total_closed
     assert large_result["trade_velocity_bucket_count"] == expected_total_closed
-    assert calc_large._current_bucket_id == LARGE_GAP + 1
+    base_bucket_id = START_NS // BUCKET_NS
+    assert calc_large._current_bucket_id == base_bucket_id + LARGE_GAP + 1
 
 
 def test_byte_exact_zscore_after_warmup():

@@ -18,10 +18,18 @@ Bucket assignment is keyed EXCLUSIVELY on each trade's own `ts_event`
 output in backtest replay and live.
 
 Published keys (single global stream):
-  trade_velocity_rate         — trades/sec of the last CLOSED bucket
-  trade_velocity_z            — z-score of that bucket rate vs the rolling
-                                 baseline (deque(maxlen=ROLLING_WINDOW))
-  trade_velocity_bucket_count — total closed buckets (warmup visibility)
+  trade_velocity_rate         — trades/sec of the PEAK bucket closed in the
+                                 most recent add_trade() batch (see
+                                 `TradeVelocityCalculator.add_trade` for the
+                                 batch/peak semantics that keep a burst
+                                 bucket from being swallowed by a trailing
+                                 empty gap bucket in the same batch)
+  trade_velocity_z            — z-score of that PEAK bucket's rate vs the
+                                 rolling baseline (deque(maxlen=ROLLING_WINDOW))
+  trade_velocity_bucket_count — total closed buckets (monotonic, warmup
+                                 visibility) — always the running total, even
+                                 when rate/z above belong to an earlier
+                                 bucket in the same batch
 
 std=0 handling deliberately uses BOTH existing codebase conventions in
 distinct roles (not a single inherited choice):
@@ -74,9 +82,34 @@ class TradeVelocityCalculator:
         """Process one trade's sim-time timestamp (nanoseconds).
 
         Returns the closed-bucket snapshot dict if this trade caused one or
-        more buckets to close (the snapshot reflects the LAST bucket closed
-        in that sequence), else None (trade landed inside the still-open
+        more buckets to close, else None (trade landed inside the still-open
         current bucket).
+
+        Batch/peak semantics (fix-round Fix 1): when a single call closes
+        MULTIPLE buckets — the bucket that was accumulating trades, plus any
+        intervening empty gap buckets — the PUBLISHED rate/z belong to the
+        batch's PEAK bucket, not necessarily the last one closed. In
+        practice the bucket that was accumulating trades is the only bucket
+        in the batch that can be nonzero (every gap bucket below is empty by
+        construction), so its rate is always >= every gap bucket's rate
+        (0.0) and it IS the peak — this guarantees a burst bucket followed
+        by a quiet bucket in the same batch still surfaces the burst instead
+        of being silently overwritten by the trailing 0.0.
+        `trade_velocity_bucket_count` is UNCHANGED by this: it always
+        publishes the running TOTAL of closed buckets (monotonic), even
+        though the rate/z it accompanies belong to an earlier bucket in the
+        same batch.
+
+        Bound (fix-round Fix 2): a batch's zero-bucket gap-fill loop is
+        capped at `ROLLING_WINDOW` iterations. Beyond that many consecutive
+        zero-bucket closures the rolling deque (`maxlen=ROLLING_WINDOW`) is
+        already fully evicted to an all-zero window, so pushing further
+        zeros is a no-op on observable state (`_closed_rates` content,
+        mean/std/z) — the remaining gap is fast-forwarded by directly
+        advancing the logical counters instead of re-doing identical deque
+        pushes. `_closed_bucket_count`/`_current_bucket_id` still reflect
+        the TRUE gap size; only the redundant per-bucket deque work is
+        skipped.
         """
         bucket_id = ts_event_ns // BUCKET_NS
 
@@ -89,14 +122,34 @@ class TradeVelocityCalculator:
             self._current_bucket_count += 1
             return None
 
-        result = self._close_bucket(self._current_bucket_count)
+        # The bucket that was accumulating trades closes first — this is
+        # the batch's peak (see docstring above).
+        peak_result = self._close_bucket(self._current_bucket_count)
+
         gap = bucket_id - self._current_bucket_id - 1
-        for _ in range(gap):
-            result = self._close_bucket(0)
+        capped_gap = min(gap, ROLLING_WINDOW)
+        for _ in range(capped_gap):
+            self._close_bucket(0)
+
+        extra = gap - capped_gap
+        if extra > 0:
+            # capped_gap == ROLLING_WINDOW here, so `_closed_rates` is
+            # already ROLLING_WINDOW consecutive zeros -> std == 0 -> every
+            # further zero closure would compute rate=0.0, z=0.0, and leave
+            # the deque unchanged (maxlen eviction of a zero for a zero).
+            # Fast-forward the logical counters only.
+            self._closed_bucket_count += extra
+            self._last_rate = 0.0
+            self._last_z = 0.0
 
         self._current_bucket_id = bucket_id
         self._current_bucket_count = 1
-        return result
+
+        return {
+            "trade_velocity_rate": peak_result["trade_velocity_rate"],
+            "trade_velocity_z": peak_result["trade_velocity_z"],
+            "trade_velocity_bucket_count": self._closed_bucket_count,
+        }
 
     def _close_bucket(self, count: int) -> dict:
         rate = count / BUCKET_SECONDS
