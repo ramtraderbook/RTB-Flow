@@ -72,16 +72,53 @@ PARITY_CELLS: list[ParityCell] = [
     ParityCell("trapped_squeeze_long", "2026-03-04"),
     ParityCell("vpoc_4h_breakout_long", "2026-03-04"),
     ParityCell("05142026_test_generator_manual_vah_position_only", "2026-03-04"),
-    # ── Quarantined — depth indicators require unported actors ──────────
-    # momentum_long uses depth indicators (dom_*, sat_on_bid, nearest_bid_wall).
-    # liq_* is NOW ported via LiquidationActor — no longer blocks this strategy.
-    # Depth L2 actors remain the sole quarantine reason.
+    # ── Quarantined for THIS dependency-vs-full/compat comparison ───────────
+    # G4c (JD Round 3, zone-#3): the depth actors (DepthSnapshotActor/WallActor/
+    # StackingActor) that momentum_long needs are now fully ported, fed, and
+    # evaluator-active — verified: plan_for_strategies(momentum_long) resolves
+    # VALIDATED with actor_trust_tiers={DepthSnapshotActor,WallActor,
+    # StackingActor: SCREENING}. The STALE "unported depth actors" reason is
+    # gone. Two separate, independent reasons still keep momentum_long out of
+    # BOTH dependency-vs-full comparison matrices in this file:
+    #
+    #   1. `test_planner_parity_matrix` (in-process `build_registry_and_actors`
+    #      + `run_replay_loop`) never constructs depth actors at all — they
+    #      are gated behind `actor_plan`/`BacktestEngine.add_data` in
+    #      `build_raw_actors_and_strategy`/`add_depth_data_to_engine`
+    #      (engine_runner.py), which this in-process harness does not use.
+    #   2. `test_engine_path_dependency_vs_full_parity` (real engine via
+    #      `scripts/run_backtest_nautilus.py`) uses `--planner-mode compat`
+    #      as its "full plan" arm. DISCOVERY (this PR, empirically confirmed
+    #      by actually running the CLI): `run_backtest_nautilus.py`'s
+    #      `_abort_if_compat_drops_depth` guard (B4, intentional fail-fast)
+    #      HARD-ABORTS (`sys.exit(1)`) any `--planner-mode compat` run of a
+    #      depth-referencing strategy, because `engine_runner.py`'s
+    #      `build_raw_actors_and_strategy` only honors an `ActorPlan`'s depth
+    #      actors when `dependency_plan_active=True` — never on the
+    #      `actor_plan=None` compat/full fallback. (`actor_planner.py`'s own
+    #      COMPAT branch DOES compute a `compat_actors` list with the depth
+    #      actors appended, but the real script never passes that list
+    #      through on this path — that field is effectively dead for depth
+    #      strategies.) A dependency-vs-compat comparison for a depth
+    #      strategy is therefore architecturally blocked today, by design,
+    #      not a stale-reason oversight — fixing it is a production-code
+    #      change, out of scope for this test-only PR (flagged as a risk).
+    #
+    # momentum_long IS de-quarantined and exercised end-to-end (real
+    # BacktestEngine, real depth_snapshots feed, VALIDATED dependency plan —
+    # the ONLY mode a depth strategy can run in on the real engine today) via
+    # `test_momentum_long_depth_activation_runs_deterministically` below.
     ParityCell(
         "momentum_long",
         "2026-03-10",
         quarantine=(
-            "unported depth actors — dom_*, sat_on_bid, nearest_bid_wall not in "
-            "canonical plan; strategy requires unsupported depth indicators"
+            "dependency-vs-full/compat comparison is architecturally blocked for "
+            "depth-referencing strategies on both harnesses in this file (in-process: "
+            "no depth-actor support at all; real-engine: run_backtest_nautilus.py's "
+            "_abort_if_compat_drops_depth hard-aborts --planner-mode compat for depth "
+            "strategies, B4 by design) -- covered instead by "
+            "test_momentum_long_depth_activation_runs_deterministically, which exercises "
+            "the real depth-active dependency-plan path end-to-end"
         ),
     ),
 ]
@@ -497,7 +534,7 @@ def test_engine_path_dependency_vs_full_parity(cell: ParityCell):
     # dependency-vs-full comparison is not exercisable here. They are covered by the
     # in-process matrix (test_planner_parity_matrix), which builds the actor subset
     # directly via run_replay_loop (bypassing the guard). Resolve the status cheaply
-    # (no replay) and skip with a documented reason — same boat as quarantined momentum_long.
+    # (no replay) and skip with a documented reason.
     strategies = list(
         load_strategies(str(STRATEGIES_DIR), strategy_name=cell.strategy).values()
     )
@@ -532,4 +569,77 @@ def test_engine_path_dependency_vs_full_parity(cell: ParityCell):
     assert _deterministic_keys(dep) == _deterministic_keys(full), (
         f"[{cell.strategy}@{cell.day}] engine-path dependency vs full divergence:\n"
         f"  dep ={_deterministic_keys(dep)}\n  full={_deterministic_keys(full)}"
+    )
+
+
+# ── G4c: canonical depth strategy, real-engine end-to-end coverage ─────────
+# momentum_long can only run the real engine via the dependency plan (see the
+# quarantine reason on the `momentum_long` cell in PARITY_CELLS above — the
+# dependency-vs-compat comparison used by the two tests above is
+# architecturally blocked for depth-referencing strategies today). This is
+# the nightly coverage that closes the actual G4c gap: it de-quarantines
+# momentum_long by running it end-to-end through the REAL production engine
+# (scripts/run_backtest_nautilus.py, same subprocess harness as
+# test_engine_path_dependency_vs_full_parity) with depth_snapshots genuinely
+# fed, and asserts (a) the dependency plan is the one that ran, with the 3
+# depth actors present and SCREENING-tier (proves depth was NOT silently
+# dropped — this is the assertion a depth-activation regression breaks), and
+# (b) the run is bit-identical across two independent invocations (fidelity
+# CORE — same code + same data => same output, every time).
+_DEPTH_DAY = "2026-03-19"  # first day with depth_snapshots recording (finding, this PR)
+_DEPTH_REQUIRED_DATA_FILES = (
+    f"btcusdt/aggTrades/{_DEPTH_DAY}.parquet",
+    f"btcusdt/depth_snapshots/{_DEPTH_DAY}.parquet",
+)
+try:
+    _DEPTH_DATA_DIR = resolve_data_dir(_DEPTH_REQUIRED_DATA_FILES)
+    _DEPTH_DATA_AVAILABLE = True
+except FileNotFoundError:
+    _DEPTH_DATA_DIR = None
+    _DEPTH_DATA_AVAILABLE = False
+
+
+def _assert_depth_actors_active(metrics: dict, *, label: str) -> None:
+    actor_plan = metrics["actor_plan"]
+    assert actor_plan["dependency_plan_active"] is True, (
+        f"[{label}] dependency plan must be the one driving actor construction "
+        f"on the real engine (momentum_long only ever gets depth actors via the "
+        f"dependency plan): {actor_plan}"
+    )
+    tiers = actor_plan["plan"]["actor_trust_tiers"]
+    expected_depth_actors = {"DepthSnapshotActor", "WallActor", "StackingActor"}
+    assert expected_depth_actors <= set(tiers), (
+        f"[{label}] depth activation regressed -- expected {expected_depth_actors} "
+        f"in actor_trust_tiers, got {tiers!r}"
+    )
+    assert all(tier == "SCREENING" for tier in tiers.values()), (
+        f"[{label}] unexpected depth actor trust tier(s): {tiers!r}"
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not _DEPTH_DATA_AVAILABLE,
+    reason=(
+        f"aggTrades and/or depth_snapshots parquet absent for {_DEPTH_DAY} "
+        "(local-data-only cell, no committed fixture -- NOT a pass)"
+    ),
+)
+def test_momentum_long_depth_activation_runs_deterministically():
+    from backend_nautilus.tests.test_backtest_determinism import (
+        _run_backtest,
+        _deterministic_keys,
+        _FULL_DAY_RUN_TIMEOUT_S,
+    )
+
+    run_1 = _run_backtest("momentum_long", _DEPTH_DAY, timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+    run_2 = _run_backtest("momentum_long", _DEPTH_DAY, timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+
+    _assert_depth_actors_active(run_1, label=f"momentum_long@{_DEPTH_DAY} run_1")
+    _assert_depth_actors_active(run_2, label=f"momentum_long@{_DEPTH_DAY} run_2")
+
+    assert _deterministic_keys(run_1) == _deterministic_keys(run_2), (
+        f"[momentum_long@{_DEPTH_DAY}] depth-active run diverged across two "
+        f"identical invocations:\n  run_1={_deterministic_keys(run_1)}\n"
+        f"  run_2={_deterministic_keys(run_2)}"
     )
