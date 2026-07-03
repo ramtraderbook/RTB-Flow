@@ -100,19 +100,30 @@ def _zscores(population: dict[float, float]) -> dict[float, float]:
 
 
 def _detect_thick_wall(side: str, zscores: dict[float, float]) -> bool:
-    """3+ buckets $100 CONSECUTIVOS (ordenados hacia afuera del mid) con z >= Z_THICK."""
+    """3+ buckets $100 CONSECUTIVOS (ordenados hacia afuera del mid) con z >= Z_THICK.
+
+    "CONSECUTIVOS" exige adyacencia real de precio (`abs(price - prev_price)
+    == GROUP_SIZE`), no solo posición consecutiva en la lista ordenada — un
+    book bucketed real puede tener buckets faltantes (gaps, finding Engram
+    #2300), y sin este guard 3 buckets calificados pero separados por un
+    gap disparan un falso thick wall (B3)."""
     if not zscores:
         return False
     # bid: precios descendentes (más cerca del mid primero); ask: ascendentes.
     sorted_prices = sorted(zscores.keys(), reverse=(side == "bid"))
     consecutive = 0
+    prev_price: float | None = None
     for price in sorted_prices:
         if zscores[price] >= Z_THICK:
+            if prev_price is not None and abs(price - prev_price) != GROUP_SIZE:
+                consecutive = 0
             consecutive += 1
+            prev_price = price
             if consecutive >= 3:
                 return True
         else:
             consecutive = 0
+            prev_price = None
     return False
 
 

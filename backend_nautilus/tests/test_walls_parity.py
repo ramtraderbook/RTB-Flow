@@ -26,9 +26,11 @@ import pandas as pd
 import pytest
 
 from backend_nautilus.data.catalog_helpers import bucketed_depth_from_df, make_instrument
+from backend_nautilus.data.depth_data import BucketedDepthSnapshot
 from backend_nautilus.indicators.depth import wall_actor as wall_actor_mod
 from backend_nautilus.indicators.depth.wall_actor import (
     DEPTH_INDICATOR_THROTTLE_S,
+    GROUP_SIZE,
     MIN_POPULATION,
     WALL_MAD_EPSILON,
     Z_THICK,
@@ -91,17 +93,33 @@ def _ref_zscores(population: dict[float, float]) -> dict[float, float]:
 
 
 def _ref_thick_wall(side: str, zscores: dict[float, float]) -> bool:
+    """Independent reference — reimplements design §5's "3+ buckets $100
+    CONSECUTIVOS" from the docstring, NOT copied from `wall_actor.py`.
+
+    Deliberately enforces true `$100` price adjacency between consecutive
+    qualifying buckets (`abs(price - prev_price) == GROUP_SIZE`), because a
+    real bucketed book can have PRICE GAPS (finding Engram #2300 — missing
+    buckets, not present in the population at all) between two qualifying
+    buckets. Without this guard, a stale copy of the actor's un-adjacency-
+    checked loop would validate the actor's own bug instead of catching it
+    (zone-#3 concern — a parity test with no teeth). See B3.
+    """
     if not zscores:
         return False
     sorted_prices = sorted(zscores.keys(), reverse=(side == "bid"))
     consecutive = 0
+    prev_price: float | None = None
     for price in sorted_prices:
         if zscores[price] >= Z_THICK:
+            if prev_price is not None and abs(price - prev_price) != GROUP_SIZE:
+                consecutive = 0
             consecutive += 1
+            prev_price = price
             if consecutive >= 3:
                 return True
         else:
             consecutive = 0
+            prev_price = None
     return False
 
 
@@ -200,6 +218,67 @@ def _walls_list_match(nautilus_list: list[dict], ref_list: list[dict]) -> str | 
         if mismatch:
             return mismatch
     return None
+
+
+class TestThickWallAdjacencyGuard:
+    """B3: 3 qualifying-z buckets that are NOT $100-adjacent must NOT flag a
+    thick wall — the docstring's own spec ("3+ buckets $100 CONSECUTIVOS").
+
+    Synthetic, real-data-independent fixture (no parquet skip gate): a
+    gapped ask population with 3 buckets at $70300/$70500/$70700 (each
+    $200 apart, i.e. missing $70400/$70600 entirely from the book — a real
+    gap per finding Engram #2300), each with an overwhelming z-score. The
+    UN-FIXED actor's `_detect_thick_wall` ignores the missing buckets and
+    over-fires `thick_wall_ask=True`; the corrected reference (and, after
+    3.4, the corrected actor) must both say `False`.
+    """
+
+    @staticmethod
+    def _gapped_snapshot() -> BucketedDepthSnapshot:
+        instrument = make_instrument()
+        ts_ns = 1_768_000_000_000 * 1_000_000
+        return BucketedDepthSnapshot(
+            instrument_id=instrument.id,
+            bid_prices=[69800.0, 69700.0, 69600.0, 69500.0],
+            bid_qtys=[1.0, 1.0, 1.0, 1.0],
+            ask_prices=[69900.0, 70000.0, 70100.0, 70200.0, 70300.0, 70500.0, 70700.0],
+            ask_qtys=[1.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0],
+            mark_price=70250.0,
+            ts_event=ts_ns,
+            ts_init=ts_ns,
+        )
+
+    def test_ref_reference_correctly_rejects_non_adjacent_thick_buckets(self):
+        """Sanity check on the reference itself (isolated from the actor)."""
+        ask_pop = _build_population_for_test(
+            [69900.0, 70000.0, 70100.0, 70200.0, 70300.0, 70500.0, 70700.0],
+            [1.0, 1.0, 1.0, 1.0, 20.0, 20.0, 20.0],
+        )
+        ask_z = _ref_zscores(ask_pop)
+        assert ask_z[70300.0] >= Z_THICK
+        assert ask_z[70500.0] >= Z_THICK
+        assert ask_z[70700.0] >= Z_THICK
+        assert _ref_thick_wall("ask", ask_z) is False, (
+            "reference must reject non-$100-adjacent qualifying buckets"
+        )
+
+    def test_actor_does_not_over_fire_thick_wall_on_gapped_non_adjacent_buckets(self):
+        registry = RegistryAdapter()
+        actor = WallActor(registry=registry)
+
+        actor.on_data(self._gapped_snapshot())
+
+        assert registry.get("thick_wall_ask") is False, (
+            "thick_wall_ask must be False when the 3 qualifying buckets are "
+            "not $100-adjacent (price gap present in the book)"
+        )
+
+
+def _build_population_for_test(prices: list[float], qtys: list[float]) -> dict[float, float]:
+    population: dict[float, float] = {}
+    for price, qty in zip(prices, qtys):
+        population[price] = population.get(price, 0.0) + qty
+    return population
 
 
 @pytest.mark.skipif(not _DATA_AVAILABLE, reason="real depth_snapshots fixture data absent")
