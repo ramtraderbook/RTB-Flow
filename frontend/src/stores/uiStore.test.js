@@ -1,0 +1,103 @@
+import { describe, it, expect, beforeEach } from 'vitest'
+import useUiStore from './uiStore'
+
+// Reset localStorage + store state between tests since colVisible is persisted
+// and computed at module load time from a getter (loadColVisible()).
+beforeEach(() => {
+  localStorage.clear()
+  useUiStore.setState({
+    tapePaused: false,
+    hoveredTf: null,
+    colVisible: { 1: true, 2: true, 3: true, 4: true, 5: true },
+  })
+})
+
+describe('uiStore — tapePaused', () => {
+  it('toggleTapePaused flips the value', () => {
+    expect(useUiStore.getState().tapePaused).toBe(false)
+    useUiStore.getState().toggleTapePaused()
+    expect(useUiStore.getState().tapePaused).toBe(true)
+    useUiStore.getState().toggleTapePaused()
+    expect(useUiStore.getState().tapePaused).toBe(false)
+  })
+
+  it('setTapePaused coerces truthy/falsy values to boolean', () => {
+    useUiStore.getState().setTapePaused(1)
+    expect(useUiStore.getState().tapePaused).toBe(true)
+    useUiStore.getState().setTapePaused(0)
+    expect(useUiStore.getState().tapePaused).toBe(false)
+  })
+})
+
+describe('uiStore — setHoveredTf', () => {
+  it('sets the hovered timeframe', () => {
+    useUiStore.getState().setHoveredTf('5m')
+    expect(useUiStore.getState().hoveredTf).toBe('5m')
+  })
+
+  it('calling with the SAME value is a no-op (same state reference, no needless update)', () => {
+    useUiStore.getState().setHoveredTf('5m')
+    const before = useUiStore.getState()
+    useUiStore.getState().setHoveredTf('5m')
+    const after = useUiStore.getState()
+    expect(after).toBe(before)
+  })
+
+  it('calling with a different value produces a new state reference', () => {
+    useUiStore.getState().setHoveredTf('5m')
+    const before = useUiStore.getState()
+    useUiStore.getState().setHoveredTf('15m')
+    const after = useUiStore.getState()
+    expect(after).not.toBe(before)
+    expect(after.hoveredTf).toBe('15m')
+  })
+})
+
+describe('uiStore — applyPreset', () => {
+  it('sets colVisible so exactly the preset columns are true', () => {
+    useUiStore.getState().applyPreset('scalping') // cols: [1, 2, 3]
+    const cv = useUiStore.getState().colVisible
+    expect(cv).toEqual({ 1: true, 2: true, 3: true, 4: false, 5: false })
+  })
+
+  it('falls back to "full" for an unknown preset name', () => {
+    useUiStore.getState().applyPreset('nonexistent-preset')
+    const cv = useUiStore.getState().colVisible
+    expect(cv).toEqual({ 1: true, 2: true, 3: true, 4: true, 5: true })
+  })
+})
+
+describe('uiStore — toggleColumn', () => {
+  it('flips a column visibility', () => {
+    useUiStore.getState().toggleColumn(3)
+    expect(useUiStore.getState().colVisible[3]).toBe(false)
+    useUiStore.getState().toggleColumn(3)
+    expect(useUiStore.getState().colVisible[3]).toBe(true)
+  })
+
+  it('is a NO-OP when trying to hide the last remaining visible column', () => {
+    useUiStore.setState({ colVisible: { 1: false, 2: false, 3: true, 4: false, 5: false } })
+    const before = useUiStore.getState()
+    useUiStore.getState().toggleColumn(3)
+    const after = useUiStore.getState()
+    // State reference unchanged (guard returns the same state object).
+    expect(after).toBe(before)
+    expect(after.colVisible[3]).toBe(true)
+  })
+})
+
+describe('uiStore — showColumn', () => {
+  it('forces a hidden column to visible', () => {
+    useUiStore.setState({ colVisible: { 1: true, 2: true, 3: false, 4: true, 5: true } })
+    useUiStore.getState().showColumn(3)
+    expect(useUiStore.getState().colVisible[3]).toBe(true)
+  })
+
+  it('is a no-op if the column is already visible (same state reference)', () => {
+    useUiStore.setState({ colVisible: { 1: true, 2: true, 3: true, 4: true, 5: true } })
+    const before = useUiStore.getState()
+    useUiStore.getState().showColumn(3)
+    const after = useUiStore.getState()
+    expect(after).toBe(before)
+  })
+})
