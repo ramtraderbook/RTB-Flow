@@ -52,7 +52,7 @@ from typing import Any, Dict, List, Optional
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
 from nautilus_trader.model.enums import BarAggregation, PriceType
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from backend_nautilus.backtest.config import BacktestConfig
@@ -261,6 +261,12 @@ class YAMLSignalStrategy(Strategy):
         # lifecycle; we apply the delta each time instead of the raw value so
         # partial-close (TP1) PnL is not counted twice.
         self._native_last_realized_pnl: float = 0.0
+        # Follow-up fix (nautilus/native-bracket-exits/multislice-pnl-inflation-bug,
+        # mem #2471 re-review): tracks position_ids that already emitted the
+        # "no typed cache lookup available, falling back to immediate finalize"
+        # warning, so a kernel-less harness / genuinely cache-less run does not
+        # spam one warning per slice.
+        self._native_partial_close_no_cache_warned_positions: set = set()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -1216,6 +1222,17 @@ class YAMLSignalStrategy(Strategy):
             except Exception:
                 order = None
             if order is not None and not order.is_closed:
+                # ADR-0008 (RESOLVED for the SL/TP2 full-close path, mem #2493):
+                # a partial TP1 leg cancelled mid-fill by a sibling full-close no
+                # longer loses its is_partial row + tp1_hit — it is finalized
+                # upstream in on_order_filled via
+                # _finalize_deferred_partial_leg_before_full_close BEFORE this
+                # cancel runs, using the leg's OWN last-known realized_pnl
+                # (_native_last_realized_pnl), NOT a post-close cache.position()
+                # re-read (the mistake reverted in mem #2471). This cancel is now
+                # pure cleanup of the leftover reduce_only order. (A partial leg
+                # cancelled by a condition/max_hold market exit is handled by the
+                # phantom-row stash path, Fix A / mem #2483.)
                 try:
                     self.cancel_order(order)
                 except Exception as exc:
@@ -1392,6 +1409,71 @@ class YAMLSignalStrategy(Strategy):
             self._native_ledger.record_commission(fill)
 
         if self._native_open_trade is None:
+            # CONDITION-EXIT PHANTOM-ROW FIX (engram nautilus/native-ledger/
+            # condition-exit-phantom-row, mem #2483). After a synchronous inline
+            # full-close, `_process_exit_inline` stashes the still-open ledger row
+            # into `_native_ledger_trade_pending_close` and nulls
+            # `_native_open_trade` (releasing the slot for same-bar re-entry).
+            # Nautilus dispatches `OrderFilled` to the strategy AFTER it has already
+            # applied the fill to the `Position` (engine.pyx), so the exit fill
+            # lands HERE with `_native_open_trade is None`. Fabricating a new entry
+            # row from an EXIT fill produced a phantom (entry_side = the exit side →
+            # a LONG exported as SHORT, duration 0) that then absorbed the full
+            # cumulative PnL in `on_position_closed`, while the REAL stashed row was
+            # never matched and stayed OPEN forever (measured: booked 65.149 vs true
+            # 42.225 on a TP1-partial-then-max_hold LONG). This affects BOTH the
+            # bracket path and the DEFAULT `nautilus_trade_fill` path (any strategy
+            # closed by max_hold_time / context_invalidation).
+            #
+            # Instead of fabricating: recognise this as the close fill of the
+            # stashed row, attach its exit-fill details, and let
+            # `on_position_closed` finalize it (delta-baseline PnL, correct
+            # direction, single row).
+            #
+            # NOTE on position identity: under the production NETTING OMS,
+            # Nautilus REUSES the same position id string across a close→
+            # reopen on the same instrument (it is not a fresh id per
+            # position lifecycle), so `_position_event_matches_trade` alone is
+            # effectively identity-blind between the just-closed trade and an
+            # immediate same-bar re-entry. The real reason a same-bar
+            # RE-ENTRY fill does not get wrongly absorbed here is the
+            # Nautilus FIFO event cascade: the exit's `PositionClosed` clears
+            # `_native_ledger_trade_pending_close` (see `on_position_closed`)
+            # BEFORE a re-entry fill can arrive. The OPPOSITE-SIDE check below
+            # is defense-in-depth: a genuine close fill of a stashed LONG is
+            # always a SELL (and of a SHORT always a BUY), so a same-side fill
+            # (e.g. an entry-continuation slice) can never be a real close and
+            # must fall through to open a fresh entry row instead of being
+            # misattached to the stash.
+            # getattr default mirrors the file-wide defensive pattern
+            # (_native_bracket_exits / _bracket_sl_id) so lightweight
+            # `__new__`-built unit harnesses that skip __init__ still work.
+            stash = getattr(self, "_native_ledger_trade_pending_close", None)
+            if (
+                stash is not None
+                and getattr(self, "_pending_native_exit_reason", None) is not None
+                and self._position_event_matches_trade(fill.get("position_id"), stash)
+                and fill.get("order_side") != stash.get("entry_side")
+            ):
+                stash.update(
+                    {
+                        "exit_order_id": fill.get("order_id"),
+                        "exit_client_order_id": fill.get("client_order_id"),
+                        "exit_side": fill.get("order_side"),
+                        "exit_fee": self._sum_native_values(
+                            stash.get("exit_fee"), fill.get("commission")
+                        ),
+                        "exit_fill_time": fill.get("ts_event"),
+                        "exit_fill_price": fill.get("price"),
+                        "exit_fill_quantity": self._sum_native_values(
+                            stash.get("exit_fill_quantity"), fill.get("quantity")
+                        ),
+                        "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
+                        "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
+                        "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
+                    }
+                )
+                return
             self._native_trade_counter += 1
             self._native_open_trade = {
                 "id": self._native_trade_counter,
@@ -1450,6 +1532,16 @@ class YAMLSignalStrategy(Strategy):
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
                     _bracket_reason = "take_profit_2"
                 if _bracket_reason is not None:
+                    # B-FIX (mem #2493): a full-close sibling (SL/TP2) must not
+                    # overwrite/cancel a still-open PARTIAL TP1 leg. If TP1 filled
+                    # across slices but never reached is_closed (so
+                    # _record_native_partial_close kept deferring), finalize that
+                    # deferred partial FIRST — its own filled qty + own delta PnL —
+                    # so its is_partial row + tp1_hit survive, BEFORE this
+                    # full-close fill claims the ledger row. No-op unless a genuine
+                    # deferred partial exists (see the guards in the helper).
+                    if _bracket_reason in ("stop_loss", "take_profit_2"):
+                        self._finalize_deferred_partial_leg_before_full_close(fill)
                     self._pending_native_exit_reason = _bracket_reason
                     # NOTE: set the pending sentinel so the
                     # _check_exit_at_price guard (and the re-entry gate) fire
@@ -1561,9 +1653,68 @@ class YAMLSignalStrategy(Strategy):
         The existing open-trade row (already in native_trade_history) becomes the
         CLOSED partial leg; a new OPEN row is appended for the surviving quantity.
         Entry fees are split proportionally to the closed fraction.
+
+        Multi-slice guard (bugfix nautilus/native-bracket-exits/multislice-pnl-inflation-bug,
+        mem #2471): the synthetic quote feed (``quotes_from_trade_ticks`` sizes each
+        QuoteTick to that aggTrade's own size) makes a resting reduce-only exit
+        order (TP1/TP2/SL) fill across MANY small slices instead of one —
+        ``PositionChanged`` then fires once per slice, calling this method once per
+        SLICE instead of once per LOGICAL leg. Only finalize/split the ledger row
+        once the underlying exit order is fully filled (``order.is_closed``);
+        earlier slices only refresh the equity curve / displayed remaining
+        quantity. Without this guard N slices of ONE logical partial leg produced
+        N ledger rows, each stamped with the RAW CUMULATIVE Position.realized_pnl
+        instead of a per-leg delta (empirically: 9 rows summing to +91.22 USDT vs
+        the true final position PnL of -2.75 USDT).
+
+        Follow-up fix (re-review of mem #2471): the guard above was DEAD in every
+        real replay. ``open_trade["exit_client_order_id"]`` is stored as a plain
+        ``str`` (``_event_value`` unwraps ``ClientOrderId.value``), but
+        ``Cache.order`` is Cython-typed and RAISES ``TypeError`` when given a
+        ``str`` instead of a ``ClientOrderId``. The old code caught that with a
+        blanket ``except Exception``, silently treating the order as unavailable
+        and ALWAYS taking the immediate-finalize fallback — so a real 9-slice
+        TP1 fill still produced 9 CLOSED rows (money was right after the delta
+        fix, but ``total_trades``/win-rate/avg-trade used for promotion were
+        distorted). Wrap the id in ``ClientOrderId`` before lookup so the guard
+        actually engages against a real cache; only swallow the narrow
+        "no cache/kernel" case (``self.cache`` is ``None`` in an unregistered
+        strategy — e.g. a lightweight unit-test harness), not arbitrary
+        exceptions, so a genuine type/lookup bug is never silently masked again.
         """
         open_trade = self._native_open_trade
         if open_trade is None:
+            return
+
+        exit_cid = open_trade.get("exit_client_order_id")
+        exit_order = None
+        if exit_cid is not None:
+            try:
+                exit_order = self.cache.order(ClientOrderId(str(exit_cid)))
+            except AttributeError:
+                # self.cache is None (unregistered strategy / no kernel context)
+                # — the ONLY case we swallow here. Any other exception (e.g. a
+                # type bug in the lookup itself) must NOT be hidden behind this
+                # guard, or the guard silently degrades to dead code again.
+                exit_order = None
+                position_id = position.get("position_id") or open_trade.get("position_id")
+                if position_id not in self._native_partial_close_no_cache_warned_positions:
+                    self._native_partial_close_no_cache_warned_positions.add(position_id)
+                    logger.warning(
+                        "[native][partial-close] no cache/kernel available for typed "
+                        "order lookup (position_id=%s); falling back to immediate "
+                        "finalize on every PositionChanged slice for this position. "
+                        "This is expected in kernel-less unit tests only.",
+                        position_id,
+                    )
+        if exit_order is not None and not exit_order.is_closed:
+            # More slices of this SAME logical partial leg are still expected —
+            # keep the equity curve and displayed remaining quantity current,
+            # but defer finalizing/splitting the ledger row until the order is
+            # fully filled (avoids one bogus CLOSED row per slice).
+            self._record_native_equity_snapshot(position)
+            if position.get("quantity") is not None:
+                open_trade["remaining_quantity"] = position.get("quantity")
             return
 
         original_entry_qty = self._native_float(open_trade.get("entry_quantity"))
@@ -1608,6 +1759,18 @@ class YAMLSignalStrategy(Strategy):
             "_partial_pnl_baseline": self._native_float(position.get("realized_pnl")),
         }
 
+        # FIX (multislice-pnl-inflation-bug): book the DELTA since this leg's own
+        # baseline, mirroring the correct pattern already used in
+        # `on_position_closed` (_cum_pnl - _baseline) — NOT the raw cumulative
+        # Position.realized_pnl, which double/N-counts PnL already booked by a
+        # prior partial leg (or, pre-fix, by earlier slices of THIS leg).
+        # `_partial_pnl_baseline` defaults to 0.0 for a position's first leg
+        # (matches `_native_last_realized_pnl` being reset to 0.0 on
+        # `on_position_opened`); for a later leg it is the cumulative PnL
+        # captured when the PRIOR leg finalized.
+        _cum_pnl = self._native_float(position.get("realized_pnl"))
+        _leg_baseline = self._native_float(open_trade.get("_partial_pnl_baseline"))
+
         # Transform the existing row into the CLOSED partial leg.
         open_trade.update(
             {
@@ -1615,7 +1778,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_fee": partial_entry_fee,
                 "exit_time": self._native_exit_time(position),
                 "exit_price": position.get("price") or position.get("avg_px_close"),
-                "realized_pnl": position.get("realized_pnl"),
+                "realized_pnl": _cum_pnl - _leg_baseline,
                 "exit_reason": self._pending_native_exit_reason,
                 "is_partial": True,
                 "status": "CLOSED",
@@ -1632,6 +1795,145 @@ class YAMLSignalStrategy(Strategy):
         # Resetear el contador de reintentos: cierre parcial confirmado.
         self._native_exit_rejection_count = 0
 
+    def _finalize_deferred_partial_leg_before_full_close(self, fill: dict) -> None:
+        """Finalize a still-open partial TP1 leg BEFORE a sibling full-close
+        (SL/TP2) fill overwrites/cancels it.
+
+        Bugfix (engram nautilus/native-bracket-exits/partial-leg-lost-on-sibling-close,
+        mem #2493; sibling of the phantom-row Fix A, mem #2483). When TP1
+        (reduce_only partial) fills across slices but its OWN order never reaches
+        ``is_closed``, ``_record_native_partial_close`` keeps deferring (its
+        early-return path). If price then hits the SL (or TP2) that FULLY closes
+        the position, the triggering fill lands in ``on_order_filled`` with
+        ``_pending_native_exit`` still holding the STALE TP1 dict, so the
+        full-close block (``if self._pending_native_exit is None:``) is skipped
+        and the genuine TP1 partial leg is merged into a single ``stop_loss`` row
+        (``is_partial`` lost, ``tp1_hit`` never set, exit-reason attribution
+        corrupted). Aggregate PnL stays correct (the phantom-row fix holds), but
+        the per-trade win-rate / count / exit-reason attribution used for strategy
+        promotion does not (empirically: 1 row exit_reason=stop_loss vs the true 2
+        rows take_profit_1 + stop_loss — mem #2493).
+
+        This splits the open trade into a CLOSED partial leg (its OWN filled qty +
+        its OWN delta PnL) plus a fresh OPEN remainder leg, mirroring
+        ``_record_native_partial_close``. Crucially the leg PnL comes from the
+        strategy-tracked ``_native_last_realized_pnl`` — the cumulative realized
+        PnL captured by the deferred-slice equity snapshots BEFORE the triggering
+        full-close fill mutated the Nautilus ``Position`` — NOT a live
+        ``cache.position(...).realized_pnl`` re-read. Re-reading the live Position
+        here is the exact mistake reverted in mem #2471: Nautilus applies the
+        triggering fill to ``Position`` BEFORE dispatching it to the strategy, so
+        a re-read yields POST-close cumulative PnL and the TP1 leg would wrongly
+        absorb the SL's PnL too.
+
+        Self-guarding / idempotent: only fires for a genuine DEFERRED partial — a
+        pending partial exit (``close_pct`` < 100) whose recorded exit side is
+        opposite the entry (a real close leg, Fix A style) and whose accumulated
+        ``exit_fill_quantity`` is > 0 (never books a zero row for a leg that never
+        filled). A full-close leg's OWN subsequent slices carry ``close_pct`` 100,
+        so this cannot re-fire on them. Consumes the TP1 pending-exit state; the
+        caller re-establishes the full-close leg's own pending-exit intent right
+        after this returns, so that intent is preserved (built fresh, not
+        clobbered).
+        """
+        open_trade = self._native_open_trade
+        if open_trade is None:
+            return
+        # Guard: never book a zero row for a leg that never actually filled.
+        closed_qty = self._native_float(open_trade.get("exit_fill_quantity"))
+        if closed_qty <= 0.0:
+            return
+        pending = getattr(self, "_pending_native_exit", None) or {}
+        partial_reason = getattr(self, "_pending_native_exit_reason", None)
+        # Only a genuine DEFERRED partial: a pending partial exit (< 100%) not yet
+        # finalized. A full-close leg's own later slices have close_pct == 100.
+        if partial_reason is None or self._native_float(pending.get("close_pct")) >= 100.0:
+            return
+        # A row already finalized as a partial carries is_partial=True; a genuine
+        # deferred partial's row still has is_partial unset.
+        if open_trade.get("is_partial") is True:
+            return
+        # Opposite-side guard (consistent with Fix A, mem #2483): the recorded exit
+        # of a stashed LONG must be a SELL (and of a SHORT a BUY). A same-side
+        # exit_side would be a corrupted/entry-continuation artefact, not a close.
+        _exit_side = open_trade.get("exit_side")
+        if _exit_side is not None and _exit_side == open_trade.get("entry_side"):
+            return
+
+        original_entry_qty = self._native_float(open_trade.get("entry_quantity"))
+        original_entry_fee = self._native_float(open_trade.get("entry_fee"))
+        remaining_qty = max(original_entry_qty - closed_qty, 0.0)
+
+        closed_fraction = (
+            closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
+        )
+        partial_entry_fee = original_entry_fee * closed_fraction
+        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+
+        # Leg PnL from the strategy-tracked cumulative realized (pre-full-close),
+        # NOT a live post-mutation Position read (mem #2471 reverted that mistake).
+        _cum_pnl = self._native_float(self._native_last_realized_pnl)
+        _leg_baseline = self._native_float(open_trade.get("_partial_pnl_baseline"))
+
+        # New OPEN leg for the surviving quantity (entry-side fields copied before
+        # the original row is mutated into the closed leg below).
+        self._native_trade_counter += 1
+        remaining_trade = {
+            "id": self._native_trade_counter,
+            "strategy_name": open_trade.get("strategy_name", "native_nautilus"),
+            "entry_time": open_trade.get("entry_time"),
+            "entry_price": open_trade.get("entry_price"),
+            "entry_intended_price": open_trade.get("entry_intended_price"),
+            "entry_intended_time": open_trade.get("entry_intended_time"),
+            "entry_quantity": remaining_qty,
+            "entry_fee": remaining_entry_fee,
+            "entry_side": open_trade.get("entry_side"),
+            "convergence_score": open_trade.get("convergence_score", 0),
+            "market_mode": open_trade.get("market_mode", ""),
+            "entry_client_order_id": open_trade.get("entry_client_order_id"),
+            "entry_order_id": open_trade.get("entry_order_id"),
+            "entry_position_id": open_trade.get("entry_position_id"),
+            "position_id": open_trade.get("position_id"),
+            "remaining_quantity": remaining_qty,
+            "is_partial": False,
+            "status": "OPEN",
+            "source": "nautilus_deferred_partial_before_full_close",
+            # Baseline of cumulative realized PnL through this partial close so
+            # on_position_closed subtracts it and stores only the remainder's share
+            # (prevents TP1 PnL being counted twice) — same contract as
+            # _record_native_partial_close's remainder leg.
+            "_partial_pnl_baseline": _cum_pnl,
+        }
+
+        # Transform the existing row into the CLOSED partial leg (own filled qty +
+        # own delta PnL vs this leg's baseline; 0.0 for a position's first leg).
+        open_trade.update(
+            {
+                "entry_quantity": closed_qty,
+                "entry_fee": partial_entry_fee,
+                "exit_time": open_trade.get("exit_fill_time"),
+                "exit_price": open_trade.get("exit_fill_price"),
+                "realized_pnl": _cum_pnl - _leg_baseline,
+                "exit_reason": partial_reason,
+                "is_partial": True,
+                "status": "CLOSED",
+                "exit_source": "nautilus_deferred_partial_before_full_close",
+            }
+        )
+
+        self._native_ledger.record_trade(remaining_trade)
+        self._native_open_trade = remaining_trade
+        # Apply tp1_hit / remaining_pct to the logical position (Phase 4 trailing
+        # gate) using the STILL-PRESENT TP1 pending-exit dict, BEFORE it is cleared.
+        self._apply_confirmed_native_partial_exit_to_position()
+        # Consume the finalized partial's pending-exit state so the caller's
+        # full-close block engages for the SL/TP2 leg (builds its own pending dict
+        # + cancels siblings). The caller sets _pending_native_exit_reason to the
+        # full-close reason immediately after this returns, so the SL/TP2 leg's own
+        # pending-exit intent is preserved (established fresh, not clobbered).
+        self._pending_native_exit_reason = None
+        self._pending_native_exit = None
+        self._native_exit_rejection_count = 0
 
     def _apply_confirmed_native_partial_exit_to_position(self) -> None:
         """Apply confirmed Nautilus partial-close intent to logical position state."""
