@@ -126,6 +126,12 @@ class DepthL2RawRecorder:
         self._inflight_executor_futures: set[asyncio.Future] = set()
         self._stop_failure: dict | None = None
 
+        # R4-4: compartida A PROPÓSITO entre el trigger oportunista de
+        # on_depth() y el timer backstop de `_periodic_flush_timer()` (G5) --
+        # ambos disparadores leen/escriben esta MISMA variable para
+        # suprimirse entre sí (si uno flushea, el otro no re-dispara antes
+        # del próximo intervalo). Darle al timer su propia variable
+        # reintroduciría double-flush entre ambos triggers.
         self._last_periodic_flush_s: int = 0
         self._periodic_flush_task: asyncio.Task | None = None
 
@@ -472,6 +478,23 @@ class DepthL2RawRecorder:
         return deque(combined, maxlen=self._buffer_hard_cap)
 
     async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_entries: list[dict]) -> None:
+        """R4-4: el `asyncio.shield(future)` DOBLE es deliberado (shield-retry).
+
+        `shield()` protege el executor future de ser cancelado si la
+        coroutine que lo espera es cancelada -- pero el `await` en sí sigue
+        siendo cancelable. Si el cancel llega justo cuando el flush FINAL
+        explícito de `stop()` está en vuelo, el primer `await
+        asyncio.shield(future)` lanza `CancelledError` (el await, no el
+        future subyacente), que acá se atrapa y se re-hace `await
+        asyncio.shield(future)` una segunda vez -- así el escritor del
+        executor sigue corriendo hasta terminar y el flush final de stop()
+        no se pierde por un cancel externo mal timeado.
+
+        El timer backstop (`_periodic_flush_timer()`, G5) NO depende de este
+        shield-retry para su propia cancelación limpia -- usa
+        `_periodic_timer_stop_event` (ver su docstring) para despertar y
+        salir del loop sin necesitar que un cancel externo golpee este
+        método."""
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(None, self._materialize_and_write_parquet, diff_rows, ckpt_entries)
         self._inflight_executor_futures.add(future)
@@ -679,6 +702,12 @@ class DepthL2RawRecorder:
                         "se reintenta en el próximo tick", exc,
                     )
                 else:
+                    # R4-4: `_last_periodic_flush_s` es compartido A PROPÓSITO
+                    # con el trigger oportunista de on_depth() (ver ese
+                    # bloque) -- ambos disparadores se suprimen mutuamente vía
+                    # esta misma variable. Darle al timer su propia variable
+                    # ("cleanup" aparente) reintroduciría el doble-flush que
+                    # este acoplamiento deliberado evita.
                     self._last_periodic_flush_s = int(time.time())
         except asyncio.CancelledError:
             raise
