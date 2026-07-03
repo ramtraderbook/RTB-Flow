@@ -2241,6 +2241,21 @@ def cmd_status() -> None:
                     f"(pending_diff={l2_data.get('pending_diff_count', 0)}, "
                     f"pending_checkpoint={l2_data.get('pending_checkpoint_count', 0)})"
                 )
+        # R4-2: los contadores de salud del recorder (tap roto / drops por
+        # backpressure sostenida) están expuestos vía get_status() desde el
+        # G2 fix, pero antes nadie los mostraba acá — el operador tenía que
+        # grepear logs para ver un tap permanentemente roto. Surfacear
+        # siempre que estén en > 0, corriendo o detenido.
+        tap_errors = l2_data.get("tap_error_count", 0)
+        dropped_diff = l2_data.get("dropped_diff_count", 0)
+        dropped_ckpt = l2_data.get("dropped_checkpoint_count", 0)
+        if tap_errors or dropped_diff or dropped_ckpt:
+            print(
+                f"                ⚠️  WARN salud: tap_errors={tap_errors} · "
+                f"dropped_diff={dropped_diff} · dropped_checkpoint={dropped_ckpt}"
+            )
+            if l2_data.get("last_tap_error"):
+                print(f"                   último tap error: {l2_data.get('last_tap_error')}")
     else:
         print(" L2RawRecorder: ⚠️  Desconocido (backend no disponible)")
 

@@ -2769,6 +2769,73 @@ class TestCmdStatusSurfacesL2WriterLockOccupied:
         assert "stop_failed" in out.lower()
         assert "final_flush_failed" in out.lower()
 
+    def test_cmd_status_surfaces_l2_health_counters_when_nonzero(self, monkeypatch, capsys):
+        """R4-2: cmd_status must surface the L2 recorder's tap_error_count /
+        dropped_diff_count / dropped_checkpoint_count -- the whole point of the
+        G2 observability fix is that an operator can SEE a broken tap or
+        sustained drops without grepping logs."""
+        from scripts.supervisor import cmd_status
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._minimal_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+
+        def fake_trusted_get(path, timeout=5, **kw):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False}
+            if path == "/recorder/depth-l2-raw/status":
+                return {
+                    "running": True, "writer_lock": True, "stop_failed": False,
+                    "stop_failure_reason": None, "pending_diff_count": 0, "pending_checkpoint_count": 0,
+                    "current_session_duration_minutes": 5.0, "current_session_diffs": 10,
+                    "current_session_checkpoints": 2, "config": {},
+                    "tap_error_count": 3, "dropped_diff_count": 42, "dropped_checkpoint_count": 0,
+                    "last_tap_error": "ValueError: boom",
+                }
+            return None
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "warn" in out.lower()
+        assert "tap_errors=3" in out
+        assert "dropped_diff=42" in out
+        assert "boom" in out
+
+    def test_cmd_status_omits_l2_health_warning_when_counters_zero(self, monkeypatch, capsys):
+        """R4-2 negative case: healthy counters (all zero) must NOT print the
+        WARN health line -- avoids noise on the common case."""
+        from scripts.supervisor import cmd_status
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._minimal_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+
+        def fake_trusted_get(path, timeout=5, **kw):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False}
+            if path == "/recorder/depth-l2-raw/status":
+                return {
+                    "running": True, "writer_lock": True, "stop_failed": False,
+                    "stop_failure_reason": None, "pending_diff_count": 0, "pending_checkpoint_count": 0,
+                    "current_session_duration_minutes": 5.0, "current_session_diffs": 10,
+                    "current_session_checkpoints": 2, "config": {},
+                    "tap_error_count": 0, "dropped_diff_count": 0, "dropped_checkpoint_count": 0,
+                    "last_tap_error": None,
+                }
+            return None
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "warn salud" not in out.lower()
+
 
 class TestTrustBeforeHealthQuery:
     """Port trust must be proven before any /health/hot-path query is sent."""
