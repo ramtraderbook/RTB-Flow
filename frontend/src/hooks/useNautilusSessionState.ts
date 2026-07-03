@@ -8,6 +8,15 @@
  * Returns: { state, isConnected }
  *   state        — latest snapshot dict, or null when offline/not-yet-polled
  *   isConnected  — true once the first successful fetch has returned
+ *
+ * Options:
+ *   keepOffline — when true, snapshots with status === 'offline' are still
+ *                 exposed as `state` (instead of being nulled to a waiting
+ *                 placeholder). Needed by callers that read fields from a
+ *                 STOPPED session's persisted snapshot (e.g. trade_history in
+ *                 PaperSessionPicker) — see JD R3 FIX 1. Default false
+ *                 preserves the original live-panel behaviour (offline ==
+ *                 null placeholder).
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 
@@ -21,7 +30,14 @@ export interface UseNautilusSessionStateResult {
   isConnected: boolean
 }
 
-export default function useNautilusSessionState(sessionId: string | null): UseNautilusSessionStateResult {
+export interface UseNautilusSessionStateOptions {
+  keepOffline?: boolean
+}
+
+export default function useNautilusSessionState(
+  sessionId: string | null,
+  { keepOffline = false }: UseNautilusSessionStateOptions = {},
+): UseNautilusSessionStateResult {
   const [state, setState] = useState<any | null>(null)
   const [isConnected, setIsConnected] = useState(false)
 
@@ -42,8 +58,11 @@ export default function useNautilusSessionState(sessionId: string | null): UseNa
   const applySnapshot = useCallback((snapshot: any) => {
     if (!mountedRef.current) return
 
-    // Treat offline/absent as null so the panel shows the waiting placeholder
-    const nextState = snapshot && snapshot.status !== 'offline' ? snapshot : null
+    // Treat offline/absent as null so the live panel shows the waiting
+    // placeholder — unless the caller explicitly opted in to keep offline
+    // snapshots (keepOffline), e.g. to read a stopped session's persisted
+    // trade_history.
+    const nextState = snapshot && (keepOffline || snapshot.status !== 'offline') ? snapshot : null
 
     const now = Date.now()
     const elapsed = now - lastUpdateRef.current
@@ -62,7 +81,7 @@ export default function useNautilusSessionState(sessionId: string | null): UseNa
         throttleTimer.current = setTimeout(flushPending, THROTTLE_MS - elapsed)
       }
     }
-  }, [flushPending])
+  }, [flushPending, keepOffline])
 
   useEffect(() => {
     // Per-effect cancellation flag.  Each effect instance gets its own `active`

@@ -33,7 +33,10 @@ export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTr
     () => sessions.filter((s) => s.status === 'running' || s.status === 'offline'),
     [sessions],
   )
-  const { state } = useNautilusSessionState(selectedSessionId || null)
+  // keepOffline: true — a STOPPED session's persisted trade_history must still
+  // be readable here (comparator needs it); the live panel keeps the default
+  // (offline -> null placeholder) behaviour. See JD R3 FIX 1.
+  const { state } = useNautilusSessionState(selectedSessionId || null, { keepOffline: true })
 
   const selectedSummary = useMemo(
     () => selectable.find((s) => s.session_id === selectedSessionId) || null,
