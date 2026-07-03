@@ -1,0 +1,174 @@
+"""Contratos de datos (dataclasses) del modulo de robustez Familia A.
+
+Este modulo NO importa nada fuera de la stdlib. `stats/*.py`, `loader.py` y
+`runner.py` dependen SOLO de este archivo (mas numpy/stdlib) — ver design.md
+§0 (regla de dependencias hacia adentro).
+
+REGLA DE CASTEO numpy -> python (determinismo-critica):
+Todo valor numerico que termine dentro de una instancia de dataclass DEBE
+pasar por `float(x)` / `int(x)` ANTES de construir la instancia. Los
+escalares de numpy (`np.float64`, `np.int64`, ...) pueden serializarse de
+forma inconsistente entre versiones bajo `json.dump(..., default=str)`
+(por ejemplo como `"np.float64(0.123)"` en vez de `0.123`), lo que rompe la
+identidad byte-a-byte que exige el test de determinismo
+(`test_robustness_determinism.py`, mirror de
+`backend/tests/test_backtest_determinism.py`). Esta regla es OBLIGATORIA
+para los cinco modulos de stats (bootstrap, montecarlo, dsr, whatif, pbo) y
+para `runner.py` — cada uno de esos modulos debe aplicar el casteo antes de
+construir su bloque de salida.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+class RobustnessInputError(Exception):
+    """Error de entrada del modulo de robustez.
+
+    Se levanta cuando `loader.py` no puede leer o validar los artefactos
+    (`trades.json` / `metrics.json` / `equity.json`) de un directorio de
+    resultados. Nunca se sustituye por datos vacios silenciosamente.
+    """
+
+
+# ── Input models (parseados por loader.py) ──────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Trade:
+    """Un trade cerrado, tal como lo escribe `_save_outputs()` en trades.json.
+
+    Espeja el set completo de 21 campos que exige el contrato del Artifact
+    Loader en `openspec/changes/paso6-robustness-familia-a/specs/
+    robustness-analysis/spec.md` — spec.md es la fuente autoritativa sobre
+    el contrato de `Trade`. `loader.py` lee cada key declarada aca via
+    `.get(...)`.
+    """
+
+    id: int
+    strategy_name: str
+    direction: str  # "LONG" | "SHORT"
+    entry_time: int  # ms
+    exit_time: int  # ms
+    entry_price: float
+    exit_price: float
+    exit_reason: str
+    pnl_gross: float
+    pnl_net: float  # ← campo base de la serie de returns (returns.py)
+    pnl_pct: float
+    duration_seconds: float | None
+    max_favorable: float | None
+    max_adverse: float | None
+    convergence_score: int
+    market_mode: str
+    position_size_usdt: float
+    leverage: int
+    entry_fee: float
+    exit_fee: float
+    is_partial: bool
+
+
+@dataclass(frozen=True)
+class EquityPoint:
+    """Un punto de la equity curve, tal como lo escribe `_update_equity()`."""
+
+    trade_id: int
+    timestamp: int  # ms
+    equity: float
+    peak: float
+    drawdown_pct: float
+    pnl_net: float
+
+
+@dataclass(frozen=True)
+class RunInputs:
+    """Salida tipada de `load_run()` — insumo comun de todos los stats."""
+
+    trades: list[Trade]
+    equity: list[EquityPoint]
+    initial_capital: float  # metrics.json["capital"] o --capital override
+    strategy: str
+    date_from: str
+    date_to: str
+    source_dir: str  # ruta absoluta del results/nautilus_*/ dir
+    metrics: dict  # metrics.json crudo, para echo / cross-checks
+
+
+# ── Output models (RobustnessReport) ─────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class RunIdentity:
+    strategy: str
+    date_from: str
+    date_to: str
+    source_dir: str
+    n_trades: int
+    initial_capital: float
+    observed_sharpe: float  # recomputado via returns.py, NUNCA leido de metrics.json
+    observed_pnl_net: float
+
+
+@dataclass(frozen=True)
+class BootstrapBlock:
+    n_resamples: int
+    pnl_ci_low: float
+    pnl_ci_high: float  # 2.5 / 97.5 percentil
+    maxdd_ci_low: float
+    maxdd_ci_high: float
+    pnl_median: float
+    sharpe_ci_low: float
+    sharpe_ci_high: float
+
+
+@dataclass(frozen=True)
+class MonteCarloBlock:
+    n_permutations: int
+    method: str  # "trade_order_permutation"
+    null_sharpe_mean: float
+    null_sharpe_std: float
+    observed_sharpe: float
+    percentile_rank: float  # observado vs null, 0..100
+    p_value: float  # fraccion de nulls >= observado (drawdown-based)
+    maxdd_p95: float
+    maxdd_p99: float
+
+
+@dataclass(frozen=True)
+class OverfitStats:
+    """DSR + PBO bajo un mismo bloque."""
+
+    n_trials: int  # ECHOED input del usuario, nunca defaulteado
+    sharpe: float
+    skew: float
+    kurtosis: float
+    dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3
+    psr_benchmark: float | None  # umbral SR* usado
+    pbo: float | None  # None cuando hay datos insuficientes
+    pbo_status: str  # "computed" | "insufficient_data"
+    pbo_n_splits: int | None
+
+
+@dataclass(frozen=True)
+class WhatIfBlock:
+    baseline_pnl_net: float
+    ex_worst_trade_pnl: float
+    ex_best_trade_pnl: float
+    ex_top3_winners_pnl: float
+    high_fee_pnl: float  # fees x fee_multiplier
+    high_fee_multiplier: float
+    missed_signal_pnl: float  # dropea un stride deterministico ~10% de trades
+    missed_fraction: float
+
+
+@dataclass(frozen=True)
+class RobustnessReport:
+    schema_version: str  # "familia_a/1"
+    seed: int  # ECHOED
+    generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
+    run: RunIdentity
+    bootstrap: BootstrapBlock
+    montecarlo: MonteCarloBlock
+    overfit_stats: OverfitStats
+    whatif: WhatIfBlock

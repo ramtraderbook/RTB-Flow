@@ -1,0 +1,176 @@
+"""A4 — Deflated Sharpe Ratio (Bailey & Lopez de Prado), stdlib-only.
+
+Formula completa con correccion de skew/kurtosis (no PSR-solo-Sharpe): el
+punto de este bloque es detectar una estrategia cuyo Sharpe esta inflado
+por retornos no-normales (unos pocos trades outlier gordos) — exactamente
+el failure mode de "momentum tardio en pocos trades" que el manual llama
+la atencion. El termino skew/kurtosis es lo que distingue DSR de un test
+de significancia naive; sacarlo destruiria el valor del bloque.
+
+`_norm_cdf`/`_norm_ppf` son stdlib-only (math.erf + aproximacion racional
+de Acklam/Beasley-Springer, sin scipy) — ver design.md §4c.
+
+REGLA DE ORO n_trials: es un parametro POSICIONAL REQUERIDO de `run_dsr`,
+sin default. Un default silencioso a 1 infla el DSR de forma deshonesta
+(design.md §9.2, el riesgo de producto mas importante del modulo entero).
+NO agregar `= 1` ni ningun otro default a esta firma.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from backend_nautilus.analysis.contracts import OverfitStats
+
+_EULER_MASCHERONI = 0.5772156649015329
+
+# Coeficientes de la aproximacion racional de Acklam para la inversa de la
+# CDF normal estandar (Z^-1), precision ~1.15e-9. Puro stdlib.
+_ACKLAM_A = (
+    -3.969683028665376e01,
+    2.209460984245205e02,
+    -2.759285104469687e02,
+    1.383577518672690e02,
+    -3.066479806614716e01,
+    2.506628277459239e00,
+)
+_ACKLAM_B = (
+    -5.447609879822406e01,
+    1.615858368580409e02,
+    -1.556989798598866e02,
+    6.680131188771972e01,
+    -1.328068155288572e01,
+)
+_ACKLAM_C = (
+    -7.784894002430293e-03,
+    -3.223964580411365e-01,
+    -2.400758277161838e00,
+    -2.549732539343734e00,
+    4.374664141464968e00,
+    2.938163982698783e00,
+)
+_ACKLAM_D = (
+    7.784695709041462e-03,
+    3.224671290700398e-01,
+    2.445134137142996e00,
+    3.754408661907416e00,
+)
+_P_LOW = 0.02425
+_P_HIGH = 1.0 - _P_LOW
+
+
+def _norm_cdf(x: float) -> float:
+    """CDF normal estandar via math.erf. `math.erf` satura correctamente en
+    +-inf (sin excepcion), lo cual es exactamente el comportamiento que
+    necesita el caso degenerado n_trials=1 (ver run_dsr)."""
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Inversa de la CDF normal estandar (Z^-1), aproximacion racional de
+    Acklam/Beasley-Springer. Precision ~1.15e-9, puro stdlib."""
+    if p <= 0.0:
+        return -math.inf
+    if p >= 1.0:
+        return math.inf
+
+    if p < _P_LOW:
+        q = math.sqrt(-2.0 * math.log(p))
+        c = _ACKLAM_C
+        d = _ACKLAM_D
+        num = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+        den = ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        return num / den
+
+    if p <= _P_HIGH:
+        q = p - 0.5
+        r = q * q
+        a = _ACKLAM_A
+        b = _ACKLAM_B
+        num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+        den = (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        return num / den
+
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    c = _ACKLAM_C
+    d = _ACKLAM_D
+    num = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+    den = ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    return -num / den
+
+
+def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
+    """Calcula la porcion DSR de `OverfitStats` (los campos PBO se llenan
+    en A6/A7, aca quedan `None`/"insufficient_data" placeholders).
+
+    Args:
+        returns: serie de returns por trade (returns.py::trade_returns).
+        n_trials: cantidad DECLARADA de trials/configs probados — REQUERIDO,
+            sin default (ver docstring del modulo). Se ecoa sin modificar.
+    """
+    n = int(returns.size)
+
+    if n < 3:
+        # Guard: skew/kurtosis y el termino de degradacion necesitan n>=3.
+        return OverfitStats(
+            n_trials=int(n_trials),
+            sharpe=float(np.mean(returns)) if n > 0 else 0.0,
+            skew=0.0,
+            kurtosis=0.0,
+            dsr=None,
+            psr_benchmark=None,
+            pbo=None,
+            pbo_status="insufficient_data",
+            pbo_n_splits=None,
+        )
+
+    mean_r = float(np.mean(returns))
+    std_r = float(np.std(returns, ddof=1))
+
+    if std_r <= 0.0:
+        sr = 0.0
+    else:
+        # Sharpe per-observation (NO anualizado) — es el que usa la formula DSR.
+        sr = mean_r / std_r
+
+    central = returns - mean_r
+    m2 = float(np.mean(central**2))
+    m3 = float(np.mean(central**3))
+    m4 = float(np.mean(central**4))
+
+    skew = m3 / (m2**1.5) if m2 > 0 else 0.0
+    kurtosis = m4 / (m2**2) if m2 > 0 else 0.0  # Fisher: excess = kurtosis - 3
+
+    # SR* (psr_benchmark): Sharpe maximo esperado bajo la nula, dado n_trials
+    # trials independientes (Bailey-LdP). Var_SR aproximado analiticamente
+    # (design.md §4c) — unico track observado, no dispersion empirica de trials.
+    var_sr = 1.0 / (n - 1) if n > 1 else 0.0
+    z_a = _norm_ppf(1.0 - 1.0 / n_trials) if n_trials > 0 else -math.inf
+    z_b = _norm_ppf(1.0 - 1.0 / (n_trials * math.e)) if n_trials > 0 else -math.inf
+    sr_star = math.sqrt(var_sr) * (
+        (1.0 - _EULER_MASCHERONI) * z_a + _EULER_MASCHERONI * z_b
+    )
+
+    denom_inner = 1.0 - skew * sr + ((kurtosis - 1.0) / 4.0) * sr**2
+    if denom_inner <= 0.0:
+        # Degradacion numerica extrema (skew/kurt patologicos): no crashear,
+        # DSR queda en el extremo correspondiente segun el signo del numerador.
+        dsr_value = 1.0 if (sr - sr_star) > 0 else 0.0
+    else:
+        numerator = (sr - sr_star) * math.sqrt(n - 1)
+        denominator = math.sqrt(denom_inner)
+        dsr_value = _norm_cdf(numerator / denominator)
+
+    return OverfitStats(
+        n_trials=int(n_trials),
+        sharpe=float(sr),
+        skew=float(skew),
+        kurtosis=float(kurtosis),
+        dsr=float(dsr_value),
+        psr_benchmark=float(sr_star) if math.isfinite(sr_star) else None,
+        pbo=None,
+        pbo_status="insufficient_data",
+        pbo_n_splits=None,
+    )
