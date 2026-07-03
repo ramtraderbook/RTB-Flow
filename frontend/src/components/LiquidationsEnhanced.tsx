@@ -3,6 +3,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { formatNumber, formatUSD } from '../utils/format'
 import { tfColor } from '../utils/colors'
 import InfoTooltip from './InfoTooltip'
+import { pickByPrefix } from '../utils/selectors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
 
@@ -110,8 +111,13 @@ function MiniBar({ longValue, shortValue }) {
   )
 }
 
+// Lee exclusivamente liq_cascade_* y liq_*_{tf} (readiness, volumes, counts,
+// imbalance, dominant, signal, severity, context, percentiles, etc.).
+// Prefijo 'liq_' cubre 100%.
+const LIQUIDATIONS_TABLE_PREFIXES = ['liq_']
+
 export default function LiquidationsEnhanced() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, LIQUIDATIONS_TABLE_PREFIXES)))
 
   const cascadeActive = of['liq_cascade_active']
   const cascadeDirection = of['liq_cascade_direction']

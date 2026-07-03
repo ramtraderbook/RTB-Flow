@@ -6,8 +6,14 @@ import useSparklineStore from '../stores/sparklineStore'
 import Sparkline from './Sparkline'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+// Lee delta_{tf}, delta_current_{tf}, delta_accum_24bars_{tf}(+_n), delta_ratio_24bars_{tf},
+// delta_strength_{tf}, delta_dominance_{tf}, delta_buy_volume_{tf}, delta_sell_volume_{tf}.
+// Prefijo 'delta_' cubre el 100% de las claves accedidas.
+const DELTA_TABLE_PREFIXES = ['delta_']
 
 const TOOLTIP_DELTA = (
   <div>
@@ -103,7 +109,7 @@ function nBarsColor(n, window) {
 }
 
 export default function DeltaEnhancedTable() {
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, DELTA_TABLE_PREFIXES)))
   const { hoveredTf, rowProps } = useTfLink()
   const buffers = useSparklineStore((s) => s.buffers)
   const PANEL_MIN_WIDTH = '660px'

@@ -5,8 +5,13 @@ import { tfColor } from '../utils/colors'
 import { useTfLink } from '../hooks/useTfLink'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { pickByPrefix } from '../utils/selectors'
 
 const TIMEFRAMES = ['5m', '15m', '1h', '4h', '1D']
+
+// Lee exclusivamente trapped_{longs|shorts}_*_{tf} (active, count[+_pct], zones,
+// severity, dominant, max_loss_pct). Prefijo 'trapped_' cubre 100%.
+const TRAPPED_TABLE_PREFIXES = ['trapped_']
 
 const TOOLTIP_TRAPPED = (
   <div>
@@ -152,7 +157,7 @@ function ZoneList({ zones, side }) {
 
 export default function TrappedTradersTable() {
   const [activeTF, setActiveTF] = useState('5m')
-  const of = useStore(useShallow((s) => s.indicators?.orderflow || {}))
+  const of = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, TRAPPED_TABLE_PREFIXES)))
   const { hoveredTf, rowProps } = useTfLink()
 
   // Read TF-specific indicators
