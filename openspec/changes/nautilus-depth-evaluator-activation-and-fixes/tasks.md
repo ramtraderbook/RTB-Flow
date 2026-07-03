@@ -68,22 +68,37 @@ Test runners (single files only — broad `-k` hangs on Windows/git-bash):
 
 ## PR4 — B4 + C1 + C2 + C3: planner honesty + hot-path hardening
 
-- [ ] 4.1 (B4, RED) Test: COMPAT (or non-VALIDATED) + a plan that lists depth keys does NOT
+- [x] 4.1 (B4, RED) Test: COMPAT (or non-VALIDATED) + a plan that lists depth keys does NOT
   silently drop depth without a hard signal (built, or fail-fast/loud-warn). Confirm FAILS.
   `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_run_backtest_nautilus.py -v`
-- [ ] 4.2 (B4, GREEN) At `run_backtest_nautilus.py` ~:1286 build depth actors when the plan lists
+- [x] 4.2 (B4, GREEN) At `run_backtest_nautilus.py` ~:1286 build depth actors when the plan lists
   them regardless of COMPAT, OR fail-fast/loud-warn — consistent with A1's depth-aware activation.
   Rerun 4.1.
-- [ ] 4.3 (C1, RED) Test: the L2 tap raising an exception does NOT skip the indicator-scheduler
+- [x] 4.3 (C1, RED) Test: the L2 tap raising an exception does NOT skip the indicator-scheduler
   push + DOM broadcast for that event. Confirm FAILS.
   `python -m pytest backend/tests/test_main_l2_tap.py -v`
-- [ ] 4.4 (C1, GREEN) Wrap ONLY the L2 tap (`backend/main.py` ~:431-435) in try/except with
+- [x] 4.4 (C1, GREEN) Wrap ONLY the L2 tap (`backend/main.py` ~:431-435) in try/except with
   rate-limited logging; keep O(1). Rerun 4.3.
-- [ ] 4.5 (C3, RED) Test: same-ms diffs land in sequence order (stable by `(timestamp, U, u, pu)`),
+- [x] 4.5 (C3, RED) Test: same-ms diffs land in sequence order (stable by `(timestamp, U, u, pu)`),
   not `timestamp` alone. Confirm FAILS.
   `python -m pytest backend/tests/test_depth_l2_raw_recorder.py -v`
-- [ ] 4.6 (C3, GREEN) Sort the diff parquet by `(timestamp, U, u, pu)` where present. Rerun 4.5.
-- [ ] 4.7 (C2) Reduce the per-checkpoint inline full-book sort cost (or move it off the WS hot
+- [x] 4.6 (C3, GREEN) Sort the diff parquet by `(timestamp, U, u, pu)` where present. Rerun 4.5.
+- [x] 4.7 (C2) Reduce the per-checkpoint inline full-book sort cost (or move it off the WS hot
   path) if cheap; else keep the doc note and add a bounded-cost note. Record the chosen option in
   the PR body. If a behavior change, add a test asserting checkpoint output unchanged.
+  Decision: no change — the existing `_checkpoint_row` docstring already correctly documents the
+  O(n log n) cost (a prior "C5 honestidad" pass had already fixed an earlier O(1) overclaim); at
+  the default `checkpoint_interval_s=1.0` and BTCUSDT's typical book depth this sort is µs-scale.
+  No behavior change, no new test needed.
 - [ ] 4.8 Open PR4 (stacked on PR3). Confirm no wall-clock in any backtest path; determinism green.
+
+### Guard-uniformity follow-up (folded into PR4, not in original task list)
+
+- [x] The B5 fail-closed cache/depth guard lived only in
+  `run_backtest_nautilus.py::main()`. `run_batch_nautilus.py` and `benchmark_nautilus_cache.py`
+  call `batch_evaluate_from_nautilus_cache` directly and bypassed it. Moved the check into
+  `nautilus_cache_evaluator.py` itself (`_raise_if_depth_actors_required`, raising
+  `NautilusCacheDepthUnsupportedError`) so it is enforced ONCE for every caller of
+  `evaluate_from_nautilus_cache` / `batch_evaluate_from_nautilus_cache`. CLI's own early check
+  stays in place (redundant but harmless).
+  `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_run_backtest_cache_guard.py -v`
