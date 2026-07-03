@@ -1087,6 +1087,44 @@ def test_checkpoint_row_default_last_u_is_negative_one_when_unspecified() -> Non
     assert row["last_u"] == -1
 
 
+def test_checkpoint_append_onto_pre_migration_file_backfills_last_u_as_negative_one() -> None:
+    """G6 regression: a checkpoint Parquet written BEFORE `last_u` existed
+    (no `last_u` column at all) gets a new-schema row appended via
+    `pd.concat()`. Pandas upcasts the column to float64 and back-fills the
+    old rows with NaN -- not the documented -1 sentinel. `int(row["last_u"])`
+    on such an old row must still work (must read back as -1, an int), not
+    raise `ValueError: cannot convert float NaN to integer`."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        date_str = "2026-01-15"
+        ts = 1768478400000
+        old_row = {
+            "timestamp": ts,
+            "bid_prices": [50000.0], "bid_qtys": [1.0],
+            "ask_prices": [], "ask_qtys": [],
+        }
+        old_path = os.path.join(rec._checkpoint_dir, f"{date_str}.parquet")
+        # Pre-migration schema: NO `last_u` column at all.
+        pd.DataFrame([old_row]).to_parquet(old_path, compression="snappy", index=False)
+
+        new_row = {
+            "timestamp": ts + 100,
+            "bid_prices": [50000.0], "bid_qtys": [1.0],
+            "ask_prices": [], "ask_qtys": [],
+            "last_u": 42,
+        }
+        rec._write_rows_by_date([new_row], rec._checkpoint_dir, CHECKPOINT_COLS)
+
+        df = DepthL2RawRecorder._read_parquet_normalized(old_path)
+        old_read = df[df["timestamp"] == ts].iloc[0]
+        # Must not raise ValueError: cannot convert float NaN to integer.
+        assert int(old_read["last_u"]) == -1
+        new_read = df[df["timestamp"] == ts + 100].iloc[0]
+        assert int(new_read["last_u"]) == 42
+
+
 def test_materialize_and_write_parquet_sorts_raw_checkpoint_entries() -> None:
     """G1: `_materialize_and_write_parquet()` (the executor-thread path) must
     take RAW (unsorted) checkpoint entries queued by on_depth() and produce

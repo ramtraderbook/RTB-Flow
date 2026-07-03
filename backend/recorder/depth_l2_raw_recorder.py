@@ -515,6 +515,19 @@ class DepthL2RawRecorder:
                 try:
                     existing = self._read_parquet_normalized(path)
                     combined = pd.concat([existing, new_df], ignore_index=True)
+                    # G6 fix: si `existing` viene de un Parquet pre-migración
+                    # (sin columna `last_u`, checkpoint/ escrito antes de este
+                    # cambio de schema) y `new_df` SÍ la trae, el concat de
+                    # arriba upcastea la columna a float64 y rellena las filas
+                    # viejas con NaN — no con el sentinel documentado -1. Un
+                    # `int(row["last_u"])` downstream sobre esas filas viejas
+                    # revienta con "cannot convert float NaN to integer".
+                    # Backfillear NaN → -1 (mismo sentinel que
+                    # `_checkpoint_row()` usa para "sin info de secuencia") y
+                    # castear de vuelta a int ANTES de escribir, para que las
+                    # filas legacy queden con el sentinel real, no NaN.
+                    if "last_u" in combined.columns:
+                        combined["last_u"] = combined["last_u"].fillna(-1).astype("int64")
                     # Gotcha 2 (Engram #2330): dedup NO puede usar todas las
                     # columnas — drop_duplicates() revienta con TypeError:
                     # unhashable type en las columnas lista (bid_prices, etc).
