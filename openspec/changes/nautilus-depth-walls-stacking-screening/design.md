@@ -381,6 +381,18 @@ deterministic; snapshots (~1s) mostly clear the 0.5s throttle anyway. Rejected: 
 `on_data` including throttled ones — would make the delta baseline depend on throttle skips
 inconsistently. Consequence: one clean rule for both actors.
 
+**Accepted deviation (G10, JD Round 3):** the throttle `return` in `WallActor.on_data()`/
+`StackingActor.on_data()` fires BEFORE any state update — a snapshot inside the 0.5s throttle window is
+skipped in full, not partially applied. For `StackingActor` this means `BucketDeltaTracker.update()`
+never sees the skipped snapshot, so any deltas that happened between two skipped snapshots get
+COLLAPSED into a single lump delta at the next publish (rather than resolved snapshot-by-snapshot). For
+`WallActor` the age dicts (`first_seen`/`last_seen`/`peak_qty`) get the same coarser resolution. Legacy
+live WALLS/STACKING detection runs per-tick (~100ms cadence, off the raw trade stream, no 0.5s gate) —
+so whenever the backtest input feed arrives faster than 0.5s, this actor's screening-tier delta/age
+resolution is coarser than legacy live. This is a DELIBERATE SCREENING-tier tradeoff (Cribado only, not
+VALIDATED/paper/testnet/real) consistent with ADR-6's "one clean rule" — not a silent gap, documented
+here and in each actor's module docstring so it is a recorded decision rather than an implicit one.
+
 ---
 
 ## 10. Slice boundaries for sdd-tasks

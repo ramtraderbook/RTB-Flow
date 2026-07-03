@@ -20,6 +20,19 @@ All timestamps are sim-time ns from `data.ts_event` — never wall-clock
 sim-time cutoff. State (tracker, events deque, throttle ref) advances ONLY
 on post-throttle snapshots (design ADR-6).
 
+ACCEPTED SCREENING-tier deviation (ADR-6, G10): the throttle `return` in
+`on_data()` fires BEFORE `BucketDeltaTracker.update()` is called, so a
+snapshot arriving inside the 0.5s throttle window is skipped in full —
+`update()` never sees it, its book state is never diffed. The tracker's
+`prev` baseline only advances on post-throttle (published) snapshots, so
+any deltas that happened between two skipped snapshots get COLLAPSED
+into a single lump delta at the next publish, instead of being resolved
+snapshot-by-snapshot. Legacy live STACKING detection runs per-tick
+(~100ms cadence, no 0.5s gate) off the raw trade stream, so this
+actor's screening-tier delta resolution is coarser whenever the input
+feed arrives faster than the throttle. This is a deliberate tradeoff
+(Cribado, not VALIDATED/paper/real) — not a bug to silently patch.
+
 Trust tier: SCREENING-only (Cribado). Not valid for VALIDATED/paper/testnet/
 real promotion (inherits the DepthSnapshotActor P1.3 blocker).
 """

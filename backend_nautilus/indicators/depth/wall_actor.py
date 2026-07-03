@@ -18,6 +18,16 @@ All timestamps are sim-time ns from `data.ts_event` — never `time.time()`/
 `monotonic()`/`datetime.now()` (fidelity CORE rule, design §3.4). State (age
 dicts, throttle ref) advances ONLY on post-throttle snapshots (design ADR-6).
 
+ACCEPTED SCREENING-tier deviation (ADR-6, G10): the throttle `return` in
+`on_data()` fires BEFORE any wall-age/membership bookkeeping runs, so a
+snapshot arriving inside the 0.5s throttle window is skipped in full —
+never seen by the age-tracking dicts, not merged, not partially applied.
+Legacy live wall detection instead runs per-tick (~100ms cadence, no
+0.5s gate), so `first_seen`/`last_seen`/`peak_qty` age tracking here has
+coarser resolution than legacy live whenever the input feed arrives
+faster than the throttle. This is a deliberate SCREENING-tier tradeoff
+(Cribado, not VALIDATED/paper/real) — not a bug to silently patch.
+
 Trust tier: SCREENING-only (Cribado). Not valid for VALIDATED/paper/testnet/
 real promotion (inherits the DepthSnapshotActor P1.3 blocker).
 """
