@@ -35,7 +35,7 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 - **La fidelidad se audita abriendo TRADES reales**, no solo gates/spot_check. Un gate que compara dos salidas del MISMO code path (snapshot-vs-snapshot) es ciego a los bugs de ese path. Comparar entry/exit prices trade-por-trade contra la verdad independiente.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
 - **El edge se valida en dos pasos (motor Nautilus):** primero se FILTRAN candidatos con el modo **Cribado** (cache, rápido, solo "¿genera señales?") y luego se CONFIRMA el PnL de los finalistas con **Replay Nautilus** (fills del `SimulatedExchange`, fiel a paper/real). Ver "Terminología canónica de backtesting".
-- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth aún no está portado a Nautilus.)
+- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth está portado a Nautilus SOLO como DOM/WALLS/STACKING/EXHAUSTION, SCREENING-tier — el resto, en `docs/BACKTEST_INDICATOR_TIERS.md`, sigue siendo deuda técnica.)
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
 - **Nunca** usar `cat`/`grep`/`find`/`sed`/`ls`. Usar `bat`/`rg`/`fd`/`sd`/`eza` (instalar via brew si falta).
@@ -96,8 +96,12 @@ CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
     ├──→ MÓDULO 3.1 — Order Flow (Delta, CVD, Absorción, Imbalance, Trapped, Sweep)
     ├──→ MÓDULO 3.3 — Technical (indicadores técnicos derivados; ver docs/MODULO_3_3_TECHNICAL_INDICATORS.md)
     │
-    └──  MÓDULO 3.2 — Profundidad (DOM, Pulling, Stacking, Walls, Spoofing, Layering)
-              SOLO en motor Legacy (live + AI Engine). NO portado a Nautilus aún.
+    └──  MÓDULO 3.2 — Profundidad (DOM, Pulling, Stacking, Walls, Spoofing, Layering, Exhaustion)
+              Motor Legacy: TODO (live + AI Engine), vía `BookTracker`.
+              Motor Nautilus: DOM + WALLS + STACKING + EXHAUSTION portados
+              (SCREENING-only, Cribado; no VALIDATED/paper/real hasta P1.3
+              fills book-aware). Pulling/Spoofing/Layering siguen sin portar
+              (deuda técnica) — ver docs/BACKTEST_INDICATOR_TIERS.md.
               ├──→ DepthRecorder 30s/SQLite   (monitoreo live + AI Analysis Engine)
               └──→ DepthHFRecorder 1s/Parquet (acumulación, modo `full` legacy)
     ▼
@@ -105,7 +109,9 @@ INDICATOR REGISTRY (~750+ indicadores)
     ▼
 MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
     │
-    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 22 actores (3.0+3.1+3.3, sin 3.2)
+    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 25 actores 3.0+3.1+3.3
+    │      canónicos + hasta 4 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
+    │      EXHAUSTION) cuando la estrategia los referencia
     │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
     │      ├─ Replay compat        → fills TradeSimulator (baseline/debug)
     │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
@@ -158,7 +164,7 @@ RTB-Flow-v1.0/
 │   ├── utils/                     # logger, formatters, indicator_scheduler
 │   └── tests/                     # pytest scope (ver sección Tests)
 ├── backend_nautilus/              # MOTOR NAUTILUS (CANÓNICO — todo desarrollo nuevo)
-│   ├── indicators/                # ACTORES: general/ (3.0) + orderflow/ (3.1) + technical/ (3.3) — sin depth
+│   ├── indicators/                # ACTORES: general/ (3.0) + orderflow/ (3.1) + technical/ (3.3) + depth/ (3.2 DOM/WALLS/STACKING/EXHAUSTION, SCREENING-only)
 │   ├── registry/                  # adapter, bridge (Indicator Registry ↔ Nautilus)
 │   ├── backtest/                  # BacktestEngine, cache (Cribado), simulator (TradeSimulator/compat)
 │   ├── live/                      # TradingNode, FreshnessTracker, OI polling (paper/testnet/real)
@@ -317,7 +323,7 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 ## Patrones para Tareas Comunes
 
 ### Agregar un indicador nuevo
-> **Dos motores:** los pasos de abajo son del motor **Legacy** (`backend/indicators/`). Para que un indicador esté disponible en el **backtest/live Nautilus** (canónico) hay que portarlo como **actor** en `backend_nautilus/indicators/{general|orderflow|technical}/` y registrarlo en `backend_nautilus/registry/`. Nautilus NO tiene `depth/` (Módulo 3.2 sin portar).
+> **Dos motores:** los pasos de abajo son del motor **Legacy** (`backend/indicators/`). Para que un indicador esté disponible en el **backtest/live Nautilus** (canónico) hay que portarlo como **actor** en `backend_nautilus/indicators/{general|orderflow|technical|depth}/` y registrarlo en `backend_nautilus/registry/`. Nautilus SÍ tiene `depth/` para DOM/WALLS/STACKING/EXHAUSTION (SCREENING-only) — el resto del Módulo 3.2 (pulling/spoofing/layering) sigue sin portar.
 
 1. Crear el calculador en `backend/indicators/{general|orderflow|depth}/<nombre>.py`.
 2. Registrarlo en el `module.py` del módulo correspondiente (instanciación + wiring de callbacks).
@@ -501,7 +507,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- **Nautilus (canónico) NO corre el Módulo 3.2 Depth** — corre 3.0 General + 3.1 OrderFlow + 3.3 Technical (22 actores). Las estrategias que dependan de profundidad no tienen esos datos en backtest/live Nautilus (portar 3.2 es deuda de largo plazo).
+- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (25 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
 - (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.
@@ -549,7 +555,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DOM_PANEL.md`](docs/DOM_PANEL.md) | Panel inferior de la columna 3: tabs Passive Levels (z-score MAD, presets, 8 keys del registry) + OB Changes (net change por bucket, gap trimming, dual-recorder detection). Algoritmos, endpoints REST, frontend, checklist visual |
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
-| [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; Depth 3.2 sigue como deuda técnica. Cómo regenerar la cobertura empírica |
+| [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; `dom_*`/WALLS/STACKING/EXHAUSTION (Depth 3.2) portados pero SCREENING-only; resto de 3.2 (pulling/spoofing/layering) sigue como deuda técnica. Cómo regenerar la cobertura empírica |
 | [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **(LEGACY)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |

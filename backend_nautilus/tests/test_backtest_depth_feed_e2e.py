@@ -1,13 +1,19 @@
 """E2E: depth data must actually reach the production Nautilus backtest engine.
 
-Empirically confirmed defect (2026-07-02): `add_depth_data_to_engine()`
-(`backend_nautilus/backtest/engine_runner.py`) has ZERO production callers.
-Both real run loops in `scripts/run_backtest_nautilus.py` only call
+HISTORICAL CONTEXT — the defect this test was written to catch (fixed, kept
+as a regression guard): as of 2026-07-02, `add_depth_data_to_engine()`
+(`backend_nautilus/backtest/engine_runner.py`) had ZERO production callers.
+Both real run loops in `scripts/run_backtest_nautilus.py` only called
 `engine.add_data(ticks/bars)` + `engine.sort_data()` + `engine.run()` — depth
-snapshots are never fed, so `DepthSnapshotActor`/`WallActor`/`StackingActor`/
-`ExhaustionActor` never receive `BucketedDepthSnapshot` and every depth
-registry key stays `None` in every real Cribado/Replay run, even when a
-strategy references `dom_*`/wall/stacking/exhaustion keys.
+snapshots were never fed, so `DepthSnapshotActor`/`WallActor`/`StackingActor`/
+`ExhaustionActor` never received `BucketedDepthSnapshot` and every depth
+registry key stayed `None` in every real Cribado/Replay run, even when a
+strategy referenced `dom_*`/wall/stacking/exhaustion keys. That gap is now
+CLOSED — the feed is wired into both real run loops (Task 1.3/1.4) and
+`RegistryBridge`'s `depth_active` flag activates the `depth` module for
+evaluation whenever the dependency plan includes a depth actor (no more
+hard-block in `precise` mode) — depth indicators are fed AND
+evaluator-active in production, not just actor-published.
 
 This test drives the REAL production wiring chain — `plan_for_strategies`
 (from a real depth-key strategy YAML, loaded via `strategy_loader`) ->
@@ -17,13 +23,11 @@ This test drives the REAL production wiring chain — `plan_for_strategies`
 call site `scripts/run_backtest_nautilus.py`'s two run loops both invoke,
 Task 1.3/1.4) — and asserts the DOM registry key lands non-None after
 `engine.run()`. It deliberately does NOT register `YAMLSignalStrategy` on
-the engine: this PR's defect is about ACTOR data delivery, not about
-`YAMLSignalStrategy`/`trigger_evaluator` condition evaluation (a separate,
-pre-existing, out-of-scope gap — `RegistryBridge.ACTIVE_MODULES` hard-blocks
-the `depth` module in `precise` mode at evaluation time regardless of
-whether the actor is fed; see PR1 apply-progress notes). Keeping the
-strategy off the engine keeps this test's failure signal specific to the
-feed-wiring defect this PR fixes — not that unrelated gap.
+the engine — this test's job is ACTOR data delivery specifically, kept
+narrow and independent from `YAMLSignalStrategy`/`trigger_evaluator`
+condition-evaluation coverage, which lives in its own tests
+(`test_registry_bridge.py`'s `depth_active` coverage, plus the momentum
+depth-activation nightly test in `test_actor_planner_parity.py`).
 
 Run via .venv-nautilus ONLY:
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
