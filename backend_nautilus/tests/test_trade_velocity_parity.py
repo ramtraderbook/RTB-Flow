@@ -60,7 +60,12 @@ def test_bucket_assignment_and_count_by_ts_event():
 
 def test_gap_buckets_counted_as_zero_rate():
     """Trades that skip several bucket_ids close the intervening buckets as
-    zero-trade (rate 0.0) buckets — not silently dropped."""
+    zero-trade (rate 0.0) buckets — not silently dropped. The batch's
+    published snapshot is the PEAK bucket (bucket 0, the only nonzero one in
+    this batch), not the last (empty) one — see fix-round Fix 1. NOTE: this
+    test previously asserted `trade_velocity_rate == 0.0`, which encoded the
+    pre-fix "publish last closed bucket" bug (a burst immediately followed by
+    a gap silently reported 0.0). Updated to assert the peak."""
     calc = TradeVelocityCalculator()
 
     calc.add_trade(_ts(0, 0))
@@ -71,9 +76,112 @@ def test_gap_buckets_counted_as_zero_rate():
 
     assert result is not None
     assert calc._closed_bucket_count == 4
-    # Last closed bucket before bucket 4 opened is bucket 3, which was empty.
-    assert result["trade_velocity_rate"] == 0.0
+    # Peak of the batch is bucket 0 (count=2 -> rate 0.2), not the empty
+    # buckets that followed it in the same add_trade() call.
+    assert result["trade_velocity_rate"] == 2 / BUCKET_SECONDS
+    # bucket_count stays the TOTAL closed-bucket count (monotonic), even
+    # though the published rate/z belong to the peak (earlier) bucket.
     assert result["trade_velocity_bucket_count"] == 4
+
+
+def test_burst_bucket_peak_published_even_when_followed_by_gap():
+    """RED (Fix 1, HIGH): a genuine intrabar burst bucket immediately
+    followed by an empty gap bucket in the SAME add_trade() batch must still
+    publish the burst's rate/z — not 0.0 from the trailing empty bucket.
+    Pre-fix, `add_trade()` returned only the LAST closed bucket's snapshot,
+    silently swallowing burst detection whenever a burst was followed by a
+    quiet bucket in the same batch."""
+    calc = TradeVelocityCalculator()
+
+    # Warm the rolling window with a flat, low baseline rate (1 trade/bucket)
+    # so a 50-trade burst bucket is unambiguously an outlier (z >> 0).
+    for i in range(ROLLING_WINDOW):
+        calc.add_trade(_ts(i, 0))
+
+    # Bucket ROLLING_WINDOW: a 50-trade burst (all within the same bucket).
+    burst_bucket = ROLLING_WINDOW
+    for j in range(50):
+        calc.add_trade(_ts(burst_bucket, j * 100_000))
+
+    # Next trade skips straight to bucket (burst_bucket + 2) -> closes the
+    # burst bucket (count=50) THEN one empty gap bucket (burst_bucket + 1),
+    # both in this SAME add_trade() call.
+    result = calc.add_trade(_ts(burst_bucket + 2, 0))
+
+    assert result is not None
+    burst_rate = 50 / BUCKET_SECONDS
+    assert result["trade_velocity_rate"] == burst_rate, (
+        "batch peak (the burst bucket) must be published, not the trailing "
+        "empty gap bucket's 0.0 rate"
+    )
+    assert result["trade_velocity_z"] is not None
+    assert result["trade_velocity_z"] > 2.0, "burst must register as a strong outlier"
+    # bucket_count remains the TOTAL closed count (monotonic) -> includes
+    # the burst bucket AND the trailing empty gap bucket.
+    assert result["trade_velocity_bucket_count"] == ROLLING_WINDOW + 2
+
+
+def test_normal_single_bucket_close_unchanged_by_peak_selection():
+    """Normal case (exactly one bucket closed per add_trade() call, no gap)
+    must behave EXACTLY as before the peak-selection fix."""
+    calc = TradeVelocityCalculator()
+
+    calc.add_trade(_ts(0, 0))
+    calc.add_trade(_ts(0, 1_000_000))
+    calc.add_trade(_ts(0, 2_000_000))
+    result = calc.add_trade(_ts(1, 0))
+
+    assert result is not None
+    assert result["trade_velocity_rate"] == 3 / BUCKET_SECONDS
+    assert result["trade_velocity_bucket_count"] == 1
+
+
+def test_large_gap_bounded_loop_matches_unbounded_end_state():
+    """RED/perf (Fix 2, MEDIUM): a gap far larger than ROLLING_WINDOW must
+    complete quickly (bounded loop) AND leave the SAME observable end state
+    as closing every single zero bucket would (deque content, mean/std/z,
+    _current_bucket_id, and the TRUE logical `_closed_bucket_count`)."""
+    import time as _time
+
+    LARGE_GAP = 100_000
+    assert LARGE_GAP > ROLLING_WINDOW
+
+    # Reference: a gap of exactly ROLLING_WINDOW fully evicts the deque to
+    # all-zeros and reaches the identical warm all-zero state.
+    calc_small = TradeVelocityCalculator()
+    calc_small.add_trade(_ts(0, 0))
+    calc_small.add_trade(_ts(0, 1_000_000))
+    small_result = calc_small.add_trade(_ts(ROLLING_WINDOW + 1, 0))
+
+    # Large gap: same starting shape, but the gap is LARGE_GAP instead of
+    # ROLLING_WINDOW.
+    calc_large = TradeVelocityCalculator()
+    calc_large.add_trade(_ts(0, 0))
+    calc_large.add_trade(_ts(0, 1_000_000))
+
+    started = _time.perf_counter()
+    large_result = calc_large.add_trade(_ts(LARGE_GAP + 1, 0))
+    elapsed = _time.perf_counter() - started
+
+    assert elapsed < 1.0, "gap-fill loop must be bounded, not O(gap)"
+
+    # Observable state equivalence: both are fully warm, all-zero-baseline
+    # (the burst-of-2 bucket rolled out of the window long ago in both
+    # cases), so rate/z of the peak (the real bucket=2 trades) must match.
+    assert large_result["trade_velocity_rate"] == small_result["trade_velocity_rate"]
+    assert large_result["trade_velocity_z"] == small_result["trade_velocity_z"]
+    assert calc_large._closed_rates == calc_small._closed_rates, (
+        "post-gap rolling deque content must be identical to the unbounded "
+        "(small-gap-but-still-fully-evicting) reference"
+    )
+
+    # But the LOGICAL bucket count must still reflect the TRUE gap size —
+    # the bound is a pure optimization on redundant deque pushes, not a
+    # change to the published bucket numbering.
+    expected_total_closed = 1 + LARGE_GAP  # real bucket + LARGE_GAP zero buckets
+    assert calc_large._closed_bucket_count == expected_total_closed
+    assert large_result["trade_velocity_bucket_count"] == expected_total_closed
+    assert calc_large._current_bucket_id == LARGE_GAP + 1
 
 
 def test_byte_exact_zscore_after_warmup():
