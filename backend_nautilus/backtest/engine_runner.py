@@ -54,7 +54,69 @@ from typing import Any, Dict, List, Optional
 
 from nautilus_trader.common.actor import Actor
 
+from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
 logger = logging.getLogger(__name__)
+
+# Canonical construction order for build_raw_actors_and_strategy's
+# actor_factories — kept as a standalone constant (not derived from the
+# factory list itself) so a test can assert the two stay in sync without
+# instantiating any Nautilus objects. Must always equal FULL_ACTOR_ORDER
+# (backend_nautilus/backtest/actor_planner.py) — see _assert_canonical_actor_set.
+_RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
+    "VWAPActor",
+    "OHLCVActor",
+    "BarStatsActor",
+    "GeneralAccumulatorsActor",
+    "OITrackerActor",
+    "VolumeProfileActor",
+    "VwapMultiperiodActor",
+    "PriceLevelsActor",
+    "FundingActor",
+    "NetPositionsActor",
+    "CVDActor",
+    "DeltaActor",
+    "FlowEmaActor",
+    "AggressiveOrderTrackerActor",
+    "AbsorptionActor",
+    "ImbalanceActor",
+    "TrappedActor",
+    "SweepActor",
+    "FootprintActor",
+    "AggTradeOrderFlowExtrasActor",
+    "TradeVelocityActor",
+    "LevelRejectionActor",
+    "OISignalsActor",
+    "LiquidationActor",
+    "TechnicalIndicatorsActor",
+)
+
+
+def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None:
+    """Guard against drift between an engine_runner build path and
+    actor_planner.FULL_ACTOR_ORDER (the single source of truth for the
+    canonical 25-actor plan).
+
+    Compares as a SET (not order) — build_registry_and_actors and
+    build_raw_actors_and_strategy construct actors in slightly different
+    sequences for wiring reasons, but the resulting canonical actor set must
+    always be identical to FULL_ACTOR_ORDER.
+
+    Excludes additive/gated depth actors (DepthSnapshotActor, WallActor,
+    StackingActor, ...) by design — callers must NOT include those in
+    `actor_names`. Depth actors are appended separately (design D2/D6) and
+    are intentionally NOT part of FULL_ACTOR_ORDER.
+    """
+    canonical = set(FULL_ACTOR_ORDER)
+    got = set(actor_names)
+    if got != canonical:
+        missing = sorted(canonical - got)
+        extra = sorted(got - canonical)
+        raise AssertionError(
+            f"{context}: constructed actor set diverges from "
+            f"actor_planner.FULL_ACTOR_ORDER ({len(FULL_ACTOR_ORDER)} actors). "
+            f"missing={missing} extra={extra}"
+        )
 
 
 def _resolve_imbalance_warmup_trades(
@@ -810,6 +872,17 @@ def build_registry_and_actors(
         # strategy appended last by build_strategy()
     ]
 
+    # H2 guard: catch drift between actors_with_bar/actors_tick and
+    # actor_planner.FULL_ACTOR_ORDER. flow_ema_actor is constructed above but
+    # deliberately absent from BOTH lists (message-bus consumer, FR-CF-1) —
+    # included here explicitly so the canonical set stays complete.
+    _constructed_names = (
+        {a.__class__.__name__ for a in actors_with_bar}
+        | {a.__class__.__name__ for a in actors_tick}
+        | {flow_ema_actor.__class__.__name__}
+    )
+    _assert_canonical_actor_set(list(_constructed_names), context="build_registry_and_actors")
+
     # Clear shared klines cache after actor seeding — the raw 1m DataFrame
     # was used for warmup and is no longer needed for the replay loop.
     from backend_nautilus.data.klines import clear_klines_cache
@@ -1040,6 +1113,18 @@ def build_raw_actors_and_strategy(
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
     ]
+
+    # H2 guard: catch drift between this factory list, _RAW_ACTOR_FACTORY_NAMES,
+    # and actor_planner.FULL_ACTOR_ORDER BEFORE any actor_plan filtering is
+    # applied — i.e. against the full canonical source list, not the (possibly
+    # reduced) `actors` below.
+    _factory_names = [name for name, _ in actor_factories]
+    assert _factory_names == list(_RAW_ACTOR_FACTORY_NAMES), (
+        f"build_raw_actors_and_strategy: actor_factories order diverged from "
+        f"_RAW_ACTOR_FACTORY_NAMES. factories={_factory_names} "
+        f"expected={list(_RAW_ACTOR_FACTORY_NAMES)}"
+    )
+    _assert_canonical_actor_set(_factory_names, context="build_raw_actors_and_strategy")
 
     actors = [factory for name, factory in actor_factories if _include(name)]
 
