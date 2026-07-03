@@ -5,7 +5,7 @@
  * indicators, empuja los valores actuales de las claves trackeadas al ring
  * buffer. No re-renderiza App (no usa selectores reactivos).
  *
- * Montaje: llamar una vez en App.jsx.
+ * Montaje: llamar una vez en App.tsx.
  */
 
 import { useEffect } from 'react'

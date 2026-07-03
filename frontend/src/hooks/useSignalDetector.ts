@@ -3,7 +3,7 @@
  *
  * Lógica:
  *   - Usa useStore.subscribe (imperativo) en lugar de selectores reactivos.
- *     Esto evita que App.jsx re-renderice cuando cambian indicators u oi.
+ *     Esto evita que App.tsx re-renderice cuando cambian indicators u oi.
  *   - Solo corre detección cuando indicators u oi realmente cambiaron (referencia).
  *   - Mantiene un ref con el snapshot anterior (prevRef) para comparar edge a edge.
  *   - Itera signalsCatalog; por cada detector, llama extract(curr, prev).
@@ -11,7 +11,7 @@
  *   - Debounce de 2 segundos entre detecciones del mismo signalId para evitar floods.
  *   - En modo DEV, loguea cada señal emitida para smoke test.
  *
- * Montaje: llamar una sola vez en App.jsx. No retorna nada (side-effect puro).
+ * Montaje: llamar una sola vez en App.tsx. No retorna nada (side-effect puro).
  */
 
 import { useEffect, useRef } from 'react'
