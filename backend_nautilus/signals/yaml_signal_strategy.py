@@ -807,6 +807,37 @@ class YAMLSignalStrategy(Strategy):
 
     # ── Exit helpers (FR-EXIT-2, FR-POS-3, FR-SIM-1) ─────────────────────────
 
+    def _pending_native_exit_blocks_conditions(self) -> bool:
+        """True only when an in-flight native exit is a genuine DISPATCHED terminal
+        market close that a further condition check must not re-decide/re-dispatch.
+
+        Bugfix (engram nautilus/native-bracket-exits/condition-exit-suspension,
+        links mem #2483/#2493). The old guard suppressed the ENTIRE condition-exit
+        check (max_hold_time / context_invalidation) whenever ANY
+        ``_pending_native_exit`` was set. But a ``source == "bracket_fill"`` pending
+        is a reduce_only SL/TP leg that PARTIALLY filled at the exchange — it may
+        never complete (the diagnostic day had a full-qty TP1 LIMIT partially fill
+        one slice then price retreated, leaving the pending set for 23.8 HOURS =
+        47× the strategy's max_hold_seconds while the position sat open). A partial
+        bracket fill must NOT suspend the position's MACRO safety net (design.md
+        R4.3): condition exits close it in real/paper, so backtest must too.
+
+        Only a genuine dispatched MARKET close (set by ``_submit_native_exit`` /
+        on_stop, i.e. NOT ``source == "bracket_fill"``, with ``close_pct >= 100``
+        already submitted via ``close_all_positions``) legitimately suppresses a
+        further condition decision — re-dispatching it would double-close. A
+        partial market close (``close_pct < 100``) likewise does not block.
+        Missing/None ``close_pct`` defaults to terminal (preserves the prior
+        suppression for any non-bracket pending intent)."""
+        pending = self._pending_native_exit
+        if pending is None:
+            return False
+        # A reduce_only bracket leg mid-fill is exchange-owned and may never
+        # terminally close — never let it suspend the macro safety net.
+        if pending.get("source") == "bracket_fill":
+            return False
+        return self._native_float(pending.get("close_pct") or 100.0) >= 100.0
+
     def _check_exit_at_price(self, price: float, timestamp: float, conditions_only: bool = False) -> bool:
         """Check ExitManager and process close if signal fires.
 
@@ -819,7 +850,11 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None:
             return False
-        if self._sim is None and self._pending_native_exit is not None:
+        # Only a DISPATCHED terminal market close suppresses a further condition
+        # check. A bracket_fill / partial pending must NOT — otherwise a
+        # reduce_only leg stuck mid-fill silently disables max_hold/context (the
+        # 23.8h stuck-open fidelity bug). See _pending_native_exit_blocks_conditions.
+        if self._sim is None and self._pending_native_exit_blocks_conditions():
             return False
 
         pos.update_extremes(price)
@@ -1150,9 +1185,12 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None:
             return
-        # NOTE: don't recompute/mutate trailing while a condition exit is in-flight
-        # (position is closing; mirrors the _check_exit_at_price guard below).
-        if self._pending_native_exit is not None:
+        # NOTE: don't recompute/mutate trailing while a DISPATCHED terminal close is
+        # in-flight (position is closing; mirrors the _check_exit_at_price guard).
+        # A bracket_fill / partial pending must NOT block trailing — a reduce_only
+        # leg stuck mid-fill is not a position close and must not freeze macro risk
+        # management (same defect class as the condition-exit suppression).
+        if self._pending_native_exit_blocks_conditions():
             return
         exit_cfg = getattr(pos, "exit_config", None)
         if not getattr(exit_cfg, "trailing_enabled", False):
@@ -1264,6 +1302,21 @@ class YAMLSignalStrategy(Strategy):
 
         close_pct = float(exit_signal.close_pct or 100.0)
         if close_pct >= 100.0:
+            # If a PARTIAL bracket TP1 leg (tp1_close_pct < 100) was still deferred
+            # mid-fill when this FULL condition close (max_hold / context_invalidation
+            # / trailing) fires, finalize that partial leg's ledger identity FIRST —
+            # its is_partial row + tp1_hit must survive before _pending_native_exit is
+            # overwritten below. Reuses the mem #2493 machinery; the helper is fully
+            # self-guarded (no-op unless a genuine deferred partial with close_pct<100
+            # and its own filled qty > 0 exists — a full-qty TP1 leg carries
+            # close_pct 100 and is correctly booked as the single condition-close row
+            # via the Fix A stash path). Bracket-only; native mode implies _sim None.
+            if (
+                getattr(self, "_native_bracket_exits", False)
+                and self._sim is None
+                and self._pending_native_exit is not None
+            ):
+                self._finalize_deferred_partial_leg_before_full_close({})
             self._pending_native_exit_reason = exit_signal.reason
             self._pending_native_exit = {
                 "reason": exit_signal.reason,
