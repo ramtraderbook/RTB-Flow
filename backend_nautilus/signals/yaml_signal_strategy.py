@@ -107,6 +107,14 @@ class YAMLSignalStrategyConfig:
     strategies_dir:  absolute path to the YAML strategies directory.
     registry:        shared RegistryAdapter (populated by Actors before this runs).
     backtest_mode:   "precise" | "full" (controls active modules in RegistryBridge).
+    depth_active:    PR1 (A1) — plan-derived depth activation, threaded from the
+                     active ActorPlan as `bool(plan.actor_trust_tiers)`. When True,
+                     RegistryBridge.get_module("depth") is truthy even in "precise"
+                     mode, so `module: depth` YAML conditions can evaluate instead
+                     of aborting with BacktestInvalidStrategyError. Default False
+                     preserves today's behavior byte-identical for every caller
+                     that has no depth actor planned. Callers MUST derive this from
+                     the plan, never hardcode True.
     backtest_config: BacktestConfig for TradeSimulator (fees, slippage, leverage).
                      If None, a default config is created (strategy_file="").
     live_mode:       If True, sub-components use INFO logging (not suppressed to DEBUG).
@@ -122,6 +130,7 @@ class YAMLSignalStrategyConfig:
     strategies_dir: str
     registry: RegistryAdapter
     backtest_mode: str = "precise"
+    depth_active: bool = False
     backtest_config: Optional[BacktestConfig] = None
     live_mode: bool = False
     strategy_name: Optional[str] = None
@@ -263,8 +272,11 @@ class YAMLSignalStrategy(Strategy):
         # In backtest, they are silenced to DEBUG to reduce noise.
         _bt_flag = not cfg.live_mode  # True = backtest/quiet, False = live/verbose
 
-        # Build RegistryBridge over the shared adapter
-        self._bridge = RegistryBridge(cfg.registry, mode=cfg.backtest_mode)
+        # Build RegistryBridge over the shared adapter. depth_active is
+        # plan-derived (PR1, A1) — see YAMLSignalStrategyConfig.depth_active docstring.
+        self._bridge = RegistryBridge(
+            cfg.registry, mode=cfg.backtest_mode, depth_active=cfg.depth_active,
+        )
 
         # Build signal sub-components
         self._market_mode = MarketModeClassifier(self._bridge)

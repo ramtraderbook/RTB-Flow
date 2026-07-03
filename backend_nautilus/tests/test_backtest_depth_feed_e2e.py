@@ -57,7 +57,10 @@ from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strate
 from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
 from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.registry.bridge import RegistryBridge
+from backend_nautilus.signals.context_state import ContextState
 from backend_nautilus.signals.strategy_loader import load_strategies
+from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
 
 _DEPTH_DAY = "2026-06-27"
 _DEPTH_STRATEGY_NAME = "depth_feed_e2e_probe"
@@ -270,3 +273,85 @@ class TestNonDepthControlIsUnaffected:
 
         assert fed_count == 0
         mock_engine.add_data.assert_not_called()
+
+
+class TestDepthConditionEvaluatesWithoutAborting:
+    """PR1 Task 1.1 (C4, RED) — the evaluator gap that survives the feed-wiring
+    fix above (4f26724). Even though DepthSnapshotActor is planned + fed (see
+    `TestDepthFeedReachesTheEngine`), `RegistryBridge.ACTIVE_MODULES["precise"]`
+    hard-excludes "depth" — so `TriggerEvaluator._evaluate_condition` raises
+    `BacktestInvalidStrategyError` for ANY `module: depth` YAML condition,
+    regardless of whether the actor delivered data. Depth stays runtime-dead
+    in the evaluator (empirically confirmed defect A1).
+
+    This test wires `RegistryBridge` and `TriggerEvaluator` EXACTLY as
+    `YAMLSignalStrategy.on_start()` does — real classes, not mocks/stubs — and
+    calls `TriggerEvaluator.evaluate_strategy()`, the real entry point
+    `YAMLSignalStrategy._evaluate()` delegates to. `depth_active` is derived
+    from the plan the same way PR1's fix threads it through
+    `engine_runner.build_raw_actors_and_strategy` ->
+    `YAMLSignalStrategyConfig.depth_active` -> `on_start()`'s
+    `RegistryBridge(..., depth_active=cfg.depth_active)`.
+
+    MUST FAIL on master: `RegistryBridge.__init__` has no `depth_active`
+    keyword yet (TypeError) — and even if it were merely ignored, the
+    'precise' active set would still exclude 'depth', so
+    `evaluate_strategy()` would raise `BacktestInvalidStrategyError` instead
+    of evaluating the condition.
+    """
+
+    def test_depth_condition_evaluates_and_produces_a_signal(self, tmp_path):
+        plan = _build_plan(tmp_path, _DEPTH_STRATEGY_NAME, _DEPTH_STRATEGY_YAML)
+        assert plan.validation_status == "VALIDATED", plan.coverage_summary()
+        assert bool(plan.actor_trust_tiers), (
+            f"Expected a depth actor trust tier, got: {plan.actor_trust_tiers}"
+        )
+
+        registry = RegistryAdapter()
+        registry.set("dom_mid_price", 70_050.5)
+
+        # Plan-derived — never hardcoded (matches the production predicate:
+        # engine_runner.build_raw_actors_and_strategy's
+        # `depth_active = bool(actor_plan is not None and actor_plan.actor_trust_tiers)`).
+        depth_active = bool(plan.actor_trust_tiers)
+        bridge = RegistryBridge(registry, mode="precise", depth_active=depth_active)
+
+        loaded = load_strategies(str(tmp_path / "strategies"), strategy_name=_DEPTH_STRATEGY_NAME)
+        strategy_def = next(iter(loaded.values()))
+
+        evaluator = TriggerEvaluator(bridge, freshness_tracker=None)
+        evaluator._backtest_mode = True
+        evaluator._backtest_mode_str = "precise"
+
+        context = ContextState(
+            evaluated_at=0.0,
+            valid_until=1.0e15,
+            market_mode="RANGE",
+            long_context_allowed=True,
+            short_context_allowed=True,
+        )
+
+        # THE TEETH CHECK: on master this raises BacktestInvalidStrategyError
+        # (or TypeError before depth_active exists) instead of returning.
+        result = evaluator.evaluate_strategy(strategy_def, context, now_ms=1_000.0)
+
+        assert result.required_met, "no required conditions were evaluated"
+        assert all(result.required_met.values()), (
+            f"depth condition did not evaluate truthy: {result.required_met}"
+        )
+        assert result.signal == "LONG", f"expected LONG signal, got {result.signal!r}"
+
+    def test_non_depth_control_is_unaffected_by_this_evaluator_path(self, tmp_path):
+        """Byte-identical guard mirrored at the evaluator level: a non-depth
+        plan's derived depth_active is False, and get_module('depth') stays
+        None — a `module: depth` condition would still raise, exactly like
+        master today."""
+        plan = _build_plan(tmp_path, _NON_DEPTH_STRATEGY_NAME, _NON_DEPTH_STRATEGY_YAML)
+        assert not plan.actor_trust_tiers
+
+        registry = RegistryAdapter()
+        depth_active = bool(plan.actor_trust_tiers)
+        assert depth_active is False
+
+        bridge = RegistryBridge(registry, mode="precise", depth_active=depth_active)
+        assert bridge.get_module("depth") is None

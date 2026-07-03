@@ -826,10 +826,17 @@ def build_strategy(
     backtest_config: Any,
     actors_with_bar: list,
     actors_tick: list,
+    depth_active: bool = False,
 ) -> Any:
     """Wire YAMLSignalStrategy (Actor 19) and append it to both actor lists.
 
     Mutates actors_with_bar and actors_tick in-place (appends strategy last).
+
+    `depth_active` (PR1, A1): this compat/legacy replay path
+    (`build_registry_and_actors`) never instantiates depth actors — there is
+    no `actor_plan` here to derive the flag from — so the default False is
+    always correct today. The parameter exists so a future depth-aware caller
+    of this path does not silently regress; it is NOT wired to a plan yet.
 
     Returns the wired YAMLSignalStrategy instance.
     """
@@ -852,13 +859,14 @@ def build_strategy(
         strategies_dir=strategies_dir,
         registry=registry,
         backtest_mode="precise",
+        depth_active=depth_active,
         backtest_config=backtest_config,
         strategy_name=getattr(backtest_config, "strategy_name", None),
     )
     strat = YAMLSignalStrategy(config_strat)
 
     # Wire sub-components manually (no Nautilus kernel)
-    bridge = RegistryBridge(registry, mode="precise")
+    bridge = RegistryBridge(registry, mode="precise", depth_active=depth_active)
     strat._bridge = bridge
 
     mm = MarketModeClassifier(bridge)
@@ -1084,10 +1092,17 @@ def build_raw_actors_and_strategy(
         if execution_mode is not None
         else getattr(backtest_config, "execution_mode", "compat_fixed_slippage")
     )
+    # depth_active (PR1, A1): plan-derived, mirrors the DepthSnapshotActor/
+    # WallActor/StackingActor/ExhaustionActor gating above — true only when
+    # the active ActorPlan actually pulled in a SCREENING-tier depth actor.
+    # `actor_plan=None` (canonical 25-actor fallback) never includes depth
+    # actors, so depth_active is correctly False there too.
+    depth_active = bool(actor_plan is not None and actor_plan.actor_trust_tiers)
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
         backtest_mode="precise",
+        depth_active=depth_active,
         backtest_config=backtest_config,
         live_mode=live_mode,
         strategy_name=getattr(backtest_config, "strategy_name", None),

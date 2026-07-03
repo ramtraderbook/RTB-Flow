@@ -9,6 +9,17 @@ Active modules by backtest mode:
   precise → {general, orderflow, technical}
   full    → {general, orderflow, technical, depth}
 
+depth_active (PR1, A1): depth activation is a function of the ACTOR PLAN, not
+just the backtest mode. When `depth_active=True` is passed (the caller has
+already derived it as `bool(plan.actor_trust_tiers)` — true only when a depth
+actor, e.g. DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor, was
+actually planned for this strategy), "depth" is added to the active set for
+ANY mode, including "precise" — the only mode used in production backtests.
+Default `depth_active=False` keeps the active set byte-identical to today for
+every existing caller (no depth actor planned → module stays absent →
+`get_module("depth")` still raises `BacktestInvalidStrategyError` via
+trigger_evaluator, same as before this change).
+
 get_module(name) → _MODULE_STUB (truthy) if name in active_modules, else None.
 A truthy stub (not None) passes the `is None` gate in trigger_evaluator without
 exposing any methods — silence is correct; None means "absent".
@@ -54,12 +65,26 @@ class RegistryBridge:
         bridge.get("general", "vwap_session_tap")  # → adapter.get("vwap_session_tap")
         bridge.get_module("depth")                  # → None (not active in precise)
         bridge.get_module("general")               # → _MODULE_STUB (truthy)
+
+        # depth-active precise (PR1, A1) — depth_active derived by the caller
+        # from the active ActorPlan, never hardcoded:
+        bridge = RegistryBridge(adapter, mode="precise", depth_active=True)
+        bridge.get_module("depth")                  # → _MODULE_STUB (truthy)
     """
 
-    def __init__(self, adapter: RegistryAdapter, mode: str = "precise") -> None:
+    def __init__(
+        self,
+        adapter: RegistryAdapter,
+        mode: str = "precise",
+        depth_active: bool = False,
+    ) -> None:
         self._adapter = adapter
         self._mode = mode
-        self._active: frozenset[str] = ACTIVE_MODULES.get(mode, ACTIVE_MODULES["precise"])
+        self._depth_active = bool(depth_active)
+        base_active = ACTIVE_MODULES.get(mode, ACTIVE_MODULES["precise"])
+        self._active: frozenset[str] = (
+            base_active | frozenset({"depth"}) if self._depth_active else base_active
+        )
 
     # ── Interface matching IndicatorRegistry ──────────────────────────────────
 
@@ -86,3 +111,7 @@ class RegistryBridge:
     @property
     def mode(self) -> str:
         return self._mode
+
+    @property
+    def depth_active(self) -> bool:
+        return self._depth_active
