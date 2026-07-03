@@ -73,10 +73,17 @@ PORT_KILL_WAIT_S = 3         # espera tras matar proceso en puerto 8000
 # backtest pesado, lag del event loop) y el endpoint /recorder/depth-hf/status no
 # responde a tiempo. Valor 2 = 2 ciclos × 30s = 60s de tolerancia mínima.
 RECORDER_RESTART_CONSECUTIVE_FAILS = 2
-# Debounce del L2RawRecorder — mismo umbral y misma razón que el del
-# HFRecorder (ver arriba), aplicado con contadores de estado independientes
-# (l2_recorder_status_timeout_count / l2_recorder_not_running_count) para
-# no mezclar la salud de ambos recorders.
+# Debounce del L2RawRecorder — INTENCIONALMENTE alias, no un umbral
+# independiente sin tunear (D5): ambos recorders viven en el mismo proceso
+# backend y el mismo event loop, así que comparten el mismo perfil de lag
+# (LLM run, backtest pesado) que motiva la tolerancia de 2 ciclos del
+# HFRecorder (ver comentario arriba). Los CONTADORES de fallos consecutivos
+# SÍ son independientes por diseño (l2_recorder_status_timeout_count /
+# l2_recorder_not_running_count no se mezclan con los del HFRecorder) — solo
+# el UMBRAL numérico es compartido. Si algún día el L2RawRecorder necesita
+# tolerancia distinta (ej. su I/O es más pesado que el snapshot 1/s del
+# HFRecorder), desacoplar reemplazando este alias por su propia constante
+# tuneada — no hay ningún otro código que asuma que son el mismo valor.
 L2_RECORDER_RESTART_CONSECUTIVE_FAILS = RECORDER_RESTART_CONSECUTIVE_FAILS
 
 # ── No-response backoff ──────────────────────────────────────────────────────
@@ -1292,8 +1299,11 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
 
     Mirrors _confirm_stop_hf_recorder(). The L2RawRecorder is manual-start /
     lazily instantiated (backend/api/routes.py), so if it was never started
-    its /stop endpoint returns 503 (not-initialized) — treated the same as
-    the HFRecorder's 404/409 "not active" case, not as a failure.
+    its /stop endpoint returns 503 (not-initialized). A 503 can ALSO mean a
+    retriable stop_failed (final flush failed, buffer dirty) — that case is
+    not treated as fatal here either, but the poll loop below confirms the
+    real post-stop state via GET /status (dirty_buffer/pending counts), so
+    an unsafe stop still surfaces as a failed confirm_stop.
     """
     code, body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=min(10, max_wait_s))
     if code == 200:
@@ -1436,6 +1446,87 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
             pass
         return 1
     return 0
+
+
+def _sweep_stale_l2_raw_marker(state: dict) -> int:
+    """Remove stale L2RawRecorder writer marker when the holder PID is dead.
+
+    D4 escape hatch: mirror of _sweep_stale_depthhf_marker() for
+    depth_l2_raw/.writer_lock. Handles the sibling-clone zombie case (a
+    different checkout/process crashed without releasing the marker, or
+    left a marker whose PID no longer exists) — safe by construction:
+    only clears when the marker's PID is verifiably dead (via _pid_alive),
+    or the marker is corrupt/partial AND older than
+    WRITER_MARKER_CORRUPT_GRACE_S. A marker held by a live PID is NEVER
+    touched.
+
+    Returns:
+        Number of stale markers cleaned (0 or 1).
+    """
+    l2_dir = ROOT_DIR / "data" / "btcusdt" / "depth_l2_raw"
+    marker_path = l2_dir / ".writer_lock"
+    if not marker_path.exists():
+        return 0
+
+    metadata: dict | None = None
+    pid: int | None = None
+    try:
+        raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
+        metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
+        if pid is not None and not _pid_alive(pid):
+            logger.warning(
+                "L2RawRecorder writer marker stale (PID %d está muerto desde %s) — limpiando",
+                pid, (metadata or {}).get("started_at", "desconocido"),
+            )
+            marker_path.unlink()
+            return 1
+        if pid is not None:
+            return 0
+        metadata = None
+    except (json.JSONDecodeError, OSError, ValueError, KeyError, TypeError):
+        metadata = None
+
+    if metadata is None:
+        try:
+            age_s = max(0.0, time.time() - marker_path.stat().st_mtime)
+        except OSError:
+            age_s = WRITER_MARKER_CORRUPT_GRACE_S
+        if age_s < WRITER_MARKER_CORRUPT_GRACE_S:
+            logger.warning(
+                "L2RawRecorder writer marker corrupto/parcial pero fresco (%.1fs) — preservando hasta que expire la gracia",
+                age_s,
+            )
+            return 0
+        logger.warning("L2RawRecorder writer marker corrupto — removiendo")
+        try:
+            marker_path.unlink()
+        except OSError:
+            pass
+        return 1
+    return 0
+
+
+def cmd_clear_l2_marker() -> None:
+    """CLI manual: limpia el writer marker huérfano del L2RawRecorder (D4).
+
+    Escape hatch para el caso "sibling-clone zombie": otro checkout/proceso
+    dejó `data/btcusdt/depth_l2_raw/.writer_lock` en disco con un PID que ya
+    no existe, y por eso `POST /recorder/depth-l2-raw/start` rechaza el
+    arranque (writer_lock ocupado) aunque en verdad no hay ningún writer
+    activo. Reusa `_sweep_stale_l2_raw_marker()` — la misma lógica segura
+    del auto-clear que corre dentro de `DepthL2RawRecorder.start()|`: NUNCA
+    borra un marker cuyo PID sigue vivo.
+    """
+    marker_path = ROOT_DIR / "data" / "btcusdt" / "depth_l2_raw" / ".writer_lock"
+    if not marker_path.exists():
+        print("No hay writer marker de L2RawRecorder — nada que limpiar.")
+        return
+    cleaned = _sweep_stale_l2_raw_marker({})
+    if cleaned:
+        print(f"L2RawRecorder writer marker huérfano limpiado: {marker_path}")
+    else:
+        print(f"L2RawRecorder writer marker sigue en uso por un PID vivo — NO se limpió: {marker_path}")
+        print("Si estás seguro de que es un falso positivo (ej. PID reciclado por el SO), borralo manualmente.")
 
 
 # ── Supervisor loop ──────────────────────────────────────────────────────────
@@ -2137,6 +2228,19 @@ def cmd_status() -> None:
             )
         else:
             print(" L2RawRecorder: 🔴 DETENIDO")
+            # D4: surfacear writer_lock ocupado mientras NO corre — señal de
+            # un marker huérfano (sibling-clone zombie) o de una falla de
+            # stop() que dejó el buffer dirty. `clear-l2-marker` es el
+            # escape hatch seguro (nunca borra un PID vivo).
+            if l2_data.get("writer_lock"):
+                print("                ⚠️  writer_lock OCUPADO — arranque bloqueado.")
+                print("                Si es un marker huérfano: `python scripts/supervisor.py clear-l2-marker`")
+            if l2_data.get("stop_failed"):
+                print(
+                    f"                ⚠️  stop_failed: {l2_data.get('stop_failure_reason', '—')} "
+                    f"(pending_diff={l2_data.get('pending_diff_count', 0)}, "
+                    f"pending_checkpoint={l2_data.get('pending_checkpoint_count', 0)})"
+                )
     else:
         print(" L2RawRecorder: ⚠️  Desconocido (backend no disponible)")
 
@@ -2202,10 +2306,16 @@ def cmd_stop() -> None:
         print("  Flusheando L2RawRecorder (puede tardar hasta 30s)...")
         l2_code, l2_body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=35)
         should_confirm_l2_stop = True
-        if l2_code == 200:
+        l2_status = (l2_body or {}).get("status")
+        # D3: gatear el mensaje de éxito en el body real (`status`), no solo
+        # en el HTTP 200 — un 200 con status distinto de stopped/already_stopped
+        # NO debe imprimirse como parada exitosa.
+        if l2_code == 200 and l2_status in ("stopped", "already_stopped"):
             diffs = (l2_body or {}).get("session_diffs", 0)
             ckpts = (l2_body or {}).get("session_checkpoints", 0)
             print(f"  L2RawRecorder detenido — {_fmt_n(diffs)} diffs / {_fmt_n(ckpts)} checkpoints guardados.")
+        elif l2_code == 200:
+            print(f"  ⚠️  L2RawRecorder stop devolvió HTTP 200 pero status inseguro={l2_status}")
         elif l2_code in (404, 409, 503):
             print("  L2RawRecorder no estaba activo/inicializado.")
             should_confirm_l2_stop = False
@@ -2317,6 +2427,12 @@ def main() -> None:
 
     sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
 
+    sub.add_parser(
+        "clear-l2-marker",
+        help="Limpia el writer marker huérfano del L2RawRecorder (sibling-clone zombie) — "
+             "nunca borra uno cuyo PID sigue vivo",
+    )
+
     args = parser.parse_args()
 
     if args.command == "start":
@@ -2327,6 +2443,8 @@ def main() -> None:
         cmd_log(lines=args.lines)
     elif args.command == "stop":
         cmd_stop()
+    elif args.command == "clear-l2-marker":
+        cmd_clear_l2_marker()
 
 
 if __name__ == "__main__":

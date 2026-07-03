@@ -2256,6 +2256,46 @@ class TestCmdStopFlushesL2RawRecorder:
         assert "l2rawrecorder no estaba activo/inicializado" in out.lower()
         assert wait_l2_calls == [], "must not poll status when L2 was never initialized (503)"
 
+    def test_cmd_stop_does_not_print_success_when_l2_200_body_status_is_not_stopped(self, monkeypatch, capsys):
+        """D3: HTTP 200 alone must not gate the success message — the body's own
+        `status` decides. A 200 response whose body status is neither `stopped`
+        nor `already_stopped` (e.g. a stale/malformed body) must not be reported
+        as a clean stop, and must still fall through to the status-confirm poll."""
+        from scripts.supervisor import cmd_stop
+
+        wait_l2_calls: list[bool] = []
+
+        def fake_post(path, timeout=35):
+            if path == "/recorder/depth-hf/stop":
+                return 200, {"status": "stopped", "session_snapshots": 0}
+            return 200, {"status": "stop_failed", "reason": "final_flush_failed"}
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 22222))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+        monkeypatch.setattr("scripts.supervisor._trusted_post", fake_post)
+        monkeypatch.setattr("scripts.supervisor._wait_for_recorder_stopped", lambda state, max_wait_s=30: True)
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_for_l2_raw_recorder_stopped",
+            lambda state, max_wait_s=30: wait_l2_calls.append(True) or True,
+        )
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid in {11111, 22222, 33333})
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert "l2rawrecorder detenido" not in out.lower()
+        assert "status inseguro" in out.lower()
+        assert wait_l2_calls == [True], "must still poll status to confirm, not trust the misleading 200"
+
     def test_cmd_stop_aborts_when_l2_recorder_stop_state_is_unsafe(self, monkeypatch, capsys):
         """L2 flush confirming an unsafe/dirty state must abort the destructive teardown
         exactly like the HFRecorder does — no kills should happen."""
@@ -2449,6 +2489,179 @@ class TestOrphanSweep:
 
         cleaned = _sweep_stale_depthhf_marker({})
         assert cleaned == 0
+
+
+class TestSweepStaleL2RawMarker:
+    """D4: stale L2RawRecorder writer marker escape hatch (sibling-clone zombie).
+
+    Mirrors TestOrphanSweep (DepthHF) for depth_l2_raw/.writer_lock — same
+    safe semantics: only clears when the holder PID is verifiably dead (or
+    the marker is corrupt/partial past the grace window); a marker held by
+    a live PID is never touched.
+    """
+
+    def test_sweep_stale_l2_raw_marker_function_exists(self):
+        from scripts.supervisor import _sweep_stale_l2_raw_marker
+        assert callable(_sweep_stale_l2_raw_marker)
+
+    def test_stale_l2_marker_cleaned_when_pid_dead(self, tmp_path, monkeypatch):
+        from scripts.supervisor import _sweep_stale_l2_raw_marker
+        import json
+
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        marker = l2_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 99999, "started_at": "2026-01-01T00:00:00"}))
+
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+
+        cleaned = _sweep_stale_l2_raw_marker({})
+        assert cleaned == 1
+        assert not marker.exists(), "Stale L2 marker must be removed"
+
+    def test_l2_marker_preserved_when_pid_alive(self, tmp_path, monkeypatch):
+        from scripts.supervisor import _sweep_stale_l2_raw_marker
+        import json
+
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        marker = l2_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 12345, "started_at": "2026-01-01T00:00:00"}))
+
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 12345)
+
+        cleaned = _sweep_stale_l2_raw_marker({})
+        assert cleaned == 0
+        assert marker.exists(), "Live-PID L2 marker must be preserved — never stomp a live holder"
+
+    def test_no_l2_marker_returns_zero(self, tmp_path, monkeypatch):
+        from scripts.supervisor import _sweep_stale_l2_raw_marker
+
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+
+        assert _sweep_stale_l2_raw_marker({}) == 0
+
+
+class TestCmdClearL2Marker:
+    """D4 CLI escape hatch: `supervisor.py clear-l2-marker`."""
+
+    def test_cmd_clear_l2_marker_exists_and_is_registered(self):
+        from scripts.supervisor import cmd_clear_l2_marker
+        assert callable(cmd_clear_l2_marker)
+
+    def test_cmd_clear_l2_marker_no_marker_present(self, tmp_path, monkeypatch, capsys):
+        from scripts.supervisor import cmd_clear_l2_marker
+
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        (tmp_path / "data" / "btcusdt" / "depth_l2_raw").mkdir(parents=True)
+
+        cmd_clear_l2_marker()
+        out = capsys.readouterr().out
+        assert "nada que limpiar" in out.lower()
+
+    def test_cmd_clear_l2_marker_cleans_stale(self, tmp_path, monkeypatch, capsys):
+        from scripts.supervisor import cmd_clear_l2_marker
+        import json
+
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        marker = l2_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 88888, "started_at": "2026-01-01T00:00:00"}))
+
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+
+        cmd_clear_l2_marker()
+        out = capsys.readouterr().out
+        assert "huérfano limpiado" in out.lower()
+        assert not marker.exists()
+
+    def test_cmd_clear_l2_marker_refuses_live_pid(self, tmp_path, monkeypatch, capsys):
+        """Never stomp a marker whose PID is verifiably alive."""
+        from scripts.supervisor import cmd_clear_l2_marker
+        import json
+
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        marker = l2_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 12345, "started_at": "2026-01-01T00:00:00"}))
+
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+
+        cmd_clear_l2_marker()
+        out = capsys.readouterr().out
+        assert "no se limpió" in out.lower()
+        assert marker.exists(), "Live-PID marker must survive the CLI escape hatch"
+
+
+class TestCmdStatusSurfacesL2WriterLockOccupied:
+    """D4: cmd_status must surface writer_lock-occupied / stop_failed while the
+    L2RawRecorder is NOT running — the operator-visible half of the escape hatch."""
+
+    def _minimal_state(self) -> dict:
+        return {
+            "backend_pid": None, "frontend_pid": None, "supervisor_pid": None,
+            "restart_count": 0, "last_restart": None,
+            "cooldown_count": 0, "in_cooldown": False, "cooldown_until": None,
+        }
+
+    def test_cmd_status_surfaces_writer_lock_occupied_while_stopped(self, monkeypatch, capsys):
+        from scripts.supervisor import cmd_status
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._minimal_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+
+        def fake_trusted_get(path, timeout=5, **kw):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False}
+            if path == "/recorder/depth-l2-raw/status":
+                return {
+                    "running": False, "writer_lock": True, "stop_failed": False,
+                    "stop_failure_reason": None, "pending_diff_count": 0, "pending_checkpoint_count": 0,
+                }
+            return None
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "writer_lock ocupado" in out.lower()
+        assert "clear-l2-marker" in out.lower()
+
+    def test_cmd_status_surfaces_stop_failed_while_stopped(self, monkeypatch, capsys):
+        from scripts.supervisor import cmd_status
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._minimal_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, 1234))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: True)
+
+        def fake_trusted_get(path, timeout=5, **kw):
+            if path == "/recorder/depth-hf/status":
+                return {"running": False}
+            if path == "/recorder/depth-l2-raw/status":
+                return {
+                    "running": False, "writer_lock": False, "stop_failed": True,
+                    "stop_failure_reason": "final_flush_failed",
+                    "pending_diff_count": 3, "pending_checkpoint_count": 1,
+                }
+            return None
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "stop_failed" in out.lower()
+        assert "final_flush_failed" in out.lower()
 
 
 class TestTrustBeforeHealthQuery:

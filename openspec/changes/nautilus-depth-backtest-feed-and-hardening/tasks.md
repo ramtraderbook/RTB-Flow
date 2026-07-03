@@ -120,22 +120,36 @@ Chain strategy: stacked-to-main. One PR per section below.
 
 ## PR4 — API + supervisor recovery  (`backend/api/routes.py` + `scripts/supervisor.py`)
 
-- [ ] 4.1 (D1, TDD red) Test: stop endpoint returns a RETRIABLE status (not blanket 409) for
+- [x] 4.1 (D1, TDD red) Test: stop endpoint returns a RETRIABLE status (not blanket 409) for
       stop_failed/dirty state, distinct from already_stopped.
-      Test: `python -m pytest backend/tests/<routes test> -v`
-- [ ] 4.2 (D1, green) In `routes.py` (~1548) distinguish already_stopped vs retriable
-      failure. Test: same.
-- [ ] 4.3 (D2, TDD red) Test: start path differentiates "already running" from
+      Test: `python -m pytest backend/tests/test_depth_l2_raw_routes.py -v`
+- [x] 4.2 (D1, green) In `routes.py` (~1548) distinguish already_stopped vs retriable
+      failure (409 only for the true idempotent not-running-and-no-failure case; a
+      dangling `_stop_failure` now lets the retry reach `l2.stop()`, which returns 500
+      on a still-failing flush). Test: same.
+- [x] 4.3 (D2, TDD red) Test: start path differentiates "already running" from
       "writer_lock busy" (no false success).
-      Test: routes test + `python -m pytest backend/tests/<supervisor test> -v`
-- [ ] 4.4 (D2, green) Fix `routes.py` (~1531) + `supervisor.py` (~921) so writer-lock-busy
-      is not reported as already-active. Test: same.
-- [ ] 4.5 (D3) Gate `supervisor.py` `cmd_stop` success message on `body["status"]=="stopped"`,
-      not HTTP 200 (~2205). Test: supervisor test.
-- [ ] 4.6 (D4) Add a CLI to clear a stale writer marker (escape hatch for sibling-clone
-      zombie) + surface writer-lock-occupied in `cmd_status`. Test: supervisor test.
-- [ ] 4.7 (D5) Allow the L2 restart-fails threshold to be tuned independently of the
-      recorder alias, OR document it as intentional. Test/doc note in the same unit.
+      Test: `test_depth_l2_raw_routes.py` + `test_supervisor_reliability.py::TestEnsureL2RawRecorder`
+- [x] 4.4 (D2, green) Fixed `routes.py` (~1531): writer_lock-busy now raises 500 (was 409,
+      indistinguishable from "already active"). No `supervisor.py` (~921) code change was
+      needed — its existing `elif code == 409: return True` / generic `else` retry-and-fail
+      branch was already correct once 409 stopped being reused for the real-failure case;
+      `test_ensure_l2_raw_recorder_treats_409_as_success` /
+      `test_ensure_l2_raw_recorder_fails_after_retries_exhausted` already covered both paths.
+- [x] 4.5 (D3) Gated `supervisor.py` `cmd_stop` L2 success message on `body["status"] in
+      ("stopped","already_stopped")`, not bare HTTP 200 (~2219). Test: supervisor test
+      `test_cmd_stop_does_not_print_success_when_l2_200_body_status_is_not_stopped`.
+- [x] 4.6 (D4) Added `_sweep_stale_l2_raw_marker()` (mirrors `_sweep_stale_depthhf_marker`,
+      PID-liveness-gated — never clears a marker held by a live PID) + CLI subcommand
+      `clear-l2-marker` (`cmd_clear_l2_marker()`) + `cmd_status` now surfaces
+      `writer_lock`-occupied and `stop_failed`/pending-counts while the L2RawRecorder is
+      NOT running. Test: `TestSweepStaleL2RawMarker`, `TestCmdClearL2Marker`,
+      `TestCmdStatusSurfacesL2WriterLockOccupied`.
+- [x] 4.7 (D5) Documented the `L2_RECORDER_RESTART_CONSECUTIVE_FAILS = RECORDER_RESTART_CONSECUTIVE_FAILS`
+      alias as an intentional design choice (both recorders share the same backend
+      process/event-loop lag profile) rather than making it independently tunable — the
+      smaller honest change; comment explicitly notes how to decouple later if needed.
+      No behavior change, no new test (doc-only).
 - [ ] 4.8 Open PR4 (stacked-to-main) with Chain Context + dependency diagram (📍 PR4).
 
 ---
