@@ -14,6 +14,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import TradesDetailTable from './TradesDetailTable'
 import { tradesToCsv, metricsToJson, downloadBlob } from '../../utils/exportNautilus'
 import { formatNumber, formatPnl, formatPct } from '../../utils/formatNumber'
+import { numericParamsValid } from '../../utils/numericGuards'
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 
@@ -385,6 +386,10 @@ export default function NautilusPanel() {
 
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
   const logBoxRef = useRef<HTMLDivElement | null>(null)
+  // Mirrors `runId` for use inside async callbacks (e.g. rehydrateActiveRun)
+  // where a closed-over `runId` would be stale — see FIX 7 below.
+  const runIdRef = useRef<string | null>(null)
+  useEffect(() => { runIdRef.current = runId }, [runId])
 
   // Load strategies on mount
   useEffect(() => {
@@ -442,7 +447,12 @@ export default function NautilusPanel() {
         const active = Array.isArray(runs)
           ? runs.find((run) => run.status === 'running' || run.status === 'queued')
           : null
-        if (!active || cancelled) return
+        // Guard (JD Round 3 B-2 FIX 7): re-check right before overwriting —
+        // the user may have launched a run locally (handleRun → setRunId)
+        // while this fetch was in flight. runIdRef always holds the latest
+        // value (unlike a closed-over `runId`, which is stale by the time
+        // this async callback resumes).
+        if (!active || cancelled || runIdRef.current) return
 
         setRunId(active.run_id)
         setRunStatus(active)
@@ -570,10 +580,18 @@ export default function NautilusPanel() {
   const handleCancel = async () => {
     if (!runId) return
     try {
-      await fetch(`${API_BASE}/runs/${runId}`, { method: 'DELETE' })
-      setRunStatus((prev) => prev ? { ...prev, status: 'cancelled' } : prev)
-      if (pollTimer.current) clearInterval(pollTimer.current)
-    } catch (e) {}
+      const r = await fetch(`${API_BASE}/runs/${runId}`, { method: 'DELETE' })
+      if (r.ok) {
+        setRunStatus((prev) => prev ? { ...prev, status: 'cancelled' } : prev)
+        if (pollTimer.current) clearInterval(pollTimer.current)
+      } else {
+        // Run likely already finished server-side (404/409) — keep polling
+        // so the user sees the real outcome instead of a fake "cancelled".
+        setError('No se pudo cancelar la corrida — puede que ya haya terminado.')
+      }
+    } catch (e) {
+      setError(`Network error al cancelar: ${e.message}`)
+    }
   }
 
   const isRunning = runStatus?.status === 'running' || runStatus?.status === 'queued'
@@ -585,7 +603,19 @@ export default function NautilusPanel() {
   // Run button disabled logic depends on active tab
   const yamlRunReady = activeTab === 'yaml' && yamlContent.trim() && validationResult?.valid
   const savedRunReady = activeTab === 'saved' && strategy
-  const runDisabled = launching || isRunning || (!yamlRunReady && !savedRunReady)
+  // FIX 1: numeric params (capital/leverage/slippage/fees) must be finite and
+  // in-range before allowing RUN — an empty field parses to NaN, which
+  // JSON.stringify serializes as `null` and sends invalid config to the backend.
+  const numericParamsOk = numericParamsValid({ capital, leverage, slippagePct, feesPct })
+  // FIX 3: inverted date range (From > To) must block RUN, no auto-swap.
+  const dateRangeInverted = Boolean(dateFrom) && Boolean(dateTo) && dateFrom > dateTo
+  const runDisabled =
+    launching ||
+    isRunning ||
+    (!yamlRunReady && !savedRunReady) ||
+    !numericParamsOk ||
+    cacheModeIncompatible ||
+    dateRangeInverted
 
   const m = result?.metrics || {}
   const resultExecutionMode = result?.execution_mode || m.execution_mode || executionMode
@@ -789,6 +819,11 @@ export default function NautilusPanel() {
               />
             </div>
           </div>
+          {dateRangeInverted && (
+            <div style={S.banner('danger')}>
+              ⚠ "From" must be on or before "To" — swap the dates to enable RUN.
+            </div>
+          )}
 
           {/* ── Shared: Parameters ───────────────────────── */}
           <div style={S.section}>PARAMETERS</div>
