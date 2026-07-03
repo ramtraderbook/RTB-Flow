@@ -2274,12 +2274,24 @@ def cmd_log(lines: int) -> None:
     sys.stdout.write("".join(tail))
 
 
-def cmd_stop() -> None:
+def cmd_stop(force: bool = False) -> None:
     state = _load_state()
     print("Deteniendo RTB-Flow...")
 
     # Flush recorder — only if port 8000 is trusted
     trusted, occupant = _is_port_8000_trusted()
+
+    # G9: an untrusted occupant on port 8000 (a foreign/non-project PID) means
+    # this run has ZERO flush confidence for the whole project — not just for
+    # that PID. `_kill_all_rtb_backends()` at the end of this function sweeps
+    # ALL trusted project orphans (uvicorn processes that lost port 8000, ex.
+    # a sibling session) unconditionally; killing one of those without ever
+    # having flushed it would silently lose its L2 buffer. Gate that sweep
+    # behind this flag (or an explicit `--force`). A FREE port (occupant is
+    # None) is not this case — there's simply nothing on 8000 to flush, same
+    # as historical behavior, so the orphan sweep still runs.
+    skip_orphan_kill_unflushed = (not trusted) and (occupant is not None)
+
     if _should_query_trusted_backend(trusted, occupant):
         print("  Flusheando HFRecorder (puede tardar hasta 30s)...")
         code, body = _trusted_post("/recorder/depth-hf/stop", timeout=35)
@@ -2390,9 +2402,22 @@ def cmd_stop() -> None:
 
     # Cazar backends huérfanos (procesos uvicorn backend.main que perdieron
     # el puerto 8000 pero siguen corriendo — ej. de sesiones previas).
-    orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
-    if orphans_killed:
-        print(f"  {orphans_killed} backend(s) huérfano(s) terminado(s).")
+    #
+    # G9: si el puerto 8000 estaba ocupado por un PID no confiable, un
+    # huérfano de ESTE proyecto puede tener su buffer L2 sin flushear —
+    # matarlo acá lo perdería silenciosamente. Sin `--force`, se lista y se
+    # deja vivo; el operador decide.
+    if not skip_orphan_kill_unflushed or force:
+        orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
+        if orphans_killed:
+            print(f"  {orphans_killed} backend(s) huérfano(s) terminado(s).")
+    else:
+        orphan_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
+        if orphan_pids:
+            pids_str = ", ".join(str(p) for p in orphan_pids)
+            print(f"  ⚠️  {len(orphan_pids)} backend(s) huérfano(s) del proyecto detectado(s) (PID {pids_str}).")
+            print("     Omitiendo kill — su recorder no fue flusheado (puerto 8000 no confiable esta corrida).")
+            print("     Corré 'python scripts/supervisor.py stop --force' para matarlos sin flush si es seguro.")
 
     # Limpiar estado
     state["backend_pid"] = None
@@ -2425,7 +2450,12 @@ def main() -> None:
     log_p = sub.add_parser("log", help="Ver las últimas N líneas del log")
     log_p.add_argument("--lines", type=int, default=50, metavar="N")
 
-    sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
+    stop_p = sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
+    stop_p.add_argument(
+        "--force", action="store_true",
+        help="Matar backends huérfanos del proyecto aunque su recorder no se haya podido "
+             "flushear (puerto 8000 ocupado por un PID no confiable) — puede perder el buffer L2"
+    )
 
     sub.add_parser(
         "clear-l2-marker",
@@ -2442,7 +2472,7 @@ def main() -> None:
     elif args.command == "log":
         cmd_log(lines=args.lines)
     elif args.command == "stop":
-        cmd_stop()
+        cmd_stop(force=getattr(args, "force", False))
     elif args.command == "clear-l2-marker":
         cmd_clear_l2_marker()
 

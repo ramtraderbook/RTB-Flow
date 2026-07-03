@@ -8,6 +8,8 @@ Run with:
 """
 from __future__ import annotations
 
+import os
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Phase 1 Tests — Foundation
@@ -2359,6 +2361,110 @@ class TestCmdStopFlushesL2RawRecorder:
 
         assert post_calls == [], "untrusted occupant must block flush of BOTH recorders"
         assert "no se controlan procesos no confiables" in out.lower()
+
+
+class TestCmdStopDoesNotKillUnflushedOrphans:
+    """G9: cmd_stop() must not silently lose a sibling orphan's L2 buffer.
+
+    When port 8000 is occupied by an untrusted (non-project) PID, the
+    HFRecorder/L2RawRecorder flush is skipped entirely (nothing to POST to).
+    In that case a trusted project orphan uvicorn (different session, not
+    holding port 8000) was previously killed anyway by the unconditional
+    `_kill_all_rtb_backends()` sweep at the end of cmd_stop — losing its
+    unflushed L2 buffer. Without `--force`, that orphan must be left alive.
+    """
+
+    def _base_state(self) -> dict:
+        return {
+            "backend_pid": None,
+            "frontend_pid": None,
+            "supervisor_pid": None,
+            "in_cooldown": False,
+            "cooldown_until": None,
+        }
+
+    def test_untrusted_port_skips_orphan_kill_without_force(self, monkeypatch, capsys):
+        from scripts.supervisor import cmd_stop
+
+        kill_all_calls: list[int | None] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        # Port 8000 occupied by an untrusted (foreign) PID -> flush is skipped.
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (False, 99999))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._kill_all_rtb_backends",
+            lambda exclude_pid=None: kill_all_calls.append(exclude_pid) or 1,
+        )
+        # A trusted orphan of THIS project exists (e.g. a sibling session).
+        monkeypatch.setattr(
+            "scripts.supervisor._find_rtb_backend_pids",
+            lambda exclude_pid=None: [55555],
+        )
+
+        cmd_stop()
+        out = capsys.readouterr().out
+
+        assert kill_all_calls == [], "orphan sweep must NOT run when the flush was skipped"
+        assert "55555" in out
+        assert "--force" in out
+
+    def test_force_kills_orphans_even_when_flush_was_skipped(self, monkeypatch, capsys):
+        from scripts.supervisor import cmd_stop
+
+        kill_all_calls: list[int | None] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (False, 99999))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._kill_all_rtb_backends",
+            lambda exclude_pid=None: kill_all_calls.append(exclude_pid) or 1,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._find_rtb_backend_pids",
+            lambda exclude_pid=None: [55555],
+        )
+
+        cmd_stop(force=True)
+
+        assert kill_all_calls == [os.getpid()]
+
+    def test_trusted_port_still_kills_orphans_as_before(self, monkeypatch, capsys):
+        """No regression on the happy path — a free/trusted port 8000 still
+        runs the orphan sweep unconditionally (flush WAS attempted or port
+        was free, same as before this fix)."""
+        from scripts.supervisor import cmd_stop
+
+        kill_all_calls: list[int | None] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
+        # Port free -> trusted=True, occupant=None -> _should_query_trusted_backend is False
+        # (nothing to flush because nothing is listening), but this is NOT the
+        # untrusted-occupant case — treat it as flush-attempted-or-moot, same
+        # as historical behavior (no orphan-kill skip).
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._kill_all_rtb_backends",
+            lambda exclude_pid=None: kill_all_calls.append(exclude_pid) or 0,
+        )
+
+        cmd_stop()
+
+        assert kill_all_calls == [os.getpid()]
 
 
 class TestOrphanSweep:
