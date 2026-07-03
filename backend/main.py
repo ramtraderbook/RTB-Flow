@@ -149,6 +149,12 @@ class AppState:
         self._last_emergency_resync_ts: float = 0.0
         self._dom_emergency_resync_min_interval_s: float = 5.0
 
+        # Rate-limit del log de errores del tap L2 raw recorder (C1) — evita
+        # floodear logs si el recorder queda en un estado que rompe en cada
+        # evento "depth" (varias veces por segundo).
+        self._last_l2_tap_error_log_ts: float = 0.0
+        self._l2_tap_error_log_min_interval_s: float = 10.0
+
         # Throttle del DOM (enviar al frontend cada 500ms)
         self._last_dom_broadcast: float = 0.0
         # Throttle del procesamiento depth pesado del módulo 3.2
@@ -429,10 +435,25 @@ class AppState:
                         self.depth_hf_recorder.on_depth()
 
                 if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
-                    checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
-                    snapshot = self.dom_processor.get_book_snapshot() if checkpoint_due else None
-                    with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
-                        self.depth_l2_raw_recorder.on_depth(depth, snapshot)
+                    # C1: el tap del L2 raw recorder (checkpoint_due/
+                    # get_book_snapshot/on_depth) queda AISLADO — una excepción
+                    # acá NO debe saltear el push al scheduler ni el broadcast
+                    # DOM de más abajo (que dependen de ESTE MISMO evento
+                    # "depth"). Antes del fix, cualquier excepción sin capturar
+                    # en el tap se propagaba fuera de _handle_critical_event y
+                    # el worker (_critical_event_worker) descartaba TODO el
+                    # evento — perdiendo también el push al scheduler y el
+                    # broadcast, aunque el fallo estuviera aislado al recorder.
+                    try:
+                        checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
+                        snapshot = self.dom_processor.get_book_snapshot() if checkpoint_due else None
+                        with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
+                            self.depth_l2_raw_recorder.on_depth(depth, snapshot)
+                    except Exception as exc:
+                        now_mono = time.monotonic()
+                        if now_mono - self._last_l2_tap_error_log_ts >= self._l2_tap_error_log_min_interval_s:
+                            self._last_l2_tap_error_log_ts = now_mono
+                            logger.warning("Error en tap del L2 raw recorder (aislado): %s", exc)
 
                 now = time.monotonic()
                 dom_broadcast_due = now - self._last_dom_broadcast >= 0.5
