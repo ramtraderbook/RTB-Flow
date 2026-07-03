@@ -419,3 +419,49 @@ Cuando un panel combine métricas por timeframe con métricas globales, separar 
 - En resúmenes compactos de orderbook, mostrar solo el ratio cuando el espacio es limitado; usar verde si domina BID (`ratio > 1`) y rojo si domina ASK (`ratio < 1`).
 
 Ejemplo actual: `ORDER FLOW SNAPSHOT` (`frontend/src/components/FootprintLiveTable.jsx`) resume footprint/order flow por TF y contexto global sin mezclar alcances.
+
+---
+
+## 15. Formato numérico — Fuente única de verdad: `utils/format.js`
+
+**REGLA INQUEBRANTABLE:** todo número mostrado al usuario usa el contrato europeo/latino (**punto miles, coma decimal**, locale `es-AR`): `$95.432,50` · `1.234,5678 BTC` · `+0,45%`. Los ceros/nulos/`NaN` caen al sentinela `—`.
+
+Los componentes **DEBEN** importar los helpers de `utils/format.js` (y `utils/formatNumber.js` para PnL/duraciones). **PROHIBIDO** hacer `toLocaleString`/`toFixed` a mano para datos mostrados.
+
+```javascript
+import { formatNumber, formatUSD, formatPriceLevel, formatPercent2, formatSigned } from '../utils/format'
+
+formatNumber(1234.5)      // '1.234,50'
+formatUSD(95432.5)        // '$95.432,50'
+formatPriceLevel(95432.8) // '95.433' (sin decimales)
+formatPercent2(1.23)      // '+1,23%'
+formatSigned(-1234.56)    // '-1.234,56'
+```
+
+**Por qué importa:** `toLocaleString('es-ES')` **no agrupa** miles en el rango 1.000–9.999 (`1234,50` en vez de `1.234,50`); `toFixed()` produce formato en-US con punto decimal. Ambos rompen el contrato en silencio. `es-AR` agrupa desde 4 dígitos, que es el requerido. Formateadores locales con locale distinto (`es-ES`/`de-DE`/`es`/sin locale) son un bug — centralizar siempre en `utils/format.js`.
+
+> Los strings de detalle del Histórico de Señales usan el helper `fmtNum` de `config/signalsCatalog.js`, también en `es-AR`.
+
+---
+
+## 16. Endpoints del backend — `config/endpoints.js`
+
+Los hooks **NUNCA** hardcodean el host del backend. Importan de `config/endpoints.js`:
+
+```javascript
+import { API_BASE, WS_BASE } from '../config/endpoints'
+```
+
+Resolución (por prioridad):
+1. **Env explícito:** `VITE_API_BASE_URL` / `VITE_WS_URL` (para deploy en otro host/puerto).
+2. **Host actual:** `window.location.hostname:8000` — así funciona en `localhost` y también por **IP de LAN** sin configurar nada.
+3. Fallback `localhost:8000`.
+
+`WS_BASE` usa `wss://` automáticamente cuando la página es `https:` (evita mixed-content). En dev local el resultado es idéntico al hardcode viejo (`http://localhost:8000` / `ws://localhost:8000`).
+
+Para acceder desde otra máquina/túnel/HTTPS, definir en un `.env` del frontend:
+
+```
+VITE_API_BASE_URL=https://mi-backend.ejemplo.com
+VITE_WS_URL=wss://mi-backend.ejemplo.com
+```
