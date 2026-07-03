@@ -22,7 +22,6 @@ describe('RollingMetricsBar', () => {
 
   it('shows dash values when metrics is null', () => {
     const { container } = render(<RollingMetricsBar metrics={null} />)
-    const dashes = container.querySelectorAll('div')
     const textContent = container.textContent
     // All value cells show "—"
     const dashCount = (textContent.match(/—/g) || []).length

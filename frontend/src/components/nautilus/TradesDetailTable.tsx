@@ -12,7 +12,7 @@
  */
 import { useState, useMemo, useRef, type CSSProperties } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { formatNumber, formatPercent2 } from '../../utils/format'
+import { formatNumber } from '../../utils/format'
 import { formatTimestamp, formatDuration, formatPnl, formatPct } from '../../utils/formatNumber'
 
 // ── Helpers ────────────────────────────────────────────────────────────────────

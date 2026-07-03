@@ -16,8 +16,8 @@
  * - useNautilusSessionState → vi.fn() for panel-level per-session tests
  * - NautilusLivePanel inside page tests → stub to avoid heavy deps
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import SessionSelector from './SessionSelector'
 

@@ -130,8 +130,6 @@ describe('downloadBlob', () => {
   let mockAnchor
   let createObjectURLSpy
   let revokeObjectURLSpy
-  let appendChildSpy
-  let removeChildSpy
 
   beforeEach(() => {
     mockUrl = 'blob:http://localhost/test-blob-url'

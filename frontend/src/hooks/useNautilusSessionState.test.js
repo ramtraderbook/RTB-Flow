@@ -90,8 +90,6 @@ describe('useNautilusSessionState — session-switch race (FIX 3)', () => {
   it('cleanup sets active to false so in-flight fetch is cancelled on sessionId change', async () => {
     // This is a structural test: the per-effect flag must cause any fetch
     // resolving after cleanup to be silently dropped.
-    let capturedActive = null
-
     const fetchMock = vi.fn(async () => {
       // Simulate a slow fetch: let the test control when it returns
       await new Promise((res) => setTimeout(res, 1000))

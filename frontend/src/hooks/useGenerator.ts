@@ -302,7 +302,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       ...(isTerminal ? { activeRunStartTs: null } : {}),
     })
     if (isTerminal) {
-      try { localStorage.removeItem(LS_KEY) } catch (_) {}
+      try { localStorage.removeItem(LS_KEY) } catch (_) { /* ignore */ }
       if (runType === 'llm') {
         get().loadLLMIterations(data.run_id)
         get().loadLLMTop(data.run_id)
@@ -528,7 +528,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   loadStatus: async () => {
     // 1. Recuperar candidato de localStorage
     let lsRunId = null
-    try { lsRunId = localStorage.getItem(LS_KEY) } catch (_) {}
+    try { lsRunId = localStorage.getItem(LS_KEY) } catch (_) { /* ignore */ }
 
     // 2. Consultar fuente de verdad: /api/generator/llm/runs/active
     let backendActive = false
@@ -542,12 +542,12 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
         backendRunId = data.run_id || null
         backendStatus = data.status || null
       }
-    } catch (_) {}
+    } catch (_) { /* ignore */ }
 
     if (backendActive && backendRunId) {
       // Backend confirma run en progreso → restaurar estado
       // Nota: no tenemos el timestamp exacto de inicio, pero al menos marcamos que hay uno activo
-      try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) {}
+      try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) { /* ignore */ }
       set({
         status: backendStatus === 'paused' ? 'paused' : 'generating',
         runId: backendRunId,
@@ -560,7 +560,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
 
     // 3. Backend dice no hay run LLM activo → limpiar localStorage
     if (lsRunId) {
-      try { localStorage.removeItem(LS_KEY) } catch (_) {}
+      try { localStorage.removeItem(LS_KEY) } catch (_) { /* ignore */ }
     }
 
     // 4. Fallback: consultar status general (para runs auto/manual activos)
@@ -771,7 +771,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       set({ runId: data.run_id, status: 'generating', runType: 'llm' })
-      try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) {}
+      try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) { /* ignore */ }
       const dryLabel = llm.dry_run ? ' (dry-run)' : ''
       get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
     } catch (err: any) {
