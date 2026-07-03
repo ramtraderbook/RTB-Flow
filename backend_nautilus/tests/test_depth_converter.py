@@ -115,6 +115,76 @@ class TestNoTruncationFewerThanTwentyBuckets:
         assert 0.0 not in snap.ask_prices
 
 
+class TestCorruptRowSkippedWithWarning:
+    """G8 (JD Round 3): a single corrupt/non-finite row must not abort the
+    ENTIRE day's depth replay -- skip it with a rate-limited WARNING (count
+    skipped), keep the good rows. Determinism preserved: same data always
+    skips the same row (no wall-clock in the decision)."""
+
+    def test_single_corrupt_row_is_skipped_not_fatal_for_whole_day(self, caplog):
+        df = _bucketed_df(n_rows=3)
+        df.loc[1, "mark_price"] = "not-a-number"  # corrupt: raises on float()
+        instrument = make_instrument()
+
+        with caplog.at_level("WARNING"):
+            snaps = bucketed_depth_from_df(df, instrument)
+
+        assert len(snaps) == 2, "the 2 good rows must still load despite 1 corrupt row"
+        assert any(
+            "omit" in r.message.lower() or "skip" in r.message.lower()
+            for r in caplog.records
+        ), "the skip must be logged, not silent"
+
+    def test_non_finite_mark_price_is_skipped_not_silently_included(self, caplog):
+        """NaN/inf mark_price must be treated as corrupt and excluded --
+        before this fix it silently passed through float(nan) without
+        raising, leaking garbage into the depth stream."""
+        df = _bucketed_df(n_rows=3)
+        df.loc[1, "mark_price"] = float("nan")
+        instrument = make_instrument()
+
+        with caplog.at_level("WARNING"):
+            snaps = bucketed_depth_from_df(df, instrument)
+
+        assert len(snaps) == 2
+        assert all(snap.mark_price == snap.mark_price for snap in snaps)  # no NaN survives (NaN != NaN)
+
+    def test_corrupt_row_skip_is_deterministic_same_row_always_skipped(self):
+        """Determinism: replaying the same corrupt df twice must skip the
+        exact same row and produce identical good snapshots both times."""
+        df = _bucketed_df(n_rows=5)
+        df.loc[2, "mark_price"] = float("inf")
+        instrument = make_instrument()
+
+        snaps_a = bucketed_depth_from_df(df, instrument)
+        snaps_b = bucketed_depth_from_df(df, instrument)
+
+        assert len(snaps_a) == len(snaps_b) == 4
+        assert [s.ts_init for s in snaps_a] == [s.ts_init for s in snaps_b]
+
+    def test_all_rows_corrupt_returns_empty_list_not_exception(self):
+        """Pathological case: every row corrupt -- must return an empty list
+        (the day has no usable depth data), never raise."""
+        df = _bucketed_df(n_rows=2)
+        df["mark_price"] = float("nan")
+        instrument = make_instrument()
+
+        snaps = bucketed_depth_from_df(df, instrument)
+        assert snaps == []
+
+    def test_single_row_path_still_raises_on_corrupt_data(self):
+        """The single-row call path (used by live/tick consumers, e.g.
+        test_dom_parity.py) is UNCHANGED -- it still raises immediately.
+        Only the DataFrame (whole-day) path skips-with-warning."""
+        df = _bucketed_df(n_rows=1)
+        df.loc[0, "mark_price"] = "not-a-number"
+        instrument = make_instrument()
+        row = next(df.itertuples(index=False))
+
+        with pytest.raises((TypeError, ValueError)):
+            bucketed_depth_from_df(row, instrument)
+
+
 class TestOrderBookDepth10NeverReferenced:
     def test_orderbookdepth10_not_referenced_in_catalog_helpers(self):
         """spec scenario: OrderBookDepth10 is never used for this data."""

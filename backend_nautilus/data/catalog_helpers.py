@@ -8,6 +8,7 @@ for conversion to prevent fidelity drift.
 from __future__ import annotations
 
 import logging
+import math
 from decimal import Decimal
 
 import pandas as pd
@@ -209,6 +210,13 @@ def _valid_buckets(row, side: str) -> tuple[list[float], list[float]]:
     return prices, qtys
 
 
+# G8 (JD Round 3): cap de líneas de WARNING individuales por fila corrupta en
+# UNA sola llamada a bucketed_depth_from_df() -- evita saturar el log si un
+# día entero de depth_snapshots viene corrupto. El resumen agregado
+# (cuántas se omitieron sobre el total) siempre se loguea, tenga o no cap.
+_CORRUPT_ROW_LOG_CAP = 5
+
+
 def _bucketed_depth_from_row(row, instrument) -> BucketedDepthSnapshot:
     bid_prices, bid_qtys = _valid_buckets(row, "bid")
     ask_prices, ask_qtys = _valid_buckets(row, "ask")
@@ -216,13 +224,22 @@ def _bucketed_depth_from_row(row, instrument) -> BucketedDepthSnapshot:
     ts_ms = int(row.timestamp)
     ts_ns = ts_ms * 1_000_000
 
+    mark_price = float(row.mark_price)
+    if not math.isfinite(mark_price):
+        # G8: NaN/inf no lanzaba antes (float(nan) no raisea) -- se colaba
+        # como snapshot "válido" con mark_price basura. Se trata como
+        # corrupto explícitamente para que el caller (bucketed_depth_from_df)
+        # lo pueda omitir de forma uniforme junto con los demás errores de
+        # parseo (TypeError/ValueError de float()/int()).
+        raise ValueError(f"mark_price no finito ({mark_price!r}) en timestamp={ts_ms}")
+
     return BucketedDepthSnapshot(
         instrument_id=instrument.id,
         bid_prices=bid_prices,
         bid_qtys=bid_qtys,
         ask_prices=ask_prices,
         ask_qtys=ask_qtys,
-        mark_price=float(row.mark_price),
+        mark_price=mark_price,
         ts_event=ts_ns,
         ts_init=ts_ns,
     )
@@ -232,20 +249,50 @@ def bucketed_depth_from_df(row_or_df, instrument=None):
     """Convierte fila(s) de depth_snapshots ($100-bucketed DOM) a BucketedDepthSnapshot.
 
     Acepta una fila (namedtuple de `df.itertuples()`) -> retorna un solo
-    `BucketedDepthSnapshot`, o un DataFrame completo -> retorna
-    `list[BucketedDepthSnapshot]` (uno por fila, orden preservado).
+    `BucketedDepthSnapshot` (o lanza si esa fila es corrupta -- sin fallback,
+    el caller decide), o un DataFrame completo -> retorna
+    `list[BucketedDepthSnapshot]` (orden preservado).
 
     Cada bucket real presente en la fila (hasta 20/lado) se lleva verbatim —
     sin truncar y sin propagar el relleno price=0.0/qty=0.0 del recorder como
     niveles fantasma (design D1).
+
+    G8 fix: en el path DataFrame (un día completo), una fila individual
+    corrupta o no-finita (mark_price ilegible, NaN/inf, timestamp inválido)
+    ya NO aborta el día entero -- se omite con un WARNING (rate-limited) y
+    se cuenta; el resto de las filas del día se cargan igual. El path de
+    fila única (usado por consumidores live/tick, ver test_dom_parity.py)
+    NO cambia: sigue lanzando de inmediato, sin fallback silencioso —
+    el skip-with-warning es una política del batch (día completo), no de
+    un evento individual en vivo. El skip es puramente determinístico sobre
+    los mismos datos (misma fila, mismo motivo, siempre se omite) -- no
+    depende de wall-clock ni de orden de ejecución.
     """
     if instrument is None:
         instrument = make_instrument()
 
     if isinstance(row_or_df, pd.DataFrame):
-        return [
-            _bucketed_depth_from_row(row, instrument)
-            for row in row_or_df.itertuples(index=False)
-        ]
+        snapshots: list[BucketedDepthSnapshot] = []
+        skipped = 0
+        total = len(row_or_df)
+        for row in row_or_df.itertuples(index=False):
+            try:
+                snapshots.append(_bucketed_depth_from_row(row, instrument))
+            except (TypeError, ValueError, AttributeError) as exc:
+                skipped += 1
+                if skipped <= _CORRUPT_ROW_LOG_CAP:
+                    logger.warning(
+                        "bucketed_depth_from_df: fila corrupta/no-finita omitida "
+                        "(timestamp=%r): %s",
+                        getattr(row, "timestamp", "?"), exc,
+                    )
+                continue
+        if skipped:
+            logger.warning(
+                "bucketed_depth_from_df: %d/%d fila(s) omitida(s) por datos "
+                "corruptos/no-finitos -- el resto del día se cargó normalmente",
+                skipped, total,
+            )
+        return snapshots
 
     return _bucketed_depth_from_row(row_or_df, instrument)
