@@ -91,6 +91,11 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "flow_ema_1h": "orderflow",
     "flow_ema_4h": "orderflow",
     "flow_ema_1D": "orderflow",
+    # change: trade-velocity-zscore, PR2 — TradeVelocityActor (10s sim-time
+    # bucketed trade rate z-score, global stream, no _{tf} suffix)
+    "trade_velocity_rate": "orderflow",
+    "trade_velocity_z": "orderflow",
+    "trade_velocity_bucket_count": "orderflow",
 }
 
 

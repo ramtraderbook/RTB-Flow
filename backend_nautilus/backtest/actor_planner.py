@@ -56,6 +56,7 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "SweepActor",
     "FootprintActor",
     "AggTradeOrderFlowExtrasActor",
+    "TradeVelocityActor",
     "LevelRejectionActor",
     "OISignalsActor",
     "LiquidationActor",
@@ -277,7 +278,7 @@ def plan_for_strategies(
     planner_mode controls the gate:
       - strict: dependency plan, unsupported indicators BLOCK the backtest.
       - warn:    dependency plan, unsupported indicators allow but mark WARNING.
-      - compat:  full canonical plan (all 24 actors), warns if unsupported exist.
+      - compat:  full canonical plan (all 25 actors), warns if unsupported exist.
     """
     refs = collect_indicator_refs(strategies)
     unsupported: list[IndicatorRef] = []
@@ -327,9 +328,9 @@ def plan_for_strategies(
         actor_set.update(actors)
 
     # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
-    # (canonical 24-actor plan stays intact for non-depth builds). Append it
-    # after the 24 canonical actors when a dom_*-referencing strategy pulled
-    # it in (design "Append the depth actor after the 24 canonical actors").
+    # (canonical 25-actor plan stays intact for non-depth builds). Append it
+    # after the 25 canonical actors when a dom_*-referencing strategy pulled
+    # it in (design "Append the depth actor after the 25 canonical actors").
     ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
     if "DepthSnapshotActor" in actor_set:
         ordered_actors.append("DepthSnapshotActor")
@@ -412,6 +413,8 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"FootprintActor"}
     if _has_any_prefix(key, ("vpin_", "poi_", "unfinished_auction_")):
         return {"AggTradeOrderFlowExtrasActor"}
+    if _has_any_prefix(key, ("trade_velocity_",)):
+        return {"TradeVelocityActor"}
     if _has_any_prefix(key, ("level_rejection_",)):
         return {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
     if _has_any_prefix(key, ("oi_squeeze_", "oi_alignment_", "oi_longs_", "oi_shorts_")):

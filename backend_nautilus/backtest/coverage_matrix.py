@@ -55,6 +55,7 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("vpin_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_vpin.py", "ready", "AggTrades-only VPIN + toxicity gate. Warmup: None until enough volume buckets."),
     CoverageEntry("poi_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint POI zones from $10 price-level bins; no Depth dependency."),
     CoverageEntry("unfinished_auction_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint two-sided high/low bin heuristic; not DOM resting-liquidity semantics."),
+    CoverageEntry("trade_velocity_*", "3.1", "TradeVelocityActor", "test_trade_velocity_parity.py", "ready", "Intrabar sim-time-bucketed (10s) trade velocity z-score; single global stream, NOT a per-TF trades_{tf}_zscore duplicate. Warmup: None until 180 closed buckets; z=0.0 warm-but-flat."),
 
     # ── Módulo 3.2 — Depth ──
     CoverageEntry("dom_*", "3.2", "unsupported", "none", "unsupported", "Requiere modo full con depth snapshots"),

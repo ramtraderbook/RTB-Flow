@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 24 actors: 11 General + 11 OrderFlow + 1 Technical + Strategy.
+Currently wires 25 actors: 11 General + 12 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (
@@ -433,7 +433,7 @@ def build_registry_and_actors(
     imbalance_warmup_lookback_days: int = 0,
     symbol: str = "btcusdt",
 ) -> tuple:
-    """Instantiate, register, and seed all 24 Actors.
+    """Instantiate, register, and seed all 25 Actors.
 
     Returns:
         (registry, actors_with_bar, actors_tick)
@@ -495,6 +495,7 @@ def build_registry_and_actors(
         FootprintActor, _make_bar_type_agg as _fp_bar,
     )
     from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+    from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
     from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
 
     clock, msgbus, cache, portfolio = _make_kernel_stubs(trader_id)
@@ -706,6 +707,13 @@ def build_registry_and_actors(
         registry=registry, data_dir=data_dir,
     ))
 
+    # ── 17b. TradeVelocityActor ────────────────────────────────────────────
+    # Event-driven on aggTrade only — no bar subscription, no upstream actor
+    # dependency. Not added to actors_with_bar (no on_bar handler).
+    if verbose:
+        print("[RUNNER] Wiring TradeVelocityActor...", flush=True)
+    trade_velocity_actor = reg(TradeVelocityActor(registry=registry))
+
     # ── 18. LevelRejectionActor ───────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
@@ -794,6 +802,7 @@ def build_registry_and_actors(
         sweep_actor,
         footprint_actor,
         aggtrade_extras_actor,
+        trade_velocity_actor,
         level_rej_actor,
         oi_signals_actor,
         liquidation_actor,  # throttled publish at 250ms sim-time
@@ -914,10 +923,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 24 actors is used.
+    Otherwise, the full canonical set of 25 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    24-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    25-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -955,6 +964,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
     from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+    from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
     from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
     from backend_nautilus.signals.yaml_signal_strategy import (
         YAMLSignalStrategy,
@@ -1016,6 +1026,7 @@ def build_raw_actors_and_strategy(
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
         ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
+        ("TradeVelocityActor", TradeVelocityActor(registry=registry)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
@@ -1028,7 +1039,7 @@ def build_raw_actors_and_strategy(
     # via the "actor_plan is None → use all actors" fallback: it must be
     # explicitly present in actor_plan.actors (a dom_*-referencing strategy
     # pulled it in via actor_planner.py's dependency-aware plan). This keeps
-    # the canonical 24-actor plan intact for every non-depth build, including
+    # the canonical 25-actor plan intact for every non-depth build, including
     # callers that pass actor_plan=None.
     if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
