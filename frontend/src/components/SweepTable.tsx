@@ -2,6 +2,7 @@ import useStore from '../hooks/useStore'
 import { useShallow } from 'zustand/react/shallow'
 import InfoTooltip from './InfoTooltip'
 import { formatNumber } from '../utils/format'
+import { tfColor } from '../utils/colors'
 
 const TOOLTIP_SWEEPS = (
   <div>
@@ -208,7 +209,7 @@ export default function SweepTable() {
                 fontSize: '10px',
               }}
             >
-              <span style={{ color: '#64748b', fontWeight: 600 }}>{key}</span>
+              <span style={{ color: tfColor(key), fontWeight: 600 }}>{key}</span>
               <span className="text-center" style={{ color: count > 0 ? '#22d3ee' : '#334155', fontWeight: 600 }}>
                 {count}
               </span>

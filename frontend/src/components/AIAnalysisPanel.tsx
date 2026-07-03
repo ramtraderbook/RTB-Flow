@@ -493,7 +493,7 @@ function formatEvidenceValue(value) {
   if (typeof value === 'number') {
     if (Math.abs(value) >= 1000) return value.toLocaleString('es-AR', { maximumFractionDigits: 0 })
     if (Math.abs(value) >= 1) return value.toLocaleString('es-AR', { maximumFractionDigits: 2 })
-    return value.toFixed(4)
+    return value.toLocaleString('es-AR', { maximumFractionDigits: 4 })
   }
   if (typeof value === 'object') {
     // Para dicts como oi_divergence — mostrar el campo signal si existe

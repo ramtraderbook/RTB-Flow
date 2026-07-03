@@ -5,6 +5,7 @@ import {
   ResponsiveContainer, ReferenceLine, Cell,
 } from 'recharts'
 import useBacktestStore from '../hooks/useBacktestStore'
+import { formatNumber } from '../utils/format'
 
 const API = '/api'
 
@@ -96,9 +97,9 @@ const S: Record<string, any> = {
   },
 }
 
-const fmt = (v, d = 2) => (v == null ? '—' : Number(v).toFixed(d))
-const fmtPnl = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}$${Number(v).toFixed(2)}`)
-const fmtPct = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}${Number(v).toFixed(1)}%`)
+const fmt = (v, d = 2) => formatNumber(v, d)
+const fmtPnl = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}$${formatNumber(v, 2)}`)
+const fmtPct = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}${formatNumber(v, 1)}%`)
 const fmtTs = (ts) => {
   if (!ts) return '—'
   const d = new Date(ts > 1e12 ? ts : ts * 1000)

@@ -2,6 +2,7 @@ import { useState, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import useStore from '../hooks/useStore'
 import { formatNumber } from '../utils/format'
+import { tfColor } from '../utils/colors'
 
 const WINDOWS = ['5m', '15m', '1h']
 const TF_LABELS = { '5m': '5m', '15m': '15m', '1h': '1h' }
@@ -346,7 +347,7 @@ export default function WhalePercentiles() {
                     fontSize: '13px',
                   }}
                 >
-                  <span style={{ color: '#64748b', fontWeight: 600, fontSize: '12px' }}>{TF_LABELS[tf]}</span>
+                  <span style={{ color: tfColor(tf), fontWeight: 600, fontSize: '12px' }}>{TF_LABELS[tf]}</span>
 
                   <span className="text-center" style={{ color: pctColor(stats.whale_buy_pct), fontWeight: 700 }}>
                     {fmtPct(stats.whale_buy_pct)}
