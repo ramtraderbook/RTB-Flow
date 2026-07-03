@@ -2081,3 +2081,131 @@ def test_native_entry_quantity_honors_config_fixed_usd_override():
     )
 
     assert strat._native_entry_quantity(sig, 40_000.0) == pytest.approx(0.01)
+
+
+# ── COMPAT/non-VALIDATED depth-drop guard (PR4, B4) ──────────────────────────
+#
+# `dependency_plan_active = (planner_mode != COMPAT and validation_status ==
+# VALIDATED)` drives `actor_plan=plan if dependency_plan_active else None`
+# (see run_backtest_nautilus.py ~:1324/1601). When `actor_plan=None`, the
+# engine builds the FULL canonical actor set MINUS depth — depth actors
+# (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor) are opt-in
+# ONLY via an explicit actor_plan (engine_runner.py ~:997-1080). So a
+# depth-referencing strategy run in `--planner-mode compat` (or with a
+# non-VALIDATED plan) silently loses its depth feed with no signal at all —
+# `dom_*`/wall/stacking/exhaustion registry keys stay None for the whole run.
+# `_abort_if_compat_drops_depth` fails fast, consistent with A1's
+# depth-aware activation and the existing B5 cache guard.
+
+_COMPAT_DEPTH_STRATEGY_NAME = "compat_guard_depth_probe"
+_COMPAT_DEPTH_STRATEGY_YAML = """\
+name: "Compat_Guard_Depth_Probe"
+version: "2.0"
+description: "Test-only strategy — proves the COMPAT depth-drop guard aborts (PR4 B4)."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+
+required_conditions:
+  - module: "depth"
+    indicator: "dom_mid_price"
+    operator: ">"
+    value: 0
+    description: "COMPAT guard probe — requires DepthSnapshotActor in the plan"
+"""
+
+_COMPAT_NON_DEPTH_STRATEGY_NAME = "compat_guard_non_depth_control"
+_COMPAT_NON_DEPTH_STRATEGY_YAML = """\
+name: "Compat_Guard_Non_Depth_Control"
+version: "2.0"
+description: "Test-only control strategy — COMPAT depth-drop guard must never fire for it."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+
+required_conditions:
+  - module: "general"
+    indicator: "ohlcv_close"
+    operator: ">"
+    value: 0
+    description: "Harmless always-supported condition"
+"""
+
+
+def _build_compat_guard_plan(tmp_path: Path, yaml_name: str, yaml_text: str, planner_mode):
+    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / f"{yaml_name}.yaml").write_text(yaml_text, encoding="utf-8")
+    loaded = load_strategies(str(strategies_dir), strategy_name=yaml_name)
+    return plan_for_strategies(loaded.values(), mode="precise", planner_mode=planner_mode)
+
+
+class TestCompatDepthDropGuard:
+    """Task 4.1 (RED) / 4.2 (GREEN) — fail-fast when COMPAT/non-VALIDATED would
+    silently drop depth actors instead of building them."""
+
+    def test_compat_mode_with_depth_plan_aborts_before_evaluation(self, tmp_path, capsys):
+        from backend_nautilus.backtest.actor_planner import PlannerMode
+        from scripts.run_backtest_nautilus import _abort_if_compat_drops_depth
+
+        plan = _build_compat_guard_plan(
+            tmp_path, _COMPAT_DEPTH_STRATEGY_NAME, _COMPAT_DEPTH_STRATEGY_YAML,
+            planner_mode=PlannerMode.COMPAT,
+        )
+        assert bool(plan.actor_trust_tiers), (
+            f"Expected a depth actor trust tier, got: {plan.actor_trust_tiers}"
+        )
+        # Mirrors the production predicate at run_backtest_nautilus.py ~:1324.
+        dependency_plan_active = (
+            PlannerMode.COMPAT != PlannerMode.COMPAT and plan.validation_status == "VALIDATED"
+        )
+        assert dependency_plan_active is False
+
+        with pytest.raises(SystemExit) as exc_info:
+            _abort_if_compat_drops_depth(plan, dependency_plan_active)
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "--planner-mode compat" in captured.out or "compat" in captured.out.lower()
+        assert "DepthSnapshotActor" in captured.out
+
+    def test_dependency_plan_active_with_depth_plan_is_unaffected(self, tmp_path):
+        """When the dependency plan IS the one driving actor construction
+        (planner not COMPAT, validation_status VALIDATED), depth actors are
+        built normally — the guard must never fire."""
+        from backend_nautilus.backtest.actor_planner import PlannerMode
+        from scripts.run_backtest_nautilus import _abort_if_compat_drops_depth
+
+        plan = _build_compat_guard_plan(
+            tmp_path, _COMPAT_DEPTH_STRATEGY_NAME, _COMPAT_DEPTH_STRATEGY_YAML,
+            planner_mode=PlannerMode.WARN,
+        )
+        assert bool(plan.actor_trust_tiers)
+        dependency_plan_active = (
+            PlannerMode.WARN != PlannerMode.COMPAT and plan.validation_status == "VALIDATED"
+        )
+        assert dependency_plan_active is True
+
+        # Must not raise.
+        _abort_if_compat_drops_depth(plan, dependency_plan_active)
+
+    def test_compat_mode_without_depth_plan_is_unaffected(self, tmp_path):
+        from backend_nautilus.backtest.actor_planner import PlannerMode
+        from scripts.run_backtest_nautilus import _abort_if_compat_drops_depth
+
+        plan = _build_compat_guard_plan(
+            tmp_path, _COMPAT_NON_DEPTH_STRATEGY_NAME, _COMPAT_NON_DEPTH_STRATEGY_YAML,
+            planner_mode=PlannerMode.COMPAT,
+        )
+        assert not plan.actor_trust_tiers
+        dependency_plan_active = False
+
+        # Must not raise — no depth to drop.
+        _abort_if_compat_drops_depth(plan, dependency_plan_active)

@@ -1211,6 +1211,46 @@ def _abort_if_cache_depth_conflict(plan: Any, use_nautilus_cache: bool) -> None:
     sys.exit(1)
 
 
+def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> None:
+    """Fail-fast guard (PR4, B4): COMPAT mode (or a non-VALIDATED plan) must
+    never silently drop depth actors.
+
+    `dependency_plan_active` drives `actor_plan=plan if dependency_plan_active
+    else None`. When `actor_plan=None`, `engine_runner.py::_build_actors()`
+    constructs the FULL canonical actor set — but depth actors
+    (`DepthSnapshotActor`/`WallActor`/`StackingActor`/`ExhaustionActor`) are
+    opt-in ONLY via an explicit `actor_plan` (never via the
+    "actor_plan is None -> use all actors" fallback, by design — see
+    engine_runner.py ~:1047-1080). So `--planner-mode compat` (or any run
+    whose plan didn't reach `validation_status == "VALIDATED"`) on a
+    depth-referencing strategy would silently build zero depth actors,
+    leaving `dom_*`/wall/stacking/exhaustion registry keys `None` for the
+    whole run with no signal at all — consistent with A1's depth-aware
+    activation, that must be a hard, loud failure instead.
+
+    Checked independently of the cache guard (`_abort_if_cache_depth_conflict`)
+    — this fires for ANY run (cache or fresh Replay Nautilus) where the
+    dependency plan isn't the one actually driving actor construction.
+    """
+    if dependency_plan_active:
+        return
+    if not plan.actor_trust_tiers:
+        return
+    depth_actors = sorted(plan.actor_trust_tiers)
+    print(
+        "\nError: this strategy requires depth actor(s), but the run would\n"
+        "not build them — depth actors are opt-in ONLY via the dependency\n"
+        "actor plan, which is inactive here (--planner-mode compat, or the\n"
+        "plan's validation_status is not VALIDATED).\n"
+        f"  Depth actor(s) required by this strategy's plan: {', '.join(depth_actors)}\n"
+        "  Options:\n"
+        "    1. Drop --planner-mode compat (use the default 'warn' mode) so the\n"
+        "       dependency plan — and its depth actors — is used when VALIDATED.\n"
+        "    2. Remove depth-dependent conditions from the strategy.\n"
+    )
+    sys.exit(1)
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -1333,6 +1373,10 @@ def main() -> None:
     # (catalog + non-catalog) share the identical predicate — feeding
     # `feed_depth_for_day_if_active()` per day, never re-derived per loop.
     _depth_actor_active = dependency_plan_active and bool(plan.actor_trust_tiers)
+
+    # Fail-fast COMPAT/non-VALIDATED depth-drop guard (PR4, B4) — must run
+    # BEFORE any evaluation, cache or fresh Replay Nautilus alike.
+    _abort_if_compat_drops_depth(plan, dependency_plan_active)
 
     # Fail-closed cache guard (PR1, B5) — must run BEFORE any cache evaluation.
     _abort_if_cache_depth_conflict(plan, args.use_nautilus_cache)
