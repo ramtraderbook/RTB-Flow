@@ -200,6 +200,13 @@ class CVDActor(BaseAccumulatorActor):
     # ------------------------------------------------------------------
 
     def on_trade_tick(self, tick: TradeTick) -> None:
+        # Synthetic close ticks are injected only to let Nautilus match a
+        # reduce-only native smoke close. They are execution plumbing, not market
+        # flow data, and can arrive after bar actors advanced their active
+        # periods. Do not feed them into CVDCalculator.
+        if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+            return
+
         # Day-crossing fallback for daily reset (safety net)
         tick_dt = datetime.fromtimestamp(tick.ts_event / 1e9, tz=timezone.utc)
         tick_date = tick_dt.date()
