@@ -31,6 +31,7 @@ from typing import Any
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import DataType
+from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.data.depth_data import BucketedDepthSnapshot
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -123,9 +124,10 @@ class WallActor(Actor):
     sim-time (`data.ts_event`), nunca wall-clock.
     """
 
-    def __init__(self, registry: RegistryAdapter) -> None:
+    def __init__(self, registry: RegistryAdapter, instrument_id: InstrumentId | None = None) -> None:
         super().__init__()
         self._registry = registry
+        self._instrument_id = instrument_id
         self._last_publish_s: float = float("-inf")
         self._bid_walls: dict[float, WallInfo] = {}
         self._ask_walls: dict[float, WallInfo] = {}
@@ -135,7 +137,10 @@ class WallActor(Actor):
     # ------------------------------------------------------------------
 
     def on_start(self) -> None:
-        self.subscribe_data(DataType(BucketedDepthSnapshot))
+        # `instrument_id` MUST be passed through (see depth_actor.py's
+        # on_start docstring for the full explanation — same fix, same root
+        # cause, PR1).
+        self.subscribe_data(DataType(BucketedDepthSnapshot), instrument_id=self._instrument_id)
 
     # ------------------------------------------------------------------
     # Data handler

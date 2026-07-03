@@ -1255,6 +1255,15 @@ def main() -> None:
         planner_mode != PlannerMode.COMPAT and plan.validation_status == "VALIDATED"
     )
 
+    # Depth feed gate (PR1, Task 1.3/1.4): true only when the dependency plan
+    # is the one actually driving actor construction (see
+    # `actor_plan=plan if dependency_plan_active else None` below) AND that
+    # plan contains at least one depth actor (DepthSnapshotActor/WallActor/
+    # StackingActor/ExhaustionActor). Computed once here so both run loops
+    # (catalog + non-catalog) share the identical predicate — feeding
+    # `feed_depth_for_day_if_active()` per day, never re-derived per loop.
+    _depth_actor_active = dependency_plan_active and bool(plan.actor_trust_tiers)
+
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
     if not days:
@@ -1291,7 +1300,10 @@ def main() -> None:
         from nautilus_trader.model.objects import Money
         from nautilus_trader.test_kit.providers import TestInstrumentProvider
         from backend_nautilus.backtest.config import BacktestConfig
-        from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+        from backend_nautilus.backtest.engine_runner import (
+            build_raw_actors_and_strategy,
+            feed_depth_for_day_if_active,
+        )
         from backend_nautilus.backtest.metrics import BacktestMetrics
         from backend_nautilus.registry.adapter import RegistryAdapter
     except ImportError as exc:
@@ -1621,6 +1633,13 @@ def main() -> None:
                         engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
                 if bars:
                     engine.add_data(bars, sort=False)
+                feed_depth_for_day_if_active(
+                    engine=engine,
+                    depth_active=_depth_actor_active,
+                    data_dir=args.data_dir,
+                    symbol=args.symbol,
+                    day_str=day_str,
+                )
                 engine.sort_data()
                 engine.run(streaming=True)
                 engine.clear_data()
@@ -1670,6 +1689,13 @@ def main() -> None:
                 if _feed_bracket_quotes and ticks:
                     engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
                 engine.add_data(bars, sort=False)
+                feed_depth_for_day_if_active(
+                    engine=engine,
+                    depth_active=_depth_actor_active,
+                    data_dir=args.data_dir,
+                    symbol=args.symbol,
+                    day_str=day_str,
+                )
                 engine.sort_data()
                 engine.run(streaming=True)
                 engine.clear_data()

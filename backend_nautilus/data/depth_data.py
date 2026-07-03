@@ -9,18 +9,31 @@ Por eso este tipo NO usa `OrderBookDepth10` de Nautilus (que exige <=10
 niveles/lado y asume rungs crudos con spread real entre top-of-book) — usa un
 `@customdataclass` propio que carga los buckets tal cual, sin truncar
 (hasta 20/lado, per spec "Bucketed Depth Data Type and Conversion").
+
+IMPORTANTE (PR1, fix real del feed de depth): la clase DEBE heredar de
+`nautilus_trader.core.data.Data` explícitamente. `@customdataclass` (ver
+`nautilus_trader/model/custom.py`) NO agrega `Data` como base — solo agrega
+helpers de serialización/repr encima de la clase que decora. Sin la herencia
+explícita, `BacktestEngine.add_data()` rechaza cada instancia con
+`TypeError: 'data' collection contained an element with type other than
+<class 'nautilus_trader.core.data.Data'>` (confirmado empíricamente: hasta
+este fix, NINGÚN test había alimentado `BucketedDepthSnapshot` a un
+`BacktestEngine` real — todos usaban un `engine` mockeado). Los ejemplos de
+Nautilus (`GreeksData`, `PortfolioGreeks`, `BetfairSequenceCompleted`)
+siguen el mismo patrón: `@customdataclass` + `class X(Data):`.
 """
 
 from __future__ import annotations
 
 import pyarrow as pa
 
+from nautilus_trader.core.data import Data
 from nautilus_trader.model.custom import customdataclass
 from nautilus_trader.model.identifiers import InstrumentId
 
 
 @customdataclass
-class BucketedDepthSnapshot:
+class BucketedDepthSnapshot(Data):
     """Snapshot de DOM bucketed ($100) — un bucket de $100 por índice, no un rung crudo.
 
     Campos:

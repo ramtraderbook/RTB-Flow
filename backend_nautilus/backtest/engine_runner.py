@@ -1044,7 +1044,7 @@ def build_raw_actors_and_strategy(
     if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
 
-        actors.append(DepthSnapshotActor(registry=registry))
+        actors.append(DepthSnapshotActor(registry=registry, instrument_id=instrument_id))
 
     # WallActor — additive/gated ONLY (design §7, slice 2 PR1), mirrors the
     # DepthSnapshotActor append above. Never included via the "actor_plan is
@@ -1053,7 +1053,7 @@ def build_raw_actors_and_strategy(
     if actor_plan is not None and "WallActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.wall_actor import WallActor
 
-        actors.append(WallActor(registry=registry))
+        actors.append(WallActor(registry=registry, instrument_id=instrument_id))
 
     # StackingActor — additive/gated ONLY (design §7, slice 2 PR2), mirrors
     # the DepthSnapshotActor/WallActor appends above. Never included via the
@@ -1062,7 +1062,7 @@ def build_raw_actors_and_strategy(
     if actor_plan is not None and "StackingActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.stacking_actor import StackingActor
 
-        actors.append(StackingActor(registry=registry))
+        actors.append(StackingActor(registry=registry, instrument_id=instrument_id))
 
     # ExhaustionActor — additive/gated ONLY (design §7, slice 2 PR3), mirrors
     # the DepthSnapshotActor/WallActor/StackingActor appends above. Never
@@ -1072,7 +1072,7 @@ def build_raw_actors_and_strategy(
     if actor_plan is not None and "ExhaustionActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.exhaustion_actor import ExhaustionActor
 
-        actors.append(ExhaustionActor(registry=registry))
+        actors.append(ExhaustionActor(registry=registry, instrument_id=instrument_id))
 
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
@@ -1116,6 +1116,16 @@ def add_depth_data_to_engine(
     (`cache_build_core.py`). No manual merge-sort or `run_replay_loop` change
     is needed for depth in this slice (design D4 consequence).
 
+    PR1 fix — each snapshot MUST be wrapped in `CustomData(data_type=...,
+    data=snapshot)` before being handed to `engine.add_data(...)`.
+    `BucketedDepthSnapshot` is a custom (non-built-in) `Data` subtype; the
+    `BacktestEngine`/`DataEngine` dispatcher only recognizes the built-in
+    market data types (TradeTick/QuoteTick/Bar/...) plus `CustomData` — a
+    raw custom `Data` instance is rejected at `engine.run()` time with
+    `[ERROR] DataEngine: Cannot handle data: unrecognized type
+    BucketedDepthSnapshot` (confirmed empirically; silent — does not raise,
+    the day's data is simply dropped and the actor never receives it).
+
     Caller is responsible for constructing `engine` and having already added
     trades/bars; this only adds the depth stream. Missing depth_snapshots
     parquet for the range is not an error — `load_depth()` returns an empty
@@ -1124,13 +1134,58 @@ def add_depth_data_to_engine(
 
     Returns the number of `BucketedDepthSnapshot` instances added.
     """
+    from nautilus_trader.model.data import CustomData, DataType
+    from nautilus_trader.model.identifiers import ClientId
+
     from backend_nautilus.backtest.data_loader import DataLoader
+    from backend_nautilus.data.depth_data import BucketedDepthSnapshot
 
     loader = DataLoader(data_dir=str(data_dir))
     depths = loader.load_depth(date_from, date_to, symbol=symbol)
     if depths:
-        engine.add_data(depths, sort=False)
+        depth_data_type = DataType(BucketedDepthSnapshot)
+        wrapped = [CustomData(data_type=depth_data_type, data=d) for d in depths]
+        # `CustomData` (the wrapper, not the wrapped snapshot) has no
+        # `instrument_id` of its own, so `BacktestEngine.add_data()` requires
+        # an explicit `client_id` (see its own ValueError otherwise). Venue
+        # name matches every production venue add ("BINANCE",
+        # `run_backtest_nautilus.py`/`engine_runner.py`'s
+        # `engine.add_venue(venue=Venue("BINANCE"), ...)`).
+        engine.add_data(wrapped, client_id=ClientId("BINANCE"), sort=False)
     return len(depths)
+
+
+def feed_depth_for_day_if_active(
+    engine: Any,
+    depth_active: bool,
+    data_dir: str,
+    symbol: str,
+    day_str: str,
+) -> int:
+    """Per-day gated depth feed — the single call site both production run
+    loops in `scripts/run_backtest_nautilus.py` use (catalog loop and
+    non-catalog loop), so the gating predicate and the feed call can never
+    drift apart between the two loops (Task 1.3/1.4).
+
+    `depth_active` MUST be pre-computed by the caller as
+    `dependency_plan_active and bool(plan.actor_trust_tiers)` — i.e. true
+    only when the dependency actor plan is the one actually driving
+    `build_raw_actors_and_strategy` (see `run_backtest_nautilus.py`:
+    `actor_plan=plan if dependency_plan_active else None`) AND that plan
+    contains at least one depth actor (DepthSnapshotActor/WallActor/
+    StackingActor/ExhaustionActor). This keeps this function a thin,
+    side-effect-free feeder — no re-derivation of the gate, no coupling to
+    `argparse.Namespace` — while guaranteeing non-depth backtests never call
+    `engine.add_data` for depth (byte-identical add_data sequence, spec
+    "no depth actor => feeder is never invoked").
+
+    A no-op (returns 0, never calls `engine.add_data`) when `depth_active`
+    is False OR no `depth_snapshots` parquet exists for `day_str` (handled
+    by `add_depth_data_to_engine` -> `DataLoader.load_depth`).
+    """
+    if not depth_active:
+        return 0
+    return add_depth_data_to_engine(engine, str(data_dir), symbol, day_str, day_str)
 
 
 # ── Replay loop ────────────────────────────────────────────────────────────────
