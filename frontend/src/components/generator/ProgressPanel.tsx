@@ -259,7 +259,6 @@ function PhaseTracker({ phases, active }) {
       {phases.map((p, i) => {
         const isDone   = i < activeIdx
         const isCur    = i === activeIdx && !doneAll
-        const isPend   = i > activeIdx && !doneAll
 
         const circleColor = isDone || doneAll ? '#22c55e' : isCur ? '#34d399' : '#374151'
         const circleBg    = isDone || doneAll ? '#052e16' : isCur ? '#064e3b' : '#111827'
@@ -510,7 +509,7 @@ const AUTO_PHASES = [
 ]
 
 // Detecta la fase del modo auto
-function detectAutoPhase(status, currentStrategy) {
+function detectAutoPhase(status) {
   if (status === 'completed' || status === 'stopped') return 'done'
   if (status === 'error') return 'error'
   if (status === 'backtesting') return 'backtesting'
@@ -518,10 +517,10 @@ function detectAutoPhase(status, currentStrategy) {
   return 'generating'
 }
 
-function AutoPanel({ status, progress, elapsed, runType }: { status?: any; progress?: any; elapsed?: any; runType?: any }) {
+function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any; elapsed?: any }) {
   const isActive = ACTIVE_STATES.has(status)
   const p = progress || {}
-  const phase = detectAutoPhase(status, p.current_strategy)
+  const phase = detectAutoPhase(status)
 
   const total     = p.total_strategies || 0
   const tested    = p.tested  || 0

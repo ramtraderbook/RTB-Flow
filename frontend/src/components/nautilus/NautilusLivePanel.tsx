@@ -21,7 +21,7 @@ import TradesDetailTable from './TradesDetailTable'
 import SignalLog from './SignalLog'
 import OHLCChart from './OHLCChart'
 import ControlBar from './ControlBar'
-import { formatNumber, formatUSD, formatPercent2 } from '../../utils/format'
+import { formatNumber, formatUSD } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
 

@@ -217,7 +217,7 @@ function CachePanel() {
         const r2 = await fetch(`${API_BASE}/api/cache/jobs/${latest.job_id}`)
         if (r2.ok) setJob(await r2.json())
       }
-    } catch (e) {
+    } catch (_e) {
       // silencio — endpoint puede no estar
     }
   }

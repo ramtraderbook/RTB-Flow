@@ -23,7 +23,7 @@ function fmtAxisTime(ts) {
   }).format(new Date(ts))
 }
 
-function CustomTooltip({ active, payload, label }: { active?: any; payload?: any; label?: any }) {
+function CustomTooltip({ active, payload, label: _label }: { active?: any; payload?: any; label?: any }) {
   if (!active || !payload || !payload.length) return null
   const d = payload[0]?.payload
   if (!d) return null

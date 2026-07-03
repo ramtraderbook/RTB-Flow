@@ -13,7 +13,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import TradesDetailTable from './TradesDetailTable'
 import { tradesToCsv, metricsToJson, downloadBlob } from '../../utils/exportNautilus'
-import { formatNumber, formatPnl, formatPct } from '../../utils/formatNumber'
+import { formatNumber, formatPnl } from '../../utils/formatNumber'
 import { numericParamsValid } from '../../utils/numericGuards'
 
 // ── Styles ────────────────────────────────────────────────────────────────────
@@ -429,7 +429,7 @@ export default function NautilusPanel() {
         } else if (data.status === 'error' || data.status === 'cancelled') {
           clearInterval(pollTimer.current)
         }
-      } catch (e) {
+      } catch (_e) {
         // network hiccup — keep polling
       }
     }, POLL_INTERVAL_MS)
@@ -459,7 +459,7 @@ export default function NautilusPanel() {
         setResult(null)
         setError(null)
         startPolling(active.run_id)
-      } catch (e) {
+      } catch (_e) {
         // Best-effort rehydration only; normal page usage must continue.
       }
     }
