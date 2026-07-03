@@ -179,6 +179,8 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
 
+**Nuance pre-primer-mark-tick:** durante la ventana antes del primer tick de mark price, `mark_price<=0` hace que `sat_on_bid`/`sat_on_offer`/`stacking_near_price` lean como `False` (no `None`) — mismo comportamiento sin-data que `ExhaustionActor` (ver abajo), no un bug.
+
 ---
 
 ## Módulo 3.2 EXHAUSTION (`exhaustion_*`) — Nautilus, SCREENING-only
