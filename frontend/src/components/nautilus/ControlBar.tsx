@@ -13,6 +13,10 @@
  */
 import { useState, useEffect } from 'react'
 
+interface ControlBarProps {
+  state: any
+}
+
 const CARD = {
   background: '#0d1320',
   borderRadius: 6,
@@ -39,12 +43,12 @@ const BTN_BASE = {
   letterSpacing: '0.05em',
 }
 
-export default function ControlBar({ state }) {
-  const [strategyList, setStrategyList] = useState([])
+export default function ControlBar({ state }: ControlBarProps) {
+  const [strategyList, setStrategyList] = useState<string[]>([])
   const [selectedStrategy, setSelectedStrategy] = useState('')
   const [capital, setCapital] = useState('')
   const [stopping, setStopping] = useState(false)
-  const [error, setError] = useState(null)
+  const [error, setError] = useState<string | null>(null)
 
   // Fetch available strategies once on mount
   useEffect(() => {
@@ -72,7 +76,7 @@ export default function ControlBar({ state }) {
 
   async function handleStart() {
     setError(null)
-    const body = { strategy: selectedStrategy }
+    const body: { strategy: string; capital?: number } = { strategy: selectedStrategy }
     const parsed = parseFloat(capital)
     if (!isNaN(parsed) && parsed > 0) body.capital = parsed
     try {

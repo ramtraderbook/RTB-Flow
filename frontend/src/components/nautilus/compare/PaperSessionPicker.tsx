@@ -14,7 +14,7 @@
  *   onTradesChange     — (session, trades) => void — called whenever the resolved
  *                         session summary or its trade_history changes
  */
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, type CSSProperties } from 'react'
 import useNautilusSessions from '../../../hooks/useNautilusSessions'
 import useNautilusSessionState from '../../../hooks/useNautilusSessionState'
 
@@ -83,7 +83,7 @@ export default function PaperSessionPicker({ selectedSessionId, onSelectId, onTr
   )
 }
 
-const S = {
+const S: Record<string, CSSProperties> = {
   wrap: { display: 'flex', flexDirection: 'column', gap: 4, fontFamily: 'monospace', fontSize: 11 },
   label: { color: '#6b7280', fontSize: 10, letterSpacing: '0.08em' },
   select: {

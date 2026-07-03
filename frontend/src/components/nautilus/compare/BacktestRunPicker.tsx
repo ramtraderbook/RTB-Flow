@@ -9,7 +9,7 @@
  *   selectedRunId — currently selected run_id (or null)
  *   onSelect      — (run, trades) => void — called after a run + its trades resolve
  */
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useRef, type CSSProperties } from 'react'
 
 const API_BASE = '/api/nautilus/backtest'
 
@@ -89,7 +89,7 @@ export default function BacktestRunPicker({ selectedRunId, onSelect }) {
   )
 }
 
-const S = {
+const S: Record<string, CSSProperties> = {
   wrap: { display: 'flex', flexDirection: 'column', gap: 4, fontFamily: 'monospace', fontSize: 11 },
   label: { color: '#6b7280', fontSize: 10, letterSpacing: '0.08em' },
   select: {

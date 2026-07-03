@@ -5,7 +5,7 @@
  * tradeMatcher, and renders the summary strip + trade diff table. Frontend-only,
  * no new backend endpoints (spec: sdd/backtest-paper-comparator).
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type CSSProperties } from 'react'
 import BacktestRunPicker from '../components/nautilus/compare/BacktestRunPicker'
 import PaperSessionPicker from '../components/nautilus/compare/PaperSessionPicker'
 import ComparatorSummaryStrip from '../components/nautilus/compare/ComparatorSummaryStrip'
@@ -131,7 +131,7 @@ export default function BacktestPaperComparatorPage() {
   )
 }
 
-const S = {
+const S: Record<string, CSSProperties> = {
   page: { padding: '16px 20px', height: '100%', overflowY: 'auto' },
   title: {
     fontFamily: 'monospace',

@@ -10,7 +10,7 @@
  *   - Filter by exit_reason (multi-select dropdown)
  *   - Dark trading theme
  */
-import { useState, useMemo, useRef } from 'react'
+import { useState, useMemo, useRef, type CSSProperties } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { formatNumber, formatPercent2 } from '../../utils/format'
 import { formatTimestamp, formatDuration, formatPnl, formatPct } from '../../utils/formatNumber'
@@ -70,7 +70,7 @@ const MIN_W = COLUMNS.reduce((a, c) => a + c.width, 0)
 // ── Styles ─────────────────────────────────────────────────────────────────────
 
 const S = {
-  outer: { position: 'relative', width: '100%' },
+  outer: { position: 'relative', width: '100%' } as CSSProperties,
   toolbar: {
     display: 'flex',
     gap: 8,
@@ -78,13 +78,13 @@ const S = {
     marginBottom: 6,
     fontFamily: 'monospace',
     fontSize: 11,
-  },
+  } as CSSProperties,
   scrollBox: {
     height: 440,
     overflowY: 'auto',
     overflowX: 'auto',
-  },
-  inner: { minWidth: MIN_W, fontFamily: 'monospace', fontSize: 11 },
+  } as CSSProperties,
+  inner: { minWidth: MIN_W, fontFamily: 'monospace', fontSize: 11 } as CSSProperties,
   header: {
     display: 'grid',
     gridTemplateColumns: GRID,
@@ -92,8 +92,8 @@ const S = {
     top: 0,
     zIndex: 10,
     background: '#0f172a',
-  },
-  th: (active, sortable, align) => ({
+  } as CSSProperties,
+  th: (active: any, sortable: any, align: any): CSSProperties => ({
     padding: '5px 6px',
     textAlign: align,
     color: active ? '#93c5fd' : '#6b7280',
@@ -103,8 +103,8 @@ const S = {
     whiteSpace: 'nowrap',
     fontSize: 10,
   }),
-  body: (h) => ({ height: h, position: 'relative' }),
-  row: (odd) => ({
+  body: (h: any): CSSProperties => ({ height: h, position: 'relative' }),
+  row: (odd: any): CSSProperties => ({
     position: 'absolute',
     left: 0, right: 0,
     height: ROW_H,
@@ -113,7 +113,7 @@ const S = {
     background: odd ? 'var(--color-panel-alt)' : 'transparent',
     borderBottom: '1px solid #1e293b22',
   }),
-  td: (align = 'left') => ({
+  td: (align = 'left'): CSSProperties => ({
     padding: '4px 6px',
     display: 'flex',
     alignItems: 'center',
@@ -128,14 +128,14 @@ const S = {
     color: '#4b5563',
     fontFamily: 'monospace',
     fontSize: 12,
-  },
+  } as CSSProperties,
   footer: {
     padding: '6px 8px',
     color: '#4b5563',
     fontFamily: 'monospace',
     fontSize: 10,
     textAlign: 'center',
-  },
+  } as CSSProperties,
   select: {
     background: '#0d1320',
     borderRadius: 4,
@@ -143,7 +143,7 @@ const S = {
     fontSize: 11,
     padding: '3px 6px',
     cursor: 'pointer',
-  },
+  } as CSSProperties,
 }
 
 // ── Cell renderer ──────────────────────────────────────────────────────────────

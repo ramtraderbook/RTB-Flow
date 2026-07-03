@@ -23,7 +23,7 @@ function fmtAxisTime(ts) {
   }).format(new Date(ts))
 }
 
-function CustomTooltip({ active, payload, label }) {
+function CustomTooltip({ active, payload, label }: { active?: any; payload?: any; label?: any }) {
   if (!active || !payload || !payload.length) return null
   const d = payload[0]?.payload
   if (!d) return null
@@ -45,7 +45,7 @@ function CustomTooltip({ active, payload, label }) {
   )
 }
 
-export default function OHLCChart({ bars = [], indicators = {} }) {
+export default function OHLCChart({ bars = [], indicators = {} as Record<string, any> }) {
   const data = useMemo(() => bars, [bars])
 
   // Current reference line values (from latest indicators or last bar)

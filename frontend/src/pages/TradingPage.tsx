@@ -53,7 +53,7 @@ const COLUMN5_TABLES = [
 // Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
 // cascade into all 15 table components. `t` comes from the module-level constant
 // so its reference is always stable — shallow comparison always short-circuits.
-const Col5TableCell = memo(function Col5TableCell({ t }) {
+const Col5TableCell = memo(function Col5TableCell({ t }: { t: any }) {
   const Cmp = t.Component
   return (
     <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
@@ -99,7 +99,7 @@ function TableVisibilityPicker({ visible, setVisible }) {
   const hideAll = () => setVisible({})
 
   const grouped = useMemo(() => {
-    const g = {}
+    const g: Record<string, any[]> = {}
     for (const t of COLUMN5_TABLES) {
       if (!g[t.group]) g[t.group] = []
       g[t.group].push(t)
@@ -201,7 +201,7 @@ function columnForPanel(panelId) {
 // Resalta brevemente una columna del dashboard y la trae a la vista (scroll
 // horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
 function focusColumn(n) {
-  const el = document.querySelector(`[data-col="${n}"]`)
+  const el = document.querySelector(`[data-col="${n}"]`) as HTMLElement | null
   if (!el) return
   el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
   el.style.outline = '2px solid #3b82f6'

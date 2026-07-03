@@ -35,7 +35,7 @@ const CARD = {
 const LABEL = { color: '#64748b', fontSize: 11, fontFamily: 'monospace', letterSpacing: '0.06em' }
 const VALUE = { color: 'var(--color-fg)', fontSize: 13, fontFamily: 'monospace', fontWeight: 600 }
 
-function fmtUptime(s) {
+function fmtUptime(s: any) {
   if (!s && s !== 0) return '—'
   const h = Math.floor(s / 3600)
   const m = Math.floor((s % 3600) / 60)
@@ -45,21 +45,21 @@ function fmtUptime(s) {
   return `${sec}s`
 }
 
-function fmtTs(ms) {
+function fmtTs(ms: any) {
   if (!ms) return '—'
   return new Intl.DateTimeFormat('es-AR', {
     hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   }).format(new Date(ms))
 }
 
-function pnlColor(val) {
+function pnlColor(val: any) {
   if (val === null || val === undefined || isNaN(val)) return '#94a3b8'
   return val >= 0 ? '#22c55e' : '#f43f5e'
 }
 
 // ── StatusBar ──────────────────────────────────────────────────────────────────
 
-function StatusBar({ state, isConnected }) {
+function StatusBar({ state, isConnected }: { state: any; isConnected: boolean }) {
   if (!isConnected) {
     return (
       <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
@@ -117,7 +117,7 @@ function StatusBar({ state, isConnected }) {
 
 // ── PositionCard ───────────────────────────────────────────────────────────────
 
-function PositionCard({ state }) {
+function PositionCard({ state }: { state: any }) {
   const pos = state?.position
 
   if (!pos) {
@@ -168,7 +168,7 @@ function PositionCard({ state }) {
 
 // ── EquityCard ─────────────────────────────────────────────────────────────────
 
-function EquityCard({ state }) {
+function EquityCard({ state }: { state: any }) {
   const curve = useMemo(() => state?.equity_history ?? [], [state])
   const capital = state?.capital ?? null
   const pnlPct = state?.pnl_pct ?? null
@@ -201,7 +201,7 @@ function EquityCard({ state }) {
 
 // ── IndicatorsGrid ─────────────────────────────────────────────────────────────
 
-const INDICATOR_LABELS = {
+const INDICATOR_LABELS: Record<string, string> = {
   ohlcv_close: 'Price',
   ohlcv_high: 'High',
   ohlcv_low: 'Low',
@@ -224,7 +224,7 @@ const INDICATOR_LABELS = {
   oi_trend_4h: 'OI Trend 4h',
 }
 
-function fmtIndicator(key, val) {
+function fmtIndicator(key: string, val: any) {
   if (val === null || val === undefined) return '—'
   if (typeof val === 'string') return val
   const n = parseFloat(val)
@@ -238,7 +238,7 @@ function fmtIndicator(key, val) {
   return formatNumber(n, 2)
 }
 
-function indicatorColor(key, val) {
+function indicatorColor(key: string, val: any) {
   if (val === null || val === undefined || typeof val === 'string') return '#e2e8f0'
   const n = parseFloat(val)
   if (isNaN(n)) return '#e2e8f0'
@@ -250,7 +250,7 @@ function indicatorColor(key, val) {
   return '#e2e8f0'
 }
 
-function IndicatorsGrid({ state }) {
+function IndicatorsGrid({ state }: { state: any }) {
   const indicators = state?.indicators ?? {}
   const keys = Object.keys(INDICATOR_LABELS)
 
@@ -280,7 +280,7 @@ function IndicatorsGrid({ state }) {
 
 // ── Flash banner hook (new trade or signal) ────────────────────────────────────
 
-function useFlash(value) {
+function useFlash(value: number) {
   const [flash, setFlash] = useState(false)
   const prevRef = useRef(value)
   useEffect(() => {
@@ -297,7 +297,7 @@ function useFlash(value) {
 
 // ── Bottom tab panel ───────────────────────────────────────────────────────────
 
-function BottomTabs({ state }) {
+function BottomTabs({ state }: { state: any }) {
   const [activeTab, setActiveTab] = useState('trades')
 
   const trades = state?.trade_history ?? state?.recent_trades ?? []
@@ -306,7 +306,7 @@ function BottomTabs({ state }) {
   const tradeFlash = useFlash(trades.length)
   const signalFlash = useFlash(signals.length)
 
-  const tabStyle = (active, flash) => ({
+  const tabStyle = (active: boolean, flash: boolean) => ({
     padding: '7px 16px',
     fontFamily: 'monospace',
     fontSize: 11,
@@ -359,7 +359,7 @@ function BottomTabs({ state }) {
  *   When null or "_legacy", uses the existing WebSocket hook (backward-compat).
  *   When set to a per-session ID (PR2b), polls the REST per-session endpoint instead.
  */
-export default function NautilusLivePanel({ sessionId = null }) {
+export default function NautilusLivePanel({ sessionId = null }: { sessionId?: string | null }) {
   // Both hooks are ALWAYS called (React rules of hooks). The active one is
   // selected below based on sessionId so the caller can control the data source.
   const liveHook = useNautilusLive()
