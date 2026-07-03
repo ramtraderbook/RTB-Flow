@@ -136,6 +136,53 @@ class TestThreeUnrecoverableKeysNone:
         assert len(warnings) == 1, f"Expected exactly one coverage warning, got {len(warnings)}"
 
 
+def _snap_zero_mark_price(ts_ms: int) -> BucketedDepthSnapshot:
+    """Reproduces a pre-first-mark-tick snapshot — mark_price=0.0, no-data."""
+    return _snapshot(
+        ts_ms,
+        bid_prices=[70200.0, 70100.0, 70000.0],
+        bid_qtys=[3.0, 1.0, 1.0],
+        ask_prices=[70300.0, 70400.0, 70500.0],
+        ask_qtys=[3.0, 1.0, 1.0],
+        mark_price=0.0,
+    )
+
+
+class TestNoMarkPriceIsNoDataNotPhantomZero:
+    """G7: mark_price<=0 must never distance-gate near-price/sat_on keys
+    against a phantom 0.0 mid — treated as no-data (False), consistent with
+    DepthSnapshotActor/ExhaustionActor."""
+
+    def test_zero_mark_price_stacking_near_price_is_false_not_computed_against_zero(self):
+        registry = RegistryAdapter()
+        actor = StackingActor(registry=registry)
+
+        base_ts = 1_768_000_000_000
+        actor.on_data(_snap_a(base_ts))
+        throttle_ms = int(DEPTH_INDICATOR_THROTTLE_S * 1000) + 1
+        actor.on_data(_snap_zero_mark_price(base_ts + throttle_ms))
+
+        assert registry.get("stacking_near_price") is False
+        assert registry.get("sat_on_bid") is False
+        assert registry.get("sat_on_offer") is False
+
+    def test_zero_mark_price_no_mark_price_warning_fires_exactly_once(self, caplog):
+        registry = RegistryAdapter()
+        actor = StackingActor(registry=registry)
+
+        with caplog.at_level(
+            logging.WARNING, logger="backend_nautilus.indicators.depth.stacking_actor"
+        ):
+            base_ts = 1_768_000_000_000
+            throttle_ms = int(DEPTH_INDICATOR_THROTTLE_S * 1000) + 1
+            actor.on_data(_snap_a(base_ts))
+            actor.on_data(_snap_zero_mark_price(base_ts + throttle_ms))
+            actor.on_data(_snap_zero_mark_price(base_ts + 2 * throttle_ms))
+
+        warnings = [r for r in caplog.records if "no-data" in r.message]
+        assert len(warnings) == 1, f"Expected exactly one no-mark-price warning, got {len(warnings)}"
+
+
 class TestSimTimeThrottle:
     def test_second_snapshot_within_throttle_window_does_not_republish(self):
         registry = RegistryAdapter()

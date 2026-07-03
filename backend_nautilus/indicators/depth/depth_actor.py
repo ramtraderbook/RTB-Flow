@@ -52,6 +52,11 @@ _EMPTY_ASK_WARNING: str = (
     "snapshot, no fabricated bucket-floor value)"
 )
 
+_NO_MARK_PRICE_WARNING: str = (
+    "depth(backtest): dom_mid_price unavailable -> None (mark_price<=0, "
+    "no-data before first mark tick — never publishing a phantom 0.0 mid)"
+)
+
 
 def _bucket(price: float, group_size: int = GROUP_SIZE) -> float:
     return math.floor(price / group_size) * group_size
@@ -135,8 +140,12 @@ def _build_dom_aggregate(
         "dom_pressure": dom_pressure,
         # dom_mid_price viene del mark_price grabado (real, no fabricado) — NO
         # del piso de bucket colapsado que daría bid_price_0==ask_price_0 en
-        # el bucket mid (design D2 "dom_mid_price from mark_price").
-        "dom_mid_price": mark_price,
+        # el bucket mid (design D2 "dom_mid_price from mark_price"). Si
+        # mark_price<=0 (no-data, ej. snapshot anterior al primer tick de
+        # mark price) se publica `None` explícito — NUNCA un mid fantasma de
+        # 0.0 (G7, consistencia con ExhaustionActor que ya suprime en este
+        # caso via `if not mid_price`).
+        "dom_mid_price": mark_price if mark_price > 0 else None,
         "dom_best_ask": dom_best_ask,
     }
 
@@ -157,6 +166,7 @@ class DepthSnapshotActor(Actor):
         self._last_publish_s: float = float("-inf")
         self._warned: bool = False
         self._warned_empty_ask: bool = False
+        self._warned_no_mark_price: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -207,3 +217,7 @@ class DepthSnapshotActor(Actor):
         if aggregate["dom_best_ask"] is None and not self._warned_empty_ask:
             logger.warning(_EMPTY_ASK_WARNING)
             self._warned_empty_ask = True
+
+        if aggregate["dom_mid_price"] is None and not self._warned_no_mark_price:
+            logger.warning(_NO_MARK_PRICE_WARNING)
+            self._warned_no_mark_price = True

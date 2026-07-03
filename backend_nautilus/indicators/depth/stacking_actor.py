@@ -83,6 +83,12 @@ _COVERAGE_WARNING: str = (
     "-> None (no raw-trade subscription, no EXECUTION correlation)"
 )
 
+_NO_MARK_PRICE_WARNING: str = (
+    "depth(backtest): stacking_near_price/sat_on_bid/sat_on_offer computed as "
+    "no-data (False) -> mark_price<=0, never distance-gating against a "
+    "phantom 0.0 mid (G7, consistency with ExhaustionActor/DepthSnapshotActor)"
+)
+
 
 @dataclass(frozen=True)
 class StackingEvent:
@@ -147,6 +153,7 @@ class StackingActor(Actor):
         # Unbounded container — time-evicted below (never count-capped).
         self._events: deque[StackingEvent] = deque()
         self._warned: bool = False
+        self._warned_no_mark_price: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -227,7 +234,12 @@ class StackingActor(Actor):
                 "timestamp": last.ts_event_ns,
             }
 
-        stacking_near_price = any(
+        # G7: mark_price<=0 (no-data, ej. snapshot anterior al primer tick de
+        # mark price) NUNCA se usa como referencia de distancia — se trata
+        # como "sin dato" (False), no como un mid fantasma en $0 (consistencia
+        # con ExhaustionActor/DepthSnapshotActor).
+        has_mark_price = mark_price > 0
+        stacking_near_price = has_mark_price and any(
             abs(e.bucket_price - mark_price) <= NEAR_PRICE_RANGE for e in view
         )
 
@@ -248,7 +260,7 @@ class StackingActor(Actor):
         else:
             stacking_direction_signal = "NEUTRAL"
 
-        sat_on_bid = (
+        sat_on_bid = has_mark_price and (
             sum(
                 e.qty_added
                 for e in bid_events
@@ -256,7 +268,7 @@ class StackingActor(Actor):
             )
             >= SAT_ON_THRESHOLD_BTC
         )
-        sat_on_offer = (
+        sat_on_offer = has_mark_price and (
             sum(
                 e.qty_added
                 for e in ask_events
@@ -287,3 +299,7 @@ class StackingActor(Actor):
         if not self._warned:
             logger.warning(_COVERAGE_WARNING)
             self._warned = True
+
+        if not has_mark_price and not self._warned_no_mark_price:
+            logger.warning(_NO_MARK_PRICE_WARNING)
+            self._warned_no_mark_price = True

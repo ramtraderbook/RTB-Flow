@@ -228,6 +228,57 @@ class TestEmptyAskBookDoesNotFabricateBestAsk:
         assert best_ask == {"price": 70300.0, "qty": pytest.approx(2.0)}
 
 
+class TestNoMarkPriceIsNoDataNotPhantomZero:
+    """G7: mark_price<=0 (before first mark tick) must publish
+    dom_mid_price=None, never a phantom 0.0 mid — consistency with
+    ExhaustionActor, which already suppresses via `if not mid_price`."""
+
+    def test_zero_mark_price_publishes_dom_mid_price_as_none(self):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        snap = _snapshot(
+            1_768_000_000_000,
+            bid_prices=[70200.0, 70100.0],
+            bid_qtys=[1.0, 1.1],
+            ask_prices=[70300.0, 70400.0],
+            ask_qtys=[2.0, 2.1],
+            mark_price=0.0,
+        )
+        actor.on_data(snap)
+
+        assert registry.get("dom_mid_price") is None
+
+    def test_zero_mark_price_no_mark_price_warning_fires_exactly_once(self, caplog):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        with caplog.at_level(logging.WARNING, logger="backend_nautilus.indicators.depth.depth_actor"):
+            base_ts = 1_768_000_000_000
+            for i in range(5):
+                snap = _snapshot(
+                    base_ts + i * 1000,
+                    bid_prices=[70200.0, 70100.0],
+                    bid_qtys=[1.0, 1.1],
+                    ask_prices=[70300.0, 70400.0],
+                    ask_qtys=[2.0, 2.1],
+                    mark_price=0.0,
+                )
+                actor.on_data(snap)
+
+        warnings = [r for r in caplog.records if "dom_mid_price unavailable" in r.message]
+        assert len(warnings) == 1, f"Expected exactly one no-mark-price warning, got {len(warnings)}"
+
+    def test_positive_mark_price_still_publishes_real_dom_mid_price(self):
+        """No regression on the healthy path — mark_price>0 unaffected."""
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        actor.on_data(_realistic_snapshot(1_768_000_000_000))
+
+        assert registry.get("dom_mid_price") == pytest.approx(70250.0)
+
+
 class TestStrategyYamlStyleRegistryRead:
     def test_dom_imbalance_pct_and_pressure_resolve_without_quarantine(self):
         registry = RegistryAdapter()
