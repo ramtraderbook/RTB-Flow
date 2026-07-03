@@ -434,6 +434,15 @@ class AppState:
                     with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
                         self.depth_hf_recorder.on_depth()
 
+                # Dedupe guard (INFO doc pass, JD Round 3): `get_book_snapshot()`
+                # rebuilds two full list comprehensions over the entire raw book
+                # (every non-zero bid/ask level) on every call — not a cheap
+                # accessor. `checkpoint_snapshot` below is captured once here
+                # and reused for the `indicator_scheduler.push_depth()` call
+                # further down when both fire on the SAME depth event, instead
+                # of rebuilding the snapshot twice per event.
+                checkpoint_snapshot: dict | None = None
+
                 if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
                     # C1: el tap del L2 raw recorder (checkpoint_due/
                     # get_book_snapshot/on_depth) queda AISLADO — una excepción
@@ -446,9 +455,10 @@ class AppState:
                     # broadcast, aunque el fallo estuviera aislado al recorder.
                     try:
                         checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
-                        snapshot = self.dom_processor.get_book_snapshot() if checkpoint_due else None
+                        if checkpoint_due:
+                            checkpoint_snapshot = self.dom_processor.get_book_snapshot()
                         with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
-                            self.depth_l2_raw_recorder.on_depth(depth, snapshot)
+                            self.depth_l2_raw_recorder.on_depth(depth, checkpoint_snapshot)
                     except Exception as exc:
                         # G2: el log sigue rate-limited (evita saturar bajo un
                         # fallo sostenido), pero record_tap_error() SIEMPRE
@@ -470,11 +480,19 @@ class AppState:
                     # para detectar walls que persisten sin cambios (ej: walls
                     # institucionales estáticos). Bug detectado en v6 — los walls
                     # de >100 BTC no aparecían porque solo recibíamos diffs.
-                    self.indicator_scheduler.push_depth(self.dom_processor.get_book_snapshot())
+                    self.indicator_scheduler.push_depth(
+                        checkpoint_snapshot
+                        if checkpoint_snapshot is not None
+                        else self.dom_processor.get_book_snapshot()
+                    )
                 else:
                     depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
                     if depth_indicator_due:
-                        self.queue_depth_indicator_update(self.dom_processor.get_book_snapshot())
+                        self.queue_depth_indicator_update(
+                            checkpoint_snapshot
+                            if checkpoint_snapshot is not None
+                            else self.dom_processor.get_book_snapshot()
+                        )
 
                 if dom_broadcast_due:
                     self._last_dom_broadcast = now
