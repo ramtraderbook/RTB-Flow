@@ -1,0 +1,282 @@
+"""Orquestador side-effectful: corre IS/OOS por subprocess y arma un FoldResult.
+
+Unico modulo de `wfo/` que hace I/O real (subprocess + filesystem). Mirror de
+`_run_compat_baseline_for_parity` (`scripts/run_backtest_nautilus.py:1031-1066`),
+pero hard-codeando el modo canonico `nautilus_trade_fill` en vez de compat.
+
+Ver design.md §4. Los guardrails de fidelidad #1 (argv) y #2 (read-back) viven
+aca y son `raise WfoError` explicito — NUNCA `assert` (los asserts se strippean
+bajo `python -O`).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from datetime import date
+
+from backend_nautilus.analysis.contracts import RobustnessInputError
+from backend_nautilus.analysis.loader import load_run
+from backend_nautilus.analysis.wfo.contracts import (
+    FoldResult,
+    FoldSpec,
+    SegmentMetrics,
+    WfoError,
+)
+
+_REPLAY_SCRIPT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "scripts",
+    "run_backtest_nautilus.py",
+)
+
+
+def _build_replay_argv(
+    python_exe: str,
+    script_path: str,
+    *,
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    capital: float,
+    leverage: int,
+    slippage_pct: float,
+    fees_pct: float,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
+    output_dir: str,
+) -> list[str]:
+    """Construye el argv de un Replay Nautilus canonico para un segmento.
+
+    Unica fuente de verdad de los guardrails de fidelidad #1: el flag
+    `--use-nautilus-cache` NO es parametro de esta funcion — no se puede
+    inyectar de ninguna forma. `--execution-mode nautilus_trade_fill` y
+    `--mode precise` estan hard-codeados.
+    """
+    argv = [
+        python_exe,
+        script_path,
+        "--strategy", strategy,
+        "--from", date_from,
+        "--to", date_to,
+        "--mode", "precise",
+        "--capital", str(capital),
+        "--leverage", str(leverage),
+        "--slippage-pct", str(slippage_pct),
+        "--fees-pct", str(fees_pct),
+        "--symbol", symbol,
+        "--data-dir", data_dir,
+        "--strategies-dir", strategies_dir,
+        "--output", output_dir,
+        "--execution-mode", "nautilus_trade_fill",
+    ]
+    # Guardrail de fidelidad #1 — belt-and-suspenders explicit raise (nunca
+    # bare assert): el argv jamas puede llevar el flag de cache ni faltarle
+    # el modo canonico.
+    if "--use-nautilus-cache" in argv or "nautilus_trade_fill" not in argv:
+        raise WfoError(
+            "_build_replay_argv: fidelity guard #1 violated — cache flag present "
+            "or canonical execution mode missing from argv"
+        )
+    return argv
+
+
+def _run_segment(
+    *,
+    seg_from: str,
+    seg_to: str,
+    strategy: str,
+    capital: float,
+    leverage: int,
+    slippage_pct: float,
+    fees_pct: float,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
+    output_dir: str,
+    seconds_per_day: float,
+    timeout_safety: float,
+    python_exe: str,
+    fold_id: int,
+    segment_label: str,
+) -> SegmentMetrics:
+    os.makedirs(output_dir, exist_ok=True)
+
+    argv = _build_replay_argv(
+        python_exe,
+        _REPLAY_SCRIPT,
+        strategy=strategy,
+        date_from=seg_from,
+        date_to=seg_to,
+        capital=capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        fees_pct=fees_pct,
+        symbol=symbol,
+        data_dir=data_dir,
+        strategies_dir=strategies_dir,
+        output_dir=output_dir,
+    )
+
+    seg_days = (date.fromisoformat(seg_to) - date.fromisoformat(seg_from)).days + 1
+    timeout_s = seg_days * seconds_per_day * timeout_safety
+
+    try:
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: replay timed out after {timeout_s:.0f}s "
+            f"(seg_days={seg_days})"
+        ) from exc
+    except (FileNotFoundError, OSError) as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: could not launch replay subprocess "
+            f"(bad interpreter or script path: {python_exe!r} / {_REPLAY_SCRIPT!r}): {exc}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: replay subprocess output could not be "
+            f"decoded as utf-8: {exc}"
+        ) from exc
+
+    if result.returncode != 0:
+        stderr_tail = (result.stderr or "")[-1000:]
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: replay failed rc={result.returncode}: {stderr_tail}"
+        )
+
+    try:
+        run_inputs = load_run(output_dir, capital_override=capital)
+    except RobustnessInputError as exc:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: could not load replay outputs from "
+            f"'{output_dir}': {exc}"
+        ) from exc
+
+    m = run_inputs.metrics
+
+    # Guardrail de fidelidad #2 — read-back post-run, HARD FAIL, no skippable
+    # por ningun flag. Cierra el escape hatch de --planner-mode warn.
+    #
+    # Extension stale-file: los output dirs son deterministicos (sin
+    # timestamp) y `os.makedirs(..., exist_ok=True)` nunca los limpia, asi
+    # que un `metrics.json` valido pero VIEJO (de un run anterior con otro
+    # strategy/segmento) podria aceptarse silenciosamente si el subprocess
+    # actual fallara en escribir de nuevo. Cross-check explicito contra el
+    # segmento/strategy PEDIDOS.
+    metrics_strategy = m.get("strategy")
+    metrics_date_from = m.get("date_from")
+    metrics_date_to = m.get("date_to")
+    if metrics_strategy != strategy or metrics_date_from != seg_from or metrics_date_to != seg_to:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
+            f"requested strategy={strategy!r} date_from={seg_from!r} date_to={seg_to!r}, "
+            f"but read back strategy={metrics_strategy!r} date_from={metrics_date_from!r} "
+            f"date_to={metrics_date_to!r} — refusing a possibly-stale fresh replay read-back"
+        )
+
+    execution_mode = m.get("execution_mode")
+    if execution_mode != "nautilus_trade_fill":
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: execution_mode={execution_mode!r} "
+            "— refusing Cribado/compat PnL in a WFO verdict"
+        )
+    validation_status = m.get("validation_status")
+    if validation_status != "VALIDATED":
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: validation_status={validation_status!r} "
+            "— warn/blocked run must not feed a WFO verdict"
+        )
+
+    return SegmentMetrics(
+        total_pnl_pct=float(m.get("total_pnl_pct", 0.0)),
+        total_pnl=float(m.get("total_pnl", 0.0)),
+        total_trades=int(m.get("total_trades", 0)),
+        win_rate=float(m.get("win_rate", 0.0)),
+        sharpe_ratio=float(m.get("sharpe_ratio", 0.0)),
+        execution_mode=str(execution_mode),
+        validation_status=str(validation_status),
+        source_dir=os.path.abspath(output_dir),
+    )
+
+
+def run_fold(
+    spec: FoldSpec,
+    *,
+    strategy: str,
+    capital: float,
+    leverage: int,
+    slippage_pct: float,
+    fees_pct: float,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
+    out_root: str,
+    seconds_per_day: float = 161.0,
+    timeout_safety: float = 3.0,
+    python_exe: str = sys.executable,
+) -> FoldResult:
+    """Corre IS y luego OOS de un fold via subprocess, arma el `FoldResult`.
+
+    `decay_pct` se deja en 0.0 aca (placeholder) — la aritmetica real vive en
+    `report.py::build_report`, que recalcula sobre `decay_metric` (single
+    responsibility: la matematica pura no vive en el modulo side-effectful).
+    """
+    is_dir = os.path.join(out_root, f"fold_{spec.fold_id}_is")
+    oos_dir = os.path.join(out_root, f"fold_{spec.fold_id}_oos")
+
+    is_metrics = _run_segment(
+        seg_from=spec.is_from,
+        seg_to=spec.is_to,
+        strategy=strategy,
+        capital=capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        fees_pct=fees_pct,
+        symbol=symbol,
+        data_dir=data_dir,
+        strategies_dir=strategies_dir,
+        output_dir=is_dir,
+        seconds_per_day=seconds_per_day,
+        timeout_safety=timeout_safety,
+        python_exe=python_exe,
+        fold_id=spec.fold_id,
+        segment_label="is",
+    )
+    oos_metrics = _run_segment(
+        seg_from=spec.oos_from,
+        seg_to=spec.oos_to,
+        strategy=strategy,
+        capital=capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        fees_pct=fees_pct,
+        symbol=symbol,
+        data_dir=data_dir,
+        strategies_dir=strategies_dir,
+        output_dir=oos_dir,
+        seconds_per_day=seconds_per_day,
+        timeout_safety=timeout_safety,
+        python_exe=python_exe,
+        fold_id=spec.fold_id,
+        segment_label="oos",
+    )
+
+    return FoldResult(
+        fold_id=spec.fold_id,
+        is_metrics=is_metrics,
+        oos_metrics=oos_metrics,
+        decay_pct=0.0,
+        is_window=[spec.is_from, spec.is_to],
+        oos_window=[spec.oos_from, spec.oos_to],
+        gap_days=int(spec.gap_days),
+    )
