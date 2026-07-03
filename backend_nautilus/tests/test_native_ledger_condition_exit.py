@@ -628,3 +628,227 @@ def test_condition_exit_fires_while_deferred_tp1_partial_in_flight() -> None:
     assert abs(mh_leg["realized_pnl"] - (true_final_cum_pnl - 5.0)) < 1e-9
     total = sum(r["realized_pnl"] for r in rows)
     assert abs(total - true_final_cum_pnl) < 1e-9
+
+
+# ── DEFAULT-mode gap (Fix D completion): the finalize gate in ────────────────
+# ── _submit_native_exit was left conditional on _native_bracket_exits, so a ──
+# ── DEFAULT-mode deferred TP1 partial (submitted via _submit_native_exit's ──
+# ── own close_pct<100 branch, no "source" tag — NOT the bracket protective- ──
+# ── order path, which is gated on the bracket flag) lost its ledger identity ─
+# ── the exact same way the bracket-mode gap did before mem #2493/#2512. ──────
+
+
+def test_condition_exit_fires_while_deferred_tp1_partial_in_flight_default_mode() -> None:
+    """DEFAULT (bracket-OFF) ``nautilus_trade_fill`` counterpart of
+    ``test_condition_exit_fires_while_deferred_tp1_partial_in_flight``.
+
+    In default mode, `_submit_protective_orders` (the bracket LIMIT TP1) is
+    NEVER submitted (gated on `_native_bracket_exits`) — but `_submit_native_exit`
+    itself has its OWN partial-close branch (close_pct < 100, no "source" tag)
+    that is reached whenever `ExitManager.check_exit` returns a TP1 signal with
+    `close_pct` < 100 (`tp1_close_pct` in the strategy's `exit_config`). That
+    reduce_only MARKET order can ALSO defer across slices (the synthetic-quote
+    per-tick-size mechanism from mem #2471 is agnostic to order type), leaving
+    `_pending_native_exit` a genuine deferred partial with `close_pct` 50 and NO
+    `source` key.
+
+    `_pending_native_exit_blocks_conditions()` correctly does NOT suspend the
+    condition check for this pending (close_pct < 100), so `max_hold_time` fires
+    on schedule via `_check_exit_at_price` (conditions_only=False, the default
+    on_bar branch) exactly as it should. But PRE-FIX, `_submit_native_exit`'s
+    full-close branch gated the finalize call on
+    ``getattr(self, "_native_bracket_exits", False)`` — False in this mode — so
+    the deferred TP1 leg's identity (its own filled qty + own delta PnL,
+    is_partial, tp1_hit) was silently discarded when `_pending_native_exit` was
+    overwritten by the max_hold close: the exact mem #2493 attribution-corruption
+    class, just reached through the default-mode code path instead of the
+    bracket-mode ``on_order_filled`` sibling-close path.
+
+    POST-FIX: the finalize gate no longer checks the bracket flag (only
+    ``self._sim is None and self._pending_native_exit is not None``); the helper
+    is self-guarded (no-op unless a genuine deferred partial exists), so it
+    finalizes the TP1 leg correctly in BOTH modes.
+    """
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT-TP1", "CID-MH"})
+    assert strategy._native_bracket_exits is False  # DEFAULT path — no bracket flag
+
+    ENTRY_MS = 1_000_000
+    MAX_HOLD = 1800
+
+    # 1. entry fill (default mode: no protective orders submitted at all).
+    strategy.on_order_filled(
+        _fill_event(quantity=0.050, commission=0.01, ts_event=ENTRY_MS, last_px=50_000.0)
+    )
+    strategy.on_position_opened(SimpleNamespace(ts_event=ENTRY_MS, position_id="POS-1"))
+
+    # 2. wire a REAL ExitManager + OpenPosition so the actual production
+    #    max_hold/TP1 decision logic runs (not a mocked exit signal).
+    strategy._sim = None
+    strategy._exit_manager = ExitManager(registry=None, freshness_tracker=None)
+    strategy._exit_manager._backtest_mode = True
+    strategy._current_position = OpenPosition(
+        strategy_name="probe",
+        direction="LONG",
+        entry_price=50_000.0,
+        entry_time_ms=ENTRY_MS,
+        initial_sl=49_000.0,
+        current_sl=49_000.0,
+        tp1_price=51_000.0,
+        tp2_price=52_000.0,
+        exit_config=ExitConfig(
+            tp1_close_pct=50.0,
+            max_hold_seconds=MAX_HOLD,
+            exit_on_context_invalidation=False,
+            trailing_enabled=False,
+        ),
+    )
+    # kernel-less stubs — default mode's full-close branch calls
+    # close_all_positions (no order_factory needed: the TP1 partial pending is
+    # set directly below, mirroring what _submit_native_exit's own close_pct<100
+    # branch would have produced, exactly as the bracket-mode sibling test does
+    # for the bracket_fill pending).
+    strategy.close_all_positions = lambda *a, **k: None  # type: ignore[assignment]
+
+    # 3. simulate the TP1 partial already having been submitted by
+    #    _submit_native_exit's default-mode close_pct<100 branch: pending has
+    #    close_pct 50, reason take_profit_1, and NO "source" key (unlike the
+    #    bracket-mode "bracket_fill" tag).
+    strategy._pending_native_exit_reason = "take_profit_1"
+    strategy._pending_native_exit = {
+        "reason": "take_profit_1",
+        "intended_price": 51_000.0,
+        "exit_price": 51_000.0,
+        "intended_time": 2_000_000,
+        "close_pct": 50.0,
+    }
+    assert "source" not in strategy._pending_native_exit
+
+    # TP1 order stays mid-fill (never is_closed) so partial-close keeps deferring.
+    fake_tp1_order = SimpleNamespace(is_closed=False)
+
+    def _fake_order(cid) -> SimpleNamespace:
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Argument 'client_order_id' has incorrect type "
+                f"(expected ClientOrderId, got {type(cid).__name__})"
+            )
+        return fake_tp1_order if cid.value == "CID-EXIT-TP1" else SimpleNamespace(is_closed=True)
+
+    with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as cache_prop:
+        cache_prop.return_value = SimpleNamespace(order=_fake_order)
+
+        # 4. TP1 partial fills across 2 slices; order never is_closed → deferred.
+        for cum in (3.0, 5.0):
+            strategy.on_order_filled(
+                _condition_fill_event(
+                    quantity=0.005,
+                    commission=0.001,
+                    ts_event=2_000_000,
+                    order_side="SELL",
+                    client_order_id="CID-EXIT-TP1",
+                    last_px=51_000.0,
+                )
+            )
+            strategy.on_position_changed(
+                SimpleNamespace(
+                    ts_event=2_000_000,
+                    position_id="POS-1",
+                    signed_qty=0.040,
+                    quantity=0.040,
+                    avg_px_close=51_000.0,
+                    realized_pnl=cum,
+                )
+            )
+
+        # Deferred: still ONE OPEN row; pending is a PARTIAL, no "source" tag
+        # (the default-mode signature — distinct from bracket_fill).
+        assert len(strategy.native_trade_history) == 1
+        assert strategy.native_trade_history[0]["status"] == "OPEN"
+        assert strategy._pending_native_exit is not None
+        assert strategy._pending_native_exit.get("close_pct") == 50.0
+        assert "source" not in strategy._pending_native_exit
+        assert strategy._native_last_realized_pnl == 5.0
+
+        # Sanity: this deferred (non-terminal) pending must NOT suppress the
+        # condition check either (already correct pre-fix — Fix D covered this).
+        assert strategy._pending_native_exit_blocks_conditions() is False
+
+        pos_ref = strategy._current_position
+
+        # 5. sim-time advances PAST max_hold. The DEFAULT on_bar branch calls
+        #    _check_exit_at_price with conditions_only=False (full check —
+        #    SL/TP/max_hold all decided here, since default mode has no native
+        #    bracket orders owning price levels).
+        now_ms = ENTRY_MS + (MAX_HOLD + 1) * 1000  # 1801s after entry
+        fired_full_close = strategy._check_exit_at_price(50_500.0, now_ms)
+
+    assert fired_full_close is True, (
+        "max_hold must fire in default mode while a deferred TP1 partial is "
+        "in-flight, exactly as it does in bracket mode"
+    )
+    assert strategy._current_position is None  # closed at the max_hold boundary
+    assert strategy._pending_native_exit_reason == "max_hold_time"
+    assert strategy._native_ledger_trade_pending_close is not None
+
+    # FAIL-BEFORE (gate gated on _native_bracket_exits, False here): the finalize
+    # call was SKIPPED, so _pending_native_exit was overwritten directly by the
+    # max_hold close — the deferred TP1 leg's identity (is_partial, take_profit_1,
+    # its own qty/PnL) is LOST; only ONE row exists here (the still-open trade,
+    # about to be clobbered wholesale by the max_hold close in on_position_closed).
+    # PASS-AFTER: the finalize runs unconditionally (self._sim is None check only)
+    # and splits the deferred TP1 leg BEFORE the max_hold close overwrites the
+    # pending, exactly mirroring the bracket-mode fix.
+    assert len(strategy.native_trade_history) == 2, (
+        f"expected 2 rows (TP1 leg + max_hold remainder), got "
+        f"{len(strategy.native_trade_history)}: {strategy.native_trade_history}"
+    )
+    tp1_leg = strategy.native_trade_history[0]
+    assert tp1_leg["status"] == "CLOSED"
+    assert tp1_leg["is_partial"] is True
+    assert tp1_leg["exit_reason"] == "take_profit_1"
+    assert tp1_leg["entry_quantity"] == 0.010  # two 0.005 slices accumulated
+    assert tp1_leg["realized_pnl"] == 5.0  # _native_last_realized_pnl - 0.0 baseline
+    assert pos_ref.tp1_hit is True
+
+    # 6. remainder market-close fill + PositionClosed (as the SimulatedExchange
+    #    would after close_all_positions) finalize the max_hold leg.
+    strategy.on_order_filled(
+        _condition_fill_event(
+            quantity=0.040,
+            commission=0.004,
+            ts_event=now_ms,
+            order_side="SELL",
+            client_order_id="CID-MH",
+            last_px=50_500.0,
+        )
+    )
+    true_final_cum_pnl = -12.0
+    strategy.on_position_closed(
+        SimpleNamespace(
+            ts_event=now_ms,
+            position_id="POS-1",
+            avg_px_close=50_500.0,
+            realized_pnl=true_final_cum_pnl,
+        )
+    )
+
+    rows = strategy.native_trade_history
+    assert len(rows) == 2, f"expected 2 rows (TP1 + max_hold remainder), got {rows}"
+    tp1_leg, mh_leg = rows[0], rows[1]
+    assert all(r["status"] == "CLOSED" for r in rows)
+    for r in rows:
+        assert YAMLSignalStrategy._native_direction_from_side(r["entry_side"]) == "LONG"
+
+    assert mh_leg["exit_reason"] == "max_hold_time"
+    assert mh_leg["is_partial"] is not True
+    assert mh_leg["entry_quantity"] == 0.040
+
+    # Quantities conserve: no BTC vanishes from the ledger.
+    assert tp1_leg["entry_quantity"] + mh_leg["entry_quantity"] == 0.050
+
+    # Each leg carries its OWN delta PnL; the remainder must NOT re-absorb the
+    # full cumulative; the sum equals the true Position PnL.
+    assert abs(mh_leg["realized_pnl"] - (true_final_cum_pnl - 5.0)) < 1e-9
+    total = sum(r["realized_pnl"] for r in rows)
+    assert abs(total - true_final_cum_pnl) < 1e-9

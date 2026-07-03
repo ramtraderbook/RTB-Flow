@@ -1310,12 +1310,14 @@ class YAMLSignalStrategy(Strategy):
             # self-guarded (no-op unless a genuine deferred partial with close_pct<100
             # and its own filled qty > 0 exists — a full-qty TP1 leg carries
             # close_pct 100 and is correctly booked as the single condition-close row
-            # via the Fix A stash path). Bracket-only; native mode implies _sim None.
-            if (
-                getattr(self, "_native_bracket_exits", False)
-                and self._sim is None
-                and self._pending_native_exit is not None
-            ):
+            # via the Fix A stash path). Covers BOTH native modes: bracket mode's TP1
+            # LIMIT protective order AND default mode's own close_pct<100 partial exit
+            # branch (below) can equally defer across slices (mem #2471's per-tick
+            # synthetic-quote sizing is agnostic to order type/bracket flag) — gating
+            # this on the bracket flag left default mode exposed to the identical
+            # attribution-corruption class. `self._sim is None` is what actually scopes
+            # this to native execution (vs the TradeSimulator compat lane).
+            if self._sim is None and self._pending_native_exit is not None:
                 self._finalize_deferred_partial_leg_before_full_close({})
             self._pending_native_exit_reason = exit_signal.reason
             self._pending_native_exit = {
