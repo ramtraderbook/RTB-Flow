@@ -47,6 +47,11 @@ _COVERAGE_WARNING: str = (
     "bucketed source -> None (raw L2 not recorded)"
 )
 
+_EMPTY_ASK_WARNING: str = (
+    "depth(backtest): dom_best_ask unavailable -> None (empty ask book in "
+    "snapshot, no fabricated bucket-floor value)"
+)
+
 
 def _bucket(price: float, group_size: int = GROUP_SIZE) -> float:
     return math.floor(price / group_size) * group_size
@@ -78,9 +83,15 @@ def _build_dom_aggregate(
 
     # dom_best_ask — bucket-granular (design D2 asymmetry note): el precio es
     # el piso del bucket ask más cercano al mid (NO un best-ask crudo), la qty
-    # es un agregado real de ese bucket.
-    dom_best_ask_price = min(asks.keys(), default=0.0)
-    dom_best_ask_qty = asks.get(dom_best_ask_price, 0.0)
+    # es un agregado real de ese bucket. Si el book de asks viene vacío (ej.
+    # snapshot degenerado de inicio de sesión), NO se fabrica un piso $0.0 —
+    # se publica `None` explícito (design D2 idiom extendido, finding B2).
+    if asks:
+        dom_best_ask_price = min(asks.keys())
+        dom_best_ask_qty = asks.get(dom_best_ask_price, 0.0)
+        dom_best_ask: dict[str, float] | None = {"price": dom_best_ask_price, "qty": dom_best_ask_qty}
+    else:
+        dom_best_ask = None
 
     grouped: dict[float, dict[str, float]] = {}
     for price, qty in bids.items():
@@ -126,7 +137,7 @@ def _build_dom_aggregate(
         # del piso de bucket colapsado que daría bid_price_0==ask_price_0 en
         # el bucket mid (design D2 "dom_mid_price from mark_price").
         "dom_mid_price": mark_price,
-        "dom_best_ask": {"price": dom_best_ask_price, "qty": dom_best_ask_qty},
+        "dom_best_ask": dom_best_ask,
     }
 
 
@@ -145,6 +156,7 @@ class DepthSnapshotActor(Actor):
         self._instrument_id = instrument_id
         self._last_publish_s: float = float("-inf")
         self._warned: bool = False
+        self._warned_empty_ask: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -191,3 +203,7 @@ class DepthSnapshotActor(Actor):
         if not self._warned:
             logger.warning(_COVERAGE_WARNING)
             self._warned = True
+
+        if aggregate["dom_best_ask"] is None and not self._warned_empty_ask:
+            logger.warning(_EMPTY_ASK_WARNING)
+            self._warned_empty_ask = True

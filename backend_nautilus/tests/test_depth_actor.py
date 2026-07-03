@@ -175,6 +175,59 @@ class TestThreeUnrecoverableKeysNone:
         assert len(warnings) == 1, f"Expected exactly one coverage warning, got {len(warnings)}"
 
 
+class TestEmptyAskBookDoesNotFabricateBestAsk:
+    """B2: an empty-asks snapshot must publish `dom_best_ask=None`, never a
+    phantom `{price: 0.0, qty: 0.0}` bucket-floor value (design D2's
+    None-key + one-time-warning idiom, extended to this degenerate case)."""
+
+    def test_empty_asks_publishes_dom_best_ask_as_none(self):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        snap = _snapshot(
+            1_768_000_000_000,
+            bid_prices=[70200.0, 70100.0],
+            bid_qtys=[1.0, 1.1],
+            ask_prices=[],
+            ask_qtys=[],
+            mark_price=70250.0,
+        )
+        actor.on_data(snap)
+
+        assert registry.get("dom_best_ask") is None
+
+    def test_empty_asks_coverage_warning_fires_exactly_once(self, caplog):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        with caplog.at_level(logging.WARNING, logger="backend_nautilus.indicators.depth.depth_actor"):
+            base_ts = 1_768_000_000_000
+            for i in range(5):
+                snap = _snapshot(
+                    base_ts + i * 1000,
+                    bid_prices=[70200.0, 70100.0],
+                    bid_qtys=[1.0, 1.1],
+                    ask_prices=[],
+                    ask_qtys=[],
+                    mark_price=70250.0,
+                )
+                actor.on_data(snap)
+
+        warnings = [r for r in caplog.records if "dom_best_ask" in r.message and "empty" in r.message]
+        assert len(warnings) == 1, f"Expected exactly one empty-ask coverage warning, got {len(warnings)}"
+
+    def test_non_empty_asks_behavior_unchanged(self):
+        """Real bucket value still published when asks are non-empty — no
+        regression on the recoverable-key path."""
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        actor.on_data(_realistic_snapshot(1_768_000_000_000))
+
+        best_ask = registry.get("dom_best_ask")
+        assert best_ask == {"price": 70300.0, "qty": pytest.approx(2.0)}
+
+
 class TestStrategyYamlStyleRegistryRead:
     def test_dom_imbalance_pct_and_pressure_resolve_without_quarantine(self):
         registry = RegistryAdapter()
