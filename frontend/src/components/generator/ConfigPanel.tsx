@@ -1,6 +1,9 @@
 import { useState, useEffect } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
+import { clampRangePair } from '../../utils/rangeHelpers'
+import { clampPositive } from '../../utils/numericGuards'
+import { yamlReplaceSection, parseOverridesFromYaml } from '../../utils/yamlOverridesParser'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 const S: Record<string, any> = {
@@ -303,65 +306,6 @@ exit_config:
 // Parseador mínimo: extrae valores de claves simples en cualquier nivel de indentación.
 // Solo resuelve los campos que usamos en los overrides.
 
-function yamlGetValue(content, key) {
-  // Busca "key: valor" — devuelve el valor como string o null
-  const re = new RegExp(`^\\s*${key}:\\s*(.+)$`, 'm')
-  const m = content.match(re)
-  if (!m) return null
-  const raw = m[1].trim().replace(/^['"]|['"]$/g, '')
-  return raw
-}
-
-function yamlGetBool(content, key, defaultVal = null) {
-  const v = yamlGetValue(content, key)
-  if (v === null) return defaultVal
-  if (v === 'true') return true
-  if (v === 'false') return false
-  return defaultVal
-}
-
-function yamlGetNumber(content, key, defaultVal = null) {
-  const v = yamlGetValue(content, key)
-  if (v === null) return defaultVal
-  const n = parseFloat(v)
-  return isNaN(n) ? defaultVal : n
-}
-
-function yamlGetString(content, key, defaultVal = null) {
-  const v = yamlGetValue(content, key)
-  return v ?? defaultVal
-}
-
-function yamlGetTopLevelSection(content, section) {
-  const re = new RegExp(`^${section}:[\\s\\S]*?(?=\\n\\w|$)`, 'm')
-  const m = content.match(re)
-  return m ? m[0] : ''
-}
-
-function yamlGetIndentedSection(content, section, indent = 2) {
-  const spaces = ' '.repeat(indent)
-  const re = new RegExp(`^${spaces}${section}:.*(?:\\n${spaces}  .*)*`, 'm')
-  const m = content.match(re)
-  return m ? m[0] : ''
-}
-
-// Reemplaza o agrega una sección completa al final del YAML
-// section: nombre de la sección (ej. "exit_config")
-// lines: string de las líneas de esa sección (con indentación correcta)
-function yamlReplaceSection(content, section, lines) {
-  // Intenta eliminar el bloque existente de esa sección
-  // Un bloque comienza en ^section: y termina cuando aparece otra clave de primer nivel o EOF
-  const blockRe = new RegExp(
-    `^${section}:[\\s\\S]*?(?=\\n[\\w#]|$)`,
-    'm'
-  )
-  if (blockRe.test(content)) {
-    return content.replace(blockRe, lines)
-  }
-  // Si no existe la sección, agregarla al final
-  return content.trimEnd() + '\n' + lines + '\n'
-}
-
 // Construye el bloque YAML de exit_config a partir de los overrides
 function buildExitConfigBlock(ov) {
   const lines = ['exit_config:']
@@ -402,29 +346,8 @@ function patchYamlWithOverrides(yamlContent, ov) {
   return patched
 }
 
-// Lee los campos de exit_config / position_size del YAML actual para pre-poblar los controles
-function parseOverridesFromYaml(yamlContent) {
-  if (!yamlContent.trim()) return null
-  const exitConfig = yamlGetTopLevelSection(yamlContent, 'exit_config') || yamlContent
-  const stopLoss = yamlGetIndentedSection(exitConfig, 'stop_loss', 2) || exitConfig
-  const trailing = yamlGetIndentedSection(exitConfig, 'trailing', 2)
-  const positionSize = yamlGetTopLevelSection(yamlContent, 'position_size') || yamlContent
-  return {
-    sl_pct: yamlGetNumber(stopLoss, 'value', 0.5),
-    tp1_rr: yamlGetNumber(exitConfig, 'tp1_rr', 2.0),
-    tp1_close_pct: yamlGetNumber(exitConfig, 'tp1_close_pct', 100),
-    trailing_enabled: yamlGetBool(trailing, 'enabled', yamlGetString(exitConfig, 'trailing') === 'null' ? false : false),
-    trailing_type: yamlGetString(trailing, 'type', 'breakeven'),
-    context_invalidation: yamlGetBool(exitConfig, 'context_invalidation', false),
-    exit_on_exhaustion: yamlGetBool(exitConfig, 'exit_on_exhaustion', false),
-    max_hold_seconds: yamlGetNumber(exitConfig, 'max_hold_seconds', 14400),
-    sizing_mode: yamlGetString(positionSize, 'sizing_mode', 'convergence'),
-    base_pct: yamlGetNumber(positionSize, 'base_pct', 1.0),
-    per_extra_optional: yamlGetNumber(positionSize, 'per_extra_optional', 0.25),
-    max_pct: yamlGetNumber(positionSize, 'max_pct', 2.5),
-    fixed_usd_amount: yamlGetNumber(positionSize, 'fixed_usd_amount', 100.0),
-  }
-}
+// parseOverridesFromYaml — imported from ../../utils/yamlOverridesParser
+// (extracted for unit testing; see JD Round 3 B-2 FIX 5).
 
 // Defaults de los overrides manuales
 const DEFAULT_MANUAL_OVERRIDES = {
@@ -514,25 +437,29 @@ function ManualOverridesSection({ overridesEnabled, setOverridesEnabled, overrid
             <div style={S.label}>SL %</div>
             <input type="number" step={0.1} min={0.1} style={S.input}
               value={overrides.sl_pct}
-              onChange={(e) => set({ sl_pct: +e.target.value })} />
+              onChange={(e) => set({ sl_pct: e.target.value === '' ? NaN : +e.target.value })}
+              onBlur={(e) => set({ sl_pct: clampPositive(+e.target.value, { min: 0.1 }) })} />
           </div>
           <div style={S.col}>
             <div style={S.label}>TP1 RR</div>
             <input type="number" step={0.1} min={0.5} style={S.input}
               value={overrides.tp1_rr}
-              onChange={(e) => set({ tp1_rr: +e.target.value })} />
+              onChange={(e) => set({ tp1_rr: e.target.value === '' ? NaN : +e.target.value })}
+              onBlur={(e) => set({ tp1_rr: clampPositive(+e.target.value, { min: 0.5 }) })} />
           </div>
           <div style={S.col}>
             <div style={S.label}>TP1 CLOSE %</div>
             <input type="number" step={5} min={1} max={100} style={S.input}
               value={overrides.tp1_close_pct}
-              onChange={(e) => set({ tp1_close_pct: +e.target.value })} />
+              onChange={(e) => set({ tp1_close_pct: e.target.value === '' ? NaN : +e.target.value })}
+              onBlur={(e) => set({ tp1_close_pct: clampPositive(+e.target.value, { min: 1, max: 100 }) })} />
           </div>
           <div style={S.col}>
             <div style={S.label}>MAX HOLD (s)</div>
             <input type="number" step={300} min={60} style={S.input}
               value={overrides.max_hold_seconds}
-              onChange={(e) => set({ max_hold_seconds: +e.target.value })} />
+              onChange={(e) => set({ max_hold_seconds: e.target.value === '' ? NaN : +e.target.value })}
+              onBlur={(e) => set({ max_hold_seconds: clampPositive(+e.target.value, { min: 60 }) })} />
           </div>
         </div>
 
@@ -606,7 +533,8 @@ function ManualOverridesSection({ overridesEnabled, setOverridesEnabled, overrid
               <div style={S.label}>BASE %</div>
               <input type="number" step={0.1} min={0.1} style={S.input}
                 value={overrides.base_pct}
-                onChange={(e) => set({ base_pct: +e.target.value })} />
+                onChange={(e) => set({ base_pct: e.target.value === '' ? NaN : +e.target.value })}
+                onBlur={(e) => set({ base_pct: clampPositive(+e.target.value, { min: 0.1 }) })} />
             </div>
             <div style={S.col}>
               <div style={S.label}>+% EXTRA OPC</div>
@@ -618,7 +546,8 @@ function ManualOverridesSection({ overridesEnabled, setOverridesEnabled, overrid
               <div style={S.label}>MAX %</div>
               <input type="number" step={0.5} min={0.1} style={S.input}
                 value={overrides.max_pct}
-                onChange={(e) => set({ max_pct: +e.target.value })} />
+                onChange={(e) => set({ max_pct: e.target.value === '' ? NaN : +e.target.value })}
+                onBlur={(e) => set({ max_pct: clampPositive(+e.target.value, { min: 0.1 }) })} />
             </div>
           </div>
         )}
@@ -629,7 +558,8 @@ function ManualOverridesSection({ overridesEnabled, setOverridesEnabled, overrid
               <div style={S.label}>MONTO FIJO (USDT)</div>
               <input type="number" step={10} min={1} style={S.input}
                 value={overrides.fixed_usd_amount}
-                onChange={(e) => set({ fixed_usd_amount: +e.target.value })} />
+                onChange={(e) => set({ fixed_usd_amount: e.target.value === '' ? NaN : +e.target.value })}
+                onBlur={(e) => set({ fixed_usd_amount: clampPositive(+e.target.value, { min: 1 }) })} />
             </div>
           </div>
         )}
@@ -771,8 +701,8 @@ function LLMConfigSection() {
     setLLMConfig({ exit_constraints: { ...exitConstraints, ...partial } })
   }
   const setExitRangeValue = (key: any, index: any, rawValue: any, fallback: any, legacyKey: any = null) => {
-    const next = [...exitRange(key, fallback, legacyKey)]
-    next[index] = Number(rawValue)
+    const current = exitRange(key, fallback, legacyKey)
+    const next = clampRangePair(current, index, Number(rawValue))
     setExitConstraints({ [key]: next })
   }
   const applyRecommendedLLMDefaults = () => {
@@ -1739,7 +1669,7 @@ export default function ConfigPanel() {
                 step={0.1}
                 style={S.input}
                 value={c.sl_range[0]}
-                onChange={(e) => setCombinator({ sl_range: [+e.target.value, c.sl_range[1]] })}
+                onChange={(e) => setCombinator({ sl_range: clampRangePair(c.sl_range, 0, +e.target.value) })}
               />
             </div>
             <div style={S.col}>
@@ -1749,7 +1679,7 @@ export default function ConfigPanel() {
                 step={0.1}
                 style={S.input}
                 value={c.sl_range[1]}
-                onChange={(e) => setCombinator({ sl_range: [c.sl_range[0], +e.target.value] })}
+                onChange={(e) => setCombinator({ sl_range: clampRangePair(c.sl_range, 1, +e.target.value) })}
               />
             </div>
             <div style={{ ...S.col, maxWidth: 70 }}>
@@ -1783,10 +1713,10 @@ export default function ConfigPanel() {
               <div style={{ display: 'flex', gap: 4 }}>
                 <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp1_range[0]}
-                  onChange={(e) => setCombinator({ tp1_range: [+e.target.value, c.tp1_range[1]] })} />
+                  onChange={(e) => setCombinator({ tp1_range: clampRangePair(c.tp1_range, 0, +e.target.value) })} />
                 <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp1_range[1]}
-                  onChange={(e) => setCombinator({ tp1_range: [c.tp1_range[0], +e.target.value] })} />
+                  onChange={(e) => setCombinator({ tp1_range: clampRangePair(c.tp1_range, 1, +e.target.value) })} />
               </div>
             </div>
             <div style={S.col}>
@@ -1794,10 +1724,10 @@ export default function ConfigPanel() {
               <div style={{ display: 'flex', gap: 4 }}>
                 <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp2_range[0]}
-                  onChange={(e) => setCombinator({ tp2_range: [+e.target.value, c.tp2_range[1]] })} />
+                  onChange={(e) => setCombinator({ tp2_range: clampRangePair(c.tp2_range, 0, +e.target.value) })} />
                 <input type="number" step={0.1} style={{ ...S.input, width: 60 }}
                   value={c.tp2_range[1]}
-                  onChange={(e) => setCombinator({ tp2_range: [c.tp2_range[0], +e.target.value] })} />
+                  onChange={(e) => setCombinator({ tp2_range: clampRangePair(c.tp2_range, 1, +e.target.value) })} />
               </div>
             </div>
           </div>
@@ -1810,10 +1740,10 @@ export default function ConfigPanel() {
               <div style={{ display: 'flex', gap: 4 }}>
                 <input type="number" step={60} style={{ ...S.input, width: 70 }}
                   value={c.max_hold_range[0]}
-                  onChange={(e) => setCombinator({ max_hold_range: [+e.target.value, c.max_hold_range[1]] })} />
+                  onChange={(e) => setCombinator({ max_hold_range: clampRangePair(c.max_hold_range, 0, +e.target.value) })} />
                 <input type="number" step={60} style={{ ...S.input, width: 70 }}
                   value={c.max_hold_range[1]}
-                  onChange={(e) => setCombinator({ max_hold_range: [c.max_hold_range[0], +e.target.value] })} />
+                  onChange={(e) => setCombinator({ max_hold_range: clampRangePair(c.max_hold_range, 1, +e.target.value) })} />
               </div>
             </div>
           </div>
