@@ -6,9 +6,19 @@ threshold model changed by design (adaptive z-score-MAD on the current
 snapshot's positive-delta population), so parity is against:
 
 1. Port-preservation: the 11 recoverable keys == a FRESH in-test
-   bucket-delta + z-MAD reference (design §4.1/§5, re-implemented
-   INDEPENDENTLY here, never imported from `stacking_actor.py`). Producer
-   check — asserts the actor WRITES the registry keys via `on_data()`
+   bucket-delta + z-MAD reference (design §4.1/§5). The reference's
+   SIGNIFICANCE/WINDOW/AGGREGATION LOGIC (`_RefStackingState`) is
+   reimplemented INDEPENDENTLY of `stacking_actor.py`'s `_significance()`
+   and `StackingActor._publish()` — that is what this test can actually
+   catch a bug in. HONESTY NOTE (was overstated before PR5/E1): the
+   bucketing/population/delta PRIMITIVES (`_bucket`, `_build_population`,
+   `BucketDeltaTracker`) ARE imported straight from `stacking_actor.py` and
+   `bucket_delta_tracker.py` and shared with production — a bug in those
+   shared primitives would be invisible to THIS comparison alone.
+   `test_bucket_and_build_population_primitives_are_independently_correct`
+   below closes that gap with hardcoded-expected-value unit checks that do
+   NOT depend on the actor's own output. Producer check — asserts the actor
+   WRITES the registry keys via `on_data()`
    (feedback_verify_producer_not_just_consumer).
 2. None-degradation: the 3 `refreshing_*` keys are `None` at every
    timestamp, and the coverage warning fires at least once (mirrors DOM's
@@ -21,6 +31,11 @@ snapshot's positive-delta population), so parity is against:
 4. `BucketDeltaTracker` integration check: the actor's per-snapshot delta
    stream matches calling `BucketDeltaTracker.update()` directly on the same
    two consecutive snapshots.
+5. Mutation test (`test_mutation_z_sig_threshold_change_fails_the_gate`):
+   monkeypatches the actor-side `Z_SIG` threshold so significance
+   classification diverges from the reference's own (unaffected) imported
+   snapshot — proves the port-preservation comparison has teeth, mirroring
+   the walls/exhaustion mutation-test idiom.
 """
 from __future__ import annotations
 
@@ -32,6 +47,7 @@ import pandas as pd
 import pytest
 
 from backend_nautilus.data.catalog_helpers import bucketed_depth_from_df, make_instrument
+from backend_nautilus.indicators.depth import stacking_actor as stacking_actor_mod
 from backend_nautilus.indicators.depth.bucket_delta_tracker import BucketDeltaTracker
 from backend_nautilus.indicators.depth.stacking_actor import (
     DEPTH_INDICATOR_THROTTLE_S,
@@ -347,8 +363,22 @@ class TestStructuralStackingParityRealData:
         l_bid_volume = legacy_indicators["stacking_bid_volume_5m"]
 
         assert n_bid_volume is not None
-        # Loose order-of-magnitude tolerance — different significance model by design.
-        assert abs(n_bid_volume - l_bid_volume) <= max(n_bid_volume, l_bid_volume, 5.0) * 2, (
+        # Tightened tolerance (PR5/E2 — was `* 2`, i.e. a 200% relative slack
+        # that would pass even a 3x volume error and mask a real regression).
+        # `stacking_bid_volume_5m` is a straight sum of BucketDeltaTracker
+        # deltas inside the time window — both nautilus and legacy consume
+        # the SAME delta stream here, so on THIS fixture (100 rows, well
+        # under legacy's `_events` `deque(maxlen=2000)` count-cap) the two
+        # sums are empirically EXACT (verified: ratio == 1.0). The only
+        # documented divergence source is legacy's count-capped `_events`
+        # deque (backend/indicators/depth/stacking.py:33) vs the actor's
+        # unbounded time-evicted window (T2.2/E4) — that only bites once the
+        # window holds >2000 deltas, which this 100-row fixture never
+        # reaches. A 5% relative slack (not exact `math.isclose`) keeps
+        # headroom for that theoretical count-cap divergence without masking
+        # a real threshold-model bug (which would show up as a large
+        # multiple, not a few percent).
+        assert abs(n_bid_volume - l_bid_volume) <= max(n_bid_volume, l_bid_volume, 5.0) * 0.05, (
             f"wildly divergent stacking bid volume: nautilus={n_bid_volume} legacy={l_bid_volume}"
         )
         # refreshing_* divergence is by-design (no EXECUTION correlation synthesized) — not compared.
@@ -398,16 +428,46 @@ class TestStructuralStackingParityRealData:
         registry = RegistryAdapter()
         actor = StackingActor(registry=registry)
 
+        # Density precondition tracker (PR5/E4) — deliberately INDEPENDENT of
+        # `actor._events`. Measuring density off `actor._events` itself is
+        # circular: that is exactly the state a count-cap bug truncates, so
+        # gating on `len(actor._events) > OLD_COUNT_CAP` would SKIP (not
+        # fail) the moment the bug is reintroduced — the truncated deque
+        # never exceeds its own cap. A FRESH `BucketDeltaTracker`, fed the
+        # same population stream, counts total deltas produced regardless of
+        # what the actor's window does with them afterwards.
+        density_tracker = BucketDeltaTracker()
+        total_deltas_produced = 0
+
         last_ts_event_ns = None
         for row in df.itertuples(index=False):
             snapshot = bucketed_depth_from_df(row, instrument)
             actor.on_data(snapshot)
             last_ts_event_ns = snapshot.ts_event
 
+            bid_pop, ask_pop = _row_to_bids_asks(row)
+            total_deltas_produced += len(density_tracker.update(bid_pop, ask_pop))
+
+        # Precondition guard: this regression can only exercise the count-cap
+        # bug if the fixture is dense enough to produce MORE deltas than the
+        # old `deque(maxlen=2000)` cap within the 300s window. Without this
+        # guard, a future fixture swap that thins the data out would make the
+        # assertion below fail (or vacuously pass) for the WRONG reason —
+        # fixture density, not an actual regression in the actor's
+        # window-eviction logic. SKIP with an explicit reason instead, so a
+        # red run always means "the actor regressed", not "the fixture
+        # changed".
+        OLD_COUNT_CAP = 2000
+        if total_deltas_produced <= OLD_COUNT_CAP:
+            pytest.skip(
+                f"fixture not dense enough to exercise the count-cap regression: "
+                f"{total_deltas_produced} deltas produced <= old cap ({OLD_COUNT_CAP}) — "
+                "this run cannot distinguish time-eviction from count-capping"
+            )
+
         events = actor._events
         assert len(events) > 0, "no events accumulated from the real fixture window"
 
-        total_events = len(events)
         oldest_ts_ns = events[0].ts_event_ns
         span_s = (last_ts_event_ns - oldest_ts_ns) / 1e9
 
@@ -416,11 +476,83 @@ class TestStructuralStackingParityRealData:
         # 2000 and the retained span would collapse to well under ~150s. A
         # genuine time-evicted window must be allowed to hold MORE than 2000
         # events and span close to the full WINDOW_SECONDS (300s).
-        assert total_events > 2000, (
-            f"event count {total_events} did not exceed the old count-cap (2000) — "
-            "fixture may no longer be dense enough to exercise the regression"
-        )
         assert span_s > 150.0, (
             f"retained window span {span_s:.1f}s is truncated well below the "
             f"{WINDOW_SECONDS:.0f}s sim-time window — looks count-capped, not time-evicted"
+        )
+
+    def test_mutation_z_sig_threshold_change_fails_the_gate(self):
+        """Mutation check: prove the significance gate has teeth (PR5/E1,
+        walls/exhaustion idiom).
+
+        Monkeypatches the actor-side `Z_SIG` threshold to a wildly different
+        value, so its significance classification diverges from the
+        reference's own `Z_SIG` (imported once at module load, unaffected by
+        mutating `stacking_actor_mod.Z_SIG` — `_RefStackingState._significance`
+        closes over the test module's global namespace, not
+        `stacking_actor`'s), then confirms the same `stacking_significant_last`
+        comparison used in the port-preservation test WOULD hard-fail before
+        reverting the mutation.
+        """
+        df = _load_real_window(n_rows=50)
+        instrument = make_instrument()
+        registry = RegistryAdapter()
+        actor = StackingActor(registry=registry)
+        ref = _RefStackingState()
+
+        original_z_sig = stacking_actor_mod.Z_SIG
+        stacking_actor_mod.Z_SIG = 999.0  # actor now virtually never flags significance
+        try:
+            first_mismatch: str | None = None
+            last_publish_s = float("-inf")
+            for row in df.itertuples(index=False):
+                snapshot = bucketed_depth_from_df(row, instrument)
+                actor.on_data(snapshot)
+
+                now_s = snapshot.ts_event / 1e9
+                if now_s - last_publish_s < DEPTH_INDICATOR_THROTTLE_S:
+                    continue
+                last_publish_s = now_s
+
+                bid_pop, ask_pop = _row_to_bids_asks(row)
+                expected = ref.update(bid_pop, ask_pop, snapshot.ts_event, float(snapshot.mark_price))
+
+                mismatch = _dict_match(
+                    registry.get("stacking_significant_last"), expected["stacking_significant_last"]
+                )
+                if mismatch:
+                    first_mismatch = f"ts={row.timestamp} stacking_significant_last: {mismatch}"
+                    break
+        finally:
+            stacking_actor_mod.Z_SIG = original_z_sig
+
+        assert first_mismatch is not None, (
+            "Mutation (Z_SIG 2.0->999.0) should have produced a structural "
+            "mismatch — if it didn't, the parity gate has no teeth."
+        )
+
+    def test_bucket_and_build_population_primitives_are_independently_correct(self):
+        """Dedicated primitive-level check (PR5/E1 continued).
+
+        `_bucket`/`_build_population` are imported straight from
+        `stacking_actor.py` by BOTH the actor and this file's reference
+        helpers — a bug in these shared primitives is invisible to the
+        port-preservation comparison above (it would shift actor AND
+        reference identically). This test asserts their behavior against
+        HARDCODED expected values, independent of any actor/reference
+        comparison, so a primitive-level regression fails here even when the
+        parity comparison would stay silent.
+        """
+        assert _bucket(50123.7) == 50100.0
+        assert _bucket(50100.0) == 50100.0
+        assert _bucket(50199.99) == 50100.0
+        assert _bucket(50200.0) == 50200.0
+        assert _bucket(0.0) == 0.0
+
+        population = _build_population(
+            prices=[50123.7, 50150.2, 50199.9, 50201.0],
+            qtys=[1.0, 2.0, 3.0, 4.0],
+        )
+        assert population == {50100.0: 6.0, 50200.0: 4.0}, (
+            f"unexpected population bucketing/aggregation: {population}"
         )
