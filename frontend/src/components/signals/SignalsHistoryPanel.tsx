@@ -83,7 +83,7 @@ export default function SignalsHistoryPanel() {
       signals
         .filter((s) => filters[s.level])
         .slice()
-        .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)),
+        .sort((a: any, b: any) => (b.ts ?? 0) - (a.ts ?? 0)),
     [signals, filters]
   )
 
@@ -195,7 +195,7 @@ export default function SignalsHistoryPanel() {
           <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
             {rowVirtualizer.getVirtualItems().map((vi) => {
               const i = vi.index
-              const sig = visible[i]
+              const sig = visible[i] as any
               const ls = LEVEL_STYLES[sig.level] ?? LEVEL_STYLES.INFO
               // Combinar label + detail si existe
               const señal = sig.detail

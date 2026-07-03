@@ -1,7 +1,7 @@
 import { Component } from 'react'
 import NautilusPanel from '../components/nautilus/NautilusPanel'
 
-class NautilusErrorBoundary extends Component {
+class NautilusErrorBoundary extends Component<any, any> {
   constructor(props) {
     super(props)
     this.state = { error: null, errorInfo: null }

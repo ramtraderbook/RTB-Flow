@@ -47,7 +47,7 @@ function fmtDuration(s) {
   return `${sec}s`
 }
 
-function MetricCard({ label, value, color = '#e2e8f0', sub }) {
+function MetricCard({ label, value, color = '#e2e8f0', sub }: { label: any; value: any; color?: string; sub?: any }) {
   return (
     <div className="border border-border" style={CARD}>
       <div style={LABEL}>{label}</div>

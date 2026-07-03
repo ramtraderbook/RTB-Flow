@@ -9,6 +9,7 @@
  * per-field divergence highlighting. Unmatched trades render in a visually
  * distinct section as explicit fidelity red-flag rows (spec REQ-005).
  */
+import type { CSSProperties } from 'react'
 import { formatNumber } from '../../../utils/format'
 import { formatTimestamp, formatDuration, formatPnl, formatPct } from '../../../utils/formatNumber'
 
@@ -190,7 +191,7 @@ function UnmatchedList({ trades, accent }) {
   )
 }
 
-const S = {
+const S: Record<string, CSSProperties> = {
   outer: { fontFamily: 'monospace', fontSize: 11, display: 'flex', flexDirection: 'column', gap: 16 },
   empty: { padding: '32px 0', textAlign: 'center', color: '#4b5563', fontFamily: 'monospace', fontSize: 12 },
   section: { display: 'flex', flexDirection: 'column', gap: 6 },

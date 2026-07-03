@@ -17,7 +17,7 @@ import { formatNumber, formatPnl, formatPct } from '../../utils/formatNumber'
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 
-const S = {
+const S: Record<string, any> = {
   wrap: {
     border: '1px solid #1f2937',
     borderRadius: 8,
@@ -42,7 +42,7 @@ const S = {
     marginBottom: 10,
     borderBottom: '1px solid #1f2937',
   },
-  tab: (active) => ({
+  tab: (active: boolean) => ({
     padding: '5px 12px',
     fontSize: 11,
     fontFamily: 'monospace',
@@ -92,7 +92,7 @@ const S = {
     boxSizing: 'border-box',
   },
   // YAML textarea
-  yamlTextarea: (disabled) => ({
+  yamlTextarea: (disabled: boolean) => ({
     background: '#0a0f1a',
     border: '1px solid #374151',
     borderRadius: 4,
@@ -115,7 +115,7 @@ const S = {
     marginBottom: 6,
     flexWrap: 'wrap',
   },
-  btnSmall: (color) => ({
+  btnSmall: (color?: string) => ({
     padding: '3px 10px',
     borderRadius: 4,
     border: `1px solid ${color || '#374151'}`,
@@ -127,7 +127,7 @@ const S = {
     letterSpacing: '0.05em',
   }),
   // Validation result badge
-  validBadge: (valid) => ({
+  validBadge: (valid: boolean) => ({
     display: 'inline-block',
     padding: '2px 8px',
     borderRadius: 4,
@@ -149,7 +149,7 @@ const S = {
     maxHeight: 100,
     overflowY: 'auto',
   },
-  banner: (kind) => {
+  banner: (kind: string) => {
     const colors = {
       danger: { bg: '#450a0a', border: '#7f1d1d', color: '#fca5a5' },
       warn: { bg: '#422006', border: '#92400e', color: '#fbbf24' },
@@ -168,7 +168,7 @@ const S = {
       whiteSpace: 'pre-wrap',
     }
   },
-  tag: (kind) => {
+  tag: (kind: string) => {
     const colors = {
       ok: { bg: '#052e16', border: '#14532d', color: '#4ade80' },
       warn: { bg: '#422006', border: '#92400e', color: '#fbbf24' },
@@ -190,7 +190,7 @@ const S = {
   },
   row: { display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap' },
   col: { flex: 1, minWidth: 80 },
-  btnRun: (disabled) => ({
+  btnRun: (disabled: boolean) => ({
     width: '100%',
     padding: '8px 0',
     borderRadius: 4,
@@ -217,7 +217,7 @@ const S = {
     letterSpacing: '0.06em',
     marginTop: 6,
   },
-  statusBadge: (status) => {
+  statusBadge: (status: string) => {
     const colors = {
       idle:      { bg: '#1f2937', color: '#6b7280', border: '#374151' },
       queued:    { bg: '#1e3a5f', color: '#93c5fd', border: '#1d4ed8' },
@@ -247,7 +247,7 @@ const S = {
     marginTop: 4,
     position: 'relative',
   }),
-  progressFill: (pct) => ({
+  progressFill: (pct: number) => ({
     height: '100%',
     width: `${pct}%`,
     background: pct < 100 ? '#4c1d95' : '#14532d',
@@ -278,7 +278,7 @@ const S = {
     flexDirection: 'column',
   },
   metricLabel: { color: '#6b7280', fontSize: 10 },
-  metricValue: (positive) => ({
+  metricValue: (positive: boolean | null) => ({
     color: positive === null ? '#e5e7eb' : positive ? '#4ade80' : '#f87171',
     fontWeight: 'bold',
     fontSize: 12,
@@ -292,7 +292,7 @@ const S = {
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
-function MetricItem({ label, value, signed = false, decimals = 2, suffix = '' }) {
+function MetricItem({ label, value, signed = false, decimals = 2, suffix = '' }: { label: string; value: any; signed?: boolean; decimals?: number; suffix?: string }) {
   const numVal = typeof value === 'number' ? value : parseFloat(value)
   const isPositive = signed ? (numVal > 0 ? true : numVal < 0 ? false : null) : null
   let display = '—'
@@ -308,7 +308,7 @@ function MetricItem({ label, value, signed = false, decimals = 2, suffix = '' })
   )
 }
 
-function EquityCurveChart({ equity }) {
+function EquityCurveChart({ equity }: { equity: any[] }) {
   if (!equity || equity.length < 2) return null
 
   const values = equity.map((e) => (typeof e === 'number' ? e : e?.equity ?? e))
@@ -354,12 +354,12 @@ export default function NautilusPanel() {
   const [activeTab, setActiveTab] = useState('saved') // 'saved' | 'yaml'
 
   // ── Saved-strategy form state ──────────────────────────────────────────────
-  const [strategies, setStrategies] = useState([])
+  const [strategies, setStrategies] = useState<string[]>([])
   const [strategy, setStrategy] = useState('')
 
   // ── YAML-direct form state ─────────────────────────────────────────────────
   const [yamlContent, setYamlContent] = useState('')
-  const [validationResult, setValidationResult] = useState(null) // {valid, errors, warnings, strategy_name}
+  const [validationResult, setValidationResult] = useState<any>(null) // {valid, errors, warnings, strategy_name}
   const [validating, setValidating] = useState(false)
 
   // ── Shared date/params ─────────────────────────────────────────────────────
@@ -377,14 +377,14 @@ export default function NautilusPanel() {
   const [cacheDir, setCacheDir] = useState(DEFAULT_NAUTILUS_CACHE_DIR)
 
   // ── Run state ──────────────────────────────────────────────────────────────
-  const [runId, setRunId] = useState(null)
-  const [runStatus, setRunStatus] = useState(null)
-  const [result, setResult] = useState(null)
-  const [error, setError] = useState(null)
+  const [runId, setRunId] = useState<string | null>(null)
+  const [runStatus, setRunStatus] = useState<any>(null)
+  const [result, setResult] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
   const [launching, setLaunching] = useState(false)
 
-  const pollTimer = useRef(null)
-  const logBoxRef = useRef(null)
+  const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const logBoxRef = useRef<HTMLDivElement | null>(null)
 
   // Load strategies on mount
   useEffect(() => {
@@ -1116,7 +1116,7 @@ export default function NautilusPanel() {
                       </tr>
                     </thead>
                     <tbody>
-                      {Object.entries(m.by_exit_reason).map(([reason, row]) => {
+                      {(Object.entries(m.by_exit_reason) as [string, any][]).map(([reason, row]) => {
                         const pnlColor = row.total_pnl > 0 ? '#22c55e' : row.total_pnl < 0 ? '#ef4444' : '#f59e0b'
                         const avgColor = row.avg_pnl > 0 ? '#22c55e' : row.avg_pnl < 0 ? '#ef4444' : '#f59e0b'
                         return (
@@ -1141,7 +1141,7 @@ export default function NautilusPanel() {
                     BY MARKET MODE
                   </summary>
                   {(() => {
-                    const entries = Object.entries(m.by_market_mode)
+                    const entries = Object.entries(m.by_market_mode) as [string, any][]
                     const hasAvgPnl = entries.some(([, row]) => row.avg_pnl !== undefined)
                     return (
                       <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>

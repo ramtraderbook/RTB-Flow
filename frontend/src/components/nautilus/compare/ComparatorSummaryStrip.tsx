@@ -4,7 +4,7 @@
  * All-trades metrics (pnl_net total, win rate, trade count) are computed from
  * the FULL trade set of each side, not just matched pairs (spec REQ-003).
  */
-import { useMemo } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 import { formatNumber } from '../../../utils/format'
 import { formatPnl } from '../../../utils/formatNumber'
 
@@ -63,7 +63,7 @@ function SideCard({ title, stats, accent }) {
   )
 }
 
-function Stat({ label, value, color }) {
+function Stat({ label, value, color }: { label: any; value: any; color?: any }) {
   return (
     <div style={S.stat}>
       <span style={S.statLabel}>{label}</span>
@@ -72,7 +72,7 @@ function Stat({ label, value, color }) {
   )
 }
 
-function MatchStat({ label, value, color }) {
+function MatchStat({ label, value, color }: { label: any; value: any; color?: any }) {
   return (
     <div style={S.matchStat}>
       <span style={{ ...S.matchValue, color }}>{value}</span>
@@ -81,7 +81,7 @@ function MatchStat({ label, value, color }) {
   )
 }
 
-const S = {
+const S: Record<string, CSSProperties> = {
   strip: {
     display: 'flex',
     gap: 12,
