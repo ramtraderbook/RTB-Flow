@@ -323,6 +323,28 @@ def plan_for_strategies(
         # too; otherwise the plan would report dom_* as supported while never
         # building the actor that publishes those keys (same append the
         # non-COMPAT path does below).
+        #
+        # UNREACHABLE FOR ACTOR CONSTRUCTION on the real script path (dead
+        # code for depth strategies, confirmed during PR-B/G4c apply): the
+        # ONLY caller that runs a depth-referencing strategy through this
+        # COMPAT branch is `scripts/run_backtest_nautilus.py`, whose
+        # `dependency_plan_active = planner_mode != PlannerMode.COMPAT and
+        # plan.validation_status == "VALIDATED"` is FORCED False for ANY
+        # `planner_mode=COMPAT` run — which makes it pass `actor_plan=None`
+        # (not this `compat_actors`-bearing `ActorPlan`) to
+        # `engine_runner.build_raw_actors_and_strategy()`. That function only
+        # appends DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor
+        # when `actor_plan is not None`, so a `None` actor_plan silently
+        # falls back to the canonical 25-actor plan WITHOUT depth actors —
+        # and `_abort_if_compat_drops_depth()` (B4) then hard-aborts the run
+        # before it can produce a misleading depth-less result. This
+        # `compat_actors` list (this whole `PlannerMode.COMPAT` branch, not
+        # just the depth append) is therefore only consulted for
+        # informational output (`plan.actors` printed via `show_progress`)
+        # and the parity/planner unit tests below — never for real actor
+        # construction. Kept as-is (not removed) because those tests assert
+        # this exact informational content; do not read `plan.actors` here
+        # as "what COMPAT mode will actually build".
         compat_actors = list(FULL_ACTOR_ORDER)
         if any("DepthSnapshotActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("DepthSnapshotActor")
