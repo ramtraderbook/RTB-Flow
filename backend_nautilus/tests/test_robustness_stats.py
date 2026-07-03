@@ -265,3 +265,56 @@ class TestDSR:
         sig = inspect.signature(run_dsr)
         param = sig.parameters["n_trials"]
         assert param.default is inspect.Parameter.empty
+
+
+# ── A5 — whatif ───────────────────────────────────────────────────────────────
+
+
+class TestWhatIf:
+    def test_ex_top3_winners_strictly_lower_than_baseline(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        assert sum(1 for t in trades if t.pnl_net > 0) >= 3
+        block = run_whatif(trades)
+        assert block.ex_top3_winners_pnl < block.baseline_pnl_net
+
+    def test_deterministic_repeated_calls(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        block1 = run_whatif(trades)
+        block2 = run_whatif(trades)
+        assert _asdict_json(block1) == _asdict_json(block2)
+
+    def test_high_fee_pnl_not_greater_than_baseline(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        block = run_whatif(trades)
+        assert block.high_fee_pnl <= block.baseline_pnl_net
+
+    def test_baseline_equals_sum_of_pnl_net(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(15)
+        block = run_whatif(trades)
+        assert block.baseline_pnl_net == pytest.approx(sum(t.pnl_net for t in trades))
+
+    def test_no_rng_parameter(self):
+        """whatif.run_whatif must take no RNG — fully deterministic arithmetic."""
+        import inspect
+
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        sig = inspect.signature(run_whatif)
+        assert "rng" not in sig.parameters
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(20)
+        block = run_whatif(trades)
+        for value in dataclasses.asdict(block).values():
+            if isinstance(value, float):
+                assert type(value) is float
