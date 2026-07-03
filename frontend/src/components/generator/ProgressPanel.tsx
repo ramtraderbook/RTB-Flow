@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import useStore from '../../hooks/useStore'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound } from '../../utils/generatorSound'
 
@@ -785,12 +784,10 @@ function ErrorBox({ msg }) {
 export default function ProgressPanel() {
   const { status, progress, runId, runType } = useGeneratorStore()
   const notificationSoundEnabled = useGeneratorStore((s) => s.config.notification_sound_enabled)
-  const wsProgress = useStore((s) => s.generatorProgress)
-  const { syncProgress } = useGeneratorStore()
-
-  useEffect(() => {
-    if (wsProgress && wsProgress.run_id) syncProgress(wsProgress)
-  }, [wsProgress])
+  // NOTA (FIX 4 / R4 #6): el bridge store.generatorProgress -> syncProgress
+  // vive ahora en useGeneratorProgressSync, montado siempre en App.tsx, para
+  // que el progreso avance aunque este panel no esté montado (navegación
+  // fuera de /generator durante un run). No duplicar el bridge acá.
 
   // ── Cronómetro client-side ────────────────────────────────────────────────
   // Calculamos elapsed contra un ancla absoluta (Date.now() - startedAtMs) en

@@ -176,6 +176,16 @@ export default function BacktestPanel() {
 
   const setField = (k, v) => setForm((f) => ({ ...f, [k]: v }))
 
+  // NaN guard: los inputs numéricos (parseFloat/parseInt) dan NaN con el campo
+  // vacío o un valor no numérico. No bloqueamos el tipeo (se sigue mostrando el
+  // valor tal cual llega), pero el submit se deshabilita mientras algún
+  // numérico requerido sea inválido — ver runBacktest/numericFieldsValid.
+  const numericFieldsValid =
+    !isNaN(form.initial_capital) &&
+    !isNaN(form.leverage) &&
+    !isNaN(form.slippage_pct) &&
+    (form.sizing_mode !== 'fixed_usd' || !isNaN(form.fixed_usd_amount))
+
   const loadHfStatus = async () => {
     try {
       const res = await fetch(`${API}/recorder/depth-hf/status`)
@@ -231,6 +241,8 @@ export default function BacktestPanel() {
   }
 
   const runBacktest = async () => {
+    // Guard: nunca enviar NaN al backend (campo numérico vacío/inválido).
+    if (!numericFieldsValid) return
     // Limpiar resultado anterior y usar el store para el tracking
     setResult(null)
     await startBacktest(form)
@@ -405,7 +417,12 @@ export default function BacktestPanel() {
           </div>
 
           <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-            <button style={S.btn('#1d4ed8', isRunning)} onClick={runBacktest} disabled={isRunning}>
+            <button
+              style={S.btn('#1d4ed8', isRunning || !numericFieldsValid)}
+              onClick={runBacktest}
+              disabled={isRunning || !numericFieldsValid}
+              title={!numericFieldsValid ? 'Completá Capital, Leverage y Slippage con valores numéricos válidos' : undefined}
+            >
               {isRunning ? '⏳ Ejecutando...' : '▶ Iniciar Backtest'}
             </button>
             {isRunning && (

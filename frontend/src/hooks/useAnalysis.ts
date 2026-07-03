@@ -62,7 +62,9 @@ export default function useAnalysis(): UseAnalysisReturn {
   const [selectedTemperature, setSelectedTemperature] = useState<number | null>(null)
   const [modelsError, setModelsError] = useState<string | null>(null)
 
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollingActiveRef = useRef(false)
+  const pollInFlightRef = useRef(false)
 
   // ── Fetch helpers ────────────────────────────────────────────────────────
 
@@ -139,23 +141,40 @@ export default function useAnalysis(): UseAnalysisReturn {
 
   // ── Polling ──────────────────────────────────────────────────────────────
 
+  // Polling no reentrante: setTimeout recursivo + guard in-flight, en vez de
+  // setInterval con callback async. Si el backend tarda más que el intervalo
+  // (5s), setInterval encolaría requests concurrentes; acá el próximo tick
+  // solo se agenda cuando el anterior terminó, y pollingActiveRef corta el
+  // loop en cualquier punto (incluso a mitad de un fetch en vuelo).
   const stopPolling = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
+    pollingActiveRef.current = false
+    if (pollTimeoutRef.current) {
+      clearTimeout(pollTimeoutRef.current)
+      pollTimeoutRef.current = null
     }
   }, [])
 
   const startPolling = useCallback(() => {
-    if (pollRef.current) return  // ya está corriendo
-    pollRef.current = setInterval(async () => {
+    if (pollingActiveRef.current) return  // ya está corriendo
+    pollingActiveRef.current = true
+
+    const tick = async () => {
+      if (!pollingActiveRef.current) return
+      if (pollInFlightRef.current) {
+        // Nunca debería pasar (recursión espera al fetch anterior), pero es
+        // un guard defensivo contra reentrancia.
+        pollTimeoutRef.current = setTimeout(tick, 5000)
+        return
+      }
+      pollInFlightRef.current = true
       try {
         const res = await fetch(`${API_BASE}/api/analysis/status`)
+        if (!pollingActiveRef.current) return
         if (!res.ok) return
         const data = await res.json()
+        if (!pollingActiveRef.current) return
         if (!data.in_progress) {
-          if (pollRef.current) clearInterval(pollRef.current)
-          pollRef.current = null
+          pollingActiveRef.current = false
           setIsLoading(false)
           setError(null)
           // Cargar el análisis recién terminado y refrescar historial
@@ -171,11 +190,19 @@ export default function useAnalysis(): UseAnalysisReturn {
             .then((r2) => r2.ok ? r2.json() : null)
             .then((d2) => { if (d2) setHistory(d2) })
             .catch(() => {})
+          return
         }
       } catch {
         // silencioso — el backend puede tardar
+      } finally {
+        pollInFlightRef.current = false
       }
-    }, 5000)
+      if (pollingActiveRef.current) {
+        pollTimeoutRef.current = setTimeout(tick, 5000)
+      }
+    }
+
+    tick()
   }, [])
 
   // ── Al montar: cargar datos + sincronizar estado con backend ────────────
