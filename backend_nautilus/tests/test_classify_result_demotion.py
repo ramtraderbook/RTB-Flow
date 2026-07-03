@@ -181,3 +181,76 @@ def test_demotion_both_days_missing_and_max_ticks():
         max_ticks=1000,
     )
     assert result == RESULT_EXPERIMENTAL, f"Expected EXPERIMENTAL, got {result!r}"
+
+
+# ── is_promotable demotion (PR2/B1: promotion honesty) ────────────────────────
+
+def test_demotion_is_promotable_false_native_validated_becomes_experimental():
+    """Native replay with is_promotable=False (SCREENING-tier depth actor in
+    plan) must NOT be VALIDATED, even with a passing gate and no other
+    demotion triggers — coverage-VALIDATED is not fidelity-promotable."""
+    from scripts.run_backtest_nautilus import RESULT_EXPERIMENTAL
+
+    result = _classify(
+        execution_mode="nautilus_trade_fill",
+        used_cache=False,
+        gate_status=_PASSED_GATE,
+        days_missing=[],
+        max_ticks=0,
+        is_promotable=False,
+    )
+    assert result == RESULT_EXPERIMENTAL, (
+        f"is_promotable=False must demote native result to EXPERIMENTAL, got {result!r}. "
+        "PR2/B1: a coverage-VALIDATED SCREENING-tier-only plan (depth actors) "
+        "must never be reported as promotable VALIDATED."
+    )
+
+
+def test_no_demotion_when_is_promotable_true():
+    """is_promotable=True (no SCREENING-tier actors) must NOT trigger demotion."""
+    from scripts.run_backtest_nautilus import RESULT_VALIDATED
+
+    result = _classify(
+        execution_mode="nautilus_trade_fill",
+        used_cache=False,
+        gate_status=_PASSED_GATE,
+        days_missing=[],
+        max_ticks=0,
+        is_promotable=True,
+    )
+    assert result == RESULT_VALIDATED, (
+        f"is_promotable=True must not demote — got {result!r}"
+    )
+
+
+def test_no_demotion_when_is_promotable_none():
+    """is_promotable=None (backward compat / not threaded) must NOT demote."""
+    from scripts.run_backtest_nautilus import RESULT_VALIDATED
+
+    result = _classify(
+        execution_mode="nautilus_trade_fill",
+        used_cache=False,
+        gate_status=_PASSED_GATE,
+        days_missing=[],
+        max_ticks=0,
+        is_promotable=None,
+    )
+    assert result == RESULT_VALIDATED, (
+        f"is_promotable=None must not demote — got {result!r}"
+    )
+
+
+def test_cache_path_always_screening_unaffected_by_is_promotable():
+    """used_cache=True always returns SCREENING — is_promotable must not
+    change that (SCREENING gate fires first, is_promotable is a no-op)."""
+    from scripts.run_backtest_nautilus import RESULT_SCREENING
+
+    result = _classify(
+        execution_mode="nautilus_trade_fill",
+        used_cache=True,
+        gate_status=_PASSED_GATE,
+        is_promotable=False,
+    )
+    assert result == RESULT_SCREENING, (
+        f"Cache path must always be SCREENING, got {result!r}"
+    )

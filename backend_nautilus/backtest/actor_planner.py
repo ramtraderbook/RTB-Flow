@@ -192,6 +192,24 @@ class ActorPlan:
         return tiers
 
     @property
+    def is_promotable(self) -> bool:
+        """True only when the plan is coverage-VALIDATED AND contains no
+        SCREENING-tier actors (design D2/D6, PR2 promotion honesty / B1).
+
+        `validation_status` alone answers "are all referenced indicators
+        mapped to a Nautilus actor?" — it says nothing about the FIDELITY of
+        that actor. DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor
+        map cleanly (empty `unsupported`) but publish bucketed-DOM screening
+        coverage, not raw L2 fills (P1.3 deferred). A plan can therefore be
+        coverage-VALIDATED while still being SCREENING-only. This property is
+        the single honest promotion signal: report/CLI/gate consumers must
+        read THIS, not `validation_status`, before treating a result as
+        eligible for paper/real (project rule: never promote screening to
+        real; finalists always go through a fresh Replay Nautilus).
+        """
+        return self.validation_status == "VALIDATED" and not self.actor_trust_tiers
+
+    @property
     def coverage_pct(self) -> float:
         total = len(self.indicator_refs)
         if total == 0:
@@ -205,6 +223,7 @@ class ActorPlan:
             "unsupported": len(self.unsupported),
             "coverage_pct": self.coverage_pct,
             "validation_status": self.validation_status,
+            "is_promotable": self.is_promotable,
             "planner_mode": self.planner_mode.value,
             "unsupported_indicators": [
                 ref.key for ref in self.unsupported
@@ -219,6 +238,7 @@ class ActorPlan:
             "unsupported": [ref.__dict__ | {"key": ref.key} for ref in self.unsupported],
             "actor_dependencies": self.actor_dependencies(),
             "validation_status": self.validation_status,
+            "is_promotable": self.is_promotable,
             "planner_mode": self.planner_mode.value,
             "coverage_pct": self.coverage_pct,
             "actor_trust_tiers": self.actor_trust_tiers,

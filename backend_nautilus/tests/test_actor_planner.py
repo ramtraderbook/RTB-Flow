@@ -663,6 +663,63 @@ def test_full_actor_plan_validation_status_is_validated():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Promotion honesty (PR2, B1): coverage-VALIDATED must not imply promotable
+# when the plan is SCREENING-tier only (depth actors). A naive promotion gate
+# reading `validation_status` alone must never green-light a screening-only
+# depth strategy to paper/real.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_depth_only_validated_plan_is_not_promotable():
+    """A plan with a depth actor (SCREENING tier) and empty `unsupported`
+    reports coverage VALIDATED but must NOT be promotable — DepthSnapshotActor
+    publishes bucketed-DOM (not raw L2 fills, P1.3 deferred). Coverage% stays
+    100 either way; only the promotion signal changes."""
+    strat = _strategy(_cond("depth", "dom_imbalance_pct"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+    assert plan.actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.is_promotable is False, (
+        "A SCREENING-tier depth plan must never report is_promotable=True, "
+        "even when coverage-VALIDATED."
+    )
+
+
+def test_non_depth_validated_plan_stays_promotable():
+    """A plan with no SCREENING-tier actors and coverage VALIDATED stays
+    promotable — this must not regress for the common non-depth case."""
+    strat = _strategy(_cond("orderflow", "liq_cascade_active"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+    assert plan.actor_trust_tiers == {}
+    assert plan.is_promotable is True
+
+
+def test_warning_plan_is_not_promotable_regardless_of_trust_tier():
+    """A WARNING (non-fully-mapped) plan must not be promotable, independent
+    of the trust-tier check — coverage gate and trust-tier gate both apply."""
+    plan = plan_for_strategies(
+        [_load_strategy("absorption_fade_long")],
+        mode="precise",
+        planner_mode=PlannerMode.WARN,
+    )
+    assert plan.validation_status == "WARNING"
+    assert plan.is_promotable is False
+
+
+def test_is_promotable_present_in_coverage_summary_and_metadata():
+    """is_promotable must be surfaced in coverage_summary()/to_metadata() so
+    report consumers (CLI, promotion gates) do not need to re-derive it."""
+    strat = _strategy(_cond("depth", "dom_imbalance_pct"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    summary = plan.coverage_summary()
+    meta = plan.to_metadata()
+    assert summary["is_promotable"] is False
+    assert meta["is_promotable"] is False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # LiquidationActor unblock verification (canonical-orderflow-coverage)
 # ══════════════════════════════════════════════════════════════════════════════
 

@@ -41,18 +41,18 @@ Chain strategy: stacked-to-main. One PR per section below.
 
 ## PR2 — promotion honesty (trust-tier-aware status)
 
-- [ ] 2.1 (TDD red) Add test in `backend_nautilus/tests/` (extend actor-planner tests):
+- [x] 2.1 (TDD red) Add test in `backend_nautilus/tests/` (extend actor-planner tests):
       a plan with a depth actor and empty `unsupported` MUST NOT report a promotable
       `VALIDATED`; it MUST surface SCREENING / non-promotable. A non-depth VALIDATED plan
       stays promotable. Assert coverage% unchanged.
       Test: `.../python.exe -m pytest backend_nautilus/tests/test_actor_planner.py -v`
       (use the actual planner test file if named differently)
-- [ ] 2.2 (green) In `actor_planner.py`, make `validation_status` trust-aware OR add an
+- [x] 2.2 (green) In `actor_planner.py`, make `validation_status` trust-aware OR add an
       explicit `is_promotable` field: when any planned actor is SCREENING tier
       (`actor_trust_tiers` non-empty), the status is non-promotable. Keep coverage%
       reporting intact.
       Test: same file.
-- [ ] 2.3 (green) Update CLI/report consumers in `scripts/run_backtest_nautilus.py`
+- [x] 2.3 (green) Update CLI/report consumers in `scripts/run_backtest_nautilus.py`
       (the `actor_plan` metadata printout ~752-799 and validation gate ~1238-1255) plus any
       promotion gate/report reading `validation_status`, so screening depth plans display
       and gate as non-promotable.

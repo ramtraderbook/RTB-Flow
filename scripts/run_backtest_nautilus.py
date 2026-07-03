@@ -383,6 +383,7 @@ def _classify_result(
     validation_status: str | None = None,
     days_missing: list[str] | None = None,
     max_ticks: int = 0,
+    is_promotable: bool | None = None,
 ) -> str:
     """Classify how a backtest result may be used by humans and tools.
 
@@ -393,6 +394,11 @@ def _classify_result(
         * validation_status == "WARNING" (FIX #8: approximated indicators)
         * days_missing is non-empty (WS-B.1: incomplete coverage)
         * max_ticks > 0 (WS-B.1: truncated replay)
+        * is_promotable is False (PR2/B1: coverage-VALIDATED but SCREENING-tier
+          actors are in the plan — e.g. bucketed-DOM depth actors. Coverage
+          honesty ("all indicators mapped") is NOT the same as fidelity
+          honesty ("safe to promote to paper/real"). See
+          ``ActorPlan.is_promotable``.)
       In those cases → EXPERIMENTAL (never overstates confidence).
     """
     if used_cache:
@@ -406,6 +412,11 @@ def _classify_result(
             if days_missing:
                 return RESULT_EXPERIMENTAL
             if max_ticks and max_ticks > 0:
+                return RESULT_EXPERIMENTAL
+            # PR2/B1: promotion honesty — a coverage-VALIDATED plan built only
+            # from SCREENING-tier actors (depth bucketed-DOM) must never be
+            # reported as promotable VALIDATED.
+            if is_promotable is False:
                 return RESULT_EXPERIMENTAL
             return RESULT_VALIDATED
         return RESULT_EXPERIMENTAL
@@ -445,12 +456,16 @@ def _annotate_result_class(
     validation_status: str | None = None,
     days_missing: list[str] | None = None,
     max_ticks: int = 0,
+    is_promotable: bool | None = None,
 ) -> None:
     """Attach result classification and source metadata before writing outputs.
 
     ``days_missing`` and ``max_ticks`` thread the WS-B.1 demotion params into
     ``_classify_result``.  Cache call sites pass ``used_cache=True`` so the
-    demotion is a no-op there (SCREENING gate fires first).
+    demotion is a no-op there (SCREENING gate fires first). ``is_promotable``
+    threads the PR2/B1 promotion-honesty signal (``ActorPlan.is_promotable``)
+    so a coverage-VALIDATED, SCREENING-tier-only plan (depth actors) cannot
+    be reported as promotable VALIDATED.
     """
     metrics["result_class"] = _classify_result(
         execution_mode=execution_mode,
@@ -459,6 +474,7 @@ def _annotate_result_class(
         validation_status=validation_status,
         days_missing=days_missing,
         max_ticks=max_ticks,
+        is_promotable=is_promotable,
     )
     metrics["gate_status"] = gate_status.get("gate_status")
     metrics["gate_metadata"] = dict(gate_status)
@@ -755,6 +771,10 @@ def _build_report_text(
         lines.append(f"  Runtime plan:  {actor_plan.get('runtime_plan', 'unknown')}")
         lines.append(f"  Plan source:   {actor_plan.get('plan_source', 'unknown')}")
         lines.append(f"  Experimental:  {str(actor_plan.get('is_experimental', False)).upper()}")
+        is_promotable = actor_plan.get("is_promotable")
+        if is_promotable is not None:
+            promo_label = "YES" if is_promotable else "NO — SCREENING-tier actor(s) in plan"
+            lines.append(f"  Promotable:    {promo_label}")
 
         warning = actor_plan.get("warning")
         if warning:
@@ -1068,6 +1088,7 @@ def _resolve_actor_plan_metadata(
     *,
     dependency_plan_active: bool = False,
     validation_status: str | None = None,
+    is_promotable: bool | None = None,
 ) -> dict:
     """Return auditable actor-plan metadata without changing execution behavior.
 
@@ -1139,6 +1160,7 @@ def _resolve_actor_plan_metadata(
         "runtime_plan": runtime_plan,
         "plan_source": "actor_planner.full_actor_plan",
         "validation_status": validation_status,
+        "is_promotable": is_promotable,
         "dependency_plan_active": dependency_plan_active,
         "is_experimental": is_experimental,
         "experimental_env_enabled": minimal_enabled,
@@ -1242,6 +1264,16 @@ def main() -> None:
             print(f"  ⚠ Unsupported: {ref.key} (module={ref.module})")
         print(f"  Mode: {planner_mode.value} — results will be marked as {plan.validation_status}")
         print()
+
+    # PR2/B1: promotion honesty — coverage VALIDATED does NOT imply promotable.
+    # A plan built only from SCREENING-tier actors (bucketed-DOM depth) is
+    # coverage-complete but must never be promoted to paper/real.
+    if show_progress and not plan.is_promotable:
+        print(
+            f"[Nautilus] Promotable: NO — SCREENING-tier actor(s) in plan "
+            f"({', '.join(plan.actor_trust_tiers) or 'coverage not VALIDATED'}). "
+            f"Never promote this result to paper/real."
+        )
 
     # ── Dependency-plan execution guard (formalizes the already-live default) ─────
     # The reduced/dependency actor plan executes ONLY when the planner is not in
@@ -1427,9 +1459,11 @@ def main() -> None:
             args.strategy,
             dependency_plan_active=False,
             validation_status=plan.validation_status,
+            is_promotable=plan.is_promotable,
         )
         metrics["indicator_coverage"] = coverage
         metrics["validation_status"] = plan.validation_status
+        metrics["is_promotable"] = plan.is_promotable
         metrics["execution_mode"] = config.execution_mode
         cache_stats = dict(metrics.get("cache_stats") or {})
         cache_stats["elapsed_s"] = round(elapsed, 1)
@@ -1442,6 +1476,7 @@ def main() -> None:
         # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
         # WS-B.1: days_missing/max_ticks threaded for completeness; used_cache=True
         # means SCREENING fires first so the demotion gate is a no-op here.
+        # PR2/B1: is_promotable threaded for completeness — same no-op reason.
         _annotate_result_class(
             metrics,
             execution_mode=config.execution_mode,
@@ -1451,6 +1486,7 @@ def main() -> None:
             validation_status=plan.validation_status,
             days_missing=_days_missing_list,
             max_ticks=args.max_ticks,
+            is_promotable=plan.is_promotable,
         )
 
         out_dir = _make_output_dir(args.output, args.strategy)
@@ -1481,6 +1517,8 @@ def main() -> None:
         validation = m.get("validation_status", plan.validation_status)
         if validation != "VALIDATED":
             print(f"  Validation:    {validation}")
+        if m.get("is_promotable", plan.is_promotable) is False:
+            print(f"  Promotable:    NO — SCREENING (cache path is never promotable)")
         print(f"\n  Output:        {out_dir}")
         print(f"{'='*60}\n")
         return
@@ -1849,9 +1887,11 @@ def main() -> None:
         args.strategy,
         dependency_plan_active=dependency_plan_active,
         validation_status=plan.validation_status,
+        is_promotable=plan.is_promotable,
     )
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
+    metrics["is_promotable"] = plan.is_promotable
     # FIX #2: honest coverage — requested vs. actually replayed days.
     metrics["days_requested"] = _days_requested_total
     metrics["days_covered"] = _days_covered_count
@@ -1861,6 +1901,8 @@ def main() -> None:
     # FIX #8: thread validation_status so WARNING strategies cannot be VALIDATED.
     # WS-B.1: wire days_missing/max_ticks — incomplete or truncated replays are
     # EXPERIMENTAL even with a passing gate (binary demotion per ADR-3).
+    # PR2/B1: wire is_promotable — a coverage-VALIDATED, SCREENING-tier-only
+    # plan (depth actors) must never gate as promotable VALIDATED.
     _annotate_result_class(
         metrics,
         execution_mode=config.execution_mode,
@@ -1870,6 +1912,7 @@ def main() -> None:
         validation_status=plan.validation_status,
         days_missing=_days_missing_list,
         max_ticks=args.max_ticks,
+        is_promotable=plan.is_promotable,
     )
     # Structural parity divergence overrides the classification to BLOCKED.
     # _annotate_result_class runs first (normal classification), then this
@@ -1925,6 +1968,9 @@ def main() -> None:
     validation = m.get("validation_status", plan.validation_status)
     if validation != "VALIDATED":
         print(f"  Validation:    ⚠ {validation}")
+    if m.get("is_promotable", plan.is_promotable) is False:
+        trust_tiers = ", ".join(plan.actor_trust_tiers) or "coverage not VALIDATED"
+        print(f"  Promotable:    ⚠ NO — SCREENING-tier actor(s): {trust_tiers}")
     coverage_data = m.get("indicator_coverage", {})
     if coverage_data.get("unsupported_indicators"):
         print(f"  Unsupported:   {', '.join(coverage_data['unsupported_indicators'])}")
