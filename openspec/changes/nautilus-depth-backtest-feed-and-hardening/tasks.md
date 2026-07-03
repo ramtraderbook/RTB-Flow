@@ -63,20 +63,26 @@ Chain strategy: stacked-to-main. One PR per section below.
 
 ## PR3 — L2 raw recorder hardening  (`backend/recorder/depth_l2_raw_recorder.py` + `backend/main.py`)
 
-- [ ] 3.1 (C1, TDD red) Regression test: two diffs with the SAME `timestamp` but distinct
+- [x] 3.1 (C1, TDD red) Regression test: two diffs with the SAME `timestamp` but distinct
       `u` are BOTH retained (no silent drop).
       Test: `python -m pytest backend/tests/test_depth_l2_raw_recorder.py -v`
-- [ ] 3.2 (C1, green) Change dedup from `drop_duplicates(subset=["timestamp"])` (line ~294)
+- [x] 3.2 (C1, green) Change dedup from `drop_duplicates(subset=["timestamp"])` (line ~294)
       to `(timestamp, U, u, pu)` or append-only. Test: same file.
-- [ ] 3.3 (C2, TDD red) Test: `stop()` flush failure still releases the writer marker
+- [x] 3.3 (C2, TDD red) Test: `stop()` flush failure still releases the writer marker
       (lock not left held) and preserves the failure signal.
       Test: same file.
-- [ ] 3.4 (C2, green) Ensure `_release_writer_marker()` runs on the exception path
+- [x] 3.4 (C2, green) Ensure `_release_writer_marker()` runs on the exception path
       (lines ~496-512), without swallowing the failure. Test: same file.
-- [ ] 3.5 (C3) First VERIFY whether an outer handler guard already wraps the depth handler;
+- [x] 3.5 (C3) First VERIFY whether an outer handler guard already wraps the depth handler;
       if not, wrap the L2 tap in `backend/main.py:431-435` in try/except with rate-limited
       logging, continue on error, keep O(1). Add/extend a test that a tap exception does not
       kill the handler. Test: `python -m pytest backend/tests/<depth handler test> -v`
+      VERIFIED: `_critical_event_worker` (main.py:325-334) already wraps the entire
+      `await self._handle_critical_event(event)` call (which includes the L2 tap at
+      431-435) in try/except Exception -> logger.warning + `task_done()` in `finally`.
+      A recorder-tap exception cannot kill the WS depth handler loop today. No code
+      change made (double-guarding would be redundant); documented here per the
+      no-code-change-needed path.
 - [ ] 3.6 (C4) Bound `_diff_buffer`/`_checkpoint_buffer` (~line 91) with `deque(maxlen=...)`
       + drop/self-disable backpressure when persistence stalls. Test: buffer-cap regression.
 - [ ] 3.7 (C5) Reduce `_checkpoint_row` full-book sort cost OR correct the docstring/contract

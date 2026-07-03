@@ -566,6 +566,80 @@ def test_env_config_zero_level_cap_is_valid(monkeypatch) -> None:
     assert config == {"level_cap": 0}
 
 
+# ── PR3 hardening — C1 dedup lossy, C2 writer-marker leak on stop failure ──
+
+def test_write_parquet_retains_both_diffs_sharing_timestamp_but_distinct_sequence(
+) -> None:
+    """C1 regression: dos diffs @depth@100ms distintos pueden compartir el
+    mismo timestamp en ms pero difieren en U/u/pu (secuencia real de
+    Binance) — dedup por solo 'timestamp' los colapsaba en uno, rompiendo la
+    reconstrucción del book. Ambos deben sobrevivir un ciclo write→read."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        ts = 1768478400000  # 2026-01-15T12:00:00Z
+        rows = [
+            {
+                "timestamp": ts, "U": 100, "u": 101, "pu": 99,
+                "bid_prices": [50000.0], "bid_qtys": [1.0],
+                "ask_prices": [], "ask_qtys": [],
+            },
+            {
+                "timestamp": ts, "U": 102, "u": 103, "pu": 101,
+                "bid_prices": [50001.0], "bid_qtys": [2.0],
+                "ask_prices": [], "ask_qtys": [],
+            },
+        ]
+        rec._write_parquet(rows, [])
+
+        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
+        df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+
+        assert len(df) == 2, "ambos diffs (mismo timestamp, distinto u) deben sobrevivir"
+        assert set(df["u"]) == {101, 103}
+
+        # Re-escribir el MISMO row exacto (append real de datos ya vistos)
+        # sigue deduplicando correctamente por (timestamp,U,u,pu) completo.
+        rec._write_parquet([rows[0]], [])
+        df2 = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+        assert len(df2) == 2, "un row idéntico ya persistido no debe duplicarse"
+
+
+def test_stop_releases_writer_marker_on_flush_failure() -> None:
+    """C2 regression: si el flush final de stop() falla, el writer marker
+    debe liberarse igual (antes quedaba huérfano — lock manual a mano,
+    buffer sucio perdido al reiniciar). La falla sigue reportada."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            ok = await rec.start()
+            assert ok is True
+            assert os.path.exists(rec._writer_marker_path)
+
+            rec._diff_buffer.append({
+                "timestamp": 1, "U": 1, "u": 1, "pu": 0,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            })
+
+            async def _failing_write(*_a, **_k):
+                raise RuntimeError("disk full")
+
+            rec._run_write_parquet_in_executor = _failing_write
+
+            result = await rec.stop()
+
+            assert result["status"] == "stop_failed"
+            assert result["dirty_buffer"] is True
+            assert result["writer_lock_released"] is True
+            assert not os.path.exists(rec._writer_marker_path), (
+                "writer marker debe liberarse aunque el flush final falle"
+            )
+
+    asyncio.run(run())
+
+
 def test_status_surfaces_effective_config(tmp_path) -> None:
     """get_status() ya expone retention_days/checkpoint_interval_s/level_cap
     bajo 'config' — el operador puede verificar en el VPS qué está corriendo

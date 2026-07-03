@@ -288,10 +288,19 @@ class DepthL2RawRecorder:
                 try:
                     existing = self._read_parquet_normalized(path)
                     combined = pd.concat([existing, new_df], ignore_index=True)
-                    # Gotcha 2 (Engram #2330): dedup SOLO por subset=["timestamp"] —
-                    # drop_duplicates() con todas las columnas revienta con
-                    # TypeError: unhashable type en las columnas lista.
-                    combined.drop_duplicates(subset=["timestamp"], inplace=True)
+                    # Gotcha 2 (Engram #2330): dedup NO puede usar todas las
+                    # columnas — drop_duplicates() revienta con TypeError:
+                    # unhashable type en las columnas lista (bid_prices, etc).
+                    # C1 fix: dedup solo por subset=["timestamp"] era lossy —
+                    # dos diffs @depth@100ms distintos pueden compartir el
+                    # mismo ms wall-clock pero difieren en U/u/pu (secuencia
+                    # real de Binance); descartar por timestamp solo rompe la
+                    # reconstrucción del book (P1.3). Dedup por
+                    # (timestamp, U, u, pu) cuando esas columnas existen
+                    # (diff/); checkpoint/ no las tiene, dedup queda igual
+                    # que antes (por timestamp, semánticamente correcto ahí).
+                    dedup_cols = [c for c in ("timestamp", "U", "u", "pu") if c in combined.columns]
+                    combined.drop_duplicates(subset=dedup_cols, inplace=True)
                     combined.sort_values("timestamp", inplace=True)
                     combined.reset_index(drop=True, inplace=True)
                 except Exception as exc:
@@ -496,6 +505,13 @@ class DepthL2RawRecorder:
         except Exception as exc:
             pending_diff = len(self._diff_buffer)
             pending_ckpt = len(self._checkpoint_buffer)
+            # C2 fix: liberar el writer marker AUNQUE el flush final haya
+            # fallado. Antes quedaba huérfano en el disco path de excepción
+            # (solo se liberaba en el path exitoso ~línea 518) — el operador
+            # tenía que borrarlo a mano y el buffer sucio se perdía igual al
+            # reiniciar. Liberar el lock no descarta la falla: el buffer
+            # dirty y el motivo del error siguen reportados en el dict.
+            self._release_writer_marker()
             self._stop_failure = {
                 "status": "stop_failed",
                 "reason": "final_flush_failed",
@@ -503,10 +519,11 @@ class DepthL2RawRecorder:
                 "pending_diff_count": pending_diff,
                 "pending_checkpoint_count": pending_ckpt,
                 "dirty_buffer": (pending_diff + pending_ckpt) > 0,
-                "writer_lock_released": False,
+                "writer_lock_released": True,
             }
             logger.error(
-                "DepthL2RawRecorder stop falló: flush final no persistió %d diffs / %d checkpoints: %s",
+                "DepthL2RawRecorder stop falló: flush final no persistió %d diffs / %d checkpoints: %s "
+                "(writer marker liberado igual)",
                 pending_diff, pending_ckpt, exc,
             )
             return dict(self._stop_failure)
