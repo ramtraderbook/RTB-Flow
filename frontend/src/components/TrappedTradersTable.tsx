@@ -28,7 +28,7 @@ const TOOLTIP_TRAPPED = (
 
 function fmtPrice(val) {
   if (val == null) return '—'
-  return val.toLocaleString('de-DE', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
+  return val.toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
 }
 
 function fmtBTC(val) {

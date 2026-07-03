@@ -491,8 +491,8 @@ function formatEvidenceValue(value) {
     return value.length > 20 ? value.slice(0, 18) + '…' : value
   }
   if (typeof value === 'number') {
-    if (Math.abs(value) >= 1000) return value.toLocaleString('es', { maximumFractionDigits: 0 })
-    if (Math.abs(value) >= 1) return value.toLocaleString('es', { maximumFractionDigits: 2 })
+    if (Math.abs(value) >= 1000) return value.toLocaleString('es-AR', { maximumFractionDigits: 0 })
+    if (Math.abs(value) >= 1) return value.toLocaleString('es-AR', { maximumFractionDigits: 2 })
     return value.toFixed(4)
   }
   if (typeof value === 'object') {
@@ -778,7 +778,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
                 </span>
                 {usage.input_tokens != null && (
                   <span className="text-xs font-mono" style={{ color: '#334155' }}>
-                    ↑{usage.input_tokens.toLocaleString()} ↓{(usage.output_tokens || 0).toLocaleString()} tok
+                    ↑{usage.input_tokens.toLocaleString('es-AR')} ↓{(usage.output_tokens || 0).toLocaleString('es-AR')} tok
                   </span>
                 )}
                 {usage.estimated_cost_usd != null && (
