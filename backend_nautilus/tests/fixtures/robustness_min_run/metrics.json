@@ -1,0 +1,16 @@
+{
+  "total_trades": 6,
+  "winners": 4,
+  "losers": 2,
+  "win_rate_pct": 66.6667,
+  "total_pnl_net": 35.0,
+  "total_pnl_pct": 3.5,
+  "max_drawdown_pct": 0.7692307692307692,
+  "sharpe": 8.290,
+  "execution_mode": "nautilus_trade_fill",
+  "strategy": "robustness_fixture_min",
+  "capital": 1000.0,
+  "leverage": 5,
+  "date_from": "2026-01-01",
+  "date_to": "2026-01-02"
+}
