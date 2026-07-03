@@ -837,6 +837,75 @@ def test_buffer_hard_cap_first_breach_logs_at_error_level(monkeypatch, caplog) -
     assert "hard cap" in error_records[0].message
 
 
+def test_hard_cap_breach_alert_rearms_after_recovery(caplog) -> None:
+    """R4-1: la alerta ERROR del hard cap debe re-armarse tras un flush que
+    recupera el buffer (lo lleva por debajo del cap) -- un SEGUNDO incidente
+    independiente de backpressure sostenida debe volver a loguear ERROR, no
+    solo WARNING (que nadie poll-ea)."""
+
+    async def run() -> None:
+        rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=3)
+        rec._running = True
+        rec._buffer_hard_cap = 3
+        rec._diff_buffer = deque(maxlen=3)
+        rec._checkpoint_buffer = deque(maxlen=3)
+
+        async def noop_write(diff_rows, ckpt_rows) -> None:
+            return None
+
+        rec._run_write_parquet_in_executor = noop_write
+
+        caplog.set_level(logging.DEBUG)
+
+        # First breach: fill past the hard cap.
+        for i in range(5):
+            rec.on_depth(_diff_msg(1000 + i, i, i - 1))
+        assert rec._hard_cap_breach_logged is True
+
+        # Recovery: flush drains the buffer below the hard cap and must
+        # re-arm the alert.
+        await rec._flush_async()
+        assert rec._hard_cap_breach_logged is False, (
+            "un flush que recupera el buffer debe re-armar la alerta del hard cap"
+        )
+
+        # Second, independent breach after recovery.
+        for i in range(5, 10):
+            rec.on_depth(_diff_msg(1000 + i, i, i - 1))
+        assert rec._hard_cap_breach_logged is True
+
+        error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(error_records) == 2, (
+            "cada incidente independiente de hard cap (tras recuperación) debe "
+            f"loguear su propio ERROR -- encontrados: {len(error_records)}"
+        )
+
+    asyncio.run(run())
+
+
+def test_start_resets_hard_cap_breach_logged_from_previous_session(monkeypatch) -> None:
+    """R4-1: un restart in-process (`start()`) no debe arrastrar el flag
+    `_hard_cap_breach_logged=True` de una sesión anterior -- si no se
+    resetea, un breach en la sesión nueva solo loguearía WARNING."""
+
+    async def run() -> None:
+        rec = DepthL2RawRecorder(data_dir=tempfile.mkdtemp(), symbol="btcusdt", buffer_size=3)
+        rec._hard_cap_breach_logged = True
+
+        async def noop_flush_timer(*_a, **_k):
+            return None
+
+        monkeypatch.setattr(rec, "_periodic_flush_timer", noop_flush_timer)
+
+        started = await rec.start()
+        assert started is True
+        assert rec._hard_cap_breach_logged is False
+
+        await rec.stop()
+
+    asyncio.run(run())
+
+
 # ── PR2 (B1) — flush write→remove race vs. deque(maxlen) eviction ──────────
 
 def test_flush_write_then_remove_does_not_lose_rows_appended_during_await() -> None:

@@ -430,6 +430,17 @@ class DepthL2RawRecorder:
             # descartar acá. Lo que se haya acumulado en el buffer NUEVO
             # durante el await nunca formó parte de este write, así que
             # queda intacto para el próximo flush.
+            #
+            # R4-1: re-armar la alerta ERROR del hard cap una vez que el
+            # flush confirma que el buffer volvió a estar por debajo del
+            # cap (recuperado del incidente) — sin esto, un SEGUNDO breach
+            # independiente tras la recuperación solo loguearía WARNING.
+            if (
+                self._hard_cap_breach_logged
+                and len(self._diff_buffer) < self._diff_buffer.maxlen
+                and len(self._checkpoint_buffer) < self._checkpoint_buffer.maxlen
+            ):
+                self._hard_cap_breach_logged = False
 
     def _requeue_after_failed_write(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
         """Re-encola filas swapeadas que no se pudieron escribir al frente
@@ -805,6 +816,10 @@ class DepthL2RawRecorder:
         self._session_checkpoints = 0
         self._last_checkpoint_ts_ms = None
         self._last_periodic_flush_s = 0
+        # R4-1: un restart in-process no debe heredar el "ya avisé ERROR"
+        # de una sesión anterior — si no se limpia acá, un SEGUNDO incidente
+        # de disco lleno tras un restart solo loguearía WARNING, nunca ERROR.
+        self._hard_cap_breach_logged = False
         self._periodic_timer_stop_event.clear()
         self._periodic_timer_task = asyncio.create_task(
             self._periodic_flush_timer(), name="depth-l2-raw-periodic-timer"
