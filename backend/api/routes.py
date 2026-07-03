@@ -1531,7 +1531,12 @@ async def start_depth_l2_raw_recorder() -> dict:
         raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
     started = await l2.start()
     if not started:
-        raise HTTPException(status_code=409, detail="No se pudo iniciar el recorder (writer_lock ocupado)")
+        # D2 fix: writer_lock ocupado es una falla REAL de recuperación, no un
+        # "ya está activo" idempotente — 500 (no 409) para que un caller (ej.
+        # el supervisor) que trata 409 como éxito benigno no reporte
+        # falsamente que la grabación arrancó. Mismo código que usan los
+        # demás "no se pudo completar" de este archivo (ver stop() abajo).
+        raise HTTPException(status_code=500, detail="No se pudo iniciar el recorder (writer_lock ocupado)")
     from datetime import datetime, timezone
     return {
         "status": "started",
@@ -1545,10 +1550,16 @@ async def stop_depth_l2_raw_recorder() -> dict:
     if not _app_state or not _app_state.depth_l2_raw_recorder:
         raise HTTPException(status_code=503, detail="DepthL2RawRecorder no inicializado")
     l2 = _app_state.depth_l2_raw_recorder
-    if not l2._running:
+    # D1 fix: un blanket 409 acá bloqueaba el retry legítimo cuando el
+    # recorder quedó en estado `stop_failed` (no corriendo, pero con un
+    # `_stop_failure` colgado de un flush final fallido — ver C2/R1 en
+    # DepthL2RawRecorder.stop()). Ese estado SÍ debe poder reintentar
+    # stop() — solo el caso verdaderamente idempotente (no corriendo Y
+    # sin falla previa) devuelve 409.
+    if not l2._running and not l2._stop_failure:
         raise HTTPException(status_code=409, detail="El recorder no está activo")
     result = await l2.stop()
-    if result.get("status") != "stopped":
+    if result.get("status") not in ("stopped", "already_stopped"):
         raise HTTPException(status_code=500, detail=result)
     return result
 
