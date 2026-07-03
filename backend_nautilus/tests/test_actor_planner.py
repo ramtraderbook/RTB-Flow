@@ -549,6 +549,14 @@ def test_flow_ema_only_strategy_pulls_delta_actor_without_context():
     assert "FlowEmaActor" in plan.actors
 
 
+def test_trade_velocity_maps_to_trade_velocity_actor():
+    """trade_velocity_* indicators map to TradeVelocityActor (no dependency
+    actor needed — TradeVelocityActor computes standalone from raw ticks,
+    unlike flow_ema_* which depends on DeltaActor's published snapshot)."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "trade_velocity_rate", "5m"))
+    assert actors == {"TradeVelocityActor"}
+
+
 def test_aggtrade_extras_prefixes_require_aggtrade_extras_actor():
     """vpin_*, poi_* and unfinished_auction_* map to the aggTrade extras actor."""
     for indicator in (
