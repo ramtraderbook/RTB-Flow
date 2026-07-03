@@ -31,7 +31,7 @@ import tempfile
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # ── Path setup ─────────────────────────────────────────────────────────────────
 # Project root (RTB-Flow-v1.0)
@@ -1173,6 +1173,44 @@ def _resolve_actor_plan_metadata(
     }
 
 
+def _abort_if_cache_depth_conflict(plan: Any, use_nautilus_cache: bool) -> None:
+    """Fail-closed guard (PR1, B5): the Cribado (cache) evaluator
+    (`nautilus_cache_evaluator.py`) has NO depth data feed — it builds an
+    isolated `RegistryBridge` with `depth_active` always False by design (the
+    5m indicator cache snapshots carry no `BucketedDepthSnapshot` data). If a
+    strategy's plan pulled in a SCREENING-tier depth actor
+    (`DepthSnapshotActor`/`WallActor`/`StackingActor`/`ExhaustionActor` — see
+    `ActorPlan.actor_trust_tiers`) AND `--use-nautilus-cache` was requested,
+    silently running would either (a) leave `dom_*`/wall/stacking/exhaustion
+    registry keys `None` for the whole run (pre-PR1 behavior) or (b), after
+    A1's depth-aware bridge activation elsewhere, raise
+    `BacktestInvalidStrategyError` deep inside the evaluator with no
+    actionable context. Abort HERE, before any cache evaluation starts, with a
+    clear, specific error. Never builds a depth cache — that is out of scope
+    (design D2/D6; only a fresh Replay Nautilus is fidelity-correct for depth
+    today).
+
+    Checked independently of `dependency_plan_active`/planner mode: the plan's
+    `actor_trust_tiers` reflects what the STRATEGY needs, not which actor set
+    a given run mode happens to construct — a COMPAT-mode run of a
+    depth-referencing strategy still needs this guard.
+    """
+    if not use_nautilus_cache:
+        return
+    if not plan.actor_trust_tiers:
+        return
+    depth_actors = sorted(plan.actor_trust_tiers)
+    print(
+        "\nError: --use-nautilus-cache does not support depth-dependent strategies.\n"
+        f"  Depth actor(s) required by this strategy's plan: {', '.join(depth_actors)}\n"
+        "  The Cribado (cache) evaluator has no depth data feed (no depth cache\n"
+        "  exists yet — design gap, not a bug). Options:\n"
+        "    1. Drop --use-nautilus-cache and run a fresh Replay Nautilus instead.\n"
+        "    2. Remove depth-dependent conditions from the strategy for screening.\n"
+    )
+    sys.exit(1)
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -1295,6 +1333,9 @@ def main() -> None:
     # (catalog + non-catalog) share the identical predicate — feeding
     # `feed_depth_for_day_if_active()` per day, never re-derived per loop.
     _depth_actor_active = dependency_plan_active and bool(plan.actor_trust_tiers)
+
+    # Fail-closed cache guard (PR1, B5) — must run BEFORE any cache evaluation.
+    _abort_if_cache_depth_conflict(plan, args.use_nautilus_cache)
 
     # ── Validate dates ─────────────────────────────────────────────────────────
     days = _date_range_ms(args.date_from, args.date_to)
