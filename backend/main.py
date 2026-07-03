@@ -60,6 +60,17 @@ except ImportError:
     _NAUTILUS_LIVE_AVAILABLE = False
     nautilus_live_router = None
 
+# Familia A robustness analysis API — contract-only (frontend deferred, see
+# openspec/changes/paso6-robustness-familia-a/proposal.md §3). Registered
+# alongside the other backend_nautilus routers so it shares the same
+# origin/port as the rest of the backend.
+try:
+    from backend_nautilus.api.robustness_routes import router as nautilus_robustness_router
+    _NAUTILUS_ROBUSTNESS_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_ROBUSTNESS_AVAILABLE = False
+    nautilus_robustness_router = None
+
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1577,6 +1588,8 @@ if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
     app.include_router(nautilus_backtest_router)
 if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
     app.include_router(nautilus_live_router)
+if _NAUTILUS_ROBUSTNESS_AVAILABLE and nautilus_robustness_router is not None:
+    app.include_router(nautilus_robustness_router)
 
 
 if __name__ == "__main__":

@@ -184,9 +184,10 @@ frontend/src/pages/RobustnessPage.jsx   # (o tab dentro de GeneratorPage/Nautilu
 **Reutilizar:** `frontend/src/components/generator/EquityCurveChart.jsx` como base del fan chart;
 patrón de `CachePanel.jsx` (+ su `.test.jsx`) para inputs de configuración y tests.
 
-**Endpoints backend** (a definir en `backend_nautilus/api/` o `backend/api/` según dónde viva la
-UI del Generator hoy — GeneratorPage usa rutas del Generator): lanzar run, poll progreso, leer
-`report.json`. Seguir el patrón de subprocess worker + progreso del Generator existente.
+**Endpoints backend** (implementados en `backend_nautilus/api/robustness_routes.py`, registrados
+en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
+/api/robustness/status/{job_id}` (poll de progreso) y `GET /api/robustness/result/{job_id}` (lee
+`robustness.json`). Sigue el patrón de subprocess worker de `backend_nautilus/api/backtest_routes.py`.
 
 ---
 
@@ -218,6 +219,11 @@ UI del Generator hoy — GeneratorPage usa rutas del Generator): lanzar run, pol
 - WFVReport (DanRedelien): PASS = ≥3 folds OOS rentables, ≥2 consecutivos, decay mediano > -40%,
   avg DSR > 0.6. WARNING = umbrales más laxos (-60% decay). FAIL = resto.
 - WFE (kiploks): ROBUST ≥ 1.15, ACCEPTABLE 1.06–1.15, WEAK 1.00–1.06, FAIL < 1.00.
+
+**Nota operativa (Familia A, `scripts/run_robustness.py` / API):** los dirs `results/nautilus_*/`
+generados antes del 2026-07-01 no traen `metrics.json["capital"]` poblado (solo
+`initial_capital`) — requieren el override `--capital` (CLI) / `capital` (API body). Los runs
+generados con el motor actual sí lo llevan automáticamente.
 
 ---
 

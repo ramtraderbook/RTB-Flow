@@ -1,0 +1,374 @@
+"""Tests unitarios de los cinco modulos de stats de Familia A (A2-A6).
+
+Un solo archivo compartido, crecido incrementalmente por cada slice
+(A2 bootstrap, A3 montecarlo, A4 dsr, A5 whatif, A6 pbo) — ver tasks.md.
+Usa trades sinteticos construidos localmente (no dependen del fixture
+`robustness_min_run`, que solo tiene 6 trades — insuficiente para
+ejercitar bootstrap/PBO a escala).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+
+import numpy as np
+import pytest
+
+from backend_nautilus.analysis.contracts import Trade
+from backend_nautilus.analysis.returns import trade_returns
+
+
+def _make_trade(id_: int, entry_time_s: int, pnl_net: float, pnl_gross: float | None = None,
+                 entry_fee: float = 0.5, exit_fee: float = 0.5) -> Trade:
+    """Construye un Trade sintetico minimo, con el resto de campos fijos."""
+    if pnl_gross is None:
+        pnl_gross = pnl_net + entry_fee + exit_fee
+    return Trade(
+        id=id_,
+        strategy_name="synthetic",
+        direction="LONG",
+        entry_time=entry_time_s * 1000,
+        exit_time=(entry_time_s + 300) * 1000,
+        entry_price=50000.0,
+        exit_price=50000.0 + pnl_net,
+        exit_reason="max_hold_time",
+        pnl_gross=pnl_gross,
+        pnl_net=pnl_net,
+        pnl_pct=pnl_net / 1000.0,
+        duration_seconds=300.0,
+        max_favorable=abs(pnl_net) + 1.0,
+        max_adverse=1.0,
+        convergence_score=1,
+        market_mode="RANGE",
+        position_size_usdt=1000.0,
+        leverage=5,
+        entry_fee=entry_fee,
+        exit_fee=exit_fee,
+        is_partial=False,
+    )
+
+
+def _synthetic_trades(n: int, seed: int = 7) -> list[Trade]:
+    """n trades con pnl_net pseudo-aleatorio pero determinista (no numpy RNG del modulo)."""
+    rng = np.random.default_rng(seed)
+    pnls = rng.normal(loc=5.0, scale=15.0, size=n)
+    return [_make_trade(i, i * 300, float(p)) for i, p in enumerate(pnls)]
+
+
+INITIAL_CAPITAL = 1000.0
+
+
+def _asdict_json(obj) -> str:
+    return json.dumps(dataclasses.asdict(obj), sort_keys=True, default=str)
+
+
+# ── A2 — bootstrap ───────────────────────────────────────────────────────────
+
+
+class TestBootstrap:
+    def test_same_seed_byte_identical(self):
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        rng1 = np.random.default_rng(123)
+        block1 = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng1, n_resamples=500)
+
+        rng2 = np.random.default_rng(123)
+        block2 = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng2, n_resamples=500)
+
+        assert _asdict_json(block1) == _asdict_json(block2)
+
+    def test_different_seeds_each_reproducible(self):
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        rng_a1 = np.random.default_rng(1)
+        block_a1 = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng_a1, n_resamples=500)
+        rng_a2 = np.random.default_rng(1)
+        block_a2 = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng_a2, n_resamples=500)
+        assert _asdict_json(block_a1) == _asdict_json(block_a2)
+
+        rng_b = np.random.default_rng(2)
+        block_b = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng_b, n_resamples=500)
+        # Not required to differ, but with 500 resamples on 30 trades it practically will.
+        assert isinstance(block_b.pnl_ci_low, float)
+
+    def test_degenerate_n_less_than_2_does_not_raise(self):
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(1)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        block = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng, n_resamples=100)
+        assert block.pnl_ci_low == block.pnl_ci_high
+        assert block.sharpe_ci_low == block.sharpe_ci_high
+
+    def test_no_own_rng_instantiation(self):
+        """run_bootstrap must consume the exact rng passed, not create its own —
+        verified by exhausting the rng's stream before the call and checking the
+        state actually advances (i.e. the passed rng IS the one consumed)."""
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(99)
+        state_before = rng.bit_generator.state
+        run_bootstrap(returns, trades, INITIAL_CAPITAL, rng, n_resamples=50)
+        state_after = rng.bit_generator.state
+        assert state_before != state_after
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(20)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(5)
+        block = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng, n_resamples=200)
+        for value in dataclasses.asdict(block).values():
+            if isinstance(value, float):
+                assert type(value) is float
+
+
+# ── A3 — montecarlo ──────────────────────────────────────────────────────────
+
+
+class TestMonteCarlo:
+    def test_percentile_rank_within_bounds(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(11)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=500)
+        assert 0.0 <= block.percentile_rank <= 100.0
+        assert 0.0 <= block.p_value <= 1.0
+
+    def test_same_seed_byte_identical(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        rng1 = np.random.default_rng(321)
+        block1 = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng1, n_permutations=500)
+        rng2 = np.random.default_rng(321)
+        block2 = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng2, n_permutations=500)
+
+        assert _asdict_json(block1) == _asdict_json(block2)
+
+    def test_null_sharpe_std_near_zero_documents_invariance(self):
+        """Sharpe of a fixed return set is order-invariant under permutation —
+        this is a sanity bound, not a strict equality, to catch a future 'permute
+        values instead of order' regression."""
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=500)
+        assert block.null_sharpe_std < 1e-9
+
+    def test_takes_shared_rng_not_own(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(15)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(77)
+        state_before = rng.bit_generator.state
+        run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=50)
+        state_after = rng.bit_generator.state
+        assert state_before != state_after
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(20)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(5)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=200)
+        for value in dataclasses.asdict(block).values():
+            if isinstance(value, float):
+                assert type(value) is float
+
+
+# ── A4 — dsr ──────────────────────────────────────────────────────────────────
+
+
+class TestDSR:
+    def test_missing_n_trials_raises_type_error(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        with pytest.raises(TypeError):
+            run_dsr(returns)  # type: ignore[call-arg]
+
+    def test_dsr_strictly_lower_at_higher_n_trials(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        stats_1 = run_dsr(returns, n_trials=1)
+        stats_100 = run_dsr(returns, n_trials=100)
+
+        assert stats_1.dsr is not None
+        assert stats_100.dsr is not None
+        assert stats_100.dsr < stats_1.dsr
+
+    def test_n_trials_echoed(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=17)
+        assert stats.n_trials == 17
+
+    def test_norm_cdf_ppf_round_trip(self):
+        from backend_nautilus.analysis.stats.dsr import _norm_cdf, _norm_ppf
+
+        for p in (0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99):
+            x = _norm_ppf(p)
+            assert abs(_norm_cdf(x) - p) < 1e-6
+
+    def test_degenerate_n_less_than_3_returns_none(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(2)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=5)
+        assert stats.dsr is None
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=10)
+        for value in dataclasses.asdict(stats).values():
+            if isinstance(value, float):
+                assert type(value) is float
+
+    def test_n_trials_never_defaults_source_grep(self):
+        """Honesty guard: inspect dsr.py source, confirm run_dsr's signature has
+        no default for n_trials (grep-level check, cheap and explicit)."""
+        import inspect
+
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        sig = inspect.signature(run_dsr)
+        param = sig.parameters["n_trials"]
+        assert param.default is inspect.Parameter.empty
+
+
+# ── A5 — whatif ───────────────────────────────────────────────────────────────
+
+
+class TestWhatIf:
+    def test_ex_top3_winners_strictly_lower_than_baseline(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        assert sum(1 for t in trades if t.pnl_net > 0) >= 3
+        block = run_whatif(trades)
+        assert block.ex_top3_winners_pnl < block.baseline_pnl_net
+
+    def test_deterministic_repeated_calls(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        block1 = run_whatif(trades)
+        block2 = run_whatif(trades)
+        assert _asdict_json(block1) == _asdict_json(block2)
+
+    def test_high_fee_pnl_not_greater_than_baseline(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(30)
+        block = run_whatif(trades)
+        assert block.high_fee_pnl <= block.baseline_pnl_net
+
+    def test_baseline_equals_sum_of_pnl_net(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(15)
+        block = run_whatif(trades)
+        assert block.baseline_pnl_net == pytest.approx(sum(t.pnl_net for t in trades))
+
+    def test_no_rng_parameter(self):
+        """whatif.run_whatif must take no RNG — fully deterministic arithmetic."""
+        import inspect
+
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        sig = inspect.signature(run_whatif)
+        assert "rng" not in sig.parameters
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        trades = _synthetic_trades(20)
+        block = run_whatif(trades)
+        for value in dataclasses.asdict(block).values():
+            if isinstance(value, float):
+                assert type(value) is float
+
+
+# ── A6 — pbo ──────────────────────────────────────────────────────────────────
+
+
+class TestPBO:
+    def test_sufficient_history_returns_numeric_and_70_splits(self):
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert pbo is not None
+        assert 0.0 <= pbo <= 1.0
+        assert status == "computed"
+        assert n_splits == 70
+
+    def test_insufficient_history_returns_none_status(self):
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert pbo is None
+        assert status == "insufficient_data"
+        assert n_splits is None
+
+    def test_min_trades_constant_is_40(self):
+        from backend_nautilus.analysis.stats.pbo import MIN_TRADES_FOR_PBO
+
+        assert MIN_TRADES_FOR_PBO == 40
+
+    def test_deterministic_no_rng(self):
+        import inspect
+
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        sig = inspect.signature(run_pbo)
+        assert "rng" not in sig.parameters
+
+        trades = _synthetic_trades(48)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        result1 = run_pbo(returns)
+        result2 = run_pbo(returns)
+        assert result1 == result2
+
+    def test_exactly_at_min_trades_boundary_is_sufficient(self):
+        from backend_nautilus.analysis.stats.pbo import MIN_TRADES_FOR_PBO, run_pbo
+
+        trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert status == "computed"
+        assert n_splits == 70
