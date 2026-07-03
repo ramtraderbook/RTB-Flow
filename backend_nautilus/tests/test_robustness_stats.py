@@ -195,3 +195,73 @@ class TestMonteCarlo:
         for value in dataclasses.asdict(block).values():
             if isinstance(value, float):
                 assert type(value) is float
+
+
+# ── A4 — dsr ──────────────────────────────────────────────────────────────────
+
+
+class TestDSR:
+    def test_missing_n_trials_raises_type_error(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        with pytest.raises(TypeError):
+            run_dsr(returns)  # type: ignore[call-arg]
+
+    def test_dsr_strictly_lower_at_higher_n_trials(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        stats_1 = run_dsr(returns, n_trials=1)
+        stats_100 = run_dsr(returns, n_trials=100)
+
+        assert stats_1.dsr is not None
+        assert stats_100.dsr is not None
+        assert stats_100.dsr < stats_1.dsr
+
+    def test_n_trials_echoed(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=17)
+        assert stats.n_trials == 17
+
+    def test_norm_cdf_ppf_round_trip(self):
+        from backend_nautilus.analysis.stats.dsr import _norm_cdf, _norm_ppf
+
+        for p in (0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99):
+            x = _norm_ppf(p)
+            assert abs(_norm_cdf(x) - p) < 1e-6
+
+    def test_degenerate_n_less_than_3_returns_none(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(2)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=5)
+        assert stats.dsr is None
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=10)
+        for value in dataclasses.asdict(stats).values():
+            if isinstance(value, float):
+                assert type(value) is float
+
+    def test_n_trials_never_defaults_source_grep(self):
+        """Honesty guard: inspect dsr.py source, confirm run_dsr's signature has
+        no default for n_trials (grep-level check, cheap and explicit)."""
+        import inspect
+
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        sig = inspect.signature(run_dsr)
+        param = sig.parameters["n_trials"]
+        assert param.default is inspect.Parameter.empty
