@@ -115,14 +115,19 @@ export default function useStrategyTrades(
   }, [])
 
   // Fetch stats (global, no filtrado)
-  const fetchStats = useCallback(async () => {
+  // Abortable: recibe el mismo signal que fetchTrades para que una respuesta
+  // stale (de un strategyId/efecto anterior) nunca pise el estado vigente.
+  const fetchStats = useCallback(async (signal?: AbortSignal) => {
     if (!strategyId) return
     try {
-      const res = await fetch(`${API}/strategies/${strategyId}/trades/stats`)
+      const res = await fetch(`${API}/strategies/${strategyId}/trades/stats`, { signal })
+      if (signal?.aborted) return
       if (!res.ok) return
       const data = await res.json()
+      if (signal?.aborted) return
       setStats(data)
-    } catch (_) {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return
       // stats son secundarios, no bloquear
     }
   }, [strategyId])
@@ -179,9 +184,11 @@ export default function useStrategyTrades(
 
     Promise.all([
       fetchTrades(0, true, controller.signal),
-      fetchStats(),
+      fetchStats(controller.signal),
     ]).finally(() => {
-      setLoading(false)
+      // Si este efecto ya fue cancelado (cleanup abortó el controller antes de
+      // que la promesa resolviera), no pisar el `loading` del efecto vigente.
+      if (!controller.signal.aborted) setLoading(false)
     })
 
     return () => {
@@ -214,8 +221,10 @@ export default function useStrategyTrades(
     setLoading(true)
     Promise.all([
       fetchTrades(0, true, controller.signal),
-      fetchStats(),
-    ]).finally(() => setLoading(false))
+      fetchStats(controller.signal),
+    ]).finally(() => {
+      if (!controller.signal.aborted) setLoading(false)
+    })
   }, [strategyId, fetchTrades, fetchStats])
 
   return {

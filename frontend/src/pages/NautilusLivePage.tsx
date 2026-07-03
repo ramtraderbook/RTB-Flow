@@ -61,8 +61,12 @@ export default function NautilusLivePage() {
   // "<real-id>" → panel polls /sessions/<id>/state
   const panelSessionId = (selectedId && selectedId !== '_legacy') ? selectedId : null
 
+  // FIX 5 (R4 #7): App.tsx sets `overflow: 'hidden'` on the <main> wrapper
+  // shared by all pages (other pages rely on that clip). This page's content
+  // can be taller than the viewport, so we give this page's own root a
+  // scrollable region instead of touching the global wrapper.
   return (
-    <div>
+    <div style={{ height: '100%', overflowY: 'auto' }}>
       {showSelector && (
         <SessionSelector
           sessions={sessions}

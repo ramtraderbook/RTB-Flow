@@ -7,8 +7,8 @@ import { pickByPrefix } from '../utils/selectors'
 /* --- Helpers de formato --- */
 
 function fmtPrice(val) {
-  if (val == null) return '—'
-  return val.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  if (val == null || isNaN(val)) return '—'
+  return Number(val).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
 function fmtAge(val) {
@@ -237,7 +237,7 @@ export default function VolumeProfileTable() {
               <span style={{ color: C.dimLabel }}>Más cercano:</span>
               <span className="font-mono" style={{ color: C.yellow }}>{fmtPrice(nearest.price)}</span>
               <span className="text-fg-dim">({nearest.timeframe})</span>
-              <span style={{ color: C.dimLabel }}>{nearest.distance_usd != null ? `$${nearest.distance_usd.toLocaleString('es-AR')}` : ''}</span>
+              <span style={{ color: C.dimLabel }}>{nearest.distance_usd != null && !isNaN(nearest.distance_usd) ? `$${Number(nearest.distance_usd).toLocaleString('es-AR')}` : ''}</span>
               <span style={{ color: C.dimLabel }}>{fmtAge(nearest.age_days)}</span>
             </div>
           )}
