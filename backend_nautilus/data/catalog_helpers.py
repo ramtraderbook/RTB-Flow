@@ -306,6 +306,20 @@ def bucketed_depth_from_df(row_or_df, instrument=None):
                 "corruptos/no-finitos -- el resto del día se cargó normalmente",
                 skipped, total,
             )
+            # R4-3: un archivo PRESENTE (total > 0) donde TODAS las filas son
+            # corruptas es una señal más fuerte que un día legítimamente
+            # vacío/ausente -- probablemente indica corrupción sistemática
+            # del archivo (no ruido puntual por fila), y merece ERROR para
+            # que no se confunda con el caso benigno "no hubo snapshots".
+            # El schema drift estructural (AttributeError) sigue propagando
+            # sin cambios -- esto NO lo toca.
+            if skipped == total:
+                logger.error(
+                    "bucketed_depth_from_df: TODAS las filas (%d/%d) del archivo "
+                    "resultaron corruptas/no-finitas -- posible corrupción "
+                    "sistemática del archivo, no ruido puntual por fila",
+                    skipped, total,
+                )
         return snapshots
 
     return _bucketed_depth_from_row(row_or_df, instrument)

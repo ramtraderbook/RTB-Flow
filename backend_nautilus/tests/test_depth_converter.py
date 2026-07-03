@@ -172,6 +172,24 @@ class TestCorruptRowSkippedWithWarning:
         snaps = bucketed_depth_from_df(df, instrument)
         assert snaps == []
 
+    def test_all_rows_corrupt_in_present_file_logs_error_not_just_warning(self, caplog):
+        """R4-3: an all-corrupt PRESENT file (total > 0, every row bad data)
+        is a stronger signal than a legitimately-empty/missing day -- it
+        must escalate to ERROR (in addition to the per-row WARNINGs), so an
+        operator scanning logs for ERROR doesn't mistake systematic file
+        corruption for the benign "no snapshots that day" case. Still
+        returns [] -- this does not change the no-raise contract."""
+        df = _bucketed_df(n_rows=2)
+        df["mark_price"] = float("nan")
+        instrument = make_instrument()
+
+        with caplog.at_level("WARNING"):
+            snaps = bucketed_depth_from_df(df, instrument)
+
+        assert snaps == []
+        error_records = [r for r in caplog.records if r.levelno == 40]  # logging.ERROR
+        assert error_records, "an all-corrupt present file must log at ERROR level"
+
     def test_missing_columns_raises_instead_of_silently_returning_empty_day(self):
         """G8 (JD Round 3 fix): a systematic schema bug (df missing the
         expected bid/ask columns entirely -- wrong table, column typo,
