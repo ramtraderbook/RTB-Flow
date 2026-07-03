@@ -428,7 +428,7 @@ designed path for this; `loader.py` (A1) was NOT modified. See engram
 - `backend_nautilus/tests/test_robustness_api.py` (new)
 
 ### Sub-tasks
-- [ ] `robustness_routes.py`: mirror `backend_nautilus/api/backtest_routes.py`'s
+- [x] `robustness_routes.py`: mirror `backend_nautilus/api/backtest_routes.py`'s
       subprocess-worker pattern exactly:
   - `POST /api/robustness/run` — body `{ source_dir, n_trials, seed?, n_resamples?,
     n_permutations?, capital? }`. **`n_trials` is a required field in the request model —
@@ -443,7 +443,7 @@ designed path for this; `loader.py` (A1) was NOT modified. See engram
     404 until done.
   - Reuse the SAME in-memory job dict / polling cadence pattern `backtest_routes.py` already
     uses — do not invent a second job store implementation.
-- [ ] Register the router (wire into the FastAPI app alongside `backtest_routes.py`'s
+- [x] Register the router (wire into the FastAPI app alongside `backtest_routes.py`'s
       registration point) — the route is intentionally frozen/contract-only; the consuming
       frontend is explicitly deferred per proposal §3 (do not build UI here).
 
@@ -465,6 +465,24 @@ designed path for this; `loader.py` (A1) was NOT modified. See engram
 `pytest backend_nautilus/tests/test_robustness_api.py -v` all green, including the 422
 honesty-guard test and the launch→poll→retrieve end-to-end scenario. Ties to spec scenario
 "Launch, poll, and retrieve a run".
+
+**A8 STATUS: DONE** — `backend_nautilus/api/robustness_routes.py` mirrors
+`backtest_routes.py`'s subprocess-worker pattern exactly (same job-store shape, same win32
+`CREATE_NEW_PROCESS_GROUP` flag, same async watcher via `asyncio.to_thread(proc.wait)`).
+`RunBody.n_trials` has no default → absence yields HTTP 422 (pydantic required-field
+validation, verified). Router registered in `backend/main.py` alongside the other
+`backend_nautilus` routers (optional `try/except ImportError` guard, same pattern). 8/8 API
+tests genuinely verified green via a temporary `pip install fastapi starlette` into
+`.venv-nautilus` (uninstalled immediately after, restoring the committed venv state) — this
+module's own `pytest.importorskip("fastapi")` mirrors `test_api_backtest.py`'s existing
+precedent (`.venv-nautilus` lacks `fastapi`; the plain-`python` env lacks `nautilus_trader`
+required by `conftest.py`'s session fixture — no environment on this machine can satisfy
+both simultaneously without a temporary install). Also folded in two A7-review follow-ups:
+`test_robustness_runner.py::test_runner_handles_zero_trades` (locks the empty-trades
+`runner.run(...)` path — verified no crash/fabrication end-to-end through all 5 stat blocks)
+and a `docs/PASO6_ROBUSTNESS_PLAN.md` operational note on the pre-2026-07-01
+`metrics.json["capital"]` gap. **ALL of Familia A (A1–A8) is now complete.** See engram
+`sdd/paso6-robustness-familia-a/apply-progress` for full detail.
 
 ---
 
@@ -514,10 +532,10 @@ targeting the previous one's branch.
       Verified end-to-end via `test_robustness_determinism.py` (byte-identical CLI runs).
 - [x] numpy→python cast rule applied before every dataclass construction in bootstrap.py,
       montecarlo.py, dsr.py, whatif.py, pbo.py, runner.py (A1 rule, A2-A7 enforcement).
-- [ ] n_trials honesty guard present at three layers: `dsr.py` function signature (A4),
+- [x] n_trials honesty guard present at three layers: `dsr.py` function signature (A4),
       `scripts/run_robustness.py` argparse `required=True` (A7), API request model (A8) →
       422 on absence. No layer may default to `1`.
-- [ ] PBO `MIN_TRADES_FOR_PBO` empirically retuned against the 104 local
+- [x] PBO `MIN_TRADES_FOR_PBO` empirically retuned against the 104 local
       `results/nautilus_*/` dirs before A6 is considered locked (A6).
 - [x] Module isolation: zero imports from `indicators/`, `signals/`, `depth/`; zero new
       dependencies beyond numpy + stdlib (verified by `test_robustness_isolation.py`, A7).
