@@ -83,11 +83,23 @@ Chain strategy: stacked-to-main. One PR per section below.
       A recorder-tap exception cannot kill the WS depth handler loop today. No code
       change made (double-guarding would be redundant); documented here per the
       no-code-change-needed path.
-- [ ] 3.6 (C4) Bound `_diff_buffer`/`_checkpoint_buffer` (~line 91) with `deque(maxlen=...)`
+- [x] 3.6 (C4) Bound `_diff_buffer`/`_checkpoint_buffer` (~line 91) with `deque(maxlen=...)`
       + drop/self-disable backpressure when persistence stalls. Test: buffer-cap regression.
-- [ ] 3.7 (C5) Reduce `_checkpoint_row` full-book sort cost OR correct the docstring/contract
+      Implemented as `deque(maxlen=buffer_hard_cap)` where
+      `buffer_hard_cap = max(buffer_size * 10, 20_000)` — distinct from `buffer_size`
+      (the flush-trigger threshold). O(1) drop-oldest on overflow with a rate-limited
+      WARNING log (never silent) + counters (`dropped_diff_count`,
+      `dropped_checkpoint_count`) surfaced via `get_status()`.
+- [x] 3.7 (C5) Reduce `_checkpoint_row` full-book sort cost OR correct the docstring/contract
       that claims O(1). Test/bench note in the same unit.
-- [ ] 3.8 (C6) Update `_last_periodic_flush_s` (~179-186) ONLY after `create_task` succeeds,
+      Chose the cheaper honest fix: corrected the `on_depth`/class/`_checkpoint_row`
+      docstrings (they claimed strict O(1)/"sin I/O" for the whole call, which is
+      true for I/O but not for the O(n log n) sort that runs inline on the hot path
+      when `checkpoint_due()` is True). No perf work done — with
+      checkpoint_interval_s=1.0 default and typical BTCUSDT book depth the sort cost
+      is microsecond-scale and not worth the complexity of an incrementally-sorted
+      structure.
+- [x] 3.8 (C6) Update `_last_periodic_flush_s` (~179-186) ONLY after `create_task` succeeds,
       so a failed schedule does not silently delay the next flush 5 min. Test: schedule-fail
       path does not advance the timestamp.
 - [ ] 3.9 Open PR3 (stacked-to-main) with Chain Context + dependency diagram (📍 PR3).

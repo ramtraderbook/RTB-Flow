@@ -33,7 +33,7 @@ import logging
 import os
 import tempfile
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from typing import Any
 
@@ -46,6 +46,15 @@ CHECKPOINT_COLS = ["timestamp", "bid_prices", "bid_qtys", "ask_prices", "ask_qty
 _LIST_COLS = ["bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 WRITER_MARKER_CORRUPT_GRACE_S = 5.0
 PERIODIC_FLUSH_INTERVAL_S = 300  # 5 minutos — housekeeping, no decisión de indicadores
+
+# C4: cap DURO de los buffers en memoria, distinto del `buffer_size` que
+# dispara el flush por tamaño. Si la persistencia se cuelga (executor
+# atascado, disco lleno) el buffer NO debe crecer sin límite — al llegar al
+# cap se descartan las filas más viejas (drop oldest) con un warning
+# rate-limited, nunca en silencio.
+BUFFER_HARD_CAP_MULTIPLIER = 10
+MIN_BUFFER_HARD_CAP = 20_000
+BUFFER_DROP_LOG_INTERVAL_S = 5.0
 
 
 class DepthL2RawRecorder:
@@ -64,7 +73,9 @@ class DepthL2RawRecorder:
         # En el hot path (backend/main.py):
         #   checkpoint_due = recorder.checkpoint_due(depth["timestamp"])
         #   snapshot = dom.get_book_snapshot() if checkpoint_due else None
-        #   recorder.on_depth(depth, snapshot)   # O(1), sin I/O
+        #   recorder.on_depth(depth, snapshot)   # O(1) el append; O(n log n)
+        #                                         # SOLO si checkpoint_due (ver
+        #                                         # docstring de on_depth/_checkpoint_row)
         # En shutdown: await recorder.shutdown()  # flush si hay datos
     """
 
@@ -88,8 +99,16 @@ class DepthL2RawRecorder:
         self._buffer_size = buffer_size
         self._fmt = fmt
 
-        self._diff_buffer: list[dict] = []
-        self._checkpoint_buffer: list[dict] = []
+        # C4: deque con maxlen = hard cap (>= buffer_size, ver constantes de
+        # módulo) — bounded, drop-oldest O(1) si la persistencia no puede
+        # seguir el ritmo. `buffer_size` sigue siendo el umbral que dispara
+        # el flush por tamaño; el hard cap es una red de seguridad aparte.
+        self._buffer_hard_cap: int = max(int(buffer_size * BUFFER_HARD_CAP_MULTIPLIER), MIN_BUFFER_HARD_CAP)
+        self._diff_buffer: deque[dict] = deque(maxlen=self._buffer_hard_cap)
+        self._checkpoint_buffer: deque[dict] = deque(maxlen=self._buffer_hard_cap)
+        self._dropped_diff_count: int = 0
+        self._dropped_checkpoint_count: int = 0
+        self._last_buffer_drop_log_s: float = 0.0
         self._last_checkpoint_ts_ms: int | None = None
 
         self._running: bool = False
@@ -145,20 +164,24 @@ class DepthL2RawRecorder:
         decide y arma el snapshot solo en ese caso, para no pagar el costo
         de get_book_snapshot() en cada tick).
 
-        Estrictamente O(1): solo appends a listas en memoria. Ningún I/O,
-        ningún acceso a disco, ningún trabajo de pandas/parquet en esta
-        llamada — eso ocurre exclusivamente en el flush (executor).
+        Estrictamente O(1): solo appends a deques acotados en memoria (C4:
+        `deque(maxlen=...)` — drop-oldest O(1) si el hard cap se alcanza,
+        nunca shift/realloc). Ningún I/O, ningún acceso a disco, ningún
+        trabajo de pandas/parquet en esta llamada — eso ocurre
+        exclusivamente en el flush (executor). Excepción acotada: cuando
+        `book_snapshot` no es None, _checkpoint_row() ordena el book completo
+        (O(n log n) sobre n = niveles del book) — ver su docstring.
         """
         if not self._running:
             return
 
-        self._diff_buffer.append(self._diff_row(diff_message))
+        self._append_bounded(self._diff_buffer, self._diff_row(diff_message), "diff")
         self._session_diffs += 1
 
         if book_snapshot is not None:
             ts = int(diff_message.get("timestamp", 0) or 0)
             self._last_checkpoint_ts_ms = ts
-            self._checkpoint_buffer.append(self._checkpoint_row(book_snapshot, ts))
+            self._append_bounded(self._checkpoint_buffer, self._checkpoint_row(book_snapshot, ts), "checkpoint")
             self._session_checkpoints += 1
 
         if len(self._diff_buffer) >= self._buffer_size or len(self._checkpoint_buffer) >= self._buffer_size:
@@ -178,14 +201,51 @@ class DepthL2RawRecorder:
             if (self._diff_buffer or self._checkpoint_buffer) and (
                 self._periodic_flush_task is None or self._periodic_flush_task.done()
             ):
-                self._last_periodic_flush_s = now_s
-                self._periodic_flush_task = asyncio.create_task(
-                    self._flush_async(), name="depth-l2-raw-periodic-flush"
+                # C6 fix: el timestamp de referencia solo avanza si
+                # create_task() efectivamente programó el flush. Antes se
+                # actualizaba ANTES de intentar el schedule — si create_task
+                # fallaba (p.ej. sin event loop corriendo), el próximo intento
+                # quedaba silenciosamente pospuesto hasta completar los 5 min
+                # siguientes, en vez de reintentar en el próximo tick.
+                coro = self._flush_async()
+                try:
+                    self._periodic_flush_task = asyncio.create_task(
+                        coro, name="depth-l2-raw-periodic-flush"
+                    )
+                except Exception as exc:
+                    coro.close()
+                    logger.warning(
+                        "DepthL2RawRecorder: no se pudo programar el flush periódico (%s) — "
+                        "se reintenta en el próximo tick, timestamp NO avanzado", exc,
+                    )
+                else:
+                    self._last_periodic_flush_s = now_s
+                    logger.debug(
+                        "DepthL2RawRecorder: flush periódico disparado (%d diffs, %d checkpoints en buffer)",
+                        len(self._diff_buffer), len(self._checkpoint_buffer),
+                    )
+
+    def _append_bounded(self, buffer: deque, row: dict, kind: str) -> None:
+        """Append O(1) a un deque acotado. Si ya está en el hard cap, el
+        próximo append descarta la fila más vieja (deque(maxlen=...) lo hace
+        internamente en O(1)) — logueamos ANTES de que ocurra para no perder
+        el conteo, con rate-limit para no saturar el log bajo backpressure
+        sostenido."""
+        if len(buffer) >= buffer.maxlen:
+            if kind == "diff":
+                self._dropped_diff_count += 1
+            else:
+                self._dropped_checkpoint_count += 1
+            now_s = time.time()
+            if now_s - self._last_buffer_drop_log_s >= BUFFER_DROP_LOG_INTERVAL_S:
+                self._last_buffer_drop_log_s = now_s
+                logger.warning(
+                    "DepthL2RawRecorder: buffer '%s' alcanzó el hard cap (%d) — la persistencia "
+                    "no puede seguir el ritmo, descartando filas más viejas "
+                    "(dropped acumulado: diff=%d, checkpoint=%d)",
+                    kind, buffer.maxlen, self._dropped_diff_count, self._dropped_checkpoint_count,
                 )
-                logger.debug(
-                    "DepthL2RawRecorder: flush periódico disparado (%d diffs, %d checkpoints en buffer)",
-                    len(self._diff_buffer), len(self._checkpoint_buffer),
-                )
+        buffer.append(row)
 
     # ── Construcción de rows (llamado solo desde on_depth, sigue siendo O(1)) ──
 
@@ -206,6 +266,20 @@ class DepthL2RawRecorder:
         }
 
     def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int) -> dict:
+        """Construye un row de checkpoint a partir de un book snapshot crudo.
+
+        C5 honestidad: NO es O(1) — `book_snapshot["bids"/"asks"]` llega
+        desde `DOMProcessor.get_book_snapshot()` como `dict.items()` (orden
+        de inserción, no ordenado por precio), así que acá se ordena el book
+        completo: O(n log n) sobre n = niveles activos del book. Esto corre
+        inline en on_depth() (hot path), NO diferido al flush/executor — el
+        docstring de la clase anterior lo describía como "O(1), sin I/O" de
+        forma imprecisa (no hay I/O, pero tampoco es O(1) estricto). Con la
+        cadencia default (checkpoint_interval_s=1.0 → 1 sort/seg) y el
+        tamaño típico del book de BTCUSDT esto es del orden de µs y no
+        representa un costo real; documentado para no asumirlo bajo
+        `checkpoint_interval_s` muy bajo o books excepcionalmente profundos.
+        """
         bids = sorted(book_snapshot.get("bids") or [], key=lambda x: x[0], reverse=True)
         asks = sorted(book_snapshot.get("asks") or [], key=lambda x: x[0])
         if self._level_cap > 0:
@@ -230,8 +304,8 @@ class DepthL2RawRecorder:
         async with self._flush_lock:
             if not self._diff_buffer and not self._checkpoint_buffer:
                 return
-            diff_buf = self._diff_buffer.copy()
-            ckpt_buf = self._checkpoint_buffer.copy()
+            diff_buf = list(self._diff_buffer)
+            ckpt_buf = list(self._checkpoint_buffer)
             n_diff, n_ckpt = len(diff_buf), len(ckpt_buf)
             try:
                 await self._run_write_parquet_in_executor(diff_buf, ckpt_buf)
@@ -243,8 +317,14 @@ class DepthL2RawRecorder:
                 if raise_on_error:
                     raise
                 return
-            del self._diff_buffer[:n_diff]
-            del self._checkpoint_buffer[:n_ckpt]
+            # write-then-clear: solo se descartan exactamente las n_diff/n_ckpt
+            # filas que se escribieron (deque no soporta `del buf[:n]` —
+            # popleft() en loop es O(n) sobre lo escrito, no sobre lo que haya
+            # llegado durante el flush, que queda intacto para el próximo).
+            for _ in range(n_diff):
+                self._diff_buffer.popleft()
+            for _ in range(n_ckpt):
+                self._checkpoint_buffer.popleft()
 
     async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
         loop = asyncio.get_running_loop()
@@ -673,6 +753,9 @@ class DepthL2RawRecorder:
             "pending_diff_count": len(self._diff_buffer),
             "pending_checkpoint_count": len(self._checkpoint_buffer),
             "dirty_buffer": (len(self._diff_buffer) + len(self._checkpoint_buffer)) > 0,
+            "dropped_diff_count": self._dropped_diff_count,
+            "dropped_checkpoint_count": self._dropped_checkpoint_count,
+            "buffer_hard_cap": self._buffer_hard_cap,
             "config": {
                 "checkpoint_interval_s": self._checkpoint_interval_s,
                 "retention_days": self._retention_days,

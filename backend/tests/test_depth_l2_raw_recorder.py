@@ -5,6 +5,7 @@ mismo code path)."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import tempfile
 import time
@@ -136,7 +137,7 @@ def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
 def test_on_depth_noop_when_not_running() -> None:
     rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt")
     rec.on_depth(_diff_msg(1, 1, 0))
-    assert rec._diff_buffer == []
+    assert len(rec._diff_buffer) == 0
 
 
 def test_checkpoint_due_gates_by_event_timestamp_not_wallclock() -> None:
@@ -342,8 +343,8 @@ def test_is_running_false_after_stop_and_on_depth_stays_noop() -> None:
             assert not (rec is not None and rec.is_running)
 
             rec.on_depth(_diff_msg(5_000, 1, 0, bids=[[50000.0, 1.0]]))
-            assert rec._diff_buffer == []
-            assert rec._checkpoint_buffer == []
+            assert len(rec._diff_buffer) == 0
+            assert len(rec._checkpoint_buffer) == 0
 
     asyncio.run(run())
 
@@ -373,7 +374,7 @@ def test_periodic_flush_persists_buffer_below_buffer_size_threshold() -> None:
 
             await rec._periodic_flush_task
 
-            assert rec._diff_buffer == []  # flush periódico limpió el buffer
+            assert len(rec._diff_buffer) == 0  # flush periódico limpió el buffer
             diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
             assert os.path.exists(diff_path)
 
@@ -638,6 +639,68 @@ def test_stop_releases_writer_marker_on_flush_failure() -> None:
             )
 
     asyncio.run(run())
+
+
+# ── PR3 hardening — C4 unbounded buffers, C6 flush-timestamp premature ────
+
+def test_buffer_hard_cap_drops_oldest_with_warning_when_persistence_stalls(
+    monkeypatch, caplog,
+) -> None:
+    """C4 regression: si la persistencia se cuelga (executor atascado), el
+    buffer NO debe crecer sin límite. Al llegar al hard cap descarta las
+    filas más viejas (drop-oldest) y loguea un warning — nunca pierde datos
+    en silencio."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=5)
+    rec._running = True
+    rec._last_periodic_flush_s = int(time.time())  # evita el flush periódico wall-clock
+
+    def fake_create_task(coro, **_kwargs):
+        coro.close()  # nunca se ejecuta -- simula persistencia colgada
+
+        class _DoneTask:
+            def done(self) -> bool:
+                return True
+
+        return _DoneTask()
+
+    monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+
+    hard_cap = rec._buffer_hard_cap
+    assert hard_cap == 20_000  # MIN_BUFFER_HARD_CAP floor (buffer_size(5)*10 < floor)
+
+    caplog.set_level(logging.WARNING)
+    for i in range(hard_cap + 10):
+        diff = _diff_msg(1000 + i, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]])
+        rec.on_depth(diff, None)
+
+    assert len(rec._diff_buffer) == hard_cap, "el buffer nunca debe superar el hard cap"
+    assert rec._dropped_diff_count == 10
+    assert any("hard cap" in r.message for r in caplog.records)
+    status = rec.get_status()
+    assert status["dropped_diff_count"] == 10
+    assert status["buffer_hard_cap"] == hard_cap
+
+
+def test_periodic_flush_timestamp_not_advanced_when_schedule_fails(monkeypatch) -> None:
+    """C6 regression: si create_task() falla al programar el flush periódico,
+    el timestamp de referencia NO debe avanzar -- si avanzara, el próximo
+    intento quedaría pospuesto en silencio hasta completar
+    PERIODIC_FLUSH_INTERVAL_S (5 min) en vez de reintentar en el próximo tick."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
+    rec._running = True
+    rec._last_periodic_flush_s = 0  # fuerza que el próximo tick sea elegible
+
+    def failing_create_task(coro, **_kwargs):
+        coro.close()
+        raise RuntimeError("no running event loop")
+
+    monkeypatch.setattr(asyncio, "create_task", failing_create_task)
+
+    diff = _diff_msg(1_000_000_000, 1, 0, bids=[[50000.0, 1.0]])
+    rec.on_depth(diff, None)
+
+    assert rec._last_periodic_flush_s == 0, "timestamp no debe avanzar si el schedule falló"
+    assert rec._periodic_flush_task is None
 
 
 def test_status_surfaces_effective_config(tmp_path) -> None:
