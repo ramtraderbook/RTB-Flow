@@ -30,7 +30,7 @@ function fmtBTC(val) {
 
 function fmtTime(ts) {
   if (!ts) return '—'
-  return new Date(ts).toLocaleTimeString('es-ES', { hour12: false })
+  return new Date(ts).toLocaleTimeString('es-AR', { hour12: false })
 }
 
 function fmtUSD(val) {

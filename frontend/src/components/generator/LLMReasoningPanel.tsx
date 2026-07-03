@@ -125,7 +125,7 @@ function fmtLabel(ms: any) {
   if (!ms) return ''
   try {
     const d = new Date(ms)
-    return d.toLocaleDateString('es-ES', { month: '2-digit', day: '2-digit' })
+    return d.toLocaleDateString('es-AR', { month: '2-digit', day: '2-digit' })
   } catch {
     return ''
   }
