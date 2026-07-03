@@ -133,3 +133,65 @@ class TestBootstrap:
         for value in dataclasses.asdict(block).values():
             if isinstance(value, float):
                 assert type(value) is float
+
+
+# ── A3 — montecarlo ──────────────────────────────────────────────────────────
+
+
+class TestMonteCarlo:
+    def test_percentile_rank_within_bounds(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(11)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=500)
+        assert 0.0 <= block.percentile_rank <= 100.0
+        assert 0.0 <= block.p_value <= 1.0
+
+    def test_same_seed_byte_identical(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        rng1 = np.random.default_rng(321)
+        block1 = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng1, n_permutations=500)
+        rng2 = np.random.default_rng(321)
+        block2 = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng2, n_permutations=500)
+
+        assert _asdict_json(block1) == _asdict_json(block2)
+
+    def test_null_sharpe_std_near_zero_documents_invariance(self):
+        """Sharpe of a fixed return set is order-invariant under permutation —
+        this is a sanity bound, not a strict equality, to catch a future 'permute
+        values instead of order' regression."""
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=500)
+        assert block.null_sharpe_std < 1e-9
+
+    def test_takes_shared_rng_not_own(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(15)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(77)
+        state_before = rng.bit_generator.state
+        run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=50)
+        state_after = rng.bit_generator.state
+        assert state_before != state_after
+
+    def test_cast_rule_bare_python_floats(self):
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(20)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(5)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=200)
+        for value in dataclasses.asdict(block).values():
+            if isinstance(value, float):
+                assert type(value) is float
