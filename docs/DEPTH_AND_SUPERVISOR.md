@@ -89,6 +89,16 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   subdirectorios (`diff/` + `checkpoint/`).
 - **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
   orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
+- **⚠️ Rollback UNSAFE tras el fix G6 (`last_u` backfill):** `checkpoint/YYYY-MM-DD.parquet`
+  incluye la columna `last_u` (`final_update_id` del último diff aplicado antes del
+  snapshot — ver `CHECKPOINT_COLS` en el código). Una vez que un binario CON el fix G6
+  escribió/appendeó a un `checkpoint/*.parquet` de un día dado, hacer rollback a un
+  binario PRE-G6 (que no conoce esta columna ni el backfill) sobre ese mismo día es
+  **inseguro**: el código viejo escribe `NaN`/valor sentinela en `last_u` para las filas
+  nuevas en vez de backfillearlo correctamente, contaminando la columna con datos
+  irrecuperables sin re-grabar el día. Si hace falta revertir el binario, no reusar el
+  directorio `checkpoint/` de un día ya tocado por G6 — rotar a uno nuevo o aceptar la
+  pérdida de continuidad de `last_u` para ese día.
 - **API:**
   - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo)
   - `POST /api/recorder/depth-l2-raw/stop` — detiene + flush final → resumen de sesión
