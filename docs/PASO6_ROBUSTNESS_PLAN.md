@@ -219,6 +219,11 @@ UI del Generator hoy — GeneratorPage usa rutas del Generator): lanzar run, pol
   avg DSR > 0.6. WARNING = umbrales más laxos (-60% decay). FAIL = resto.
 - WFE (kiploks): ROBUST ≥ 1.15, ACCEPTABLE 1.06–1.15, WEAK 1.00–1.06, FAIL < 1.00.
 
+**Nota operativa (Familia A, `scripts/run_robustness.py` / API):** los dirs `results/nautilus_*/`
+generados antes del 2026-07-01 no traen `metrics.json["capital"]` poblado (solo
+`initial_capital`) — requieren el override `--capital` (CLI) / `capital` (API body). Los runs
+generados con el motor actual sí lo llevan automáticamente.
+
 ---
 
 ## 9. Plan de implementación por fases (con criterios medibles)
