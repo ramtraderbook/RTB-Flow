@@ -36,7 +36,10 @@ import pytest
 
 from backend_nautilus.data.catalog_helpers import bucketed_depth_from_df, make_instrument
 from backend_nautilus.indicators.depth import depth_actor as depth_actor_mod
-from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
+from backend_nautilus.indicators.depth.depth_actor import (
+    DEPTH_INDICATOR_THROTTLE_S,
+    DepthSnapshotActor,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
@@ -106,17 +109,34 @@ def _levels_match(nautilus_levels: list[dict], legacy_levels: list[dict]) -> str
 @pytest.mark.skipif(not _DATA_AVAILABLE, reason="real depth_snapshots fixture data absent")
 class TestStructuralDomParityRealData:
     def test_eight_recoverable_keys_match_legacy_at_every_timestamp(self):
+        """Throttle-discipline note (G4a, zone-#3): `DepthSnapshotActor.on_data`
+        publishes at most once every `DEPTH_INDICATOR_THROTTLE_S` (sim-time) —
+        rows within the throttle window leave the registry UNCHANGED (stale,
+        from the previous publish). Comparing every input row against a FRESH
+        per-row legacy value (as this test previously did) can compare a stale
+        actor snapshot vs a fresh legacy one when fixture rows are <500ms
+        apart, producing false green/red. Mirrors the throttle-discipline
+        filtering already used in `test_walls_parity.py` /
+        `test_stacking_parity.py`: only compare on rows where the actor
+        actually publishes.
+        """
         df = _load_real_window()
         instrument = make_instrument()
         registry = RegistryAdapter()
         actor = DepthSnapshotActor(registry=registry)
         legacy_dom = DOMProcessor(group_size=depth_actor_mod.GROUP_SIZE)
 
+        last_publish_s = float("-inf")
         first_mismatch: str | None = None
         checked = 0
         for row in df.itertuples(index=False):
             snapshot = bucketed_depth_from_df(row, instrument)
             actor.on_data(snapshot)
+
+            now_s = snapshot.ts_event / 1e9
+            if now_s - last_publish_s < DEPTH_INDICATOR_THROTTLE_S:
+                continue
+            last_publish_s = now_s
 
             bids, asks = _row_to_bids_asks(row)
             legacy_dom.update(bids, asks)
