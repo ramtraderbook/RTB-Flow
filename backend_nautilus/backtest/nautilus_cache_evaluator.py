@@ -28,6 +28,60 @@ from backend_nautilus.backtest.cache import (
 _log = logging.getLogger(__name__)
 
 
+class NautilusCacheDepthUnsupportedError(RuntimeError):
+    """Raised when a strategy's actor plan requires depth actor(s) that the
+    Nautilus-native cache (Cribado) evaluator cannot feed.
+
+    PR4 guard-uniformity follow-up: the original B5 fail-closed guard
+    (`_abort_if_cache_depth_conflict` in scripts/run_backtest_nautilus.py)
+    only ran inside `main()`, so callers that reach this module's public API
+    directly (`scripts/run_batch_nautilus.py`,
+    `scripts/benchmark_nautilus_cache.py` — both via
+    `batch_evaluate_from_nautilus_cache`) bypassed it and a depth strategy
+    crashed downstream with a raw `BacktestInvalidStrategyError` instead of a
+    clean, actionable message. This exception is raised at the shared
+    boundary — `evaluate_from_nautilus_cache` / `batch_evaluate_from_nautilus_cache`
+    — so the check is enforced ONCE for every caller.
+    """
+
+
+def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: str) -> None:
+    """Fail-closed: abort BEFORE any cache load if any of ``strategy_names``
+    requires a SCREENING-tier depth actor (DepthSnapshotActor/WallActor/
+    StackingActor/ExhaustionActor). The Nautilus-native cache carries no
+    ``BucketedDepthSnapshot`` data (5m indicator snapshots only) — a depth
+    strategy screened here would silently run with an always-None depth
+    module. No depth cache is ever built (design D2/D6; only a fresh Replay
+    Nautilus is fidelity-correct for depth today).
+    """
+    from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    # NOTE: strategy_names here are FILENAME (basename) identifiers — the same
+    # convention _build_strategy_context uses (load_strategies(..., strategy_name=name)
+    # filters by filename, not by the internal YAML `name:` field, which is
+    # typically Title Case and does not match).
+    strategies = []
+    for name in strategy_names:
+        loaded = load_strategies(strategies_dir, strategy_name=name)
+        strategies.extend(loaded.values())
+    if not strategies:
+        return
+    plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
+    if not plan.actor_trust_tiers:
+        return
+    depth_actors = sorted(plan.actor_trust_tiers)
+    raise NautilusCacheDepthUnsupportedError(
+        "The Nautilus-native cache (Cribado) evaluator does not support "
+        "depth-dependent strategies.\n"
+        f"  Depth actor(s) required: {', '.join(depth_actors)}\n"
+        f"  Strategy/ies requested: {', '.join(sorted(strategy_names))}\n"
+        "  The cache has no depth data feed (no depth cache exists yet — "
+        "design gap, not a bug). Run a fresh Replay Nautilus instead, or "
+        "remove depth-dependent conditions for screening."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Shared data structures
 # ---------------------------------------------------------------------------
@@ -477,6 +531,10 @@ def evaluate_from_nautilus_cache(
         root = Path(__file__).resolve().parent.parent.parent
         strategies_dir = str(root / "backend" / "signals" / "strategies")
 
+    # Fail-closed depth guard (PR4, guard uniformity) — must run BEFORE any
+    # cache load, for every caller of this public function.
+    _raise_if_depth_actors_required([strategy_name], strategies_dir)
+
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
     cache_ctx = _resolve_cache_context(
         symbol=symbol,
@@ -590,6 +648,12 @@ def batch_evaluate_from_nautilus_cache(
     if not strategies_dir:
         root = Path(__file__).resolve().parent.parent.parent
         strategies_dir = str(root / "backend" / "signals" / "strategies")
+
+    # Fail-closed depth guard (PR4, guard uniformity) — must run BEFORE any
+    # cache load, for every caller of this public function (run_batch_nautilus.py,
+    # benchmark_nautilus_cache.py). One depth strategy aborts the WHOLE batch —
+    # never silently screens the depth one with a None feed.
+    _raise_if_depth_actors_required(strategy_names, strategies_dir)
 
     cache_path = Path(cache_dir) if cache_dir else CACHE_DIR_DEFAULT
     cache_ctx = _resolve_cache_context(

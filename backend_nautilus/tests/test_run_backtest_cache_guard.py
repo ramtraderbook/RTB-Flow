@@ -123,3 +123,110 @@ class TestCacheDepthConflictGuard:
         plan = _build_plan(tmp_path, _NON_DEPTH_STRATEGY_NAME, _NON_DEPTH_STRATEGY_YAML)
 
         _abort_if_cache_depth_conflict(plan, use_nautilus_cache=False)
+
+
+# ── Shared-boundary guard (PR4, guard uniformity follow-up) ──────────────────
+#
+# The B5 guard above lives only in run_backtest_nautilus.py::main(). Callers
+# that go straight to the cache evaluator boundary — scripts/run_batch_nautilus.py
+# and scripts/benchmark_nautilus_cache.py, both via batch_evaluate_from_nautilus_cache —
+# bypass it entirely. A depth strategy there previously crashed downstream with
+# a raw BacktestInvalidStrategyError instead of this guard's clean message.
+# Move the check into the shared boundary (nautilus_cache_evaluator.py) so it
+# is enforced ONCE for every caller.
+
+def _write_strategy(tmp_path: Path, yaml_name: str, yaml_text: str) -> Path:
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / f"{yaml_name}.yaml").write_text(yaml_text, encoding="utf-8")
+    return strategies_dir
+
+
+class TestSharedBoundaryDepthGuard:
+    """Guard-uniformity follow-up — the depth+cache conflict must abort at the
+    shared nautilus_cache_evaluator.py boundary, not just in the CLI entrypoint."""
+
+    def test_evaluate_from_nautilus_cache_raises_for_depth_strategy(self, tmp_path):
+        from backend_nautilus.backtest.nautilus_cache_evaluator import (
+            NautilusCacheDepthUnsupportedError,
+            evaluate_from_nautilus_cache,
+        )
+
+        strategies_dir = _write_strategy(
+            tmp_path, _DEPTH_STRATEGY_NAME, _DEPTH_STRATEGY_YAML
+        )
+
+        with pytest.raises(NautilusCacheDepthUnsupportedError) as exc_info:
+            evaluate_from_nautilus_cache(
+                _DEPTH_STRATEGY_NAME,
+                "2026-01-01",
+                "2026-01-01",
+                strategies_dir=str(strategies_dir),
+                cache_dir=str(tmp_path / "cache"),
+            )
+
+        assert "DepthSnapshotActor" in str(exc_info.value)
+        assert "cache" in str(exc_info.value).lower()
+
+    def test_batch_evaluate_from_nautilus_cache_raises_for_depth_strategy(self, tmp_path):
+        from backend_nautilus.backtest.nautilus_cache_evaluator import (
+            NautilusCacheDepthUnsupportedError,
+            batch_evaluate_from_nautilus_cache,
+        )
+
+        strategies_dir = _write_strategy(
+            tmp_path, _DEPTH_STRATEGY_NAME, _DEPTH_STRATEGY_YAML
+        )
+
+        with pytest.raises(NautilusCacheDepthUnsupportedError) as exc_info:
+            batch_evaluate_from_nautilus_cache(
+                [_DEPTH_STRATEGY_NAME],
+                "2026-01-01",
+                "2026-01-01",
+                strategies_dir=str(strategies_dir),
+                cache_dir=str(tmp_path / "cache"),
+            )
+
+        assert "DepthSnapshotActor" in str(exc_info.value)
+
+    def test_batch_evaluate_from_nautilus_cache_mixed_batch_raises(self, tmp_path):
+        """One depth strategy in a batch of many must abort the WHOLE batch —
+        never silently screen the depth one with a None feed."""
+        from backend_nautilus.backtest.nautilus_cache_evaluator import (
+            NautilusCacheDepthUnsupportedError,
+            batch_evaluate_from_nautilus_cache,
+        )
+
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir(parents=True, exist_ok=True)
+        (strategies_dir / f"{_DEPTH_STRATEGY_NAME}.yaml").write_text(
+            _DEPTH_STRATEGY_YAML, encoding="utf-8"
+        )
+        (strategies_dir / f"{_NON_DEPTH_STRATEGY_NAME}.yaml").write_text(
+            _NON_DEPTH_STRATEGY_YAML, encoding="utf-8"
+        )
+
+        with pytest.raises(NautilusCacheDepthUnsupportedError):
+            batch_evaluate_from_nautilus_cache(
+                [_DEPTH_STRATEGY_NAME, _NON_DEPTH_STRATEGY_NAME],
+                "2026-01-01",
+                "2026-01-01",
+                strategies_dir=str(strategies_dir),
+                cache_dir=str(tmp_path / "cache"),
+            )
+
+    def test_batch_evaluate_from_nautilus_cache_non_depth_only_is_unaffected(self, tmp_path):
+        """A non-depth batch must not even reach cache loading in this guard —
+        confirms the guard is scoped to depth-requiring plans only."""
+        from backend_nautilus.backtest.nautilus_cache_evaluator import (
+            _raise_if_depth_actors_required,
+        )
+
+        strategies_dir = _write_strategy(
+            tmp_path, _NON_DEPTH_STRATEGY_NAME, _NON_DEPTH_STRATEGY_YAML
+        )
+
+        # Must not raise.
+        _raise_if_depth_actors_required(
+            [_NON_DEPTH_STRATEGY_NAME], strategies_dir=str(strategies_dir)
+        )
