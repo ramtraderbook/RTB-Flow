@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useAnalysis from '../hooks/useAnalysis'
+import { stripSignalEmoji } from '../utils/textFormat'
 
 // ── Vista activa: 'current' | 'history' ──────────────────────────────────────
 const VIEWS = { CURRENT: 'current', HISTORY: 'history' }
@@ -715,7 +716,7 @@ function HistoryPanel({ history, historyLoading, onLoad, onBack }) {
         const confColor = conf === 'ALTA' ? '#22c55e' : conf === 'MEDIA' ? '#f59e0b' : '#ef4444'
         const signal = exec.trade_signal || ''
         // Quitar emojis de señal para truncar limpio
-        const signalClean = signal.replace(/^[🔍⚠️]\s*/, '')
+        const signalClean = stripSignalEmoji(signal)
         const usage = item.llm_usage || {}
 
         return (

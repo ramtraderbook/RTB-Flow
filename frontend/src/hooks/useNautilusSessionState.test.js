@@ -133,3 +133,49 @@ describe('useNautilusSessionState — session-switch race (FIX 3)', () => {
     expect(global.fetch).not.toHaveBeenCalled()
   })
 })
+
+describe('useNautilusSessionState — keepOffline option (JD R3 FIX 1)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('with keepOffline: true, an offline snapshot is exposed as state (trade_history readable)', async () => {
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ status: 'offline', trade_history: [{ id: 1 }] }),
+    }))
+
+    const { result } = renderHook(() =>
+      useNautilusSessionState('stopped_session', { keepOffline: true }),
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(result.current.state).not.toBeNull()
+    expect(result.current.state.trade_history).toEqual([{ id: 1 }])
+  })
+
+  it('with keepOffline: false (default), an offline snapshot is nulled to the waiting placeholder', async () => {
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ status: 'offline', trade_history: [{ id: 1 }] }),
+    }))
+
+    const { result } = renderHook(() => useNautilusSessionState('stopped_session'))
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(result.current.state).toBeNull()
+  })
+})

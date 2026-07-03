@@ -155,6 +155,24 @@ describe('matchTrades', () => {
     expect(result.unmatchedBacktest[0].id).toBe(2)
   })
 
+  it('2.10 global-nearest assignment: an earlier backtest trade must not steal a paper trade that belongs to a later one (JD R3 FIX 2)', () => {
+    // bt1@T, bt2@T+50s, pt@T+45s, tolerance 60s.
+    // Greedy-by-backtest-order would match bt1<->pt (Δ45s) leaving bt2 orphaned,
+    // even though bt2<->pt (Δ5s) is the objectively closer pairing.
+    const b = [
+      bt(1, { entry_time: 1700000000000 }),
+      bt(2, { entry_time: 1700000000000 + 50_000 }),
+    ]
+    const p = [pt(1, { entry_time: 1700000000000 + 45_000 })]
+    const result = matchTrades(b, p, 60_000)
+    expect(result.matched).toHaveLength(1)
+    expect(result.matched[0].backtestTrade.id).toBe(2)
+    expect(result.matched[0].paperTrade.id).toBe(1)
+    expect(result.unmatchedBacktest).toHaveLength(1)
+    expect(result.unmatchedBacktest[0].id).toBe(1)
+    expect(result.unmatchedPaper).toHaveLength(0)
+  })
+
   it('2.9 empty inputs produce no matches and no errors', () => {
     expect(matchTrades([], [])).toEqual({ matched: [], unmatchedBacktest: [], unmatchedPaper: [] })
 
