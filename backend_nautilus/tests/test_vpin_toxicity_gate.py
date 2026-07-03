@@ -34,7 +34,8 @@ from backend_nautilus.signals.models import SignalCondition, Strategy
 from backend_nautilus.signals.strategy_loader import load_strategies
 from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
 
-STRATEGIES_DIR = "C:/Users/ramir/AppData/Local/Temp/rtb-flow-vpin/backend/signals/strategies"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STRATEGIES_DIR = str(PROJECT_ROOT / "backend" / "signals" / "strategies")
 REFERENCE_STRATEGY_NAME = "VPIN_Toxicity_Gate_Scalp_Long"
 
 

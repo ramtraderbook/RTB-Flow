@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 25 actors: 11 General + 12 OrderFlow + 1 Technical + Strategy.
+Currently wires 25 actors: 10 General + 14 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (

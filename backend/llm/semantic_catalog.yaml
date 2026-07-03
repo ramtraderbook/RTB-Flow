@@ -6460,10 +6460,11 @@ orderflow:
     role_hint: context
     data_type: float
     semantic_description: >
-      Trades por segundo del último bucket de 10s sim-time cerrado (stream
-      global, sin sufijo TF). No es un duplicado de trades_{tf}_zscore
-      (bar-close) — expone ráfagas intrabar que un cierre de barra 5m/15m no
-      captura.
+      Trades por segundo del bucket de 10s sim-time con MAYOR actividad
+      (pico) dentro del batch de add_trade() más reciente (stream global,
+      sin sufijo TF) — no necesariamente el último bucket cerrado del
+      batch. No es un duplicado de trades_{tf}_zscore (bar-close) — expone
+      ráfagas intrabar que un cierre de barra 5m/15m no captura.
   - name: "trade_velocity_z"
     horizon: scalping
     family: orderflow_event
