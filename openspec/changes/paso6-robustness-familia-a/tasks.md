@@ -36,6 +36,12 @@ Tests live in `backend_nautilus/tests/` (own `pytest.ini`; root `pytest.ini` onl
 - [x] `contracts.py`: define frozen dataclasses `Trade`, `EquityPoint`, `RunInputs` (input
       models) and `RunIdentity`, `BootstrapBlock`, `MonteCarloBlock`, `OverfitStats`,
       `WhatIfBlock`, `RobustnessReport` (output models) exactly per design.md §2a/§2b.
+      `Trade` carries the full 21-field spec set (`id`, `strategy_name`, `direction`,
+      `entry_time`, `exit_time`, `entry_price`, `exit_price`, `exit_reason`, `pnl_gross`,
+      `pnl_net`, `pnl_pct`, `duration_seconds`, `max_favorable`, `max_adverse`,
+      `convergence_score`, `market_mode`, `position_size_usdt`, `leverage`, `entry_fee`,
+      `exit_fee`, `is_partial`) — `spec.md` (Artifact Loader requirement) is authoritative
+      on this list, not this task line.
 - [x] Add a local `RobustnessInputError` exception in `contracts.py` (or a dedicated
       `errors.py` if preferred) — used by the loader for missing/malformed artifacts.
 - [x] Document the **numpy→python casting rule** as a docstring/comment in `contracts.py`:

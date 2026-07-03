@@ -22,11 +22,12 @@ _TRADES_FILE = "trades.json"
 _METRICS_FILE = "metrics.json"
 _EQUITY_FILE = "equity.json"
 
-# Keys conocidas del dataclass Trade — el resto del JSON (strategy_name,
-# max_favorable, max_adverse, convergence_score, market_mode,
-# position_size_usdt, leverage, ...) se ignora (parseo tolerante).
+# Keys del dataclass Trade — el set completo de 21 campos que exige
+# spec.md (Artifact Loader). Parseo tolerante via `.get(...)`: cualquier
+# key extra del JSON que no este declarada aca se ignora.
 _TRADE_FIELDS = (
     "id",
+    "strategy_name",
     "direction",
     "entry_time",
     "exit_time",
@@ -37,6 +38,12 @@ _TRADE_FIELDS = (
     "pnl_net",
     "pnl_pct",
     "duration_seconds",
+    "max_favorable",
+    "max_adverse",
+    "convergence_score",
+    "market_mode",
+    "position_size_usdt",
+    "leverage",
     "entry_fee",
     "exit_fee",
     "is_partial",

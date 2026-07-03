@@ -39,12 +39,15 @@ class RobustnessInputError(Exception):
 class Trade:
     """Un trade cerrado, tal como lo escribe `_save_outputs()` en trades.json.
 
-    Parseo tolerante: `loader.py` solo lee las keys declaradas aca via
-    `.get(...)`; cualquier key extra del JSON (ej. `strategy_name`,
-    `max_favorable`, `market_mode`) se ignora.
+    Espeja el set completo de 21 campos que exige el contrato del Artifact
+    Loader en `openspec/changes/paso6-robustness-familia-a/specs/
+    robustness-analysis/spec.md` — spec.md es la fuente autoritativa sobre
+    el contrato de `Trade`. `loader.py` lee cada key declarada aca via
+    `.get(...)`.
     """
 
     id: int
+    strategy_name: str
     direction: str  # "LONG" | "SHORT"
     entry_time: int  # ms
     exit_time: int  # ms
@@ -55,6 +58,12 @@ class Trade:
     pnl_net: float  # ← campo base de la serie de returns (returns.py)
     pnl_pct: float
     duration_seconds: float | None
+    max_favorable: float | None
+    max_adverse: float | None
+    convergence_score: int
+    market_mode: str
+    position_size_usdt: float
+    leverage: int
     entry_fee: float
     exit_fee: float
     is_partial: bool

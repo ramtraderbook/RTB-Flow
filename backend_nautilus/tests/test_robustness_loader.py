@@ -22,6 +22,7 @@ FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "robustness_mi
 
 _TRADE_FIELDS = (
     "id",
+    "strategy_name",
     "direction",
     "entry_time",
     "entry_price",
@@ -32,6 +33,12 @@ _TRADE_FIELDS = (
     "pnl_net",
     "pnl_pct",
     "duration_seconds",
+    "max_favorable",
+    "max_adverse",
+    "convergence_score",
+    "market_mode",
+    "position_size_usdt",
+    "leverage",
     "entry_fee",
     "exit_fee",
     "is_partial",
@@ -48,6 +55,17 @@ def test_valid_load_populates_all_trade_fields_and_capital():
     for trade in inputs.trades:
         for field in _TRADE_FIELDS:
             assert getattr(trade, field) is not None or field == "duration_seconds"
+
+    # Cross-check contra el fixture crudo (los 21 campos del spec) para el
+    # trade id=1, sin depender del orden del JSON en disco.
+    fixture_path = os.path.join(FIXTURE_DIR, "trades.json")
+    with open(fixture_path, "r", encoding="utf-8") as fh:
+        raw_trades = json.load(fh)
+    raw_trade_1 = next(t for t in raw_trades if t["id"] == 1)
+
+    trade_1 = next(t for t in inputs.trades if t.id == 1)
+    for field in _TRADE_FIELDS:
+        assert getattr(trade_1, field) == raw_trade_1[field]
 
     assert len(inputs.equity) == 6
     first_point = inputs.equity[0]
