@@ -1,0 +1,143 @@
+# Tasks — nautilus-depth-backtest-feed-and-hardening
+
+Strict TDD is ENABLED for `backend_nautilus/`: write the failing test first, then the code.
+Legacy `backend/` fixes: add/extend a regression test in the same work unit.
+
+Test commands (exact):
+- Nautilus: `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/<file> -v`
+- Legacy: `python -m pytest backend/tests/<file> -v`
+- Prefer SINGLE files; broad `-k` runs can hang on this Windows/git-bash env.
+
+Conventional commits only. NEVER Co-Authored-By / AI attribution. NEVER build after changes.
+Chain strategy: stacked-to-main. One PR per section below.
+
+---
+
+## PR1 — CRITICAL: feed depth into the backtest + E2E test  (has delta spec)
+
+- [ ] 1.1 (TDD red) Write E2E integration test `backend_nautilus/tests/test_backtest_depth_feed_e2e.py`:
+      build a plan from a depth-key strategy, run the REAL production feed path, assert the
+      engine received `BucketedDepthSnapshot` AND ≥1 depth registry key is non-None. Confirm
+      it FAILS on current master (no feed call site).
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_backtest_depth_feed_e2e.py -v`
+- [ ] 1.2 (TDD red) Add a non-depth control assertion (same test file): non-depth plan →
+      feeder NOT invoked, add_data sequence unchanged (byte-identical guard).
+      Test: same file.
+- [ ] 1.3 (green) In `scripts/run_backtest_nautilus.py`, add the per-day depth feed in the
+      catalog loop (~before `engine.sort_data()` at line ~1624), gated on
+      `plan.actor_trust_tiers` being non-empty. Call `add_depth_data_to_engine(engine,
+      DATA_DIR, args.symbol, <day range>)`.
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_backtest_depth_feed_e2e.py -v`
+- [ ] 1.4 (green) Same feed in the non-catalog loop (~before `engine.sort_data()` at line
+      ~1673), same predicate. Ensure no double-feed and per-day range correctness.
+      Test: same file.
+- [ ] 1.5 (verify byte-identical) Confirm non-depth control passes and the existing
+      `test_engine_runner_depth_wireup.py` still passes.
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_engine_runner_depth_wireup.py -v`
+- [ ] 1.6 Open PR1 (stacked-to-main) with Chain Context + dependency diagram (📍 PR1).
+      Fresh-context review required (fidelity-critical path).
+
+---
+
+## PR2 — promotion honesty (trust-tier-aware status)
+
+- [ ] 2.1 (TDD red) Add test in `backend_nautilus/tests/` (extend actor-planner tests):
+      a plan with a depth actor and empty `unsupported` MUST NOT report a promotable
+      `VALIDATED`; it MUST surface SCREENING / non-promotable. A non-depth VALIDATED plan
+      stays promotable. Assert coverage% unchanged.
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_actor_planner.py -v`
+      (use the actual planner test file if named differently)
+- [ ] 2.2 (green) In `actor_planner.py`, make `validation_status` trust-aware OR add an
+      explicit `is_promotable` field: when any planned actor is SCREENING tier
+      (`actor_trust_tiers` non-empty), the status is non-promotable. Keep coverage%
+      reporting intact.
+      Test: same file.
+- [ ] 2.3 (green) Update CLI/report consumers in `scripts/run_backtest_nautilus.py`
+      (the `actor_plan` metadata printout ~752-799 and validation gate ~1238-1255) plus any
+      promotion gate/report reading `validation_status`, so screening depth plans display
+      and gate as non-promotable.
+      Test: re-run 2.1 + any consumer test touched.
+- [ ] 2.4 Open PR2 (stacked-to-main) with Chain Context + dependency diagram (📍 PR2).
+
+---
+
+## PR3 — L2 raw recorder hardening  (`backend/recorder/depth_l2_raw_recorder.py` + `backend/main.py`)
+
+- [ ] 3.1 (C1, TDD red) Regression test: two diffs with the SAME `timestamp` but distinct
+      `u` are BOTH retained (no silent drop).
+      Test: `python -m pytest backend/tests/test_depth_l2_raw_recorder.py -v`
+- [ ] 3.2 (C1, green) Change dedup from `drop_duplicates(subset=["timestamp"])` (line ~294)
+      to `(timestamp, U, u, pu)` or append-only. Test: same file.
+- [ ] 3.3 (C2, TDD red) Test: `stop()` flush failure still releases the writer marker
+      (lock not left held) and preserves the failure signal.
+      Test: same file.
+- [ ] 3.4 (C2, green) Ensure `_release_writer_marker()` runs on the exception path
+      (lines ~496-512), without swallowing the failure. Test: same file.
+- [ ] 3.5 (C3) First VERIFY whether an outer handler guard already wraps the depth handler;
+      if not, wrap the L2 tap in `backend/main.py:431-435` in try/except with rate-limited
+      logging, continue on error, keep O(1). Add/extend a test that a tap exception does not
+      kill the handler. Test: `python -m pytest backend/tests/<depth handler test> -v`
+- [ ] 3.6 (C4) Bound `_diff_buffer`/`_checkpoint_buffer` (~line 91) with `deque(maxlen=...)`
+      + drop/self-disable backpressure when persistence stalls. Test: buffer-cap regression.
+- [ ] 3.7 (C5) Reduce `_checkpoint_row` full-book sort cost OR correct the docstring/contract
+      that claims O(1). Test/bench note in the same unit.
+- [ ] 3.8 (C6) Update `_last_periodic_flush_s` (~179-186) ONLY after `create_task` succeeds,
+      so a failed schedule does not silently delay the next flush 5 min. Test: schedule-fail
+      path does not advance the timestamp.
+- [ ] 3.9 Open PR3 (stacked-to-main) with Chain Context + dependency diagram (📍 PR3).
+      Fresh-context review required (WS live-data handler). If diff breaches 400 lines,
+      split C1-C3 (data integrity) from C4-C6 (resource/robustness).
+
+---
+
+## PR4 — API + supervisor recovery  (`backend/api/routes.py` + `scripts/supervisor.py`)
+
+- [ ] 4.1 (D1, TDD red) Test: stop endpoint returns a RETRIABLE status (not blanket 409) for
+      stop_failed/dirty state, distinct from already_stopped.
+      Test: `python -m pytest backend/tests/<routes test> -v`
+- [ ] 4.2 (D1, green) In `routes.py` (~1548) distinguish already_stopped vs retriable
+      failure. Test: same.
+- [ ] 4.3 (D2, TDD red) Test: start path differentiates "already running" from
+      "writer_lock busy" (no false success).
+      Test: routes test + `python -m pytest backend/tests/<supervisor test> -v`
+- [ ] 4.4 (D2, green) Fix `routes.py` (~1531) + `supervisor.py` (~921) so writer-lock-busy
+      is not reported as already-active. Test: same.
+- [ ] 4.5 (D3) Gate `supervisor.py` `cmd_stop` success message on `body["status"]=="stopped"`,
+      not HTTP 200 (~2205). Test: supervisor test.
+- [ ] 4.6 (D4) Add a CLI to clear a stale writer marker (escape hatch for sibling-clone
+      zombie) + surface writer-lock-occupied in `cmd_status`. Test: supervisor test.
+- [ ] 4.7 (D5) Allow the L2 restart-fails threshold to be tuned independently of the
+      recorder alias, OR document it as intentional. Test/doc note in the same unit.
+- [ ] 4.8 Open PR4 (stacked-to-main) with Chain Context + dependency diagram (📍 PR4).
+
+---
+
+## PR5 — test teeth  (`backend_nautilus/tests/`)
+
+- [ ] 5.1 (E1) Add a Z_SIG threshold-mutation test to `test_stacking_parity.py` analogous
+      to walls/exhaustion (a mutated Z_SIG must break parity).
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_stacking_parity.py -v`
+- [ ] 5.2 (E1) Reimplement `_bucket`/`_build_population`/`BucketDeltaTracker` AD-HOC in the
+      test (drop the imports at lines 35-49) OR add a dedicated primitive-level mutation
+      test; correct the overstated-independence docstring (lines 8-12). Test: same file.
+- [ ] 5.3 (E2) Tighten the legacy stacking cross-check tolerance from 2× (~line 351) to a
+      defensible bound, OR document why loose is required. Test: same file.
+- [ ] 5.4 (E3) Add a runtime monkeypatch wall-clock gate for the 4 depth actors
+      (`DepthSnapshotActor`, `WallActor`, `StackingActor`, `ExhaustionActor`), analogous to
+      the orderflow runtime gate (beyond the static AST scan in
+      `test_no_wall_clock_backtest_paths.py`).
+      Test: `.../python.exe -m pytest backend_nautilus/tests/<new wall-clock runtime gate> -v`
+- [ ] 5.5 (E4) Add a skipif/precondition guard to
+      `test_window_is_time_evicted_not_count_capped_on_busy_real_data` asserting fixture
+      density, so it cannot pass/fail for the wrong reason.
+      Test: `.../python.exe -m pytest backend_nautilus/tests/<that file> -v`
+- [ ] 5.6 Open PR5 (stacked-to-main) with Chain Context + dependency diagram (📍 PR5).
+
+---
+
+## Review Workload Forecast (carried from proposal)
+- Estimated changed lines (all 5 PRs): ~700-1000. 400-line budget risk: **High**.
+- Chained PRs recommended: **Yes** (stacked-to-main).
+- Decision needed before apply: **Yes** — confirm per-PR size discipline; PR3 is the
+  split-risk slice (may itself split C1-C3 / C4-C6).
+- Fresh-context review required for PR1 (fidelity path) and PR3 (WS handler).
