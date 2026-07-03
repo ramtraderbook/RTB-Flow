@@ -156,23 +156,54 @@ Chain strategy: stacked-to-main. One PR per section below.
 
 ## PR5 — test teeth  (`backend_nautilus/tests/`)
 
-- [ ] 5.1 (E1) Add a Z_SIG threshold-mutation test to `test_stacking_parity.py` analogous
+- [x] 5.1 (E1) Add a Z_SIG threshold-mutation test to `test_stacking_parity.py` analogous
       to walls/exhaustion (a mutated Z_SIG must break parity).
       Test: `.../python.exe -m pytest backend_nautilus/tests/test_stacking_parity.py -v`
-- [ ] 5.2 (E1) Reimplement `_bucket`/`_build_population`/`BucketDeltaTracker` AD-HOC in the
+      `test_mutation_z_sig_threshold_change_fails_the_gate` — monkeypatches
+      `stacking_actor_mod.Z_SIG` to 999.0; the `_RefStackingState` reference keeps its own
+      module-load-time `Z_SIG` import, so the two diverge. RED-proven: with a no-op
+      mutation (Z_SIG left at 2.0) the same comparison reports `first_mismatch=None`,
+      confirming the test isn't vacuously true.
+- [x] 5.2 (E1) Reimplement `_bucket`/`_build_population`/`BucketDeltaTracker` AD-HOC in the
       test (drop the imports at lines 35-49) OR add a dedicated primitive-level mutation
       test; correct the overstated-independence docstring (lines 8-12). Test: same file.
-- [ ] 5.3 (E2) Tighten the legacy stacking cross-check tolerance from 2× (~line 351) to a
+      Chose the dedicated-primitive-test path (kept the shared imports — `BucketDeltaTracker`
+      is production-critical shared state, ad-hoc reimplementation would itself be a fidelity
+      risk). Added `test_bucket_and_build_population_primitives_are_independently_correct`
+      (hardcoded expected bucket/population values, independent of any actor/reference
+      comparison). Docstring corrected to state honestly that `_bucket`/`_build_population`/
+      `BucketDeltaTracker` ARE shared with production — only the significance/window/
+      aggregation logic in `_RefStackingState` is independently reimplemented.
+- [x] 5.3 (E2) Tighten the legacy stacking cross-check tolerance from 2× (~line 351) to a
       defensible bound, OR document why loose is required. Test: same file.
-- [ ] 5.4 (E3) Add a runtime monkeypatch wall-clock gate for the 4 depth actors
+      Tightened `* 2` (200% slack) to `* 0.05` (5%). Empirically verified the delta-derived
+      bid volume is EXACT (ratio 1.0) on the 100-row fixture (both actor and legacy consume
+      the same `BucketDeltaTracker` delta stream); the only documented divergence source is
+      legacy's `_events` `deque(maxlen=2000)` count-cap vs the actor's unbounded time-evicted
+      window, which this fixture size never triggers. 5% keeps headroom for that theoretical
+      case without masking a real threshold-model regression.
+- [x] 5.4 (E3) Add a runtime monkeypatch wall-clock gate for the 4 depth actors
       (`DepthSnapshotActor`, `WallActor`, `StackingActor`, `ExhaustionActor`), analogous to
       the orderflow runtime gate (beyond the static AST scan in
       `test_no_wall_clock_backtest_paths.py`).
-      Test: `.../python.exe -m pytest backend_nautilus/tests/<new wall-clock runtime gate> -v`
-- [ ] 5.5 (E4) Add a skipif/precondition guard to
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_depth_actors_no_wall_clock_runtime.py -v`
+      New file, parametrized over the 4 actors; monkeypatches `time.time`/`time.monotonic`/
+      `datetime.datetime.now` to raise, drives `on_data()` with real fixture snapshots. All 4
+      pass (none of the 4 actor modules import `time`/`datetime` at all — confirmed by grep).
+      RED-proven: temporarily injected a `time.time()` call into `StackingActor.on_data`
+      (reverted, `git diff` clean afterward) and confirmed the gate fails with `TimeLeakError`.
+- [x] 5.5 (E4) Add a skipif/precondition guard to
       `test_window_is_time_evicted_not_count_capped_on_busy_real_data` asserting fixture
       density, so it cannot pass/fail for the wrong reason.
-      Test: `.../python.exe -m pytest backend_nautilus/tests/<that file> -v`
+      Test: `.../python.exe -m pytest backend_nautilus/tests/test_window_is_time_evicted_not_count_capped_on_busy_real_data -v`
+      Added a density precondition using a FRESH `BucketDeltaTracker` fed in parallel to
+      count total deltas produced — deliberately NOT measured off `actor._events` itself,
+      since that is exactly the state a count-cap bug truncates (gating on it would SKIP,
+      not FAIL, the moment the bug reappears — caught this during verification). Skips with
+      an explicit reason if the fixture produces <= 2000 deltas. RED-proven: temporarily
+      reintroduced `deque(maxlen=2000)` in `StackingActor.__init__` (reverted, `git diff`
+      clean afterward) and confirmed the test correctly FAILS (span 145.0s <= 150.0s), not
+      skips.
 - [ ] 5.6 Open PR5 (stacked-to-main) with Chain Context + dependency diagram (📍 PR5).
 
 ---
