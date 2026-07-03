@@ -77,40 +77,62 @@ export function matchTrades(backtestTrades = [], paperTrades = [], toleranceMs =
   const btNorm = stableSort((backtestTrades || []).map(normalize))
   const ptNorm = stableSort((paperTrades || []).map(normalize))
 
-  const usedPaper = new Set()
-  const usedBacktest = new Set()
-  const matched = []
-
+  // Build every viable (backtest, paper) candidate pair within tolerance and
+  // matching direction, then assign greedily starting from the globally
+  // closest pair (smallest |Δt|) instead of iterating backtest trades in
+  // temporal order. Iterating by backtest order lets an earlier backtest
+  // trade "steal" a paper trade that is objectively closer to a later
+  // backtest trade (see test 2.10, JD R3 FIX 2) — global-nearest-first avoids
+  // that by only ever consuming a pair once both sides are still free.
+  const candidates = []
   for (const b of btNorm) {
-    let best = null
-    let bestDelta = Infinity
-
+    if (Number.isNaN(b._epoch)) continue
     for (const p of ptNorm) {
-      if (usedPaper.has(p)) continue
+      if (Number.isNaN(p._epoch)) continue
       if ((b.direction || '').toUpperCase() !== (p.direction || '').toUpperCase()) continue
-      if (Number.isNaN(b._epoch) || Number.isNaN(p._epoch)) continue
 
       const delta = Math.abs(p._epoch - b._epoch)
       if (delta > toleranceMs) continue
 
-      if (
-        best === null ||
-        delta < bestDelta ||
-        (delta === bestDelta && (p._epoch < best._epoch || (p._epoch === best._epoch && (p.id ?? 0) < (best.id ?? 0))))
-      ) {
-        best = p
-        bestDelta = delta
-      }
-    }
-
-    if (best !== null) {
-      usedPaper.add(best)
-      usedBacktest.add(b)
-      const backtestTrade = stripEpoch(b)
-      const paperTrade = stripEpoch(best)
-      matched.push({ backtestTrade, paperTrade, deltas: computeDeltas(backtestTrade, paperTrade) })
+      candidates.push({ b, p, delta })
     }
   }
+
+  // Deterministic ordering: smallest delta first; ties broken by backtest
+  // epoch/id, then paper epoch/id, so repeated runs on the same input always
+  // produce the same assignment.
+  candidates.sort((x, y) => {
+    if (x.delta !== y.delta) return x.delta - y.delta
+    if (x.b._epoch !== y.b._epoch) return x.b._epoch - y.b._epoch
+    const xbId = x.b.id ?? 0
+    const ybId = y.b.id ?? 0
+    if (xbId !== ybId) return xbId - ybId
+    if (x.p._epoch !== y.p._epoch) return x.p._epoch - y.p._epoch
+    const xpId = x.p.id ?? 0
+    const ypId = y.p.id ?? 0
+    return xpId - ypId
+  })
+
+  const usedPaper = new Set()
+  const usedBacktest = new Set()
+  const rawMatches = []
+
+  for (const { b, p } of candidates) {
+    if (usedBacktest.has(b) || usedPaper.has(p)) continue
+    usedBacktest.add(b)
+    usedPaper.add(p)
+    rawMatches.push({ b, p })
+  }
+
+  // Preserve chronological order of backtest trades in the matched output
+  // (candidate order above was delta-sorted for assignment, not for display).
+  rawMatches.sort((x, y) => btNorm.indexOf(x.b) - btNorm.indexOf(y.b))
+
+  const matched = rawMatches.map(({ b, p }) => {
+    const backtestTrade = stripEpoch(b)
+    const paperTrade = stripEpoch(p)
+    return { backtestTrade, paperTrade, deltas: computeDeltas(backtestTrade, paperTrade) }
+  })
 
   const unmatchedBacktest = btNorm.filter((b) => !usedBacktest.has(b)).map(stripEpoch)
   const unmatchedPaper = ptNorm.filter((p) => !usedPaper.has(p)).map(stripEpoch)
