@@ -10,8 +10,9 @@
  *   isConnected — true while the WS connection is open
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { WS_BASE } from '../config/endpoints'
 
-const WS_URL = `ws://${window.location.hostname}:8000/ws/nautilus/live`
+const WS_URL = `${WS_BASE}/ws/nautilus/live`
 const THROTTLE_MS = 250   // max 4 updates/s
 const BACKOFF_BASE_MS = 1_000
 const BACKOFF_MAX_MS = 30_000

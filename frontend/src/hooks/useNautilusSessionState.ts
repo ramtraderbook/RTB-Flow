@@ -19,11 +19,10 @@
  *                 null placeholder).
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { API_BASE as BASE_URL } from '../config/endpoints'
 
 const POLL_MS = 500
 const THROTTLE_MS = 250  // max 4 updates/s
-
-const BASE_URL = `http://${window.location.hostname}:8000`
 
 export interface UseNautilusSessionStateResult {
   state: any | null
