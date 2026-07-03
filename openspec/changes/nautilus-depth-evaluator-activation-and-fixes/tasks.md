@@ -52,17 +52,17 @@ Test runners (single files only — broad `-k` hangs on Windows/git-bash):
 
 ## PR3 — B2 + B3: depth actor correctness + honesty (nautilus)
 
-- [ ] 3.1 (B2, RED) Test: empty-asks snapshot → `dom_best_ask` is None (not `{price:0.0,qty:0.0}`),
+- [x] 3.1 (B2, RED) Test: empty-asks snapshot → `dom_best_ask` is None (not `{price:0.0,qty:0.0}`),
   one-time warning idiom. Confirm FAILS.
   `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_depth_actor.py -v`
-- [ ] 3.2 (B2, GREEN) In `depth_actor.py` ~:82 publish `dom_best_ask=None` (or omit) when asks is
+- [x] 3.2 (B2, GREEN) In `depth_actor.py` ~:82 publish `dom_best_ask=None` (or omit) when asks is
   empty, mirroring the None-key + one-time-warning pattern. Rerun 3.1.
-- [ ] 3.3 (B3, RED) Independent-reference test in `test_walls_parity.py`: reimplement
+- [x] 3.3 (B3, RED) Independent-reference test in `test_walls_parity.py`: reimplement
   `_ref_thick_wall` WITHOUT the actor's logic (or add a dedicated adjacency mutation test); a
   gapped-bucket fixture (3 non-adjacent thick buckets) must make the un-fixed actor over-fire and
   the test catch it. Confirm FAILS on current code.
   `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_walls_parity.py -v`
-- [ ] 3.4 (B3, GREEN) In `wall_actor.py` `_detect_thick_wall` (~:102-116) reset `consecutive` when
+- [x] 3.4 (B3, GREEN) In `wall_actor.py` `_detect_thick_wall` (~:102-116) reset `consecutive` when
   `abs(price - prev_price) != GROUP_SIZE` (enforce $100 adjacency). Rerun 3.3.
 - [ ] 3.5 Open PR3 (stacked on PR2). Confirm determinism unchanged.
 
