@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""CLI for RTB-Flow Familia A robustness analysis (post-processing, offline).
+
+Reads `trades.json` / `metrics.json` / `equity.json` from an existing
+`results/nautilus_*/` directory (written by `run_backtest_nautilus.py`),
+computes bootstrap CIs, Monte Carlo trade-order permutation, Deflated
+Sharpe Ratio, what-if scenarios and PBO/CSCV, and writes a single
+`robustness.json` next to the source artifacts.
+
+Mirrors the argparse style of `scripts/run_backtest_nautilus.py`. Pure
+post-processing — runs NO backtest, imports nothing from indicators/,
+signals/, depth/ (see backend_nautilus/analysis/ design docs).
+
+Usage:
+    python scripts/run_robustness.py \\
+        --input results/nautilus_20260310_.../ \\
+        --n-trials 25
+
+    python scripts/run_robustness.py \\
+        --input results/nautilus_20260310_.../ \\
+        --n-trials 25 --seed 7 --n-resamples 5000 --n-permutations 5000 \\
+        --output results/nautilus_20260310_.../robustness.json --verbose
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import logging
+import os
+import sys
+
+# ── Path setup ───────────────────────────────────────────────────────────────
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from backend_nautilus.analysis import runner  # noqa: E402
+from backend_nautilus.analysis.contracts import RobustnessInputError  # noqa: E402
+from backend_nautilus.analysis.loader import load_run  # noqa: E402
+
+logger = logging.getLogger("run_robustness")
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments. Accepts optional argv for test injection."""
+    parser = argparse.ArgumentParser(
+        description="RTB-Flow v1.0 — Familia A Robustness Analysis (offline post-processing)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python scripts/run_robustness.py --input results/nautilus_.../ --n-trials 25
+  python scripts/run_robustness.py --input results/nautilus_.../ --n-trials 25 \\
+      --seed 7 --n-resamples 5000 --n-permutations 5000 --verbose
+        """,
+    )
+    parser.add_argument(
+        "--input",
+        required=True,
+        help="Path to a results/nautilus_*/ dir containing trades.json/metrics.json/equity.json.",
+    )
+    parser.add_argument(
+        "--n-trials",
+        type=int,
+        required=True,
+        help=(
+            "Declared count of trials/configs tested (DSR/PBO deflation input). "
+            "REQUIRED — no default. Silently defaulting this dishonestly inflates DSR."
+        ),
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42,
+        help="Seed for the single shared numpy.random.default_rng(...). Default: 42.",
+    )
+    parser.add_argument(
+        "--n-resamples", type=int, default=10_000,
+        help="Bootstrap resample draws. Default: 10000.",
+    )
+    parser.add_argument(
+        "--n-permutations", type=int, default=10_000,
+        help="Monte Carlo trade-order permutations. Default: 10000.",
+    )
+    parser.add_argument(
+        "--capital", type=float, default=None,
+        help="Override initial_capital if metrics.json lacks 'capital'. Default: None.",
+    )
+    parser.add_argument(
+        "--output", default=None,
+        help="Output JSON path. Default: <input>/robustness.json.",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true",
+        help="Enable DEBUG logging.",
+    )
+    return parser.parse_args(argv)
+
+
+def _print_summary(report) -> None:
+    overfit = report.overfit_stats
+    montecarlo = report.montecarlo
+    whatif = report.whatif
+    worst_whatif_delta = min(
+        whatif.ex_worst_trade_pnl - whatif.baseline_pnl_net,
+        whatif.ex_best_trade_pnl - whatif.baseline_pnl_net,
+        whatif.ex_top3_winners_pnl - whatif.baseline_pnl_net,
+        whatif.high_fee_pnl - whatif.baseline_pnl_net,
+        whatif.missed_signal_pnl - whatif.baseline_pnl_net,
+    )
+    # ASCII-only output: Windows console default codepage (cp1252) cannot
+    # encode box-drawing unicode chars and would crash the CLI on print().
+    print("-- Familia A Robustness Summary " + "-" * 40)
+    print(f"  strategy:          {report.run.strategy}")
+    print(f"  n_trades:          {report.run.n_trades}")
+    print(f"  observed_sharpe:   {report.run.observed_sharpe:.4f}")
+    print(f"  observed_pnl_net:  {report.run.observed_pnl_net:.2f}")
+    dsr_str = f"{overfit.dsr:.4f}" if overfit.dsr is not None else "N/A (insufficient_data)"
+    print(f"  DSR (n_trials={overfit.n_trials}): {dsr_str}")
+    print(f"  MC p_value:        {montecarlo.p_value:.4f}")
+    print(f"  PBO:               {overfit.pbo if overfit.pbo is not None else 'N/A'} ({overfit.pbo_status})")
+    print(f"  worst what-if delta: {worst_whatif_delta:.2f}")
+    print("-" * 72)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+    try:
+        inputs = load_run(args.input, capital_override=args.capital)
+    except RobustnessInputError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    report = runner.run(
+        inputs=inputs,
+        seed=args.seed,
+        n_trials=args.n_trials,
+        n_resamples=args.n_resamples,
+        n_permutations=args.n_permutations,
+    )
+
+    output_path = args.output or os.path.join(args.input, "robustness.json")
+    report_dict = dataclasses.asdict(report)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
+
+    logger.info("robustness.json written to %s", output_path)
+    _print_summary(report)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

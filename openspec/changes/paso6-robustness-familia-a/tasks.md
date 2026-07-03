@@ -338,7 +338,7 @@ block report assembly when PBO is unavailable).
 - `backend_nautilus/tests/test_robustness_isolation.py` (new)
 
 ### Sub-tasks
-- [ ] `runner.py`: implement `run(inputs: RunInputs, seed: int, n_trials: int, n_resamples:
+- [x] `runner.py`: implement `run(inputs: RunInputs, seed: int, n_trials: int, n_resamples:
       int = 10_000, n_permutations: int = 10_000) -> RobustnessReport`:
   - Create exactly ONE `rng = numpy.random.default_rng(seed)`.
   - Compute `returns = trade_returns(inputs.trades, inputs.initial_capital)` once, shared
@@ -358,7 +358,7 @@ block report assembly when PBO is unavailable).
     block must be a well-formed "insufficient_data" shell (no numeric fabrication, no
     crash) — verify each stat's own guard handles `n=0` gracefully end-to-end through the
     runner, not just in isolation.
-- [ ] `scripts/run_robustness.py`: argparse CLI mirroring `run_backtest_nautilus.py` style:
+- [x] `scripts/run_robustness.py`: argparse CLI mirroring `run_backtest_nautilus.py` style:
   - `--input PATH` (required)
   - `--n-trials INT` (**required, explicitly `required=True` in argparse — NO default
     kwarg**) — this is the CLI-level honesty guard checkable item.
@@ -402,6 +402,20 @@ all green, including the determinism test (byte-identical `json.dumps(sort_keys=
 across two runs) and the isolation test. Ties to spec scenarios "End-to-end run against an
 existing results dir", "Byte-identical determinism across two runs", "Determinism test
 exists and passes", "Import isolation is enforced", "No new dependencies".
+
+**A7 STATUS: DONE** — 46/46 tests green (8 new: 5 determinism/CLI + 3 isolation) on branch
+`feat/paso6-a7-runner`. `runner.py` threads ONE `numpy.random.default_rng(seed)` through
+`run_bootstrap` -> `run_montecarlo` in fixed order; `run_dsr`/`run_whatif`/`run_pbo` are
+RNG-free. `scripts/run_robustness.py` mirrors `run_backtest_nautilus.py` argparse style;
+`--n-trials` has `required=True`, no default (verified: omission -> argparse exit code 2).
+Byte-identical determinism verified via CLI subprocess (two runs, `generated_at` stripped).
+Isolation verified via AST import-graph walk (no `indicators/`/`signals/`/`depth/`, no
+`scipy`/`optuna`). End-to-end smoke run against a real local `results/nautilus_*/` dir
+(76 trades) confirmed. **Real-data finding:** none of the 128 local `results/nautilus_*/`
+dirs have `metrics.json["capital"]` populated (only `initial_capital` is written for these
+runs) — the loader's documented fallback (`--capital` override) is the correct, already-
+designed path for this; `loader.py` (A1) was NOT modified. See engram
+`sdd/paso6-robustness-familia-a/apply-progress` for full detail.
 
 ---
 
@@ -495,14 +509,15 @@ targeting the previous one's branch.
 
 ## Cross-cutting checklist (spans multiple slices, tracked once here)
 
-- [ ] Determinism: every RNG consumer (bootstrap, montecarlo) takes an externally-created
+- [x] Determinism: every RNG consumer (bootstrap, montecarlo) takes an externally-created
       `numpy.random.default_rng(seed)` — never instantiates its own generator (A2, A3, A7).
-- [ ] numpy→python cast rule applied before every dataclass construction in bootstrap.py,
+      Verified end-to-end via `test_robustness_determinism.py` (byte-identical CLI runs).
+- [x] numpy→python cast rule applied before every dataclass construction in bootstrap.py,
       montecarlo.py, dsr.py, whatif.py, pbo.py, runner.py (A1 rule, A2-A7 enforcement).
 - [ ] n_trials honesty guard present at three layers: `dsr.py` function signature (A4),
       `scripts/run_robustness.py` argparse `required=True` (A7), API request model (A8) →
       422 on absence. No layer may default to `1`.
 - [ ] PBO `MIN_TRADES_FOR_PBO` empirically retuned against the 104 local
       `results/nautilus_*/` dirs before A6 is considered locked (A6).
-- [ ] Module isolation: zero imports from `indicators/`, `signals/`, `depth/`; zero new
+- [x] Module isolation: zero imports from `indicators/`, `signals/`, `depth/`; zero new
       dependencies beyond numpy + stdlib (verified by `test_robustness_isolation.py`, A7).
