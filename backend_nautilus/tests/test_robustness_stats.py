@@ -318,3 +318,57 @@ class TestWhatIf:
         for value in dataclasses.asdict(block).values():
             if isinstance(value, float):
                 assert type(value) is float
+
+
+# ── A6 — pbo ──────────────────────────────────────────────────────────────────
+
+
+class TestPBO:
+    def test_sufficient_history_returns_numeric_and_70_splits(self):
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert pbo is not None
+        assert 0.0 <= pbo <= 1.0
+        assert status == "computed"
+        assert n_splits == 70
+
+    def test_insufficient_history_returns_none_status(self):
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert pbo is None
+        assert status == "insufficient_data"
+        assert n_splits is None
+
+    def test_min_trades_constant_is_40(self):
+        from backend_nautilus.analysis.stats.pbo import MIN_TRADES_FOR_PBO
+
+        assert MIN_TRADES_FOR_PBO == 40
+
+    def test_deterministic_no_rng(self):
+        import inspect
+
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        sig = inspect.signature(run_pbo)
+        assert "rng" not in sig.parameters
+
+        trades = _synthetic_trades(48)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        result1 = run_pbo(returns)
+        result2 = run_pbo(returns)
+        assert result1 == result2
+
+    def test_exactly_at_min_trades_boundary_is_sufficient(self):
+        from backend_nautilus.analysis.stats.pbo import MIN_TRADES_FOR_PBO, run_pbo
+
+        trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        pbo, status, n_splits = run_pbo(returns)
+        assert status == "computed"
+        assert n_splits == 70
