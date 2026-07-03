@@ -24,22 +24,21 @@ describe('formatNumber', () => {
     expect(formatNumber(NaN)).toBe('—')
   })
 
-  it('formats a 5-digit number with dot thousands + comma decimals (es-ES CLDR groups from 5 digits up)', () => {
-    // NOTE: es-ES CLDR grouping has minimumGroupingDigits=2, so 4-digit integers
-    // (e.g. 1234) do NOT get a thousands separator — this is correct locale
-    // behavior, not a bug. Verified directly against Node's Intl in this env.
+  it('formats a 5-digit number with dot thousands + comma decimals', () => {
     const out = formatNumber(95432.5)
     expect(out).toBe('95.432,50')
   })
 
-  it('uses only the decimal comma (no thousands dot) for 4-digit integers, per es-ES CLDR rules', () => {
+  it('groups thousands from 4 digits (es-AR contract: 1.234,50)', () => {
+    // es-AR groups from 4 digits, matching the project numeric-format contract
+    // (CLAUDE.md example 1.234,5678 BTC). es-ES would NOT group here (1234,50).
     const out = formatNumber(1234.5)
-    expect(out).toBe('1234,50')
+    expect(out).toBe('1.234,50')
   })
 
   it('respects the decimals param', () => {
     expect(formatNumber(95432.5, 0)).toBe('95.433')
-    expect(formatNumber(1234.5678, 4)).toBe('1234,5678')
+    expect(formatNumber(1234.5678, 4)).toBe('1.234,5678')
   })
 
   it('groups thousands for large numbers', () => {
