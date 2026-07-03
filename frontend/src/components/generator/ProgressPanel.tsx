@@ -86,7 +86,7 @@ function fmtSeconds(s) {
 }
 
 function fmtNum(n) {
-  return (n ?? 0).toLocaleString('es')
+  return (n ?? 0).toLocaleString('es-AR')
 }
 
 // Detecta fase para el modo manual basado en status + current_strategy del WS

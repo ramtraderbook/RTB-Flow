@@ -102,7 +102,7 @@ const fmtPct = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}${Number(v).toFi
 const fmtTs = (ts) => {
   if (!ts) return '—'
   const d = new Date(ts > 1e12 ? ts : ts * 1000)
-  return `${d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit' })} ${d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`
+  return `${d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' })} ${d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}`
 }
 
 const pnlColor = (v) => (v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#6b7280')

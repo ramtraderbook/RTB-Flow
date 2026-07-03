@@ -1,9 +1,9 @@
 /**
  * TradeDiffTable — trade-by-trade backtest vs paper diff.
  *
- * Mirrors TradesDetailTable.jsx's column set, monospace dark-theme styling and
+ * Mirrors TradesDetailTable.tsx's column set, monospace dark-theme styling and
  * small color helpers (duplicated locally per design ADR-D3 — do NOT edit
- * TradesDetailTable.jsx, it is the hot live panel).
+ * TradesDetailTable.tsx, it is the hot live panel).
  *
  * Matched pairs render as two stacked sub-rows (backtest / paper) with
  * per-field divergence highlighting. Unmatched trades render in a visually
@@ -17,7 +17,7 @@ import { formatTimestamp, formatDuration, formatPnl, formatPct } from '../../../
 export const PRICE_DIVERGENCE_PCT = 0.1 // % of backtest price
 export const PNL_DIVERGENCE_PCT = 5 // % relative difference on pnl_net/pnl_pct
 
-// ── Duplicated color helpers (mirrors TradesDetailTable.jsx) ───────────────
+// ── Duplicated color helpers (mirrors TradesDetailTable.tsx) ───────────────
 
 const dirColor = (d) => {
   const s = (d || '').toUpperCase()

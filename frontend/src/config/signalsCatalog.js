@@ -27,9 +27,9 @@ const PERIODS_FALSE_BREAKOUT = ['daily', 'weekly', 'monthly']
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /** European-formatted number (. thousands, , decimals) */
-function fmtNum(value, decimals = 2) {
+export function fmtNum(value, decimals = 2) {
   if (value === null || value === undefined || isNaN(value)) return '?'
-  return Number(value).toLocaleString('es-ES', {
+  return Number(value).toLocaleString('es-AR', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   })

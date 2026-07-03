@@ -1,7 +1,7 @@
 /**
  * BacktestRunPicker — selects one COMPLETED Nautilus backtest run.
  *
- * Reuses the existing runs listing endpoint (same one NautilusPanel.jsx polls
+ * Reuses the existing runs listing endpoint (same one NautilusPanel.tsx polls
  * to rehydrate the active run) — no new backend endpoint (locked non-goal).
  * On selection, fetches the run's trade list via /result.
  *

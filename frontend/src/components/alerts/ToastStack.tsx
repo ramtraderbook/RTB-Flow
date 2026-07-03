@@ -3,7 +3,7 @@ import useAlertsStore from '../../stores/alertsStore'
 import AlertToast from './AlertToast'
 
 /**
- * ToastStack — capa global de toasts. Se monta una vez (App.jsx) y renderiza,
+ * ToastStack — capa global de toasts. Se monta una vez (App.tsx) y renderiza,
  * vía portal a document.body, la cola de toasts del alertsStore en la esquina
  * superior derecha, por debajo del header fijo (62px).
  */

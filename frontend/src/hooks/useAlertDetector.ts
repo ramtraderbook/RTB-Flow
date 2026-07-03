@@ -15,7 +15,7 @@
  *   - Throttle por detector para evitar spam de beeps durante cascadas.
  *   - Respeta la config de alertsStore (master mute + toast/sound por detector).
  *
- * Montaje: llamar una vez en App.jsx. Side-effect puro, no retorna nada.
+ * Montaje: llamar una vez en App.tsx. Side-effect puro, no retorna nada.
  */
 
 import { useEffect } from 'react'
