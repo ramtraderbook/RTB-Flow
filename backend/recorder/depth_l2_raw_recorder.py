@@ -132,6 +132,18 @@ class DepthL2RawRecorder:
         # G5 (timer-driven periodic flush, independiente de on_depth()):
         # ver docstring de _periodic_flush_timer().
         self._periodic_timer_task: asyncio.Task | None = None
+        # G5 hang fix: señal explícita para despertar al timer YA, en vez de
+        # depender de `task.cancel()` solo -- si el cancel llega mientras el
+        # timer está a mitad de un flush (adentro del shield-retry de
+        # `_run_write_parquet_in_executor()`, que protege el flush FINAL
+        # explícito de stop() de un cancel externo), la CancelledError queda
+        # swallowed y el timer vuelve a su loop sin haber sido cancelado. Sin
+        # este event, el loop reentraba en un `asyncio.sleep(
+        # PERIODIC_FLUSH_INTERVAL_S)` fresco (hasta 5 min) antes de volver a
+        # chequear `_running` -- `stop()` quedaba colgado esperando la task.
+        # Con el event, el próximo wakeup (aunque no haya sido por cancel)
+        # ve el event ya seteado y retorna de inmediato.
+        self._periodic_timer_stop_event: asyncio.Event = asyncio.Event()
 
         # G2 (C1 tap observability): el tap aislado en backend/main.py solo
         # logueaba rate-limited — un tap permanentemente roto seguía viendo
@@ -220,6 +232,15 @@ class DepthL2RawRecorder:
         # clock acá es aceptable (ver fidelity carve-out de CLAUDE.md).
         # Usa _periodic_flush_task (separado de _flush_task por buffer lleno)
         # para que no compitan por la misma variable de task.
+        #
+        # Redundancia deliberada con el timer de `_periodic_flush_timer()`
+        # (G5, ver su docstring): este bloque solo dispara si on_depth()
+        # sigue siendo invocado; el timer G5 es el backstop que cubre el
+        # caso en que el stream se cuelga y on_depth() deja de correr. Se
+        # mantienen los DOS triggers (no se consolida en uno solo) porque
+        # cada uno cubre un modo de falla distinto; ambos comparten
+        # `_flush_async()` bajo `_flush_lock`, así que nunca hay dos writes
+        # en paralelo ni doble-flush corruption si llegan a solaparse.
         now_s = int(time.time())
         if (now_s - self._last_periodic_flush_s) >= PERIODIC_FLUSH_INTERVAL_S:
             if (self._diff_buffer or self._checkpoint_buffer) and (
@@ -602,10 +623,26 @@ class DepthL2RawRecorder:
         de un recorder LIVE (cadencia de persistencia, no decisión que
         afecte indicadores/señales), consistente con el carve-out de
         fidelity de CLAUDE.md.
+
+        G5 hang fix: en vez de un `asyncio.sleep(PERIODIC_FLUSH_INTERVAL_S)`
+        plano, espera sobre `_periodic_timer_stop_event` con ese mismo
+        timeout. `stop()` setea el event ANTES de cancelar la task -- si el
+        cancel llega mientras hay un flush en vuelo y termina swallowed por
+        el shield-retry de `_run_write_parquet_in_executor()` (que protege
+        el flush final explícito de stop()), el loop despierta igual en el
+        próximo ciclo porque el event ya está seteado, sin esperar un
+        intervalo completo nuevo, y el chequeo de `_running` de abajo corta
+        el loop de inmediato.
         """
         try:
             while True:
-                await asyncio.sleep(PERIODIC_FLUSH_INTERVAL_S)
+                try:
+                    await asyncio.wait_for(
+                        self._periodic_timer_stop_event.wait(),
+                        timeout=PERIODIC_FLUSH_INTERVAL_S,
+                    )
+                except asyncio.TimeoutError:
+                    pass
                 if not self._running:
                     return
                 if not (self._diff_buffer or self._checkpoint_buffer):
@@ -755,6 +792,7 @@ class DepthL2RawRecorder:
         self._session_checkpoints = 0
         self._last_checkpoint_ts_ms = None
         self._last_periodic_flush_s = 0
+        self._periodic_timer_stop_event.clear()
         self._periodic_timer_task = asyncio.create_task(
             self._periodic_flush_timer(), name="depth-l2-raw-periodic-timer"
         )
@@ -774,6 +812,16 @@ class DepthL2RawRecorder:
         # flush tasks -- si sigue vivo, su próximo ciclo podría disparar
         # `_flush_async()` compitiendo (vía `_flush_lock`, no hay corrupción,
         # pero sí un flush redundante) con el flush final explícito de abajo.
+        #
+        # G5 hang fix: setear el stop-event ANTES de cancelar. Si el cancel
+        # llega mientras el timer está a mitad de un flush, la
+        # CancelledError puede quedar swallowed por el shield-retry de
+        # `_run_write_parquet_in_executor()` -- en ese caso la task NO
+        # termina cancelada, vuelve a su loop y hace un wakeup normal. Con
+        # el event ya seteado, ese wakeup es inmediato (no espera un
+        # PERIODIC_FLUSH_INTERVAL_S completo) y el chequeo de `_running`
+        # (ya en False acá arriba) corta el loop al toque.
+        self._periodic_timer_stop_event.set()
         if self._periodic_timer_task is not None and not self._periodic_timer_task.done():
             self._periodic_timer_task.cancel()
             try:

@@ -1202,3 +1202,52 @@ def test_periodic_flush_timer_stops_looping_once_running_is_false(monkeypatch) -
         assert task.exception() is None
 
     asyncio.run(run())
+
+
+def test_stop_resolves_promptly_when_periodic_timer_flush_is_in_flight(monkeypatch) -> None:
+    """G5 hang regression: if `stop()` cancels the periodic timer task WHILE
+    the timer's own flush write is in flight in the executor, the
+    CancelledError gets consumed by `_run_write_parquet_in_executor()`'s
+    shield-retry (protecting the deliberate FINAL flush from external
+    cancel). Control then returns to the timer loop, which used to re-enter
+    a fresh `asyncio.sleep(PERIODIC_FLUSH_INTERVAL_S)` before re-checking
+    `_running` -- `stop()` would block on `await self._periodic_timer_task`
+    for up to a full interval instead of resolving promptly once the
+    in-flight write finishes."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            monkeypatch.setattr(
+                "backend.recorder.depth_l2_raw_recorder.PERIODIC_FLUSH_INTERVAL_S", 0.5
+            )
+
+            original_write = rec._materialize_and_write_parquet
+
+            def slow_write(diff_rows, ckpt_entries):
+                time.sleep(0.15)
+                original_write(diff_rows, ckpt_entries)
+
+            monkeypatch.setattr(rec, "_materialize_and_write_parquet", slow_write)
+
+            ok = await rec.start()
+            assert ok is True
+
+            rec._diff_buffer.append({
+                "timestamp": 1768478400000, "U": 1, "u": 1, "pu": 0,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            })
+
+            # Let the periodic timer fire (interval 0.5s) and enter the slow
+            # write (0.15s) in the executor -- wake up mid-write, not after.
+            await asyncio.sleep(0.55)
+
+            start = time.monotonic()
+            await asyncio.wait_for(rec.stop(), timeout=0.4)
+            elapsed = time.monotonic() - start
+            assert elapsed < 0.35, (
+                f"stop() took {elapsed:.2f}s -- the periodic timer must not "
+                "swallow its own cancellation and re-enter a full "
+                "PERIODIC_FLUSH_INTERVAL_S sleep before re-checking _running"
+            )
+
+    asyncio.run(run())
