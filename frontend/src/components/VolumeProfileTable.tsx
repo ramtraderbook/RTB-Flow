@@ -101,7 +101,7 @@ function TapAlertRow({ label, color, isActive }) {
     <div
       className="px-3 py-1.5 flex items-center gap-2 border-t border-border"
       style={{
-        backgroundColor: color === 'yellow' ? C.bgAlert : 'rgba(167, 139, 250, 0.15)',
+        backgroundColor: color === C.yellow ? C.bgAlert : 'rgba(167, 139, 250, 0.15)',
         animation: 'tapPulse 1.5s ease-in-out infinite',
       }}
     >

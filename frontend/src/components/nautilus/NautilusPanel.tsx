@@ -298,7 +298,7 @@ function MetricItem({ label, value, signed = false, decimals = 2, suffix = '' }:
   let display = '—'
   if (value !== null && value !== undefined && !isNaN(numVal)) {
     const prefix = signed && numVal > 0 ? '+' : ''
-    display = `${prefix}${numVal.toFixed(decimals)}${suffix}`
+    display = `${prefix}${formatNumber(numVal, decimals)}${suffix}`
   }
   return (
     <div style={S.metricItem}>
