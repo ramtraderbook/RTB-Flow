@@ -1,29 +1,31 @@
-"""API endpoints for Familia A robustness analysis (A8).
+"""Endpoints API para el análisis de robustez de Familia A (A8).
 
 Routes:
 - POST /api/robustness/run
       body: {source_dir, n_trials, seed?, n_resamples?, n_permutations?, capital?}
-      `n_trials` is REQUIRED (mirrors the CLI honesty guard — no default anywhere
-      in the chain, proposal §4a). Absence -> HTTP 422 (pydantic validation).
-      Launches scripts/run_robustness.py as a subprocess, returns
+      `n_trials` es REQUERIDO (refleja el honesty guard del CLI — sin default en
+      ningún punto de la cadena, proposal §4a). Ausencia -> HTTP 422 (validación
+      pydantic). Lanza scripts/run_robustness.py como subprocess, retorna
       {job_id, status: "running"}.
 
 - GET  /api/robustness/status/{job_id}
       {job_id, status: running|done|error, returncode?, error?}
 
 - GET  /api/robustness/result/{job_id}
-      parsed robustness.json. 404 if the job is unknown or not yet done.
+      robustness.json parseado. 404 si el job es desconocido o aún no terminó.
 
-Implementation notes:
-- Mirrors `backend_nautilus/api/backtest_routes.py`'s subprocess-worker pattern
-  EXACTLY (same in-memory job store shape, same win32 CREATE_NEW_PROCESS_GROUP
-  flag, same async watcher via asyncio.to_thread(proc.wait)). Do not invent a
-  second job-store implementation.
-- This route is intentionally frozen/contract-only — the consuming frontend is
-  deferred per proposal §3 (do NOT build UI here).
-- Subprocess wraps scripts/run_robustness.py using the Nautilus venv Python
-  (same resolution order as backtest_routes.py: RTB_NAUTILUS_PYTHON env
-  override -> in-root .venv-nautilus -> current interpreter).
+Notas de implementación:
+- Refleja EXACTAMENTE el patrón de subprocess worker de
+  `backend_nautilus/api/backtest_routes.py` (mismo shape de job store en
+  memoria, mismo flag win32 CREATE_NEW_PROCESS_GROUP, mismo watcher async vía
+  asyncio.to_thread(proc.wait)). No inventar una segunda implementación de
+  job-store.
+- Esta ruta es intencionalmente frozen/contract-only — el frontend consumidor
+  queda diferido según proposal §3 (NO construir UI acá).
+- El subprocess envuelve scripts/run_robustness.py usando el Python del venv
+  Nautilus (mismo orden de resolución que backtest_routes.py:
+  override de env RTB_NAUTILUS_PYTHON -> .venv-nautilus en la raíz ->
+  intérprete actual).
 """
 from __future__ import annotations
 
@@ -64,11 +66,11 @@ _JOBS_MAX_KEEP = 30
 
 
 def _resolve_nautilus_python() -> str:
-    """Return path to Nautilus venv Python, fallback to current interpreter.
+    """Retorna el path al Python del venv Nautilus, con fallback al intérprete actual.
 
-    Resolution order: RTB_NAUTILUS_PYTHON env override -> in-root
-    .venv-nautilus (Windows then POSIX) -> current interpreter. Identical
-    resolution order to `backtest_routes.py::_resolve_nautilus_python`.
+    Orden de resolución: override de env RTB_NAUTILUS_PYTHON -> .venv-nautilus
+    en la raíz (Windows y luego POSIX) -> intérprete actual. Idéntico al orden
+    de resolución de `backtest_routes.py::_resolve_nautilus_python`.
     """
     override = os.environ.get("RTB_NAUTILUS_PYTHON")
     if override and os.path.exists(override):
@@ -83,7 +85,7 @@ def _resolve_nautilus_python() -> str:
 # ── In-memory job store ─────────────────────────────────────────────────────
 
 class _RobustnessJob:
-    """Lifecycle: running -> done | error. Mirrors _BacktestRun's shape."""
+    """Ciclo de vida: running -> done | error. Refleja el shape de _BacktestRun."""
 
     def __init__(
         self,
@@ -150,13 +152,13 @@ class RunBody(BaseModel):
 
 @router.post("/run")
 async def run_robustness(body: RunBody) -> dict:
-    """Launch a Familia A robustness analysis as a subprocess.
+    """Lanza un análisis de robustez de Familia A como subprocess.
 
-    Shells out to `scripts/run_robustness.py`, mirroring
-    `backtest_routes.py::run_backtest`'s subprocess-worker pattern exactly
-    (same job-store shape, same win32 CREATE_NEW_PROCESS_GROUP flag, same
-    async watcher). Returns immediately with job_id and status="running".
-    Poll /status/{job_id} for completion.
+    Ejecuta `scripts/run_robustness.py`, reflejando exactamente el patrón de
+    subprocess worker de `backtest_routes.py::run_backtest` (mismo shape de
+    job-store, mismo flag win32 CREATE_NEW_PROCESS_GROUP, mismo watcher async).
+    Retorna inmediatamente con job_id y status="running". Poll a
+    /status/{job_id} para el resultado final.
     """
     if not body.source_dir or not body.source_dir.strip():
         raise HTTPException(status_code=400, detail="source_dir must not be empty")
@@ -260,7 +262,7 @@ async def run_robustness(body: RunBody) -> dict:
 
 @router.get("/status/{job_id}")
 async def get_job_status(job_id: str) -> dict:
-    """Poll status for a robustness job."""
+    """Consulta el estado de un job de robustez."""
     job = _JOBS.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
@@ -269,10 +271,10 @@ async def get_job_status(job_id: str) -> dict:
 
 @router.get("/result/{job_id}")
 async def get_job_result(job_id: str) -> dict:
-    """Return the parsed robustness.json for a done job.
+    """Retorna el robustness.json parseado para un job terminado.
 
-    404 if the job is unknown, still running, or errored without ever
-    producing an output file.
+    404 si el job es desconocido, sigue corriendo, o falló sin haber
+    producido nunca un archivo de salida.
     """
     job = _JOBS.get(job_id)
     if job is None:
