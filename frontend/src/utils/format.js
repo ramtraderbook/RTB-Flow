@@ -1,9 +1,11 @@
 /**
- * Format a number using European locale (. for thousands, , for decimals)
+ * Format a number using Latin/European locale (. for thousands, , for decimals).
+ * Uses es-AR: groups thousands from 4 digits (1.234,50), matching the project's
+ * numeric-format contract. es-ES would NOT group under 5 digits (1234,50).
  */
 export function formatNumber(value, decimals = 2) {
   if (value === null || value === undefined || isNaN(value)) return '—'
-  return Number(value).toLocaleString('es-ES', {
+  return Number(value).toLocaleString('es-AR', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   })
@@ -58,7 +60,7 @@ export function formatSigned(value, decimals = 2) {
  */
 export function formatPriceLevel(value) {
   if (value === null || value === undefined || isNaN(value)) return '—'
-  return Number(value).toLocaleString('es-ES', { maximumFractionDigits: 0 })
+  return Number(value).toLocaleString('es-AR', { maximumFractionDigits: 0 })
 }
 
 export function formatTime(timestamp) {
