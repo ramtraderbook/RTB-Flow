@@ -101,7 +101,11 @@ def test_nested_round_trip_variable_width_empty_side_and_zero_qty() -> None:
 
 def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
     """on_depth() debe ser O(1): solo appends en memoria. Ningún I/O ni
-    ejecución de executor durante la llamada — eso solo pasa en flush."""
+    ejecución de executor durante la llamada — eso solo pasa en flush.
+
+    G1: además de negar _write_parquet/executor, esto le da teeth reales
+    contra el sort del book -- _checkpoint_row() (que ordena bids/asks,
+    O(n log n)) NO debe invocarse desde on_depth()."""
     rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
     rec._running = True
     # Evita que dispare el flush periódico (housekeeping, cubierto por su
@@ -122,6 +126,11 @@ def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
     write_calls: list = []
     monkeypatch.setattr(rec, "_write_parquet", lambda *a, **k: write_calls.append((a, k)))
 
+    def _boom_checkpoint_row(*a, **k):
+        raise AssertionError("on_depth NO debe invocar _checkpoint_row (sort) inline")
+
+    monkeypatch.setattr(rec, "_checkpoint_row", _boom_checkpoint_row)
+
     for i in range(50):
         diff = _diff_msg(1000 + i, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]])
         due = rec.checkpoint_due(diff["timestamp"])
@@ -133,6 +142,40 @@ def test_on_depth_is_non_blocking_pure_buffer_append(monkeypatch) -> None:
     assert executor_calls == []
     assert write_calls == []
     assert not os.path.isdir(os.path.join("unused", "btcusdt"))
+
+
+def test_on_depth_defers_checkpoint_sort_off_hot_path_even_with_large_book(monkeypatch) -> None:
+    """G1 regression: _checkpoint_row() sorts the WHOLE book (O(n log n)) --
+    this must never run inline inside on_depth() (hot path), regardless of
+    book size or checkpoint cadence. A large book (5000 levels/side) with
+    frequent checkpoints must not trigger any inline sort work."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
+    rec._running = True
+    rec._last_periodic_flush_s = int(time.time())
+
+    def _boom(*_a, **_k):
+        raise AssertionError("_checkpoint_row must not run inline in on_depth (hot path)")
+
+    monkeypatch.setattr(rec, "_checkpoint_row", _boom)
+
+    large_book = {
+        "bids": [[50000.0 - i, 1.0] for i in range(5000)],
+        "asks": [[50010.0 + i, 1.0] for i in range(5000)],
+    }
+
+    for i in range(20):
+        ts = 1000 + i * 2000  # > checkpoint_interval_s default (1.0s -> 1000ms)
+        diff = _diff_msg(ts, 100 + i, 99 + i, bids=[[50000.0, 1.0]])
+        due = rec.checkpoint_due(ts)
+        snapshot = large_book if due else None
+        rec.on_depth(diff, snapshot)  # must not raise
+
+    assert len(rec._diff_buffer) == 20
+    assert len(rec._checkpoint_buffer) >= 1
+    # Queued entries stay RAW (unsorted) -- the sort is deferred to flush.
+    queued = rec._checkpoint_buffer[0]
+    assert queued["snapshot"] is large_book
+    assert "bid_prices" not in queued  # not yet materialized into a row
 
 
 def test_on_depth_noop_when_not_running() -> None:
@@ -921,3 +964,241 @@ def test_write_parquet_sorts_checkpoints_by_timestamp_when_no_sequence_cols() ->
         df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
 
         assert list(df["timestamp"]) == [1768478400100, 1768478400200, 1768478400300]
+
+
+# ── JD Round 3 (PR-A) — G1 sort off hot path, G2 requeue/tap observability, ──
+# ── G5 timer-driven periodic flush, G6 checkpoint last_u ────────────────────
+
+def test_requeue_after_failed_write_counts_and_logs_truncated_rows(caplog) -> None:
+    """G2 regression: `_requeue_after_failed_write()` re-encola filas
+    swapeadas al frente del buffer live. Si esa reconcatenación excede el
+    hard cap, el `deque(maxlen=...)` trunca las filas más viejas del frente
+    en silencio -- antes eso NO incrementaba dropped_diff_count/
+    dropped_checkpoint_count ni logueaba, a diferencia de `_append_bounded`.
+    Debe contar y loguear igual que el hot path."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=5)
+    rec._buffer_hard_cap = 5
+    rec._diff_buffer = deque(maxlen=5)
+    rec._checkpoint_buffer = deque(maxlen=5)
+
+    # Live buffer already has 3 rows accumulated while the write was in
+    # flight; requeuing 4 more (the failed write's snapshot) overflows the
+    # hard cap (5) by 2.
+    for i in range(3):
+        rec._diff_buffer.append({
+            "timestamp": i, "U": i, "u": i, "pu": i - 1,
+            "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+        })
+
+    failed_rows = [
+        {
+            "timestamp": 100 + i, "U": 100 + i, "u": 100 + i, "pu": 99 + i,
+            "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+        }
+        for i in range(4)
+    ]
+
+    caplog.set_level(logging.WARNING)
+    rec._requeue_after_failed_write(failed_rows, [])
+
+    assert len(rec._diff_buffer) == 5, "el buffer requeued nunca debe superar el hard cap"
+    assert rec._dropped_diff_count == 2, "las 2 filas truncadas por el overflow deben contarse"
+    assert any("requeue" in r.message.lower() for r in caplog.records), (
+        "el overflow del requeue debe loguearse, no perderse en silencio"
+    )
+    status = rec.get_status()
+    assert status["dropped_diff_count"] == 2
+
+
+def test_requeue_after_failed_write_no_overflow_does_not_count_or_log(caplog) -> None:
+    """No-overflow requeue (combined rows fit under the hard cap) must NOT
+    touch the drop counters -- only actual truncation counts as a drop."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=10)
+    rec._buffer_hard_cap = 10
+    rec._diff_buffer = deque(maxlen=10)
+    rec._checkpoint_buffer = deque(maxlen=10)
+
+    caplog.set_level(logging.WARNING)
+    rec._requeue_after_failed_write([{
+        "timestamp": 1, "U": 1, "u": 1, "pu": 0,
+        "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+    }], [])
+
+    assert len(rec._diff_buffer) == 1
+    assert rec._dropped_diff_count == 0
+    assert not any("requeue" in r.message.lower() for r in caplog.records)
+
+
+def test_record_tap_error_surfaces_in_status() -> None:
+    """G2 (C1 tap) regression: N consecutive isolated tap exceptions
+    (backend/main.py's except around checkpoint_due/get_book_snapshot/
+    on_depth) must surface in get_status() -- before, only a rate-limited
+    log line existed and get_status() looked healthy (running=True,
+    dropped=0) even with a permanently-broken tap."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt")
+    rec._running = True
+
+    status_before = rec.get_status()
+    assert status_before["tap_error_count"] == 0
+    assert status_before["last_tap_error"] is None
+
+    for _ in range(3):
+        rec.record_tap_error(RuntimeError("boom"))
+
+    status = rec.get_status()
+    assert status["tap_error_count"] == 3
+    assert status["last_tap_error"] == "boom"
+
+
+def test_checkpoint_last_u_matches_triggering_diffs_final_update_id() -> None:
+    """G6 regression: the checkpoint schema now carries `last_u` -- the
+    final_update_id (u) of the last-applied diff before the snapshot was
+    captured. Without it, reconstruction can't disambiguate same-ms diffs
+    already folded into a checkpoint from ones still pending. on_depth()
+    must thread the triggering diff's `u` through to the materialized
+    checkpoint row (materialized off the hot path, via flush)."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._diff_dir, exist_ok=True)
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+            rec._running = True
+
+            diff = _diff_msg(1768478400000, 42, 41, bids=[[50000.0, 1.0]])
+            snapshot = {"bids": [[50000.0, 1.0]], "asks": [], "timestamp": diff["timestamp"]}
+            rec.on_depth(diff, snapshot)
+
+            await rec._flush_async()
+
+            ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
+            df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+            assert "last_u" in list(df.columns)
+            assert int(df.iloc[0]["last_u"]) == 42
+
+    asyncio.run(run())
+
+
+def test_checkpoint_row_default_last_u_is_negative_one_when_unspecified() -> None:
+    """Callers (tests, legacy paths) that build a checkpoint row directly
+    without an explicit last_u get -1 -- never a real Binance `u` (always
+    >= 0), so it stays unambiguous as "no sequence info attached"."""
+    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt")
+    row = rec._checkpoint_row({"bids": [[1.0, 1.0]], "asks": []}, event_ts_ms=1)
+    assert row["last_u"] == -1
+
+
+def test_materialize_and_write_parquet_sorts_raw_checkpoint_entries() -> None:
+    """G1: `_materialize_and_write_parquet()` (the executor-thread path) must
+    take RAW (unsorted) checkpoint entries queued by on_depth() and produce
+    a correctly sorted checkpoint row -- the sort that used to run inline in
+    on_depth() now runs here instead."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+        raw_snapshot = {
+            "bids": [[49990.0, 1.0], [50000.0, 2.0], [49980.0, 3.0]],  # unsorted
+            "asks": [[50020.0, 1.0], [50010.0, 2.0]],  # unsorted
+        }
+        ckpt_entries = [{"snapshot": raw_snapshot, "timestamp": 1768478400000, "last_u": 7}]
+
+        rec._materialize_and_write_parquet([], ckpt_entries)
+
+        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
+        df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+        row = df.iloc[0]
+        assert row["bid_prices"] == [50000.0, 49990.0, 49980.0]  # desc
+        assert row["ask_prices"] == [50010.0, 50020.0]  # asc
+        assert int(row["last_u"]) == 7
+
+
+# ── G5 — periodic flush must be timer-driven, independent of on_depth() ────
+
+def test_periodic_flush_timer_persists_buffer_without_any_on_depth_calls(monkeypatch) -> None:
+    """G5 regression: the 5-min periodic flush must run from a background
+    asyncio timer task, not only from inside on_depth(). A WS stall/
+    disconnect (Binance reconnects every ~24h) means on_depth() stops being
+    called entirely for the duration of the stall -- the on_depth()-driven
+    path can't fire under that condition. Simulates the stall by loading the
+    buffer directly (bypassing on_depth()) and letting ONLY the standalone
+    timer task run."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._diff_dir, exist_ok=True)
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+            # Speed up the timer interval for the test instead of waiting
+            # the real 5-minute PERIODIC_FLUSH_INTERVAL_S.
+            monkeypatch.setattr(
+                "backend.recorder.depth_l2_raw_recorder.PERIODIC_FLUSH_INTERVAL_S", 0.02
+            )
+
+            rec._running = True
+            # Data that arrived BEFORE the stall started -- no further
+            # on_depth() calls happen during the stall (WS disconnected).
+            rec._diff_buffer.append({
+                "timestamp": 1768478400000, "U": 1, "u": 1, "pu": 0,
+                "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+            })
+
+            timer_task = asyncio.create_task(rec._periodic_flush_timer())
+            try:
+                for _ in range(500):
+                    if len(rec._diff_buffer) == 0:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                rec._running = False
+                timer_task.cancel()
+                try:
+                    await timer_task
+                except asyncio.CancelledError:
+                    pass
+
+            assert len(rec._diff_buffer) == 0, (
+                "the standalone timer must flush the buffer without any on_depth() calls"
+            )
+            diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
+            assert os.path.exists(diff_path)
+
+    asyncio.run(run())
+
+
+def test_start_creates_periodic_timer_task_and_stop_cancels_it() -> None:
+    """G5: the timer task must be started in start() and cancelled/cleared
+    in stop() -- no lingering background task after the recorder stops."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            ok = await rec.start()
+            assert ok is True
+            assert rec._periodic_timer_task is not None
+            assert not rec._periodic_timer_task.done()
+
+            await rec.stop()
+            assert rec._periodic_timer_task is None
+
+    asyncio.run(run())
+
+
+def test_periodic_flush_timer_stops_looping_once_running_is_false(monkeypatch) -> None:
+    """G5: once `_running` flips False, the timer's loop must return instead
+    of continuing to flush forever in the background."""
+    async def run() -> None:
+        rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt")
+        monkeypatch.setattr(
+            "backend.recorder.depth_l2_raw_recorder.PERIODIC_FLUSH_INTERVAL_S", 0.01
+        )
+        rec._running = True
+
+        task = asyncio.create_task(rec._periodic_flush_timer())
+        await asyncio.sleep(0.03)
+        rec._running = False
+        await asyncio.sleep(0.05)
+
+        assert task.done(), "the timer loop must return once _running is False"
+        assert task.exception() is None
+
+    asyncio.run(run())

@@ -450,6 +450,11 @@ class AppState:
                         with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
                             self.depth_l2_raw_recorder.on_depth(depth, snapshot)
                     except Exception as exc:
+                        # G2: el log sigue rate-limited (evita saturar bajo un
+                        # fallo sostenido), pero record_tap_error() SIEMPRE
+                        # corre -- get_status() debe reflejar un tap roto
+                        # aunque el log esté silenciado por el rate-limit.
+                        self.depth_l2_raw_recorder.record_tap_error(exc)
                         now_mono = time.monotonic()
                         if now_mono - self._last_l2_tap_error_log_ts >= self._l2_tap_error_log_min_interval_s:
                             self._last_l2_tap_error_log_ts = now_mono

@@ -118,6 +118,23 @@ class TestL2TapExceptionDoesNotSkipDownstreamWork:
         ]
         assert len(broadcast_calls) == 1
 
+    def test_on_depth_raising_reports_via_record_tap_error(self):
+        """G2 regression: an isolated tap exception must be reported through
+        `record_tap_error()` so it surfaces in get_status() -- not just a
+        rate-limited log line nobody polls."""
+        state = _build_state_for_depth_event()
+
+        recorder = MagicMock()
+        recorder.is_running = True
+        recorder.checkpoint_due.return_value = False
+        boom = RuntimeError("boom: on_depth")
+        recorder.on_depth.side_effect = boom
+        state.depth_l2_raw_recorder = recorder
+
+        asyncio.run(state._handle_critical_event(_depth_event()))
+
+        recorder.record_tap_error.assert_called_once_with(boom)
+
     def test_healthy_recorder_tap_still_runs_normally(self):
         """Regression: no tap failure -> on_depth is still called as before."""
         state = _build_state_for_depth_event()

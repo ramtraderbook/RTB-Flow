@@ -42,7 +42,10 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
-CHECKPOINT_COLS = ["timestamp", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
+# G6: last_u = final_update_id (u) del ULTIMO diff aplicado antes de capturar
+# este snapshot — sin esto, la reconstrucción no puede distinguir diffs
+# same-ms ya plegados en el checkpoint de los que todavía hay que aplicar.
+CHECKPOINT_COLS = ["timestamp", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys", "last_u"]
 _LIST_COLS = ["bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 WRITER_MARKER_CORRUPT_GRACE_S = 5.0
 PERIODIC_FLUSH_INTERVAL_S = 300  # 5 minutos — housekeeping, no decisión de indicadores
@@ -73,9 +76,10 @@ class DepthL2RawRecorder:
         # En el hot path (backend/main.py):
         #   checkpoint_due = recorder.checkpoint_due(depth["timestamp"])
         #   snapshot = dom.get_book_snapshot() if checkpoint_due else None
-        #   recorder.on_depth(depth, snapshot)   # O(1) el append; O(n log n)
-        #                                         # SOLO si checkpoint_due (ver
-        #                                         # docstring de on_depth/_checkpoint_row)
+        #   recorder.on_depth(depth, snapshot)   # O(1) estricto -- el sort
+        #                                         # del book (O(n log n)) se
+        #                                         # difiere al flush/executor
+        #                                         # (ver docstring de on_depth)
         # En shutdown: await recorder.shutdown()  # flush si hay datos
     """
 
@@ -125,6 +129,17 @@ class DepthL2RawRecorder:
         self._last_periodic_flush_s: int = 0
         self._periodic_flush_task: asyncio.Task | None = None
 
+        # G5 (timer-driven periodic flush, independiente de on_depth()):
+        # ver docstring de _periodic_flush_timer().
+        self._periodic_timer_task: asyncio.Task | None = None
+
+        # G2 (C1 tap observability): el tap aislado en backend/main.py solo
+        # logueaba rate-limited — un tap permanentemente roto seguía viendo
+        # get_status() "sano" (running=True, dropped=0). El caller reporta
+        # cada excepción del tap acá para que sea observable sin parsear logs.
+        self._tap_error_count: int = 0
+        self._last_tap_error: str | None = None
+
     @property
     def is_running(self) -> bool:
         """True mientras el recorder está activo (entre start() y stop()).
@@ -168,10 +183,16 @@ class DepthL2RawRecorder:
         Estrictamente O(1): solo appends a deques acotados en memoria (C4:
         `deque(maxlen=...)` — drop-oldest O(1) si el hard cap se alcanza,
         nunca shift/realloc). Ningún I/O, ningún acceso a disco, ningún
-        trabajo de pandas/parquet en esta llamada — eso ocurre
-        exclusivamente en el flush (executor). Excepción acotada: cuando
-        `book_snapshot` no es None, _checkpoint_row() ordena el book completo
-        (O(n log n) sobre n = niveles del book) — ver su docstring.
+        trabajo de pandas/parquet en esta llamada.
+
+        G1 fix: cuando `book_snapshot` no es None, esta llamada YA NO ordena
+        el book (eso era O(n log n) sobre n = niveles del book, corriendo
+        inline en el hot path). Se encola el snapshot CRUDO (sin ordenar) —
+        el sort real (`_checkpoint_row()`) se difiere a
+        `_materialize_and_write_parquet()`, que corre exclusivamente dentro
+        del executor thread del flush. on_depth() queda O(1) estricto
+        independientemente del tamaño del book o de la cadencia de
+        checkpoints.
         """
         if not self._running:
             return
@@ -182,7 +203,9 @@ class DepthL2RawRecorder:
         if book_snapshot is not None:
             ts = int(diff_message.get("timestamp", 0) or 0)
             self._last_checkpoint_ts_ms = ts
-            self._append_bounded(self._checkpoint_buffer, self._checkpoint_row(book_snapshot, ts), "checkpoint")
+            last_u = int(diff_message.get("final_update_id", 0) or 0)
+            pending_entry = {"snapshot": book_snapshot, "timestamp": ts, "last_u": last_u}
+            self._append_bounded(self._checkpoint_buffer, pending_entry, "checkpoint")
             self._session_checkpoints += 1
 
         if len(self._diff_buffer) >= self._buffer_size or len(self._checkpoint_buffer) >= self._buffer_size:
@@ -225,6 +248,15 @@ class DepthL2RawRecorder:
                         "DepthL2RawRecorder: flush periódico disparado (%d diffs, %d checkpoints en buffer)",
                         len(self._diff_buffer), len(self._checkpoint_buffer),
                     )
+
+    def record_tap_error(self, exc: BaseException) -> None:
+        """G2 fix: llamado por el caller (backend/main.py) desde el except
+        aislado del tap del recorder, para que la excepción quede
+        observable via get_status() — no solo un WARNING rate-limited que
+        nadie poll-ea. Un tap permanentemente roto ahora se ve directamente
+        en `tap_error_count`/`last_tap_error`."""
+        self._tap_error_count += 1
+        self._last_tap_error = str(exc)
 
     def _append_bounded(self, buffer: deque, row: dict, kind: str) -> None:
         """Append O(1) a un deque acotado. Si ya está en el hard cap, el
@@ -285,20 +317,24 @@ class DepthL2RawRecorder:
             "ask_qtys": [float(q) for _, q in asks],
         }
 
-    def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int) -> dict:
+    def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int, last_u: int = -1) -> dict:
         """Construye un row de checkpoint a partir de un book snapshot crudo.
 
-        C5 honestidad: NO es O(1) — `book_snapshot["bids"/"asks"]` llega
-        desde `DOMProcessor.get_book_snapshot()` como `dict.items()` (orden
-        de inserción, no ordenado por precio), así que acá se ordena el book
-        completo: O(n log n) sobre n = niveles activos del book. Esto corre
-        inline en on_depth() (hot path), NO diferido al flush/executor — el
-        docstring de la clase anterior lo describía como "O(1), sin I/O" de
-        forma imprecisa (no hay I/O, pero tampoco es O(1) estricto). Con la
-        cadencia default (checkpoint_interval_s=1.0 → 1 sort/seg) y el
-        tamaño típico del book de BTCUSDT esto es del orden de µs y no
-        representa un costo real; documentado para no asumirlo bajo
-        `checkpoint_interval_s` muy bajo o books excepcionalmente profundos.
+        C5 honestidad / G1 fix: NO es O(1) — `book_snapshot["bids"/"asks"]`
+        llega desde `DOMProcessor.get_book_snapshot()` como `dict.items()`
+        (orden de inserción, no ordenado por precio), así que acá se ordena
+        el book completo: O(n log n) sobre n = niveles activos del book.
+        Antes esto corría INLINE en on_depth() (hot path); ahora
+        `_checkpoint_row()` solo se invoca desde
+        `_materialize_and_write_parquet()`, dentro del executor thread del
+        flush — nunca desde on_depth(). on_depth() solo encola el snapshot
+        crudo sin ordenar (ver su docstring).
+
+        `last_u` (G6): final_update_id (u) del último diff aplicado antes de
+        capturar este snapshot — permite a la reconstrucción distinguir
+        diffs same-ms ya plegados en el checkpoint de los pendientes de
+        aplicar. Default -1 quedó reservado para callers legacy/tests que no
+        lo proveen explícitamente (nunca es un `u` real de Binance).
         """
         bids = sorted(book_snapshot.get("bids") or [], key=lambda x: x[0], reverse=True)
         asks = sorted(book_snapshot.get("asks") or [], key=lambda x: x[0])
@@ -311,6 +347,7 @@ class DepthL2RawRecorder:
             "bid_qtys": [float(q) for _, q in bids],
             "ask_prices": [float(p) for p, _ in asks],
             "ask_qtys": [float(q) for _, q in asks],
+            "last_u": int(last_u),
         }
 
     # ── Flush a disco ──────────────────────────────────────────────────────
@@ -375,13 +412,36 @@ class DepthL2RawRecorder:
 
     def _requeue_after_failed_write(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
         """Re-encola filas swapeadas que no se pudieron escribir al frente
-        del buffer live (más viejas primero), preservando el hard cap."""
-        self._diff_buffer = deque(diff_rows + list(self._diff_buffer), maxlen=self._buffer_hard_cap)
-        self._checkpoint_buffer = deque(ckpt_rows + list(self._checkpoint_buffer), maxlen=self._buffer_hard_cap)
+        del buffer live (más viejas primero), preservando el hard cap.
 
-    async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
+        G2 fix: si la reconcatenación excede el hard cap, el `deque(...,
+        maxlen=...)` trunca en silencio las filas más viejas del frente —
+        antes esa truncación NO incrementaba `_dropped_diff_count`/
+        `_dropped_checkpoint_count` ni logueaba, a diferencia del mismo caso
+        en `_append_bounded()`. Ahora cuenta y loguea igual que el hot path,
+        para que un requeue con overflow sea observable, no una pérdida
+        silenciosa."""
+        self._diff_buffer = self._requeue_bounded(self._diff_buffer, diff_rows, "diff")
+        self._checkpoint_buffer = self._requeue_bounded(self._checkpoint_buffer, ckpt_rows, "checkpoint")
+
+    def _requeue_bounded(self, live_buffer: deque, requeue_rows: list[dict], kind: str) -> deque:
+        combined = requeue_rows + list(live_buffer)
+        overflow = max(0, len(combined) - self._buffer_hard_cap)
+        if overflow:
+            if kind == "diff":
+                self._dropped_diff_count += overflow
+            else:
+                self._dropped_checkpoint_count += overflow
+            logger.warning(
+                "DepthL2RawRecorder: requeue tras write fallido truncó %d fila(s) '%s' por hard cap "
+                "(%d) — dropped acumulado: diff=%d, checkpoint=%d",
+                overflow, kind, self._buffer_hard_cap, self._dropped_diff_count, self._dropped_checkpoint_count,
+            )
+        return deque(combined, maxlen=self._buffer_hard_cap)
+
+    async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_entries: list[dict]) -> None:
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, self._write_parquet, diff_rows, ckpt_rows)
+        future = loop.run_in_executor(None, self._materialize_and_write_parquet, diff_rows, ckpt_entries)
         self._inflight_executor_futures.add(future)
         try:
             try:
@@ -391,6 +451,19 @@ class DepthL2RawRecorder:
                 return
         finally:
             self._inflight_executor_futures.discard(future)
+
+    def _materialize_and_write_parquet(self, diff_rows: list[dict], ckpt_entries: list[dict]) -> None:
+        """G1 fix: materializa (ordena) los checkpoint entries CRUDOS
+        encolados por on_depth() — corre exclusivamente en el executor
+        thread del flush, nunca en el hot path. `ckpt_entries` son dicts
+        `{"snapshot", "timestamp", "last_u"}` sin ordenar; acá se convierten
+        a rows finales (`_checkpoint_row()`, O(n log n) por entry) antes de
+        delegar a `_write_parquet()`."""
+        ckpt_rows = [
+            self._checkpoint_row(entry["snapshot"], entry["timestamp"], last_u=entry.get("last_u", -1))
+            for entry in ckpt_entries
+        ]
+        self._write_parquet(diff_rows, ckpt_rows)
 
     def _write_parquet(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
         """Escribe/append filas a los Parquet diarios de diff/ y checkpoint/.
@@ -503,6 +576,51 @@ class DepthL2RawRecorder:
             if col in df.columns:
                 df[col] = df[col].apply(lambda v: list(v) if v is not None else [])
         return df
+
+    # ── Timer de flush periódico (backstop, independiente de on_depth) ─────
+
+    async def _periodic_flush_timer(self) -> None:
+        """G5 fix: backstop timer-driven, independiente de on_depth().
+
+        El flush periódico disparado dentro de on_depth() (ver arriba) es
+        OPORTUNISTA: solo corre cuando llegan eventos "depth" y ya pasó el
+        intervalo. Si el stream de Binance se cuelga o desconecta (~24h,
+        reconexión automática de WS_RECONNECT_DELAY), on_depth() deja de
+        invocarse por completo mientras dura el stall — ese path nunca
+        dispara y los últimos ~5 min de buffer quedan sin persistir hasta
+        el reconnect.
+
+        Esta tarea corre en background, iniciada en start() / cancelada en
+        stop(), con su propio ciclo `asyncio.sleep(PERIODIC_FLUSH_INTERVAL_S)`
+        — flushea el buffer SIN depender de ningún evento entrante. Reusa
+        `_flush_async()` (protegido por `_flush_lock`), el mismo método que
+        invoca el path de on_depth(): nunca hay dos flushes en paralelo
+        sobre los mismos Parquet diarios, ninguna race entre ambos
+        disparadores.
+
+        Wall-clock (sleep de cadencia fija) es aceptable acá — housekeeping
+        de un recorder LIVE (cadencia de persistencia, no decisión que
+        afecte indicadores/señales), consistente con el carve-out de
+        fidelity de CLAUDE.md.
+        """
+        try:
+            while True:
+                await asyncio.sleep(PERIODIC_FLUSH_INTERVAL_S)
+                if not self._running:
+                    return
+                if not (self._diff_buffer or self._checkpoint_buffer):
+                    continue
+                try:
+                    await self._flush_async()
+                except Exception as exc:
+                    logger.warning(
+                        "DepthL2RawRecorder: timer de flush periódico falló (%s) — "
+                        "se reintenta en el próximo tick", exc,
+                    )
+                else:
+                    self._last_periodic_flush_s = int(time.time())
+        except asyncio.CancelledError:
+            raise
 
     # ── Control (start / stop / shutdown) ───────────────────────────────────
 
@@ -637,6 +755,9 @@ class DepthL2RawRecorder:
         self._session_checkpoints = 0
         self._last_checkpoint_ts_ms = None
         self._last_periodic_flush_s = 0
+        self._periodic_timer_task = asyncio.create_task(
+            self._periodic_flush_timer(), name="depth-l2-raw-periodic-timer"
+        )
         logger.info(
             "DepthL2RawRecorder iniciado — diff/checkpoint_interval_s=%.1f → %s",
             self._checkpoint_interval_s, self._base_dir,
@@ -648,6 +769,18 @@ class DepthL2RawRecorder:
         if not self._running and not self._stop_failure:
             return {"status": "already_stopped"}
         self._running = False
+
+        # G5: cancelar el timer de flush periódico ANTES de drenar los
+        # flush tasks -- si sigue vivo, su próximo ciclo podría disparar
+        # `_flush_async()` compitiendo (vía `_flush_lock`, no hay corrupción,
+        # pero sí un flush redundante) con el flush final explícito de abajo.
+        if self._periodic_timer_task is not None and not self._periodic_timer_task.done():
+            self._periodic_timer_task.cancel()
+            try:
+                await self._periodic_timer_task
+            except asyncio.CancelledError:
+                pass
+        self._periodic_timer_task = None
 
         await self._drain_flush_tasks()
         self._flush_task = None
@@ -833,6 +966,8 @@ class DepthL2RawRecorder:
             "dropped_diff_count": self._dropped_diff_count,
             "dropped_checkpoint_count": self._dropped_checkpoint_count,
             "buffer_hard_cap": self._buffer_hard_cap,
+            "tap_error_count": self._tap_error_count,
+            "last_tap_error": self._last_tap_error,
             "config": {
                 "checkpoint_interval_s": self._checkpoint_interval_s,
                 "retention_days": self._retention_days,
