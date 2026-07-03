@@ -2316,6 +2316,20 @@ class YAMLSignalStrategy(Strategy):
     def _native_event_dict(self, event: Any, event_type: str) -> dict:
         """Convert a Nautilus event-like object into JSON-safe ledger metadata."""
         last_px = self._event_value(event, "last_px")
+        # Quantity source is event-type-scoped (bugfix nautilus/native-ledger/
+        # quantity-field-lastqty-ambiguity, mem #2496): a real Nautilus
+        # `PositionChanged`/`PositionClosed`/`PositionOpened` carries BOTH
+        # `last_qty` (the triggering fill's OWN size) AND `quantity` (the
+        # position's TRUE remaining/opened size) — they differ whenever a
+        # partial-close split isn't an exact 50/50, so position events must
+        # read `quantity` FIRST or the ledger silently loses BTC quantity
+        # (non-conservation). A real `OrderFilled` has NO `quantity` attribute
+        # at all, so order-fill events must keep `last_qty` first (the fill's
+        # own size is the semantically correct value there).
+        if event_type in ("position_changed", "position_closed", "position_opened"):
+            quantity = self._event_value(event, "quantity", "last_qty", "signed_qty")
+        else:
+            quantity = self._event_value(event, "last_qty", "quantity", "signed_qty")
         return {
             "event_type": event_type,
             "ts_event": self._event_value(event, "ts_event"),
@@ -2325,7 +2339,7 @@ class YAMLSignalStrategy(Strategy):
             "order_side": self._event_value(event, "order_side", "side"),
             "last_px": last_px,
             "price": self._event_value(event, "last_px", "price", "avg_px", "avg_px_open", "avg_px_close"),
-            "quantity": self._event_value(event, "last_qty", "quantity", "signed_qty"),
+            "quantity": quantity,
             "commission": self._event_value(event, "commission"),
             "realized_pnl": self._event_value(event, "realized_pnl", "pnl"),
             "instrument_id": self._event_value(event, "instrument_id"),

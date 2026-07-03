@@ -202,6 +202,87 @@ def test_position_changed_partial_close_creates_closed_trade_and_preserves_remai
     assert strategy._native_ledger.equity_snapshots[-1]["equity"] == 1_006.25
 
 
+def test_position_changed_partial_close_uses_true_position_quantity_not_last_fill_qty() -> None:
+    """Regression for engram nautilus/native-ledger/quantity-field-lastqty-ambiguity
+    (mem #2496): a real `PositionChanged` carries BOTH `last_qty` (the triggering
+    fill's own size) and `quantity` (the position's TRUE remaining size), and they
+    differ whenever the partial-close split isn't an exact 50/50. The ledger must
+    read `quantity` (position remaining), never `last_qty`, for position events —
+    otherwise the remainder leg is booked with the wrong size and BTC quantity
+    vanishes from the ledger (non-conservation).
+
+    Entry 0.05 LONG, TP1 partial closes 0.02 (40%), true remainder is 0.03.
+    """
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT"})
+    strategy.on_order_filled(_fill_event(quantity=0.05, commission=0.01))
+    strategy._pending_native_exit_reason = "take_profit_1"
+    strategy._pending_native_exit = {
+        "intended_price": 83_700.0,
+        "exit_price": 83_700.0,
+        "intended_time": 1_773_148_250_000_000_000,
+        "close_pct": 40.0,
+    }
+    strategy.on_order_filled(
+        _fill_event(
+            quantity=0.02,
+            commission=0.005,
+            order_side="SELL",
+            client_order_id="CID-EXIT",
+        )
+    )
+
+    strategy.on_position_changed(
+        SimpleNamespace(
+            ts_event=1_773_148_300_000_000_000,
+            position_id="POS-1",
+            # Real Nautilus PositionChanged: last_qty = the triggering fill's OWN
+            # size (0.02, same as the TP1 exit fill above); quantity = the
+            # position's TRUE remaining size (0.03). They must NOT be conflated.
+            last_qty=0.02,
+            quantity=0.03,
+            avg_px_close=83_750.0,
+            realized_pnl=6.25,
+        )
+    )
+
+    assert len(strategy.native_trade_history) == 2
+    partial_trade = strategy.native_trade_history[0]
+    remaining_trade = strategy.native_trade_history[1]
+
+    assert partial_trade["status"] == "CLOSED"
+    assert partial_trade["entry_quantity"] == 0.02
+
+    assert remaining_trade["status"] == "OPEN"
+    assert remaining_trade["entry_quantity"] == 0.03
+    assert remaining_trade["remaining_quantity"] == 0.03
+
+    # Conservation: no BTC quantity may vanish from the booked ledger.
+    assert partial_trade["entry_quantity"] + remaining_trade["entry_quantity"] == 0.05
+
+
+def test_order_filled_still_prefers_last_qty_over_quantity_for_fill_events() -> None:
+    """Guard: order-fill events must keep `last_qty` as the primary quantity
+    source. A real Nautilus `OrderFilled` has no `quantity` attribute at all, but
+    this test defends against a future/mocked event that carries both — the fix
+    is event-type-scoped, so `order_filled` must never regress to reading a
+    `quantity` attribute first.
+    """
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.add("CID-ENTRY")
+
+    fill_event = _fill_event(quantity=0.10, commission=0.02)
+    # Simulate a hypothetical event that also exposes a `quantity` attribute
+    # with a DIFFERENT value than `last_qty` — order-fill consumption must not
+    # be fooled by it.
+    fill_event.quantity = 0.99
+
+    strategy.on_order_filled(fill_event)
+
+    trade = strategy.native_trade_history[0]
+    assert trade["entry_quantity"] == 0.10
+
+
 def test_native_trades_for_metrics_exports_partial_trade_before_final_close() -> None:
     strategy = _build_strategy()
     strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT-TP1", "CID-EXIT-FINAL"})
