@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction } from 'react'
-
-const API_BASE = 'http://localhost:8000'
+import { API_BASE } from '../config/endpoints'
 
 // AI Analysis REST payloads are intentionally loosely typed — shape is
 // defined by the backend LLM pipeline and can evolve without a hard contract.

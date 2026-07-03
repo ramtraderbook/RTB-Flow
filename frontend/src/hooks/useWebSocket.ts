@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import useStore from './useStore'
 import useBacktestStore from './useBacktestStore'
 import usePassiveLevelsStore from '../stores/passiveLevelsStore'
+import { WS_BASE } from '../config/endpoints'
 
 /* eslint-disable react-hooks/exhaustive-deps */
 
@@ -144,11 +145,12 @@ function buildWsCandidates(): string[] {
 
   if (typeof window !== 'undefined') {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const host = window.location.hostname || 'localhost'
     const currentPort = window.location.port
 
     if (currentPort !== '8000') {
-      candidates.push(`${protocol}//${host}:8000${WS_PATH}`)
+      // Alineado con WS_BASE (config/endpoints.js): respeta wss:// en https y
+      // permite override por VITE_WS_URL (túnel, LAN fija, deploy en otro puerto).
+      candidates.push(`${WS_BASE}${WS_PATH}`)
     }
 
     candidates.push(`${protocol}//localhost:8000${WS_PATH}`)
