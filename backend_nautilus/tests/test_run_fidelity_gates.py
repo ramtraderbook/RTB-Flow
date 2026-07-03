@@ -33,16 +33,27 @@ def test_pytest_args_for_scope_defaults_to_pr_without_incomplete_b2_tests():
     assert "backend_nautilus/tests/test_parity_ci_gate.py" in args
     assert "backend_nautilus/tests/test_native_parity_second_strategy.py" not in args
     assert "backend_nautilus/tests/test_native_parity_multiday.py" not in args
-    # PR scope deselects the @slow full-day planner-parity matrix (nightly-only) by
-    # node id, without a blanket `-m "not slow"` that would drop other @slow gates.
+    # PR scope deselects the @slow full-day planner-parity replays (nightly-only),
+    # discovered dynamically by marker so newly added @slow tests are auto-excluded,
+    # without a blanket `-m "not slow"` that would drop other @slow gates (e.g. the
+    # wall-clock gate). Node ids may be parametrized, so match by substring.
     assert "--deselect" in args
+    assert any("::test_planner_parity_matrix" in a for a in args)
+    assert any("::test_engine_path_dependency_vs_full_parity" in a for a in args)
+    # Regression guard: the depth-activation cell is @slow + local-only data (no
+    # committed fixture), so on CI it skip-poisons the signal_parity gate unless it is
+    # deselected from PR scope. This is the exact failure that turned master red.
+    assert any(
+        "::test_momentum_long_depth_activation_runs_deterministically" in a for a in args
+    )
+    # The non-@slow full-day compat/native replay is deselected for PR time.
     assert (
-        "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix"
+        "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day"
         in args
     )
-    assert (
-        "backend_nautilus/tests/test_actor_planner_parity.py::test_engine_path_dependency_vs_full_parity"
-        in args
+    # Over-deselection guard: fast signal_parity tests MUST still run in PR scope.
+    assert not any(
+        "::test_dependency_plan_vs_full_plan_signal_equality" in a for a in args
     )
     assert "not slow" not in args
 

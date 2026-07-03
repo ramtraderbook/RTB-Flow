@@ -34,17 +34,40 @@ BASE_GATE_ARGS = [
 NIGHTLY_EXTRA_ARGS = [
     "backend_nautilus/tests/test_native_parity_multiday.py",
 ]
-# The full-day actor-planner parity matrix (criterion 4) is nightly-only — a full
-# replay per (strategy, day) cell. Deselect it from the fast PR gate by node id so
-# it never balloons PR time. Deselecting by node id (not a blanket `-m "not slow"`)
-# keeps other @slow gate tests — e.g. the wall-clock gate — running in PR scope.
-PR_DESELECT_ARGS = [
+# Parity/replay gate files whose @slow tests are nightly-only: each does full-day
+# replay(s) and/or depends on local-only data (no committed fixtures), so on CI they
+# @pytest.mark.skipif-skip. A skip in a gate's file poisons that whole gate (the
+# conservative "any skip => untested => fail" rule in _per_gate_status), reddening
+# the fast PR gate for a test that was never meant to run there — that is exactly how
+# signal_parity went red when a new depth-activation @slow test landed here without a
+# matching deselect. Rather than hand-maintain a node-id deselect list (which drifts
+# every time a @slow test is added), the PR scope DISCOVERS these tests dynamically and
+# deselects them. @slow tests in OTHER gate files (e.g. the wall-clock gate) are
+# intentionally left running in PR scope — this is why we scope by file, not `-m "not
+# slow"`.
+NIGHTLY_ONLY_REPLAY_FILES = (
+    "backend_nautilus/tests/test_actor_planner_parity.py",
+    "backend_nautilus/tests/test_native_parity.py",
+)
+# Heavy PR-time tests that are NOT @slow (so dynamic @slow discovery won't catch them)
+# but still run a full-day replay we don't want in the fast PR gate. These pass on CI
+# (their data is a committed fixture) — deselecting them is a PR-time optimization, not
+# a correctness fix. Kept explicit because they can't be discovered by marker.
+PR_EXTRA_DESELECT = [
+    "--deselect",
+    "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day",
+]
+# Static safety net: used only if dynamic collection fails (e.g. a collect-only import
+# error). Dynamic discovery below is the source of truth on the happy path, so a newly
+# added @slow test in the replay files is auto-deselected without editing this list.
+PR_DESELECT_FALLBACK = [
     "--deselect",
     "backend_nautilus/tests/test_actor_planner_parity.py::test_planner_parity_matrix",
     "--deselect",
     "backend_nautilus/tests/test_actor_planner_parity.py::test_engine_path_dependency_vs_full_parity",
     "--deselect",
-    "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day",
+    "backend_nautilus/tests/test_actor_planner_parity.py::test_momentum_long_depth_activation_runs_deterministically",
+    *PR_EXTRA_DESELECT,
 ]
 PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {
@@ -89,12 +112,49 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _discover_pr_deselect_args() -> list[str]:
+    """Return ``--deselect`` args for every @slow test in the nightly-only replay
+    files, discovered dynamically so the PR gate self-maintains.
+
+    Uses ``pytest --collect-only -m slow`` so the tests are listed regardless of
+    whether their (often local-only) data is present — collection ignores skipif,
+    which means the deselect fires on CI too, where the data is absent and the test
+    would otherwise skip-and-poison its gate. Falls back to the static list if
+    collection fails for any reason, so the gate never silently regresses to running
+    a heavy nightly test in PR scope.
+    """
+    files = [f for f in NIGHTLY_ONLY_REPLAY_FILES if (PROJECT_ROOT / f).exists()]
+    if not files:
+        return list(PR_DESELECT_FALLBACK)
+    collect = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", *files,
+            "-m", "slow", "--collect-only", "-q", "-p", "no:cacheprovider",
+        ],
+        cwd=str(PROJECT_ROOT),
+        text=True,
+        capture_output=True,
+    )
+    if collect.returncode != 0:
+        return list(PR_DESELECT_FALLBACK)
+    deselect: list[str] = []
+    for raw in collect.stdout.splitlines():
+        node = raw.strip()
+        if "::" in node and node.split("::", 1)[0] in NIGHTLY_ONLY_REPLAY_FILES:
+            deselect.extend(["--deselect", node])
+    # If collection produced no node ids (parsing drift), prefer the safety net over
+    # silently running everything.
+    if not deselect:
+        return list(PR_DESELECT_FALLBACK)
+    return deselect + PR_EXTRA_DESELECT
+
+
 def _pytest_args_for_scope(gate_scope: str) -> list[str]:
     pytest_args = list(BASE_GATE_ARGS)
     if gate_scope == "nightly":
         pytest_args.extend(NIGHTLY_EXTRA_ARGS)
     else:
-        pytest_args.extend(PR_DESELECT_ARGS)
+        pytest_args.extend(_discover_pr_deselect_args())
     pytest_args.extend(PYTEST_OUTPUT_ARGS)
     return pytest_args
 
