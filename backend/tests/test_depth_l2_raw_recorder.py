@@ -9,6 +9,7 @@ import logging
 import os
 import tempfile
 import time
+from collections import deque
 
 import pandas as pd
 import pytest
@@ -791,3 +792,60 @@ def test_buffer_hard_cap_first_breach_logs_at_error_level(monkeypatch, caplog) -
     error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(error_records) == 1, "el primer breach del hard cap debe loguear ERROR exactamente una vez"
     assert "hard cap" in error_records[0].message
+
+
+# ── PR2 (B1) — flush write→remove race vs. deque(maxlen) eviction ──────────
+
+def test_flush_write_then_remove_does_not_lose_rows_appended_during_await() -> None:
+    """B1 regression: `_flush_async` snapshots the buffer, awaits the async
+    write, then removed rows BY COUNT (popleft(n_diff) times). Because the
+    buffers are `deque(maxlen=hard_cap)`, concurrent `on_depth()` appends
+    during the await can evict the very rows being written once the hard
+    cap is hit -- the post-await popleft-by-count then removes rows from the
+    CURRENT head, which are new, unwritten rows appended during the await,
+    not the ones that were actually persisted. Every row appended (before OR
+    during the flush) must end up either written to disk or still present in
+    the live buffer afterward -- never silently dropped without a trace."""
+
+    async def run() -> None:
+        rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=3)
+        rec._running = True
+        # Force a tiny hard cap so a handful of concurrent appends can
+        # actually hit maxlen and trigger the eviction race deterministically
+        # (the constructor floors buffer_hard_cap at MIN_BUFFER_HARD_CAP=20_000).
+        rec._buffer_hard_cap = 3
+        rec._diff_buffer = deque(maxlen=3)
+        rec._checkpoint_buffer = deque(maxlen=3)
+
+        for i in range(3):
+            rec.on_depth(_diff_msg(1000 + i, i, i - 1))
+
+        written_batches: list[list[dict]] = []
+
+        async def racing_write(diff_rows, ckpt_rows) -> None:
+            written_batches.append(list(diff_rows))
+            # Simulate concurrent on_depth() appends landing WHILE the real
+            # executor write is in flight (in production this await yields
+            # to the event loop, where the WS handler keeps calling
+            # on_depth() on the same buffer).
+            for i in range(3, 6):
+                rec.on_depth(_diff_msg(1000 + i, i, i - 1))
+
+        rec._run_write_parquet_in_executor = racing_write
+
+        await rec._flush_async()
+
+        written_u = {row["u"] for row in written_batches[0]}
+        remaining_u = {row["u"] for row in rec._diff_buffer}
+        accounted_for = written_u | remaining_u
+
+        # Rows appended DURING the await (u=3,4,5) were never part of the
+        # pre-await write snapshot -- they must survive in the live buffer.
+        # If they vanish (neither written nor still buffered), they were
+        # silently lost by the popleft-by-count race.
+        assert {3, 4, 5}.issubset(accounted_for), (
+            f"rows appended during flush await were silently lost -- "
+            f"written={written_u} remaining={remaining_u}"
+        )
+
+    asyncio.run(run())

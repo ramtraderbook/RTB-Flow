@@ -41,11 +41,11 @@ Test runners (single files only — broad `-k` hangs on Windows/git-bash):
 
 ## PR2 — B1: L2 recorder flush deque race (legacy backend)
 
-- [ ] 2.1 (B1, RED) Regression test in `backend/tests/`: simulate `on_depth()` appends during the
+- [x] 2.1 (B1, RED) Regression test in `backend/tests/`: simulate `on_depth()` appends during the
   `_flush_async` await at `maxlen` (hard cap); assert NO written-or-pending row is lost and the
   false comment's guarantee actually holds. Confirm FAILS on current code.
   `python -m pytest backend/tests/test_depth_l2_raw_recorder.py -v`
-- [ ] 2.2 (B1, GREEN) Make write→remove atomic w.r.t. eviction: remove exactly the written rows by
+- [x] 2.2 (B1, GREEN) Make write→remove atomic w.r.t. eviction: remove exactly the written rows by
   batch identity/sequence (not popleft-by-count), OR swap to a fresh active buffer under a short
   lock before the async write. Correct the false comment at ~:340-343. Rerun 2.1.
 - [ ] 2.3 Open PR2 (stacked on PR1). Verify no wall-clock introduced; O(1) append preserved.

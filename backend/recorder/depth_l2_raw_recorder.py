@@ -316,20 +316,50 @@ class DepthL2RawRecorder:
     # ── Flush a disco ──────────────────────────────────────────────────────
 
     async def _flush_async(self, *, raise_on_error: bool = False) -> None:
-        """Mueve ambos buffers a disco. Write-then-clear: solo se limpia lo escrito.
+        """Mueve ambos buffers a disco. Swap-then-write: nunca popleft-by-count.
 
         Protegido por `_flush_lock`: nunca dos flushes en paralelo sobre los
         mismos Parquet diarios.
+
+        B1 fix: la implementación anterior snapshoteaba el buffer, esperaba
+        el write async (`await`), y DESPUÉS descartaba las primeras `n_diff`
+        filas del buffer LIVE (`popleft()` en loop) asumiendo que esas
+        seguían siendo las filas recién escritas. Pero los buffers son
+        `deque(maxlen=hard_cap)` (C4): si durante el `await` llegan
+        `on_depth()` concurrentes y el buffer toca el hard cap, el deque
+        expulsa en O(1) las filas más viejas — exactamente las que se
+        acababan de escribir. El `popleft(n_diff)` post-await entonces
+        borraba filas del head ACTUAL del deque, que ya no eran las
+        escritas sino filas nuevas sin persistir — pérdida silenciosa bajo
+        backpressure sostenido, la condición exacta que el hard cap debía
+        sobrevivir.
+
+        Fix: el swap a un buffer nuevo (vacío, mismo maxlen) ocurre de forma
+        SÍNCRONA, en el mismo tick que el snapshot — no hay punto de
+        `await` entre snapshotear y reemplazar, así que ningún append
+        concurrente puede intercalarse. Las filas snapshoteadas quedan en
+        variables locales (`diff_buf`/`ckpt_buf`) totalmente aisladas del
+        buffer live; los appends que lleguen durante el `await` van al
+        buffer NUEVO y nunca compiten por las mismas filas. Si el write
+        falla, las filas snapshoteadas se re-encolan al FRENTE del buffer
+        live (más viejas primero), preservando drop-oldest bajo el mismo
+        hard cap.
         """
         async with self._flush_lock:
             if not self._diff_buffer and not self._checkpoint_buffer:
                 return
             diff_buf = list(self._diff_buffer)
             ckpt_buf = list(self._checkpoint_buffer)
-            n_diff, n_ckpt = len(diff_buf), len(ckpt_buf)
+            self._diff_buffer = deque(maxlen=self._buffer_hard_cap)
+            self._checkpoint_buffer = deque(maxlen=self._buffer_hard_cap)
             try:
                 await self._run_write_parquet_in_executor(diff_buf, ckpt_buf)
             except Exception as exc:
+                # Write falló: las filas swapeadas nunca se persistieron —
+                # re-encolarlas al frente de lo que el buffer live haya
+                # acumulado durante el intento fallido, respetando el hard
+                # cap (drop-oldest sigue siendo las más viejas primero).
+                self._requeue_after_failed_write(diff_buf, ckpt_buf)
                 logger.error(
                     "DepthL2RawRecorder error en flush (%d diffs, %d checkpoints quedan en buffer): %s",
                     len(self._diff_buffer), len(self._checkpoint_buffer), exc,
@@ -337,14 +367,17 @@ class DepthL2RawRecorder:
                 if raise_on_error:
                     raise
                 return
-            # write-then-clear: solo se descartan exactamente las n_diff/n_ckpt
-            # filas que se escribieron (deque no soporta `del buf[:n]` —
-            # popleft() en loop es O(n) sobre lo escrito, no sobre lo que haya
-            # llegado durante el flush, que queda intacto para el próximo).
-            for _ in range(n_diff):
-                self._diff_buffer.popleft()
-            for _ in range(n_ckpt):
-                self._checkpoint_buffer.popleft()
+            # write-then-discard: las filas snapshoteadas ya salieron del
+            # buffer live en el swap de arriba (antes del await) — nada que
+            # descartar acá. Lo que se haya acumulado en el buffer NUEVO
+            # durante el await nunca formó parte de este write, así que
+            # queda intacto para el próximo flush.
+
+    def _requeue_after_failed_write(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
+        """Re-encola filas swapeadas que no se pudieron escribir al frente
+        del buffer live (más viejas primero), preservando el hard cap."""
+        self._diff_buffer = deque(diff_rows + list(self._diff_buffer), maxlen=self._buffer_hard_cap)
+        self._checkpoint_buffer = deque(ckpt_rows + list(self._checkpoint_buffer), maxlen=self._buffer_hard_cap)
 
     async def _run_write_parquet_in_executor(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
         loop = asyncio.get_running_loop()
