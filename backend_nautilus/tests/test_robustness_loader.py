@@ -1,0 +1,198 @@
+"""Tests A1 — loader + returns convention del modulo de robustez.
+
+Corre con: .venv-nautilus/Scripts/python.exe -m pytest
+backend_nautilus/tests/test_robustness_loader.py -v
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+
+import numpy as np
+import pytest
+
+from backend_nautilus.analysis.contracts import RobustnessInputError
+from backend_nautilus.analysis.loader import load_run
+from backend_nautilus.analysis.returns import sharpe, trade_returns
+
+FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "robustness_min_run")
+
+_TRADE_FIELDS = (
+    "id",
+    "strategy_name",
+    "direction",
+    "entry_time",
+    "entry_price",
+    "exit_time",
+    "exit_price",
+    "exit_reason",
+    "pnl_gross",
+    "pnl_net",
+    "pnl_pct",
+    "duration_seconds",
+    "max_favorable",
+    "max_adverse",
+    "convergence_score",
+    "market_mode",
+    "position_size_usdt",
+    "leverage",
+    "entry_fee",
+    "exit_fee",
+    "is_partial",
+)
+
+
+def test_valid_load_populates_all_trade_fields_and_capital():
+    inputs = load_run(FIXTURE_DIR)
+
+    assert inputs.initial_capital == 1000.0
+    assert inputs.strategy == "robustness_fixture_min"
+    assert len(inputs.trades) == 6
+
+    for trade in inputs.trades:
+        for field in _TRADE_FIELDS:
+            assert getattr(trade, field) is not None or field == "duration_seconds"
+
+    # Cross-check contra el fixture crudo (los 21 campos del spec) para el
+    # trade id=1, sin depender del orden del JSON en disco.
+    fixture_path = os.path.join(FIXTURE_DIR, "trades.json")
+    with open(fixture_path, "r", encoding="utf-8") as fh:
+        raw_trades = json.load(fh)
+    raw_trade_1 = next(t for t in raw_trades if t["id"] == 1)
+
+    trade_1 = next(t for t in inputs.trades if t.id == 1)
+    for field in _TRADE_FIELDS:
+        assert getattr(trade_1, field) == raw_trade_1[field]
+
+    assert len(inputs.equity) == 6
+    first_point = inputs.equity[0]
+    assert first_point.trade_id == 1
+    assert first_point.equity == 1010.0
+
+
+def test_missing_equity_file_raises_robustness_input_error(tmp_path):
+    # Copiar solo trades.json + metrics.json, omitir equity.json a proposito.
+    for filename in ("trades.json", "metrics.json"):
+        src = os.path.join(FIXTURE_DIR, filename)
+        with open(src, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        with open(tmp_path / filename, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    with pytest.raises(RobustnessInputError) as excinfo:
+        load_run(str(tmp_path))
+
+    assert "equity.json" in str(excinfo.value)
+
+
+def test_missing_metrics_file_raises_robustness_input_error(tmp_path):
+    # trades.json + equity.json presentes pero metrics.json ausente.
+    for filename in ("trades.json", "equity.json"):
+        src = os.path.join(FIXTURE_DIR, filename)
+        with open(src, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        with open(tmp_path / filename, "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    with pytest.raises(RobustnessInputError) as excinfo:
+        load_run(str(tmp_path))
+
+    assert "metrics.json" in str(excinfo.value)
+
+
+def test_capital_override_used_when_metrics_lacks_capital(tmp_path):
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    trades_path.write_text("[]", encoding="utf-8")
+    metrics_path.write_text(json.dumps({"strategy": "no_capital_run"}), encoding="utf-8")
+    equity_path.write_text("[]", encoding="utf-8")
+
+    inputs = load_run(str(tmp_path), capital_override=777.0)
+    assert inputs.initial_capital == 777.0
+
+
+def test_no_capital_and_no_override_raises(tmp_path):
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    trades_path.write_text("[]", encoding="utf-8")
+    metrics_path.write_text(json.dumps({"strategy": "no_capital_run"}), encoding="utf-8")
+    equity_path.write_text("[]", encoding="utf-8")
+
+    with pytest.raises(RobustnessInputError):
+        load_run(str(tmp_path))
+
+
+def test_canonical_ordering_by_entry_time_and_id():
+    inputs = load_run(FIXTURE_DIR)
+    ids_in_order = [t.id for t in inputs.trades]
+    assert ids_in_order == [1, 2, 3, 4, 5, 6]
+
+    entry_times = [t.entry_time for t in inputs.trades]
+    assert entry_times == sorted(entry_times)
+
+
+def test_trade_returns_equals_pnl_net_over_initial_capital():
+    inputs = load_run(FIXTURE_DIR)
+    returns = trade_returns(inputs.trades, inputs.initial_capital)
+
+    expected = np.array(
+        [t.pnl_net / inputs.initial_capital for t in inputs.trades], dtype=float
+    )
+    np.testing.assert_array_equal(returns, expected)
+
+    # Cross-check contra los valores conocidos del fixture (id 1..6 en orden).
+    known_pnls = [10.0, -5.0, 20.0, 15.0, -8.0, 3.0]
+    known_expected = np.array([p / 1000.0 for p in known_pnls], dtype=float)
+    np.testing.assert_array_equal(returns, known_expected)
+
+
+def test_sharpe_uses_ddof1_and_sqrt250_scaling():
+    inputs = load_run(FIXTURE_DIR)
+    returns = trade_returns(inputs.trades, inputs.initial_capital)
+
+    computed = sharpe(returns)
+
+    # Cross-check independiente via el modulo stdlib `statistics` (ddof=1 es
+    # la definicion de `statistics.stdev`), sin reusar la formula de sharpe().
+    mean_r = statistics.mean(returns.tolist())
+    std_r = statistics.stdev(returns.tolist())
+    expected = (mean_r / std_r) * math.sqrt(250)
+
+    assert computed == pytest.approx(expected, rel=1e-9)
+
+
+def test_sharpe_degenerate_guards_return_zero():
+    assert sharpe(np.array([], dtype=float)) == 0.0
+    assert sharpe(np.array([0.01], dtype=float)) == 0.0
+    assert sharpe(np.array([0.01, 0.01, 0.01], dtype=float)) == 0.0  # std=0
+
+
+def test_empty_trades_does_not_raise(tmp_path):
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    trades_path.write_text("[]", encoding="utf-8")
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "capital": 500.0,
+                "strategy": "empty_run",
+                "date_from": "2026-01-01",
+                "date_to": "2026-01-02",
+            }
+        ),
+        encoding="utf-8",
+    )
+    equity_path.write_text("[]", encoding="utf-8")
+
+    inputs = load_run(str(tmp_path))
+    assert inputs.trades == []
+    assert inputs.initial_capital == 500.0

@@ -32,24 +32,30 @@ Tests live in `backend_nautilus/tests/` (own `pytest.ini`; root `pytest.ini` onl
 - `backend_nautilus/tests/fixtures/robustness_min_run/` (new — frozen trades/metrics/equity triple)
 
 ### Sub-tasks
-- [ ] Create `backend_nautilus/analysis/` package with empty `__init__.py`.
-- [ ] `contracts.py`: define frozen dataclasses `Trade`, `EquityPoint`, `RunInputs` (input
+- [x] Create `backend_nautilus/analysis/` package with empty `__init__.py`.
+- [x] `contracts.py`: define frozen dataclasses `Trade`, `EquityPoint`, `RunInputs` (input
       models) and `RunIdentity`, `BootstrapBlock`, `MonteCarloBlock`, `OverfitStats`,
       `WhatIfBlock`, `RobustnessReport` (output models) exactly per design.md §2a/§2b.
-- [ ] Add a local `RobustnessInputError` exception in `contracts.py` (or a dedicated
+      `Trade` carries the full 21-field spec set (`id`, `strategy_name`, `direction`,
+      `entry_time`, `exit_time`, `entry_price`, `exit_price`, `exit_reason`, `pnl_gross`,
+      `pnl_net`, `pnl_pct`, `duration_seconds`, `max_favorable`, `max_adverse`,
+      `convergence_score`, `market_mode`, `position_size_usdt`, `leverage`, `entry_fee`,
+      `exit_fee`, `is_partial`) — `spec.md` (Artifact Loader requirement) is authoritative
+      on this list, not this task line.
+- [x] Add a local `RobustnessInputError` exception in `contracts.py` (or a dedicated
       `errors.py` if preferred) — used by the loader for missing/malformed artifacts.
-- [ ] Document the **numpy→python casting rule** as a docstring/comment in `contracts.py`:
+- [x] Document the **numpy→python casting rule** as a docstring/comment in `contracts.py`:
       every numeric field MUST be `float()`/`int()`-cast before it is placed into a
       dataclass instance (numpy scalars stringify unpredictably under `json.dump(...,
       default=str)` and break byte-identity). This is a design decision (§4, "hard rule for
       all five stats") — record it here so every downstream stat module has one place to
       read the rule from.
-- [ ] `returns.py`: implement `trade_returns(trades: list[Trade], initial_capital: float) ->
+- [x] `returns.py`: implement `trade_returns(trades: list[Trade], initial_capital: float) ->
       np.ndarray` = `pnl_net / initial_capital` per trade, plus a `sharpe(returns: np.ndarray)
       -> float` helper using `ddof=1` std and `* sqrt(250)` annualization — matching
       `backend_nautilus/backtest/metrics.py` L128/132/138 exactly. No second returns
       definition anywhere else in the module tree.
-- [ ] `loader.py`: implement `load_run(source_dir: str, capital_override: float | None =
+- [x] `loader.py`: implement `load_run(source_dir: str, capital_override: float | None =
       None) -> RunInputs`:
   - Reads `trades.json`, `metrics.json`, `equity.json` via `json.load`.
   - Raises `RobustnessInputError` with an actionable message on missing/malformed file
@@ -63,13 +69,13 @@ Tests live in `backend_nautilus/tests/` (own `pytest.ini`; root `pytest.ini` onl
   - Empty-trades guard: `n_trades == 0` does NOT raise — `RunInputs` is still returned with
     an empty trade list (the "insufficient_data" shell behavior is a runner/A7 concern, but
     the loader must not crash on it).
-- [ ] Build `backend_nautilus/tests/fixtures/robustness_min_run/` — a small, frozen, hand-
+- [x] Build `backend_nautilus/tests/fixtures/robustness_min_run/` — a small, frozen, hand-
       crafted or copied-and-trimmed `trades.json` + `metrics.json` + `equity.json` triple
       (5-10 trades) usable by every subsequent test module and the future determinism golden
       fixture.
 
 ### Tests
-- `backend_nautilus/tests/test_robustness_loader.py`:
+- [x] `backend_nautilus/tests/test_robustness_loader.py`:
   - Valid load: fixture dir loads into typed `RunInputs`; every listed `Trade` field
     (`id, direction, entry_time, entry_price, exit_time, exit_price, exit_reason,
     pnl_gross, pnl_net, pnl_pct, duration_seconds, entry_fee, exit_fee, is_partial`) is
@@ -81,6 +87,9 @@ Tests live in `backend_nautilus/tests/` (own `pytest.ini`; root `pytest.ini` onl
   - Returns convention: `trade_returns(...)` values equal `pnl_net / initial_capital`
     exactly for each trade; `sharpe(...)` uses `ddof=1` and `sqrt(250)` scaling (cross-check
     against a hand-computed value on the fixture).
+
+**A1 STATUS: DONE** — 10/10 tests green on branch `feat/paso6-a1-foundation`, commit
+`3f1e780`. See engram `sdd/paso6-robustness-familia-a/apply-progress` for full detail.
 
 ### Acceptance criterion
 `pytest backend_nautilus/tests/test_robustness_loader.py -v` all green. Ties to spec

@@ -83,10 +83,14 @@ stat independently unit-testable and trivially deterministic.
 The loader parses the raw JSON into typed dataclasses so stats never touch dict keys
 directly. Fields mirror the verified schemas (exploration #2366).
 
+Note: `spec.md` (Artifact Loader requirement) is authoritative on the full `Trade`
+field list — this block mirrors it, not the other way around.
+
 ```python
 @dataclass(frozen=True)
 class Trade:
     id: int
+    strategy_name: str
     direction: str            # "long" | "short"
     entry_time: int           # ms
     exit_time: int            # ms
@@ -97,6 +101,12 @@ class Trade:
     pnl_net: float            # ← the field returns are built from
     pnl_pct: float
     duration_seconds: float | None
+    max_favorable: float | None
+    max_adverse: float | None
+    convergence_score: int
+    market_mode: str
+    position_size_usdt: float
+    leverage: int
     entry_fee: float
     exit_fee: float
     is_partial: bool
