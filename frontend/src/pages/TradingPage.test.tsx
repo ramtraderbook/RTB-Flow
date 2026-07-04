@@ -155,6 +155,64 @@ describe('TradingPage — cross-column move (R8) + empty column (R11)', () => {
   })
 })
 
+describe('TradingPage — B2: cross-column drag never loses a panel', () => {
+  it('moving a column-2 panel (no registry `id`) into column 5 keeps it rendered, persisted, and reversible', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    // Sanity: panel-dom starts under column 2.
+    expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-dom', 5, 0)
+    })
+
+    // Renders under column 5 — NOT filtered out by column 5's per-table
+    // visibility gate (`visibleTables`/`revealedIds`), which only applies to
+    // col5-NATIVE panels (those with a registry `id`, e.g. `panel-levels`).
+    const domEl = document.querySelector('#panel-dom')
+    expect(domEl).toBeInTheDocument()
+    expect(domEl?.closest('[data-col]')?.getAttribute('data-col')).toBe('5')
+
+    // Persisted.
+    const persisted = JSON.parse(localStorage.getItem('rtb.workspace.v2') ?? '{}')
+    expect(persisted.placement['panel-dom'].column).toBe(5)
+
+    // Reversible: moving it back out of column 5 restores it under column 2.
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-dom', 2, 0)
+    })
+    expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+  })
+
+  it('moving a column-5-native panel into column 1 keeps it rendered and reachable', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    expect(document.querySelector('#panel-levels')?.closest('[data-col]')?.getAttribute('data-col')).toBe('5')
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-levels', 1, 0)
+    })
+
+    const el = document.querySelector('#panel-levels')
+    expect(el).toBeInTheDocument()
+    expect(el?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
+  })
+
+  it('round-trip col2 -> col5 -> col2 never drops the panel from the DOM or from placement', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    act(() => { useWorkspaceStore.getState().movePanel('panel-obdepth', 5, 0) })
+    expect(document.querySelector('#panel-obdepth')).toBeInTheDocument()
+
+    act(() => { useWorkspaceStore.getState().movePanel('panel-obdepth', 2, 0) })
+    expect(document.querySelector('#panel-obdepth')).toBeInTheDocument()
+    expect(useWorkspaceStore.getState().placement['panel-obdepth'].column).toBe(2)
+  })
+})
+
 describe('TradingPage — preserved behaviors under docking (R12)', () => {
   it('one panel error is contained by its ErrorBoundary; siblings keep rendering after a move', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })

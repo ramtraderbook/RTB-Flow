@@ -45,9 +45,14 @@ export type Placement = Record<string, PlacementEntry>
 
 export interface MutateOpts {
   /**
-   * Skip the `localStorage` write for this call — used by `onDragOver`'s
-   * live cross-column reflow (per design: persist once on `onDragEnd`, not
-   * on every drag-over frame). `onDragEnd` follows up with `persistNow()`.
+   * Skip the `localStorage` write for this call. Historically used by
+   * `onDragOver`'s live cross-column reflow — since the judgment-day H3 fix
+   * (`TradingPage.tsx` now commits placement ONLY on `onDragEnd`, via a
+   * `DragOverlay` clone for the in-progress visual instead of a live
+   * `placement` reflow, to avoid remounting heavy panels mid-drag), no
+   * caller passes this anymore. Left in the public API — still a legitimate
+   * "mutate without persisting yet" escape hatch (paired with `persistNow`)
+   * for any future caller that needs the same pattern.
    */
   skipPersist?: boolean
 }
@@ -58,7 +63,7 @@ export interface WorkspaceState {
   movePanel: (panelId: string, targetColumn: number, targetIndex: number, opts?: MutateOpts) => void
   reorderInColumn: (column: number, fromIndex: number, toIndex: number, opts?: MutateOpts) => void
   setSize: (panelId: string, height: number) => void
-  /** Persists the CURRENT in-memory placement — used to commit a drag that was live-updated with `skipPersist`. */
+  /** Persists the CURRENT in-memory placement — pairs with a `skipPersist` mutation (see `MutateOpts`). */
   persistNow: () => void
   reset: () => void
 }
@@ -224,19 +229,25 @@ function persist(placement: Placement): void {
 
 /**
  * Resolves the initial placement: v2 if present (defensively merged); else
- * v1 migrated into v2 shape (and persisted as v2, v1 left untouched); else
- * pure registry defaults. Never throws.
+ * v1 migrated into v2 shape (in memory only — NOT persisted here); else pure
+ * registry defaults. Never throws.
+ *
+ * B4 fix: this used to eagerly `persist()` the v1->v2 migration result on
+ * every load, which meant `fixed` mode (which never calls a mutator) still
+ * wrote `rtb.workspace.v2` to localStorage just by importing this module.
+ * The store has no notion of `workspaceMode` (by design, see file header),
+ * so the fix is mutator-gated persistence instead of mode-gated: the
+ * migrated placement is computed and returned for in-memory reads, but a
+ * write only happens the first time the user actually interacts with a
+ * mutator (`movePanel`/`reorderInColumn`/`setSize`/`persistNow`) — which in
+ * practice only ever happens from the `dockable`-mode drag handlers.
  */
 function load(): Placement {
   const v2 = loadPlacementV2()
   if (v2) return v2
 
   const v1 = loadV1()
-  if (v1) {
-    const migrated = migrateV1ToV2(v1)
-    persist(migrated)
-    return migrated
-  }
+  if (v1) return migrateV1ToV2(v1)
 
   return normalizeColumns(registryDefaults())
 }
@@ -299,6 +310,93 @@ export function reorderInColumn(placement: Placement, column: number, fromIndex:
 }
 
 /**
+ * Ordered panelIds for one column, sourced directly from `placement` (no
+ * `PANEL_REGISTRY` dependency — TradingPage.tsx layers registry lookups on
+ * top when it needs full `PanelDef`s). Returns `[]` for an invisible column
+ * (`colVisible[column] === false`), mirroring the "an invisible column is
+ * always an empty list" gate used throughout the dockable render.
+ */
+export function orderedPanelIds(
+  placement: Placement,
+  colVisible: Record<number, boolean> | undefined,
+  column: number,
+): string[] {
+  if (colVisible && !colVisible[column]) return []
+  return Object.entries(placement)
+    .filter(([, e]) => e.column === column)
+    .sort((a, b) => a[1].order - b[1].order)
+    .map(([id]) => id)
+}
+
+export interface DragMoveResolution {
+  sourceColumn: number
+  targetColumn: number
+  sameColumn: boolean
+  /** Index of `activeId` among `targetColumn`'s siblings (same-column: the full list incl. itself; cross-column: the target's OTHER panels). */
+  fromIndex: number
+  /** Resolved drop index, in the same scope as `fromIndex`. */
+  toIndex: number
+}
+
+/**
+ * Pure target-resolution for a dnd-kit drag (H1/H2): given the CURRENT
+ * `placement` + `colVisible` and the `active`/`over` ids from a
+ * `DragOverEvent`/`DragEndEvent`, resolves which column/index the active
+ * panel should land at.
+ *
+ * H1 fix: with `closestCenter` (or any collision strategy), `over` can
+ * resolve to a COLUMN's own droppable (`col-N`) rather than a sibling panel
+ * — e.g. dropping near an edge, or onto an empty column. The old handlers
+ * only ever looked up `over.id` among sibling PANEL ids, so a `col-N` over
+ * id resolved to `findIndex(...) === -1` and the drop/reorder was silently
+ * discarded. This resolver treats `over.id === 'col-N'` explicitly as "drop
+ * at the end of column N".
+ *
+ * Returns `null` for: an unknown active panel, an unresolvable `over` id,
+ * or a self-drop (`activeId === overId`) — all three are no-ops for the
+ * caller.
+ */
+export function resolveDragMove(
+  placement: Placement,
+  colVisible: Record<number, boolean> | undefined,
+  activeId: string,
+  overId: string,
+): DragMoveResolution | null {
+  if (activeId === overId) return null
+
+  const sourceColumn = placement[activeId]?.column
+  if (sourceColumn == null) return null
+
+  const overIsColumn = overId.startsWith('col-')
+  let targetColumn: number | null
+  if (overIsColumn) {
+    const n = Number(overId.slice(4))
+    targetColumn = Number.isFinite(n) ? n : null
+  } else {
+    targetColumn = placement[overId]?.column ?? null
+  }
+  if (targetColumn == null) return null
+
+  const sameColumn = sourceColumn === targetColumn
+  const siblings = orderedPanelIds(placement, colVisible, targetColumn)
+  const fromIndex = siblings.indexOf(activeId)
+
+  let toIndex: number
+  if (overIsColumn) {
+    // Drop at the end of the column: same-column list already contains
+    // `activeId` (last valid full-list index is length-1); cross-column
+    // list does not contain it yet (movePanel's "OTHER panels" scope, so
+    // appending is simply `length`).
+    toIndex = sameColumn ? Math.max(0, siblings.length - 1) : siblings.length
+  } else {
+    const overIndex = siblings.indexOf(overId)
+    toIndex = overIndex === -1 ? siblings.length : overIndex
+  }
+
+  return { sourceColumn, targetColumn, sameColumn, fromIndex, toIndex }
+}
+
+/**
  * Pure reducer: sets `panelId`'s persisted height, clamped to `[MIN, MAX]`.
  * No-op (returns the input placement unchanged) for an unknown panel, a
  * `'fixed'`-sizing panel (per design: fixed panels never resize), or a
@@ -350,9 +448,19 @@ const useWorkspaceStore = create<WorkspaceState>()((set) => ({
     return s
   }),
 
+  // B3 fix: `reset()` used to remove ONLY `rtb.workspace.v2`. If a Stage 1
+  // `rtb.workspace.v1` value was still on disk, the NEXT page load (a fresh
+  // `load()`, e.g. after a real browser reload) would find v2 absent, fall
+  // through to the v1 migration branch, and resurrect the old Stage-1 order
+  // — silently undoing the reset. Clearing BOTH keys makes "Restablecer
+  // diseño" durable across reload: with neither key present, `load()` always
+  // falls through to pure registry defaults.
   reset: () => set(() => {
     try {
       localStorage.removeItem(STORAGE_KEY_V2)
+    } catch { /* ignore */ }
+    try {
+      localStorage.removeItem(STORAGE_KEY_V1)
     } catch { /* ignore */ }
     return { placement: normalizeColumns(registryDefaults()) }
   }),

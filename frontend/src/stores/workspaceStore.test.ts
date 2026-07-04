@@ -160,7 +160,26 @@ describe('workspaceStore — v1 -> v2 migration', () => {
     }
     // v1 is left untouched.
     expect(localStorage.getItem(STORAGE_KEY_V1)).not.toBeNull()
-    // Migration result is persisted as v2.
+  })
+
+  // B4: `load()` used to eagerly `persist()` the v1->v2 migration result on
+  // every import, which meant `fixed` mode (which never calls a mutator)
+  // still wrote `rtb.workspace.v2` just by the module being imported. The
+  // fix defers the write to the first actual mutator call.
+  it('does NOT persist v2 on load alone (B4) — only once a mutator runs', async () => {
+    localStorage.setItem(STORAGE_KEY_V1, JSON.stringify({
+      version: 1,
+      order: ['panel-vp'],
+      sizes: {},
+    }))
+    const useWorkspaceStore = await freshStore()
+    // Migrated placement is available in memory immediately...
+    expect(useWorkspaceStore.getState().placement['panel-vp'].order).toBe(0)
+    // ...but nothing was written to localStorage yet.
+    expect(localStorage.getItem(STORAGE_KEY_V2)).toBeNull()
+
+    // A mutator call (what dockable-mode drag handlers do) persists it.
+    useWorkspaceStore.getState().persistNow()
     expect(localStorage.getItem(STORAGE_KEY_V2)).not.toBeNull()
   })
 
@@ -265,5 +284,165 @@ describe('workspaceStore — reset', () => {
 
     expect(localStorage.getItem(STORAGE_KEY_V2)).toBeNull()
     expect(useWorkspaceStore.getState().placement).toEqual(registryDefaultPlacement())
+  })
+
+  // B3: `reset()` used to remove ONLY `rtb.workspace.v2`. If a Stage 1
+  // `rtb.workspace.v1` value was still present, the NEXT `load()` (a real
+  // browser reload) fell through to the v1 migration branch and resurrected
+  // the old order — "Restablecer diseño" silently undone across reload.
+  it('is durable across reload even when a Stage 1 v1 value is present (B3)', async () => {
+    localStorage.setItem(STORAGE_KEY_V1, JSON.stringify({
+      version: 1,
+      order: ['panel-vp', 'panel-levels'],
+      sizes: {},
+    }))
+    const useWorkspaceStore = await freshStore()
+    // Sanity: v1 IS honored on first load (pre-reset).
+    expect(useWorkspaceStore.getState().placement['panel-vp'].order).toBe(0)
+
+    useWorkspaceStore.getState().reset()
+    expect(localStorage.getItem(STORAGE_KEY_V1)).toBeNull()
+    expect(localStorage.getItem(STORAGE_KEY_V2)).toBeNull()
+
+    // Simulate a reload: fresh module import, re-runs `load()`.
+    const reloaded = await freshStore()
+    expect(reloaded.getState().placement).toEqual(registryDefaultPlacement())
+  })
+})
+
+describe('workspaceStore — B2: cross-column moves never lose a panel', () => {
+  it('a column-1-4 panel dragged into column 5 has no registry `id` and is never gated by column-5 visibility', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = movePanel(placement, 'panel-dom', 5, 0)
+    expect(next['panel-dom'].column).toBe(5)
+    // panel-dom has no `id` in PANEL_REGISTRY (col5-only field) — the
+    // consuming component (`DockableColumn` in TradingPage.tsx) must treat
+    // an `undefined` id as "always visible", never checking it against
+    // `visibleTables`/`revealedIds`. This assertion documents the registry
+    // invariant the render-layer fix (B2) relies on.
+    const def = PANEL_REGISTRY.find((p) => p.panelId === 'panel-dom')
+    expect(def?.id).toBeUndefined()
+  })
+
+  it('round-trip: col2 -> col5 -> back to col2 preserves the panel (never dropped from placement)', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    let placement = registryDefaultPlacement()
+    placement = movePanel(placement, 'panel-dom', 5, 0)
+    expect(placement['panel-dom']).toBeDefined()
+    expect(placement['panel-dom'].column).toBe(5)
+
+    placement = movePanel(placement, 'panel-dom', 2, 0)
+    expect(placement['panel-dom']).toBeDefined()
+    expect(placement['panel-dom'].column).toBe(2)
+  })
+
+  it('a col5-native panel dragged into column 1 stays in placement and reachable', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = movePanel(placement, 'panel-levels', 1, 0)
+    expect(next['panel-levels'].column).toBe(1)
+    expect(next['panel-levels']).toBeDefined()
+  })
+})
+
+describe('workspaceStore — persist() swallows a localStorage throw', () => {
+  it('setSize does not throw even if localStorage.setItem throws', async () => {
+    const useWorkspaceStore = await freshStore()
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    try {
+      expect(() => useWorkspaceStore.getState().setSize('panel-dom', 400)).not.toThrow()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})
+
+describe('workspaceStore — orderedPanelIds (pure helper)', () => {
+  it('returns ids sorted by order for the requested column', async () => {
+    const { orderedPanelIds } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const col4Ids = orderedPanelIds(placement, undefined, 4)
+    expect(col4Ids).toEqual(['panel-signals', 'panel-volume', 'panel-trades'])
+  })
+
+  it('returns [] for a column gated invisible by colVisible', async () => {
+    const { orderedPanelIds } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(orderedPanelIds(placement, { 4: false }, 4)).toEqual([])
+  })
+})
+
+describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', () => {
+  it('over a sibling panel in the SAME column resolves a same-column reorder', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const res = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades')
+    expect(res).toEqual({ sourceColumn: 4, targetColumn: 4, sameColumn: true, fromIndex: 0, toIndex: 2 })
+  })
+
+  it('over a panel in a DIFFERENT column resolves a cross-column move at that panel\'s index', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const res = resolveDragMove(placement, undefined, 'panel-dom', 'panel-signals')
+    expect(res).toEqual({ sourceColumn: 2, targetColumn: 4, sameColumn: false, fromIndex: -1, toIndex: 0 })
+  })
+
+  it('over the column\'s OWN droppable (col-N) resolves to "end of that column" — H1 fix', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+
+    // Cross-column: dropping panel-dom directly on column 4's container ->
+    // append after its existing 3 panels.
+    const cross = resolveDragMove(placement, undefined, 'panel-dom', 'col-4')
+    expect(cross).toEqual({ sourceColumn: 2, targetColumn: 4, sameColumn: false, fromIndex: -1, toIndex: 3 })
+
+    // Same-column: dropping panel-signals on its OWN column's container ->
+    // moves to the last index of that column's full list.
+    const same = resolveDragMove(placement, undefined, 'panel-signals', 'col-4')
+    expect(same).toEqual({ sourceColumn: 4, targetColumn: 4, sameColumn: true, fromIndex: 0, toIndex: 2 })
+  })
+
+  it('dropping onto an EMPTY column resolves toIndex 0', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    // Empty out column 3 by reassigning both its panels elsewhere.
+    const emptied = {
+      ...placement,
+      'panel-footprint-live': { column: 1, order: 10 },
+      'panel-passive-levels': { column: 1, order: 11 },
+    }
+    const res = resolveDragMove(emptied, undefined, 'panel-dom', 'col-3')
+    expect(res).toEqual({ sourceColumn: 2, targetColumn: 3, sameColumn: false, fromIndex: -1, toIndex: 0 })
+  })
+
+  it('is a no-op (null) for a self-drop (active === over)', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragMove(placement, undefined, 'panel-dom', 'panel-dom')).toBeNull()
+  })
+
+  it('is a no-op (null) for an unknown active panel', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragMove(placement, undefined, 'panel-ghost', 'panel-dom')).toBeNull()
+  })
+
+  it('is a no-op (null) for an unresolvable over id', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragMove(placement, undefined, 'panel-dom', 'panel-ghost')).toBeNull()
+  })
+
+  it('respects colVisible when resolving the target column\'s sibling list', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    // Column 4 gated invisible -> its siblings resolve to [] regardless of
+    // placement content (mirrors the render-layer "invisible column is
+    // always empty" gate).
+    const res = resolveDragMove(placement, { 4: false }, 'panel-dom', 'col-4')
+    expect(res?.toIndex).toBe(0)
   })
 })

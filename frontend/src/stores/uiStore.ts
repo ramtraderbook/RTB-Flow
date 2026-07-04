@@ -19,7 +19,7 @@ const STORAGE_KEY = 'rtb.dashboard.colVisible.v1'
 const WORKSPACE_MODE_STORAGE_KEY = 'rtb.dashboard.workspaceMode.v1'
 const ALL_COLS = [1, 2, 3, 4, 5] as const
 
-type ColumnId = (typeof ALL_COLS)[number]
+export type ColumnId = (typeof ALL_COLS)[number]
 type ColVisible = Record<ColumnId, boolean>
 type WorkspaceMode = 'fixed' | 'dockable'
 

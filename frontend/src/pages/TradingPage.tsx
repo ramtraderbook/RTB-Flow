@@ -1,10 +1,25 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
-import { DndContext, closestCenter, useDroppable, useSensor, useSensors, PointerSensor, KeyboardSensor, type DragEndEvent, type DragOverEvent } from '@dnd-kit/core'
+import {
+  DndContext,
+  DragOverlay,
+  pointerWithin,
+  rectIntersection,
+  closestCorners,
+  useDroppable,
+  useSensor,
+  useSensors,
+  PointerSensor,
+  KeyboardSensor,
+  type CollisionDetection,
+  type DragEndEvent,
+  type DragStartEvent,
+} from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
+import { useShallow } from 'zustand/react/shallow'
 import useHotkeys from '../hooks/useHotkeys'
-import useUiStore from '../stores/uiStore'
-import useWorkspaceStore, { reorderVisibleWithinFull, type Placement } from '../stores/workspaceStore'
+import useUiStore, { type ColumnId } from '../stores/uiStore'
+import useWorkspaceStore, { orderedPanelIds, resolveDragMove, type Placement } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
@@ -56,6 +71,37 @@ const PanelCell = memo(function PanelCell({ def }: { def: PanelDef }) {
       <ErrorBoundary name={def.label}>
         <Cmp {...(def.props || {})} />
       </ErrorBoundary>
+    </div>
+  )
+})
+
+// H3 fix — lightweight `DragOverlay` clone (label + drag glyph only, no
+// heavy `Component`/state) shown while a panel is being dragged. Rendering
+// the ACTUAL wrapped table here would double-mount it (duplicate WS
+// subscriptions, duplicate virtualization instances) — this is intentionally
+// a dumb visual stand-in, not a functional copy.
+const DragOverlayGhost = memo(function DragOverlayGhost({ panelId }: { panelId: string }) {
+  const def = PANEL_REGISTRY.find((p) => p.panelId === panelId)
+  if (!def) return null
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        padding: '6px 12px',
+        background: 'var(--color-panel)',
+        border: '1px solid var(--color-focus-ring)',
+        borderRadius: 4,
+        boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+        fontFamily: 'monospace',
+        fontSize: '0.78rem',
+        color: 'var(--color-text)',
+        cursor: 'grabbing',
+      }}
+    >
+      <span aria-hidden>⠿</span>
+      <span>{def.label}</span>
     </div>
   )
 })
@@ -230,11 +276,11 @@ const PANEL_TO_COLUMN = {
  * (`PANEL_TO_COLUMN` + col5 membership) — never reads `placement` in fixed
  * mode, keeping the fixed path fully decoupled from Stage 2 state.
  */
-function columnForPanel(panelId: string, mode: 'fixed' | 'dockable', placement: Placement): number | null {
+function columnForPanel(panelId: string, mode: 'fixed' | 'dockable', placement: Placement): ColumnId | null {
   if (mode === 'dockable') {
-    return placement[panelId]?.column ?? null
+    return (placement[panelId]?.column as ColumnId | undefined) ?? null
   }
-  if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId]
+  if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId] as ColumnId
   // Los paneles de col5 viven en COLUMN5_TABLES.
   if (COLUMN5_TABLES.some((t) => t.panelId === panelId)) return 5
   return null
@@ -265,6 +311,9 @@ function focusColumn(n) {
  * additional per-panel visibility (`visibleTables`/`revealedIds`) is layered
  * on top by the caller (`filterIds`), not baked in here, since columns 1-4
  * have no per-panel visibility toggle.
+ *
+ * Used by the drag handlers below (NOT by `DockableColumn`, which subscribes
+ * to a shallow-compared id list instead — H4).
  */
 function columnPanels(placement: Placement, colVisible: Record<number, boolean>, column: number): PanelDef[] {
   if (!colVisible[column]) return []
@@ -272,6 +321,13 @@ function columnPanels(placement: Placement, colVisible: Record<number, boolean>,
     .filter((p) => placement[p.panelId]?.column === column)
     .sort((a, b) => (placement[a.panelId]?.order ?? 0) - (placement[b.panelId]?.order ?? 0))
 }
+
+// Stable empty-array reference for an invisible column's id list — avoids
+// creating a new `[]` (and therefore a spurious re-render via `useShallow`'s
+// shallow-array-compare, which treats two DIFFERENT empty array instances as
+// equal by content but still needs a reference to compare against) on every
+// selector call while the column stays hidden.
+const EMPTY_PANEL_IDS: string[] = []
 
 /**
  * Stage 2 — one dockable column: a dnd-kit droppable (so it stays a valid
@@ -292,13 +348,35 @@ function DockableColumn({
   filterIds?: (id: string) => boolean
 }) {
   const { setNodeRef } = useDroppable({ id: `col-${column}` })
-  const placement = useWorkspaceStore((s) => s.placement)
   const colVisible = useUiStore((s) => s.colVisible)
+  const isVisible = !!colVisible[column]
 
+  // H4 fix: subscribe to a shallow-compared, column-scoped slice (just this
+  // column's ordered panelIds) instead of the WHOLE `placement` map. Any
+  // drag/resize on ANOTHER column produces a new `placement` object
+  // reference but (usually) the SAME ordered id array content for THIS
+  // column, so `useShallow` short-circuits the re-render — a drag now only
+  // re-renders the source + target columns, not all 5.
+  const panelIds = useWorkspaceStore(
+    useShallow((s) => (isVisible ? orderedPanelIds(s.placement, colVisible, column) : EMPTY_PANEL_IDS))
+  )
+
+  // B2 fix: a panel WITHOUT a registry `id` (i.e. any column 1-4 panel, or
+  // any panel that isn't part of column 5's per-table visibility picker) is
+  // NEVER gated by `filterIds` — only col5-native panels (which DO declare
+  // `id`) are subject to `visibleTables`/`revealedIds`. Previously `filterIds`
+  // ran against `d.id ?? d.panelId`, so a col1-4 panel dragged into column 5
+  // was checked against `visibleTables[panelId]` (always undefined for a
+  // non-col5-native id) and silently filtered out of the render AND the
+  // persisted placement — the panel would vanish until a manual
+  // localStorage/reset recovery. Panels dragged the other way (col5 -> col1-4)
+  // are unaffected: columns 1-4 never pass `filterIds` at all.
   const defs = useMemo(() => {
-    const base = columnPanels(placement, colVisible, column)
-    return filterIds ? base.filter((d) => filterIds(d.id ?? d.panelId)) : base
-  }, [placement, colVisible, column, filterIds])
+    const base = panelIds
+      .map((id) => PANEL_REGISTRY.find((p) => p.panelId === id))
+      .filter((d): d is PanelDef => d !== undefined)
+    return filterIds ? base.filter((d) => d.id === undefined || filterIds(d.id)) : base
+  }, [panelIds, filterIds])
 
   const isCol5 = column === 5
 
@@ -349,26 +427,17 @@ export default function TradingPage() {
   // and PanelShell.tsx). Fixed path below is untouched by this branch.
   const workspaceMode = useUiStore((s) => s.workspaceMode)
   const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
-  const workspaceOrder = useWorkspaceStore((s) => s.order)
-  const reorderWorkspace = useWorkspaceStore((s) => s.reorder)
   const resetWorkspace = useWorkspaceStore((s) => s.reset)
 
-  // dnd-kit sensors: pointer (mouse/touch drag) + keyboard (F8 — the drag
-  // handle is a focusable <button>, so Tab + arrow keys / space must be able
-  // to reorder too, not just pointer drag).
-  const col5DndSensors = useSensors(
-    useSensor(PointerSensor),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  )
-
-  // Stage 2 — placement + reducers for the cross-column dockable grid
-  // (independent from the Stage-1-only hooks above, which the fixed branch's
-  // dead `dockable` sub-ternary still references but never executes once
-  // `workspaceMode === 'fixed'`).
+  // Stage 2 — placement + reducers for the cross-column dockable grid.
+  // NOTE: `placement` is read here only for the drag handlers/deep-link
+  // resolution below (which need the FULL map to resolve source/target
+  // columns) — `DockableColumn` itself no longer subscribes to this broad
+  // selector (H4 fix, see its own column-scoped `useShallow` selector).
   const placement = useWorkspaceStore((s) => s.placement)
   const movePanelAction = useWorkspaceStore((s) => s.movePanel)
   const reorderInColumnAction = useWorkspaceStore((s) => s.reorderInColumn)
-  const persistNow = useWorkspaceStore((s) => s.persistNow)
+  const [activeDragId, setActiveDragId] = useState<string | null>(null)
   const dockSensors = useSensors(
     useSensor(PointerSensor),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -470,109 +539,59 @@ export default function TradingPage() {
     return () => { cancelled = true }
   }, [visibleTables]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Dockable mode only: visible+revealed col5 panels, sorted by workspaceStore's
-  // persisted order. Visibility (colVisible/visibleTables) is still the source
-  // of truth for WHICH panels render — order/size only layer on top. Hidden or
-  // unknown panelIds are simply absent from this list (R7: hidden table stays
-  // out of the reorder surface; re-showing it restores its last known/default
-  // position because workspaceOrder still holds it).
-  const dockableCol5Panels = useMemo(() => {
-    if (workspaceMode !== 'dockable') return []
-    const visible = COLUMN5_TABLES.filter((t) => visibleTables[t.id] && revealedIds.has(t.id))
-    const byPanelId = new Map(visible.map((t) => [t.panelId, t]))
-    return (workspaceOrder ?? [])
-      .map((panelId) => byPanelId.get(panelId))
-      .filter((t): t is (typeof visible)[number] => t !== undefined)
-  }, [workspaceMode, visibleTables, revealedIds, workspaceOrder])
-
-  // F5: the drag surface only shows the VISIBLE subsequence
-  // (`dockableCol5Panels`), so indices must be computed against that
-  // subsequence — not the full persisted `workspaceOrder` — otherwise a
-  // hidden panel sitting between two visible ones would get displaced by the
-  // splice (its index shifts even though the user never saw or dragged it).
-  // Thin adapter over the pure `reorderVisibleWithinFull` helper (unit-tested
-  // directly in workspaceStore.test.ts), which reorders the visible
-  // subsequence and splices the result back into the full order in-place
-  // (hidden ids keep their absolute slot), honoring "hidden panel restores
-  // its last known position" (R7).
-  //
-  // STAGE 2 GUARD: this handler belongs to the dead Stage-1 col5-only dnd
-  // sub-branch inside the untouched fixed-mode JSX below — it is wired to a
-  // `DndContext` that only ever mounts when `workspaceMode === 'dockable'`
-  // AND the OUTER Stage-2 branch has already claimed that mode (see the
-  // `{workspaceMode === 'dockable' && (...)}` block further down), so this
-  // legacy handler is never actually invoked. Left in place, unedited, so
-  // the fixed-mode JSX around it — which references it — stays byte-identical.
-  function handleCol5DragEnd(event: DragEndEvent) {
-    const { active, over } = event
-    if (!over) return
-
-    const visibleIds = dockableCol5Panels.map((t) => t.panelId)
-    const nextOrder = reorderVisibleWithinFull(workspaceOrder ?? [], visibleIds, String(active.id), String(over.id))
-    if (nextOrder === workspaceOrder) return
-    reorderWorkspace?.(nextOrder)
+  // H1 fix: `closestCenter` alone resolves `over` to whichever CENTER is
+  // nearest, which for a whole-column droppable with few/short panels (or a
+  // near-edge/empty-column drop) frequently loses to nothing (or the wrong
+  // sibling), silently dropping the reorder/move. dnd-kit's own
+  // multi-container collision recipe layers strategies: `pointerWithin` first
+  // (most precise — the pointer must actually be over the target), falling
+  // back to `rectIntersection` (bounding-box overlap, more forgiving for
+  // small/fast drags), falling back to `closestCorners` (always resolves to
+  // SOMETHING, so a drag never "loses" its `over` entirely).
+  const collisionDetectionStrategy: CollisionDetection = (args) => {
+    const pointerCollisions = pointerWithin(args)
+    if (pointerCollisions.length > 0) return pointerCollisions
+    const rectCollisions = rectIntersection(args)
+    if (rectCollisions.length > 0) return rectCollisions
+    return closestCorners(args)
   }
 
-  // Stage 2 — resolves which column a droppable/sortable id belongs to:
-  // either a column's own droppable (`col-N`) or a panel's current column
-  // (from `placement`).
-  function findColumnOfId(id: string): number | null {
-    if (id.startsWith('col-')) {
-      const n = Number(id.slice(4))
-      return Number.isFinite(n) ? n : null
-    }
-    return placement[id]?.column ?? null
+  function handleDragStart(event: DragStartEvent) {
+    setActiveDragId(String(event.active.id))
   }
 
-  // Live cross-column reflow while dragging: only mutates in-memory
-  // placement (`skipPersist`) so a hover-and-release-elsewhere gesture never
-  // writes localStorage on every frame — `onDragEnd` persists once.
-  function handleDockDragOver(event: DragOverEvent) {
+  // H3 fix: the old handler committed a live cross-column `placement` reflow
+  // on EVERY `onDragOver` frame (with `skipPersist`), which reparents the
+  // dragged panel's real React subtree into a different column's JSX on each
+  // hover — remounting heavy virtualized tables (DomTable, FootprintLiveTable,
+  // AggressiveOrders, SignalsHistoryPanel) mid-drag and losing their
+  // scroll/virtualization state. The fix (preferred option, see
+  // apply-progress.md): render a lightweight `DragOverlay` clone that follows
+  // the pointer (below) instead, and defer ALL placement mutation to
+  // `onDragEnd` — the real panel subtree never moves until the drop is
+  // final, so it is never remounted mid-drag.
+  function handleDragEnd(event: DragEndEvent) {
+    setActiveDragId(null)
     const { active, over } = event
     if (!over) return
     const activeId = String(active.id)
     const overId = String(over.id)
-    if (activeId === overId) return
 
-    const sourceColumn = placement[activeId]?.column
-    const targetColumn = findColumnOfId(overId)
-    if (sourceColumn == null || targetColumn == null || sourceColumn === targetColumn) return
+    const res = resolveDragMove(placement, colVisible, activeId, overId)
+    if (!res) return
 
-    const siblings = columnPanels(placement, colVisible, targetColumn)
-    const overIndex = siblings.findIndex((d) => d.panelId === overId)
-    const targetIndex = overIndex === -1 ? siblings.length : overIndex
-    movePanelAction(activeId, targetColumn, targetIndex, { skipPersist: true })
-  }
-
-  // Finalizes the drag: same-column reorder, or a cross-column move that
-  // `onDragOver` already reflowed live — either way, this is the ONE point
-  // that persists to `rtb.workspace.v2`.
-  function handleDockDragEnd(event: DragEndEvent) {
-    const { active, over } = event
-    if (!over) { persistNow(); return }
-    const activeId = String(active.id)
-    const overId = String(over.id)
-
-    const sourceColumn = placement[activeId]?.column
-    const targetColumn = findColumnOfId(overId)
-    if (sourceColumn == null || targetColumn == null) { persistNow(); return }
-
-    if (sourceColumn === targetColumn) {
-      const siblings = columnPanels(placement, colVisible, targetColumn)
-      const fromIndex = siblings.findIndex((d) => d.panelId === activeId)
-      const toIndex = siblings.findIndex((d) => d.panelId === overId)
-      if (fromIndex !== -1 && toIndex !== -1 && fromIndex !== toIndex) {
-        reorderInColumnAction(targetColumn, fromIndex, toIndex)
-        return
+    if (res.sameColumn) {
+      if (res.fromIndex !== -1 && res.toIndex !== res.fromIndex) {
+        reorderInColumnAction(res.targetColumn, res.fromIndex, res.toIndex)
       }
-      persistNow()
       return
     }
 
-    const siblings = columnPanels(placement, colVisible, targetColumn)
-    const overIndex = siblings.findIndex((d) => d.panelId === overId)
-    const targetIndex = overIndex === -1 ? siblings.length : overIndex
-    movePanelAction(activeId, targetColumn, targetIndex)
+    movePanelAction(activeId, res.targetColumn, res.toIndex)
+  }
+
+  function handleDragCancel() {
+    setActiveDragId(null)
   }
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage).
@@ -671,10 +690,10 @@ export default function TradingPage() {
             STAGE 2 GUARD: this branch must remain byte-identical — Stage 2's
             registry/placement widening feeds ONLY the dockable branch below.
             `workspaceMode === 'fixed'` (default) renders EXACTLY today's
-            layout: columns 1-4 hardcoded, Column 5's own Stage-1
-            fixed/dockable ternary (whose "dockable" half is now dead code —
-            the outer condition here already guarantees `workspaceMode ===
-            'fixed'` — but is left completely unedited, per the guard).
+            layout: columns 1-4 hardcoded, Column 5 rendered as the plain
+            non-dockable list (no dnd — B1 fix: the Stage-1 col5-only dnd
+            sub-branch that used to live here referenced a store API removed
+            in Slice 2 and has been deleted entirely).
           */}
           {workspaceMode === 'fixed' && (
             <>
@@ -778,41 +797,13 @@ export default function TradingPage() {
                   containerName: 'indicator-column',
                 }}
               >
-                {workspaceMode === 'dockable' ? (
-                  <>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                      <WorkspaceModeToggleButton />
-                      <button
-                        type="button"
-                        onClick={() => resetWorkspace()}
-                        title="Restablecer orden y tamaño de los paneles a los valores por defecto"
-                        style={{ ...col5CtrlBtn, marginTop: '4px' }}
-                      >
-                        Restablecer diseño
-                      </button>
-                      <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-                    </div>
-                    <DndContext sensors={col5DndSensors} collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
-                      <SortableContext items={dockableCol5Panels.map((t) => t.panelId)} strategy={verticalListSortingStrategy}>
-                        {dockableCol5Panels.map((t) => (
-                          <PanelShell key={t.id} panelId={t.panelId}>
-                            <Col5TableCell t={t} />
-                          </PanelShell>
-                        ))}
-                      </SortableContext>
-                    </DndContext>
-                  </>
-                ) : (
-                  <>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
-                      <WorkspaceModeToggleButton />
-                    </div>
-                    <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-                    {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
-                      <Col5TableCell key={t.id} t={t} />
-                    ))}
-                  </>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
+                  <WorkspaceModeToggleButton />
+                </div>
+                <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
+                  <Col5TableCell key={t.id} t={t} />
+                ))}
               </div>
             </>
           )}
@@ -824,7 +815,13 @@ export default function TradingPage() {
             dragged between columns, not just reordered within one.
           */}
           {workspaceMode === 'dockable' && (
-            <DndContext sensors={dockSensors} collisionDetection={closestCenter} onDragOver={handleDockDragOver} onDragEnd={handleDockDragEnd}>
+            <DndContext
+              sensors={dockSensors}
+              collisionDetection={collisionDetectionStrategy}
+              onDragStart={handleDragStart}
+              onDragEnd={handleDragEnd}
+              onDragCancel={handleDragCancel}
+            >
               <DockableColumn column={1} minWidth="340px" />
               <DockableColumn column={2} minWidth="380px" />
               <DockableColumn column={3} minWidth="400px" />
@@ -848,6 +845,15 @@ export default function TradingPage() {
                   </div>
                 )}
               />
+              {/*
+                H3 fix: a lightweight visual clone (label only — NOT the real
+                heavy `PanelCell`/`Component`) rendered in dnd-kit's portalled
+                `DragOverlay`, so the actual panel subtree is never reparented
+                mid-drag (see `handleDragEnd`'s doc comment above).
+              */}
+              <DragOverlay>
+                {activeDragId ? <DragOverlayGhost panelId={activeDragId} /> : null}
+              </DragOverlay>
             </DndContext>
           )}
         </div>
