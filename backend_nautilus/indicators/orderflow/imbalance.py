@@ -14,11 +14,13 @@ TICK_SIZE = 10.0          # Agrupación de $10 por nivel de precio
 IMBALANCE_RATIO = 3.0     # Mínimo 3:1 para considerar imbalance significativo
 MIN_VOL_THRESHOLD = 0.001 # BTC mínimo en un nivel para considerar
 
-# Sentinel para ratio "pure-side" (100%-one-sided, el desbalance máximo
-# posible). Debe ser FINITO — float("inf") rompe la serialización JSON
-# estricta de FastAPI (JSONResponse allow_nan=False -> ValueError 500 en
-# /api/indicators/*). >=100x el umbral asegura que siga siendo inequívocamente
-# "maximal" y a prueba de futuros cambios de IMBALANCE_RATIO.
+# Sentinel finito para ratio "pure-side" (100%-one-sided, un solo lado con
+# volumen y el otro en cero). Debe ser FINITO — float("inf") rompe la
+# serialización JSON estricta de FastAPI (JSONResponse allow_nan=False ->
+# ValueError 500 en /api/indicators/*). >=100x el umbral asegura que un
+# pure-side SIEMPRE registre como imbalance (>= IMBALANCE_RATIO), a prueba de
+# futuros cambios de IMBALANCE_RATIO. NO es una cota superior del ratio: un
+# ratio real de dos lados puede superarlo (ej. bv=0.9/sv=0.002 -> ratio=450).
 PURE_SIDE_RATIO = IMBALANCE_RATIO * 100
 
 # Lookback unificado — mismo horizonte que Delta, CVD y Absorption
@@ -86,8 +88,8 @@ class ImbalanceCalculator:
             if total < MIN_VOL_THRESHOLD:
                 continue
             if sv == 0 and bv > 0:
-                # Pure-side level: 100%-one-sided volume is the MAXIMAL
-                # possible imbalance. Finite sentinel (JSON-safe), not inf.
+                # Pure-side level: 100%-one-sided volume. Finite sentinel
+                # (JSON-safe), not inf; NOT an upper bound on the ratio.
                 buy_zones.append({
                     "price": level,
                     "ratio": PURE_SIDE_RATIO,
@@ -139,13 +141,13 @@ class ImbalanceCalculator:
                     continue
                 # diagonal_buy: buy[lvl_curr] vs sell[lvl_next] (nivel ARRIBA)
                 if bv_curr > 0 and sv_next == 0:
-                    diagonal_buy += 1  # pure-side: 100% buy vs sell nulo = imbalance maximal
+                    diagonal_buy += 1  # pure-side: 100% buy vs sell nulo, siempre cuenta como imbalance
                 elif sv_next > 0 and bv_curr / sv_next >= IMBALANCE_RATIO:
                     diagonal_buy += 1
                 # diagonal_sell: sell[lvl_next] vs buy[lvl_curr] (nivel ABAJO,
                 # o sea buy[n-1] visto desde lvl_next = n)
                 if sv_next > 0 and bv_curr == 0:
-                    diagonal_sell += 1  # pure-side: 100% sell vs buy nulo = imbalance maximal
+                    diagonal_sell += 1  # pure-side: 100% sell vs buy nulo, siempre cuenta como imbalance
                 elif bv_curr > 0 and sv_next / bv_curr >= IMBALANCE_RATIO:
                     diagonal_sell += 1
 
