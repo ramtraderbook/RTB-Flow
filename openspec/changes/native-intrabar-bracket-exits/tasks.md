@@ -150,15 +150,14 @@
 - [x] 6.2 Docs — DONE. NAUTILUS_BACKTESTER_USAGE (`--native-bracket-exits` +
       `--maker-fees-pct` rows), CLAUDE.md (exit no-tick nuance → Option A opt-in
       resolves it), NAUTILUS_STATUS (new component row, opt-in, flip deferred).
-- [DECIDED — KEEP OPT-IN] 6.3 Flip default — DEFERRED by owner decision
-      (2026-06-30). The backtest-internal gates are MET (determinism + 2x review +
-      complete exec path), BUT the bracket path makes a FIDELITY CLAIM that must be
-      validated against REAL fills (paper/testnet) before it becomes the canonical
-      default — flipping now would change all backtest numbers ahead of that
-      validation, violating the backtest↔real fidelity ladder. `native_bracket_exits`
-      STAYS False (opt-in via `--native-bracket-exits`). RE-EVALUATE the flip after
-      paper/testnet shows bracket fills replicate real fills within tolerance; record
-      the exact flip criterion in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
+- [x] 6.3 Flip default — DONE (ADR-0008, PR #138). Native bracket exits are now
+      the BACKTEST default (`native_bracket_exits: bool = True` in
+      `BacktestConfig`); escape hatch `--legacy-bar-exits` (or
+      `native_bracket_exits=False`) reverts to the old bar-close heuristic. LIVE
+      stays pinned to legacy (`native_bracket_exits=False`) pending owner
+      paper/testnet validation that bracket fills replicate real fills within
+      tolerance — see `docs/STRATEGY_PROMOTION_WORKFLOW.md` for the flip
+      criterion for LIVE.
 
 ## Review Workload Forecast
 - Touches the execution path + lifecycle + fee accounting across `yaml_signal_strategy.py`

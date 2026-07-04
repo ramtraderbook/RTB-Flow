@@ -426,6 +426,51 @@ def test_bracket_fill_pending_does_not_suppress_condition_check() -> None:
     assert strategy._pending_native_exit_blocks_conditions() is True
 
 
+def test_missing_close_pct_defaults_to_terminal_in_both_guards() -> None:
+    """JD cleanup (latent WARNING): ``_pending_native_exit_blocks_conditions`` and
+    ``_finalize_deferred_partial_leg_before_full_close`` must apply the SAME
+    missing-``close_pct``-default convention (terminal / 100). Before this fix,
+    the finalize helper used ``self._native_float(pending.get("close_pct"))``
+    (missing → coerces to 0.0, i.e. treated as a PARTIAL leg), while the
+    conditions-blocking guard used ``pending.get("close_pct") or 100.0``
+    (missing → terminal). All current production pending dicts always set
+    ``close_pct`` explicitly, so this was latent — but a future pending without
+    it would have been finalized by the helper as a bogus partial leg instead
+    of being treated as a terminal/full close, silently splitting a trade row
+    that should stay a single CLOSED leg.
+    """
+    strategy = _build_strategy()
+
+    # 1) _pending_native_exit_blocks_conditions: missing close_pct → terminal (blocks).
+    strategy._pending_native_exit = {"reason": "end_of_data_force_close"}
+    assert strategy._pending_native_exit_blocks_conditions() is True
+
+    # 2) _finalize_deferred_partial_leg_before_full_close: missing close_pct on the
+    # pending → terminal → treated as a full-close leg (NOT a deferred partial),
+    # so the helper must no-op (no split of native_trade_history).
+    strategy._native_open_trade = {
+        "id": 1,
+        "entry_side": "BUY",
+        "entry_quantity": 0.10,
+        "entry_fee": 0.02,
+        "exit_fill_quantity": 0.10,
+        "exit_side": "SELL",
+        "is_partial": False,
+    }
+    strategy._pending_native_exit_reason = "max_hold_time"
+    strategy._pending_native_exit = {"reason": "max_hold_time"}  # NO close_pct key
+    strategy._native_ledger_trade_pending_close = None
+    history_before = list(strategy.native_trade_history)
+
+    strategy._finalize_deferred_partial_leg_before_full_close({})
+
+    # No-op: the open trade is untouched, no split happened, no new CLOSED leg
+    # was appended to the ledger history.
+    assert strategy._native_open_trade is not None
+    assert strategy._native_open_trade.get("exit_fill_quantity") == 0.10
+    assert strategy.native_trade_history == history_before
+
+
 def _condition_fill_event(
     *,
     quantity: float,
