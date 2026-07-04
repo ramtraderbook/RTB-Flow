@@ -130,6 +130,34 @@ def test_exit_code_abort_on_wfo_error(monkeypatch, tmp_path):
     assert rc != 1
 
 
+def test_exit_code_declined_prompt_is_distinct_from_fail(monkeypatch, tmp_path):
+    """Round-2 fix (FIX 5, judgment-day): declining the confirmation prompt
+    (no --yes) used to return 1, the SAME code as a legitimate FAIL verdict
+    — automation could not tell "user said no" apart from "strategy
+    failed". Must return the distinct abort code (5) instead."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_fold(spec, **kwargs):
+        raise AssertionError("run_fold must never be called after a declined prompt")
+
+    monkeypatch.setattr(cli, "run_fold", fake_run_fold)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13", "--to", "2026-05-31",
+            "--k-folds", "1",
+            "--is-days", "10", "--oos-days", "5",
+            "--output", str(tmp_path / "wfo.json"),
+        ]
+    )
+    assert rc == 5
+    assert rc != 1
+
+
 def test_arg_parse_error_returns_2_without_touching_subprocess(monkeypatch):
     cli = _load_cli_module()
 

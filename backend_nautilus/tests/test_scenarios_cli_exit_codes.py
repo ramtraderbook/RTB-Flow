@@ -124,6 +124,33 @@ def test_exit_code_abort_on_scenario_error(monkeypatch, tmp_path):
     assert rc != 1
 
 
+def test_exit_code_declined_prompt_is_distinct_from_reject(monkeypatch, tmp_path):
+    """Round-2 fix (FIX 5, judgment-day): declining the confirmation prompt
+    (no --yes) used to return 1, the SAME code as a legitimate REJECT
+    promotion_gate — automation could not tell "user said no" apart from
+    "strategy failed". Must return the distinct abort code (5) instead."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        raise AssertionError("run_all_scenarios must never be called after a declined prompt")
+
+    monkeypatch.setattr(cli, "run_all_scenarios", fake_run_all_scenarios)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-03-01",
+            "--to", "2026-03-05",
+            "--output", str(tmp_path / "scenarios.json"),
+        ]
+    )
+    assert rc == 5
+    assert rc != 1
+
+
 def _assert_arg_error_no_subprocess(monkeypatch, argv):
     cli = _load_cli_module()
 

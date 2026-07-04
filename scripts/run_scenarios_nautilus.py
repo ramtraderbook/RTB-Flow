@@ -300,7 +300,12 @@ def main(argv: list[str] | None = None) -> int:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             print("Aborted.", file=sys.stderr)
-            return 1
+            # Round-2 fix (FIX 5, judgment-day): a declined/EOF confirmation
+            # prompt used to return the SAME code (1) as a legitimate FAIL
+            # promotion_gate — automation reading the exit code could not
+            # tell "user said no" apart from "strategy failed". Reuse the
+            # abort code so it's distinguishable from both PASS/WARNING/FAIL.
+            return _EXIT_CODE_ABORT
 
     run_id = _run_id(
         args.strategy,
