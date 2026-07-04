@@ -83,7 +83,7 @@ def _build_replay_argv(
     return argv
 
 
-def _run_segment(
+def run_segment(
     *,
     seg_from: str,
     seg_to: str,
@@ -212,6 +212,12 @@ def _run_segment(
         execution_mode=str(execution_mode),
         validation_status=str(validation_status),
         source_dir=os.path.abspath(output_dir),
+        # Familia B (Optuna fitness_metric candidates) — same tolerant
+        # `.get(..., 0.0)` pattern as the pre-6B fields above; 0.0 when the
+        # key is absent from metrics.json (e.g. an older replay artifact).
+        profit_factor=float(m.get("profit_factor", 0.0)),
+        calmar_ratio=float(m.get("calmar_ratio", 0.0)),
+        max_drawdown_pct=float(m.get("max_drawdown_pct", 0.0)),
     )
 
 
@@ -241,7 +247,7 @@ def run_fold(
     is_dir = os.path.join(out_root, f"fold_{spec.fold_id}_is")
     oos_dir = os.path.join(out_root, f"fold_{spec.fold_id}_oos")
 
-    is_metrics = _run_segment(
+    is_metrics = run_segment(
         seg_from=spec.is_from,
         seg_to=spec.is_to,
         strategy=strategy,
@@ -260,7 +266,7 @@ def run_fold(
         fold_id=spec.fold_id,
         segment_label="is",
     )
-    oos_metrics = _run_segment(
+    oos_metrics = run_segment(
         seg_from=spec.oos_from,
         seg_to=spec.oos_to,
         strategy=strategy,
