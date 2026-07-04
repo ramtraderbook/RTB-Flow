@@ -23,9 +23,9 @@ import useUiStore from '../stores/uiStore'
 import useWorkspaceStore from '../stores/workspaceStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
 
-function renderPage() {
+function renderPage(initialEntries: string[] = ['/']) {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={initialEntries}>
       <TradingPage />
     </MemoryRouter>
   )
@@ -42,6 +42,13 @@ function registryDefaultPlacement() {
 }
 
 const ALL_VISIBLE = { 1: true, 2: true, 3: true, 4: true, 5: true }
+
+// jsdom does not implement `scrollIntoView` — stub it so tests that exercise
+// deep-link scroll / focus-column navigation don't crash on an unrelated
+// jsdom gap (production code is untouched; this is a test-env-only shim).
+if (!Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {}
+}
 
 beforeEach(() => {
   localStorage.clear()
@@ -158,6 +165,44 @@ describe('TradingPage — preserved behaviors under docking (R12)', () => {
     // Moved panel now renders under column 3; sibling (obdepth) still renders under column 2.
     expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('3')
     expect(document.querySelector('#panel-obdepth')).toBeInTheDocument()
+  })
+
+  // R12: deep-link to a panel that has been moved into a different column
+  // still scrolls to/highlights it (columnForPanel is mode-aware — task 4.1).
+  it('deep-link scrolls to and highlights a panel moved into a different column', async () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    useWorkspaceStore.setState({
+      placement: { ...registryDefaultPlacement(), 'panel-obdepth': { column: 4, order: 0 } },
+    })
+    renderPage(['/#panel-obdepth'])
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    })
+
+    const el = document.getElementById('panel-obdepth')
+    expect(el).toBeInTheDocument()
+    expect(el?.closest('[data-col]')?.getAttribute('data-col')).toBe('4')
+    expect(el?.style.outline).not.toBe('')
+  })
+
+  // Focus mode operates on `data-col`, independent of which panels a column
+  // currently contains — verified after a cross-column move.
+  it('focus mode still targets a column by data-col after panels have moved', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-dom', 3, 0)
+    })
+
+    fireEvent.keyDown(window, { key: '3' })
+    fireEvent.keyDown(window, { key: 'f' })
+
+    const grid = document.querySelector('.responsive-grid')
+    expect(grid?.getAttribute('data-focused')).toBe('3')
+    // The moved panel (now in column 3) is present under the focused column.
+    expect(document.querySelector('[data-col="3"] #panel-dom')).toBeInTheDocument()
   })
 
   it('column visibility (colVisible) still hides an entire column of panels after moves', () => {
