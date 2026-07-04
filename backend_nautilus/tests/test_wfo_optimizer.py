@@ -1,0 +1,462 @@
+"""Tests de `wfo/optimizer.py` — CORE task del Familia B.
+
+Mockea SOLO `subprocess.run` (via `fold_runner.subprocess.run`). Corre el
+Optuna study REAL (seeded), la REAL `_build_replay_argv`/`run_segment`/
+`load_run`. NUNCA mockea el study/sampler ni `_build_replay_argv` en si —
+solo el subprocess, para que los guardrails de fidelidad no puedan driftear
+de la ruta real (ver design's Testing Strategy)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+import optuna
+import pytest
+
+from backend_nautilus.analysis.wfo.contracts import FoldResult, FoldSpec, WfoError
+from backend_nautilus.analysis.wfo.optimizer import optimize_fold
+from backend_nautilus.analysis.wfo.search_space import ParamSpec
+
+_STRATEGY = "test_strategy"
+
+
+def _base_dict() -> dict:
+    return {
+        "name": _STRATEGY,
+        "version": "2.0",
+        "description": "test",
+        "direction": "LONG",
+        "enabled": True,
+        "required_conditions": [
+            {"module": "orderflow", "indicator": "delta", "operator": ">", "value": 100, "description": "d"},
+        ],
+        "stop_loss": {"type": "below_indicator", "value": 0.5, "offset_pct": 0.1},
+        "take_profit": {"type": "rr_ratio", "value": 2.0},
+        "take_profit_2": {"type": "rr_ratio", "value": 3.0},
+        "position_size": {"sizing_mode": "convergence", "base_pct": 5.0, "per_extra_optional": 2.0, "max_pct": 10.0},
+        "exit_config": {
+            "trailing": {"enabled": True, "pct": 0.3, "activation_rr": 1.0, "offset_pct": 0.05},
+            "tp1_close_pct": 50,
+            "max_hold_seconds": 1800,
+        },
+    }
+
+
+def _space() -> list[ParamSpec]:
+    return [ParamSpec(field_path="stop_loss.value", kind="float", low=0.1, high=5.0)]
+
+
+def _fold_spec(**overrides) -> FoldSpec:
+    kwargs = dict(
+        fold_id=0,
+        is_from="2026-02-13",
+        is_to="2026-02-21",
+        oos_from="2026-02-23",
+        oos_to="2026-02-27",
+        purge_days=1,
+        embargo_days=1,
+        gap_days=3,
+    )
+    kwargs.update(overrides)
+    return FoldSpec(**kwargs)
+
+
+def _replay_kwargs(**overrides) -> dict:
+    kwargs = dict(
+        capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        symbol="btcusdt",
+        data_dir="data",
+        seconds_per_day=161.0,
+        timeout_safety=3.0,
+        fixed_overhead_s=600.0,
+        python_exe="fake-python",
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _trades(n: int, pnl_net: float = 1.0) -> list[dict]:
+    trades = []
+    for i in range(n):
+        trades.append(
+            {
+                "id": i,
+                "strategy_name": _STRATEGY,
+                "direction": "LONG",
+                "entry_time": f"2026-02-{13 + i:02d}T00:00:00",
+                "exit_time": f"2026-02-{13 + i:02d}T01:00:00",
+                "entry_price": 100.0,
+                "exit_price": 101.0,
+                "exit_reason": "tp",
+                "pnl_gross": pnl_net,
+                "pnl_net": pnl_net,
+                "pnl_pct": pnl_net / 100.0,
+                "duration_seconds": 3600,
+                "max_favorable": pnl_net,
+                "max_adverse": 0.0,
+                "convergence_score": 1,
+                "market_mode": "RANGE",
+                "position_size_usdt": 100.0,
+                "leverage": 5,
+                "entry_fee": 0.0,
+                "exit_fee": 0.0,
+                "is_partial": False,
+            }
+        )
+    return trades
+
+
+def _write_synthetic_for_argv(
+    argv,
+    *,
+    execution_mode="nautilus_trade_fill",
+    validation_status="VALIDATED",
+    total_trades=5,
+    total_pnl_pct=1.0,
+):
+    output_dir = argv[argv.index("--output") + 1]
+    strategy = argv[argv.index("--strategy") + 1]
+    date_from = argv[argv.index("--from") + 1]
+    date_to = argv[argv.index("--to") + 1]
+    os.makedirs(output_dir, exist_ok=True)
+    metrics = {
+        "capital": 500.0,
+        "strategy": strategy,
+        "date_from": date_from,
+        "date_to": date_to,
+        "execution_mode": execution_mode,
+        "validation_status": validation_status,
+        "total_pnl_pct": total_pnl_pct,
+        "total_pnl": total_pnl_pct * 5.0,
+        "total_trades": total_trades,
+        "win_rate": 0.6,
+        "sharpe_ratio": 0.5,
+        "profit_factor": 1.5,
+        "calmar_ratio": 0.8,
+        "max_drawdown_pct": 0.1,
+    }
+    with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
+        json.dump(metrics, fh)
+    with open(os.path.join(output_dir, "trades.json"), "w", encoding="utf-8") as fh:
+        json.dump(_trades(total_trades), fh)
+    with open(os.path.join(output_dir, "equity.json"), "w", encoding="utf-8") as fh:
+        json.dump([], fh)
+    return output_dir
+
+
+def test_per_trial_argv_fidelity_and_is_only_dates(tmp_path, monkeypatch):
+    captured = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        captured.append(argv)
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    result = optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=3,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    trial_argvs = [
+        a for a in captured if "_trial_" in a[a.index("--output") + 1] and a[a.index("--output") + 1].endswith("_is")
+    ]
+    assert len(trial_argvs) == 3
+    for argv in trial_argvs:
+        assert "nautilus_trade_fill" in argv
+        assert "--use-nautilus-cache" not in argv
+        date_from = argv[argv.index("--from") + 1]
+        date_to = argv[argv.index("--to") + 1]
+        assert date_from == spec.is_from
+        assert date_to == spec.is_to
+
+    assert isinstance(result, FoldResult)
+    assert result.n_completed_trials == 3
+    assert len(result.candidate_params) == 3
+
+
+def test_wfo_error_from_fidelity_guard_aborts_run_not_pruned(tmp_path, monkeypatch):
+    captured = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        captured.append(argv)
+        output_dir = argv[argv.index("--output") + 1]
+        if "trial_2_is" in output_dir:
+            _write_synthetic_for_argv(argv, execution_mode="compat_fixed_slippage")
+        else:
+            _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    with pytest.raises(WfoError, match="execution_mode"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=5,
+            fitness_metric="sharpe_ratio",
+            min_trades=1,
+            seed=42,
+            out_root=str(tmp_path / "out"),
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+    # Run must abort entirely — trials after the failing one never launched.
+    called_dirs = [a[a.index("--output") + 1] for a in captured]
+    assert not any("trial_3_is" in d for d in called_dirs)
+    assert not any("trial_4_is" in d for d in called_dirs)
+
+
+def test_pruning_excludes_low_trade_trials_and_run_dsr_gets_completed_count(tmp_path, monkeypatch):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        output_dir = argv[argv.index("--output") + 1]
+        if "trial_1_is" in output_dir or "trial_3_is" in output_dir:
+            _write_synthetic_for_argv(argv, total_trades=0)
+        else:
+            _write_synthetic_for_argv(argv, total_trades=5)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    captured_n_trials = {}
+    from backend_nautilus.analysis.wfo import optimizer as optimizer_module
+
+    real_run_dsr = optimizer_module.run_dsr
+
+    def spy_run_dsr(returns, n_trials):
+        captured_n_trials["n_trials"] = n_trials
+        return real_run_dsr(returns, n_trials)
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.optimizer.run_dsr", spy_run_dsr)
+
+    spec = _fold_spec()
+    result = optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=5,
+        fitness_metric="sharpe_ratio",
+        min_trades=2,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert result.n_completed_trials == 3  # trials 0,2,4 (1 and 3 pruned)
+    assert len(result.candidate_params) == 3
+    assert captured_n_trials["n_trials"] == 3
+
+
+def test_trial_scoped_output_dirs_are_all_unique(tmp_path, monkeypatch):
+    seen_dirs = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        output_dir = argv[argv.index("--output") + 1]
+        seen_dirs.append(output_dir)
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=4,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert len(seen_dirs) == len(set(seen_dirs))
+
+
+def test_rmtree_scope_check_raises_before_any_rmtree_call(tmp_path, monkeypatch):
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called when rmtree scope check fails")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    rmtree_calls = []
+    monkeypatch.setattr(
+        "backend_nautilus.analysis.wfo.optimizer.shutil.rmtree",
+        lambda *a, **k: rmtree_calls.append((a, k)),
+    )
+
+    out_root = str(tmp_path / "out")
+    expected_out_dir = os.path.join(out_root, "fold_0_trial_0_is")
+
+    import os as os_module
+
+    real_realpath = os_module.path.realpath
+
+    def fake_realpath(path):
+        if path == expected_out_dir:
+            return "C:\\completely\\different\\escaped\\dir"
+        return real_realpath(path)
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.optimizer.os.path.realpath", fake_realpath)
+
+    spec = _fold_spec()
+    with pytest.raises(WfoError, match="escapes run root"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=1,
+            fitness_metric="sharpe_ratio",
+            min_trades=1,
+            seed=42,
+            out_root=out_root,
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+    assert rmtree_calls == []
+
+
+def test_oos_leakage_guard_raises_before_any_subprocess_call(tmp_path, monkeypatch):
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called when OOS-leakage guard fires")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    # Deliberately overlapping: oos_from before is_to.
+    spec = _fold_spec(is_to="2026-02-25", oos_from="2026-02-20", oos_to="2026-02-27")
+
+    with pytest.raises(WfoError, match="overlaps OOS window"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=1,
+            fitness_metric="sharpe_ratio",
+            min_trades=1,
+            seed=42,
+            out_root=str(tmp_path / "out"),
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+
+def test_all_output_isolated_under_tmp_path(tmp_path, monkeypatch):
+    captured_dirs = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        output_dir = argv[argv.index("--output") + 1]
+        captured_dirs.append(os.path.abspath(output_dir))
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=2,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    for d in captured_dirs:
+        assert os.path.commonpath([d, str(tmp_path)]) == os.path.normpath(str(tmp_path))
+
+
+def test_fitness_metric_unrecognized_raises_value_error(tmp_path, monkeypatch):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    with pytest.raises(ValueError, match="unrecognized fitness_metric"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=1,
+            fitness_metric="not_a_real_metric",
+            min_trades=1,
+            seed=42,
+            out_root=str(tmp_path / "out"),
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+
+def test_result_fields_match_best_trial(tmp_path, monkeypatch):
+    """Best-fitness trial's is_metrics/params must be the ones on the FoldResult."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        output_dir = argv[argv.index("--output") + 1]
+        # trial_1 has the highest sharpe among trials -> should be "best".
+        if "trial_1_is" in output_dir:
+            metrics_overrides = {"sharpe_ratio": 9.9}
+        else:
+            metrics_overrides = {}
+        out = _write_synthetic_for_argv(argv)
+        if metrics_overrides:
+            with open(os.path.join(out, "metrics.json"), encoding="utf-8") as fh:
+                m = json.load(fh)
+            m.update(metrics_overrides)
+            with open(os.path.join(out, "metrics.json"), "w", encoding="utf-8") as fh:
+                json.dump(m, fh)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    result = optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=3,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert result.is_metrics.sharpe_ratio == 9.9
+    assert "stop_loss.value" in result.params
