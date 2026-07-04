@@ -16,10 +16,12 @@ import { create } from 'zustand'
 import { LAYOUT_PRESETS, presetForWidth } from '../config/layoutPresets'
 
 const STORAGE_KEY = 'rtb.dashboard.colVisible.v1'
+const WORKSPACE_MODE_STORAGE_KEY = 'rtb.dashboard.workspaceMode.v1'
 const ALL_COLS = [1, 2, 3, 4, 5] as const
 
-type ColumnId = (typeof ALL_COLS)[number]
+export type ColumnId = (typeof ALL_COLS)[number]
 type ColVisible = Record<ColumnId, boolean>
+type WorkspaceMode = 'fixed' | 'dockable'
 
 interface UiState {
   tapePaused: boolean
@@ -34,6 +36,12 @@ interface UiState {
   applyPreset: (name: string) => void
   toggleColumn: (n: ColumnId) => void
   showColumn: (n: ColumnId) => void
+
+  // Column 5 workspace mode: 'fixed' (default, current static layout) or
+  // 'dockable' (opt-in drag-reorder + resize, see workspaceStore.ts).
+  workspaceMode: WorkspaceMode
+  setWorkspaceMode: (mode: WorkspaceMode) => void
+  toggleWorkspaceMode: () => void
 }
 
 function allVisible(): ColVisible {
@@ -62,6 +70,20 @@ function loadColVisible(): ColVisible {
 function persist(colVisible: ColVisible): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(colVisible))
+  } catch { /* ignore */ }
+}
+
+function loadWorkspaceMode(): WorkspaceMode {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_MODE_STORAGE_KEY)
+    if (raw === 'dockable' || raw === 'fixed') return raw
+  } catch { /* ignore */ }
+  return 'fixed'
+}
+
+function persistWorkspaceMode(mode: WorkspaceMode): void {
+  try {
+    localStorage.setItem(WORKSPACE_MODE_STORAGE_KEY, mode)
   } catch { /* ignore */ }
 }
 
@@ -101,6 +123,17 @@ const useUiStore = create<UiState>()((set) => ({
     const next = { ...s.colVisible, [n]: true }
     persist(next)
     return { colVisible: next }
+  }),
+
+  workspaceMode: loadWorkspaceMode(),
+  setWorkspaceMode: (mode) => set(() => {
+    persistWorkspaceMode(mode)
+    return { workspaceMode: mode }
+  }),
+  toggleWorkspaceMode: () => set((s) => {
+    const mode: WorkspaceMode = s.workspaceMode === 'fixed' ? 'dockable' : 'fixed'
+    persistWorkspaceMode(mode)
+    return { workspaceMode: mode }
   }),
 }))
 
