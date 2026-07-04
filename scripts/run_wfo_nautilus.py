@@ -164,15 +164,25 @@ def _run_id(
     fitness_metric: str,
     fees_pct: float,
     slippage_pct: float,
+    capital: float,
+    leverage: int,
+    min_trades: int,
+    symbol: str,
 ) -> str:
-    """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1): two
-    materially different runs (fixed-param vs `--optimize`, or different
-    seed/n_trials/fitness_metric/fees/slippage/is-oos-purge-embargo-days)
-    used to collide on `strategy+dates+k_folds` alone — the second run's
-    subprocess would silently overwrite the first run's `wfo.json` AND its
-    per-fold dirs. A short stable hash of the distinguishing config makes
-    every materially-different config land in its own results dir, while
-    an identical rerun (e.g. a retry) still reuses the same dir.
+    """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1, hardened in
+    round 2): two materially different runs (fixed-param vs `--optimize`, or
+    different seed/n_trials/fitness_metric/fees/slippage/is-oos-purge-embargo-
+    days/capital/leverage/min-trades/symbol) used to collide on
+    `strategy+dates+k_folds` alone — the second run's subprocess would
+    silently overwrite the first run's `wfo.json` AND its per-fold dirs.
+    Round-2 fix: the hash omitted capital/leverage/min_trades/symbol, so two
+    runs differing ONLY in leverage collided — and G5's `run_segment`
+    pre-clean now actively `rmtree`s the first run's fold dirs before
+    overwriting, making the exact silent-overwrite this run-id hash exists to
+    prevent actively destructive. A short stable hash of the full
+    distinguishing config makes every materially-different config land in
+    its own results dir, while an identical rerun (e.g. a retry) still reuses
+    the same dir.
     """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
     config_key = "|".join(
@@ -188,6 +198,10 @@ def _run_id(
             fitness_metric,
             fees_pct,
             slippage_pct,
+            capital,
+            leverage,
+            min_trades,
+            symbol,
         )
     )
     config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
@@ -373,6 +387,10 @@ def main(argv: list[str] | None = None) -> int:
         fitness_metric=args.fitness_metric,
         fees_pct=args.fees_pct,
         slippage_pct=args.slippage_pct,
+        capital=args.capital,
+        leverage=args.leverage,
+        min_trades=args.min_trades,
+        symbol=args.symbol,
     )
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)

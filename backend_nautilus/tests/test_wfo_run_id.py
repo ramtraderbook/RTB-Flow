@@ -43,6 +43,10 @@ def _base_kwargs(**overrides):
         fitness_metric="sharpe_ratio",
         fees_pct=0.055,
         slippage_pct=0.01,
+        capital=500.0,
+        leverage=5,
+        min_trades=5,
+        symbol="btcusdt",
     )
     kwargs.update(overrides)
     return kwargs
@@ -74,6 +78,39 @@ def test_run_id_stable_for_identical_config():
     id_a = cli._run_id(**_base_kwargs())
     id_b = cli._run_id(**_base_kwargs())
     assert id_a == id_b
+
+
+def test_run_id_differs_by_leverage():
+    """Judgment-day round 2 (FIX 2): capital/leverage/min_trades/symbol were
+    omitted from the hash — two runs differing ONLY in leverage used to
+    collide on the same `results/wfo_<id>/` dir, and G5's pre-clean now
+    actively rmtree's the first run's fold dirs before the second overwrites
+    them."""
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(leverage=5))
+    id_b = cli._run_id(**_base_kwargs(leverage=10))
+    assert id_a != id_b
+
+
+def test_run_id_differs_by_capital():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(capital=500.0))
+    id_b = cli._run_id(**_base_kwargs(capital=1000.0))
+    assert id_a != id_b
+
+
+def test_run_id_differs_by_min_trades():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(min_trades=5))
+    id_b = cli._run_id(**_base_kwargs(min_trades=10))
+    assert id_a != id_b
+
+
+def test_run_id_differs_by_symbol():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(symbol="btcusdt"))
+    id_b = cli._run_id(**_base_kwargs(symbol="ethusdt"))
+    assert id_a != id_b
 
 
 def test_run_id_starts_with_strategy_and_window():
