@@ -130,10 +130,16 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
         </span>
       </div>
       <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
-      {pbo_status === 'computed_single_config_proxy' && (
+      {(pbo_status === 'computed_single_config_proxy' || pbo_status === 'computed') && (
         // G11 (judgment-day round 1): this PBO is a single-config
         // auto-consistency proxy, NOT a full multi-config CSCV — must not
         // be mistaken for one.
+        //
+        // Round-3 fix (FIX B, judgment-day): legacy `robustness.json` files
+        // (pre G11) can carry `pbo_status: 'computed'` — the same
+        // single-config-proxy semantics under the old status name. Treat it
+        // identically to `computed_single_config_proxy` so legacy artifacts
+        // don't silently lose the disclaimer.
         <div style={styles.interpretation}>single-config proxy, not a full multi-config PBO</div>
       )}
 

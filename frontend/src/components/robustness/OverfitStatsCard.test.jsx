@@ -75,4 +75,12 @@ describe('OverfitStatsCard', () => {
     render(<OverfitStatsCard overfitStats={fullStats()} />)
     expect(screen.getByText(/single.config proxy/i)).toBeInTheDocument()
   })
+
+  it('round-3 FIX B — legacy pbo_status=computed also renders the single-config proxy caveat', () => {
+    // Legacy robustness.json artifacts (pre G11) can carry pbo_status:
+    // 'computed' — the TS union was widened to tolerate it (Fix 5) but with
+    // no runtime handling, silently dropping the disclaimer for those files.
+    render(<OverfitStatsCard overfitStats={fullStats({ pbo_status: 'computed' })} />)
+    expect(screen.getByText(/single.config proxy/i)).toBeInTheDocument()
+  })
 })
