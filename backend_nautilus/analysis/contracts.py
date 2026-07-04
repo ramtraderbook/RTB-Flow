@@ -173,7 +173,7 @@ class WhatIfBlock:
 
 @dataclass(frozen=True)
 class RobustnessReport:
-    schema_version: str  # "familia_a/1"
+    schema_version: str  # "familia_a/2"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity

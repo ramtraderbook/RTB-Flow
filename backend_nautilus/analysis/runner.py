@@ -32,7 +32,11 @@ from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
 from backend_nautilus.analysis.stats.pbo import run_pbo
 from backend_nautilus.analysis.stats.whatif import run_whatif
 
-SCHEMA_VERSION = "familia_a/1"
+# Bumped to /2 (judgment-day round 2, FIX 5): RunIdentity gained
+# execution_mode/validation_status/exit_model fields (G1/G2, round 1) — same
+# precedent as the WFO stack (WfoReport schema_version bumps on shape
+# changes).
+SCHEMA_VERSION = "familia_a/2"
 
 
 def run(

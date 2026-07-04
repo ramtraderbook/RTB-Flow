@@ -14,7 +14,12 @@ interface OverfitStats {
   dsr?: number | null
   psr_benchmark?: number | null
   pbo?: number | null
-  pbo_status?: 'computed_single_config_proxy' | 'insufficient_data'
+  // Round-2 fix (FIX 5, judgment-day): keep 'computed' in the union even
+  // though the backend no longer emits it — legacy robustness.json files
+  // already on disk (pre G11) can still carry it, and narrowing this type
+  // without a corresponding runtime fallback would silently mis-render
+  // those older artifacts.
+  pbo_status?: 'computed' | 'computed_single_config_proxy' | 'insufficient_data'
   pbo_n_splits?: number | null
 }
 
