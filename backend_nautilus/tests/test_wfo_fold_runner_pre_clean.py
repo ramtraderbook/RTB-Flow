@@ -95,15 +95,19 @@ def test_stale_file_in_output_dir_is_gone_after_run_segment(tmp_path, monkeypatc
 
 
 def test_pre_clean_scoped_against_independent_out_root_raises_on_escape(tmp_path, monkeypatch):
-    """Judgment-day round 2 (FIX 1): `run_segment`'s pre-clean must be scoped
-    against an INDEPENDENT `out_root` (same pattern as
+    """Judgment-day round 2 (FIX 1) + round 3 discriminating fix: `run_segment`'s
+    pre-clean must be scoped against an INDEPENDENT `out_root` (same pattern as
     `optimizer.py::_scoped_rmtree`), not `output_dir`'s own parent — scoping
     against its own parent is near-vacuous, since a bad `output_dir` derived
-    from that same parent can never "escape" it. This monkeypatches
-    `os.path.realpath` to simulate `output_dir` resolving OUTSIDE `out_root`
-    and asserts the pre-clean raises `WfoError` instead of silently
-    rmtree-ing an unrelated directory (mirrors
-    `test_wfo_optimizer.py::test_rmtree_scope_check_raises_before_any_rmtree_call`).
+    from that same parent can never "escape" it.
+
+    This test uses a REAL directory layout (no `os.path.realpath` monkeypatch)
+    where `output_dir` is NOT a direct child of `out_root`: its actual parent
+    (`tmp_path/somewhere_else`) is a sibling of `out_root`, fully outside it.
+    Under the OLD buggy scoping (`dirname(output_dir)`), the allowed root would
+    equal `output_dir`'s own parent and this would never raise. Under the fixed
+    scoping (against the passed-in `out_root`), this must raise `WfoError`
+    because `output_dir` resolves outside `out_root`.
     """
 
     def fail_if_called(*args, **kwargs):
@@ -111,19 +115,10 @@ def test_pre_clean_scoped_against_independent_out_root_raises_on_escape(tmp_path
 
     monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fail_if_called)
 
-    out_root = str(tmp_path / "out_root")
-    output_dir = os.path.join(out_root, "fold_0_is")
+    out_root = str(tmp_path / "run_root")
+    os.makedirs(out_root, exist_ok=True)
+    output_dir = str(tmp_path / "somewhere_else" / "fold_0_is")
     os.makedirs(output_dir, exist_ok=True)
-
-    real_realpath = os.path.realpath
-    escaped_dir = str(tmp_path / "completely_unrelated_dir")
-
-    def fake_realpath(path):
-        if os.path.abspath(path) == os.path.abspath(output_dir):
-            return escaped_dir
-        return real_realpath(path)
-
-    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.os.path.realpath", fake_realpath)
 
     with pytest.raises(WfoError, match="escapes allowed root"):
         run_segment(**_run_segment_kwargs(output_dir, out_root=out_root))
