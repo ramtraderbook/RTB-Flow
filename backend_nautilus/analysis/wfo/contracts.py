@@ -155,3 +155,12 @@ class WfoReport:
     # renombrar a `min_dsr` — el spec ancla el nombre `dsr`.
     dsr: float | None
     fitness_metric: str = "sharpe_ratio"  # driver del IS del optimizer; decay_metric queda separado
+    # G3 round-2 (judgment-day): True cuando AL MENOS un fold trae
+    # `overfit_stats is not None` pero `overfit_stats.dsr is None` (best
+    # trial demasiado degenerado para computar DSR, ej. `--min-trades 1|2`).
+    # Ese fold queda EXCLUIDO de `min(fold_dsrs)` en vez de contar como "peor
+    # que cualquier numero", lo que puede saltear silenciosamente el gate
+    # `dsr<=0.6 -> WARNING`. `build_report` degrada un veredicto PASS a
+    # WARNING cuando esto es True (un fold incomputable no es un pass
+    # limpio) — este flag lo hace auditable ademas de la degradacion.
+    dsr_incomplete: bool = False

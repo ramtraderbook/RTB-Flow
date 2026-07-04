@@ -89,7 +89,22 @@ def build_report(
     ]
     dsr = min(fold_dsrs) if fold_dsrs else None
 
+    # Round-2 fix (FIX 4, judgment-day): a fold whose `overfit_stats` is set
+    # but whose `.dsr` is None (best trial too degenerate to compute DSR —
+    # reachable with `--min-trades 1|2`) is EXCLUDED from `fold_dsrs` above,
+    # so it can never trigger the `min(fold_dsrs)` gate below — the exact
+    # opposite of "worse than any number". Detect that case explicitly and
+    # treat the overfit picture as incomplete: an incomputable fold is not a
+    # clean PASS, so downgrade PASS -> WARNING here too (honest, matches the
+    # spirit of the `dsr <= 0.6` gate) and surface it via `dsr_incomplete`.
+    dsr_incomplete = any(
+        f.overfit_stats is not None and f.overfit_stats.dsr is None for f in recomputed
+    )
+
     if dsr is not None and dsr <= 0.6 and verdict == "PASS":
+        verdict = "WARNING"
+
+    if dsr_incomplete and verdict == "PASS":
         verdict = "WARNING"
 
     return WfoReport(
@@ -103,4 +118,5 @@ def build_report(
         median_decay_pct=median_decay_pct,
         verdict=verdict,
         dsr=dsr,
+        dsr_incomplete=dsr_incomplete,
     )
