@@ -52,7 +52,15 @@ from backend_nautilus.signals.yaml_signal_strategy import (
 
 
 def _build_strategy() -> YAMLSignalStrategy:
-    cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=5)
+    # ADR-0008 default flip: BacktestConfig.native_bracket_exits now defaults to
+    # True. This helper backs the "DEFAULT flag-OFF path" scenarios in this file
+    # (non-bracket / bar-close-heuristic regression coverage), which pre-date the
+    # flip and were written against the OLD implicit default. Pass it explicitly
+    # to preserve that original intent; tests that need bracket-ON still override
+    # `strategy._native_bracket_exits = True` after construction.
+    cfg = BacktestConfig(
+        strategy_file="", initial_capital=1_000.0, leverage=5, native_bracket_exits=False
+    )
     return YAMLSignalStrategy(
         YAMLSignalStrategyConfig(
             strategies_dir="backend/signals/strategies",

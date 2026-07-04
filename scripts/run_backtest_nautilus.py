@@ -203,11 +203,20 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--native-bracket-exits",
         action="store_true",
-        help="(Option A, opt-in) Submit SL/TP as native reduce-only bracket orders "
+        help="(Option A) Submit SL/TP as native reduce-only bracket orders "
              "(STOP_MARKET + LIMIT, OCO) to the SimulatedExchange so they fill "
              "intrabar in real tick order, instead of the 5m bar-close low->high->close "
-             "heuristic. Only affects nautilus_trade_fill. Default off = current "
-             "behavior. Never touches the Cribado cache.",
+             "heuristic. This is now the DEFAULT (ADR-0008 flip) — this flag is kept "
+             "for backward compatibility as an explicit affirm/no-op of the default. "
+             "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
+    )
+    parser.add_argument(
+        "--legacy-bar-exits",
+        action="store_true",
+        help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
+             "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
+             "ADR-0008 default flip (deprecated, one-release removal window). "
+             "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
     )
     parser.add_argument(
         "--max-ticks",
@@ -1438,6 +1447,19 @@ def main() -> None:
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
     DATA_DIR = Path(args.data_dir)
 
+    # ── Resolve native_bracket_exits (ADR-0008 default flip) ────────────────────
+    # Default (no flags) -> True (native intrabar bracket exits).
+    # --legacy-bar-exits  -> False (escape hatch, wins if both flags are passed).
+    # --native-bracket-exits -> True (explicit affirm of the default; kept for
+    #   backward compatibility, no-op unless combined with --legacy-bar-exits).
+    if args.legacy_bar_exits and args.native_bracket_exits:
+        print(
+            "Warning: both --native-bracket-exits and --legacy-bar-exits were passed; "
+            "--legacy-bar-exits takes precedence (legacy bar-close heuristic will be used).",
+            file=sys.stderr,
+        )
+    native_bracket_exits = not args.legacy_bar_exits
+
     # ── BacktestConfig ─────────────────────────────────────────────────────────
     config = BacktestConfig(
         strategy_file=args.strategies_dir,
@@ -1446,7 +1468,7 @@ def main() -> None:
         date_to=args.date_to,
         mode=args.mode,
         execution_mode=args.execution_mode,
-        native_bracket_exits=args.native_bracket_exits,
+        native_bracket_exits=native_bracket_exits,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,

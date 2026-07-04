@@ -29,13 +29,18 @@ class BacktestConfig:
     # Modo de ejecución
     execution_mode: ExecutionMode = "nautilus_trade_fill"
 
-    # Exits intrabar via órdenes nativas (Opción A). Opt-in: cuando True y
+    # Exits intrabar via órdenes nativas (Opción A, ADR-0008). DEFAULT desde el
+    # flip final del ADR-0008: cuando True (default) y
     # execution_mode == nautilus_trade_fill, SL/TP se submiten como órdenes
-    # protectoras reduce-only al SimulatedExchange (fill intrabar por orden de tick)
-    # en vez de evaluarse al cierre de vela 5m con la heurística low->high->close.
-    # Default False = comportamiento actual (baseline de fidelidad intacto).
-    # NUNCA afecta el Cribado (cache usa nautilus_cache_evaluator, path aparte).
-    native_bracket_exits: bool = False
+    # protectoras reduce-only al SimulatedExchange (fill intrabar por orden de tick,
+    # OCO/cancel, partial, condition exits y trailing nativo incluidos) en vez de
+    # evaluarse al cierre de vela 5m con la heurística low->high->close.
+    # Escape hatch reversible (one-release deprecation, ver ADR-0008 rollout
+    # step 3): pasar `--legacy-bar-exits` en el CLI (o `native_bracket_exits=False`
+    # explícito acá) para volver a la heurística de cierre de vela 5m.
+    # NUNCA afecta el Cribado (cache usa nautilus_cache_evaluator, path aparte,
+    # gateado también por execution_mode == nautilus_trade_fill).
+    native_bracket_exits: bool = True
 
     # Capital y costos
     initial_capital: float = 500.0   # USDT
