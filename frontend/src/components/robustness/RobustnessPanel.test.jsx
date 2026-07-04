@@ -126,6 +126,24 @@ describe('RobustnessPanel', () => {
     expect(runCalls).toHaveLength(0)
   })
 
+  it('submitting with n_trials=1 shows inline validation error, does NOT POST /run', async () => {
+    const user = userEvent.setup()
+    const runCalls = []
+    global.fetch = _mockFetch({
+      '/api/robustness/run': (path, init) => {
+        runCalls.push(JSON.parse(init.body))
+        return { job_id: 'rob_1', status: 'running' }
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user, { nTrials: '1' })
+    await user.click(screen.getByText('Run'))
+
+    expect(screen.getByText(/n_trials must be >= 2/)).toBeInTheDocument()
+    expect(runCalls).toHaveLength(0)
+  })
+
   it('submitting with source_dir + n_trials POSTs /run with both fields', async () => {
     const user = userEvent.setup()
     const runCalls = []

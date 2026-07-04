@@ -143,6 +143,24 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
     skew = m3 / (m2**1.5) if m2 > 0 else 0.0
     kurtosis = m4 / (m2**2) if m2 > 0 else 0.0  # Fisher: excess = kurtosis - 3
 
+    # G4 (judgment-day round 1) — honest floor: n_trials in {0, 1} makes
+    # z_a/z_b saturate to -inf, which saturates dsr to 1.0 regardless of the
+    # observed Sharpe (dishonestly "no overfitting"). Bailey's E[max SR]
+    # under the null is undefined for N<2 trials. Fail honest: dsr=None,
+    # mirroring the n<3 insufficient-data branch above.
+    if n_trials < 2:
+        return OverfitStats(
+            n_trials=int(n_trials),
+            sharpe=float(sr),
+            skew=float(skew),
+            kurtosis=float(kurtosis),
+            dsr=None,
+            psr_benchmark=None,
+            pbo=None,
+            pbo_status="insufficient_data",
+            pbo_n_splits=None,
+        )
+
     # SR* (psr_benchmark): Sharpe maximo esperado bajo la nula, dado n_trials
     # trials independientes (Bailey-LdP). Var_SR aproximado analiticamente
     # (design.md §4c) — unico track observado, no dispersion empirica de trials.

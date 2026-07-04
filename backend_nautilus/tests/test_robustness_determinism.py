@@ -42,6 +42,32 @@ def _load_and_strip_generated_at(path: str) -> dict:
     return data
 
 
+def test_cli_rejects_n_trials_below_2(tmp_path):
+    """G7 — n_trials<2 saturates DSR to a degenerate value/None (see
+    stats/dsr.py's n_trials<2 guard). The CLI must reject it at the argparse
+    boundary with a clear error, not silently launch a run whose DSR is
+    meaningless."""
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--n-trials", "1",
+        "--output", str(output_path),
+    )
+    assert result.returncode != 0
+    assert not output_path.exists()
+
+
+def test_cli_rejects_n_trials_zero(tmp_path):
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--n-trials", "0",
+        "--output", str(output_path),
+    )
+    assert result.returncode != 0
+    assert not output_path.exists()
+
+
 def test_cli_run_twice_is_byte_identical(tmp_path):
     """Corre el CLI dos veces con inputs/seed/n-trials identicos; el JSON
     resultante (sin `generated_at`) debe ser byte-identico."""

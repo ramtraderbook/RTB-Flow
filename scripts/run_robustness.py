@@ -67,7 +67,9 @@ Examples:
         required=True,
         help=(
             "Declared count of trials/configs tested (DSR/PBO deflation input). "
-            "REQUIRED — no default. Silently defaulting this dishonestly inflates DSR."
+            "REQUIRED — no default. Silently defaulting this dishonestly inflates DSR. "
+            "Must be >= 2 (n_trials<2 saturates DSR to a degenerate value, see "
+            "stats/dsr.py's n_trials<2 guard)."
         ),
     )
     parser.add_argument(
@@ -130,6 +132,17 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+
+    # G7 (judgment-day round 1) — n_trials<2 saturates DSR to a degenerate
+    # value (n_trials<1) or None (see stats/dsr.py's honest floor). Reject
+    # at the boundary instead of silently launching a meaningless run.
+    if args.n_trials < 2:
+        print(
+            f"ERROR: --n-trials must be >= 2 (got {args.n_trials}) — n_trials<2 "
+            "makes the Deflated Sharpe Ratio degenerate/undefined (see stats/dsr.py).",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         inputs = load_run(args.input, capital_override=args.capital)

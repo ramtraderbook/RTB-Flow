@@ -221,6 +221,13 @@ function RobustnessPanel() {
       setFormError('n_trials is required')
       return
     }
+    // G7 (judgment-day round 1) — n_trials<2 saturates DSR to a degenerate
+    // value (see stats/dsr.py's n_trials<2 guard). Block client-side before
+    // even hitting the API's ge=2 pydantic validation.
+    if (parseInt(nTrials, 10) < 2) {
+      setFormError('n_trials must be >= 2 (DSR is degenerate/undefined below 2)')
+      return
+    }
 
     const body: any = {
       source_dir: sourceDir.trim(),

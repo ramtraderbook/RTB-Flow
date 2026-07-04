@@ -74,7 +74,19 @@ def build_report(
     else:
         verdict = "FAIL"
 
-    fold_dsrs = [f.overfit_stats.dsr for f in recomputed if f.overfit_stats is not None]
+    # G3 (judgment-day round 1): a fold's `overfit_stats` can be set (not
+    # None) while `overfit_stats.dsr` is itself None — e.g. the best trial
+    # had <3 IS trades, reachable via `--min-trades 1|2` (see
+    # `stats/dsr.py::run_dsr`'s n<3 guard). Filtering only on
+    # `overfit_stats is not None` mixes None/float in `fold_dsrs` and
+    # `min()` raises TypeError AFTER every fold has already replayed.
+    # Aggregate semantics: take the min over folds that DO have a dsr;
+    # None only when NO fold produced one.
+    fold_dsrs = [
+        f.overfit_stats.dsr
+        for f in recomputed
+        if f.overfit_stats is not None and f.overfit_stats.dsr is not None
+    ]
     dsr = min(fold_dsrs) if fold_dsrs else None
 
     if dsr is not None and dsr <= 0.6 and verdict == "PASS":

@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +143,10 @@ def _prune_jobs() -> None:
 
 class RunBody(BaseModel):
     source_dir: str
-    n_trials: int  # REQUIRED — no default. Absence -> HTTP 422 (honesty guard).
+    # REQUIRED — no default. Absence -> HTTP 422 (honesty guard). ge=2 (G7,
+    # judgment-day round 1): n_trials<2 saturates DSR to a degenerate value
+    # (see stats/dsr.py's n_trials<2 guard) — reject at the boundary.
+    n_trials: int = Field(ge=2)
     seed: int = 42
     n_resamples: int = 10_000
     n_permutations: int = 10_000
