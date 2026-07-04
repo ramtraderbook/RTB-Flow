@@ -80,12 +80,25 @@ class CVDCalculator:
         return {"divergence": divergence, "bars_ago": bars_ago, "strength": strength}
 
     def get_direction(self, timeframe: str) -> str:
+        """Determina RISING/FALLING/FLAT comparando la barra actual vs la referencia.
+
+        Banda muerta ABSOLUTA (0.1% de |referencia|), NO multiplicativa, para
+        que la decisión sea sign-correct sin importar el signo del CVD de
+        referencia. Un umbral multiplicativo (`reference * 1.001`) se vuelve
+        MÁS NEGATIVO que la referencia cuando ésta es negativa, invirtiendo la
+        comparación y clasificando como RISING valores planos o incluso
+        levemente FALLING. La banda absoluta preserva la sensibilidad de 0.1%
+        siendo simétrica en signo.
+        """
         bars = list(self._history[timeframe])[-3:]
         if len(bars) < 2:
             return "FLAT"
-        if bars[-1]["cvd_value"] > bars[0]["cvd_value"] * 1.001:
+        reference = bars[0]["cvd_value"]
+        current = bars[-1]["cvd_value"]
+        band = 0.001 * abs(reference)
+        if current > reference + band:
             return "RISING"
-        elif bars[-1]["cvd_value"] < bars[0]["cvd_value"] * 0.999:
+        elif current < reference - band:
             return "FALLING"
         return "FLAT"
 
