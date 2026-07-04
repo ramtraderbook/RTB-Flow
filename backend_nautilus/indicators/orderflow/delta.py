@@ -180,7 +180,12 @@ class DeltaCalculator:
         ratio = buy / total if total > 0 else 0.0
         strength = abs(delta) / total * 100 if total > 0 else 0.0
         neutral_threshold = total * 0.05
-        if abs(delta) < neutral_threshold:
+        if total == 0:
+            # Empty bar (no trades): NEUTRAL, not SELLERS. `abs(0) < 0` is False
+            # so this guard must be explicit — otherwise delta==0 falls through
+            # to the SELLERS branch (delta > 0 is also False).
+            dominance = "NEUTRAL"
+        elif abs(delta) < neutral_threshold:
             dominance = "NEUTRAL"
         elif delta > 0:
             dominance = "BUYERS"
