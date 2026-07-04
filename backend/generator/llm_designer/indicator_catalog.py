@@ -21,7 +21,6 @@ Uso:
 from __future__ import annotations
 
 import logging
-import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -30,6 +29,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ALL_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1D"]
+
+# Dummy timestamp fijo para el warm-up del catálogo (_warm_up_orderflow_module).
+# NO es parte del pipeline de señales/indicadores — es infra de build de catálogo
+# (offline, sin efecto en fidelity backtest↔live). Se guarda como "timestamp" de
+# metadata en el historial de cada sub-calculador (delta.close_period,
+# cvd.close_period, footprint.close_period, ...) pero NUNCA participa en el
+# cálculo de los valores publicados (delta_accum, cvd_value, etc. se derivan de
+# los datos dummy inyectados, no del timestamp). Fijo en vez de time.time() para
+# que el build del catálogo sea determinístico.
+_WARMUP_DUMMY_TS = 0.0
 
 # Claves que no son útiles en condiciones YAML (listas, dicts, historial interno, etc.)
 _SKIP_TYPES = (list, dict)
@@ -210,7 +219,7 @@ def _warm_up_orderflow_module(module: object) -> None:
         "close": 80000.0,
         "vwap": 80000.0,
     }
-    dummy_ts = time.time()
+    dummy_ts = _WARMUP_DUMMY_TS
     for tf in _TFS:
         try:
             module.on_period_close_sync(tf, dummy_data, dummy_ts)

@@ -54,7 +54,208 @@ from typing import Any, Dict, List, Optional
 
 from nautilus_trader.common.actor import Actor
 
+from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
+
 logger = logging.getLogger(__name__)
+
+# Canonical construction order for build_raw_actors_and_strategy's
+# actor_factories — kept as a standalone constant (not derived from the
+# factory list itself) so a test can assert the two stay in sync without
+# instantiating any Nautilus objects. Must always equal FULL_ACTOR_ORDER
+# (backend_nautilus/backtest/actor_planner.py) — see _assert_canonical_actor_set.
+_RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
+    "VWAPActor",
+    "OHLCVActor",
+    "BarStatsActor",
+    "GeneralAccumulatorsActor",
+    "OITrackerActor",
+    "VolumeProfileActor",
+    "VwapMultiperiodActor",
+    "PriceLevelsActor",
+    "FundingActor",
+    "NetPositionsActor",
+    "CVDActor",
+    "DeltaActor",
+    "FlowEmaActor",
+    "AggressiveOrderTrackerActor",
+    "AbsorptionActor",
+    "ImbalanceActor",
+    "TrappedActor",
+    "SweepActor",
+    "FootprintActor",
+    "AggTradeOrderFlowExtrasActor",
+    "TradeVelocityActor",
+    "LevelRejectionActor",
+    "OISignalsActor",
+    "LiquidationActor",
+    "TechnicalIndicatorsActor",
+)
+
+
+def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None:
+    """Guard against drift between an engine_runner build path and
+    actor_planner.FULL_ACTOR_ORDER (the single source of truth for the
+    canonical 25-actor plan).
+
+    Compares as a SET (not order) — build_registry_and_actors and
+    build_raw_actors_and_strategy construct actors in slightly different
+    sequences for wiring reasons, but the resulting canonical actor set must
+    always be identical to FULL_ACTOR_ORDER.
+
+    Excludes additive/gated depth actors (DepthSnapshotActor, WallActor,
+    StackingActor, ...) by design — callers must NOT include those in
+    `actor_names`. Depth actors are appended separately (design D2/D6) and
+    are intentionally NOT part of FULL_ACTOR_ORDER.
+    """
+    canonical = set(FULL_ACTOR_ORDER)
+    got = set(actor_names)
+    if got != canonical:
+        missing = sorted(canonical - got)
+        extra = sorted(got - canonical)
+        raise AssertionError(
+            f"{context}: constructed actor set diverges from "
+            f"actor_planner.FULL_ACTOR_ORDER ({len(FULL_ACTOR_ORDER)} actors). "
+            f"missing={missing} extra={extra}"
+        )
+
+
+# L1 follow-up (jd-followups-hygiene): per-actor expected routing map.
+#
+# _assert_canonical_actor_set only checks the UNION of actors_with_bar and
+# actors_tick against FULL_ACTOR_ORDER. That is blind to an actor that is
+# dual-registered in BOTH lists (e.g. CVDActor, needed for both bar-close and
+# tick-driven publication) being silently dropped from ONLY ONE of them — the
+# name still survives via the other list, so the union-based set-equality
+# check keeps passing while the dropped routing (e.g. bar-close publication)
+# is silently dead.
+#
+# This map records, for each canonical actor, which of actors_with_bar /
+# actors_tick it is REQUIRED to appear in:
+#   "both"      — dual-registered (most indicator actors: need bar-close AND
+#                  tick-driven behavior).
+#   "bar_only"  — bar-based only, no on_trade_tick handler
+#                 (TechnicalIndicatorsActor).
+#   "tick_only" — tick-driven only, no on_bar handler in this wiring
+#                 (OITrackerActor, TradeVelocityActor).
+#   "none"      — neither list; consumes data via the message bus instead
+#                 (FlowEmaActor, FR-CF-1).
+_ROUTING_BOTH = "both"
+_ROUTING_BAR_ONLY = "bar_only"
+_ROUTING_TICK_ONLY = "tick_only"
+_ROUTING_NONE = "none"
+
+_EXPECTED_ACTOR_ROUTING: dict[str, str] = {
+    "VWAPActor": _ROUTING_BOTH,
+    "OHLCVActor": _ROUTING_BOTH,
+    "BarStatsActor": _ROUTING_BOTH,
+    "GeneralAccumulatorsActor": _ROUTING_BOTH,
+    "OITrackerActor": _ROUTING_TICK_ONLY,
+    "VolumeProfileActor": _ROUTING_BOTH,
+    "VwapMultiperiodActor": _ROUTING_BOTH,
+    "PriceLevelsActor": _ROUTING_BOTH,
+    "FundingActor": _ROUTING_BOTH,
+    "NetPositionsActor": _ROUTING_BOTH,
+    "CVDActor": _ROUTING_BOTH,
+    "DeltaActor": _ROUTING_BOTH,
+    "FlowEmaActor": _ROUTING_NONE,
+    "AggressiveOrderTrackerActor": _ROUTING_BOTH,
+    "AbsorptionActor": _ROUTING_BOTH,
+    "ImbalanceActor": _ROUTING_BOTH,
+    "TrappedActor": _ROUTING_BOTH,
+    "SweepActor": _ROUTING_BOTH,
+    "FootprintActor": _ROUTING_BOTH,
+    "AggTradeOrderFlowExtrasActor": _ROUTING_BOTH,
+    "TradeVelocityActor": _ROUTING_TICK_ONLY,
+    "LevelRejectionActor": _ROUTING_BOTH,
+    "OISignalsActor": _ROUTING_BOTH,
+    "LiquidationActor": _ROUTING_BOTH,
+    "TechnicalIndicatorsActor": _ROUTING_BAR_ONLY,
+}
+
+
+def _assert_routing_map_completeness(
+    routing_map: dict[str, str], expected_names: tuple[str, ...] | list[str], *, context: str
+) -> None:
+    """F1 follow-up (jd-followups-hygiene 4R round): guard against
+    `_EXPECTED_ACTOR_ROUTING` silently drifting out of sync with
+    `FULL_ACTOR_ORDER`.
+
+    `_assert_actor_routing` only iterates `routing_map.items()` — a future
+    26th actor added to `FULL_ACTOR_ORDER` (and to the actual bar/tick
+    routing lists in `build_registry_and_actors`) but FORGOTTEN in
+    `_EXPECTED_ACTOR_ROUTING` would never be routing-checked at all, since
+    the per-actor loop has no entry to check it against. This re-opens the
+    exact class of blind spot L1 was written to close, just one level up
+    (map completeness rather than per-actor routing). Also flags a stale
+    entry left in the map for an actor no longer in FULL_ACTOR_ORDER, so the
+    map can't silently rot in the other direction either.
+    """
+    canonical = set(expected_names)
+    got = set(routing_map)
+    if got != canonical:
+        missing = sorted(canonical - got)
+        extra = sorted(got - canonical)
+        raise RuntimeError(
+            f"{context}: _EXPECTED_ACTOR_ROUTING diverges from "
+            f"actor_planner.FULL_ACTOR_ORDER ({len(canonical)} actors). "
+            f"missing={missing} extra={extra}"
+        )
+
+
+def _assert_actor_routing(
+    actors_with_bar_names: set[str], actors_tick_names: set[str], *, context: str
+) -> None:
+    """Per-actor routing guard — closes the L1 blind spot in
+    _assert_canonical_actor_set (set-level union check cannot detect an
+    actor dropped from only ONE of actors_with_bar/actors_tick while it
+    remains in the other, or in neither).
+
+    Only applies to `build_registry_and_actors`, the one build path with a
+    real bar/tick list split (`build_raw_actors_and_strategy` constructs a
+    single flat factory list — no per-list routing to check there).
+
+    Runs `_assert_routing_map_completeness` first (F1 follow-up) on every
+    call, so this guard's own source-of-truth map is checked for drift vs
+    FULL_ACTOR_ORDER at every build, not just at import time.
+    """
+    _assert_routing_map_completeness(_EXPECTED_ACTOR_ROUTING, FULL_ACTOR_ORDER, context=context)
+
+    mismatches: list[str] = []
+    for name, expected in _EXPECTED_ACTOR_ROUTING.items():
+        in_bar = name in actors_with_bar_names
+        in_tick = name in actors_tick_names
+        ok = (
+            (expected == _ROUTING_BOTH and in_bar and in_tick)
+            or (expected == _ROUTING_BAR_ONLY and in_bar and not in_tick)
+            or (expected == _ROUTING_TICK_ONLY and in_tick and not in_bar)
+            or (expected == _ROUTING_NONE and not in_bar and not in_tick)
+        )
+        if not ok:
+            mismatches.append(
+                f"{name}: expected routing='{expected}', got bar={in_bar} tick={in_tick}"
+            )
+    if mismatches:
+        raise RuntimeError(
+            f"{context}: actor routing diverged from expected per-actor "
+            f"bar/tick routing (_EXPECTED_ACTOR_ROUTING). " + "; ".join(mismatches)
+        )
+
+
+def _assert_raw_factory_order(
+    factory_names: list[str], *, expected: list[str], context: str
+) -> None:
+    """L2 follow-up (jd-followups-hygiene): explicit-raise replacement for the
+    former bare `assert _factory_names == list(_RAW_ACTOR_FACTORY_NAMES)` in
+    build_raw_actors_and_strategy. A bare `assert` is stripped by `python -O`
+    (unlike `_assert_canonical_actor_set`, which already used an explicit
+    `raise`), so this check must raise explicitly to survive `-O` too.
+    """
+    if factory_names != expected:
+        raise RuntimeError(
+            f"{context}: actor_factories order diverged from "
+            f"_RAW_ACTOR_FACTORY_NAMES. factories={factory_names} "
+            f"expected={expected}"
+        )
 
 
 def _resolve_imbalance_warmup_trades(
@@ -810,6 +1011,20 @@ def build_registry_and_actors(
         # strategy appended last by build_strategy()
     ]
 
+    # H2 guard: catch drift between actors_with_bar/actors_tick and
+    # actor_planner.FULL_ACTOR_ORDER. flow_ema_actor is constructed above but
+    # deliberately absent from BOTH lists (message-bus consumer, FR-CF-1) —
+    # included here explicitly so the canonical set stays complete.
+    _bar_names = {a.__class__.__name__ for a in actors_with_bar}
+    _tick_names = {a.__class__.__name__ for a in actors_tick}
+    _constructed_names = _bar_names | _tick_names | {flow_ema_actor.__class__.__name__}
+    _assert_canonical_actor_set(list(_constructed_names), context="build_registry_and_actors")
+
+    # L1 follow-up: per-actor bar/tick routing guard — catches an actor
+    # silently dropped from only ONE of actors_with_bar/actors_tick, which the
+    # union-based set-equality check above cannot detect.
+    _assert_actor_routing(_bar_names, _tick_names, context="build_registry_and_actors")
+
     # Clear shared klines cache after actor seeding — the raw 1m DataFrame
     # was used for warmup and is no longer needed for the replay loop.
     from backend_nautilus.data.klines import clear_klines_cache
@@ -1040,6 +1255,18 @@ def build_raw_actors_and_strategy(
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
     ]
+
+    # H2 guard: catch drift between this factory list, _RAW_ACTOR_FACTORY_NAMES,
+    # and actor_planner.FULL_ACTOR_ORDER BEFORE any actor_plan filtering is
+    # applied — i.e. against the full canonical source list, not the (possibly
+    # reduced) `actors` below.
+    _factory_names = [name for name, _ in actor_factories]
+    _assert_raw_factory_order(
+        _factory_names,
+        expected=list(_RAW_ACTOR_FACTORY_NAMES),
+        context="build_raw_actors_and_strategy",
+    )
+    _assert_canonical_actor_set(_factory_names, context="build_raw_actors_and_strategy")
 
     actors = [factory for name, factory in actor_factories if _include(name)]
 
