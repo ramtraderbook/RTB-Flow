@@ -1,54 +1,30 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import { DndContext, closestCenter, type DragEndEvent } from '@dnd-kit/core'
+import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
+import useWorkspaceStore, { reorderArray } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
+import { PANEL_REGISTRY } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
 import ErrorBoundary from '../components/ErrorBoundary'
+import PanelShell from '../components/layout/PanelShell'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
-import OITable from '../components/OITable'
 import AggressiveOrders from '../components/AggressiveOrders'
 import WhalePercentiles from '../components/WhalePercentiles'
-import LiquidationsTable from '../components/LiquidationsTable'
-import PriceLevelsTable from '../components/PriceLevelsTable'
-import VwapMultiTable from '../components/VwapMultiTable'
-import VolumeProfileTable from '../components/VolumeProfileTable'
-// NakedVpocsTable removida — info de naked VPOCs integrada en VolumeProfileTable
-import NetPositionTable from '../components/NetPositionTable'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
 import FootprintLiveTable from '../components/FootprintLiveTable'
 import DomPanel from '../components/DomPanel'
-import DeltaEnhancedTable from '../components/DeltaEnhancedTable'
-import CVDTable from '../components/CVDTable'
-import ImbalanceTable from '../components/ImbalanceTable'
-import AbsorptionTable from '../components/AbsorptionTable'
-import LiquidationsEnhanced from '../components/LiquidationsEnhanced'
-import TrappedTradersTable from '../components/TrappedTradersTable'
-import SweepTable from '../components/SweepTable'
-import DepthAlertsPanel from '../components/DepthAlertsPanel'
 import OBDepthTable from '../components/OBDepthTable'
-import DepthSignalsPanel from '../components/DepthSignalsPanel'
 import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 
-const COLUMN5_TABLES = [
-  { id: 'levels',        label: 'Price Levels',              group: 'Core',        Component: PriceLevelsTable,    panelId: 'panel-levels',        shell: 'indicator-panel-shell indicator-panel-shell--compact' },
-  { id: 'vwap',          label: 'VWAP',                      group: 'Core',        Component: VwapMultiTable,      panelId: 'panel-vwap',          shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'vp',            label: 'Volume Profile',            group: 'Core',        Component: VolumeProfileTable,  panelId: 'panel-vp',            shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'oi',            label: 'Open Interest',             group: 'Core',        Component: OITable,             panelId: 'panel-oi',            shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'netpos',        label: 'Net Position (Top L/S)',    group: 'Order Flow',  Component: NetPositionTable,    panelId: 'panel-netpos',        shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'raw-liq',       label: 'Raw Liquidations',          group: 'Order Flow',  Component: LiquidationsTable,   panelId: 'panel-raw-liq',       shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'delta',         label: 'Delta',                     group: 'Order Flow',  Component: DeltaEnhancedTable,  panelId: 'panel-delta',         shell: 'indicator-panel-shell indicator-panel-shell--delta' },
-  { id: 'cvd',           label: 'CVD',                       group: 'Order Flow',  Component: CVDTable,            panelId: 'panel-cvd',           shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'imbalance',     label: 'Imbalance',                 group: 'Order Flow',  Component: ImbalanceTable,      panelId: 'panel-imbalance',     shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'absorption',    label: 'Absorción',                 group: 'Order Flow',  Component: AbsorptionTable,     panelId: 'panel-absorption',    shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'liq-of',        label: 'Liquidations (OF)',         group: 'Order Flow',  Component: LiquidationsEnhanced,panelId: 'panel-liq',           shell: '' },
-  { id: 'trapped',       label: 'Trapped Traders',           group: 'Order Flow',  Component: TrappedTradersTable, panelId: 'panel-trapped',       shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'sweeps',        label: 'Sweeps',                    group: 'Order Flow',  Component: SweepTable,          panelId: 'panel-sweeps',        shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { id: 'depth-alerts',  label: 'Depth Alerts',              group: 'Depth',       Component: DepthAlertsPanel,    panelId: 'panel-depth-alerts',  shell: '' },
-  { id: 'depth-signals', label: 'Depth Signals',             group: 'Depth',       Component: DepthSignalsPanel,   panelId: 'panel-depth-signals', shell: '' },
-]
+// Column 5 (indicator column) panel registry — hoisted to config/panelRegistry.ts
+// so workspaceStore can compute defaults/merge against it without importing
+// TradingPage.tsx. Kept as a local alias here to minimize the diff below.
+const COLUMN5_TABLES = PANEL_REGISTRY
 
 // Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
 // cascade into all 15 table components. `t` comes from the module-level constant
@@ -225,6 +201,14 @@ export default function TradingPage() {
   const [activeCol, setActiveCol] = useState(1)
   const toggleTapePaused = useUiStore((s) => s.toggleTapePaused)
 
+  // Column 5 workspace mode: 'fixed' (default, byte-identical to pre-change
+  // render) or 'dockable' (opt-in drag-reorder + resize, see workspaceStore.ts
+  // and PanelShell.tsx). Fixed path below is untouched by this branch.
+  const workspaceMode = useUiStore((s) => s.workspaceMode)
+  const workspaceOrder = useWorkspaceStore((s) => s.order)
+  const reorderWorkspace = useWorkspaceStore((s) => s.reorder)
+  const resetWorkspace = useWorkspaceStore((s) => s.reset)
+
   // Columnas visibles (presets por rol / toggles). Grid dinámico + responsive:
   // solo se renderizan las visibles y el template se arma con sus tracks; la
   // última visible crece (1fr) para llenar el ancho.
@@ -320,6 +304,30 @@ export default function TradingPage() {
     requestAnimationFrame(step)
     return () => { cancelled = true }
   }, [visibleTables]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Dockable mode only: visible+revealed col5 panels, sorted by workspaceStore's
+  // persisted order. Visibility (colVisible/visibleTables) is still the source
+  // of truth for WHICH panels render — order/size only layer on top. Hidden or
+  // unknown panelIds are simply absent from this list (R7: hidden table stays
+  // out of the reorder surface; re-showing it restores its last known/default
+  // position because workspaceOrder still holds it).
+  const dockableCol5Panels = useMemo(() => {
+    if (workspaceMode !== 'dockable') return []
+    const visible = COLUMN5_TABLES.filter((t) => visibleTables[t.id] && revealedIds.has(t.id))
+    const byPanelId = new Map(visible.map((t) => [t.panelId, t]))
+    return workspaceOrder
+      .map((panelId) => byPanelId.get(panelId))
+      .filter((t): t is (typeof visible)[number] => t !== undefined)
+  }, [workspaceMode, visibleTables, revealedIds, workspaceOrder])
+
+  function handleCol5DragEnd(event: DragEndEvent) {
+    const { active, over } = event
+    if (!over || active.id === over.id) return
+    const from = workspaceOrder.indexOf(String(active.id))
+    const to = workspaceOrder.indexOf(String(over.id))
+    if (from === -1 || to === -1) return
+    reorderWorkspace(reorderArray(workspaceOrder, from, to))
+  }
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage).
   // Si el hash apunta a una tabla de col5 que el usuario tiene oculta, la habilita
@@ -507,10 +515,46 @@ export default function TradingPage() {
               containerName: 'indicator-column',
             }}
           >
-            <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-            {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
-              <Col5TableCell key={t.id} t={t} />
-            ))}
+            {workspaceMode === 'dockable' ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => resetWorkspace()}
+                    style={{
+                      fontFamily: 'monospace',
+                      fontSize: '0.72rem',
+                      padding: '4px 10px',
+                      marginTop: '4px',
+                      background: '#0f1b2d',
+                      border: '1px solid #1e3a5f',
+                      borderRadius: 4,
+                      color: '#cbd5e1',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Reset layout
+                  </button>
+                  <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                </div>
+                <DndContext collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
+                  <SortableContext items={dockableCol5Panels.map((t) => t.panelId)} strategy={verticalListSortingStrategy}>
+                    {dockableCol5Panels.map((t) => (
+                      <PanelShell key={t.id} panelId={t.panelId}>
+                        <Col5TableCell t={t} />
+                      </PanelShell>
+                    ))}
+                  </SortableContext>
+                </DndContext>
+              </>
+            ) : (
+              <>
+                <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
+                  <Col5TableCell key={t.id} t={t} />
+                ))}
+              </>
+            )}
           </div>
         </div>
       </div>
