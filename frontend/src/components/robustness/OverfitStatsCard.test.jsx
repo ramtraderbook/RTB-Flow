@@ -46,6 +46,16 @@ describe('OverfitStatsCard', () => {
     expect(screen.queryByText(/n_trials < 3/)).not.toBeInTheDocument()
   })
 
+  it('G8 round-2 fix — dsr=None copy is cause-agnostic, also covers the n_trials<2 aggregation guard', () => {
+    // report.py's n_trials<2 aggregation guard (Fix 4) can ALSO produce
+    // dsr=None, not just the per-fold n_trades<3 guard — a single-cause
+    // message would misattribute the wrong guard. Assert the copy mentions
+    // BOTH possible causes instead of asserting only one.
+    render(<OverfitStatsCard overfitStats={fullStats({ dsr: null })} />)
+    expect(screen.getByText(/n_trades < 3/)).toBeInTheDocument()
+    expect(screen.getByText(/n_trials < 2/)).toBeInTheDocument()
+  })
+
   it('pbo_status insufficient_data renders "insufficient data", does not throw with pbo null', () => {
     render(
       <OverfitStatsCard

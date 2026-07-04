@@ -53,7 +53,14 @@ function dsrInterpretation(dsr?: number | null): string {
   // dsr=None on n_trades<3 (closed trade count), not n_trials<3 (declared
   // trials/configs, a separate DSR-deflation input) — the old copy
   // conflated the two.
-  if (dsr == null || Number.isNaN(dsr)) return 'not computable (n_trades < 3)'
+  //
+  // Round-2 fix: dsr=None can ALSO now come from `report.py`'s n_trials<2
+  // aggregation guard (n_trials here meaning declared trials/configs across
+  // folds, a different guard than the per-fold n_trades<3 one above) — a
+  // single-cause message ("n_trades < 3") would misattribute the OTHER
+  // guard's cause. Use a cause-agnostic message covering both possible
+  // triggers instead of guessing which one fired.
+  if (dsr == null || Number.isNaN(dsr)) return 'not computable (n_trades < 3 or n_trials < 2)'
   if (dsr > DSR_MIN) return 'likely genuine'
   return 'weak after deflation'
 }
