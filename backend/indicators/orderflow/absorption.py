@@ -106,17 +106,18 @@ class AbsorptionDetector:
         # Tolerancia de precio por timeframe
         max_price_pct = ABSORPTION_MAX_PRICE_PCT.get(timeframe, 0.20)
 
-        # Absorción: delta en cuartil superior (≥P75) + precio no se mueve en dirección esperada
+        # Absorción: delta en cuartil superior (≥P75) + precio se mantiene FLAT
+        # (banda simétrica: |price_change_pct| <= max_price_pct).
         absorption_sell = (
             percentile >= ABSORPTION_PERCENTILE_MIN
             and delta > 0
-            and price_change_pct <= max_price_pct
+            and abs(price_change_pct) <= max_price_pct
             and total > 0
         )
         absorption_buy = (
             percentile >= ABSORPTION_PERCENTILE_MIN
             and delta < 0
-            and price_change_pct >= -max_price_pct
+            and abs(price_change_pct) <= max_price_pct
             and total > 0
         )
 
@@ -223,13 +224,13 @@ class AbsorptionDetector:
             f"absorption_buy_live_{timeframe}": (
                 percentile >= ABSORPTION_PERCENTILE_MIN
                 and delta < 0
-                and price_change_pct >= -max_price_pct
+                and abs(price_change_pct) <= max_price_pct
                 and total > 0
             ),
             f"absorption_sell_live_{timeframe}": (
                 percentile >= ABSORPTION_PERCENTILE_MIN
                 and delta > 0
-                and price_change_pct <= max_price_pct
+                and abs(price_change_pct) <= max_price_pct
                 and total > 0
             ),
         }
@@ -295,13 +296,13 @@ class AbsorptionDetector:
                     absorption_sell = (
                         percentile >= ABSORPTION_PERCENTILE_MIN
                         and delta > 0
-                        and price_change_pct <= max_price_pct
+                        and abs(price_change_pct) <= max_price_pct
                         and vol_total > 0
                     )
                     absorption_buy = (
                         percentile >= ABSORPTION_PERCENTILE_MIN
                         and delta < 0
-                        and price_change_pct >= -max_price_pct
+                        and abs(price_change_pct) <= max_price_pct
                         and vol_total > 0
                     )
 
