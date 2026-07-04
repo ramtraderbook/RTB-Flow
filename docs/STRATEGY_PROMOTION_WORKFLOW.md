@@ -329,7 +329,7 @@ error):
 | `0` | PASS — `oos_profitable_count >= 2` and `median_decay_pct > -0.40` (and, with `--optimize`, the fold-min DSR is `> 0.6` and no fold's DSR was incomputable) |
 | `1` | FAIL — a **legitimate verdict**: `oos_profitable_count < 1` or `median_decay_pct <= -0.60` |
 | `2` | Argument error — the CLI never runs (missing/invalid args, malformed or inverted `--from`/`--to`, etc.) |
-| `4` | WARNING — no hard fail, but the decay/profitability thresholds are between PASS and FAIL, **or** (`--optimize` only) the fold-min DSR is `<= 0.6`, **or** at least one fold's DSR was incomputable (`dsr_incomplete`) — an honest downgrade, never silently treated as a clean PASS |
+| `4` | WARNING — no hard fail, but the decay/profitability thresholds are between PASS and FAIL, **or** (`--optimize` only) the fold-min DSR is `<= 0.6`, **or** a would-be PASS was downgraded because at least one fold's DSR was incomputable (`dsr_incomplete`) — an honest downgrade, never silently treated as a clean PASS. A base FAIL stays FAIL (exit `1`); `dsr_incomplete` only downgrades a would-be PASS. |
 | `5` | **Abort** — a `WfoError` was raised (subprocess/fidelity failure, subprocess timeout, a non-`VALIDATED`/wrong-`execution_mode` segment on read-back, the stale-artifact/read-back guard in `wfo/fold_runner.run_segment`, `nautilus_trader` not importable by this interpreter) **or** the operator declined the `[y/N]` confirmation prompt (including an EOF, e.g. non-interactive stdin with no `--yes`): NOT a verdict either way. Distinct from `1` (FAIL) so CI can tell "the fold could not run" / "the operator said no" apart from "the strategy failed the walk-forward test" |
 
 **Reference:** `backend_nautilus/analysis/wfo/` (contracts/fold_runner/optimizer/report).
