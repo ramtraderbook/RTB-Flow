@@ -220,6 +220,14 @@ def test_production_path_short_partial_tp1_then_sl_no_tp2_orphan() -> None:
     )
     tp1_qty = sum(q for _, k, q in probe.exit_fills if k == "TP1")
     sl_qty = sum(q for _, k, q in probe.exit_fills if k == "SL")
+    # The SL (a triggered STOP -> MARKET order) is the multi-slice leg — this is
+    # the condition that exposed the overfill bug (mem #2558). Pin it so a future
+    # quote-feed change can't silently stop certifying the multi-slice property.
+    sl_slices = sum(1 for _, k, _ in probe.exit_fills if k == "SL")
+    assert sl_slices > 1, (
+        f"SL should fill across MULTIPLE slices (the overfill-exposing condition), "
+        f"got {sl_slices} — the multi-slice property is no longer exercised."
+    )
     assert abs(tp1_qty - 0.005) < 1e-9, f"TP1 should close exactly 0.005, got {tp1_qty}"
     # FIDELITY REGRESSION (mem #2558), SHORT side: the SL, submitted at the full
     # 0.010 and resized to the remainder on the TP1 partial, must close EXACTLY
