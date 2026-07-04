@@ -15,9 +15,9 @@ a task before its listed dependency is checked off.
 
 **Files:** `requirements-nautilus.txt`
 
-- [ ] Add `optuna==4.9.0` to `requirements-nautilus.txt` (pinned, no range).
-- [ ] Install into `.venv-nautilus`: `.venv-nautilus/Scripts/python.exe -m pip install -r requirements-nautilus.txt`.
-- [ ] Import smoke: `.venv-nautilus/Scripts/python.exe -c "import optuna; print(optuna.__version__)"` prints `4.9.0`.
+- [x] Add `optuna==4.9.0` to `requirements-nautilus.txt` (pinned, no range).
+- [x] Install into `.venv-nautilus`: `.venv-nautilus/Scripts/python.exe -m pip install -r requirements-nautilus.txt`.
+- [x] Import smoke: `.venv-nautilus/Scripts/python.exe -c "import optuna; print(optuna.__version__)"` prints `4.9.0`.
 
 **Test:** manual import smoke above (no pytest needed for this task).
 
@@ -33,23 +33,23 @@ confirm the existing spike still imports/runs green).
 
 **Files:** `backend_nautilus/analysis/wfo/contracts.py`
 
-- [ ] `SegmentMetrics` += `profit_factor: float`, `calmar_ratio: float`, `max_drawdown_pct: float`
+- [x] `SegmentMetrics` += `profit_factor: float`, `calmar_ratio: float`, `max_drawdown_pct: float`
       (read from `metrics.json` in `fold_runner._run_segment`'s return — wire the read in Task 5,
       just add the fields here). Cast via `float(...)` per the module's numpy→python casting rule
       (docstring lines 12-16).
-- [ ] `FoldResult` += `params: dict`, `candidate_params: list[dict]`, `n_completed_trials: int`,
+- [x] `FoldResult` += `params: dict`, `candidate_params: list[dict]`, `n_completed_trials: int`,
       `overfit_stats: OverfitStats | None` (default `None` via `field(default=None)` — dataclass
       is frozen but can still have defaults since new fields come after existing ones with no
       defaults... verify field ordering: since `FoldResult` has no defaulted fields today, adding
       defaulted fields at the end is safe).
-- [ ] Import `OverfitStats` from `backend_nautilus.analysis.contracts` (Familia A, frozen).
-- [ ] `WfoReport.dsr` type widened from `dsr: None` to `dsr: float | None` — **keep the field
+- [x] Import `OverfitStats` from `backend_nautilus.analysis.contracts` (Familia A, frozen).
+- [x] `WfoReport.dsr` type widened from `dsr: None` to `dsr: float | None` — **keep the field
       name `dsr`, do NOT rename to `min_dsr`**. Update the field's docstring/comment to say:
       "None for fixed-param (non-`--optimize`) runs; the fold-minimum of
       `FoldResult.overfit_stats.dsr` across folds when `--optimize` was used."
-- [ ] `WfoReport` += `fitness_metric: str = "sharpe_ratio"` (default, so pre-6B call sites that
+- [x] `WfoReport` += `fitness_metric: str = "sharpe_ratio"` (default, so pre-6B call sites that
       don't pass it still work) — keep `decay_metric` unchanged.
-- [ ] Update the module docstring proof lines that reference "dsr always null" (lines 1-17) to
+- [x] Update the module docstring proof lines that reference "dsr always null" (lines 1-17) to
       reflect the new dual-purpose field.
 
 **Test:** `backend_nautilus/tests/test_wfo_contracts.py` (new file):
@@ -76,9 +76,9 @@ per design).
 (define locally in this file — pure stdlib, no new contracts.py coupling needed since it's not
 part of the JSON report shape).
 
-- [ ] `ParamSpec(field_path: str, kind: Literal["float","int"], low: float, high: float, step: float | None = None)`
+- [x] `ParamSpec(field_path: str, kind: Literal["float","int"], low: float, high: float, step: float | None = None)`
       dataclass (frozen, stdlib only).
-- [ ] `build_space(strategy_dict: dict) -> list[ParamSpec]`: hardcoded allow-list per design's
+- [x] `build_space(strategy_dict: dict) -> list[ParamSpec]`: hardcoded allow-list per design's
       bounds table:
   - `required_conditions[i].value` (numeric only): `base>0 → [base*0.5, base*1.5]`;
     `base<0 → [base*1.5, base*0.5]`; `base==0` → **skip**.
@@ -98,12 +98,12 @@ part of the JSON report shape).
   - Skip any field absent from the base dict; skip bool/string conditions.
   - **NEVER** emit `indicator`/`module`/`operator`/`timeframe` keys.
   - Return list **sorted by `field_path`** (determinism/reproducibility).
-- [ ] `suggest(trial: optuna.Trial, space: list[ParamSpec]) -> dict[str, float | int]`: for each
+- [x] `suggest(trial: optuna.Trial, space: list[ParamSpec]) -> dict[str, float | int]`: for each
       `ParamSpec`, call `trial.suggest_float(field_path, low, high)` or
       `trial.suggest_int(field_path, low, high)` per `kind`; after sampling, if both
       `take_profit.value` and `take_profit_2.value` are present in the result, clamp
       `take_profit_2.value = max(sampled_tp2, sampled_tp1)`.
-- [ ] This file imports `optuna` **only inside `suggest()`'s type hint** — actually, per spec
+- [x] This file imports `optuna` **only inside `suggest()`'s type hint** — actually, per spec
       "Module Isolation", **only `optimizer.py` may import optuna**. So type-hint `trial` as
       `"optuna.Trial"` under `TYPE_CHECKING` guard (`from __future__ import annotations` +
       `if TYPE_CHECKING: import optuna`) so `search_space.py` has **zero runtime optuna import**.
@@ -130,7 +130,7 @@ returns nothing outside a `TYPE_CHECKING` block.
 
 **Files:** `backend_nautilus/analysis/wfo/yaml_variant.py` (new)
 
-- [ ] `write_variant(base_dict: dict, params: dict[str, float | int], tmp_dir: str, strategy_basename: str) -> str`:
+- [x] `write_variant(base_dict: dict, params: dict[str, float | int], tmp_dir: str, strategy_basename: str) -> str`:
   1. `copy.deepcopy(base_dict)`.
   2. `_set_by_path(d: dict, field_path: str, value) -> None` helper: split `field_path` on `.`,
      parse `name[i]` array-index segments (regex `^(\w+)\[(\d+)\]$`), walk/mutate the nested
@@ -142,7 +142,7 @@ returns nothing outside a `TYPE_CHECKING` block.
      `os.path.join(tmp_dir, f"{strategy_basename}.yaml")` (same basename as the base strategy
      file, so `--strategies-dir <tmp_dir>` resolves it via `_find_strategy_file`).
   6. Return the written path.
-- [ ] Stdlib + `pyyaml` only — **no optuna import** (this file is pure I/O + stdlib per module
+- [x] Stdlib + `pyyaml` only — **no optuna import** (this file is pure I/O + stdlib per module
       layout diagram).
 
 **Test:** `backend_nautilus/tests/test_wfo_yaml_variant.py` (new):
@@ -171,19 +171,19 @@ exactly — write this task's tests using the same paths Task 3 emits).
 
 **Files:** `backend_nautilus/analysis/wfo/fold_runner.py`
 
-- [ ] Rename `_run_segment` → `run_segment` (drop the leading underscore, promote to public
+- [x] Rename `_run_segment` → `run_segment` (drop the leading underscore, promote to public
       module API). Update its 2 call sites inside `run_fold` (`is_metrics = run_segment(...)`,
       `oos_metrics = run_segment(...)`).
-- [ ] Keep `_build_replay_argv` as-is (already used by both `run_fold` and the future
+- [x] Keep `_build_replay_argv` as-is (already used by both `run_fold` and the future
       `optimizer.py`) — no signature change needed, `optimizer.py` will call `run_segment`
       directly (which internally calls `_build_replay_argv`), NOT `_build_replay_argv` itself,
       per design's "Guarded reuse" decision (avoid a parallel argv path).
-- [ ] Wire the new `SegmentMetrics` fields from Task 2 (`profit_factor`, `calmar_ratio`,
+- [x] Wire the new `SegmentMetrics` fields from Task 2 (`profit_factor`, `calmar_ratio`,
       `max_drawdown_pct`) into `run_segment`'s return, reading them from `metrics.json` the same
       way `total_pnl_pct`/`sharpe_ratio` are read today (`float(m.get("profit_factor", 0.0))`
       etc.) — confirm these 3 keys actually exist in `metrics.json`'s schema before wiring; if
       absent, use `0.0` default consistent with existing pattern.
-- [ ] `run_fold`'s existing behavior (IS then OOS via `run_segment`, building `FoldResult`) is
+- [x] `run_fold`'s existing behavior (IS then OOS via `run_segment`, building `FoldResult`) is
       otherwise UNCHANGED — this is a rename + additive field wiring only.
 
 **Test:** update `backend_nautilus/tests/test_wfo_runner.py` (existing) — replace any reference
@@ -203,9 +203,9 @@ only the (now-removed) old definition — should return zero matches after renam
 
 **Files:** `backend_nautilus/analysis/wfo/optimizer.py` (new)
 
-- [ ] `optimize_fold(spec: FoldSpec, *, base_dict: dict, strategy: str, space: list[ParamSpec], n_trials: int, fitness_metric: str, min_trades: int, seed: int, out_root: str, tmp_root: str, **replay_kwargs) -> FoldResult`.
-- [ ] `study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))`.
-- [ ] `objective(trial)` — implement each numbered step from design.md exactly, in order:
+- [x] `optimize_fold(spec: FoldSpec, *, base_dict: dict, strategy: str, space: list[ParamSpec], n_trials: int, fitness_metric: str, min_trades: int, seed: int, out_root: str, tmp_root: str, **replay_kwargs) -> FoldResult`.
+- [x] `study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))`.
+- [x] `objective(trial)` — implement each numbered step from design.md exactly, in order:
   1. `params = search_space.suggest(trial, space)`.
   2. `variant_dir = os.path.join(tmp_root, f"fold_{spec.fold_id}_trial_{trial.number}")`;
      `yaml_variant.write_variant(base_dict, params, variant_dir, strategy_basename=strategy)`.
@@ -230,18 +230,18 @@ only the (now-removed) old definition — should return zero matches after renam
      (`sharpe_ratio` / `profit_factor` / `calmar_ratio` → map `fitness_metric` string to the
      matching `SegmentMetrics` attribute; raise `ValueError` for unrecognized names — fail fast,
      not silently default).
-- [ ] `study.optimize(objective, n_trials=n_trials)` — **no `catch=` kwarg** (default: don't catch
+- [x] `study.optimize(objective, n_trials=n_trials)` — **no `catch=` kwarg** (default: don't catch
       any exception besides `TrialPruned`/`TrialPruned`-adjacent Optuna internals — confirm via
       Optuna docs that omitting `catch` means non-`TrialPruned` exceptions abort `study.optimize`
       by propagating, which is exactly the required behavior).
-- [ ] `n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)`.
-- [ ] `best_trial = study.best_trial`; `best_params = best_trial.user_attrs["params"]`.
-- [ ] Write best variant to a dedicated `tmp_root/fold_<k>_best` dir, run **one** OOS replay via
+- [x] `n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)`.
+- [x] `best_trial = study.best_trial`; `best_params = best_trial.user_attrs["params"]`.
+- [x] Write best variant to a dedicated `tmp_root/fold_<k>_best` dir, run **one** OOS replay via
       `fold_runner.run_segment(seg_from=spec.oos_from, seg_to=spec.oos_to, ..., output_dir=out_root/fold_<k>_oos)`.
-- [ ] DSR: `run_inputs = load_run(best_trial.user_attrs["source_dir"], capital_override=...)`;
+- [x] DSR: `run_inputs = load_run(best_trial.user_attrs["source_dir"], capital_override=...)`;
       `returns = trade_returns(run_inputs.trades, capital)` (confirm exact helper name/signature
       in `backend_nautilus/analysis/stats/` before wiring); `overfit_stats = run_dsr(returns, n_trials=n_completed)`.
-- [ ] Return `FoldResult(fold_id=spec.fold_id, is_metrics=<best trial's IS SegmentMetrics — re-derive
+- [x] Return `FoldResult(fold_id=spec.fold_id, is_metrics=<best trial's IS SegmentMetrics — re-derive
       from best_trial's source_dir via load_run, or re-run/cache>, oos_metrics=<oos SegmentMetrics>,
       decay_pct=0.0 (placeholder, recomputed in report.py per existing pattern), is_window=[...],
       oos_window=[...], gap_days=spec.gap_days, params=best_params,
@@ -290,14 +290,14 @@ confirms no `except WfoError` inside `objective`.
 
 **Files:** `backend_nautilus/analysis/wfo/report.py`
 
-- [ ] `build_report(...)` gains `fitness_metric: str = "sharpe_ratio"` param, threaded straight
+- [x] `build_report(...)` gains `fitness_metric: str = "sharpe_ratio"` param, threaded straight
       into `WfoReport(fitness_metric=fitness_metric, ...)`.
-- [ ] Compute top-level `WfoReport.dsr`:
+- [x] Compute top-level `WfoReport.dsr`:
       `fold_dsrs = [f.overfit_stats.dsr for f in recomputed if f.overfit_stats is not None]`;
       `dsr = min(fold_dsrs) if fold_dsrs else None` (fold-minimum; `None` when no fold carries
       `overfit_stats`, i.e. the fixed-param/non-`--optimize` path — preserves existing behavior
       byte-for-byte).
-- [ ] Verdict rule update: **PASS** = existing rule (`oos_profitable_count >= 2 and
+- [x] Verdict rule update: **PASS** = existing rule (`oos_profitable_count >= 2 and
       median_decay_pct > -0.40`) **AND** (`dsr is not None and dsr > 0.6`); when the existing
       rule says PASS but `dsr` fails the `>0.6` check (or is a fixed-param run where `dsr is
       None` — confirm with design: fixed-param runs never claim `--optimize`'s DSR guarantee, so
@@ -305,7 +305,7 @@ confirms no `except WfoError` inside `objective`.
       downgrade when `fitness_metric`/`--optimize` was actually used). Concretely: only apply the
       `dsr <= 0.6 → downgrade PASS to WARNING` rule when `dsr is not None`; leave the existing
       PASS/WARNING/FAIL logic completely unchanged when `dsr is None`.
-- [ ] Update the module docstring (lines 1-5, and the `dsr` reasoning在 lines 37-43) to describe
+- [x] Update the module docstring (lines 1-5, and the `dsr` reasoning在 lines 37-43) to describe
       the new dual behavior instead of "dsr always null".
 
 **Test:** update `backend_nautilus/tests/test_wfo_report.py` (existing):
@@ -336,22 +336,22 @@ directly).
 
 **Files:** `scripts/run_wfo_nautilus.py`
 
-- [ ] Add flags: `--optimize` (store_true), `--n-trials N` (default 30), `--fitness-metric`
+- [x] Add flags: `--optimize` (store_true), `--n-trials N` (default 30), `--fitness-metric`
       (choices `sharpe_ratio`/`profit_factor`/`calmar_ratio`, default `sharpe_ratio`),
       `--min-trades M` (default 5), `--seed S` (default 42).
-- [ ] When `--optimize`: route each fold through `optimizer.optimize_fold(...)` instead of
+- [x] When `--optimize`: route each fold through `optimizer.optimize_fold(...)` instead of
       `fold_runner.run_fold(...)`; pass `base_dict` (loaded once from the resolved strategy
       YAML — reuse whatever loader call the existing non-optimize path already uses to resolve
       the strategy file), `space = search_space.build_space(base_dict)`, `n_trials`,
       `fitness_metric`, `min_trades`, `seed`.
-- [ ] Dry-run/confirmation wall-time estimate: extend the existing per-fold cost formula to
+- [x] Dry-run/confirmation wall-time estimate: extend the existing per-fold cost formula to
       `sum_over_folds(n_trials * (fixed_overhead_s + is_days * seconds_per_day) + (fixed_overhead_s + oos_days * seconds_per_day))`
       when `--optimize` is set (vs. the pre-6B `1 * IS_cost + 1 * OOS_cost` per fold). Print the
       trials-inclusive total before any subprocess is launched, gated behind the existing
       `--yes`/`input()` confirmation; `--dry-run` still only prints the plan.
-- [ ] `build_report(..., fitness_metric=args.fitness_metric)` when `--optimize`, else omit (uses
+- [x] `build_report(..., fitness_metric=args.fitness_metric)` when `--optimize`, else omit (uses
       the `"sharpe_ratio"` default, matching pre-6B call sites).
-- [ ] Confirm `main()` is still not imported as a callable anywhere in `wfo/` (spec's Module
+- [x] Confirm `main()` is still not imported as a callable anywhere in `wfo/` (spec's Module
       Isolation requirement) — this task only ADDS argparse flags and a new branch inside
       `main()`, no refactor into an importable function.
 
@@ -374,12 +374,12 @@ check for one first; if none exists, create it):
 **Files:** `docs/NAUTILUS_BACKTESTER_USAGE.md` (or wherever the WFO spike is documented today —
 check for an existing WFO section first) + inline docstring in `report.py` or `optimizer.py`.
 
-- [ ] Add a short note: the report MAY reference Familia A's `stats/montecarlo.py` trade-level
+- [x] Add a short note: the report MAY reference Familia A's `stats/montecarlo.py` trade-level
       permutation as supplementary evidence, explicitly labeled "NOT equivalent to a classical
       (Masters/Aronson) price-level MCPT p-value." No new permutation code is added.
-- [ ] Document the `--optimize` CLI flags (`--n-trials`, `--fitness-metric`, `--min-trades`,
+- [x] Document the `--optimize` CLI flags (`--n-trials`, `--fitness-metric`, `--min-trades`,
       `--seed`) with the same table style already used for existing WFO flags.
-- [ ] Update `CLAUDE.md` "Estado del Proyecto" row for Paso 6 if this PR closes Familia B (leave
+- [x] Update `CLAUDE.md` "Estado del Proyecto" row for Paso 6 if this PR closes Familia B (leave
       as `⏳` if Familia B still has open items beyond this change — confirm scope before editing).
 
 **Test:** none (docs-only) — grep-verify the new flags are actually documented
