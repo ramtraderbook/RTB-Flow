@@ -1,0 +1,127 @@
+"""Ensamblador puro de `ScenarioReport` a partir de metricas baseline/stressed.
+
+Sin I/O, sin subprocess. Ver design.md Key Decision 3 (verdict math) y
+tasks.md Phase 2. Metric axis = net `total_pnl` (mirrors Step 2b's
+`_degradation` en `scripts/latency_stress_sweep.py`).
+"""
+
+from __future__ import annotations
+
+import datetime
+
+from backend_nautilus.analysis.scenarios.contracts import (
+    SCHEMA_VERSION,
+    ScenarioReport,
+    ScenarioResult,
+    ScenarioRunIdentity,
+    ScenarioSpec,
+)
+from backend_nautilus.analysis.wfo.contracts import SegmentMetrics
+
+FEE_SHOCK_MULTIPLIER = 2.0
+SLIPPAGE_MULTIPLIER = 5.0
+RETENTION_FLOOR = 0.50
+RETENTION_ROBUST = 0.80
+
+DEFAULT_SCENARIO_SPECS: list[ScenarioSpec] = [
+    ScenarioSpec(name="fee_shock", fees_multiplier=FEE_SHOCK_MULTIPLIER, slippage_multiplier=1.0),
+    ScenarioSpec(name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=SLIPPAGE_MULTIPLIER),
+]
+
+
+def _degradation(baseline_pnl: float, stressed_pnl: float) -> tuple[float, float, bool]:
+    """Degradacion de un escenario vs baseline, sobre net `total_pnl`.
+
+    Solo tiene sentido cuando `baseline_pnl > 0` (edge positivo a estresar);
+    el caller (`build_report`) debe filtrar el caso baseline<=0 ANTES via
+    `inconclusive`, asi que esta funcion asume `baseline_pnl != 0`.
+    """
+    retention_pct = stressed_pnl / baseline_pnl if baseline_pnl != 0 else 0.0
+    degradation_pct = (stressed_pnl - baseline_pnl) / abs(baseline_pnl) if baseline_pnl != 0 else 0.0
+    sign_flipped = (baseline_pnl > 0) and (stressed_pnl <= 0)
+    return float(degradation_pct), float(retention_pct), bool(sign_flipped)
+
+
+def _scenario_passed(sign_flipped: bool, retention_pct: float) -> bool:
+    return (not sign_flipped) and (retention_pct >= RETENTION_FLOOR)
+
+
+def build_report(
+    identity: ScenarioRunIdentity,
+    baseline_metrics: SegmentMetrics,
+    scenario_results_raw: list[tuple[ScenarioSpec, SegmentMetrics]],
+) -> ScenarioReport:
+    """Ensambla el `ScenarioReport` final desde metricas baseline + stressed.
+
+    Args:
+        identity: metadata del run (strategy, ventana, capital/leverage,
+            baseline fees/slippage).
+        baseline_metrics: `SegmentMetrics` del replay baseline (sin stress).
+        scenario_results_raw: lista de `(spec, stressed_metrics)` — una
+            entrada por escenario ejecutado (`runner.run_all_scenarios`
+            garantiza que solo llegan aca celdas que pasaron el read-back
+            guard; una celda fail-closed nunca llega a este punto, ver
+            design.md Key Decision 2 — el run entero aborta antes).
+
+    Returns:
+        `ScenarioReport` con `promotion_gate` fail-closed:
+        - baseline 0 trades o `total_pnl <= 0` -> INCONCLUSIVE (no edge to stress)
+        - cualquier `sign_flipped` o `retention < RETENTION_FLOOR` -> REJECT
+        - todos `retention >= RETENTION_ROBUST` (sin flip) -> ROBUST
+        - de lo contrario (todos >= floor, al menos uno en [0.50,0.80)) -> CAUTION
+    """
+    baseline_pnl = float(baseline_metrics.total_pnl)
+    baseline_trades = int(baseline_metrics.total_trades)
+
+    if baseline_trades == 0 or baseline_pnl <= 0:
+        return ScenarioReport(
+            schema_version=SCHEMA_VERSION,
+            generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            run=identity,
+            scenarios=[],
+            passed_count=0,
+            failed_count=0,
+            promotion_gate="INCONCLUSIVE",
+            inconclusive=True,
+        )
+
+    results: list[ScenarioResult] = []
+    for spec, stressed_metrics in scenario_results_raw:
+        stressed_pnl = float(stressed_metrics.total_pnl)
+        degradation_pct, retention_pct, sign_flipped = _degradation(baseline_pnl, stressed_pnl)
+        passed = _scenario_passed(sign_flipped, retention_pct)
+        results.append(
+            ScenarioResult(
+                name=spec.name,
+                fees_multiplier=spec.fees_multiplier,
+                slippage_multiplier=spec.slippage_multiplier,
+                baseline_metrics=baseline_metrics,
+                stressed_metrics=stressed_metrics,
+                degradation_pct=degradation_pct,
+                retention_pct=retention_pct,
+                sign_flipped=sign_flipped,
+                passed=passed,
+            )
+        )
+
+    passed_count = sum(1 for r in results if r.passed)
+    failed_count = len(results) - passed_count
+
+    any_hard_fail = any(r.sign_flipped or r.retention_pct < RETENTION_FLOOR for r in results)
+    if any_hard_fail:
+        promotion_gate = "REJECT"
+    elif all(r.retention_pct >= RETENTION_ROBUST for r in results):
+        promotion_gate = "ROBUST"
+    else:
+        promotion_gate = "CAUTION"
+
+    return ScenarioReport(
+        schema_version=SCHEMA_VERSION,
+        generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        run=identity,
+        scenarios=results,
+        passed_count=passed_count,
+        failed_count=failed_count,
+        promotion_gate=promotion_gate,
+        inconclusive=False,
+    )
