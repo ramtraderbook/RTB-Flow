@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -132,9 +133,50 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     return parser.parse_args(argv)
 
 
-def _run_id(strategy: str, date_from: str, date_to: str, k_folds: int) -> str:
+def _run_id(
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    k_folds: int,
+    *,
+    is_days: int,
+    oos_days: int,
+    purge_days: int,
+    embargo_days: int,
+    optimize: bool,
+    seed: int,
+    n_trials: int,
+    fitness_metric: str,
+    fees_pct: float,
+    slippage_pct: float,
+) -> str:
+    """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1): two
+    materially different runs (fixed-param vs `--optimize`, or different
+    seed/n_trials/fitness_metric/fees/slippage/is-oos-purge-embargo-days)
+    used to collide on `strategy+dates+k_folds` alone — the second run's
+    subprocess would silently overwrite the first run's `wfo.json` AND its
+    per-fold dirs. A short stable hash of the distinguishing config makes
+    every materially-different config land in its own results dir, while
+    an identical rerun (e.g. a retry) still reuses the same dir.
+    """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}"
+    config_key = "|".join(
+        str(v)
+        for v in (
+            is_days,
+            oos_days,
+            purge_days,
+            embargo_days,
+            optimize,
+            seed,
+            n_trials,
+            fitness_metric,
+            fees_pct,
+            slippage_pct,
+        )
+    )
+    config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
+    return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}_{config_hash}"
 
 
 def _print_fold_plan(
@@ -301,7 +343,22 @@ def main(argv: list[str] | None = None) -> int:
             print("Aborted.", file=sys.stderr)
             return 1
 
-    run_id = _run_id(args.strategy, args.date_from, args.date_to, args.k_folds)
+    run_id = _run_id(
+        args.strategy,
+        args.date_from,
+        args.date_to,
+        args.k_folds,
+        is_days=args.is_days,
+        oos_days=args.oos_days,
+        purge_days=args.purge_days,
+        embargo_days=args.embargo_days,
+        optimize=args.optimize,
+        seed=args.seed,
+        n_trials=args.n_trials,
+        fitness_metric=args.fitness_metric,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+    )
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 

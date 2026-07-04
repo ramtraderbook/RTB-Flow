@@ -12,6 +12,7 @@ bajo `python -O`).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from datetime import date
@@ -83,6 +84,25 @@ def _build_replay_argv(
     return argv
 
 
+def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
+    """rmtree with the same realpath+startswith scope guard used in
+    `scenarios/runner.py::_scoped_rmtree` / `wfo/optimizer.py::_scoped_rmtree`
+    — explicit `raise WfoError`, NEVER a bare assert (G5, judgment-day
+    round 1: harden `run_segment` itself, the shared seam both scenarios
+    and WFO folds funnel through, instead of relying on each caller to
+    pre-clean)."""
+    if not os.path.isdir(path):
+        return
+    resolved_root = os.path.realpath(allowed_root)
+    resolved_path = os.path.realpath(path)
+    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+        raise WfoError(
+            f"{context}: path '{resolved_path}' escapes allowed root "
+            f"'{resolved_root}' — refusing rmtree outside the expected output tree"
+        )
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def run_segment(
     *,
     seg_from: str,
@@ -103,6 +123,18 @@ def run_segment(
     fold_id: int,
     segment_label: str,
 ) -> SegmentMetrics:
+    # G5 (judgment-day round 1) — pre-clean, mirroring `scenarios/runner.py`'s
+    # `_scoped_rmtree`. `os.makedirs(..., exist_ok=True)` alone never removes
+    # a stale `metrics.json`/`trades.json` left over from a prior run of this
+    # exact (deterministic, timestamp-free) output_dir — this guarantees the
+    # fresh replay always writes into an empty dir. Scoped against this
+    # segment's own parent dir (its immediate one-level-up), so a bad path
+    # can never escape into an unrelated directory.
+    output_dir_abs = os.path.abspath(output_dir)
+    parent_dir = os.path.dirname(output_dir_abs)
+    _scoped_rmtree(
+        output_dir_abs, parent_dir, context=f"fold {fold_id} {segment_label}: pre-clean"
+    )
     os.makedirs(output_dir, exist_ok=True)
 
     argv = _build_replay_argv(

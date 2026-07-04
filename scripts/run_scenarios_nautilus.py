@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -148,9 +149,32 @@ Examples:
     return args
 
 
-def _run_id(strategy: str, date_from: str, date_to: str, fee_multiplier: float, slippage_multiplier: float) -> str:
+def _run_id(
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    fee_multiplier: float,
+    slippage_multiplier: float,
+    *,
+    capital: float,
+    leverage: int,
+    fees_pct: float,
+    slippage_pct: float,
+) -> str:
+    """G6 (judgment-day round 1): the multiplier-aware suffix already
+    differentiates the main stress axis, but two runs with the SAME
+    strategy/dates/multipliers and DIFFERENT baseline
+    capital/leverage/fees_pct/slippage_pct still collided on
+    `results/scenarios_<id>/`, silently overwriting the prior run's
+    `scenarios.json` audit report. Fold those into a short stable hash too.
+    """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    return f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_slip_x{slippage_multiplier:g}"
+    config_key = "|".join(str(v) for v in (capital, leverage, fees_pct, slippage_pct))
+    config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
+    return (
+        f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_"
+        f"slip_x{slippage_multiplier:g}_{config_hash}"
+    )
 
 
 def _build_specs(fee_multiplier: float, slippage_multiplier: float) -> list[ScenarioSpec]:
@@ -278,7 +302,17 @@ def main(argv: list[str] | None = None) -> int:
             print("Aborted.", file=sys.stderr)
             return 1
 
-    run_id = _run_id(args.strategy, args.date_from, args.date_to, args.fee_multiplier, args.slippage_multiplier)
+    run_id = _run_id(
+        args.strategy,
+        args.date_from,
+        args.date_to,
+        args.fee_multiplier,
+        args.slippage_multiplier,
+        capital=args.capital,
+        leverage=args.leverage,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+    )
     out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 
