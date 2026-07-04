@@ -357,6 +357,60 @@ class TestFingerprintMismatch:
         assert sweep._fingerprint_mismatch(args, 80.0, m) is None
 
 
+# ---------------------------------------------------------------------------
+# _run_cell: post-ADR-0008-flip baseline arm must be EXPLICIT about exit model
+# ---------------------------------------------------------------------------
+
+class TestRunCellExitModelFlag:
+    """ADR-0008 flipped the CLI default to native_bracket_exits=True (a run with
+    NO exit flags now gets native/tick bracket fills, not the legacy heuristic).
+    The sweep's baseline arm (native_bracket_exits=False) must therefore pass
+    --legacy-bar-exits explicitly, or it silently drifts onto the bracket path
+    and desyncs from `expected_exit` in _fingerprint_mismatch."""
+
+    def _args(self, native_bracket_exits):
+        return argparse.Namespace(
+            python="fake-python",
+            strategy="dummy_strategy",
+            date_from="2026-03-01",
+            date_to="2026-03-01",
+            execution_mode="nautilus_trade_fill",
+            native_bracket_exits=native_bracket_exits,
+            capital=None,
+            leverage=None,
+        )
+
+    def test_heuristic_baseline_arm_passes_legacy_bar_exits(self, monkeypatch, tmp_path):
+        captured = {}
+
+        def fake_run(cmd, cwd=None):
+            captured["cmd"] = cmd
+            return argparse.Namespace(returncode=0)
+
+        monkeypatch.setattr(sweep.subprocess, "run", fake_run)
+        args = self._args(native_bracket_exits=False)
+        sweep._run_cell(args, 0.0, tmp_path)
+
+        cmd = captured["cmd"]
+        assert "--legacy-bar-exits" in cmd
+        assert "--native-bracket-exits" not in cmd
+
+    def test_bracket_arm_affirms_native_bracket_exits(self, monkeypatch, tmp_path):
+        captured = {}
+
+        def fake_run(cmd, cwd=None):
+            captured["cmd"] = cmd
+            return argparse.Namespace(returncode=0)
+
+        monkeypatch.setattr(sweep.subprocess, "run", fake_run)
+        args = self._args(native_bracket_exits=True)
+        sweep._run_cell(args, 0.0, tmp_path)
+
+        cmd = captured["cmd"]
+        assert "--native-bracket-exits" in cmd
+        assert "--legacy-bar-exits" not in cmd
+
+
 class TestLatDirName:
     """Fractional-latency directory naming must be LOSSLESS (no collisions)."""
 

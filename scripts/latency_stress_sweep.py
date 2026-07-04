@@ -103,8 +103,18 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
         "--latency-ms", str(latency_ms),
         "--output", str(out_dir),
     ]
+    # ADR-0008 flip: the CLI now defaults to native_bracket_exits=True (tick-level
+    # intrabar SL/TP fills) unless --legacy-bar-exits is passed. This sweep's
+    # baseline arm (args.native_bracket_exits=False) is meant to stress the OLD
+    # bar_close_heuristic exit path — passing no flags post-flip would silently
+    # run the bracket path instead and desync from `expected_exit` below. Make
+    # both arms explicit: bracket arm affirms --native-bracket-exits (no-op vs.
+    # the default, kept for clarity/back-compat), heuristic arm opts OUT via
+    # --legacy-bar-exits so it actually gets bar_close_heuristic fills.
     if args.native_bracket_exits:
         cmd.append("--native-bracket-exits")
+    else:
+        cmd.append("--legacy-bar-exits")
     if args.capital is not None:
         cmd += ["--capital", str(args.capital)]
     if args.leverage is not None:

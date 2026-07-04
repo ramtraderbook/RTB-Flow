@@ -498,6 +498,11 @@ class RunBody(BaseModel):
     cache_mode: Literal["none", "nautilus_native", "legacy"] = "none"
     cache_dir: Optional[str] = None
     use_indicator_cache: bool = False  # REMOVED: rejected with 400; use cache_mode
+    # ADR-0008 escape hatch: native_bracket_exits is now the CLI default (tick-level
+    # intrabar SL/TP fills). During the deprecation window the API still exposes an
+    # explicit opt-out to the legacy bar_close_heuristic exit model. Default False
+    # keeps the tick default unchanged; only appends --legacy-bar-exits when True.
+    legacy_bar_exits: bool = False
 
 
 @router.post("/run")
@@ -669,6 +674,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         if resolved_cache_dir:
             cmd.extend(["--cache-dir", resolved_cache_dir])
     # none: no cache flags
+    if body.legacy_bar_exits:
+        cmd.append("--legacy-bar-exits")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
