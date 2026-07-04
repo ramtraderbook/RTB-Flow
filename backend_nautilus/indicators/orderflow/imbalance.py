@@ -14,6 +14,13 @@ TICK_SIZE = 10.0          # Agrupación de $10 por nivel de precio
 IMBALANCE_RATIO = 3.0     # Mínimo 3:1 para considerar imbalance significativo
 MIN_VOL_THRESHOLD = 0.001 # BTC mínimo en un nivel para considerar
 
+# Sentinel para ratio "pure-side" (100%-one-sided, el desbalance máximo
+# posible). Debe ser FINITO — float("inf") rompe la serialización JSON
+# estricta de FastAPI (JSONResponse allow_nan=False -> ValueError 500 en
+# /api/indicators/*). >=100x el umbral asegura que siga siendo inequívocamente
+# "maximal" y a prueba de futuros cambios de IMBALANCE_RATIO.
+PURE_SIDE_RATIO = IMBALANCE_RATIO * 100
+
 # Lookback unificado — mismo horizonte que Delta, CVD y Absorption
 # Permite calcular percentiles históricos de conteo de imbalances
 IMBALANCE_LOOKBACK = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
@@ -80,17 +87,17 @@ class ImbalanceCalculator:
                 continue
             if sv == 0 and bv > 0:
                 # Pure-side level: 100%-one-sided volume is the MAXIMAL
-                # possible imbalance (infinite ratio), not an absence.
+                # possible imbalance. Finite sentinel (JSON-safe), not inf.
                 buy_zones.append({
                     "price": level,
-                    "ratio": float("inf"),
+                    "ratio": PURE_SIDE_RATIO,
                     "buy_vol": round(bv, 4),
                     "sell_vol": 0.0,
                 })
             elif bv == 0 and sv > 0:
                 sell_zones.append({
                     "price": level,
-                    "ratio": float("inf"),
+                    "ratio": PURE_SIDE_RATIO,
                     "buy_vol": 0.0,
                     "sell_vol": round(sv, 4),
                 })
@@ -126,6 +133,10 @@ class ImbalanceCalculator:
             if abs(lvl_next - lvl_curr - TICK_SIZE) < 0.01:
                 bv_curr = fp[lvl_curr]["buy_vol"]
                 sv_next = fp[lvl_next]["sell_vol"]
+                if bv_curr + sv_next < MIN_VOL_THRESHOLD:
+                    # Mismo piso de volumen que el path same-level: sin esto,
+                    # cualquier dust one-sided cuenta como imbalance maximal.
+                    continue
                 # diagonal_buy: buy[lvl_curr] vs sell[lvl_next] (nivel ARRIBA)
                 if bv_curr > 0 and sv_next == 0:
                     diagonal_buy += 1  # pure-side: 100% buy vs sell nulo = imbalance maximal
