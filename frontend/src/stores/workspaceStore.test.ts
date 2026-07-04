@@ -1,21 +1,29 @@
 /**
- * Tests for workspaceStore.ts — persist/merge/clamp/reset/corrupt-degradation
- * and the pure `reorderArray` reducer.
+ * Tests for workspaceStore.ts (Stage 2) — placement reducers, v1->v2
+ * migration, defensive merge on corrupt/partial state, reset, and isolation
+ * from `colVisible`/`column5.visibleTables`.
  *
  * The store reads `localStorage` and `PANEL_REGISTRY` at module-load time
- * (`create<WorkspaceState>()(...)` runs `load()` once), so each scenario that
- * needs a specific `localStorage` state resets modules via `vi.resetModules()`
- * and re-imports the store fresh — mirroring how `uiStore` boots on page load.
+ * (`create<WorkspaceState>()(...)` runs `load()` once), so each scenario
+ * that needs a specific `localStorage` state resets modules via
+ * `vi.resetModules()` and re-imports the store fresh.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PANEL_REGISTRY, defaultOrder } from '../config/panelRegistry'
+import { PANEL_REGISTRY } from '../config/panelRegistry'
 
-const STORAGE_KEY = 'rtb.workspace.v1'
+const STORAGE_KEY_V2 = 'rtb.workspace.v2'
+const STORAGE_KEY_V1 = 'rtb.workspace.v1'
 
 async function freshStore() {
   vi.resetModules()
   const mod = await import('./workspaceStore')
   return mod.default
+}
+
+function registryDefaultPlacement() {
+  const placement: Record<string, { column: number; order: number }> = {}
+  for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+  return placement
 }
 
 beforeEach(() => {
@@ -26,191 +34,236 @@ afterEach(() => {
   localStorage.clear()
 })
 
-describe('workspaceStore — reorderArray (pure reducer)', () => {
-  it('moves an element and preserves all others', async () => {
-    const { reorderArray } = await import('./workspaceStore')
-    const order = ['a', 'b', 'c', 'd']
-    expect(reorderArray(order, 3, 0)).toEqual(['d', 'a', 'b', 'c'])
-    expect(reorderArray(order, 0, 2)).toEqual(['b', 'c', 'a', 'd'])
-    // Original array is untouched (pure).
-    expect(order).toEqual(['a', 'b', 'c', 'd'])
+describe('workspaceStore — default load (no persisted state)', () => {
+  it('placement matches registry defaults for every panel', async () => {
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+    for (const p of PANEL_REGISTRY) {
+      expect(placement[p.panelId]).toEqual({ column: p.defaultColumn, order: p.defaultOrder })
+    }
+  })
+})
+
+describe('workspaceStore — movePanel (pure reducer, cross-column)', () => {
+  it('reassigns the panel to the target column and re-normalizes both columns', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = movePanel(placement, 'panel-dom', 1, 0)
+
+    expect(next['panel-dom'].column).toBe(1)
+    expect(next['panel-dom'].order).toBe(0)
+    // Previous column-1 panels shifted down, still contiguous 0..n.
+    const col1Orders = Object.entries(next)
+      .filter(([, e]) => e.column === 1)
+      .map(([, e]) => e.order)
+      .sort((a, b) => a - b)
+    expect(col1Orders).toEqual([...col1Orders.keys()])
+
+    // Source column (2) re-normalized to a contiguous sequence too.
+    const col2Orders = Object.entries(next)
+      .filter(([, e]) => e.column === 2)
+      .map(([, e]) => e.order)
+      .sort((a, b) => a - b)
+    expect(col2Orders).toEqual([...col2Orders.keys()])
+  })
+
+  it('is a no-op for an unknown panelId', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = movePanel(placement, 'panel-ghost', 3, 0)
+    expect(next).toBe(placement)
+  })
+
+  it('inserts at the requested index among the target column siblings', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = movePanel(placement, 'panel-trades', 2, 1)
+    const col2Ids = Object.entries(next)
+      .filter(([, e]) => e.column === 2)
+      .sort((a, b) => a[1].order - b[1].order)
+      .map(([id]) => id)
+    expect(col2Ids[1]).toBe('panel-trades')
+  })
+})
+
+describe('workspaceStore — reorderInColumn (pure reducer)', () => {
+  it('reorders within one column and leaves other columns untouched', async () => {
+    const { reorderInColumn } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const before5 = Object.entries(placement).filter(([, e]) => e.column === 5).length
+    const next = reorderInColumn(placement, 4, 0, 2)
+
+    const col4Ids = Object.entries(next)
+      .filter(([, e]) => e.column === 4)
+      .sort((a, b) => a[1].order - b[1].order)
+      .map(([id]) => id)
+    expect(col4Ids).toEqual(['panel-volume', 'panel-trades', 'panel-signals'])
+
+    const after5 = Object.entries(next).filter(([, e]) => e.column === 5).length
+    expect(after5).toBe(before5)
+    for (const p of PANEL_REGISTRY.filter((p) => p.defaultColumn === 5)) {
+      expect(next[p.panelId]).toEqual(placement[p.panelId])
+    }
   })
 
   it('is a no-op for equal or out-of-range indices', async () => {
-    const { reorderArray } = await import('./workspaceStore')
-    const order = ['a', 'b', 'c']
-    expect(reorderArray(order, 1, 1)).toEqual(['a', 'b', 'c'])
-    expect(reorderArray(order, -1, 1)).toEqual(['a', 'b', 'c'])
-    expect(reorderArray(order, 0, 5)).toEqual(['a', 'b', 'c'])
+    const { reorderInColumn } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(reorderInColumn(placement, 1, 0, 0)).toBe(placement)
+    expect(reorderInColumn(placement, 1, -1, 0)).toBe(placement)
+    expect(reorderInColumn(placement, 1, 0, 99)).toBe(placement)
   })
 })
 
-describe('workspaceStore — reorderVisibleWithinFull (pure, F5)', () => {
-  it('drags a visible panel past another over a hidden panel, keeping the hidden slot', async () => {
-    const { reorderVisibleWithinFull } = await import('./workspaceStore')
-    const fullOrder = ['A', 'hidden', 'B']
-    const visibleIds = ['A', 'B']
-    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'B')
-    expect(next).toEqual(['B', 'hidden', 'A'])
-    // Hidden panel keeps its absolute slot (index 1).
-    expect(next.indexOf('hidden')).toBe(1)
+describe('workspaceStore — setSize (pure reducer)', () => {
+  it('clamps height to [MIN, MAX] for a grow-sizing panel', async () => {
+    const { setSize, MIN, MAX } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(setSize(placement, 'panel-dom', 5000)['panel-dom'].size?.height).toBe(MAX)
+    expect(setSize(placement, 'panel-dom', 1)['panel-dom'].size?.height).toBe(MIN)
   })
 
-  it('swaps two adjacent visible panels with no hidden panel in the mix', async () => {
-    const { reorderVisibleWithinFull } = await import('./workspaceStore')
-    const fullOrder = ['A', 'B', 'C']
-    const visibleIds = ['A', 'B', 'C']
-    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'B')).toEqual(['B', 'A', 'C'])
+  it('is a no-op for a fixed-sizing panel', async () => {
+    const { setSize } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const next = setSize(placement, 'panel-obdepth', 500)
+    expect(next).toBe(placement)
+    expect(next['panel-obdepth'].size).toBeUndefined()
   })
 
-  it('is a no-op when activeId === overId', async () => {
-    const { reorderVisibleWithinFull } = await import('./workspaceStore')
-    const fullOrder = ['A', 'hidden', 'B']
-    const visibleIds = ['A', 'B']
-    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'A')
-    expect(next).toBe(fullOrder)
-  })
-
-  it('returns the input unchanged when activeId or overId is unknown', async () => {
-    const { reorderVisibleWithinFull } = await import('./workspaceStore')
-    const fullOrder = ['A', 'hidden', 'B']
-    const visibleIds = ['A', 'B']
-    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'ghost', 'B')).toBe(fullOrder)
-    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'ghost')).toBe(fullOrder)
-  })
-
-  it('never drops or duplicates an id, regardless of hidden panel positions', async () => {
-    const { reorderVisibleWithinFull } = await import('./workspaceStore')
-    const fullOrder = ['A', 'hidden1', 'B', 'hidden2', 'C']
-    const visibleIds = ['A', 'B', 'C']
-    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'C', 'A')
-    expect(next).toHaveLength(fullOrder.length)
-    expect(new Set(next)).toEqual(new Set(fullOrder))
+  it('ignores non-finite height', async () => {
+    const { setSize } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(setSize(placement, 'panel-dom', NaN)).toBe(placement)
+    expect(setSize(placement, 'panel-dom', Infinity)).toBe(placement)
   })
 })
 
-describe('workspaceStore — default load', () => {
-  it('produces order = defaultOrder() and sizes = {} when the key is absent', async () => {
+describe('workspaceStore — v1 -> v2 migration', () => {
+  it('honors v1 col5 order and migrates cols 1-4 to registry defaults', async () => {
+    const v1Col5 = ['panel-vp', 'panel-levels', 'panel-vwap']
+    localStorage.setItem(STORAGE_KEY_V1, JSON.stringify({
+      version: 1,
+      order: v1Col5,
+      sizes: { 'panel-vp': { height: 500 } },
+    }))
     const useWorkspaceStore = await freshStore()
-    const state = useWorkspaceStore.getState()
-    expect(state.order).toEqual(defaultOrder())
-    expect(state.sizes).toEqual({})
+    const placement = useWorkspaceStore.getState().placement
+
+    expect(placement['panel-vp'].order).toBe(0)
+    expect(placement['panel-levels'].order).toBe(1)
+    expect(placement['panel-vwap'].order).toBe(2)
+    expect(placement['panel-vp'].size?.height).toBe(500)
+
+    for (const p of PANEL_REGISTRY.filter((p) => p.defaultColumn !== 5)) {
+      expect(placement[p.panelId].column).toBe(p.defaultColumn)
+    }
+    // v1 is left untouched.
+    expect(localStorage.getItem(STORAGE_KEY_V1)).not.toBeNull()
+    // Migration result is persisted as v2.
+    expect(localStorage.getItem(STORAGE_KEY_V2)).not.toBeNull()
+  })
+
+  it('v2-present state ignores v1 entirely', async () => {
+    localStorage.setItem(STORAGE_KEY_V1, JSON.stringify({ version: 1, order: ['panel-vp'], sizes: {} }))
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: { 'panel-vp': { column: 3, order: 0 } },
+    }))
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-vp'].column).toBe(3)
   })
 })
 
 describe('workspaceStore — graceful degradation', () => {
-  it('falls back to defaults on corrupt JSON, without throwing', async () => {
-    localStorage.setItem(STORAGE_KEY, '{not json')
+  it('falls back to registry defaults on corrupt v2 JSON, without throwing', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, '{not json')
     const useWorkspaceStore = await freshStore()
-    const state = useWorkspaceStore.getState()
-    expect(state.order).toEqual(defaultOrder())
-    expect(state.sizes).toEqual({})
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement).toEqual(registryDefaultPlacement())
   })
 
-  it('drops an unknown panel ID present in stored order/sizes', async () => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      version: 1,
-      order: ['panel-ghost', ...defaultOrder()],
-      sizes: { 'panel-ghost': { height: 300 } },
+  it('partial v2 (some panels missing) falls back those panels to registry defaults', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: { 'panel-dom': { column: 4, order: 0 } },
     }))
     const useWorkspaceStore = await freshStore()
-    const state = useWorkspaceStore.getState()
-    expect(state.order).not.toContain('panel-ghost')
-    expect(state.sizes['panel-ghost']).toBeUndefined()
-    // All registered panels still present.
-    for (const t of PANEL_REGISTRY) expect(state.order).toContain(t.panelId)
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-dom'].column).toBe(4)
+    // panel-obdepth was absent from stored placement -> registry default.
+    expect(placement['panel-obdepth'].column).toBe(2)
   })
 
-  it('dedupes a stored order containing a duplicated id (F3)', async () => {
-    const [first, ...rest] = defaultOrder()
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      version: 1,
-      order: [first, ...rest, first], // `first` duplicated
-      sizes: {},
+  it('drops an unknown panelId present in stored placement', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: { 'panel-ghost': { column: 1, order: 0 } },
     }))
     const useWorkspaceStore = await freshStore()
-    const state = useWorkspaceStore.getState()
-    // No duplicate ids in the loaded order.
-    expect(new Set(state.order).size).toBe(state.order.length)
-    // Still all registry panels present exactly once.
-    expect(state.order).toEqual(defaultOrder())
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-ghost']).toBeUndefined()
+    for (const p of PANEL_REGISTRY) expect(placement[p.panelId]).toBeDefined()
   })
 
-  it('appends a registry panel missing from stored order with default size', async () => {
-    const [first, ...rest] = defaultOrder()
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      version: 1,
-      order: rest, // `first` intentionally missing — simulates a newly added panel
-      sizes: {},
+  it('falls back to registry default column for an out-of-range/missing column value', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: { 'panel-dom': { column: 99, order: 0 }, 'panel-obdepth': { order: 0 } },
     }))
     const useWorkspaceStore = await freshStore()
-    const state = useWorkspaceStore.getState()
-    expect(state.order).toContain(first)
-    expect(state.order[state.order.length - 1]).toBe(first)
-    expect(state.sizes[first]).toBeUndefined()
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-dom'].column).toBe(2)
+    expect(placement['panel-obdepth'].column).toBe(2)
   })
 })
 
-describe('workspaceStore — setSize clamp', () => {
-  it('clamps a height above MAX down to MAX', async () => {
+describe('workspaceStore — isolation from colVisible / table visibility', () => {
+  it('mutating placement never touches colVisible or column5.visibleTables keys', async () => {
     const useWorkspaceStore = await freshStore()
-    const { MAX } = await import('./workspaceStore')
-    const panelId = defaultOrder()[0]
-    useWorkspaceStore.getState().setSize(panelId, 5000)
-    expect(useWorkspaceStore.getState().sizes[panelId]?.height).toBe(MAX)
-  })
+    localStorage.setItem('rtb.dashboard.colVisible.v1', JSON.stringify({ 1: true, 2: false, 3: true, 4: true, 5: true }))
+    localStorage.setItem('rtb.column5.visibleTables.v2', JSON.stringify({ levels: true }))
+    const before1 = localStorage.getItem('rtb.dashboard.colVisible.v1')
+    const before2 = localStorage.getItem('rtb.column5.visibleTables.v2')
 
-  it('clamps a height below MIN up to MIN', async () => {
-    const useWorkspaceStore = await freshStore()
-    const { MIN } = await import('./workspaceStore')
-    const panelId = defaultOrder()[0]
-    useWorkspaceStore.getState().setSize(panelId, 1)
-    expect(useWorkspaceStore.getState().sizes[panelId]?.height).toBe(MIN)
-  })
+    useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
+    useWorkspaceStore.getState().setSize('panel-dom', 400)
+    useWorkspaceStore.getState().reset()
 
-  it('ignores non-finite height input (NaN/Infinity)', async () => {
-    const useWorkspaceStore = await freshStore()
-    const panelId = defaultOrder()[0]
-    useWorkspaceStore.getState().setSize(panelId, NaN)
-    expect(useWorkspaceStore.getState().sizes[panelId]).toBeUndefined()
-    useWorkspaceStore.getState().setSize(panelId, Infinity)
-    expect(useWorkspaceStore.getState().sizes[panelId]).toBeUndefined()
+    expect(localStorage.getItem('rtb.dashboard.colVisible.v1')).toBe(before1)
+    expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(before2)
   })
 })
 
 describe('workspaceStore — persistence across reload', () => {
-  it('reorder persists the new order and reload picks it up', async () => {
+  it('movePanel persists and reload picks it up', async () => {
     const useWorkspaceStore = await freshStore()
-    const newOrder = [...defaultOrder()].reverse()
-    useWorkspaceStore.getState().reorder(newOrder)
+    useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
 
     const reloaded = await freshStore()
-    expect(reloaded.getState().order).toEqual(newOrder)
+    expect(reloaded.getState().placement['panel-dom'].column).toBe(1)
   })
 
-  it('setSize persists to localStorage and reload picks it up', async () => {
+  it('setSize persists and reload picks it up', async () => {
     const useWorkspaceStore = await freshStore()
-    const panelId = defaultOrder()[0]
-    useWorkspaceStore.getState().setSize(panelId, 400)
+    useWorkspaceStore.getState().setSize('panel-dom', 400)
 
     const reloaded = await freshStore()
-    expect(reloaded.getState().sizes[panelId]?.height).toBe(400)
+    expect(reloaded.getState().placement['panel-dom'].size?.height).toBe(400)
   })
 })
 
 describe('workspaceStore — reset', () => {
-  it('clears localStorage and restores order/sizes to registry defaults', async () => {
+  it('restores registry defaults for all columns and clears the v2 key', async () => {
     const useWorkspaceStore = await freshStore()
-    const panelId = defaultOrder()[0]
-    useWorkspaceStore.getState().reorder([...defaultOrder()].reverse())
-    useWorkspaceStore.getState().setSize(panelId, 400)
-    expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull()
+    useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
+    useWorkspaceStore.getState().setSize('panel-signals', 400)
+    expect(localStorage.getItem(STORAGE_KEY_V2)).not.toBeNull()
 
     useWorkspaceStore.getState().reset()
 
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
-    const state = useWorkspaceStore.getState()
-    expect(state.order).toEqual(defaultOrder())
-    expect(state.sizes).toEqual({})
+    expect(localStorage.getItem(STORAGE_KEY_V2)).toBeNull()
+    expect(useWorkspaceStore.getState().placement).toEqual(registryDefaultPlacement())
   })
 })
