@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import useUiStore from './uiStore'
 
 // Reset localStorage + store state between tests since colVisible is persisted
@@ -9,6 +9,7 @@ beforeEach(() => {
     tapePaused: false,
     hoveredTf: null,
     colVisible: { 1: true, 2: true, 3: true, 4: true, 5: true },
+    workspaceMode: 'fixed',
   })
 })
 
@@ -99,5 +100,35 @@ describe('uiStore — showColumn', () => {
     useUiStore.getState().showColumn(3)
     const after = useUiStore.getState()
     expect(after).toBe(before)
+  })
+})
+
+describe('uiStore — workspaceMode', () => {
+  it('defaults to "fixed"', () => {
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+  })
+
+  it('setWorkspaceMode updates the state', () => {
+    useUiStore.getState().setWorkspaceMode('dockable')
+    expect(useUiStore.getState().workspaceMode).toBe('dockable')
+    useUiStore.getState().setWorkspaceMode('fixed')
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+  })
+
+  it('toggleWorkspaceMode flips fixed <-> dockable', () => {
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+    useUiStore.getState().toggleWorkspaceMode()
+    expect(useUiStore.getState().workspaceMode).toBe('dockable')
+    useUiStore.getState().toggleWorkspaceMode()
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+  })
+
+  it('setWorkspaceMode("dockable") persists to localStorage and a fresh store instance restores it', async () => {
+    useUiStore.getState().setWorkspaceMode('dockable')
+    expect(localStorage.getItem('rtb.dashboard.workspaceMode.v1')).toBe('dockable')
+
+    vi.resetModules()
+    const fresh = (await import('./uiStore')).default
+    expect(fresh.getState().workspaceMode).toBe('dockable')
   })
 })
