@@ -77,9 +77,16 @@ _TF_RESET_GROUP: dict[str, str] = {
 # fallback at all (they'd fire every 7/91 days from whatever moment the actor
 # happened to start, not Monday 00:00 UTC / quarter start).
 #
-# These helpers compute the boundary strictly using integer nanosecond
-# arithmetic (never float multiplication of large epoch values, to avoid
-# double-precision loss) and MUST be fed sim-time/clock nanoseconds — never
+# These helpers convert epoch ns/ms to a UTC datetime via a float division
+# (`now_ns / 1e9` or `now_ms / 1000.0`) before computing the boundary. That
+# float64 conversion DOES lose sub-second precision at this epoch magnitude —
+# it is not integer arithmetic — so every boundary this module produces is
+# only accurate to the nearest whole second. This is why
+# `_on_quarterly_reset_timer` nudges by +1 SECOND (not +1ns) before
+# recomputing the next boundary: a sub-second nudge would be silently
+# absorbed by the float64 rounding and `_next_utc_quarter_start_ns` would
+# return the SAME boundary again, causing an infinite immediate re-fire loop.
+# MUST still be fed sim-time/clock nanoseconds/ms — never
 # datetime.now()/time.time().
 
 def _next_utc_midnight_ns(now_ns: int) -> int:
