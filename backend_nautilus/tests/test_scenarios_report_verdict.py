@@ -1,0 +1,150 @@
+"""Tests de `scenarios/report.py` — verdict boundaries, table-driven."""
+
+from __future__ import annotations
+
+import pytest
+
+from backend_nautilus.analysis.scenarios.contracts import ScenarioRunIdentity, ScenarioSpec
+from backend_nautilus.analysis.scenarios.report import (
+    FEE_SHOCK_MULTIPLIER,
+    RETENTION_FLOOR,
+    RETENTION_ROBUST,
+    SLIPPAGE_MULTIPLIER,
+    _degradation,
+    _scenario_passed,
+    build_report,
+)
+from backend_nautilus.analysis.wfo.contracts import SegmentMetrics
+
+
+def _seg(total_pnl: float, total_trades: int = 5) -> SegmentMetrics:
+    return SegmentMetrics(
+        total_pnl_pct=total_pnl,
+        total_pnl=total_pnl,
+        total_trades=total_trades,
+        win_rate=0.5,
+        sharpe_ratio=0.3,
+        execution_mode="nautilus_trade_fill",
+        validation_status="VALIDATED",
+        source_dir="/tmp/seg",
+    )
+
+
+def _identity() -> ScenarioRunIdentity:
+    return ScenarioRunIdentity(
+        strategy="momentum_long",
+        date_from="2026-02-13",
+        date_to="2026-02-22",
+        capital=500.0,
+        leverage=5,
+        baseline_fees_pct=0.055,
+        baseline_slippage_pct=0.01,
+    )
+
+
+FEE_SPEC = ScenarioSpec(name="fee_shock", fees_multiplier=FEE_SHOCK_MULTIPLIER, slippage_multiplier=1.0)
+SLIP_SPEC = ScenarioSpec(name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=SLIPPAGE_MULTIPLIER)
+
+
+def test_constants():
+    assert FEE_SHOCK_MULTIPLIER == 2.0
+    assert SLIPPAGE_MULTIPLIER == 5.0
+    assert RETENTION_FLOOR == 0.50
+    assert RETENTION_ROBUST == 0.80
+
+
+def test_degradation_formula():
+    degradation_pct, retention_pct, sign_flipped = _degradation(10.0, 8.0)
+    assert retention_pct == pytest.approx(0.8)
+    assert degradation_pct == pytest.approx(-0.2)
+    assert sign_flipped is False
+
+
+def test_degradation_sign_flip():
+    _, retention_pct, sign_flipped = _degradation(10.0, -2.0)
+    assert sign_flipped is True
+    assert retention_pct == pytest.approx(-0.2)
+
+
+def test_scenario_passed_true():
+    assert _scenario_passed(False, 0.6) is True
+
+
+def test_scenario_passed_false_on_sign_flip():
+    assert _scenario_passed(True, 0.9) is False
+
+
+def test_scenario_passed_false_on_low_retention():
+    assert _scenario_passed(False, 0.49) is False
+
+
+def test_scenario_passes_spec_scenario():
+    """Spec: 'Scenario passes' — positive baseline, stressed stays positive,
+    retains >= 50%."""
+    report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(6.0))])
+    assert report.scenarios[0].passed is True
+    assert report.promotion_gate == "CAUTION"  # 60% < 0.80 robust band
+
+
+def test_fails_on_sign_flip_spec_scenario():
+    report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(-1.0))])
+    assert report.scenarios[0].passed is False
+    assert report.scenarios[0].sign_flipped is True
+    assert report.promotion_gate == "REJECT"
+
+
+def test_fails_on_insufficient_retention_spec_scenario():
+    report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(4.0))])
+    assert report.scenarios[0].passed is False
+    assert report.scenarios[0].sign_flipped is False
+    assert report.promotion_gate == "REJECT"
+
+
+def test_non_positive_baseline_is_inconclusive():
+    report = build_report(_identity(), _seg(0.0), [(FEE_SPEC, _seg(-1.0))])
+    assert report.inconclusive is True
+    assert report.promotion_gate == "INCONCLUSIVE"
+    assert report.scenarios == []
+
+
+def test_zero_trades_baseline_is_inconclusive():
+    report = build_report(_identity(), _seg(5.0, total_trades=0), [(FEE_SPEC, _seg(4.0))])
+    assert report.inconclusive is True
+    assert report.promotion_gate == "INCONCLUSIVE"
+
+
+def test_all_scenarios_pass_yields_robust():
+    report = build_report(
+        _identity(), _seg(10.0), [(FEE_SPEC, _seg(9.0)), (SLIP_SPEC, _seg(8.5))]
+    )
+    assert report.promotion_gate == "ROBUST"
+    assert report.passed_count == 2
+    assert report.failed_count == 0
+
+
+def test_any_hard_fail_yields_reject():
+    report = build_report(
+        _identity(), _seg(10.0), [(FEE_SPEC, _seg(9.0)), (SLIP_SPEC, _seg(-1.0))]
+    )
+    assert report.promotion_gate == "REJECT"
+
+
+def test_partial_retention_yields_caution():
+    report = build_report(
+        _identity(), _seg(10.0), [(FEE_SPEC, _seg(9.0)), (SLIP_SPEC, _seg(6.0))]
+    )
+    assert report.promotion_gate == "CAUTION"
+    assert report.passed_count == 2
+    assert report.failed_count == 0
+
+
+def test_retention_exactly_at_floor_passes():
+    report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(5.0))])
+    assert report.scenarios[0].passed is True
+    assert report.promotion_gate == "CAUTION"
+
+
+def test_retention_exactly_at_robust_band_yields_robust():
+    report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(8.0))])
+    assert report.scenarios[0].retention_pct == pytest.approx(0.8)
+    assert report.promotion_gate == "ROBUST"

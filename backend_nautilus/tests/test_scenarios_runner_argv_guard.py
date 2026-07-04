@@ -1,0 +1,134 @@
+"""Tests de `scenarios/runner.py` — argv guard, mockeando SOLO subprocess.run.
+
+Mockea unicamente `subprocess.run` (el mismo patron que `test_wfo_runner.py`):
+el argv real es construido por `wfo.fold_runner._build_replay_argv` (reusado
+verbatim), asi que estos tests validan indirectamente que `runner.py` nunca
+re-implementa ese seam.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+from backend_nautilus.analysis.scenarios.contracts import ScenarioRunIdentity, ScenarioSpec
+from backend_nautilus.analysis.scenarios.report import FEE_SHOCK_MULTIPLIER, SLIPPAGE_MULTIPLIER
+from backend_nautilus.analysis.scenarios.runner import run_all_scenarios
+
+
+def _write_synthetic_outputs_matching_argv(argv, **overrides):
+    output_dir = argv[argv.index("--output") + 1]
+    strategy = argv[argv.index("--strategy") + 1]
+    date_from = argv[argv.index("--from") + 1]
+    date_to = argv[argv.index("--to") + 1]
+    os.makedirs(output_dir, exist_ok=True)
+    metrics = {
+        "capital": 500.0,
+        "strategy": strategy,
+        "date_from": date_from,
+        "date_to": date_to,
+        "execution_mode": "nautilus_trade_fill",
+        "validation_status": "VALIDATED",
+        "total_pnl_pct": 1.0,
+        "total_pnl": 5.0,
+        "total_trades": 3,
+        "win_rate": 0.66,
+        "sharpe_ratio": 0.4,
+    }
+    metrics.update(overrides)
+    with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
+        json.dump(metrics, fh)
+    with open(os.path.join(output_dir, "trades.json"), "w", encoding="utf-8") as fh:
+        json.dump([], fh)
+    with open(os.path.join(output_dir, "equity.json"), "w", encoding="utf-8") as fh:
+        json.dump([], fh)
+    return output_dir
+
+
+def _identity() -> ScenarioRunIdentity:
+    return ScenarioRunIdentity(
+        strategy="momentum_long",
+        date_from="2026-02-13",
+        date_to="2026-02-22",
+        capital=500.0,
+        leverage=5,
+        baseline_fees_pct=0.055,
+        baseline_slippage_pct=0.01,
+    )
+
+
+def _default_specs() -> list[ScenarioSpec]:
+    return [
+        ScenarioSpec(name="fee_shock", fees_multiplier=FEE_SHOCK_MULTIPLIER, slippage_multiplier=1.0),
+        ScenarioSpec(name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=SLIPPAGE_MULTIPLIER),
+    ]
+
+
+def test_every_scenario_argv_has_canonical_mode_never_cache(tmp_path, monkeypatch):
+    captured_argvs = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        captured_argvs.append(argv)
+        _write_synthetic_outputs_matching_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    run_all_scenarios(
+        _identity(), _default_specs(), str(tmp_path / "scenarios_out"),
+        strategies_dir="backend/signals/strategies",
+    )
+
+    assert len(captured_argvs) == 3  # baseline + fee_shock + slippage_5x
+    for argv in captured_argvs:
+        assert "--execution-mode" in argv
+        assert argv[argv.index("--execution-mode") + 1] == "nautilus_trade_fill"
+        assert "--mode" in argv
+        assert argv[argv.index("--mode") + 1] == "precise"
+        assert "--use-nautilus-cache" not in argv
+
+
+def test_fee_shock_multiplies_only_fees_pct(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        # Dir names are multiplier-aware (`fee_shock_x2`, `slippage_5x_x5`,
+        # see runner._scenario_dir_name), not the bare spec name — match by
+        # prefix instead of exact dir basename.
+        segment_label_dir = os.path.basename(argv[argv.index("--output") + 1])
+        captured[segment_label_dir] = argv
+        _write_synthetic_outputs_matching_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    identity = _identity()
+    run_all_scenarios(
+        identity, _default_specs(), str(tmp_path / "scenarios_out"),
+        strategies_dir="backend/signals/strategies",
+    )
+
+    def _find(prefix):
+        matches = [argv for dir_name, argv in captured.items() if dir_name.startswith(prefix)]
+        assert len(matches) == 1, f"expected exactly one dir starting with {prefix!r}, got {list(captured)}"
+        return matches[0]
+
+    baseline_argv = _find("baseline")
+    fee_argv = _find("fee_shock")
+    slip_argv = _find("slippage_5x")
+
+    base_fees = float(baseline_argv[baseline_argv.index("--fees-pct") + 1])
+    base_slip = float(baseline_argv[baseline_argv.index("--slippage-pct") + 1])
+    assert base_fees == identity.baseline_fees_pct
+    assert base_slip == identity.baseline_slippage_pct
+
+    fee_shock_fees = float(fee_argv[fee_argv.index("--fees-pct") + 1])
+    fee_shock_slip = float(fee_argv[fee_argv.index("--slippage-pct") + 1])
+    assert fee_shock_fees == identity.baseline_fees_pct * FEE_SHOCK_MULTIPLIER
+    assert fee_shock_slip == identity.baseline_slippage_pct  # unchanged
+
+    slip_fees = float(slip_argv[slip_argv.index("--fees-pct") + 1])
+    slip_slip = float(slip_argv[slip_argv.index("--slippage-pct") + 1])
+    assert slip_fees == identity.baseline_fees_pct  # unchanged
+    assert slip_slip == identity.baseline_slippage_pct * SLIPPAGE_MULTIPLIER
