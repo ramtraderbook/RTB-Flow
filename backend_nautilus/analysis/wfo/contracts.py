@@ -93,6 +93,13 @@ class SegmentMetrics:
     profit_factor: float = 0.0  # fitness_metric candidato del optimizer
     calmar_ratio: float = 0.0  # fitness_metric candidato del optimizer
     max_drawdown_pct: float = 0.0  # auditoria/diagnostico
+    # G1 residual (judgment-day round 1) — disclosure-only echo of
+    # metrics.json["exit_model"] ("native_bracket" | "bar_close_heuristic",
+    # ver run_backtest_nautilus.py). native_bracket_exits ya es el DEFAULT
+    # (tick-accurate) desde antes de este change; esto solo hace auditable
+    # cual modelo produjo el PnL. "" cuando el artefacto no trae la key
+    # (mismo patron tolerante que profit_factor/calmar_ratio arriba).
+    exit_model: str = ""
 
 
 @dataclass(frozen=True)

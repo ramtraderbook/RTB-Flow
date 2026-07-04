@@ -49,7 +49,11 @@ const styles = {
 }
 
 function dsrInterpretation(dsr?: number | null): string {
-  if (dsr == null || Number.isNaN(dsr)) return 'not computable (n_trials < 3)'
+  // G8 (judgment-day round 1): the backend guard (stats/dsr.py) returns
+  // dsr=None on n_trades<3 (closed trade count), not n_trials<3 (declared
+  // trials/configs, a separate DSR-deflation input) — the old copy
+  // conflated the two.
+  if (dsr == null || Number.isNaN(dsr)) return 'not computable (n_trades < 3)'
   if (dsr > DSR_MIN) return 'likely genuine'
   return 'weak after deflation'
 }

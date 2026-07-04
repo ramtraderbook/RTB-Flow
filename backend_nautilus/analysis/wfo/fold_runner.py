@@ -256,6 +256,11 @@ def run_segment(
         profit_factor=float(m.get("profit_factor", 0.0)),
         calmar_ratio=float(m.get("calmar_ratio", 0.0)),
         max_drawdown_pct=float(m.get("max_drawdown_pct", 0.0)),
+        # G1 residual — disclosure-only, no fidelity gate: which exit
+        # model (native_bracket vs bar_close_heuristic) produced this
+        # segment's PnL. run_backtest_nautilus.py already defaults to
+        # native_bracket_exits=True; this just makes it auditable downstream.
+        exit_model=str(m.get("exit_model", "")),
     )
 
 

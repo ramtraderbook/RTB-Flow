@@ -110,6 +110,16 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
       <div style={styles.caption}>
         Null-distribution summary — permutation null Sharpe band, not per-path equity
       </div>
+      <div style={styles.caption}>
+        {/* G9 (judgment-day round 1): Sharpe is order-invariant under
+            trade-order permutation, so the band drawn above is near-flat/
+            degenerate by construction — it is NOT the Monte Carlo test
+            statistic. The actual test statistic is Max Drawdown
+            (percentile_rank / p_value above are computed on MaxDD); see the
+            MaxDD p95/p99 figures below for the real headline numbers. */}
+        Note: the Sharpe band above is order-invariant (permutation cannot change
+        it) — the real Monte Carlo test statistic is Max Drawdown, see MaxDD p95/p99 below.
+      </div>
       <div style={{ height: 180 }}>
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={data} margin={{ top: 12, right: 10, bottom: 6, left: 0 }}>

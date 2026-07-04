@@ -314,3 +314,31 @@ def test_run_segment_defaults_familia_b_fields_when_absent(tmp_path, monkeypatch
     assert seg.profit_factor == 0.0
     assert seg.calmar_ratio == 0.0
     assert seg.max_drawdown_pct == 0.0
+
+
+def test_run_segment_echoes_exit_model(tmp_path, monkeypatch):
+    """G1 residual (judgment-day round 1): native_bracket_exits is already
+    the default in run_backtest_nautilus.py — this only threads the
+    disclosure of WHICH exit model produced the PnL through to
+    SegmentMetrics, so any consumer of a WFO/scenario verdict can see it."""
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(argv, extra_metrics={"exit_model": "native_bracket"})
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    seg = run_segment(**_run_segment_kwargs(tmp_path, seg_to="2026-02-21"))
+
+    assert seg.exit_model == "native_bracket"
+
+
+def test_run_segment_defaults_exit_model_when_absent(tmp_path, monkeypatch):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    seg = run_segment(**_run_segment_kwargs(tmp_path, seg_to="2026-02-21"))
+
+    assert seg.exit_model == ""

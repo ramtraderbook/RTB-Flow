@@ -62,4 +62,10 @@ describe('MonteCarloFanChart', () => {
     const source = readFileSync(filePath, 'utf-8')
     expect(source).not.toMatch(/equity path|fan of trajector/i)
   })
+
+  it('G9 — discloses that the drawn Sharpe band is order-invariant and the real test statistic is MaxDD', () => {
+    render(<MonteCarloFanChart montecarlo={fullMontecarlo} />)
+    expect(screen.getByText(/order-invariant/i)).toBeInTheDocument()
+    expect(screen.getByText(/max drawdown/i)).toBeInTheDocument()
+  })
 })

@@ -28,12 +28,22 @@ describe('OverfitStatsCard', () => {
     expect(screen.getByText('10')).toBeInTheDocument() // pbo_n_splits
   })
 
-  it('dsr null (n_trials<3) renders "not computable", no null/undefined leakage', () => {
+  it('dsr null (n_trades<3) renders "not computable", no null/undefined leakage', () => {
     const { container } = render(
       <OverfitStatsCard overfitStats={fullStats({ dsr: null, n_trials: 2 })} />
     )
     expect(screen.getByText('not computable')).toBeInTheDocument()
     expect(container.textContent).not.toMatch(/null|undefined/i)
+  })
+
+  it('G8 — dsr interpretation copy says "n_trades < 3", not "n_trials < 3"', () => {
+    // The backend guard (dsr.py) returns dsr=None on n_trades<3 (trade
+    // count), NOT n_trials<3 (declared trials/configs) — the old copy
+    // conflated the two, misleading a reader into thinking they need more
+    // trials rather than more closed trades.
+    render(<OverfitStatsCard overfitStats={fullStats({ dsr: null })} />)
+    expect(screen.getByText(/n_trades < 3/)).toBeInTheDocument()
+    expect(screen.queryByText(/n_trials < 3/)).not.toBeInTheDocument()
   })
 
   it('pbo_status insufficient_data renders "insufficient data", does not throw with pbo null', () => {

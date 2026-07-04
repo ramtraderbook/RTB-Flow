@@ -99,3 +99,27 @@ def test_run_identity_echoes_execution_mode_and_validation_status():
 
     assert report.run.execution_mode == "nautilus_trade_fill"
     assert report.run.validation_status == "VALIDATED"
+
+
+def test_run_identity_echoes_exit_model():
+    """G1 residual (judgment-day round 1) — RunIdentity must echo which
+    exit-decision model (native_bracket vs bar_close_heuristic) produced
+    the underlying trades, same reasoning as execution_mode/validation_status."""
+    inputs = RunInputs(
+        trades=[],
+        equity=[],
+        initial_capital=1000.0,
+        strategy="echo_run",
+        date_from="2026-01-01",
+        date_to="2026-01-01",
+        source_dir="/nonexistent/echo",
+        metrics={
+            "execution_mode": "nautilus_trade_fill",
+            "validation_status": "VALIDATED",
+            "exit_model": "native_bracket",
+        },
+    )
+
+    report = runner.run(inputs=inputs, seed=42, n_trials=10, n_resamples=50, n_permutations=50)
+
+    assert report.run.exit_model == "native_bracket"

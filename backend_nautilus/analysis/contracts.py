@@ -113,6 +113,10 @@ class RunIdentity:
     # produjo estos trades), incluso si el source_dir original ya no existe.
     execution_mode: str
     validation_status: str
+    # G1 residual (judgment-day round 1) — disclosure-only echo of
+    # metrics.json["exit_model"] ("native_bracket" | "bar_close_heuristic").
+    # "" when the source metrics.json predates this field.
+    exit_model: str
 
 
 @dataclass(frozen=True)

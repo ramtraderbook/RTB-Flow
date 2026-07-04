@@ -118,6 +118,7 @@ def run(
         # auditable, not just the load-time gate.
         execution_mode=str(inputs.metrics.get("execution_mode", "")),
         validation_status=str(inputs.metrics.get("validation_status", "")),
+        exit_model=str(inputs.metrics.get("exit_model", "")),
     )
 
     # generated_at es SOLO metadata — jamas se usa en ningun calculo de
