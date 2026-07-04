@@ -155,7 +155,7 @@ class OverfitStats:
     dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3
     psr_benchmark: float | None  # umbral SR* usado
     pbo: float | None  # None cuando hay datos insuficientes
-    pbo_status: str  # "computed" | "insufficient_data"
+    pbo_status: str  # "computed_single_config_proxy" | "insufficient_data"
     pbo_n_splits: int | None
 
 

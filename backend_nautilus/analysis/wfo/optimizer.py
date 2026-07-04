@@ -86,7 +86,14 @@ def optimize_fold(
     seconds_per_day, timeout_safety, fixed_overhead_s, python_exe) — DEBE
     incluir `capital` (usado tambien para `trade_returns`).
     """
-    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
+    # G12 (judgment-day round 1) — every fold used to reuse the SAME base
+    # `seed` for its TPE study, so folds were not independent explorations
+    # (the exact same trial sequence of candidate params every time).
+    # Derive a per-fold seed deterministically (still reproducible: same
+    # base_seed + fold_id always yields the same fold_seed) and echo it on
+    # the FoldResult for auditability.
+    fold_seed = int(seed) + int(spec.fold_id)
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=fold_seed))
 
     # Trial-number -> SegmentMetrics del IS de ese trial (in-process closure,
     # evita depender de serializacion de user_attrs para objetos no-JSON).
@@ -233,4 +240,5 @@ def optimize_fold(
         candidate_params=candidate_params,
         n_completed_trials=n_completed,
         overfit_stats=overfit_stats,
+        seed=fold_seed,
     )

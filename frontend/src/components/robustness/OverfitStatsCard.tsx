@@ -14,7 +14,7 @@ interface OverfitStats {
   dsr?: number | null
   psr_benchmark?: number | null
   pbo?: number | null
-  pbo_status?: 'computed' | 'insufficient_data'
+  pbo_status?: 'computed_single_config_proxy' | 'insufficient_data'
   pbo_n_splits?: number | null
 }
 
@@ -118,6 +118,12 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
         </span>
       </div>
       <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
+      {pbo_status === 'computed_single_config_proxy' && (
+        // G11 (judgment-day round 1): this PBO is a single-config
+        // auto-consistency proxy, NOT a full multi-config CSCV — must not
+        // be mistaken for one.
+        <div style={styles.interpretation}>single-config proxy, not a full multi-config PBO</div>
+      )}
 
       <div style={styles.row}>
         <span style={styles.label}>PBO n splits</span>

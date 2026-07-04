@@ -11,7 +11,7 @@ function fullStats(overrides = {}) {
     dsr: 0.72,
     psr_benchmark: 0.55,
     pbo: 0.31,
-    pbo_status: 'computed',
+    pbo_status: 'computed_single_config_proxy',
     pbo_n_splits: 10,
     ...overrides,
   }
@@ -59,5 +59,10 @@ describe('OverfitStatsCard', () => {
   it('dsr <= 0.6 (non-null) renders "weak after deflation"', () => {
     render(<OverfitStatsCard overfitStats={fullStats({ dsr: 0.4 })} />)
     expect(screen.getByText('weak after deflation')).toBeInTheDocument()
+  })
+
+  it('G11 — pbo_status=computed_single_config_proxy is surfaced, distinct from a full multi-config PBO', () => {
+    render(<OverfitStatsCard overfitStats={fullStats()} />)
+    expect(screen.getByText(/single.config proxy/i)).toBeInTheDocument()
   })
 })

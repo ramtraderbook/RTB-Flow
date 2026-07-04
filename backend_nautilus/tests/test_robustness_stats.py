@@ -357,7 +357,10 @@ class TestPBO:
         pbo, status, n_splits = run_pbo(returns)
         assert pbo is not None
         assert 0.0 <= pbo <= 1.0
-        assert status == "computed"
+        # G11 (judgment-day round 1): "computed" was indistinguishable from a
+        # full multi-config CSCV PBO. This single-config auto-consistency
+        # proxy must say so explicitly in its own status string.
+        assert status == "computed_single_config_proxy"
         assert n_splits == 70
 
     def test_insufficient_history_returns_none_status(self):
@@ -395,5 +398,5 @@ class TestPBO:
         trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
         returns = trade_returns(trades, INITIAL_CAPITAL)
         pbo, status, n_splits = run_pbo(returns)
-        assert status == "computed"
+        assert status == "computed_single_config_proxy"
         assert n_splits == 70

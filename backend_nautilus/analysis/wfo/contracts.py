@@ -116,6 +116,10 @@ class FoldResult:
     candidate_params: list = field(default_factory=list)  # params de cada trial COMPLETE
     n_completed_trials: int = 0  # trials COMPLETE (ni pruned ni error) usados para DSR
     overfit_stats: OverfitStats | None = None  # DSR/PBO por-fold; None en un fold fixed-param
+    # G12 (judgment-day round 1) — el seed REAL usado por el TPESampler de
+    # este fold (base_seed + fold_id, ver optimizer.py::optimize_fold).
+    # 0 en un fold fixed-param (sin --optimize, no hay TPE study).
+    seed: int = 0
 
 
 # ── Reporte final (report.py) ─────────────────────────────────────────────────
