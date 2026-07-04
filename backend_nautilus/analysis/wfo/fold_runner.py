@@ -98,6 +98,7 @@ def _run_segment(
     output_dir: str,
     seconds_per_day: float,
     timeout_safety: float,
+    fixed_overhead_s: float,
     python_exe: str,
     fold_id: int,
     segment_label: str,
@@ -121,7 +122,12 @@ def _run_segment(
     )
 
     seg_days = (date.fromisoformat(seg_to) - date.fromisoformat(seg_from)).days + 1
-    timeout_s = seg_days * seconds_per_day * timeout_safety
+    # Fixed overhead (data load, warmup, indicator seeding) is amortized in
+    # multi-day runs but dominates short (e.g. 1-day) replays: a real 1-day
+    # replay timed out at 483s (= 1 * 161 * 3), because the per-day-only
+    # formula assumed startup cost scales with seg_days when in reality it is
+    # a roughly constant term. See fix/paso6-wfo-followups.
+    timeout_s = fixed_overhead_s + seg_days * seconds_per_day * timeout_safety
 
     try:
         result = subprocess.run(
@@ -223,6 +229,7 @@ def run_fold(
     out_root: str,
     seconds_per_day: float = 161.0,
     timeout_safety: float = 3.0,
+    fixed_overhead_s: float = 600.0,
     python_exe: str = sys.executable,
 ) -> FoldResult:
     """Corre IS y luego OOS de un fold via subprocess, arma el `FoldResult`.
@@ -248,6 +255,7 @@ def run_fold(
         output_dir=is_dir,
         seconds_per_day=seconds_per_day,
         timeout_safety=timeout_safety,
+        fixed_overhead_s=fixed_overhead_s,
         python_exe=python_exe,
         fold_id=spec.fold_id,
         segment_label="is",
@@ -266,6 +274,7 @@ def run_fold(
         output_dir=oos_dir,
         seconds_per_day=seconds_per_day,
         timeout_safety=timeout_safety,
+        fixed_overhead_s=fixed_overhead_s,
         python_exe=python_exe,
         fold_id=spec.fold_id,
         segment_label="oos",

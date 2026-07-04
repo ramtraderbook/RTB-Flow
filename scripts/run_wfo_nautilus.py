@@ -88,6 +88,13 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
         help="YAML strategies directory.",
     )
     parser.add_argument("--seconds-per-day", type=float, default=161.0, help="Wall-time estimate + timeout scaling basis. Default: 161.0.")
+    parser.add_argument(
+        "--fixed-overhead-s",
+        type=float,
+        default=600.0,
+        help="Fixed per-replay startup overhead (data load, warmup, indicator seeding) added to "
+        "the timeout and wall-time estimate, on top of the per-day term. Default: 600.0 (10 min).",
+    )
     parser.add_argument("--output", default=None, help="Output wfo.json path. Default: results/wfo_<run_id>/wfo.json.")
     parser.add_argument("--dry-run", action="store_true", help="Print fold plan + estimate, launch nothing, exit 0.")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
@@ -100,7 +107,7 @@ def _run_id(strategy: str, date_from: str, date_to: str, k_folds: int) -> str:
     return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}"
 
 
-def _print_fold_plan(folds, seconds_per_day: float) -> float:
+def _print_fold_plan(folds, seconds_per_day: float, fixed_overhead_s: float) -> float:
     total_days = 0
     print("-- WFO fold plan " + "-" * 55)
     for fold in folds:
@@ -111,8 +118,16 @@ def _print_fold_plan(folds, seconds_per_day: float) -> float:
             f"  fold {fold.fold_id}: IS [{fold.is_from} .. {fold.is_to}] "
             f"gap={fold.gap_days}d OOS [{fold.oos_from} .. {fold.oos_to}]"
         )
-    est_wall_s = total_days * seconds_per_day
-    print(f"  total replay-days: {total_days}  est. wall time: ~{est_wall_s / 3600.0:.1f}h")
+    # Each of the 2*k_folds replays (IS + OOS per fold) pays its own fixed
+    # startup overhead (data load, warmup, indicator seeding) — it does NOT
+    # amortize across replays, so it must be added once per replay, not once
+    # for the whole run.
+    n_replays = 2 * len(folds)
+    est_wall_s = n_replays * fixed_overhead_s + total_days * seconds_per_day
+    print(
+        f"  total replay-days: {total_days}  replays: {n_replays}  "
+        f"fixed_overhead_s/replay: {fixed_overhead_s:.0f}  est. wall time: ~{est_wall_s / 3600.0:.1f}h"
+    )
     print("-" * 72)
     return est_wall_s
 
@@ -171,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    est_wall_s = _print_fold_plan(folds, args.seconds_per_day)
+    est_wall_s = _print_fold_plan(folds, args.seconds_per_day, args.fixed_overhead_s)
 
     if args.dry_run:
         return 0
@@ -216,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                     strategies_dir=args.strategies_dir,
                     out_root=out_root,
                     seconds_per_day=args.seconds_per_day,
+                    fixed_overhead_s=args.fixed_overhead_s,
                 )
             )
         except WfoError as exc:

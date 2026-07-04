@@ -134,10 +134,35 @@ def test_run_fold_timeout_scaling(tmp_path, monkeypatch):
     monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
 
     spec = _fold_spec()  # is: 13->21 (9 days), oos: 23->27 (5 days)
-    run_fold(spec, **_default_run_fold_kwargs(tmp_path, seconds_per_day=100.0, timeout_safety=2.0))
+    run_fold(
+        spec,
+        **_default_run_fold_kwargs(
+            tmp_path, seconds_per_day=100.0, timeout_safety=2.0, fixed_overhead_s=50.0
+        ),
+    )
 
-    assert seen_timeouts[0] == pytest.approx(9 * 100.0 * 2.0)
-    assert seen_timeouts[1] == pytest.approx(5 * 100.0 * 2.0)
+    assert seen_timeouts[0] == pytest.approx(50.0 + 9 * 100.0 * 2.0)
+    assert seen_timeouts[1] == pytest.approx(50.0 + 5 * 100.0 * 2.0)
+
+
+def test_run_fold_timeout_uses_default_fixed_overhead(tmp_path, monkeypatch):
+    """Default fixed_overhead_s=600.0 must be added even when the caller
+    doesn't pass it explicitly (regression guard for a 1-day replay that
+    timed out at 483s under the old per-day-only formula)."""
+    seen_timeouts = []
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        seen_timeouts.append(timeout)
+        _write_synthetic_outputs_matching_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()  # is: 9 days, oos: 5 days
+    run_fold(spec, **_default_run_fold_kwargs(tmp_path))
+
+    assert seen_timeouts[0] == pytest.approx(600.0 + 9 * 161.0 * 3.0)
+    assert seen_timeouts[1] == pytest.approx(600.0 + 5 * 161.0 * 3.0)
 
 
 def test_run_fold_returncode_nonzero_raises_wfo_error_with_stderr_tail(tmp_path, monkeypatch):
