@@ -148,6 +148,10 @@ describe('TradingPage — cross-column move (R8) + empty column (R11)', () => {
       useWorkspaceStore.getState().movePanel('panel-aggressive', 1, 0)
     })
     expect(document.querySelector('#panel-aggressive')?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
+
+    // Persists (rtb.workspace.v2 reflects the final column, not the empty-detour).
+    const persisted = JSON.parse(localStorage.getItem('rtb.workspace.v2') ?? '{}')
+    expect(persisted.placement['panel-aggressive'].column).toBe(1)
   })
 })
 
