@@ -122,21 +122,31 @@ def test_determinism_bracket_mode_triple_run_bounded_1d():
 
 
 def test_bracket_flag_off_byte_identical_to_baseline():
-    """T8 (Option A off-path safety): running WITHOUT --native-bracket-exits must be
-    byte-identical to a run where the flag was never introduced. A run interleaved
-    BETWEEN two bracket-on runs must still match the plain baseline — proving the
-    bracket code cannot leak into the default (flag off) path.
+    """T8 (Option A off-path safety), updated for the ADR-0008 default flip:
+    `--native-bracket-exits` is now the DEFAULT, so the legacy bar-close heuristic
+    is exercised via the new escape hatch `--legacy-bar-exits`. Running WITH
+    `--legacy-bar-exits` must be byte-identical across two runs, even when a
+    bracket-mode run (now the plain default, no flags) is interleaved BETWEEN
+    them — proving the bracket path cannot leak into the legacy escape-hatch path.
 
-    Guards against any new branch accidentally affecting the canonical default."""
-    base_a = _run_native_once()                       # flag off (baseline)
-    _ = _run_native_once(("--native-bracket-exits",))  # flag on, interleaved
-    base_b = _run_native_once()                       # flag off again
+    NOTE (intent preservation): this test originally asserted that the *implicit
+    default* (no flags) was the bar-close heuristic and stayed stable when
+    interleaved with an explicit `--native-bracket-exits` run. The implicit
+    default flipped to native bracket exits (ADR-0008 final step); the ORIGINAL
+    INTENT — "the bar-close heuristic path is deterministic and isolated from
+    bracket-mode runs interleaved around it" — is preserved by making that path
+    explicit via `--legacy-bar-exits` instead of relying on the (now different)
+    implicit default. Guards against any new branch accidentally affecting the
+    legacy escape-hatch path."""
+    base_a = _run_native_once(("--legacy-bar-exits",))  # legacy heuristic (baseline)
+    _ = _run_native_once()                              # bracket mode (new default), interleaved
+    base_b = _run_native_once(("--legacy-bar-exits",))  # legacy heuristic again
 
     m_a, t_a, e_a = base_a
     m_b, t_b, e_b = base_b
     assert _stable_metrics(m_a) == _stable_metrics(m_b)
     assert t_a == t_b
     assert e_a == e_b
-    # The default path is the bar-close heuristic, never the bracket model.
+    # --legacy-bar-exits always selects the bar-close heuristic, never the bracket model.
     assert m_a.get("exit_model") == "bar_close_heuristic"
     assert m_b.get("exit_model") == "bar_close_heuristic"
