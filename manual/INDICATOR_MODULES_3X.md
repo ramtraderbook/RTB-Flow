@@ -1811,7 +1811,7 @@ absorption_buy  = (percentile >= 75) and (delta < 0) and (abs(price_change_pct) 
 requiere que el precio se mantenga FLAT (dentro de la tolerancia) en cualquier
 dirección; un movimiento grande en contra (ej. -2% con fuerte delta comprador)
 ya NO se considera absorción, sino ruptura/blow-off activo (fix del audit
-forense, ver `openspec/changes/absorption-symmetric-band/`).
+forense Track B, jul-2026).
 
 **¿Por qué percentil es superior para este caso?**
 
@@ -1966,7 +1966,9 @@ curso sin cerrar) — `absorption_buy_live_{tf}` / `absorption_sell_live_{tf}` �
 pero **NO está wireado en el motor Nautilus**: `AbsorptionActor` solo publica
 `get_all_indicators()` (barras cerradas). Las claves `_live_{tf}` existen en el
 código pero hoy son dead code en el path canónico — no confiar en su presencia
-en el registry hasta que se conecte explícitamente.
+en el registry hasta que se conecte explícitamente. (El motor Legacy SÍ las
+publica vía `backend/indicators/orderflow/module.py`; la asimetría legacy↔Nautilus
+es deuda de portado, no de este fix.)
 
 #### Ejemplo Completo — Absorción Vendedora en 4H
 
