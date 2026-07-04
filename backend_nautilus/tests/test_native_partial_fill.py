@@ -7,6 +7,7 @@ from unittest.mock import PropertyMock, patch
 
 from nautilus_trader.model.identifiers import ClientOrderId
 
+from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
@@ -200,6 +201,88 @@ def test_position_changed_partial_close_creates_closed_trade_and_preserves_remai
     assert remaining_trade.get("exit_fill_quantity") is None
     assert strategy._native_current_equity == 1_006.25
     assert strategy._native_ledger.equity_snapshots[-1]["equity"] == 1_006.25
+
+
+def test_tp1_partial_close_resizes_bracket_sl_down_to_remaining_qty() -> None:
+    """Regression for nautilus/native-bracket-exits/sl-overfill-flip-fix (mem #2558).
+
+    The native SL is submitted at the FULL entry qty. `reduce_only` does NOT
+    reliably auto-cap it: across a MULTI-SLICE fill (the production path — each
+    synthetic quote is sized to its own tiny aggTrade) the SimulatedExchange clamp
+    reads a STALE position after the first slice and OVERFILLS, flipping the
+    remainder into a naked reverse SHORT (measured in a real engine: entry LONG
+    0.010, TP1 0.005, SL submitted 0.010 fills 0.003+0.007=0.010 → naked SHORT
+    0.005). The fix sizes the SL to the confirmed remainder: on a TP1 partial
+    close, `_record_native_partial_close` calls `_resize_bracket_sl_to_remaining`,
+    which modify_orders the resting SL qty DOWN to the exchange-confirmed remaining.
+
+    Drives the REAL production bracket path (`_native_bracket_exits=True` +
+    `_bracket_tp1_id`/`_bracket_sl_id`) and asserts modify_order shrinks the SL to
+    exactly the 0.005 remainder — never leaving it at the overfilling full 0.010.
+    """
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT-TP1"})
+    strategy.on_order_filled(_fill_event(quantity=0.010, commission=0.002))
+
+    # Arm the production bracket path (as a live kernel would post-_submit_protective_orders).
+    strategy._native_bracket_exits = True
+    strategy._sim = None
+    # Non-None instrument id: the resize guard requires it (only used as a presence
+    # gate here — the resize modifies quantity, not price).
+    strategy._instrument_id = INSTRUMENT_ID
+    strategy._bracket_tp1_id = "CID-EXIT-TP1"
+    sl_cid = ClientOrderId("CID-EXIT-SL")
+    strategy._bracket_sl_id = sl_cid
+    strategy._current_position = SimpleNamespace(
+        direction="LONG",
+        remaining_pct=100.0,
+        tp1_hit=False,
+        current_sl=49_000.0,
+        tp1_price=51_000.0,
+        tp2_price=52_000.0,
+        exit_config=SimpleNamespace(tp1_close_pct=50.0),
+    )
+
+    # The resting SL is currently sized to the FULL 0.010 entry (pre-TP1). Capture
+    # modify_order calls (instance override works on the unregistered strategy, same
+    # as the cancel_order stub used by the deferred-leg test).
+    fake_sl_order = SimpleNamespace(is_closed=False, quantity=0.010)
+    modify_calls: list = []
+    strategy.modify_order = (  # type: ignore[assignment]
+        lambda order, **kw: modify_calls.append((order, kw))
+    )
+
+    def _fake_order(cid):
+        # TP1 order is fully closed (so the partial-close FINALIZES, not defers);
+        # the SL order is the resting full-qty order to be resized.
+        if isinstance(cid, ClientOrderId) and cid.value == "CID-EXIT-SL":
+            return fake_sl_order
+        return SimpleNamespace(is_closed=True)
+
+    with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as cache_prop:
+        cache_prop.return_value = SimpleNamespace(order=_fake_order)
+        # TP1 reduce_only LIMIT fills 0.005 (50%); tagged take_profit_1 by the bracket path.
+        strategy.on_order_filled(_fill_event(
+            quantity=0.005, commission=0.001, order_side="SELL",
+            client_order_id="CID-EXIT-TP1",
+        ))
+        # PositionChanged confirms the remainder is 0.005 → resize the SL to it.
+        strategy.on_position_changed(SimpleNamespace(
+            ts_event=1_773_148_300_000_000_000, position_id="POS-1",
+            signed_qty=0.005, avg_px_close=51_000.0, realized_pnl=2.5,
+        ))
+
+    assert len(modify_calls) == 1, (
+        f"SL must be resized exactly once to the remainder on the TP1 partial; "
+        f"got {len(modify_calls)} modify_order call(s): {modify_calls}"
+    )
+    _order, kw = modify_calls[0]
+    assert _order is fake_sl_order
+    assert "quantity" in kw, f"resize must modify the SL QUANTITY, got kwargs {kw}"
+    assert abs(float(kw["quantity"]) - 0.005) < 1e-9, (
+        f"SL must be shrunk to the 0.005 remainder (not left at the full 0.010 that "
+        f"overfills and flips into a naked SHORT, mem #2558); got {kw['quantity']}"
+    )
 
 
 def test_position_changed_partial_close_uses_true_position_quantity_not_last_fill_qty() -> None:
