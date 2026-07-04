@@ -11,7 +11,7 @@ import RobustnessPage from './RobustnessPage'
 
 function _resultPayload(overrides = {}) {
   return {
-    schema_version: 'familia_a/1',
+    schema_version: 'familia_a/2',
     seed: 42,
     generated_at: '2026-07-04T00:00:00Z',
     run: {},
@@ -35,7 +35,7 @@ function _resultPayload(overrides = {}) {
       dsr: 0.72,
       psr_benchmark: 0.55,
       pbo: 0.31,
-      pbo_status: 'computed',
+      pbo_status: 'computed_single_config_proxy',
       pbo_n_splits: 10,
     },
     whatif: {

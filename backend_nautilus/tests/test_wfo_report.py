@@ -223,6 +223,77 @@ def test_fitness_metric_passthrough_decay_math_unaffected():
     assert [f.decay_pct for f in report_calmar.folds] == [f.decay_pct for f in report_sharpe.folds]
 
 
+def _overfit_stats_no_dsr() -> OverfitStats:
+    """A fold whose best-trial had <3 IS trades: `run_dsr`'s n<3 guard
+    returns `dsr=None` even though `overfit_stats` itself is set (not None).
+    """
+    return OverfitStats(
+        n_trials=2,
+        sharpe=0.1,
+        skew=0.0,
+        kurtosis=0.0,
+        dsr=None,
+        psr_benchmark=None,
+        pbo=None,
+        pbo_status="insufficient_data",
+        pbo_n_splits=None,
+    )
+
+
+def test_mixed_none_and_numeric_fold_dsrs_does_not_crash(): # G3
+    """`min([0.55, None])` raises TypeError. A fold with overfit_stats set
+    but overfit_stats.dsr=None (min_trades reachable via --min-trades 1|2)
+    must not crash build_report; the aggregate must be the min of the folds
+    that DO have a dsr."""
+    fold_with_dsr = _fold_with_dsr(0, 2.0, 1.5, 0.71)
+    fold_without_dsr = dataclasses.replace(
+        _fold(1, 2.0, 1.6), overfit_stats=_overfit_stats_no_dsr()
+    )
+    report = build_report(
+        [fold_with_dsr, fold_without_dsr], identity=_identity(k_folds=2), fitness_metric="sharpe_ratio"
+    )
+    assert report.dsr == 0.71
+
+
+def test_all_folds_lack_dsr_yields_none():
+    folds = [
+        dataclasses.replace(_fold(0, 2.0, 1.5), overfit_stats=_overfit_stats_no_dsr()),
+        dataclasses.replace(_fold(1, 2.0, 1.6), overfit_stats=_overfit_stats_no_dsr()),
+    ]
+    report = build_report(folds, identity=_identity(k_folds=2), fitness_metric="sharpe_ratio")
+    assert report.dsr is None
+
+
+def test_one_fold_dsr_none_among_healthy_folds_downgrades_would_be_pass_to_warning():
+    # Round-2 fix (FIX 4, judgment-day): fold_with_dsr is healthy (dsr=0.71,
+    # above the 0.6 gate) and both folds independently satisfy PASS
+    # conditions (oos_profitable_count>=2, median_decay>-0.40) — under the
+    # PRE-fix aggregation, the fold lacking a dsr was silently excluded from
+    # `min(fold_dsrs)`, so this report would incorrectly stay PASS despite
+    # one fold's overfit picture being incomputable. Assert the honest
+    # downgrade + the dsr_incomplete flag, with no crash.
+    fold_with_dsr = _fold_with_dsr(0, 2.0, 1.5, 0.71)
+    fold_without_dsr = dataclasses.replace(
+        _fold(1, 2.0, 1.6), overfit_stats=_overfit_stats_no_dsr()
+    )
+    report = build_report(
+        [fold_with_dsr, fold_without_dsr], identity=_identity(k_folds=2), fitness_metric="sharpe_ratio"
+    )
+    assert report.dsr == 0.71
+    assert report.dsr_incomplete is True
+    assert report.verdict == "WARNING"
+
+
+def test_dsr_incomplete_false_when_all_folds_have_dsr():
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.71),
+        _fold_with_dsr(1, 2.0, 1.6, 0.75),
+    ]
+    report = build_report(folds, identity=_identity(k_folds=2), fitness_metric="sharpe_ratio")
+    assert report.dsr_incomplete is False
+    assert report.verdict == "PASS"
+
+
 def test_verdict_boundary_median_decay_exactly_minus_060_is_not_warning():
     # median_decay_pct == -0.60 exactly (not > -0.60) -> strict inequality,
     # so with oos_profitable_count == 1 this must NOT be WARNING -> FAIL.

@@ -170,9 +170,11 @@ def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
     assert f"est. wall time: ~{expected_est_wall_s / 3600.0:.1f}h" in captured.out
 
 
-def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypatch):
+def test_fold_failure_mid_loop_writes_no_output_and_returns_abort_code(tmp_path, monkeypatch):
     """A fold failing on its 2nd replay (OOS of fold 0) must abort the whole
-    run: no `wfo.json` is written, and the CLI returns 1."""
+    run: no `wfo.json` is written, and the CLI returns the abort exit code
+    (5, G10 judgment-day round 1) — distinct from a legitimate FAIL
+    verdict (1)."""
     cli = _load_cli_module()
 
     # Isolate output: see comment in test_mocked_e2e_cli_produces_valid_wfo_json
@@ -204,7 +206,8 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
             "--output", output_path,
         ]
     )
-    assert rc == 1
+    assert rc == cli._EXIT_CODE_ABORT
+    assert rc != 1
     assert not os.path.exists(output_path)
 
 
@@ -262,11 +265,15 @@ def test_timeout_safety_flag_parses_and_is_forwarded_to_run_fold(tmp_path, monke
         assert kwargs["timeout_safety"] == 7.5
 
 
-def test_preflight_missing_nautilus_trader_returns_1_before_launch(monkeypatch):
+def test_preflight_missing_nautilus_trader_returns_abort_code_before_launch(monkeypatch):
     """Cheap pre-flight UX: if `nautilus_trader` isn't importable by the
     interpreter that will run the replays, abort with a clear error BEFORE
     the confirmation prompt / any subprocess launch. Must not fire on
-    --dry-run (already covered by test_dry_run_prints_plan_and_launches_nothing)."""
+    --dry-run (already covered by test_dry_run_prints_plan_and_launches_nothing).
+
+    G10 (judgment-day round 1): this abort must return the DISTINCT abort
+    exit code (5), never the same code as a legitimate FAIL verdict (1) —
+    see test_wfo_cli_exit_codes.py."""
     cli = _load_cli_module()
 
     def fake_run(*args, **kwargs):
@@ -284,7 +291,8 @@ def test_preflight_missing_nautilus_trader_returns_1_before_launch(monkeypatch):
             "--yes",
         ]
     )
-    assert rc == 1
+    assert rc == cli._EXIT_CODE_ABORT
+    assert rc != 1
 
 
 def test_eof_on_stdin_without_yes_aborts_and_launches_nothing(monkeypatch):

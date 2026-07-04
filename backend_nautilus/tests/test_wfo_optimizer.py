@@ -191,6 +191,66 @@ def test_per_trial_argv_fidelity_and_is_only_dates(tmp_path, monkeypatch):
     assert len(result.candidate_params) == 3
 
 
+def test_per_fold_seed_derived_and_echoed(tmp_path, monkeypatch):
+    """G12 (judgment-day round 1): every fold used to seed its TPE study
+    with the SAME base seed, so folds were not independent explorations.
+    The per-fold seed must be derived deterministically (base_seed +
+    fold_id) and echoed on the FoldResult for auditability."""
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    result_fold0 = optimize_fold(
+        _fold_spec(fold_id=0),
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=2,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out0"),
+        tmp_root=str(tmp_path / "tmp0"),
+        **_replay_kwargs(),
+    )
+    result_fold1 = optimize_fold(
+        _fold_spec(fold_id=1),
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=2,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out1"),
+        tmp_root=str(tmp_path / "tmp1"),
+        **_replay_kwargs(),
+    )
+
+    assert result_fold0.seed == 42
+    assert result_fold1.seed == 43
+    assert result_fold0.seed != result_fold1.seed
+
+    # Determinism: rerunning fold 0 with the same base seed must derive the
+    # SAME per-fold seed (not depend on call order/global state).
+    result_fold0_rerun = optimize_fold(
+        _fold_spec(fold_id=0),
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=2,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out0_rerun"),
+        tmp_root=str(tmp_path / "tmp0_rerun"),
+        **_replay_kwargs(),
+    )
+    assert result_fold0_rerun.seed == result_fold0.seed
+
+
 def test_wfo_error_from_fidelity_guard_aborts_run_not_pruned(tmp_path, monkeypatch):
     captured = []
 

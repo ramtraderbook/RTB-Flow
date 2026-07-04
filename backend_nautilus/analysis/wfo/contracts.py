@@ -93,6 +93,13 @@ class SegmentMetrics:
     profit_factor: float = 0.0  # fitness_metric candidato del optimizer
     calmar_ratio: float = 0.0  # fitness_metric candidato del optimizer
     max_drawdown_pct: float = 0.0  # auditoria/diagnostico
+    # G1 residual (judgment-day round 1) — disclosure-only echo of
+    # metrics.json["exit_model"] ("native_bracket" | "bar_close_heuristic",
+    # ver run_backtest_nautilus.py). native_bracket_exits ya es el DEFAULT
+    # (tick-accurate) desde antes de este change; esto solo hace auditable
+    # cual modelo produjo el PnL. "" cuando el artefacto no trae la key
+    # (mismo patron tolerante que profit_factor/calmar_ratio arriba).
+    exit_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,10 @@ class FoldResult:
     candidate_params: list = field(default_factory=list)  # params de cada trial COMPLETE
     n_completed_trials: int = 0  # trials COMPLETE (ni pruned ni error) usados para DSR
     overfit_stats: OverfitStats | None = None  # DSR/PBO por-fold; None en un fold fixed-param
+    # G12 (judgment-day round 1) — el seed REAL usado por el TPESampler de
+    # este fold (base_seed + fold_id, ver optimizer.py::optimize_fold).
+    # 0 en un fold fixed-param (sin --optimize, no hay TPE study).
+    seed: int = 0
 
 
 # ── Reporte final (report.py) ─────────────────────────────────────────────────
@@ -144,3 +155,12 @@ class WfoReport:
     # renombrar a `min_dsr` — el spec ancla el nombre `dsr`.
     dsr: float | None
     fitness_metric: str = "sharpe_ratio"  # driver del IS del optimizer; decay_metric queda separado
+    # G3 round-2 (judgment-day): True cuando AL MENOS un fold trae
+    # `overfit_stats is not None` pero `overfit_stats.dsr is None` (best
+    # trial demasiado degenerado para computar DSR, ej. `--min-trades 1|2`).
+    # Ese fold queda EXCLUIDO de `min(fold_dsrs)` en vez de contar como "peor
+    # que cualquier numero", lo que puede saltear silenciosamente el gate
+    # `dsr<=0.6 -> WARNING`. `build_report` degrada un veredicto PASS a
+    # WARNING cuando esto es True (un fold incomputable no es un pass
+    # limpio) — este flag lo hace auditable ademas de la degradacion.
+    dsr_incomplete: bool = False

@@ -86,7 +86,14 @@ def optimize_fold(
     seconds_per_day, timeout_safety, fixed_overhead_s, python_exe) — DEBE
     incluir `capital` (usado tambien para `trade_returns`).
     """
-    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
+    # G12 (judgment-day round 1) — every fold used to reuse the SAME base
+    # `seed` for its TPE study, so folds were not independent explorations
+    # (the exact same trial sequence of candidate params every time).
+    # Derive a per-fold seed deterministically (still reproducible: same
+    # base_seed + fold_id always yields the same fold_seed) and echo it on
+    # the FoldResult for auditability.
+    fold_seed = int(seed) + int(spec.fold_id)
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=fold_seed))
 
     # Trial-number -> SegmentMetrics del IS de ese trial (in-process closure,
     # evita depender de serializacion de user_attrs para objetos no-JSON).
@@ -135,6 +142,7 @@ def optimize_fold(
             strategy=strategy,
             strategies_dir=variant_dir,
             output_dir=out_dir,
+            out_root=out_root,
             fold_id=spec.fold_id,
             segment_label=f"trial_{trial.number}_is",
             **replay_kwargs,
@@ -193,6 +201,7 @@ def optimize_fold(
         strategy=strategy,
         strategies_dir=best_variant_dir,
         output_dir=oos_out_dir,
+        out_root=out_root,
         fold_id=spec.fold_id,
         segment_label="best_oos",
         **replay_kwargs,
@@ -209,7 +218,11 @@ def optimize_fold(
     _scoped_rmtree(best_variant_dir, tmp_root, context="optimize_fold: best variant cleanup")
 
     capital = replay_kwargs["capital"]
-    run_inputs = load_run(best_is_seg.source_dir, capital_override=capital)
+    # require_fidelity=False: best_is_seg already passed run_segment's own
+    # guardrail #2 (execution_mode/validation_status read-back) inside
+    # fold_runner.run_segment above — this is a re-load of already-trusted
+    # data, not a fresh entry point.
+    run_inputs = load_run(best_is_seg.source_dir, capital_override=capital, require_fidelity=False)
     returns = trade_returns(run_inputs.trades, capital)
     overfit_stats = run_dsr(returns, n_trials=n_completed)
 
@@ -229,4 +242,5 @@ def optimize_fold(
         candidate_params=candidate_params,
         n_completed_trials=n_completed,
         overfit_stats=overfit_stats,
+        seed=fold_seed,
     )

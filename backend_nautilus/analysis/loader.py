@@ -76,7 +76,11 @@ def _parse_equity_point(raw: dict) -> EquityPoint:
     return EquityPoint(**kwargs)
 
 
-def load_run(source_dir: str, capital_override: float | None = None) -> RunInputs:
+def load_run(
+    source_dir: str,
+    capital_override: float | None = None,
+    require_fidelity: bool = True,
+) -> RunInputs:
     """Carga los tres artefactos de `source_dir` en un `RunInputs` tipado.
 
     Args:
@@ -84,11 +88,21 @@ def load_run(source_dir: str, capital_override: float | None = None) -> RunInput
             trades.json/metrics.json/equity.json.
         capital_override: usado como `initial_capital` si `metrics.json`
             no trae la key `"capital"`.
+        require_fidelity: HARD-FAIL (fail-closed, default True) si
+            `metrics.json` no trae `execution_mode == "nautilus_trade_fill"`
+            y `validation_status == "VALIDATED"` — sin este guard, un
+            resultado de Cribado/compat podria alimentar un
+            `robustness.json` "ROBUSTO" silenciosamente (judgment-day G2).
+            Poner en `False` es un opt-out DELIBERADO, solo para call sites
+            que ya corren su propio guardrail de fidelidad equivalente
+            (ej. `wfo/fold_runner.py::run_segment`, que valida el mismo
+            read-back con mensajes mas especificos justo despues).
 
     Raises:
         RobustnessInputError: si falta algun archivo requerido, esta
-            malformado, o no se puede resolver `initial_capital` por
-            ninguna via.
+            malformado, no se puede resolver `initial_capital` por
+            ninguna via, o (con `require_fidelity=True`) el run no viene
+            de un Replay Nautilus VALIDATED.
     """
     trades_path = os.path.join(source_dir, _TRADES_FILE)
     metrics_path = os.path.join(source_dir, _METRICS_FILE)
@@ -113,6 +127,24 @@ def load_run(source_dir: str, capital_override: float | None = None) -> RunInput
             f"No se pudo resolver 'initial_capital': '{_METRICS_FILE}' no trae 'capital' "
             "y no se paso --capital de override."
         )
+
+    if require_fidelity:
+        execution_mode = raw_metrics.get("execution_mode")
+        if execution_mode != "nautilus_trade_fill":
+            raise RobustnessInputError(
+                f"Fidelity guard failed: '{_METRICS_FILE}' execution_mode={execution_mode!r}, "
+                "expected 'nautilus_trade_fill' — un resultado de Cribado/compat no puede "
+                "alimentar un reporte de robustez (design.md, fail-closed by default). "
+                "Si este bypass es deliberado, llamar load_run(..., require_fidelity=False)."
+            )
+        validation_status = raw_metrics.get("validation_status")
+        if validation_status != "VALIDATED":
+            raise RobustnessInputError(
+                f"Fidelity guard failed: '{_METRICS_FILE}' validation_status={validation_status!r}, "
+                "expected 'VALIDATED' — un run WARNING/BLOCKED no puede alimentar un reporte "
+                "de robustez (design.md, fail-closed by default). "
+                "Si este bypass es deliberado, llamar load_run(..., require_fidelity=False)."
+            )
 
     trades = [_parse_trade(raw) for raw in raw_trades]
     # Orden canonico: (entry_time, id) — requerido por la permutacion Monte

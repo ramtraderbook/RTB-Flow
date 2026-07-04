@@ -8,6 +8,7 @@
   "max_drawdown_pct": 0.7692307692307692,
   "sharpe": 8.290,
   "execution_mode": "nautilus_trade_fill",
+  "validation_status": "VALIDATED",
   "strategy": "robustness_fixture_min",
   "capital": 1000.0,
   "leverage": 5,

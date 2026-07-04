@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -148,9 +149,45 @@ Examples:
     return args
 
 
-def _run_id(strategy: str, date_from: str, date_to: str, fee_multiplier: float, slippage_multiplier: float) -> str:
+def _run_id(
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    fee_multiplier: float,
+    slippage_multiplier: float,
+    *,
+    capital: float,
+    leverage: int,
+    fees_pct: float,
+    slippage_pct: float,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
+) -> str:
+    """G6 (judgment-day round 1): the multiplier-aware suffix already
+    differentiates the main stress axis, but two runs with the SAME
+    strategy/dates/multipliers and DIFFERENT baseline
+    capital/leverage/fees_pct/slippage_pct still collided on
+    `results/scenarios_<id>/`, silently overwriting the prior run's
+    `scenarios.json` audit report. Fold those into a short stable hash too.
+
+    Round-3 fix (FIX C, judgment-day): `symbol`/`data_dir`/`strategies_dir`
+    were NOT part of the hash — two runs differing only in `--symbol` (or
+    pointing at different YAML content under the same strategy name via a
+    different `--strategies-dir`, or a different `--data-dir`) collided on
+    the same `run_id`, so G5's pre-clean would destroy the first run's
+    output before the second replay. Fold all three into the hash too
+    (mirrors the WFO run-id, which already treats `symbol` as material).
+    """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    return f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_slip_x{slippage_multiplier:g}"
+    config_key = "|".join(
+        str(v) for v in (capital, leverage, fees_pct, slippage_pct, symbol, data_dir, strategies_dir)
+    )
+    config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
+    return (
+        f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_"
+        f"slip_x{slippage_multiplier:g}_{config_hash}"
+    )
 
 
 def _build_specs(fee_multiplier: float, slippage_multiplier: float) -> list[ScenarioSpec]:
@@ -276,9 +313,27 @@ def main(argv: list[str] | None = None) -> int:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             print("Aborted.", file=sys.stderr)
-            return 1
+            # Round-2 fix (FIX 5, judgment-day): a declined/EOF confirmation
+            # prompt used to return the SAME code (1) as a legitimate FAIL
+            # promotion_gate — automation reading the exit code could not
+            # tell "user said no" apart from "strategy failed". Reuse the
+            # abort code so it's distinguishable from both PASS/WARNING/FAIL.
+            return _EXIT_CODE_ABORT
 
-    run_id = _run_id(args.strategy, args.date_from, args.date_to, args.fee_multiplier, args.slippage_multiplier)
+    run_id = _run_id(
+        args.strategy,
+        args.date_from,
+        args.date_to,
+        args.fee_multiplier,
+        args.slippage_multiplier,
+        capital=args.capital,
+        leverage=args.leverage,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+        symbol=args.symbol,
+        data_dir=args.data_dir,
+        strategies_dir=args.strategies_dir,
+    )
     out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 

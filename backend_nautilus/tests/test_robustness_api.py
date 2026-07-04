@@ -68,6 +68,21 @@ def test_run_missing_source_dir_returns_400(client):
     assert resp.status_code == 400
 
 
+def test_run_n_trials_below_2_returns_422(client):
+    """G7 — n_trials<2 makes DSR degenerate (dsr=None, see stats/dsr.py's
+    n_trials<2 guard). The API must reject it at the boundary (422), not
+    silently launch a job whose DSR will never be numeric."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 1}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_n_trials_zero_returns_422(client):
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 0}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def test_run_launches_subprocess_and_returns_job_id(client, tmp_path):

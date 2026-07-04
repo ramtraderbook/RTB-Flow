@@ -14,7 +14,7 @@ import RobustnessPanel from './RobustnessPanel'
 
 function _resultPayload(overrides = {}) {
   return {
-    schema_version: 'familia_a/1',
+    schema_version: 'familia_a/2',
     seed: 42,
     generated_at: '2026-07-04T00:00:00Z',
     run: {},
@@ -123,6 +123,24 @@ describe('RobustnessPanel', () => {
     await user.click(screen.getByText('Run'))
 
     expect(screen.getByText(/source_dir is required/)).toBeInTheDocument()
+    expect(runCalls).toHaveLength(0)
+  })
+
+  it('submitting with n_trials=1 shows inline validation error, does NOT POST /run', async () => {
+    const user = userEvent.setup()
+    const runCalls = []
+    global.fetch = _mockFetch({
+      '/api/robustness/run': (path, init) => {
+        runCalls.push(JSON.parse(init.body))
+        return { job_id: 'rob_1', status: 'running' }
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user, { nTrials: '1' })
+    await user.click(screen.getByText('Run'))
+
+    expect(screen.getByText(/n_trials must be >= 2/)).toBeInTheDocument()
     expect(runCalls).toHaveLength(0)
   })
 

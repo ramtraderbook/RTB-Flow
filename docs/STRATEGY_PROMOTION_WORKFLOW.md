@@ -282,7 +282,7 @@ Output: `results/scenarios_<strategy>_<from>_<to>_fee_x<mult>_slip_x<mult>/scena
 | `2` | Argument error — the CLI never runs (missing/invalid args, non-positive `--fee-multiplier`/`--slippage-multiplier`, malformed or inverted `--from`/`--to`) |
 | `3` | INCONCLUSIVE — baseline produced 0 trades or non-positive net PnL |
 | `4` | CAUTION — no hard fail, but at least one scenario retains between 50 % and 80 % of baseline net PnL |
-| `5` | **Abort** — a `ScenarioError` was raised: NOT a verdict, the run itself could not be trusted. Covers baseline/subprocess failure, subprocess timeout, a non-`VALIDATED`/wrong-`execution_mode` stressed cell on read-back, and the stale-artifact/read-back guard inherited from `wfo/fold_runner.run_segment`. Distinct from `1` (REJECT) so CI can tell "the edge failed the stress test" apart from "the stress test itself could not run" |
+| `5` | **Abort** — a `ScenarioError` was raised (baseline/subprocess failure, subprocess timeout, a non-`VALIDATED`/wrong-`execution_mode` stressed cell on read-back, the stale-artifact/read-back guard inherited from `wfo/fold_runner.run_segment`) **or** the operator declined the `[y/N]` confirmation prompt (including an EOF, e.g. non-interactive stdin with no `--yes`): NOT a verdict either way, the run itself never produced (or never attempted) a trustworthy result. Distinct from `1` (REJECT) so CI can tell "the edge failed the stress test" / "the operator said no" apart from "the stress test itself could not run" |
 
 **Gate:** a finalist is judged on net `total_pnl` for each scenario versus
 baseline:
@@ -316,6 +316,24 @@ Step 2b's calibrated 50 % floor.
 
 **Reference:** `backend_nautilus/analysis/scenarios/` (contracts/runner/report).
 Helper: `scripts/run_scenarios_nautilus.py`.
+
+### WFO CLI (`scripts/run_wfo_nautilus.py`) — Exit Code Contract
+
+The Walk-Forward Optimization (Familia B) CLI follows the same semantic
+exit-code convention as Step 2c's Stress Scenarios CLI above (`PASS`/
+`WARNING`/`FAIL` distinct from a run-abort, distinct from an argparse
+error):
+
+| Exit code | Meaning |
+|---|---|
+| `0` | PASS — `oos_profitable_count >= 2` and `median_decay_pct > -0.40` (and, with `--optimize`, the fold-min DSR is `> 0.6` and no fold's DSR was incomputable) |
+| `1` | FAIL — a **legitimate verdict**: `oos_profitable_count < 1` or `median_decay_pct <= -0.60` |
+| `2` | Argument error — the CLI never runs (missing/invalid args, malformed or inverted `--from`/`--to`, etc.) |
+| `4` | WARNING — no hard fail, but the decay/profitability thresholds are between PASS and FAIL, **or** (`--optimize` only) the fold-min DSR is `<= 0.6`, **or** a would-be PASS was downgraded because at least one fold's DSR was incomputable (`dsr_incomplete`) — an honest downgrade, never silently treated as a clean PASS. A base FAIL stays FAIL (exit `1`); `dsr_incomplete` only downgrades a would-be PASS. |
+| `5` | **Abort** — a `WfoError` was raised (subprocess/fidelity failure, subprocess timeout, a non-`VALIDATED`/wrong-`execution_mode` segment on read-back, the stale-artifact/read-back guard in `wfo/fold_runner.run_segment`, `nautilus_trader` not importable by this interpreter) **or** the operator declined the `[y/N]` confirmation prompt (including an EOF, e.g. non-interactive stdin with no `--yes`): NOT a verdict either way. Distinct from `1` (FAIL) so CI can tell "the fold could not run" / "the operator said no" apart from "the strategy failed the walk-forward test" |
+
+**Reference:** `backend_nautilus/analysis/wfo/` (contracts/fold_runner/optimizer/report).
+Helper: `scripts/run_wfo_nautilus.py`.
 
 ---
 

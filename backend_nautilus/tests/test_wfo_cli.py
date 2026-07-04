@@ -191,7 +191,12 @@ def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
             "--output", output_path,
         ]
     )
-    assert rc == 0
+    # G10 (judgment-day round 1): a single fold with decay=0.0 and
+    # oos_profitable_count=1 (not >=2) yields WARNING (rc=4), not PASS (rc=0)
+    # — the exit code now reflects the actual verdict instead of an
+    # unconditional 0. What this test actually verifies (optimize_fold is
+    # called, not run_fold) is asserted below via captured_calls.
+    assert rc == 4
     assert len(captured_calls) == 1
     kwargs = captured_calls[0]
     assert kwargs["n_trials"] == 5

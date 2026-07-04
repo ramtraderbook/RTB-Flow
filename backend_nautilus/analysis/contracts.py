@@ -108,6 +108,15 @@ class RunIdentity:
     initial_capital: float
     observed_sharpe: float  # recomputado via returns.py, NUNCA leido de metrics.json
     observed_pnl_net: float
+    # G2 (judgment-day round 1) — echo de metrics.json para que un
+    # robustness.json sea auditable despues del hecho (que fill model
+    # produjo estos trades), incluso si el source_dir original ya no existe.
+    execution_mode: str
+    validation_status: str
+    # G1 residual (judgment-day round 1) — disclosure-only echo of
+    # metrics.json["exit_model"] ("native_bracket" | "bar_close_heuristic").
+    # "" when the source metrics.json predates this field.
+    exit_model: str
 
 
 @dataclass(frozen=True)
@@ -146,7 +155,7 @@ class OverfitStats:
     dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3
     psr_benchmark: float | None  # umbral SR* usado
     pbo: float | None  # None cuando hay datos insuficientes
-    pbo_status: str  # "computed" | "insufficient_data"
+    pbo_status: str  # "computed_single_config_proxy" | "insufficient_data"
     pbo_n_splits: int | None
 
 
@@ -164,7 +173,7 @@ class WhatIfBlock:
 
 @dataclass(frozen=True)
 class RobustnessReport:
-    schema_version: str  # "familia_a/1"
+    schema_version: str  # "familia_a/2"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity

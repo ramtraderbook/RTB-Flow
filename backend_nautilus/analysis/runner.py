@@ -32,7 +32,11 @@ from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
 from backend_nautilus.analysis.stats.pbo import run_pbo
 from backend_nautilus.analysis.stats.whatif import run_whatif
 
-SCHEMA_VERSION = "familia_a/1"
+# Bumped to /2 (judgment-day round 2, FIX 5): RunIdentity gained
+# execution_mode/validation_status/exit_model fields (G1/G2, round 1) — same
+# precedent as the WFO stack (WfoReport schema_version bumps on shape
+# changes).
+SCHEMA_VERSION = "familia_a/2"
 
 
 def run(
@@ -112,6 +116,13 @@ def run(
         initial_capital=float(inputs.initial_capital),
         observed_sharpe=float(observed_sharpe),
         observed_pnl_net=observed_pnl_net,
+        # G2 — echo raw metrics.json fidelity fields (already enforced by
+        # loader.load_run's fail-closed guard for any entry point that uses
+        # its default require_fidelity=True) so the report itself is
+        # auditable, not just the load-time gate.
+        execution_mode=str(inputs.metrics.get("execution_mode", "")),
+        validation_status=str(inputs.metrics.get("validation_status", "")),
+        exit_model=str(inputs.metrics.get("exit_model", "")),
     )
 
     # generated_at es SOLO metadata — jamas se usa en ningun calculo de

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -54,6 +55,21 @@ from backend_nautilus.analysis.wfo.purged_folds import generate_folds  # noqa: E
 from backend_nautilus.analysis.wfo.report import build_report  # noqa: E402
 
 logger = logging.getLogger("run_wfo_nautilus")
+
+# G10 (judgment-day round 1) — semantic exit codes, consistent with
+# `run_scenarios_nautilus.py`'s `_EXIT_CODES`/`_EXIT_CODE_ABORT`: the CLI
+# used to conflate a legitimate FAIL verdict with a `WfoError` abort
+# (subprocess/fidelity failure), both returning bare `1`.
+_EXIT_CODES = {
+    "PASS": 0,
+    "WARNING": 4,
+    "FAIL": 1,
+}
+
+# Distinct from FAIL=1: a `WfoError` abort (subprocess failure, timeout,
+# stale-artifact/read-back fidelity guard, missing nautilus_trader, etc.)
+# is a fidelity-guard/environment failure, not a legitimate FAIL verdict.
+_EXIT_CODE_ABORT = 5
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -132,9 +148,73 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     return parser.parse_args(argv)
 
 
-def _run_id(strategy: str, date_from: str, date_to: str, k_folds: int) -> str:
+def _run_id(
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    k_folds: int,
+    *,
+    is_days: int,
+    oos_days: int,
+    purge_days: int,
+    embargo_days: int,
+    optimize: bool,
+    seed: int,
+    n_trials: int,
+    fitness_metric: str,
+    fees_pct: float,
+    slippage_pct: float,
+    capital: float,
+    leverage: int,
+    min_trades: int,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
+) -> str:
+    """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1, hardened in
+    round 2): two materially different runs (fixed-param vs `--optimize`, or
+    different seed/n_trials/fitness_metric/fees/slippage/is-oos-purge-embargo-
+    days/capital/leverage/min-trades/symbol) used to collide on
+    `strategy+dates+k_folds` alone — the second run's subprocess would
+    silently overwrite the first run's `wfo.json` AND its per-fold dirs.
+    Round-2 fix: the hash omitted capital/leverage/min_trades/symbol, so two
+    runs differing ONLY in leverage collided — and G5's `run_segment`
+    pre-clean now actively `rmtree`s the first run's fold dirs before
+    overwriting, making the exact silent-overwrite this run-id hash exists to
+    prevent actively destructive. A short stable hash of the full
+    distinguishing config makes every materially-different config land in
+    its own results dir, while an identical rerun (e.g. a retry) still reuses
+    the same dir.
+
+    Round-3 fix (FIX C, judgment-day): also fold in `data_dir`/
+    `strategies_dir` — different YAML content under the same strategy name
+    (via a different `--strategies-dir`) or a different `--data-dir` are
+    also materially different runs that should not collide.
+    """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}"
+    config_key = "|".join(
+        str(v)
+        for v in (
+            is_days,
+            oos_days,
+            purge_days,
+            embargo_days,
+            optimize,
+            seed,
+            n_trials,
+            fitness_metric,
+            fees_pct,
+            slippage_pct,
+            capital,
+            leverage,
+            min_trades,
+            symbol,
+            data_dir,
+            strategies_dir,
+        )
+    )
+    config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
+    return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}_{config_hash}"
 
 
 def _print_fold_plan(
@@ -267,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except WfoError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return _EXIT_CODE_ABORT
 
     est_wall_s = _print_fold_plan(
         folds,
@@ -288,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
             "scripts/run_wfo_nautilus.py ...",
             file=sys.stderr,
         )
-        return 1
+        return _EXIT_CODE_ABORT
 
     n_replays_prompt = (len(folds) * args.n_trials + len(folds)) if args.optimize else (2 * len(folds))
     if not args.yes:
@@ -299,9 +379,35 @@ def main(argv: list[str] | None = None) -> int:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             print("Aborted.", file=sys.stderr)
-            return 1
+            # Round-2 fix (FIX 5, judgment-day): a declined/EOF confirmation
+            # prompt used to return the SAME code (1) as a legitimate FAIL
+            # verdict — automation reading the exit code could not tell
+            # "user said no" apart from "strategy failed". Reuse the
+            # abort code so it's distinguishable from both PASS/WARNING/FAIL.
+            return _EXIT_CODE_ABORT
 
-    run_id = _run_id(args.strategy, args.date_from, args.date_to, args.k_folds)
+    run_id = _run_id(
+        args.strategy,
+        args.date_from,
+        args.date_to,
+        args.k_folds,
+        is_days=args.is_days,
+        oos_days=args.oos_days,
+        purge_days=args.purge_days,
+        embargo_days=args.embargo_days,
+        optimize=args.optimize,
+        seed=args.seed,
+        n_trials=args.n_trials,
+        fitness_metric=args.fitness_metric,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+        capital=args.capital,
+        leverage=args.leverage,
+        min_trades=args.min_trades,
+        symbol=args.symbol,
+        data_dir=args.data_dir,
+        strategies_dir=args.strategies_dir,
+    )
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 
@@ -312,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             base_dict = _load_base_strategy_dict(args.strategies_dir, args.strategy)
         except WfoError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
+            return _EXIT_CODE_ABORT
         space = search_space.build_space(base_dict)
         tmp_root = os.path.join(out_root, "_trials_tmp")
 
@@ -364,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except WfoError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
+            return _EXIT_CODE_ABORT
 
     identity = WfoRunIdentity(
         strategy=args.strategy,
@@ -391,7 +497,10 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("wfo.json written to %s", output_path)
     _print_summary(report)
-    return 0
+    # G10 (judgment-day round 1) — semantic exit code from the verdict
+    # (PASS=0/WARNING=4/FAIL=1), consistent with run_scenarios_nautilus.py's
+    # promotion-gate mapping, instead of an unconditional 0.
+    return _EXIT_CODES.get(report.verdict, 1)
 
 
 if __name__ == "__main__":

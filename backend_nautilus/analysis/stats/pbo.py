@@ -64,7 +64,11 @@ def run_pbo(
         `(pbo, pbo_status, pbo_n_splits)`:
         - Datos insuficientes (`n < min_trades` o algun sub-bloque vacio):
           `(None, "insufficient_data", None)` — nunca un numero enganoso.
-        - Datos suficientes: `(fraccion_en [0,1], "computed", C(S, S/2))`.
+        - Datos suficientes: `(fraccion_en [0,1], "computed_single_config_proxy", C(S, S/2))`.
+          El status NO usa el string generico "computed" (G11, judgment-day
+          round 1): seria indistinguible de una CSCV completa multi-config
+          real — este proxy de un solo config debe declararse como tal en
+          su propio status.
     """
     n = int(returns.size)
 
@@ -107,4 +111,4 @@ def run_pbo(
             degraded_count += 1
 
     pbo = degraded_count / len(splits)
-    return float(pbo), "computed", int(len(splits))
+    return float(pbo), "computed_single_config_proxy", int(len(splits))

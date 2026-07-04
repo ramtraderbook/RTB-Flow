@@ -215,12 +215,37 @@ class TestDSR:
         trades = _synthetic_trades(50)
         returns = trade_returns(trades, INITIAL_CAPITAL)
 
-        stats_1 = run_dsr(returns, n_trials=1)
+        # n_trials=2 is the honest floor (G4) — n_trials<2 saturates the
+        # degenerate DSR formula to 1.0 regardless of Sharpe, so it is
+        # excluded from this monotonicity comparison (see
+        # test_degenerate_n_trials_below_2_returns_none_dsr below).
+        stats_2 = run_dsr(returns, n_trials=2)
         stats_100 = run_dsr(returns, n_trials=100)
 
-        assert stats_1.dsr is not None
+        assert stats_2.dsr is not None
         assert stats_100.dsr is not None
-        assert stats_100.dsr < stats_1.dsr
+        assert stats_100.dsr < stats_2.dsr
+
+    def test_degenerate_n_trials_below_2_returns_none_dsr(self):
+        """G4 — Bailey's E[max SR] under the null is undefined for N<2
+        trials. n_trials in {0, 1} must NOT saturate dsr to a degenerate
+        1.0 (which would dishonestly claim 'no overfitting' regardless of
+        the observed Sharpe) — dsr must be None, mirroring the n_trades<3
+        insufficient-data branch."""
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+
+        stats_0 = run_dsr(returns, n_trials=0)
+        stats_1 = run_dsr(returns, n_trials=1)
+        stats_2 = run_dsr(returns, n_trials=2)
+
+        assert stats_0.dsr is None
+        assert stats_0.psr_benchmark is None
+        assert stats_1.dsr is None
+        assert stats_1.psr_benchmark is None
+        assert stats_2.dsr is not None
 
     def test_n_trials_echoed(self):
         from backend_nautilus.analysis.stats.dsr import run_dsr
@@ -332,7 +357,10 @@ class TestPBO:
         pbo, status, n_splits = run_pbo(returns)
         assert pbo is not None
         assert 0.0 <= pbo <= 1.0
-        assert status == "computed"
+        # G11 (judgment-day round 1): "computed" was indistinguishable from a
+        # full multi-config CSCV PBO. This single-config auto-consistency
+        # proxy must say so explicitly in its own status string.
+        assert status == "computed_single_config_proxy"
         assert n_splits == 70
 
     def test_insufficient_history_returns_none_status(self):
@@ -370,5 +398,5 @@ class TestPBO:
         trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
         returns = trade_returns(trades, INITIAL_CAPITAL)
         pbo, status, n_splits = run_pbo(returns)
-        assert status == "computed"
+        assert status == "computed_single_config_proxy"
         assert n_splits == 70
