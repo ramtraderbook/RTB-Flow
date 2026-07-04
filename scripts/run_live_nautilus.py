@@ -1472,6 +1472,12 @@ def main() -> None:
         instrument_provider_config = None
 
     # ── Build BacktestConfig for TradeSimulator (compat regression only) ─────
+    # native_bracket_exits=False pinned explicitly (belt-and-suspenders): the
+    # primary guard lives in YAMLSignalStrategy.__init__ (config.live_mode pins
+    # _native_bracket_exits to False regardless of this field), but this field
+    # defaults to True (ADR-0008) and must never silently apply to live/paper/
+    # testnet — native brackets are backtest-only until an explicit owner
+    # paper-validation opt-in exists.
     sim_config = BacktestConfig(
         strategy_file=strategy_path,
         strategy_name=args.strategy,
@@ -1484,6 +1490,7 @@ def main() -> None:
         taker_fee=args.fees_pct / 100.0,
         data_dir=str(DATA_DIR),
         verbose=True,
+        native_bracket_exits=False,
     )
 
     # ── LiveConfig (paper path always; testnet-exec adds exec_* fields) ────────

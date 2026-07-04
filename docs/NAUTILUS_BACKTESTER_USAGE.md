@@ -87,7 +87,8 @@ Check data availability:
 | `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
-| `--native-bracket-exits` | Off | **(Option A, opt-in)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Default OFF (`bar_close_heuristic`); recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. NOT yet validated against real fills (paper/testnet) — keep opt-in. |
+| `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **BACKTEST ONLY** — the LIVE path (paper/testnet/real) is pinned to the legacy bar-close heuristic regardless of this flag or `BacktestConfig.native_bracket_exits`, until the owner explicitly validates native brackets against real paper fills. |
+| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0008 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr). |
 | `--maker-fees-pct N` | `0.02` | Maker fee %. Only matters in bracket mode, where a resting TP LIMIT fills MAKER (cheaper) while SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
 | `--cancel-latency-ms N` | `0.0` | Extra latency on order cancellations, on top of `--latency-ms` |
@@ -524,12 +525,16 @@ tier** (the run at/above 50 ms; with the default sweep that is 80 ms).
 PnL retention at 80 ms is 99.8 % with no sign flip → **passes the latency gate**.
 A second, structurally different strategy (`05142026_vah_daily_breakout_long`, a
 RANGE breakout with a tight 1 % SL) also passed on the same window (14 trades,
-100.2 % retention). Both are 15m-primary theses on the default `bar_close_heuristic`
+100.2 % retention). Both are 15m-primary theses run with `--legacy-bar-exits` (`bar_close_heuristic`
 exit model, where SL/TP are decided at bar close so latency cannot miss an intrabar
-touch — the gate does not punish robust strategies.
+touch) — the gate does not punish robust strategies. (Historical note: this sweep
+predates ADR-0008; `bar_close_heuristic` was the default at the time, `native_bracket`
+was opt-in via `--native-bracket-exits`. Today it is the reverse — `native_bracket`
+is the backtest default, `bar_close_heuristic` is opt-in via `--legacy-bar-exits`.)
 
 The contrast is the **exit model**, not the entry thesis. Run the same sweep with
-`--native-bracket-exits` (intrabar tick-order SL/TP) and latency bites hard:
+the native intrabar tick-order SL/TP exit model (no flags needed today; historically
+`--native-bracket-exits`) and latency bites hard:
 
 | exit model | latency 0 | 30 ms | 80 ms | retention |
 |---|---|---|---|---|

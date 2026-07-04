@@ -243,8 +243,17 @@ class YAMLSignalStrategy(Strategy):
         # cancel, trailing, context_invalidation and max_hold are NOT yet ported
         # (Phase 3-4) — experimental until then.
         _bt_cfg = config.backtest_config
+        # Fidelity-ladder guard (nautilus/native-bracket-exits/default-flip, mem
+        # #2524 correction): native bracket exits are a BACKTEST-ONLY feature.
+        # BacktestConfig.native_bracket_exits now defaults to True (ADR-0008), but
+        # that default must NEVER leak into LIVE (paper/testnet/real) — enabling
+        # native SL/TP bracket orders live is gated on a separate, explicit owner
+        # paper-validation (Default B), not on the backtest default flip. Pin to
+        # False whenever config.live_mode is True, regardless of what the passed
+        # BacktestConfig-shaped object carries (e.g. scripts/run_live_nautilus.py's
+        # sim_config, which is only built for TradeSimulator compat regression).
         self._native_bracket_exits: bool = bool(
-            getattr(_bt_cfg, "native_bracket_exits", False)
+            (not config.live_mode) and getattr(_bt_cfg, "native_bracket_exits", False)
         )
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
