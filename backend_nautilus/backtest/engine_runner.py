@@ -119,6 +119,110 @@ def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None
         )
 
 
+# L1 follow-up (jd-followups-hygiene): per-actor expected routing map.
+#
+# _assert_canonical_actor_set only checks the UNION of actors_with_bar and
+# actors_tick against FULL_ACTOR_ORDER. That is blind to an actor that is
+# dual-registered in BOTH lists (e.g. CVDActor, needed for both bar-close and
+# tick-driven publication) being silently dropped from ONLY ONE of them — the
+# name still survives via the other list, so the union-based set-equality
+# check keeps passing while the dropped routing (e.g. bar-close publication)
+# is silently dead.
+#
+# This map records, for each canonical actor, which of actors_with_bar /
+# actors_tick it is REQUIRED to appear in:
+#   "both"      — dual-registered (most indicator actors: need bar-close AND
+#                  tick-driven behavior).
+#   "bar_only"  — bar-based only, no on_trade_tick handler
+#                 (TechnicalIndicatorsActor).
+#   "tick_only" — tick-driven only, no on_bar handler in this wiring
+#                 (OITrackerActor, TradeVelocityActor).
+#   "none"      — neither list; consumes data via the message bus instead
+#                 (FlowEmaActor, FR-CF-1).
+_ROUTING_BOTH = "both"
+_ROUTING_BAR_ONLY = "bar_only"
+_ROUTING_TICK_ONLY = "tick_only"
+_ROUTING_NONE = "none"
+
+_EXPECTED_ACTOR_ROUTING: dict[str, str] = {
+    "VWAPActor": _ROUTING_BOTH,
+    "OHLCVActor": _ROUTING_BOTH,
+    "BarStatsActor": _ROUTING_BOTH,
+    "GeneralAccumulatorsActor": _ROUTING_BOTH,
+    "OITrackerActor": _ROUTING_TICK_ONLY,
+    "VolumeProfileActor": _ROUTING_BOTH,
+    "VwapMultiperiodActor": _ROUTING_BOTH,
+    "PriceLevelsActor": _ROUTING_BOTH,
+    "FundingActor": _ROUTING_BOTH,
+    "NetPositionsActor": _ROUTING_BOTH,
+    "CVDActor": _ROUTING_BOTH,
+    "DeltaActor": _ROUTING_BOTH,
+    "FlowEmaActor": _ROUTING_NONE,
+    "AggressiveOrderTrackerActor": _ROUTING_BOTH,
+    "AbsorptionActor": _ROUTING_BOTH,
+    "ImbalanceActor": _ROUTING_BOTH,
+    "TrappedActor": _ROUTING_BOTH,
+    "SweepActor": _ROUTING_BOTH,
+    "FootprintActor": _ROUTING_BOTH,
+    "AggTradeOrderFlowExtrasActor": _ROUTING_BOTH,
+    "TradeVelocityActor": _ROUTING_TICK_ONLY,
+    "LevelRejectionActor": _ROUTING_BOTH,
+    "OISignalsActor": _ROUTING_BOTH,
+    "LiquidationActor": _ROUTING_BOTH,
+    "TechnicalIndicatorsActor": _ROUTING_BAR_ONLY,
+}
+
+
+def _assert_actor_routing(
+    actors_with_bar_names: set[str], actors_tick_names: set[str], *, context: str
+) -> None:
+    """Per-actor routing guard — closes the L1 blind spot in
+    _assert_canonical_actor_set (set-level union check cannot detect an
+    actor dropped from only ONE of actors_with_bar/actors_tick while it
+    remains in the other, or in neither).
+
+    Only applies to `build_registry_and_actors`, the one build path with a
+    real bar/tick list split (`build_raw_actors_and_strategy` constructs a
+    single flat factory list — no per-list routing to check there).
+    """
+    mismatches: list[str] = []
+    for name, expected in _EXPECTED_ACTOR_ROUTING.items():
+        in_bar = name in actors_with_bar_names
+        in_tick = name in actors_tick_names
+        ok = (
+            (expected == _ROUTING_BOTH and in_bar and in_tick)
+            or (expected == _ROUTING_BAR_ONLY and in_bar and not in_tick)
+            or (expected == _ROUTING_TICK_ONLY and in_tick and not in_bar)
+            or (expected == _ROUTING_NONE and not in_bar and not in_tick)
+        )
+        if not ok:
+            mismatches.append(
+                f"{name}: expected routing='{expected}', got bar={in_bar} tick={in_tick}"
+            )
+    if mismatches:
+        raise RuntimeError(
+            f"{context}: actor routing diverged from expected per-actor "
+            f"bar/tick routing (_EXPECTED_ACTOR_ROUTING). " + "; ".join(mismatches)
+        )
+
+
+def _assert_raw_factory_order(
+    factory_names: list[str], *, expected: list[str], context: str
+) -> None:
+    """L2 follow-up (jd-followups-hygiene): explicit-raise replacement for the
+    former bare `assert _factory_names == list(_RAW_ACTOR_FACTORY_NAMES)` in
+    build_raw_actors_and_strategy. A bare `assert` is stripped by `python -O`
+    (unlike `_assert_canonical_actor_set`, which already used an explicit
+    `raise`), so this check must raise explicitly to survive `-O` too.
+    """
+    if factory_names != expected:
+        raise RuntimeError(
+            f"{context}: actor_factories order diverged from "
+            f"_RAW_ACTOR_FACTORY_NAMES. factories={factory_names} "
+            f"expected={expected}"
+        )
+
+
 def _resolve_imbalance_warmup_trades(
     *,
     data_dir: Path,
@@ -876,12 +980,15 @@ def build_registry_and_actors(
     # actor_planner.FULL_ACTOR_ORDER. flow_ema_actor is constructed above but
     # deliberately absent from BOTH lists (message-bus consumer, FR-CF-1) —
     # included here explicitly so the canonical set stays complete.
-    _constructed_names = (
-        {a.__class__.__name__ for a in actors_with_bar}
-        | {a.__class__.__name__ for a in actors_tick}
-        | {flow_ema_actor.__class__.__name__}
-    )
+    _bar_names = {a.__class__.__name__ for a in actors_with_bar}
+    _tick_names = {a.__class__.__name__ for a in actors_tick}
+    _constructed_names = _bar_names | _tick_names | {flow_ema_actor.__class__.__name__}
     _assert_canonical_actor_set(list(_constructed_names), context="build_registry_and_actors")
+
+    # L1 follow-up: per-actor bar/tick routing guard — catches an actor
+    # silently dropped from only ONE of actors_with_bar/actors_tick, which the
+    # union-based set-equality check above cannot detect.
+    _assert_actor_routing(_bar_names, _tick_names, context="build_registry_and_actors")
 
     # Clear shared klines cache after actor seeding — the raw 1m DataFrame
     # was used for warmup and is no longer needed for the replay loop.
@@ -1119,10 +1226,10 @@ def build_raw_actors_and_strategy(
     # applied — i.e. against the full canonical source list, not the (possibly
     # reduced) `actors` below.
     _factory_names = [name for name, _ in actor_factories]
-    assert _factory_names == list(_RAW_ACTOR_FACTORY_NAMES), (
-        f"build_raw_actors_and_strategy: actor_factories order diverged from "
-        f"_RAW_ACTOR_FACTORY_NAMES. factories={_factory_names} "
-        f"expected={list(_RAW_ACTOR_FACTORY_NAMES)}"
+    _assert_raw_factory_order(
+        _factory_names,
+        expected=list(_RAW_ACTOR_FACTORY_NAMES),
+        context="build_raw_actors_and_strategy",
     )
     _assert_canonical_actor_set(_factory_names, context="build_raw_actors_and_strategy")
 
