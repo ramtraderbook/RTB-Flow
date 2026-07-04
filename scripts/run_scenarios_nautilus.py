@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""CLI for RTB-Flow Paso 6 Fase C — Stress Scenarios (fee-shock x2 + slippage x5).
+
+Reruns a `VALIDATED` finalist strategy's baseline replay plus N adverse
+scenarios (each a fee/slippage multiplier applied to the SAME window), all
+as fresh native `nautilus_trade_fill` Replay Nautilus runs (never Cribado
+cache), and reports a `ROBUST`/`CAUTION`/`REJECT`/`INCONCLUSIVE` promotion
+verdict per `docs/STRATEGY_PROMOTION_WORKFLOW.md` Step 2c.
+
+Mirrors the argparse/CLI style of `scripts/run_wfo_nautilus.py` and
+`scripts/latency_stress_sweep.py`. Pure orchestration — reuses
+`backend_nautilus/analysis/scenarios/runner.py`, which itself reuses
+`wfo/fold_runner.run_segment` verbatim (never re-implements the argv/
+read-back guards).
+
+NOTE: Must be run with the .venv-nautilus Python:
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
+        scripts/run_scenarios_nautilus.py ...
+
+Usage:
+    python scripts/run_scenarios_nautilus.py \\
+        --strategy momentum_long --from 2026-03-01 --to 2026-03-15 --dry-run
+
+    python scripts/run_scenarios_nautilus.py \\
+        --strategy momentum_long --from 2026-03-01 --to 2026-03-15 --yes
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import json
+import logging
+import os
+import sys
+from datetime import date
+
+# -- Path setup ---------------------------------------------------------------
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from backend_nautilus.analysis.scenarios.contracts import (  # noqa: E402
+    ScenarioError,
+    ScenarioRunIdentity,
+)
+from backend_nautilus.analysis.scenarios.report import (  # noqa: E402
+    DEFAULT_SCENARIO_SPECS,
+    build_report,
+)
+from backend_nautilus.analysis.scenarios.runner import run_all_scenarios  # noqa: E402
+from backend_nautilus.analysis.scenarios.contracts import ScenarioSpec  # noqa: E402
+
+logger = logging.getLogger("run_scenarios_nautilus")
+
+_EXIT_CODES = {
+    "ROBUST": 0,
+    "REJECT": 1,
+    "INCONCLUSIVE": 3,
+    "CAUTION": 4,
+}
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="RTB-Flow v1.0 -- Paso 6 Fase C stress scenarios (fee-shock x2 + slippage x5)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python scripts/run_scenarios_nautilus.py --strategy momentum_long \\
+      --from 2026-03-01 --to 2026-03-15 --dry-run
+
+  python scripts/run_scenarios_nautilus.py --strategy momentum_long \\
+      --from 2026-03-01 --to 2026-03-15 --yes
+        """,
+    )
+    parser.add_argument("--strategy", required=True, help="Strategy YAML name (no extension).")
+    parser.add_argument("--from", dest="date_from", required=True, help="Window start, YYYY-MM-DD inclusive.")
+    parser.add_argument("--to", dest="date_to", required=True, help="Window end, YYYY-MM-DD inclusive.")
+    parser.add_argument("--capital", type=float, default=500.0, help="Initial capital in USDT. Default: 500.")
+    parser.add_argument("--leverage", type=int, default=5, help="Leverage. Default: 5.")
+    parser.add_argument("--slippage-pct", type=float, default=0.01, help="Baseline slippage percentage. Default: 0.01.")
+    parser.add_argument("--fees-pct", type=float, default=0.055, help="Baseline taker fee percentage. Default: 0.055.")
+    parser.add_argument("--fee-multiplier", type=float, default=2.0, help="Fee-shock multiplier. Default: 2.0.")
+    parser.add_argument("--slippage-multiplier", type=float, default=5.0, help="Slippage multiplier. Default: 5.0.")
+    parser.add_argument("--symbol", default="btcusdt", help="Symbol in lowercase. Default: btcusdt.")
+    parser.add_argument("--data-dir", default=os.path.join(PROJECT_ROOT, "data"), help="Historical data directory.")
+    parser.add_argument(
+        "--strategies-dir",
+        default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
+        help="YAML strategies directory.",
+    )
+    parser.add_argument("--seconds-per-day", type=float, default=161.0, help="Wall-time estimate + timeout scaling basis. Default: 161.0.")
+    parser.add_argument(
+        "--fixed-overhead-s",
+        type=float,
+        default=600.0,
+        help="Fixed per-replay startup overhead added to the timeout and wall-time estimate. Default: 600.0 (10 min).",
+    )
+    parser.add_argument(
+        "--timeout-safety",
+        type=float,
+        default=3.0,
+        help="Safety multiplier applied to the per-day term of the per-replay subprocess timeout. Default: 3.0.",
+    )
+    parser.add_argument("--output", default=None, help="Output scenarios.json path. Default: results/scenarios_<run_id>/scenarios.json.")
+    parser.add_argument("--dry-run", action="store_true", help="Print plan + estimate, launch nothing, exit 0.")
+    parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable DEBUG logging.")
+    return parser.parse_args(argv)
+
+
+def _run_id(strategy: str, date_from: str, date_to: str) -> str:
+    safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
+    return f"{safe_strategy}_{date_from}_{date_to}"
+
+
+def _build_specs(fee_multiplier: float, slippage_multiplier: float) -> list[ScenarioSpec]:
+    if fee_multiplier == 2.0 and slippage_multiplier == 5.0:
+        return list(DEFAULT_SCENARIO_SPECS)
+    return [
+        ScenarioSpec(name="fee_shock", fees_multiplier=fee_multiplier, slippage_multiplier=1.0),
+        ScenarioSpec(name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=slippage_multiplier),
+    ]
+
+
+def _print_plan(
+    strategy: str,
+    date_from: str,
+    date_to: str,
+    specs: list[ScenarioSpec],
+    seconds_per_day: float,
+    fixed_overhead_s: float,
+) -> float:
+    days = (date.fromisoformat(date_to) - date.fromisoformat(date_from)).days + 1
+    n_replays = len(specs) + 1  # baseline + N scenarios
+    est_wall_s = n_replays * (fixed_overhead_s + days * seconds_per_day)
+    print("-- Stress Scenarios plan " + "-" * 47)
+    print(f"  strategy:  {strategy}")
+    print(f"  window:    {date_from} -> {date_to} ({days}d)")
+    print(f"  scenarios: baseline + {', '.join(s.name for s in specs)}")
+    for spec in specs:
+        print(f"    {spec.name}: fees x{spec.fees_multiplier}  slippage x{spec.slippage_multiplier}")
+    print(f"  replays:   {n_replays}  fixed_overhead_s/replay: {fixed_overhead_s:.0f}  "
+          f"est. wall time: ~{est_wall_s / 3600.0:.1f}h")
+    print("-" * 72)
+    return est_wall_s
+
+
+def _print_summary(report) -> None:
+    print("-- Stress Scenarios Summary " + "-" * 44)
+    print(f"  strategy:      {report.run.strategy}")
+    print(f"  window:        {report.run.date_from} -> {report.run.date_to}")
+    if report.inconclusive:
+        print("  promotion_gate: INCONCLUSIVE (no positive baseline edge to stress)")
+    else:
+        for scenario in report.scenarios:
+            print(
+                f"  {scenario.name}: baseline_pnl={scenario.baseline_metrics.total_pnl:.2f} "
+                f"stressed_pnl={scenario.stressed_metrics.total_pnl:.2f} "
+                f"retention={scenario.retention_pct:.2%} "
+                f"sign_flipped={scenario.sign_flipped} passed={scenario.passed}"
+            )
+        print(f"  passed_count:  {report.passed_count}")
+        print(f"  failed_count:  {report.failed_count}")
+        print(f"  promotion_gate: {report.promotion_gate}")
+    print("-" * 72)
+
+
+def _write_summary_md(report, path: str) -> None:
+    lines = [
+        f"# Stress Scenarios — {report.run.strategy}",
+        "",
+        f"- Window: {report.run.date_from} -> {report.run.date_to}",
+        "- Execution: nautilus_trade_fill (fresh replay, no cache)",
+        "",
+        "## Scenarios",
+        "",
+    ]
+    if report.inconclusive:
+        lines.append("INCONCLUSIVE — baseline has 0 trades or non-positive total_pnl.")
+    else:
+        lines.append("| scenario | baseline pnl | stressed pnl | retention | sign flip | passed |")
+        lines.append("|---|---|---|---|---|---|")
+        for scenario in report.scenarios:
+            lines.append(
+                f"| {scenario.name} | {scenario.baseline_metrics.total_pnl:.2f} | "
+                f"{scenario.stressed_metrics.total_pnl:.2f} | {scenario.retention_pct:.2%} | "
+                f"{'YES' if scenario.sign_flipped else 'no'} | "
+                f"{'yes' if scenario.passed else 'NO'} |"
+            )
+        lines += ["", f"**Promotion gate: {report.promotion_gate}**"]
+    lines.append("")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+
+def _nautilus_trader_importable() -> bool:
+    try:
+        return importlib.util.find_spec("nautilus_trader") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+    specs = _build_specs(args.fee_multiplier, args.slippage_multiplier)
+
+    est_wall_s = _print_plan(
+        args.strategy, args.date_from, args.date_to, specs, args.seconds_per_day, args.fixed_overhead_s
+    )
+
+    if args.dry_run:
+        return 0
+
+    if not _nautilus_trader_importable():
+        print(
+            "ERROR: 'nautilus_trader' is not importable by this interpreter. "
+            "Run this script with the .venv-nautilus interpreter, e.g.:\n"
+            "  C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe "
+            "scripts/run_scenarios_nautilus.py ...",
+            file=sys.stderr,
+        )
+        return 1
+
+    n_replays = len(specs) + 1
+    if not args.yes:
+        prompt = f"Launch {n_replays} replays (~{est_wall_s / 3600.0:.1f}h)? [y/N] "
+        try:
+            answer = input(prompt)
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Aborted.", file=sys.stderr)
+            return 1
+
+    run_id = _run_id(args.strategy, args.date_from, args.date_to)
+    out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
+    os.makedirs(out_root, exist_ok=True)
+
+    identity = ScenarioRunIdentity(
+        strategy=args.strategy,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        capital=args.capital,
+        leverage=args.leverage,
+        baseline_fees_pct=args.fees_pct,
+        baseline_slippage_pct=args.slippage_pct,
+    )
+
+    try:
+        baseline_metrics, scenario_results_raw = run_all_scenarios(
+            identity,
+            specs,
+            out_root,
+            symbol=args.symbol,
+            data_dir=args.data_dir,
+            strategies_dir=args.strategies_dir,
+            seconds_per_day=args.seconds_per_day,
+            timeout_safety=args.timeout_safety,
+            fixed_overhead_s=args.fixed_overhead_s,
+        )
+    except ScenarioError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    report = build_report(identity, baseline_metrics, scenario_results_raw)
+
+    output_path = args.output or os.path.join(out_root, "scenarios.json")
+    report_dict = dataclasses.asdict(report)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
+
+    summary_md_path = os.path.join(os.path.dirname(output_path) or ".", "SUMMARY.md")
+    _write_summary_md(report, summary_md_path)
+
+    logger.info("scenarios.json written to %s", output_path)
+    _print_summary(report)
+
+    return _EXIT_CODES.get(report.promotion_gate, 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
