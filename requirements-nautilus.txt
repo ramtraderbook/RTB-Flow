@@ -10,3 +10,14 @@ httpx>=0.27
 
 # Visual testing — install separately in venv-nautilus if needed:
 # .venv-nautilus/Scripts/python.exe -m pip install playwright && .venv-nautilus/Scripts/python.exe -m playwright install chromium
+
+# Familia B (Fase 6B-full) — Optuna TPE search, used only by
+# backend_nautilus/analysis/wfo/optimizer.py (see spec's Module Isolation
+# requirement: no other file under wfo/ may import optuna).
+optuna==4.9.0
+# Transitive deps pulled in by optuna==4.9.0 (pinned versions as resolved
+# at install time, for reproducibility):
+alembic==1.18.5
+colorlog==6.10.1
+sqlalchemy==2.0.51
+Mako==1.3.12
