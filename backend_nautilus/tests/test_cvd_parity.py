@@ -745,6 +745,48 @@ class TestGetDirectionSignCorrectness:
 
         assert calc.get_direction("5m") == "FLAT"
 
+    def test_negative_cvd_rising_is_rising(self):
+        """Negative CVD genuinely moving TOWARD zero (rising) must be RISING.
+
+        Completes the sign-correctness matrix: a negative reference with a
+        real improvement (current > reference + band, band computed on
+        |reference|) must be classified RISING, not just "not mislabelled".
+        """
+        from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
+
+        calc = CVDCalculator()
+        calc._history["5m"].append({"timestamp": 0.0, "cvd_value": -100.0, "price": 68000.0})
+        calc._history["5m"].append({"timestamp": 300.0, "cvd_value": -95.0, "price": 68000.0})
+
+        assert calc.get_direction("5m") == "RISING"
+
+    def test_zero_reference_has_no_deadband(self):
+        """reference == 0.0 -> band = 0.001*abs(0) = 0: no deadband near zero.
+
+        This is EXPECTED/by-design behavior, not a gap: when the CVD
+        reference crosses exactly zero, the absolute deadband collapses to
+        0 (there is no "reference magnitude" to scale a percentage off of),
+        so ANY nonzero move is immediately RISING or FALLING — there is no
+        FLAT zone right at the zero crossing. Pinned explicitly so a future
+        change to `band` computation cannot silently alter this edge case.
+        """
+        from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
+
+        calc_up = CVDCalculator()
+        calc_up._history["5m"].append({"timestamp": 0.0, "cvd_value": 0.0, "price": 68000.0})
+        calc_up._history["5m"].append({"timestamp": 300.0, "cvd_value": 0.0001, "price": 68000.0})
+        assert calc_up.get_direction("5m") == "RISING"
+
+        calc_down = CVDCalculator()
+        calc_down._history["5m"].append({"timestamp": 0.0, "cvd_value": 0.0, "price": 68000.0})
+        calc_down._history["5m"].append({"timestamp": 300.0, "cvd_value": -0.0001, "price": 68000.0})
+        assert calc_down.get_direction("5m") == "FALLING"
+
+        calc_flat = CVDCalculator()
+        calc_flat._history["5m"].append({"timestamp": 0.0, "cvd_value": 0.0, "price": 68000.0})
+        calc_flat._history["5m"].append({"timestamp": 300.0, "cvd_value": 0.0, "price": 68000.0})
+        assert calc_flat.get_direction("5m") == "FLAT"
+
 
 # ---------------------------------------------------------------------------
 # FIX-2: UTC-calendar-aligned reset timers (forensic audit, cvd-forensic-fixes)
@@ -809,6 +851,58 @@ class TestUtcResetBoundaryHelpers:
         now_ns = int(start.timestamp()) * 1_000_000_000
 
         assert _next_utc_quarter_start_ns(now_ns) == now_ns
+
+    # -- _prev_* helpers (used by FIX-3 seed-horizon bounding; the exact
+    #    functions a silent regression in the seed bound would live in) --
+
+    def test_prev_utc_midnight_off_midnight(self):
+        from backend_nautilus.indicators.orderflow.cvd_actor import _prev_utc_midnight_ms
+
+        now = datetime(2026, 3, 10, 14, 0, 0, tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        expected = datetime(2026, 3, 10, 0, 0, 0, tzinfo=timezone.utc)
+        expected_ms = int(expected.timestamp() * 1000)
+
+        assert _prev_utc_midnight_ms(now_ms) == expected_ms
+
+    def test_prev_utc_monday_midnight(self):
+        from backend_nautilus.indicators.orderflow.cvd_actor import _prev_utc_monday_midnight_ms
+
+        # 2026-03-10 is a Tuesday -> most recent Monday 00:00 UTC is 2026-03-09
+        now = datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        expected = datetime(2026, 3, 9, 0, 0, 0, tzinfo=timezone.utc)
+        expected_ms = int(expected.timestamp() * 1000)
+
+        assert _prev_utc_monday_midnight_ms(now_ms) == expected_ms
+
+    def test_prev_utc_monday_midnight_exact_boundary(self):
+        from backend_nautilus.indicators.orderflow.cvd_actor import _prev_utc_monday_midnight_ms
+
+        # 2026-03-16 is itself a Monday -> most recent Monday midnight is today
+        now = datetime(2026, 3, 16, 0, 0, 0, tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+
+        assert _prev_utc_monday_midnight_ms(now_ms) == now_ms
+
+    def test_prev_utc_quarter_start(self):
+        from backend_nautilus.indicators.orderflow.cvd_actor import _prev_utc_quarter_start_ms
+
+        # 2026-05-15 -> most recent quarter start is 2026-04-01
+        now = datetime(2026, 5, 15, tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        expected = datetime(2026, 4, 1, tzinfo=timezone.utc)
+        expected_ms = int(expected.timestamp() * 1000)
+
+        assert _prev_utc_quarter_start_ms(now_ms) == expected_ms
+
+    def test_prev_utc_quarter_start_exact_boundary(self):
+        from backend_nautilus.indicators.orderflow.cvd_actor import _prev_utc_quarter_start_ms
+
+        now = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+
+        assert _prev_utc_quarter_start_ms(now_ms) == now_ms
 
 
 class TestUtcAlignedResetIntegration:
@@ -936,15 +1030,146 @@ class TestSeedBoundedToResetHorizon:
             f"cvd_5m should be bounded to the daily reset horizon (36.0), got {cvd_5m}"
         )
 
+    def test_seed_1h_bounded_to_weekly_horizon(self, tmp_path):
+        """1h (weekly-reset TF) seed must exclude data from BEFORE the most
+        recent UTC Monday 00:00, even though it lives in the same parquet file
+        window as the current-week data.
+
+        Previous-week bars: 2026-03-10 (Tuesday) 00:00-00:04, delta +0.4/bar.
+        Current-week bars: 2026-03-16 (Monday, the horizon) 00:00-00:04,
+        delta +0.1/bar. replay_start = 2026-03-16 00:10 UTC (still Monday).
+        """
+        klines_dir = tmp_path / "btcusdt" / "klines_1m"
+        klines_dir.mkdir(parents=True)
+
+        prev_week_open_ms = int(
+            datetime(2026, 3, 10, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        cur_week_open_ms = int(
+            datetime(2026, 3, 16, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        n = 5
+
+        def _make_df(open_ms: int, taker_buy: float) -> pd.DataFrame:
+            times = [open_ms + i * 60_000 for i in range(n)]
+            return pd.DataFrame({
+                "open_time": times,
+                "open": [68000.0] * n,
+                "high": [68100.0] * n,
+                "low": [67900.0] * n,
+                "close": [68050.0] * n,
+                "volume": [1.0] * n,
+                "close_time": [t + 59999 for t in times],
+                "quote_volume": [68000.0] * n,
+                "trades": [100] * n,
+                "taker_buy_volume": [taker_buy] * n,
+                "taker_buy_quote_volume": [taker_buy * 68000.0] * n,
+            })
+
+        _make_df(prev_week_open_ms, 0.7).to_parquet(klines_dir / "2026-03-10.parquet", index=False)
+        _make_df(cur_week_open_ms, 0.55).to_parquet(klines_dir / "2026-03-16.parquet", index=False)
+
+        replay_start_ms = cur_week_open_ms + n * 60_000 + 5 * 60_000  # 00:10 UTC, still Monday
+
+        actor, registry, clock = _make_actor(
+            data_dir=str(tmp_path),
+            initial_time_ns=replay_start_ms * 1_000_000,
+            trader_id="TESTER-SEED-WEEKLY",
+        )
+        for tf in TIMEFRAMES:
+            actor._bar_types[tf] = _make_bar_type(actor._instrument_id, tf)
+
+        actor._seed_all_from_parquet(replay_start_ms)
+
+        # Bounded (correct): only current-week bars -> 5 * (0.55-0.45) = 0.5
+        expected_bounded = pytest.approx(0.5, abs=1e-6)
+        # Unbounded (buggy) would also include the prior week: 5*0.4 + 0.5 = 2.5
+        unbounded_buggy = 2.5
+
+        cvd_1h = actor._cvd_calc._cvd["1h"]
+        assert cvd_1h != pytest.approx(unbounded_buggy, abs=1e-6), (
+            f"cvd_1h seed leaked history from BEFORE the weekly reset horizon: {cvd_1h}"
+        )
+        assert cvd_1h == expected_bounded, (
+            f"cvd_1h should be bounded to the weekly reset horizon (0.5), got {cvd_1h}"
+        )
+
+    def test_seed_4h_bounded_to_quarterly_horizon(self, tmp_path):
+        """4h (quarterly-reset TF) seed must exclude data from BEFORE the most
+        recent UTC quarter start, even though it lives in the same parquet
+        file set as the current-quarter data.
+
+        Previous-quarter bars: 2026-03-15 (Q1) 00:00-00:04, delta +0.4/bar.
+        Current-quarter bars: 2026-04-01 (Q2 start) 00:00-00:04, delta +0.1/bar.
+        replay_start = 2026-04-01 00:10 UTC (still Q2).
+        """
+        klines_dir = tmp_path / "btcusdt" / "klines_1m"
+        klines_dir.mkdir(parents=True)
+
+        prev_q_open_ms = int(
+            datetime(2026, 3, 15, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        cur_q_open_ms = int(
+            datetime(2026, 4, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        n = 5
+
+        def _make_df(open_ms: int, taker_buy: float) -> pd.DataFrame:
+            times = [open_ms + i * 60_000 for i in range(n)]
+            return pd.DataFrame({
+                "open_time": times,
+                "open": [68000.0] * n,
+                "high": [68100.0] * n,
+                "low": [67900.0] * n,
+                "close": [68050.0] * n,
+                "volume": [1.0] * n,
+                "close_time": [t + 59999 for t in times],
+                "quote_volume": [68000.0] * n,
+                "trades": [100] * n,
+                "taker_buy_volume": [taker_buy] * n,
+                "taker_buy_quote_volume": [taker_buy * 68000.0] * n,
+            })
+
+        _make_df(prev_q_open_ms, 0.7).to_parquet(klines_dir / "2026-03-15.parquet", index=False)
+        _make_df(cur_q_open_ms, 0.55).to_parquet(klines_dir / "2026-04-01.parquet", index=False)
+
+        replay_start_ms = cur_q_open_ms + n * 60_000 + 5 * 60_000  # 00:10 UTC, still Q2
+
+        actor, registry, clock = _make_actor(
+            data_dir=str(tmp_path),
+            initial_time_ns=replay_start_ms * 1_000_000,
+            trader_id="TESTER-SEED-QUARTERLY",
+        )
+        for tf in TIMEFRAMES:
+            actor._bar_types[tf] = _make_bar_type(actor._instrument_id, tf)
+
+        actor._seed_all_from_parquet(replay_start_ms)
+
+        # Bounded (correct): only current-quarter bars -> 5 * (0.55-0.45) = 0.5
+        expected_bounded = pytest.approx(0.5, abs=1e-6)
+        # Unbounded (buggy) would also include the prior quarter: 5*0.4 + 0.5 = 2.5
+        unbounded_buggy = 2.5
+
+        cvd_4h = actor._cvd_calc._cvd["4h"]
+        assert cvd_4h != pytest.approx(unbounded_buggy, abs=1e-6), (
+            f"cvd_4h seed leaked history from BEFORE the quarterly reset horizon: {cvd_4h}"
+        )
+        assert cvd_4h == expected_bounded, (
+            f"cvd_4h should be bounded to the quarterly reset horizon (0.5), got {cvd_4h}"
+        )
+
 
 class TestCvdSeedNoDoubleCount:
     def test_cvd_seed_no_double_count(self):
-        """Seed then replay the boundary region: no double-count, matches organic.
+        """CVDCalculator-level seed+replay arithmetic parity (NOT actor-horizon
+        coverage — see TestSeedBoundedToResetHorizon for the actor-level
+        daily/weekly/quarterly reset-horizon bound, FIX-3).
 
-        Mirrors AbsorptionDetector's test_seed_no_double_count: seed strictly
-        before replay_start, then feed replay trades for the bar starting at
-        replay_start, and confirm the seeded + organic state matches a
-        from-scratch calculator fed the same seed klines directly.
+        Seeds a single CVDCalculator with 10 bars via seed_from_klines, then
+        replays one more trade for the 11th bar via add_trade + close_period,
+        and asserts the final _cvd equals (seeded cvd) + (replay delta) —
+        i.e. the seeded bars are not re-summed/double-counted when the
+        organic replay bar closes on top of them.
         """
         from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
 
