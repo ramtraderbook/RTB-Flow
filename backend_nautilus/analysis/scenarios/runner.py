@@ -11,6 +11,7 @@ ver design.md Key Decision 2).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 
 from backend_nautilus.analysis.scenarios.contracts import (
@@ -20,6 +21,45 @@ from backend_nautilus.analysis.scenarios.contracts import (
 )
 from backend_nautilus.analysis.wfo.contracts import SegmentMetrics, WfoError
 from backend_nautilus.analysis.wfo.fold_runner import run_segment
+
+
+def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
+    """rmtree with the same realpath+startswith scope guard used in
+    `wfo/optimizer.py::_scoped_rmtree` — explicit `raise ScenarioError`,
+    NEVER a bare assert.
+
+    Stale-artifact hardening (Fase 6C fix): the read-back guard inherited
+    from `run_segment` (fidelity guards #1/#2) cross-checks strategy/
+    date_from/date_to but NOT fees_pct/slippage_pct — `metrics.json` does
+    not carry those keys (see `scripts/run_backtest_nautilus.py::_save_outputs`),
+    so a stale `metrics.json` left over from a prior run with DIFFERENT
+    multipliers over the SAME (strategy, window) could otherwise be
+    silently accepted. Combined with the multiplier-aware directory naming
+    in `run_all_scenarios` (each multiplier gets its own dir), this
+    pre-run cleanup guarantees every replay writes into an empty dir.
+    """
+    if not os.path.isdir(path):
+        return
+    resolved_root = os.path.realpath(allowed_root)
+    resolved_path = os.path.realpath(path)
+    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+        raise ScenarioError(
+            f"{context}: path '{resolved_path}' escapes allowed root "
+            f"'{resolved_root}' — refusing rmtree outside the run's own results tree"
+        )
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _scenario_dir_name(spec: ScenarioSpec) -> str:
+    """Directory name that reflects the ACTUAL multiplier requested, not a
+    hardcoded `slippage_5x`/`fee_shock` literal — so e.g.
+    `--slippage-multiplier 10` writes into a different directory than the
+    default `5`, instead of silently sharing `slippage_5x/`."""
+    if spec.fees_multiplier != 1.0:
+        return f"{spec.name}_x{spec.fees_multiplier:g}"
+    if spec.slippage_multiplier != 1.0:
+        return f"{spec.name}_x{spec.slippage_multiplier:g}"
+    return f"{spec.name}_x1"
 
 
 def run_baseline(
@@ -112,13 +152,24 @@ def run_all_scenarios(
     """Orquesta baseline + cada spec. Aborta el run entero (propaga
     `ScenarioError`) ante cualquier fallo de un solo escenario — nunca
     produce un reporte parcial con celdas fail-closed excluidas
-    silenciosamente."""
+    silenciosamente.
+
+    Early-out (Fase 6C fix): si el baseline es degenerado (0 trades o
+    `total_pnl <= 0`), NO corre ninguno de los replays estresados — el
+    veredicto ya es INCONCLUSIVE de antemano (ver `report.build_report`),
+    asi que quemar horas de replay adicionales no cambia el resultado.
+    """
     baseline_dir = os.path.join(output_root, "baseline")
+    _scoped_rmtree(baseline_dir, output_root, context="run_all_scenarios: baseline cleanup")
     baseline_metrics = run_baseline(identity, baseline_dir, **kwargs)
+
+    if baseline_metrics.total_trades == 0 or baseline_metrics.total_pnl <= 0:
+        return baseline_metrics, []
 
     results: list[tuple[ScenarioSpec, SegmentMetrics]] = []
     for spec in specs:
-        scenario_dir = os.path.join(output_root, spec.name)
+        scenario_dir = os.path.join(output_root, _scenario_dir_name(spec))
+        _scoped_rmtree(scenario_dir, output_root, context=f"run_all_scenarios: '{spec.name}' cleanup")
         stressed_metrics = run_scenario(spec, identity, scenario_dir, **kwargs)
         results.append((spec, stressed_metrics))
 

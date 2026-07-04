@@ -269,18 +269,20 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     --from YYYY-MM-DD --to YYYY-MM-DD \
     --capital 500 --yes
 ```
-Output: `results/scenarios_<strategy>_<from>_<to>/scenarios.json` (machine-readable)
-and `SUMMARY.md` (degradation table + verdict).
+Output: `results/scenarios_<strategy>_<from>_<to>_fee_x<mult>_slip_x<mult>/scenarios.json`
+(machine-readable, directory name reflects the ACTUAL multipliers used) and
+`SUMMARY.md` (degradation table + verdict).
 
 **Exit code contract (for CI/automation — no need to parse `SUMMARY.md`):**
 
 | Exit code | Meaning |
 |---|---|
 | `0` | ROBUST — all scenarios retain ≥ 80 % of baseline net PnL, no sign flip |
-| `1` | REJECT — a scenario sign-flips, retains < 50 %, or a stressed cell fails the read-back guard (fail-closed) |
-| `2` | Argument error — the CLI never runs |
+| `1` | REJECT — a **legitimate verdict**: a scenario sign-flips or retains < 50 % of baseline net PnL |
+| `2` | Argument error — the CLI never runs (missing/invalid args, non-positive `--fee-multiplier`/`--slippage-multiplier`, malformed or inverted `--from`/`--to`) |
 | `3` | INCONCLUSIVE — baseline produced 0 trades or non-positive net PnL |
 | `4` | CAUTION — no hard fail, but at least one scenario retains between 50 % and 80 % of baseline net PnL |
+| `5` | **Abort** — a `ScenarioError` was raised: NOT a verdict, the run itself could not be trusted. Covers baseline/subprocess failure, subprocess timeout, a non-`VALIDATED`/wrong-`execution_mode` stressed cell on read-back, and the stale-artifact/read-back guard inherited from `wfo/fold_runner.run_segment`. Distinct from `1` (REJECT) so CI can tell "the edge failed the stress test" apart from "the stress test itself could not run" |
 
 **Gate:** a finalist is judged on net `total_pnl` for each scenario versus
 baseline:
@@ -288,10 +290,11 @@ baseline:
 - **CAUTION** — no sign flip and no scenario below the 50 % floor, but at
   least one scenario is in the `[50 %, 80 %)` band — the edge survives but
   bleeds materially under stressed costs.
-- **REJECT** — any scenario sign-flips (net PnL ≤ 0), any scenario retains
-  < 50 % of baseline, or any stressed cell is not `VALIDATED` on read-back
-  (fail-closed — a non-VALIDATED cell can never produce a false ROBUST; the
-  whole run aborts with no partial report, stricter than Step 2b's
+- **REJECT** — any scenario sign-flips (net PnL ≤ 0), or any scenario
+  retains < 50 % of baseline. If any stressed cell is not `VALIDATED` on
+  read-back (fail-closed — a non-VALIDATED cell can never produce a false
+  ROBUST) the whole run **aborts with no partial report** instead (exit
+  code `5`, not a REJECT verdict — stricter than Step 2b's
   continue-and-mark).
 
 **Blocker:**
@@ -302,6 +305,9 @@ baseline:
   documented exception.
 - A **0-trade or non-positive baseline** → `INCONCLUSIVE`, not a pass. Choose
   a window/strategy that actually trades with a positive zero-stress edge.
+  The runner skips all stressed replays as soon as it detects this (early-out
+  right after the baseline replay) — it never burns the fee-shock/slippage
+  replay hours on a run that is already known to be INCONCLUSIVE.
 
 **Note:** only the taker `--fees-pct` is stressed in this slice (`run_segment`
 threads only that parameter); maker-fee stress is deferred (see design doc

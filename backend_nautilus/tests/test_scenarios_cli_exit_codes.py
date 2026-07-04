@@ -95,3 +95,77 @@ def test_arg_parse_error_returns_2_without_touching_subprocess(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--strategy", "momentum_long"])  # missing --from/--to
     assert exc_info.value.code == 2
+
+
+def test_exit_code_abort_on_scenario_error(monkeypatch, tmp_path):
+    """A `ScenarioError` abort must return a DISTINCT exit code (5), never
+    the same code as a legitimate REJECT verdict (1)."""
+    from backend_nautilus.analysis.scenarios.contracts import ScenarioError
+
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        raise ScenarioError("baseline replay failed: rc=1")
+
+    monkeypatch.setattr(cli, "run_all_scenarios", fake_run_all_scenarios)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-03-01",
+            "--to", "2026-03-05",
+            "--output", str(tmp_path / "scenarios.json"),
+            "--yes",
+        ]
+    )
+    assert rc == 5
+    assert rc != 1
+
+
+def _assert_arg_error_no_subprocess(monkeypatch, argv):
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called on an arg-parse error")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    assert exc_info.value.code == 2
+
+
+def test_zero_fee_multiplier_rejected(monkeypatch):
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        [
+            "--strategy", "momentum_long", "--from", "2026-03-01", "--to", "2026-03-05",
+            "--fee-multiplier", "0",
+        ],
+    )
+
+
+def test_negative_slippage_multiplier_rejected(monkeypatch):
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        [
+            "--strategy", "momentum_long", "--from", "2026-03-01", "--to", "2026-03-05",
+            "--slippage-multiplier", "-5",
+        ],
+    )
+
+
+def test_malformed_date_rejected(monkeypatch):
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        ["--strategy", "momentum_long", "--from", "2026-13-99", "--to", "2026-03-05"],
+    )
+
+
+def test_from_after_to_rejected(monkeypatch):
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        ["--strategy", "momentum_long", "--from", "2026-03-10", "--to", "2026-03-05"],
+    )

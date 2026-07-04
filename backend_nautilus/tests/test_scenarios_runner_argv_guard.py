@@ -93,8 +93,11 @@ def test_fee_shock_multiplies_only_fees_pct(tmp_path, monkeypatch):
     captured = {}
 
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
-        segment_label_dir = argv[argv.index("--output") + 1]
-        captured[os.path.basename(segment_label_dir)] = argv
+        # Dir names are multiplier-aware (`fee_shock_x2`, `slippage_5x_x5`,
+        # see runner._scenario_dir_name), not the bare spec name — match by
+        # prefix instead of exact dir basename.
+        segment_label_dir = os.path.basename(argv[argv.index("--output") + 1])
+        captured[segment_label_dir] = argv
         _write_synthetic_outputs_matching_argv(argv)
         return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
 
@@ -106,9 +109,14 @@ def test_fee_shock_multiplies_only_fees_pct(tmp_path, monkeypatch):
         strategies_dir="backend/signals/strategies",
     )
 
-    baseline_argv = captured["baseline"]
-    fee_argv = captured["fee_shock"]
-    slip_argv = captured["slippage_5x"]
+    def _find(prefix):
+        matches = [argv for dir_name, argv in captured.items() if dir_name.startswith(prefix)]
+        assert len(matches) == 1, f"expected exactly one dir starting with {prefix!r}, got {list(captured)}"
+        return matches[0]
+
+    baseline_argv = _find("baseline")
+    fee_argv = _find("fee_shock")
+    slip_argv = _find("slippage_5x")
 
     base_fees = float(baseline_argv[baseline_argv.index("--fees-pct") + 1])
     base_slip = float(baseline_argv[baseline_argv.index("--slippage-pct") + 1])

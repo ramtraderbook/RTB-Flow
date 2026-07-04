@@ -45,13 +45,15 @@ if PROJECT_ROOT not in sys.path:
 from backend_nautilus.analysis.scenarios.contracts import (  # noqa: E402
     ScenarioError,
     ScenarioRunIdentity,
+    ScenarioSpec,
 )
 from backend_nautilus.analysis.scenarios.report import (  # noqa: E402
     DEFAULT_SCENARIO_SPECS,
+    FEE_SHOCK_MULTIPLIER,
+    SLIPPAGE_MULTIPLIER,
     build_report,
 )
 from backend_nautilus.analysis.scenarios.runner import run_all_scenarios  # noqa: E402
-from backend_nautilus.analysis.scenarios.contracts import ScenarioSpec  # noqa: E402
 
 logger = logging.getLogger("run_scenarios_nautilus")
 
@@ -61,6 +63,12 @@ _EXIT_CODES = {
     "INCONCLUSIVE": 3,
     "CAUTION": 4,
 }
+
+# Distinct from REJECT=1: a `ScenarioError` abort (subprocess failure,
+# timeout, stale-artifact/read-back guard, non-VALIDATED cell) is a
+# fidelity-guard failure, not a legitimate REJECT verdict — see
+# docs/STRATEGY_PROMOTION_WORKFLOW.md Step 2c exit-code table.
+_EXIT_CODE_ABORT = 5
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -83,8 +91,14 @@ Examples:
     parser.add_argument("--leverage", type=int, default=5, help="Leverage. Default: 5.")
     parser.add_argument("--slippage-pct", type=float, default=0.01, help="Baseline slippage percentage. Default: 0.01.")
     parser.add_argument("--fees-pct", type=float, default=0.055, help="Baseline taker fee percentage. Default: 0.055.")
-    parser.add_argument("--fee-multiplier", type=float, default=2.0, help="Fee-shock multiplier. Default: 2.0.")
-    parser.add_argument("--slippage-multiplier", type=float, default=5.0, help="Slippage multiplier. Default: 5.0.")
+    parser.add_argument(
+        "--fee-multiplier", type=float, default=FEE_SHOCK_MULTIPLIER,
+        help=f"Fee-shock multiplier. Default: {FEE_SHOCK_MULTIPLIER}.",
+    )
+    parser.add_argument(
+        "--slippage-multiplier", type=float, default=SLIPPAGE_MULTIPLIER,
+        help=f"Slippage multiplier. Default: {SLIPPAGE_MULTIPLIER}.",
+    )
     parser.add_argument("--symbol", default="btcusdt", help="Symbol in lowercase. Default: btcusdt.")
     parser.add_argument("--data-dir", default=os.path.join(PROJECT_ROOT, "data"), help="Historical data directory.")
     parser.add_argument(
@@ -109,16 +123,38 @@ Examples:
     parser.add_argument("--dry-run", action="store_true", help="Print plan + estimate, launch nothing, exit 0.")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable DEBUG logging.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+
+    # Input validation (Fase 6C fix): reject nonsensical multipliers and
+    # malformed/inverted date windows with an argparse error (exit code 2,
+    # same contract as missing required args) instead of letting a
+    # negative/zero multiplier silently produce a negative fee/slippage
+    # into the replay, or an uncaught ValueError from a malformed date.
+    if args.fee_multiplier <= 0:
+        parser.error(f"--fee-multiplier must be > 0, got {args.fee_multiplier}")
+    if args.slippage_multiplier <= 0:
+        parser.error(f"--slippage-multiplier must be > 0, got {args.slippage_multiplier}")
+
+    try:
+        parsed_from = date.fromisoformat(args.date_from)
+        parsed_to = date.fromisoformat(args.date_to)
+    except ValueError as exc:
+        parser.error(f"invalid --from/--to date: {exc}")
+        raise  # unreachable — parser.error() raises SystemExit(2)
+
+    if parsed_from > parsed_to:
+        parser.error(f"--from ({args.date_from}) must be <= --to ({args.date_to})")
+
+    return args
 
 
-def _run_id(strategy: str, date_from: str, date_to: str) -> str:
+def _run_id(strategy: str, date_from: str, date_to: str, fee_multiplier: float, slippage_multiplier: float) -> str:
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    return f"{safe_strategy}_{date_from}_{date_to}"
+    return f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_slip_x{slippage_multiplier:g}"
 
 
 def _build_specs(fee_multiplier: float, slippage_multiplier: float) -> list[ScenarioSpec]:
-    if fee_multiplier == 2.0 and slippage_multiplier == 5.0:
+    if fee_multiplier == FEE_SHOCK_MULTIPLIER and slippage_multiplier == SLIPPAGE_MULTIPLIER:
         return list(DEFAULT_SCENARIO_SPECS)
     return [
         ScenarioSpec(name="fee_shock", fees_multiplier=fee_multiplier, slippage_multiplier=1.0),
@@ -242,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Aborted.", file=sys.stderr)
             return 1
 
-    run_id = _run_id(args.strategy, args.date_from, args.date_to)
+    run_id = _run_id(args.strategy, args.date_from, args.date_to, args.fee_multiplier, args.slippage_multiplier)
     out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 
@@ -270,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ScenarioError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return _EXIT_CODE_ABORT
 
     report = build_report(identity, baseline_metrics, scenario_results_raw)
 

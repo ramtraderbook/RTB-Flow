@@ -43,6 +43,19 @@ def test_dry_run_prints_plan_and_exits_zero_without_subprocess(monkeypatch, caps
     assert "est. wall time" in captured.out
 
 
+def test_default_multipliers_match_report_constants():
+    """CLI argparse defaults must come from the same constants module as
+    `DEFAULT_SCENARIO_SPECS` (FIX 5 — no more hardcoded 2.0/5.0 literals)."""
+    from backend_nautilus.analysis.scenarios.report import FEE_SHOCK_MULTIPLIER, SLIPPAGE_MULTIPLIER
+
+    cli = _load_cli_module()
+    args = cli._parse_args(
+        ["--strategy", "momentum_long", "--from", "2026-03-01", "--to", "2026-03-05"]
+    )
+    assert args.fee_multiplier == FEE_SHOCK_MULTIPLIER
+    assert args.slippage_multiplier == SLIPPAGE_MULTIPLIER
+
+
 def test_dry_run_shows_custom_multipliers(capsys):
     cli = _load_cli_module()
     rc = cli.main(
