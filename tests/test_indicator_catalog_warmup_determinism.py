@@ -36,11 +36,12 @@ class TestWarmupDummyTsDeterministic:
             f"Todos los llamados deben usar el mismo dummy_ts fijo "
             f"(_WARMUP_DUMMY_TS), got {ts_values}"
         )
+        assert isinstance(indicator_catalog._WARMUP_DUMMY_TS, (int, float))
 
-    def test_warmup_dummy_ts_is_fixed_constant_not_wall_clock(self) -> None:
-        """_WARMUP_DUMMY_TS debe ser una constante determinística (no derivada
-        de time.time() en import-time ni en cada llamado)."""
-        first = indicator_catalog._WARMUP_DUMMY_TS
-        second = indicator_catalog._WARMUP_DUMMY_TS
-        assert first == second
-        assert isinstance(first, (int, float))
+    # NOTE (jd-followups-hygiene F2 follow-up): a former
+    # `test_warmup_dummy_ts_is_fixed_constant_not_wall_clock` read the same
+    # module attribute twice and compared it to itself — a near-no-op that
+    # can't fail regardless of implementation. Removed; the property it
+    # claimed to prove (fixed constant, consistently used across real calls)
+    # is already fully covered by `test_warm_up_passes_fixed_dummy_ts_not_wall_clock`
+    # above, which now also asserts the type check inline.
