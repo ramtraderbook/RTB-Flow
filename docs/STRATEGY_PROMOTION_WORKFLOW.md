@@ -25,6 +25,9 @@ Each gate is a hard stop, not a recommendation.
        STRESS
         │
         ▼
+  [2c] STRESS ────── GATE: fee-shock + slippage-×5 (no sign flip, retention ≥ 50%)
+        │
+        ▼
   [3] PAPER ──────── GATE: paper/replay parity gate passes (structural match)
         │
         ▼
@@ -239,6 +242,74 @@ one — the discrimination the gate exists to provide.
 
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep".
 Helper: `scripts/latency_stress_sweep.py`. Latency isolation: `backend_nautilus/backtest/latency.py`.
+
+---
+
+## Step 2c — Stress Scenarios (Finalists Only)
+
+**Purpose:** Reruns a finalist's `VALIDATED` baseline replay under adverse
+execution-cost conditions — a fee-shock (taker `--fees-pct` ×2, e.g. a
+funding/tier regime shift) and a slippage stress (`--slippage-pct` ×5,
+Step-2b-class adverse move) — and compares each stressed replay against the
+clean baseline. This is a **documented pre-paper check, NOT server-enforced**
+(no change to `generator_routes.py` — `_classify_result`,
+`save_strategy_to_production`, `record_fresh_promotion` are untouched by
+this gate). It is a manual promotion instrument, same category as Step 2b.
+
+**Applies to:** finalists with a `VALIDATED` fresh replay (Step 1), same
+scope as Step 2b. Reuses the WFO guarded seam (`wfo/fold_runner.run_segment`)
+verbatim — every scenario is a fresh `nautilus_trade_fill` replay, never
+Cribado cache.
+
+**Run (baseline + fee-shock + slippage-×5, all fresh native replays):**
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+    scripts/run_scenarios_nautilus.py \
+    --strategy <name> \
+    --from YYYY-MM-DD --to YYYY-MM-DD \
+    --capital 500 --yes
+```
+Output: `results/scenarios_<strategy>_<from>_<to>/scenarios.json` (machine-readable)
+and `SUMMARY.md` (degradation table + verdict).
+
+**Exit code contract (for CI/automation — no need to parse `SUMMARY.md`):**
+
+| Exit code | Meaning |
+|---|---|
+| `0` | ROBUST — all scenarios retain ≥ 80 % of baseline net PnL, no sign flip |
+| `1` | REJECT — a scenario sign-flips, retains < 50 %, or a stressed cell fails the read-back guard (fail-closed) |
+| `2` | Argument error — the CLI never runs |
+| `3` | INCONCLUSIVE — baseline produced 0 trades or non-positive net PnL |
+| `4` | CAUTION — no hard fail, but at least one scenario retains between 50 % and 80 % of baseline net PnL |
+
+**Gate:** a finalist is judged on net `total_pnl` for each scenario versus
+baseline:
+- **ROBUST** — every scenario keeps ≥ 80 % of baseline net PnL, no sign flip.
+- **CAUTION** — no sign flip and no scenario below the 50 % floor, but at
+  least one scenario is in the `[50 %, 80 %)` band — the edge survives but
+  bleeds materially under stressed costs.
+- **REJECT** — any scenario sign-flips (net PnL ≤ 0), any scenario retains
+  < 50 % of baseline, or any stressed cell is not `VALIDATED` on read-back
+  (fail-closed — a non-VALIDATED cell can never produce a false ROBUST; the
+  whole run aborts with no partial report, stricter than Step 2b's
+  continue-and-mark).
+
+**Blocker:**
+- A **sign flip** under fee-shock or slippage-×5 — the edge is a cost-regime
+  mirage. Do not promote.
+- **Retention < 50 %** under either scenario — the edge is too cost-fragile
+  for a fee/slippage regime shift. Do not promote without an explicit,
+  documented exception.
+- A **0-trade or non-positive baseline** → `INCONCLUSIVE`, not a pass. Choose
+  a window/strategy that actually trades with a positive zero-stress edge.
+
+**Note:** only the taker `--fees-pct` is stressed in this slice (`run_segment`
+threads only that parameter); maker-fee stress is deferred (see design doc
+Risks). Thresholds (2.0×, 5.0×, 50 %, 80 %) are starting policy, mirroring
+Step 2b's calibrated 50 % floor.
+
+**Reference:** `backend_nautilus/analysis/scenarios/` (contracts/runner/report).
+Helper: `scripts/run_scenarios_nautilus.py`.
 
 ---
 
