@@ -108,6 +108,11 @@ class RunIdentity:
     initial_capital: float
     observed_sharpe: float  # recomputado via returns.py, NUNCA leido de metrics.json
     observed_pnl_net: float
+    # G2 (judgment-day round 1) — echo de metrics.json para que un
+    # robustness.json sea auditable despues del hecho (que fill model
+    # produjo estos trades), incluso si el source_dir original ya no existe.
+    execution_mode: str
+    validation_status: str
 
 
 @dataclass(frozen=True)

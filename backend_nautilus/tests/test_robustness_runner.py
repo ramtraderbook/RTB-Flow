@@ -78,3 +78,24 @@ def test_runner_handles_zero_trades():
         report.montecarlo.percentile_rank,
     ):
         assert np.isfinite(value)
+
+
+def test_run_identity_echoes_execution_mode_and_validation_status():
+    """G2 — RunIdentity must echo which fill model produced the underlying
+    trades, so a robustness.json is auditable after the fact even when the
+    source_dir has since been deleted or reused."""
+    inputs = RunInputs(
+        trades=[],
+        equity=[],
+        initial_capital=1000.0,
+        strategy="echo_run",
+        date_from="2026-01-01",
+        date_to="2026-01-01",
+        source_dir="/nonexistent/echo",
+        metrics={"execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
+    )
+
+    report = runner.run(inputs=inputs, seed=42, n_trials=10, n_resamples=50, n_permutations=50)
+
+    assert report.run.execution_mode == "nautilus_trade_fill"
+    assert report.run.validation_status == "VALIDATED"

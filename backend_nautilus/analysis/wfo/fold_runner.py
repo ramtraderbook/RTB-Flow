@@ -161,7 +161,13 @@ def run_segment(
         )
 
     try:
-        run_inputs = load_run(output_dir, capital_override=capital)
+        # require_fidelity=False: this call site runs its OWN guardrail #2
+        # right below (execution_mode/validation_status + stale-file
+        # cross-check against the requested strategy/window), with more
+        # specific WfoError messages. Deferring to loader.load_run's generic
+        # fail-closed default here would just wrap the same check in a less
+        # specific error before this function's own checks ever run.
+        run_inputs = load_run(output_dir, capital_override=capital, require_fidelity=False)
     except RobustnessInputError as exc:
         raise WfoError(
             f"fold {fold_id} {segment_label}: could not load replay outputs from "

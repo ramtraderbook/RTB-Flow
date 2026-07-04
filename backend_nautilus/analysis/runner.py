@@ -112,6 +112,12 @@ def run(
         initial_capital=float(inputs.initial_capital),
         observed_sharpe=float(observed_sharpe),
         observed_pnl_net=observed_pnl_net,
+        # G2 — echo raw metrics.json fidelity fields (already enforced by
+        # loader.load_run's fail-closed guard for any entry point that uses
+        # its default require_fidelity=True) so the report itself is
+        # auditable, not just the load-time gate.
+        execution_mode=str(inputs.metrics.get("execution_mode", "")),
+        validation_status=str(inputs.metrics.get("validation_status", "")),
     )
 
     # generated_at es SOLO metadata — jamas se usa en ningun calculo de

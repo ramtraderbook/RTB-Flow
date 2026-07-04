@@ -209,7 +209,11 @@ def optimize_fold(
     _scoped_rmtree(best_variant_dir, tmp_root, context="optimize_fold: best variant cleanup")
 
     capital = replay_kwargs["capital"]
-    run_inputs = load_run(best_is_seg.source_dir, capital_override=capital)
+    # require_fidelity=False: best_is_seg already passed run_segment's own
+    # guardrail #2 (execution_mode/validation_status read-back) inside
+    # fold_runner.run_segment above — this is a re-load of already-trusted
+    # data, not a fresh entry point.
+    run_inputs = load_run(best_is_seg.source_dir, capital_override=capital, require_fidelity=False)
     returns = trade_returns(run_inputs.trades, capital)
     overfit_stats = run_dsr(returns, n_trials=n_completed)
 

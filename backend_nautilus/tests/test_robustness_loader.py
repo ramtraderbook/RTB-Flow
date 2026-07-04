@@ -109,7 +109,16 @@ def test_capital_override_used_when_metrics_lacks_capital(tmp_path):
     equity_path = tmp_path / "equity.json"
 
     trades_path.write_text("[]", encoding="utf-8")
-    metrics_path.write_text(json.dumps({"strategy": "no_capital_run"}), encoding="utf-8")
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "strategy": "no_capital_run",
+                "execution_mode": "nautilus_trade_fill",
+                "validation_status": "VALIDATED",
+            }
+        ),
+        encoding="utf-8",
+    )
     equity_path.write_text("[]", encoding="utf-8")
 
     inputs = load_run(str(tmp_path), capital_override=777.0)
@@ -187,6 +196,8 @@ def test_empty_trades_does_not_raise(tmp_path):
                 "strategy": "empty_run",
                 "date_from": "2026-01-01",
                 "date_to": "2026-01-02",
+                "execution_mode": "nautilus_trade_fill",
+                "validation_status": "VALIDATED",
             }
         ),
         encoding="utf-8",
@@ -196,3 +207,64 @@ def test_empty_trades_does_not_raise(tmp_path):
     inputs = load_run(str(tmp_path))
     assert inputs.trades == []
     assert inputs.initial_capital == 500.0
+
+
+# ── G2 — fidelity guard (judgment-day round 1) ───────────────────────────────
+
+
+def _write_run(tmp_path, *, execution_mode="nautilus_trade_fill", validation_status="VALIDATED"):
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    trades_path.write_text("[]", encoding="utf-8")
+    metrics = {
+        "capital": 500.0,
+        "strategy": "fidelity_probe",
+        "date_from": "2026-01-01",
+        "date_to": "2026-01-02",
+    }
+    if execution_mode is not None:
+        metrics["execution_mode"] = execution_mode
+    if validation_status is not None:
+        metrics["validation_status"] = validation_status
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+    equity_path.write_text("[]", encoding="utf-8")
+
+
+def test_load_run_rejects_non_nautilus_trade_fill_execution_mode(tmp_path):
+    _write_run(tmp_path, execution_mode="compat_fixed_slippage")
+
+    with pytest.raises(RobustnessInputError, match="execution_mode"):
+        load_run(str(tmp_path))
+
+
+def test_load_run_rejects_non_validated_status(tmp_path):
+    _write_run(tmp_path, validation_status="WARNING")
+
+    with pytest.raises(RobustnessInputError, match="validation_status"):
+        load_run(str(tmp_path))
+
+
+def test_load_run_rejects_missing_fidelity_fields(tmp_path):
+    _write_run(tmp_path, execution_mode=None, validation_status=None)
+
+    with pytest.raises(RobustnessInputError, match="execution_mode"):
+        load_run(str(tmp_path))
+
+
+def test_load_run_accepts_valid_fidelity_fields(tmp_path):
+    _write_run(tmp_path)
+
+    inputs = load_run(str(tmp_path))
+    assert inputs.metrics["execution_mode"] == "nautilus_trade_fill"
+    assert inputs.metrics["validation_status"] == "VALIDATED"
+
+
+def test_load_run_require_fidelity_false_bypasses_guard(tmp_path):
+    _write_run(tmp_path, execution_mode="compat_fixed_slippage", validation_status="WARNING")
+
+    # Explicit opt-out — used only by internal call sites (e.g. WFO fold_runner)
+    # that perform their own, more specific fidelity guard right after.
+    inputs = load_run(str(tmp_path), require_fidelity=False)
+    assert inputs.metrics["execution_mode"] == "compat_fixed_slippage"
