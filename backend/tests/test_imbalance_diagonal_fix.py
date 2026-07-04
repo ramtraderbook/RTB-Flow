@@ -1,4 +1,4 @@
-"""Pins the forensic-audit fixes for the Imbalance indicator (Nautilus engine).
+"""Pins the forensic-audit fixes for the Imbalance indicator (legacy engine).
 
 FIX-1: diagonal_sell must reference the level BELOW (buy[n-1]), mirroring
        diagonal_buy which references the level ABOVE (sell[n+1]). The old
@@ -9,10 +9,18 @@ FIX-2: a "pure-side" price level (one side == 0, other side > 0) is the
        not dropped by the ratio-guard as if it were absent. Applies to both
        same-level zones and diagonal counts.
 
-Mirror file: backend_nautilus/tests/test_imbalance_diagonal_fix.py (Nautilus engine,
+FIX-3 (this round, judgment-day F1/F2): pure-side ratio must be a FINITE
+      sentinel (JSON-safe), not float("inf") — and diagonal pure-side
+      branches must respect the same MIN_VOL_THRESHOLD volume floor that
+      same-level zones already have.
+
+Mirror file: backend_nautilus/tests/test_imbalance_diagonal_fix.py (legacy engine,
 byte-identical assertions against backend_nautilus.indicators.orderflow.imbalance).
 """
 from __future__ import annotations
+
+import json
+import math
 
 from backend.indicators.orderflow.imbalance import ImbalanceCalculator
 
@@ -127,3 +135,110 @@ class TestPureSideImbalanceCounted:
         assert result["diagonal_sell"] == 1, (
             f"Expected diagonal_sell=1 (pure sell[110] vs buy[100]==0), got {result['diagonal_sell']}"
         )
+
+
+# ---------------------------------------------------------------------------
+# F1 (judgment-day): pure-side ratio must be a FINITE, JSON-safe sentinel
+# ---------------------------------------------------------------------------
+
+class TestPureSideRatioIsFiniteAndJsonSafe:
+    def test_pure_buy_ratio_is_finite_and_still_maximal(self):
+        """Pure-side buy zone ratio must be finite AND >= IMBALANCE_RATIO
+        (still counts as imbalance) — not float("inf")."""
+        from backend.indicators.orderflow.imbalance import IMBALANCE_RATIO
+
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=0.5, sell_vol=0.0)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        ratio = result["buy_zones"][0]["ratio"]
+        assert math.isfinite(ratio), f"Pure-side ratio must be finite, got {ratio}"
+        assert ratio >= IMBALANCE_RATIO, f"Pure-side ratio must still count as imbalance, got {ratio}"
+
+    def test_pure_sell_ratio_is_finite_and_still_maximal(self):
+        from backend.indicators.orderflow.imbalance import IMBALANCE_RATIO
+
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=0.0, sell_vol=0.5)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        ratio = result["sell_zones"][0]["ratio"]
+        assert math.isfinite(ratio), f"Pure-side ratio must be finite, got {ratio}"
+        assert ratio >= IMBALANCE_RATIO, f"Pure-side ratio must still count as imbalance, got {ratio}"
+
+    def test_zones_are_json_serializable_with_allow_nan_false(self):
+        """Proves no inf/nan reaches a strict JSON boundary (FastAPI
+        JSONResponse uses allow_nan=False and raises ValueError on inf)."""
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=0.5, sell_vol=0.0)
+        _fill_level(calc, 115.0, buy_vol=0.0, sell_vol=0.5)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        # Must not raise ValueError("Out of range float values are not JSON compliant")
+        serialized = json.dumps(
+            {"buy_zones": result["buy_zones"], "sell_zones": result["sell_zones"]},
+            allow_nan=False,
+        )
+        assert "Infinity" not in serialized
+
+
+# ---------------------------------------------------------------------------
+# F2 (judgment-day): diagonal pure-side must respect MIN_VOL_THRESHOLD floor
+# ---------------------------------------------------------------------------
+
+class TestDiagonalPureSideRespectsVolumeFloor:
+    def test_diagonal_buy_dust_below_floor_does_not_count(self):
+        """bv_curr=dust (below MIN_VOL_THRESHOLD), sv_next=0, one-sided —
+        must NOT count as diagonal_buy (was counting before the floor fix)."""
+        from backend.indicators.orderflow.imbalance import MIN_VOL_THRESHOLD
+
+        calc = ImbalanceCalculator()
+        dust = MIN_VOL_THRESHOLD / 100  # well below the floor
+        _fill_level(calc, 105.0, buy_vol=dust, sell_vol=0.0)   # level 100 (dust buy, one-sided)
+        _fill_level(calc, 115.0, buy_vol=0.01, sell_vol=0.0)   # level 110 (present, sell[n+1] == 0)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_buy"] == 0, (
+            f"Dust diagonal_buy below MIN_VOL_THRESHOLD must NOT count, got {result['diagonal_buy']}"
+        )
+
+    def test_diagonal_sell_dust_below_floor_does_not_count(self):
+        """sv_next=dust (below MIN_VOL_THRESHOLD), bv_curr=0, one-sided —
+        must NOT count as diagonal_sell."""
+        from backend.indicators.orderflow.imbalance import MIN_VOL_THRESHOLD
+
+        calc = ImbalanceCalculator()
+        dust = MIN_VOL_THRESHOLD / 100
+        _fill_level(calc, 105.0, buy_vol=0.0, sell_vol=0.01)   # level 100 (present, buy[n-1] == 0)
+        _fill_level(calc, 115.0, buy_vol=0.0, sell_vol=dust)   # level 110 (dust sell, one-sided)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_sell"] == 0, (
+            f"Dust diagonal_sell below MIN_VOL_THRESHOLD must NOT count, got {result['diagonal_sell']}"
+        )
+
+    def test_diagonal_buy_at_floor_still_counts(self):
+        """Volume exactly at/above MIN_VOL_THRESHOLD + one-sided must still count."""
+        from backend.indicators.orderflow.imbalance import MIN_VOL_THRESHOLD
+
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=MIN_VOL_THRESHOLD, sell_vol=0.0)
+        _fill_level(calc, 115.0, buy_vol=0.01, sell_vol=0.0)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_buy"] == 1, (
+            f"Diagonal_buy at/above MIN_VOL_THRESHOLD must still count, got {result['diagonal_buy']}"
+        )
+
+    def test_diagonal_both_zero_does_not_count(self):
+        """F3: both sides zero (no volume at all in the pair) must NOT count
+        as diagonal imbalance in either direction."""
+        calc = ImbalanceCalculator()
+        # Force both adjacent levels to exist in the footprint dict with zero
+        # volume on both sides (defaultdict entries, no trades contributed).
+        calc._footprint["5m"][100.0]
+        calc._footprint["5m"][110.0]
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_buy"] == 0, f"Both-zero pair must not count diagonal_buy, got {result['diagonal_buy']}"
+        assert result["diagonal_sell"] == 0, f"Both-zero pair must not count diagonal_sell, got {result['diagonal_sell']}"
