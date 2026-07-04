@@ -884,6 +884,30 @@ class YAMLSignalStrategy(Strategy):
             self._process_exit_inline(exit_sig)
             return exit_sig.close_pct >= 100.0
 
+        # Native mode: guard against RE-DISPATCHING a duplicate order for an
+        # exit that is already in flight and unconfirmed (bugfix — regression
+        # introduced by the dea38e8 condition-exit-suspension fix, which
+        # widened _pending_native_exit_blocks_conditions() to let a partial
+        # (close_pct < 100) pending fall through so it wouldn't suspend the
+        # macro condition check. That widening is still correct for THAT
+        # purpose, but it also let a genuinely DISPATCHED partial MARKET exit
+        # (source != "bracket_fill", submitted by _submit_native_exit) get
+        # RE-SUBMITTED by a second _check_exit_at_price call on the same price
+        # (bar low->high->close loop, or a zero-range bar) before
+        # PositionChanged/PositionClosed/rejection resolves the first one —
+        # two orders instead of one. A bracket_fill pending is exchange-owned
+        # (not dispatched by us) and must not gate this. Only suppress when
+        # the incoming signal is the SAME reason as the already-pending one —
+        # a genuinely DIFFERENT signal (e.g. max_hold_time escalating over an
+        # in-flight TP1 partial, dea38e8's scenario) must still go through.
+        pending = self._pending_native_exit
+        if (
+            pending is not None
+            and pending.get("source") != "bracket_fill"
+            and pending.get("reason") == exit_sig.reason
+        ):
+            return False
+
         exit_submitted = self._submit_native_exit(exit_sig, price, timestamp)
         return bool(exit_submitted and exit_sig.close_pct >= 100.0)
 
