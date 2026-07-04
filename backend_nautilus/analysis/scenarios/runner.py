@@ -65,6 +65,7 @@ def _scenario_dir_name(spec: ScenarioSpec) -> str:
 def run_baseline(
     identity: ScenarioRunIdentity,
     output_dir: str,
+    out_root: str,
     *,
     symbol: str = "btcusdt",
     data_dir: str = "data",
@@ -88,6 +89,7 @@ def run_baseline(
             data_dir=data_dir,
             strategies_dir=strategies_dir,
             output_dir=output_dir,
+            out_root=out_root,
             seconds_per_day=seconds_per_day,
             timeout_safety=timeout_safety,
             fixed_overhead_s=fixed_overhead_s,
@@ -103,6 +105,7 @@ def run_scenario(
     spec: ScenarioSpec,
     identity: ScenarioRunIdentity,
     output_dir: str,
+    out_root: str,
     *,
     symbol: str = "btcusdt",
     data_dir: str = "data",
@@ -132,6 +135,7 @@ def run_scenario(
             data_dir=data_dir,
             strategies_dir=strategies_dir,
             output_dir=output_dir,
+            out_root=out_root,
             seconds_per_day=seconds_per_day,
             timeout_safety=timeout_safety,
             fixed_overhead_s=fixed_overhead_s,
@@ -161,7 +165,7 @@ def run_all_scenarios(
     """
     baseline_dir = os.path.join(output_root, "baseline")
     _scoped_rmtree(baseline_dir, output_root, context="run_all_scenarios: baseline cleanup")
-    baseline_metrics = run_baseline(identity, baseline_dir, **kwargs)
+    baseline_metrics = run_baseline(identity, baseline_dir, output_root, **kwargs)
 
     if baseline_metrics.total_trades == 0 or baseline_metrics.total_pnl <= 0:
         return baseline_metrics, []
@@ -170,7 +174,7 @@ def run_all_scenarios(
     for spec in specs:
         scenario_dir = os.path.join(output_root, _scenario_dir_name(spec))
         _scoped_rmtree(scenario_dir, output_root, context=f"run_all_scenarios: '{spec.name}' cleanup")
-        stressed_metrics = run_scenario(spec, identity, scenario_dir, **kwargs)
+        stressed_metrics = run_scenario(spec, identity, scenario_dir, output_root, **kwargs)
         results.append((spec, stressed_metrics))
 
     return baseline_metrics, results

@@ -116,6 +116,7 @@ def run_segment(
     data_dir: str,
     strategies_dir: str,
     output_dir: str,
+    out_root: str,
     seconds_per_day: float,
     timeout_safety: float,
     fixed_overhead_s: float,
@@ -123,17 +124,23 @@ def run_segment(
     fold_id: int,
     segment_label: str,
 ) -> SegmentMetrics:
-    # G5 (judgment-day round 1) — pre-clean, mirroring `scenarios/runner.py`'s
-    # `_scoped_rmtree`. `os.makedirs(..., exist_ok=True)` alone never removes
-    # a stale `metrics.json`/`trades.json` left over from a prior run of this
-    # exact (deterministic, timestamp-free) output_dir — this guarantees the
-    # fresh replay always writes into an empty dir. Scoped against this
-    # segment's own parent dir (its immediate one-level-up), so a bad path
-    # can never escape into an unrelated directory.
+    # G5 (judgment-day round 1, hardened in round 2) — pre-clean, mirroring
+    # `scenarios/runner.py`'s `_scoped_rmtree`. `os.makedirs(..., exist_ok=True)`
+    # alone never removes a stale `metrics.json`/`trades.json` left over from
+    # a prior run of this exact (deterministic, timestamp-free) output_dir —
+    # this guarantees the fresh replay always writes into an empty dir.
+    #
+    # Round-2 fix: scoping against `output_dir`'s OWN parent (derived from the
+    # same, possibly-bad, input) is near-vacuous — it only catches a leaf
+    # symlink, never a wrong-but-real path, because the "unrelated directory"
+    # IS the scope itself in that case. Scope against `out_root`, an
+    # INDEPENDENT run root supplied by the caller (same pattern as
+    # `optimizer.py::_scoped_rmtree` and `scenarios/runner.py::_scoped_rmtree`),
+    # so a bad `output_dir` genuinely has to escape a directory it was not
+    # derived from to be caught.
     output_dir_abs = os.path.abspath(output_dir)
-    parent_dir = os.path.dirname(output_dir_abs)
     _scoped_rmtree(
-        output_dir_abs, parent_dir, context=f"fold {fold_id} {segment_label}: pre-clean"
+        output_dir_abs, out_root, context=f"fold {fold_id} {segment_label}: pre-clean"
     )
     os.makedirs(output_dir, exist_ok=True)
 
@@ -302,6 +309,7 @@ def run_fold(
         data_dir=data_dir,
         strategies_dir=strategies_dir,
         output_dir=is_dir,
+        out_root=out_root,
         seconds_per_day=seconds_per_day,
         timeout_safety=timeout_safety,
         fixed_overhead_s=fixed_overhead_s,
@@ -321,6 +329,7 @@ def run_fold(
         data_dir=data_dir,
         strategies_dir=strategies_dir,
         output_dir=oos_dir,
+        out_root=out_root,
         seconds_per_day=seconds_per_day,
         timeout_safety=timeout_safety,
         fixed_overhead_s=fixed_overhead_s,

@@ -274,6 +274,7 @@ def _run_segment_kwargs(tmp_path, **overrides):
         data_dir="data",
         strategies_dir="backend/signals/strategies",
         output_dir=str(tmp_path / "seg_out"),
+        out_root=str(tmp_path),
         seconds_per_day=161.0,
         timeout_safety=3.0,
         fixed_overhead_s=600.0,
