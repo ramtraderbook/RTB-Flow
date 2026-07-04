@@ -95,6 +95,14 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
         help="Fixed per-replay startup overhead (data load, warmup, indicator seeding) added to "
         "the timeout and wall-time estimate, on top of the per-day term. Default: 600.0 (10 min).",
     )
+    parser.add_argument(
+        "--timeout-safety",
+        type=float,
+        default=3.0,
+        help="Safety multiplier applied to the per-day term of the per-segment subprocess "
+        "timeout (does not affect the printed wall-time estimate). Increase if real replays "
+        "are hitting timeouts. Default: 3.0.",
+    )
     parser.add_argument("--output", default=None, help="Output wfo.json path. Default: results/wfo_<run_id>/wfo.json.")
     parser.add_argument("--dry-run", action="store_true", help="Print fold plan + estimate, launch nothing, exit 0.")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
@@ -232,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                     out_root=out_root,
                     seconds_per_day=args.seconds_per_day,
                     fixed_overhead_s=args.fixed_overhead_s,
+                    timeout_safety=args.timeout_safety,
                 )
             )
         except WfoError as exc:

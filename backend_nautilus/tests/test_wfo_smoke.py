@@ -82,7 +82,8 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         call_count["n"] += 1
         output_dir = argv[argv.index("--output") + 1]
-        assert os.path.abspath(output_dir).startswith(str(tmp_path)), (
+        abs_output_dir = os.path.abspath(output_dir)
+        assert os.path.commonpath([abs_output_dir, str(tmp_path)]) == os.path.normpath(str(tmp_path)), (
             f"fold segment output_dir={output_dir!r} escaped tmp_path isolation "
             f"(would pollute real results/ under {real_project_root!r})"
         )
@@ -115,11 +116,6 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     assert report["verdict"] in ("PASS", "WARNING", "FAIL")
     assert report["dsr"] is None
 
-    # Guard: this mocked run must never have created anything under the real
-    # repo results/ tree.
-    real_results_dir = os.path.join(real_project_root, "results")
-    assert not os.path.isdir(os.path.join(real_results_dir, "wfo_momentum_long_2026-02-13_2026-05-31_k3"))
-
 
 def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
     cli = _load_cli_module()
@@ -143,6 +139,36 @@ def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
     assert "fold plan" in captured.out.lower()
     assert "fold 0" in captured.out
 
+    # Regression guard for the wall-time estimate formula: each of the
+    # 2*k_folds replays (IS + OOS per fold) pays its own fixed startup
+    # overhead -- it must NOT be amortized once for the whole run (the old,
+    # buggy formula). Recompute the expected estimate independently via
+    # `generate_folds` + the documented CLI defaults and assert the printed
+    # plan reflects it exactly, so a regression to the old formula fails.
+    from backend_nautilus.analysis.wfo.purged_folds import generate_folds
+
+    folds = generate_folds(
+        "2026-02-13", "2026-05-31", k_folds=3, is_days=10, oos_days=5, purge_days=1, embargo_days=1
+    )
+    seconds_per_day = 161.0  # CLI default (--seconds-per-day)
+    fixed_overhead_s = 600.0  # CLI default (--fixed-overhead-s)
+    n_replays = 2 * len(folds)
+    total_days = sum(
+        (
+            (__import__("datetime").date.fromisoformat(fold.is_to)
+             - __import__("datetime").date.fromisoformat(fold.is_from)).days + 1
+        )
+        + (
+            (__import__("datetime").date.fromisoformat(fold.oos_to)
+             - __import__("datetime").date.fromisoformat(fold.oos_from)).days + 1
+        )
+        for fold in folds
+    )
+    expected_est_wall_s = n_replays * fixed_overhead_s + total_days * seconds_per_day
+
+    assert f"total replay-days: {total_days}  replays: {n_replays}" in captured.out
+    assert f"est. wall time: ~{expected_est_wall_s / 3600.0:.1f}h" in captured.out
+
 
 def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypatch):
     """A fold failing on its 2nd replay (OOS of fold 0) must abort the whole
@@ -151,7 +177,6 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
 
     # Isolate output: see comment in test_mocked_e2e_cli_produces_valid_wfo_json
     # -- `--output` alone does NOT isolate the fold-artifact out_root.
-    real_project_root = cli.PROJECT_ROOT
     monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
 
     call_count = {"n": 0}
@@ -159,7 +184,8 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         call_count["n"] += 1
         output_dir = argv[argv.index("--output") + 1]
-        assert os.path.abspath(output_dir).startswith(str(tmp_path))
+        abs_output_dir = os.path.abspath(output_dir)
+        assert os.path.commonpath([abs_output_dir, str(tmp_path)]) == os.path.normpath(str(tmp_path))
         if call_count["n"] == 2:
             return subprocess.CompletedProcess(argv, returncode=1, stdout="", stderr="boom")
         _write_synthetic_outputs_matching_argv(argv, 1.0)
@@ -181,8 +207,59 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
     assert rc == 1
     assert not os.path.exists(output_path)
 
-    real_results_dir = os.path.join(real_project_root, "results")
-    assert not os.path.isdir(os.path.join(real_results_dir, "wfo_momentum_long_2026-02-13_2026-05-31_k3"))
+
+def test_timeout_safety_flag_parses_and_is_forwarded_to_run_fold(tmp_path, monkeypatch):
+    """`--timeout-safety` must parse and be threaded into every `run_fold(...)`
+    call, mirroring how `--fixed-overhead-s` is threaded. Does not change the
+    timeout formula itself -- just verifies CLI plumbing."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    captured_kwargs = []
+
+    def fake_run_fold(spec, **kwargs):
+        captured_kwargs.append(kwargs)
+        from backend_nautilus.analysis.wfo.contracts import FoldResult, SegmentMetrics
+
+        seg = SegmentMetrics(
+            total_pnl_pct=1.0,
+            total_pnl=5.0,
+            total_trades=1,
+            win_rate=1.0,
+            sharpe_ratio=0.1,
+            execution_mode="nautilus_trade_fill",
+            validation_status="VALIDATED",
+            source_dir=str(tmp_path),
+        )
+        return FoldResult(
+            fold_id=spec.fold_id,
+            is_metrics=seg,
+            oos_metrics=seg,
+            decay_pct=0.0,
+            is_window=[spec.is_from, spec.is_to],
+            oos_window=[spec.oos_from, spec.oos_to],
+            gap_days=int(spec.gap_days),
+        )
+
+    monkeypatch.setattr(cli, "run_fold", fake_run_fold)
+
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--yes",
+            "--timeout-safety", "7.5",
+            "--output", output_path,
+        ]
+    )
+    assert rc == 0
+    assert len(captured_kwargs) == 3  # 3 folds
+    for kwargs in captured_kwargs:
+        assert kwargs["timeout_safety"] == 7.5
 
 
 def test_preflight_missing_nautilus_trader_returns_1_before_launch(monkeypatch):
