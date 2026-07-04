@@ -123,6 +123,34 @@ export function reorderArray(order: string[], from: number, to: number): string[
   return next
 }
 
+/**
+ * Reorders `activeId` relative to `overId` within the VISIBLE subsequence
+ * (`visibleIds`) of `fullOrder`, then splices the result back into the full
+ * order in-place — hidden ids (present in `fullOrder` but absent from
+ * `visibleIds`) keep their absolute slot instead of being displaced by the
+ * splice (R7: a hidden panel restores its last known position).
+ *
+ * No-op (returns `fullOrder` unchanged, by reference) when `activeId` /
+ * `overId` are equal or either is missing from `visibleIds` — this mirrors
+ * the guard `onDragEnd` would otherwise need to apply before calling this.
+ */
+export function reorderVisibleWithinFull(
+  fullOrder: string[],
+  visibleIds: string[],
+  activeId: string,
+  overId: string
+): string[] {
+  if (activeId === overId) return fullOrder
+
+  const visFrom = visibleIds.indexOf(activeId)
+  const visTo = visibleIds.indexOf(overId)
+  if (visFrom === -1 || visTo === -1) return fullOrder
+
+  const reorderedVisible = reorderArray(visibleIds, visFrom, visTo)
+  let visIdx = 0
+  return fullOrder.map((id) => (visibleIds.includes(id) ? reorderedVisible[visIdx++] : id))
+}
+
 const useWorkspaceStore = create<WorkspaceState>()((set) => {
   const initial = load()
 

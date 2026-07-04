@@ -85,7 +85,11 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     try {
       e.currentTarget.releasePointerCapture(e.pointerId)
     } catch { /* ignore — capture may already be released */ }
-    setSize(panelId, drag.lastHeight)
+    // Only persist when the pointer actually moved — a plain click on the
+    // resize handle (no drag) must not write a size to the store.
+    if (drag.lastHeight !== drag.startHeight) {
+      setSize(panelId, drag.lastHeight)
+    }
     // Clear the local live value so future renders derive height from the
     // store (savedHeight) — otherwise "Reset layout" would not visibly
     // reset a panel resized this session (F1).

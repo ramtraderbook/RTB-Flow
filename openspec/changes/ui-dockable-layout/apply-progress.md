@@ -100,4 +100,55 @@ Net: +5 tests (F1 x1, F3 x1, F4 x1, F2 x1, F5 x1), 0 new files, 0 regressions.
 - `frontend/src/stores/workspaceStore.ts` (F3)
 - `frontend/src/stores/workspaceStore.test.ts` (F3 test)
 - `frontend/src/pages/TradingPage.tsx` (F2, F5, F6, F8)
+
+## Final polish (re-judge P1/P2)
+
+Applied after a second re-judge pass on top of the fixes above.
+
+- **P1 (MEDIUM, fixed)** — `handleCol5DragEnd` in `TradingPage.tsx` computed
+  the visible-subsequence reorder inline, and `TradingPage.test.tsx` re-implemented
+  the same splice inline to test a COPY of the logic — a regression in the
+  real handler would not have been caught. Fixed: extracted the logic into an
+  exported pure function `reorderVisibleWithinFull(fullOrder, visibleIds,
+  activeId, overId)` next to `reorderArray` in `workspaceStore.ts`.
+  `handleCol5DragEnd` is now a thin adapter that guards `!over` and delegates
+  to the pure function. Added direct unit tests in `workspaceStore.test.ts`:
+  visible-subsequence reorder with a hidden panel keeping its slot, adjacent
+  swap with no hidden panel, `activeId === overId` no-op, unknown id
+  no-op/unchanged, and a set-equality assertion that no id is ever dropped or
+  duplicated.
+
+- **P2 (LOW, fixed)** — `PanelShell.tsx`'s `onResizePointerUp` always called
+  `setSize(panelId, drag.lastHeight)`, even for a plain click with no
+  movement (persisting a size the user never asked to change). Fixed: guard
+  the `setSize` call with `drag.lastHeight !== drag.startHeight`; `liveHeight`
+  is still cleared to `null` unconditionally. Added
+  `PanelShell.test.tsx` tests: pointerdown -> pointerup with no move does not
+  persist a size, and a real move still persists.
+
+### Test results after final polish
+
+```
+npm test
+ Test Files  36 passed (36)
+      Tests  291 passed (291)
+```
+
+Baseline before this pass: 36 files / 284 tests. Net: +7 tests (P1 x5,
+P2 x2), 0 new files, 0 regressions. FIXED-mode regression guard
+(`TradingPage.test.tsx` — "fixed mode (default): renders col5 panels in
+registry order...") still passes unchanged.
+
+### Files changed (final polish)
+
+- `frontend/src/stores/workspaceStore.ts` — added exported
+  `reorderVisibleWithinFull` pure function
+- `frontend/src/stores/workspaceStore.test.ts` — added direct unit tests for
+  `reorderVisibleWithinFull`
+- `frontend/src/pages/TradingPage.tsx` — `handleCol5DragEnd` now delegates to
+  `reorderVisibleWithinFull` instead of inlining the splice
+- `frontend/src/components/layout/PanelShell.tsx` — guard `setSize` in
+  `onResizePointerUp` on actual movement
+- `frontend/src/components/layout/PanelShell.test.tsx` — added no-move /
+  real-move tests for the resize-persist guard
 - `frontend/src/pages/TradingPage.test.tsx` (F2, F5 tests)

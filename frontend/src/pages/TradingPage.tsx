@@ -4,7 +4,7 @@ import { DndContext, closestCenter, useSensor, useSensors, PointerSensor, Keyboa
 import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
-import useWorkspaceStore, { reorderArray } from '../stores/workspaceStore'
+import useWorkspaceStore, { reorderVisibleWithinFull } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
@@ -365,27 +365,20 @@ export default function TradingPage() {
   // F5: the drag surface only shows the VISIBLE subsequence
   // (`dockableCol5Panels`), so indices must be computed against that
   // subsequence — not the full persisted `workspaceOrder` — otherwise a
-  // hidden panel sitting between two visible ones would get displaced by
-  // reorderArray's splice (its index shifts even though the user never saw
-  // or dragged it). Reorder the visible subsequence, then splice the result
-  // back into the full order in-place (hidden ids keep their absolute slot),
-  // honoring "hidden panel restores its last known position" (R7).
+  // hidden panel sitting between two visible ones would get displaced by the
+  // splice (its index shifts even though the user never saw or dragged it).
+  // Thin adapter over the pure `reorderVisibleWithinFull` helper (unit-tested
+  // directly in workspaceStore.test.ts), which reorders the visible
+  // subsequence and splices the result back into the full order in-place
+  // (hidden ids keep their absolute slot), honoring "hidden panel restores
+  // its last known position" (R7).
   function handleCol5DragEnd(event: DragEndEvent) {
     const { active, over } = event
-    if (!over || active.id === over.id) return
+    if (!over) return
 
     const visibleIds = dockableCol5Panels.map((t) => t.panelId)
-    const activeId = String(active.id)
-    const overId = String(over.id)
-    const visFrom = visibleIds.indexOf(activeId)
-    const visTo = visibleIds.indexOf(overId)
-    if (visFrom === -1 || visTo === -1) return
-
-    const reorderedVisible = reorderArray(visibleIds, visFrom, visTo)
-    let visIdx = 0
-    const nextOrder = workspaceOrder.map((id) =>
-      visibleIds.includes(id) ? reorderedVisible[visIdx++] : id
-    )
+    const nextOrder = reorderVisibleWithinFull(workspaceOrder, visibleIds, String(active.id), String(over.id))
+    if (nextOrder === workspaceOrder) return
     reorderWorkspace(nextOrder)
   }
 

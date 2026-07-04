@@ -80,6 +80,30 @@ describe('PanelShell', () => {
     expect(shell.style.height).toBe('')
   })
 
+  // Re-judge P2: a plain click on the resize handle (pointerdown -> pointerup,
+  // no pointermove in between) must not persist a size — only an actual drag
+  // (height changed) should write to the store.
+  it('a plain click on the resize handle (no move) does not persist a size', () => {
+    renderShell('panel-test')
+    const handle = document.querySelector('[data-resize-handle="panel-test"]') as HTMLElement
+
+    fireEvent.pointerDown(handle, { clientY: 100 })
+    fireEvent.pointerUp(handle, { clientY: 100 })
+
+    expect(useWorkspaceStore.getState().sizes['panel-test']).toBeUndefined()
+  })
+
+  it('a real move (pointerdown -> pointermove -> pointerup) still persists the size', () => {
+    renderShell('panel-test')
+    const handle = document.querySelector('[data-resize-handle="panel-test"]') as HTMLElement
+
+    fireEvent.pointerDown(handle, { clientY: 100 })
+    fireEvent.pointerMove(handle, { clientY: 250, buttons: 1 })
+    fireEvent.pointerUp(handle, { clientY: 250 })
+
+    expect(useWorkspaceStore.getState().sizes['panel-test']?.height).toBeGreaterThan(0)
+  })
+
   // F4: a pointermove that fires without an active drag (e.g. after
   // pointercancel, or a stray hover event with no buttons held) must not
   // silently resize the panel.

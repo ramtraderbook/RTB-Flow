@@ -45,6 +45,50 @@ describe('workspaceStore — reorderArray (pure reducer)', () => {
   })
 })
 
+describe('workspaceStore — reorderVisibleWithinFull (pure, F5)', () => {
+  it('drags a visible panel past another over a hidden panel, keeping the hidden slot', async () => {
+    const { reorderVisibleWithinFull } = await import('./workspaceStore')
+    const fullOrder = ['A', 'hidden', 'B']
+    const visibleIds = ['A', 'B']
+    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'B')
+    expect(next).toEqual(['B', 'hidden', 'A'])
+    // Hidden panel keeps its absolute slot (index 1).
+    expect(next.indexOf('hidden')).toBe(1)
+  })
+
+  it('swaps two adjacent visible panels with no hidden panel in the mix', async () => {
+    const { reorderVisibleWithinFull } = await import('./workspaceStore')
+    const fullOrder = ['A', 'B', 'C']
+    const visibleIds = ['A', 'B', 'C']
+    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'B')).toEqual(['B', 'A', 'C'])
+  })
+
+  it('is a no-op when activeId === overId', async () => {
+    const { reorderVisibleWithinFull } = await import('./workspaceStore')
+    const fullOrder = ['A', 'hidden', 'B']
+    const visibleIds = ['A', 'B']
+    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'A')
+    expect(next).toBe(fullOrder)
+  })
+
+  it('returns the input unchanged when activeId or overId is unknown', async () => {
+    const { reorderVisibleWithinFull } = await import('./workspaceStore')
+    const fullOrder = ['A', 'hidden', 'B']
+    const visibleIds = ['A', 'B']
+    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'ghost', 'B')).toBe(fullOrder)
+    expect(reorderVisibleWithinFull(fullOrder, visibleIds, 'A', 'ghost')).toBe(fullOrder)
+  })
+
+  it('never drops or duplicates an id, regardless of hidden panel positions', async () => {
+    const { reorderVisibleWithinFull } = await import('./workspaceStore')
+    const fullOrder = ['A', 'hidden1', 'B', 'hidden2', 'C']
+    const visibleIds = ['A', 'B', 'C']
+    const next = reorderVisibleWithinFull(fullOrder, visibleIds, 'C', 'A')
+    expect(next).toHaveLength(fullOrder.length)
+    expect(new Set(next)).toEqual(new Set(fullOrder))
+  })
+})
+
 describe('workspaceStore — default load', () => {
   it('produces order = defaultOrder() and sizes = {} when the key is absent', async () => {
     const useWorkspaceStore = await freshStore()
