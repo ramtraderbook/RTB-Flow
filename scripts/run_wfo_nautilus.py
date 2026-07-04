@@ -56,6 +56,21 @@ from backend_nautilus.analysis.wfo.report import build_report  # noqa: E402
 
 logger = logging.getLogger("run_wfo_nautilus")
 
+# G10 (judgment-day round 1) — semantic exit codes, consistent with
+# `run_scenarios_nautilus.py`'s `_EXIT_CODES`/`_EXIT_CODE_ABORT`: the CLI
+# used to conflate a legitimate FAIL verdict with a `WfoError` abort
+# (subprocess/fidelity failure), both returning bare `1`.
+_EXIT_CODES = {
+    "PASS": 0,
+    "WARNING": 4,
+    "FAIL": 1,
+}
+
+# Distinct from FAIL=1: a `WfoError` abort (subprocess failure, timeout,
+# stale-artifact/read-back fidelity guard, missing nautilus_trader, etc.)
+# is a fidelity-guard/environment failure, not a legitimate FAIL verdict.
+_EXIT_CODE_ABORT = 5
+
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
@@ -309,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except WfoError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return _EXIT_CODE_ABORT
 
     est_wall_s = _print_fold_plan(
         folds,
@@ -330,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             "scripts/run_wfo_nautilus.py ...",
             file=sys.stderr,
         )
-        return 1
+        return _EXIT_CODE_ABORT
 
     n_replays_prompt = (len(folds) * args.n_trials + len(folds)) if args.optimize else (2 * len(folds))
     if not args.yes:
@@ -369,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             base_dict = _load_base_strategy_dict(args.strategies_dir, args.strategy)
         except WfoError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
+            return _EXIT_CODE_ABORT
         space = search_space.build_space(base_dict)
         tmp_root = os.path.join(out_root, "_trials_tmp")
 
@@ -421,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except WfoError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
+            return _EXIT_CODE_ABORT
 
     identity = WfoRunIdentity(
         strategy=args.strategy,
@@ -448,7 +463,10 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("wfo.json written to %s", output_path)
     _print_summary(report)
-    return 0
+    # G10 (judgment-day round 1) — semantic exit code from the verdict
+    # (PASS=0/WARNING=4/FAIL=1), consistent with run_scenarios_nautilus.py's
+    # promotion-gate mapping, instead of an unconditional 0.
+    return _EXIT_CODES.get(report.verdict, 1)
 
 
 if __name__ == "__main__":
