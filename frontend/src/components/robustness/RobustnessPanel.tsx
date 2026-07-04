@@ -98,6 +98,27 @@ const styles = {
   },
 }
 
+/**
+ * Normalizes a FastAPI error `detail` field into a renderable string.
+ * FastAPI's 422 validation errors return `detail` as an ARRAY of
+ * `{loc, msg, type}` objects — rendering that array directly as a React
+ * child crashes with "Objects are not valid as a React child". Other error
+ * paths (e.g. HTTPException) return `detail` as a plain string.
+ */
+function normalizeErrorDetail(detail: unknown, status: number): string {
+  if (Array.isArray(detail)) {
+    const joined = detail
+      .map((e: any) => (e && typeof e === 'object' ? e.msg : String(e)))
+      .filter(Boolean)
+      .join('; ')
+    return joined || `HTTP ${status}`
+  }
+  if (typeof detail === 'string' && detail) {
+    return detail
+  }
+  return `HTTP ${status}`
+}
+
 function RobustnessPanel() {
   const [sourceDir, setSourceDir] = useState('')
   const [nTrials, setNTrials] = useState('')
@@ -146,8 +167,12 @@ function RobustnessPanel() {
         return
       }
       if (!r.ok) {
+        // A transient 5xx (or any other non-ok, non-404 response) must NOT
+        // leave the form permanently locked: clear the running state so the
+        // form becomes relaunchable, and surface a re-runnable error.
         stopPolling()
-        setError(`Status: HTTP ${r.status}`)
+        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
         return
       }
       const j = await r.json()
@@ -160,8 +185,13 @@ function RobustnessPanel() {
         setError(j.error || 'Robustness job failed')
       }
     } catch (e: any) {
+      // A network-level failure (connection refused/reset, etc.) is the
+      // realistic shape of a backend restart — it never reaches the 404
+      // branch. Treat it the same way: stop polling, unlock the form, and
+      // surface a re-runnable message.
       stopPolling()
-      setError(`Status: ${e.message}`)
+      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
     }
   }
 
@@ -210,7 +240,7 @@ function RobustnessPanel() {
       })
       if (!r.ok) {
         const detail = await r.json().catch(() => ({}))
-        const msg = detail.detail || `HTTP ${r.status}`
+        const msg = normalizeErrorDetail(detail.detail, r.status)
         if (r.status === 422) {
           setFormError(msg)
         } else {

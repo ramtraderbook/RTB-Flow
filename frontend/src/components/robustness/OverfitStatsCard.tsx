@@ -75,7 +75,7 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
 
       <div style={styles.row}>
         <span style={styles.label}>N trials</span>
-        <span style={styles.value}>{n_trials ?? '—'}</span>
+        <span style={styles.value}>{n_trials == null ? '—' : formatNumber(n_trials, 0)}</span>
       </div>
       <div style={styles.row}>
         <span style={styles.label}>Sharpe</span>
@@ -117,7 +117,7 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
 
       <div style={styles.row}>
         <span style={styles.label}>PBO n splits</span>
-        <span style={styles.value}>{pbo_n_splits ?? '—'}</span>
+        <span style={styles.value}>{pbo_n_splits == null ? '—' : formatNumber(pbo_n_splits, 0)}</span>
       </div>
     </div>
   )

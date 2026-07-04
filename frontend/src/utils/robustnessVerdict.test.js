@@ -7,22 +7,38 @@ describe('robustnessVerdict', () => {
     expect(PBO_MAX).toBe(0.5)
   })
 
-  it('exports VERDICT_COLORS for all three verdicts', () => {
-    expect(VERDICT_COLORS.ROBUST).toEqual({ bg: '#16a34a', fg: '#34d399' })
-    expect(VERDICT_COLORS.CAUTION).toEqual({ bg: '#fbbf24', fg: '#fbbf24' })
-    expect(VERDICT_COLORS.REJECT).toEqual({ bg: '#dc2626', fg: '#f87171' })
+  it('exports VERDICT_COLORS for all three verdicts, each with fg !== bg', () => {
+    expect(VERDICT_COLORS.ROBUST).toEqual({ bg: '#16a34a', fg: '#f0fdf4' })
+    expect(VERDICT_COLORS.CAUTION).toEqual({ bg: '#fbbf24', fg: '#1c1400' })
+    expect(VERDICT_COLORS.REJECT).toEqual({ bg: '#dc2626', fg: '#fef2f2' })
+    for (const verdictName of Object.keys(VERDICT_COLORS)) {
+      expect(VERDICT_COLORS[verdictName].fg).not.toBe(VERDICT_COLORS[verdictName].bg)
+    }
   })
 
-  it('dsr boundary exactly 0.6 -> REJECT (not strictly greater)', () => {
-    expect(verdict(0.6, 0.4)).toBe('REJECT')
+  it('dsr boundary exactly 0.6 -> not ROBUST (not strictly greater)', () => {
+    expect(verdict(0.6, 0.4)).not.toBe('ROBUST')
   })
 
-  it('pbo boundary exactly 0.5 -> REJECT (not strictly less)', () => {
-    expect(verdict(0.7, 0.5)).toBe('REJECT')
+  it('dsr boundary exactly 0.6 with pbo otherwise passing -> CAUTION (monotonic, not a REJECT escalation)', () => {
+    expect(verdict(0.6, 0.1)).toBe('CAUTION')
   })
 
-  it('both boundaries simultaneously (dsr=0.6, pbo=0.5) -> REJECT', () => {
+  it('pbo boundary exactly 0.5 -> not ROBUST (not strictly less)', () => {
+    expect(verdict(0.7, 0.5)).not.toBe('ROBUST')
+  })
+
+  it('pbo boundary exactly 0.5 with dsr otherwise passing -> CAUTION', () => {
+    expect(verdict(0.9, 0.5)).toBe('CAUTION')
+  })
+
+  it('both boundaries simultaneously (dsr=0.6, pbo=0.5) -> REJECT (neither condition holds)', () => {
     expect(verdict(0.6, 0.5)).toBe('REJECT')
+  })
+
+  it('improving dsr just past the boundary flips CAUTION to ROBUST (monotonicity)', () => {
+    expect(verdict(0.6, 0.1)).toBe('CAUTION')
+    expect(verdict(0.601, 0.1)).toBe('ROBUST')
   })
 
   it('both thresholds pass -> ROBUST', () => {

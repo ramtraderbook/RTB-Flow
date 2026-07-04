@@ -233,6 +233,77 @@ describe('RobustnessPanel', () => {
     expect(await screen.findByText('n_trials required')).toBeInTheDocument()
   })
 
+  it('422 response with the real FastAPI array-shaped detail renders a readable string, no crash', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/robustness/run': {
+        ok: false,
+        status: 422,
+        body: {
+          detail: [
+            { loc: ['body', 'n_trials'], msg: 'field required', type: 'value_error.missing' },
+          ],
+        },
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    await user.click(screen.getByText('Run'))
+
+    expect(await screen.findByText('field required')).toBeInTheDocument()
+  })
+
+  it('poll HTTP 500 re-enables the form (Run button + inputs) and shows a re-runnable error', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/robustness/run': { job_id: 'rob_1', status: 'running' },
+      '/api/robustness/status/rob_1': { ok: false, status: 500, body: {} },
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    await user.click(screen.getByText('Run'))
+
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await screen.findByText(/Please re-run/i)).toBeInTheDocument()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    expect(screen.getByText('Run')).not.toBeDisabled()
+    expect(screen.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
+  })
+
+  it('poll network error (fetch rejects) re-enables the form and shows a re-runnable error', async () => {
+    const user = userEvent.setup()
+    global.fetch = vi.fn(async (url) => {
+      const path = typeof url === 'string' ? url : url.toString()
+      if (path.includes('/api/robustness/run')) {
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_1', status: 'running' }) }
+      }
+      if (path.includes('/api/robustness/status/rob_1')) {
+        throw new TypeError('Failed to fetch')
+      }
+      throw new Error(`No mock for ${path}`)
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    await user.click(screen.getByText('Run'))
+
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await screen.findByText(/backend may have restarted/i)).toBeInTheDocument()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    expect(screen.getByText('Run')).not.toBeDisabled()
+    expect(screen.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
+  })
+
   it('unmount while polling clears the interval', async () => {
     const user = userEvent.setup()
     global.fetch = _mockFetch({

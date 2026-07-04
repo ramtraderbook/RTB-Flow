@@ -1,7 +1,8 @@
 /**
  * MonteCarloFanChart — renders the `montecarlo` block of a RobustnessReport
- * as a null-distribution SUMMARY: a CI band (null_sharpe_mean ± std) plus
- * the observed Sharpe as a reference marker.
+ * as a null-distribution SUMMARY: a ~68% null-distribution band
+ * (null_sharpe_mean ± 1·std — NOT a confidence interval) plus the observed
+ * Sharpe as a reference marker.
  *
  * IMPORTANT (honesty constraint): `montecarlo` contains ONLY scalar fields
  * (no per-permutation arrays of simulated outcomes). Keep all copy in this
@@ -129,11 +130,15 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
               fillOpacity={0.2}
               isAnimationActive={false}
             />
+            {/* Mask area: hides the portion of the "high" band below "low" so
+                only the [low, high] band renders. Uses the panel-alt token
+                (this chart's own wrapper background) instead of a hardcoded
+                hex so it stays consistent with the dark-trading theme. */}
             <Area
               type="monotone"
               dataKey="low"
               stroke="none"
-              fill="#0a0e17"
+              fill="var(--color-panel-alt)"
               fillOpacity={1}
               isAnimationActive={false}
             />
