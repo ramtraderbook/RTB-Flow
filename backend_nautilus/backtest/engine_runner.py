@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 25 actors: 10 General + 14 OrderFlow + 1 Technical + Strategy.
+Currently wires 26 actors: 10 General + 15 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (
@@ -718,7 +718,7 @@ def build_registry_and_actors(
     imbalance_warmup_lookback_days: int = 0,
     symbol: str = "btcusdt",
 ) -> tuple:
-    """Instantiate, register, and seed all 25 Actors.
+    """Instantiate, register, and seed all 26 Actors.
 
     Returns:
         (registry, actors_with_bar, actors_tick)
@@ -758,6 +758,7 @@ def build_registry_and_actors(
     # OrderFlow Actors
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
     from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
     from backend_nautilus.indicators.orderflow.aggressive_actor import (
         AggressiveOrderTrackerActor, _make_bar_type_agg as _agg_bar,
@@ -900,6 +901,13 @@ def build_registry_and_actors(
     delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False))
     delta_actor._setup_bar_types()
     delta_actor._seed_all(replay_start_ms)
+
+    # ── 10a. ChangepointActor ─────────────────────────────────────────────────
+    if verbose:
+        print("[RUNNER] Seeding ChangepointActor...", flush=True)
+    changepoint_actor = reg(ChangepointActor(registry=registry, strict_warmup=False))
+    changepoint_actor._setup_bar_types()
+    changepoint_actor._seed_all(replay_start_ms)
 
     # ── 10b. FlowEmaActor ─────────────────────────────────────────────────────
     # Consumes DeltaSnapshot via subscribe_data/on_data (message bus, FR-CF-1) —
@@ -1050,6 +1058,7 @@ def build_registry_and_actors(
         net_positions_actor,  # 1h bar close (net positions snapshot publication)
         cvd_actor,          # all TFs (cvd_divergence_4h for market mode)
         delta_actor,        # all TFs
+        changepoint_actor,  # all TFs (reads delta_{tf}, published just above)
         aggressive_actor,
         absorption_actor,
         imbalance_actor,
@@ -1230,10 +1239,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 25 actors is used.
+    Otherwise, the full canonical set of 26 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    25-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    26-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -1261,6 +1270,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
     from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
     from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
     from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
     from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
@@ -1320,6 +1330,7 @@ def build_raw_actors_and_strategy(
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
@@ -1358,7 +1369,7 @@ def build_raw_actors_and_strategy(
     # via the "actor_plan is None → use all actors" fallback: it must be
     # explicitly present in actor_plan.actors (a dom_*-referencing strategy
     # pulled it in via actor_planner.py's dependency-aware plan). This keeps
-    # the canonical 25-actor plan intact for every non-depth build, including
+    # the canonical 26-actor plan intact for every non-depth build, including
     # callers that pass actor_plan=None.
     if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
@@ -1406,7 +1417,7 @@ def build_raw_actors_and_strategy(
     # depth_active (PR1, A1): plan-derived, mirrors the DepthSnapshotActor/
     # WallActor/StackingActor/ExhaustionActor gating above — true only when
     # the active ActorPlan actually pulled in a SCREENING-tier depth actor.
-    # `actor_plan=None` (canonical 25-actor fallback) never includes depth
+    # `actor_plan=None` (canonical 26-actor fallback) never includes depth
     # actors, so depth_active is correctly False there too.
     depth_active = bool(actor_plan is not None and actor_plan.actor_trust_tiers)
     strat_config = YAMLSignalStrategyConfig(

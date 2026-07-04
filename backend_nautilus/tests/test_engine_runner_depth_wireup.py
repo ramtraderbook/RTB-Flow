@@ -95,11 +95,11 @@ class TestDepthActorGatedInclusion:
         )
 
         assert not any(isinstance(a, DepthSnapshotActor) for a in actors)
-        # 25 canonical actors (FULL_ACTOR_ORDER) — stale "24" predates the
-        # TradeVelocityActor port (trade-velocity-zscore PR1); unrelated to
+        # 26 canonical actors (FULL_ACTOR_ORDER) — stale "25" predates the
+        # ChangepointActor port (changepoint-bocpd-orderflow); unrelated to
         # this slice's WallActor wiring, corrected here since it blocks the
         # depth-actor-wireup regression suite.
-        assert len(actors) == 25, f"Expected 25 canonical actors, got {len(actors)}"
+        assert len(actors) == 26, f"Expected 26 canonical actors, got {len(actors)}"
 
 
 class TestAddDepthDataToEngine:

@@ -199,6 +199,36 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 ---
 
+## Módulo 3.1 Changepoint / BOCPD (`changepoint_*`) — Nautilus, SCREENING-only
+
+**15 keys, standalone, independientes de Módulo 3.2 Depth.** `ChangepointActor`
+(`backend_nautilus/indicators/orderflow/changepoint_actor.py`) implementa Bayesian
+Online Changepoint Detection (Adams & MacKay 2007) sobre `delta_{tf}` (el delta de
+barra cerrada que ya publica `DeltaActor`), por timeframe: `changepoint_prob_{tf}`,
+`changepoint_detected_{tf}`, `changepoint_run_length_{tf}` para `5m`/`15m`/`1h`/`4h`/`1D`.
+
+**Zero acoplamiento a `MarketModeClassifier`** (`backend_nautilus/signals/market_mode.py`)
+— es un segundo horizonte adaptativo de ruptura de régimen de order-flow, complementario
+al clasificador macro 4h, no un reemplazo ni un input suyo.
+
+**Nota de fidelidad matemática:** `changepoint_prob_{tf}` es `P(r_t <= k | x_1:t)` con
+`k = CHANGEPOINT_SHORT_RUN_WINDOW` (default `3`) — masa posterior sobre run-lengths
+CORTOS, no `P(r_t=0)` puntual. Con hazard constante (`CHANGEPOINT_HAZARD_RATE = 1/250`
+default), `P(r_t=0)` sola converge algebraicamente al valor exacto del hazard rate en
+cada barra (identidad conocida de la recursión BOCPD con hazard constante) — por eso
+NO se publica ese valor puntual. Sumar la ventana de run-lengths cortos sí es
+data-driven: baja (cerca de `CHANGEPOINT_HAZARD_RATE`) durante calma sostenida, sube
+marcadamente hacia `1.0` en las barras siguientes a una ruptura dura, cruzando
+`CHANGEPOINT_DETECT_THRESHOLD=0.5` para disparar `changepoint_detected_{tf}`. El
+colapso del **MAP run-length** (`changepoint_run_length_{tf}` cae hacia 0 tras una
+ruptura dura) sigue siendo la señal corroborante.
+
+**Trust tier: SCREENING-only** — usable en Cribado (filtrar candidatos, "¿genera
+señales?"); **NUNCA** rankear ni promover estrategias por el PnL/WR del Cribado que
+las referencia.
+
+---
+
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)
 
 **Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall`, `stacking_*`/`sat_on_*` y `exhaustion_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
