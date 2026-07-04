@@ -50,6 +50,12 @@ def _bare_native_strategy(exit_config: ExitConfig) -> YAMLSignalStrategy:
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
     strat._sim = None  # native mode: the ExitConfig bug lives in this branch
     strat._current_position = None
+    # JD cleanup: bare __new__ harness never runs __init__, so the position
+    # gate's `self._pending_native_exit is not None` read in `_evaluate`
+    # (yaml_signal_strategy.py) has no attribute to read. Pre-existing/unrelated
+    # to the ExitConfig propagation this file tests — trivial init-only fix, no
+    # product code touched.
+    strat._pending_native_exit = None
     strat._strategies = {"test_strat": _make_strategy(exit_config)}
     strat._last_signal_time = {}
     strat._daily_count = {}

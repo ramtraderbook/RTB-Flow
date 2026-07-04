@@ -43,6 +43,12 @@ def test_nautilus_trade_fill_submits_market_order_with_correlation():
     assert "CID-ENTRY" in strat._native_submitted_client_ids
 
 
-def test_execution_mode_defaults_to_compat_fixed_slippage():
+def test_execution_mode_defaults_to_nautilus_trade_fill():
+    # JD cleanup (stale test): the canonical default execution_mode has been
+    # "nautilus_trade_fill" (fills from the SimulatedExchange, fidelity to
+    # paper/real) for a long time — this predates the ADR-0008 native-bracket
+    # default flip. "compat_fixed_slippage" is the baseline/debug mode, opt-in
+    # only. This test was asserting the OLD stale default; the assertion is
+    # updated to match the actual current default in BacktestConfig.
     cfg = BacktestConfig(strategy_file="")
-    assert cfg.execution_mode == "compat_fixed_slippage"
+    assert cfg.execution_mode == "nautilus_trade_fill"

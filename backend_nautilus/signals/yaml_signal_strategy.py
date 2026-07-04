@@ -884,6 +884,30 @@ class YAMLSignalStrategy(Strategy):
             self._process_exit_inline(exit_sig)
             return exit_sig.close_pct >= 100.0
 
+        # Native mode: guard against RE-DISPATCHING a duplicate order for an
+        # exit that is already in flight and unconfirmed (bugfix — regression
+        # introduced by the dea38e8 condition-exit-suspension fix, which
+        # widened _pending_native_exit_blocks_conditions() to let a partial
+        # (close_pct < 100) pending fall through so it wouldn't suspend the
+        # macro condition check. That widening is still correct for THAT
+        # purpose, but it also let a genuinely DISPATCHED partial MARKET exit
+        # (source != "bracket_fill", submitted by _submit_native_exit) get
+        # RE-SUBMITTED by a second _check_exit_at_price call on the same price
+        # (bar low->high->close loop, or a zero-range bar) before
+        # PositionChanged/PositionClosed/rejection resolves the first one —
+        # two orders instead of one. A bracket_fill pending is exchange-owned
+        # (not dispatched by us) and must not gate this. Only suppress when
+        # the incoming signal is the SAME reason as the already-pending one —
+        # a genuinely DIFFERENT signal (e.g. max_hold_time escalating over an
+        # in-flight TP1 partial, dea38e8's scenario) must still go through.
+        pending = self._pending_native_exit
+        if (
+            pending is not None
+            and pending.get("source") != "bracket_fill"
+            and pending.get("reason") == exit_sig.reason
+        ):
+            return False
+
         exit_submitted = self._submit_native_exit(exit_sig, price, timestamp)
         return bool(exit_submitted and exit_sig.close_pct >= 100.0)
 
@@ -1007,9 +1031,10 @@ class YAMLSignalStrategy(Strategy):
 
         # FIX R2: record the intended (quantized) entry quantity so that
         # _submit_protective_orders can size SL/TP to the FULL intended position
-        # even when the entry fills in multiple partial slices.  reduce_only on
-        # each protective order auto-caps to the open position at fill time, so
-        # over-sizing is always safe.
+        # even when the entry fills in multiple partial slices. The full-qty SL is
+        # later resized to the exchange-confirmed remainder on the TP1 partial
+        # close (`_resize_bracket_sl_to_remaining`) — over-sizing at submit is safe
+        # because of that resize, NOT because reduce_only would auto-cap it (mem #2558).
         self._pending_native_entry["intended_quantity"] = float(qty)
 
         try:
@@ -1053,11 +1078,17 @@ class YAMLSignalStrategy(Strategy):
 
         Individual orders, NOT order_factory.bracket(): bracket forces TP qty == entry
         qty and supports only one TP, so it cannot express a partial TP1 + TP2.
-        `reduce_only` AUTO-CAPS each order to the open position, so a TP1 partial fill
-        leaves the SL/TP2 capping to the remainder with no qty-modify. The leftover
-        orders are cancelled on full close (`on_position_closed` → `_cancel_bracket_orders`),
-        which is safe — entries are 5m-bar-gated, so the async cancel always processes
-        long before the next entry.
+        The SL is submitted at the FULL position qty (it must protect the whole
+        position before TP1 fills); TP2 is submitted at the remainder. After a TP1
+        partial close the SL is RESIZED down to the confirmed remainder in
+        `_record_native_partial_close` via `_resize_bracket_sl_to_remaining` — do
+        NOT rely on venue `reduce_only` to auto-cap it: the SimulatedExchange clamp
+        reads a STALE position after the first slice of a multi-event fill and
+        OVERFILLS, flipping the position into a naked reverse (mem #2558). Sizing
+        the order itself to the remainder is the deterministic, fidelity-safe cap.
+        Leftover orders are cancelled on full close (`on_position_closed` →
+        `_cancel_bracket_orders`), safe because entries are 5m-bar-gated so the
+        async cancel always processes long before the next entry.
 
         Tracks SL/TP1/TP2 client_order_ids so `on_order_filled` tags the exit reason
         (and TP1's partial fill drives `_record_native_partial_close`).
@@ -1066,8 +1097,9 @@ class YAMLSignalStrategy(Strategy):
         quantity for sizing SL/TP1/TP2.  This covers the case where a MARKET entry
         fills across multiple partial slices — only the FIRST slice triggers this
         call, so the fill quantity is smaller than the intended position size.
-        `reduce_only` on every protective order auto-caps to the open position, so
-        over-sizing to intended_qty is always safe.
+        Over-sizing the SL to intended_qty is safe ONLY because the SL is later
+        resized to the exchange-confirmed remainder on the TP1 partial close (see
+        `_resize_bracket_sl_to_remaining`), not because reduce_only would cap it.
         """
         from nautilus_trader.model.enums import OrderSide, TriggerType
 
@@ -1095,7 +1127,10 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
 
-        # SL — full qty; reduce_only auto-caps to the remaining position after TP1.
+        # SL — submitted at FULL qty (protects the whole position pre-TP1). It is
+        # RESIZED down to the confirmed remainder after a TP1 partial close
+        # (`_resize_bracket_sl_to_remaining`); reduce_only is NOT relied upon to
+        # cap it (stale-clamp overfill+flip, mem #2558).
         if sl_level:
             sl_qty = self._safe_native_quantity(full_qty)
             if sl_qty is not None:
@@ -1249,6 +1284,56 @@ class YAMLSignalStrategy(Strategy):
             self.modify_order(order, trigger_price=inst.make_price(float(new_sl)))
         except Exception as exc:
             logger.warning("[native][bracket] trailing SL modify failed: %s", exc)
+
+    def _resize_bracket_sl_to_remaining(self, remaining_qty: Any) -> None:
+        """Shrink the working native SL STOP order's QUANTITY down to the
+        exchange-confirmed remaining position after a TP1 partial close.
+
+        FIDELITY FIX (engram nautilus/native-bracket-exits/sl-overfill-flip-fix,
+        tiebreaker mem #2558). The SL is submitted at the FULL entry qty; the old
+        design trusted `reduce_only` to auto-cap it to the remainder after TP1.
+        That is FALSE across a multi-event fill: `quotes_from_trade_ticks` sizes
+        each synthetic quote to its own tiny aggTrade size, so a triggered SL
+        market order fills across MANY slices. Nautilus's SimulatedExchange
+        reduce_only clamp reads a STALE position size after the first partial
+        slice and OVERFILLS — closing the remainder AND opening a naked reverse
+        position (measured: entry LONG 0.010, TP1 0.005, SL submitted 0.010 fills
+        0.003+0.007=0.010 → naked SHORT 0.005). Real Binance strictly caps
+        reduce-only to the live position (no flip), so the oversized SL breaks the
+        inviolable backtest<->real fidelity rule.
+
+        Sizing the SL to the actual remainder (exactly like TP2 already is) makes
+        the ORDER quantity itself the cap, independent of any venue clamp. Called
+        on each confirmed partial-close event; only ever shrinks, never enlarges,
+        and no-ops when the SL order is missing/closed. Deterministic: driven
+        solely by sim-time position events (no wall-clock/random)."""
+        cid = getattr(self, "_bracket_sl_id", None)
+        if cid is None or self._instrument_id is None:
+            return
+        new_qty = self._safe_native_quantity(self._native_float(remaining_qty))
+        if new_qty is None:
+            return
+        try:
+            order = self.cache.order(cid)
+        except Exception:
+            order = None
+        if order is None or order.is_closed:
+            return
+        # Only shrink: never enlarge the SL beyond the open remainder (a no-op
+        # modify to the same/larger qty is pointless churn and, if larger, would
+        # re-introduce the overfill exposure this fix removes).
+        try:
+            if float(order.quantity) <= float(new_qty):
+                return
+        except Exception:
+            pass
+        try:
+            self.modify_order(order, quantity=new_qty)
+        except Exception as exc:
+            logger.warning(
+                "[native][bracket] SL qty resize to remainder (%s) failed: %s",
+                new_qty, exc,
+            )
 
     def _cancel_bracket_orders(self) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
@@ -1750,6 +1835,18 @@ class YAMLSignalStrategy(Strategy):
         if open_trade is None:
             return
 
+        # FIDELITY FIX (mem #2558): a TP1 partial has reduced the open position.
+        # Resize the resting full-qty SL DOWN to the exchange-confirmed remainder
+        # NOW (before the SL can trigger), so a later multi-slice SL fill cannot
+        # overfill+flip via the stale reduce_only clamp. Fires on every partial
+        # slice (net remaining only decreases as TP1 fills), so the SL converges
+        # to the true remainder regardless of how many slices TP1 takes. Guarded
+        # to skip when the SL itself is the exit reducing the position (a full
+        # 100% close fires PositionClosed, not Changed; the guard is defensive).
+        # No-op in default (non-bracket) mode where `_bracket_sl_id` is None.
+        if self._pending_native_exit_reason != "stop_loss":
+            self._resize_bracket_sl_to_remaining(position.get("quantity"))
+
         exit_cid = open_trade.get("exit_client_order_id")
         exit_order = None
         if exit_cid is not None:
@@ -1911,7 +2008,11 @@ class YAMLSignalStrategy(Strategy):
         partial_reason = getattr(self, "_pending_native_exit_reason", None)
         # Only a genuine DEFERRED partial: a pending partial exit (< 100%) not yet
         # finalized. A full-close leg's own later slices have close_pct == 100.
-        if partial_reason is None or self._native_float(pending.get("close_pct")) >= 100.0:
+        # Missing/None close_pct defaults to terminal (100), matching the same
+        # missing-default convention as _pending_native_exit_blocks_conditions —
+        # a pending dict without close_pct must never be treated as a bogus
+        # partial leg (JD cleanup: latent-WARNING, close_pct default consistency).
+        if partial_reason is None or self._native_float(pending.get("close_pct") or 100.0) >= 100.0:
             return
         # A row already finalized as a partial carries is_partial=True; a genuine
         # deferred partial's row still has is_partial unset.

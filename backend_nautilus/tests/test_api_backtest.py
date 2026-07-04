@@ -865,6 +865,51 @@ def test_result_payload_includes_cache_mode_and_dir(client, tmp_path):
     assert data.get("cache_source") == "nautilus_native"
 
 
+# ── ADR-0008 escape hatch: legacy_bar_exits ──────────────────────────────────
+
+
+def test_legacy_bar_exits_false_omits_flag(client, tmp_path):
+    """legacy_bar_exits omitted (default False) — no --legacy-bar-exits in cmd (tick default kept)."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22420)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body())
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--legacy-bar-exits" not in cmd
+
+
+def test_legacy_bar_exits_true_appends_flag(client, tmp_path):
+    """legacy_bar_exits=True appends --legacy-bar-exits to the subprocess cmd."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22421)
+    mock_proc.poll.return_value = None
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(legacy_bar_exits=True))
+
+    assert resp.status_code == 200, resp.text
+    cmd = popen.call_args.args[0]
+    assert "--legacy-bar-exits" in cmd
+
+
 def test_status_includes_status_message_field(client, tmp_path):
     """GET /runs/{run_id}/status includes status_message in response."""
     import backend_nautilus.api.backtest_routes as routes_mod
