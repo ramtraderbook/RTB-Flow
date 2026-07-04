@@ -912,6 +912,70 @@ verification only)**. The automated nautilus-testnet-smoke-gate is the promotion
 
 ---
 
+## Walk-Forward Optimization (Familia B — `scripts/run_wfo_nautilus.py`)
+
+Purge/embargo rolling walk-forward over fresh Replay Nautilus segments
+(`nautilus_trade_fill`, never Cribado). Two modes:
+
+- **Fixed-param spike** (no `--optimize`): one IS + one OOS replay per fold with the
+  strategy's YAML params unchanged. `dsr` is always `null` in `wfo.json`.
+- **`--optimize`** (Familia B, Optuna TPE search): per fold, runs an Optuna study over
+  a hardcoded allow-list of tunable YAML fields on the IS window (each trial = one
+  fresh IS replay through the same guarded seam as the fixed-param path), validates
+  the best-found params once on the untouched OOS window, and computes a real
+  Deflated Sharpe from the honest completed-trial count.
+
+### `--optimize` CLI flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--optimize` | off | Route each fold through `optimizer.optimize_fold` (Optuna TPE) instead of the fixed-param `run_fold`. |
+| `--n-trials N` | 30 | Optuna trials per fold. Each trial is one fresh IS replay — cost scales linearly. |
+| `--fitness-metric` | `sharpe_ratio` | `sharpe_ratio` \| `profit_factor` \| `calmar_ratio` — metric the optimizer maximizes on IS. Independent from `decay_metric` (`total_pnl_pct`), which always drives the OOS decay/verdict math. |
+| `--min-trades M` | 5 | Trials whose IS replay produces fewer than `M` trades are pruned (`optuna.TrialPruned`) — excluded from the fold's completed-trial count and from DSR. |
+| `--seed S` | 42 | Optuna TPE sampler seed — deterministic trial sequence for a given seed. |
+
+Example:
+
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+        scripts/run_wfo_nautilus.py \
+        --strategy momentum_long --from 2026-02-13 --to 2026-05-31 \
+        --k-folds 3 --optimize --n-trials 30 --fitness-metric sharpe_ratio \
+        --min-trades 5 --seed 42 --dry-run
+
+`--dry-run` with `--optimize` prints a trial-inclusive wall-time estimate
+(`n_trials × IS_cost` per fold, summed across folds, plus one OOS replay per
+fold) before any subprocess is launched — this is dramatically larger than the
+fixed-param estimate (one IS + one OOS per fold), since real optimization runs
+are a deferred, manual, multi-hour/day one-off gated behind the existing
+`--yes`/confirmation prompt.
+
+### `wfo.json` shape when `--optimize` was used
+
+- `dsr` (top-level): the **fold-minimum** of each fold's `overfit_stats.dsr` (the
+  weakest fold gates the verdict); `null` when no fold ran `--optimize` (fixed-param
+  runs, byte-compatible with the pre-6B spike).
+- `fitness_metric`: echoes the `--fitness-metric` used; `decay_metric` stays
+  `total_pnl_pct` regardless — the two may diverge by design.
+- Verdict: same PASS/WARNING/FAIL rule as the fixed-param spike
+  (`oos_profitable_count >= 2 and median_decay_pct > -0.40` → PASS), downgraded
+  from PASS to WARNING when `dsr` is not `None` and `dsr <= 0.6`. A fixed-param
+  run (`dsr is None`) never has its verdict affected by DSR.
+- Each `FoldResult` additionally carries `params` (best-found params),
+  `candidate_params` (params of every COMPLETE trial), `n_completed_trials`, and
+  `overfit_stats` (per-fold DSR/PBO detail).
+
+### Monte Carlo reference (trade-level, NOT a classical MCPT p-value)
+
+`wfo.json`/reports MAY reference Familia A's existing trade-level
+`backend_nautilus/analysis/stats/montecarlo.py` permutation as supplementary
+evidence. This is **NOT equivalent to a classical (Masters/Aronson) price-level
+MCPT p-value** — it permutes trade order/returns, never the underlying
+price/aggTrades stream. No price-level permutation code is added by Familia B;
+`wfo/` contains no such function.
+
+---
+
 ### actor_planner.py in code_hash (A1 — DONE)
 
 `nautilus-cache-hash-and-copy-hardening` (Change #2 of 2) added a build-time full-plan GUARD

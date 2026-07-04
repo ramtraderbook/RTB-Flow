@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from backend_nautilus.analysis.contracts import OverfitStats
 from backend_nautilus.analysis.wfo.contracts import (
     FoldResult,
     SegmentMetrics,
@@ -138,6 +139,88 @@ def test_verdict_boundary_median_decay_exactly_minus_040_is_not_pass():
     assert report.median_decay_pct == pytest.approx(-0.40)
     assert report.oos_profitable_count == 2
     assert report.verdict == "WARNING"
+
+
+def _overfit_stats(dsr: float) -> OverfitStats:
+    return OverfitStats(
+        n_trials=12,
+        sharpe=0.4,
+        skew=0.1,
+        kurtosis=3.0,
+        dsr=dsr,
+        psr_benchmark=0.2,
+        pbo=None,
+        pbo_status="insufficient_data",
+        pbo_n_splits=None,
+    )
+
+
+def _fold_with_dsr(fold_id: int, is_pnl: float, oos_pnl: float, dsr: float) -> FoldResult:
+    fold = _fold(fold_id, is_pnl, oos_pnl)
+    return dataclasses.replace(fold, overfit_stats=_overfit_stats(dsr))
+
+
+def test_backward_compat_fixed_param_shape_unchanged_when_optimize_not_used():
+    """Mandatory backward-compat regression: fixed-param folds (overfit_stats
+    omitted, no fitness_metric passed) must produce byte-identical dsr=None
+    and the same PASS/WARNING/FAIL/oos_profitable_count/median_decay_pct as
+    the pre-6B spike (mirrors test_verdict_pass exactly)."""
+    folds = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6), _fold(2, 2.0, -0.5)]
+    report = build_report(folds, identity=_identity())
+    assert report.dsr is None
+    assert report.oos_profitable_count == 2
+    assert report.median_decay_pct == pytest.approx((1.5 - 2.0) / 2.0)
+    assert report.verdict == "PASS"
+    assert report.fitness_metric == "sharpe_ratio"
+
+
+def test_top_level_dsr_is_fold_minimum():
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.71),
+        _fold_with_dsr(1, 2.0, 1.6, 0.55),
+        _fold_with_dsr(2, 2.0, -0.5, 0.80),
+    ]
+    report = build_report(folds, identity=_identity(), fitness_metric="sharpe_ratio")
+    assert report.dsr == 0.55
+
+
+def test_verdict_downgrades_to_warning_when_dsr_at_or_below_threshold():
+    # PASS conditions met (oos_profitable_count>=2, median_decay>-0.40) but
+    # dsr=0.55 (<=0.6) -> downgrade PASS -> WARNING.
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.71),
+        _fold_with_dsr(1, 2.0, 1.6, 0.55),
+        _fold_with_dsr(2, 2.0, 1.4, 0.80),
+    ]
+    report = build_report(folds, identity=_identity(), fitness_metric="sharpe_ratio")
+    assert report.oos_profitable_count == 3
+    assert report.median_decay_pct > -0.40
+    assert report.dsr == 0.55
+    assert report.verdict == "WARNING"
+
+
+def test_verdict_stays_pass_when_dsr_above_threshold():
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.71),
+        _fold_with_dsr(1, 2.0, 1.6, 0.75),
+        _fold_with_dsr(2, 2.0, 1.4, 0.80),
+    ]
+    report = build_report(folds, identity=_identity(), fitness_metric="sharpe_ratio")
+    assert report.dsr == 0.71
+    assert report.verdict == "PASS"
+
+
+def test_fitness_metric_passthrough_decay_math_unaffected():
+    folds_sharpe = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6), _fold(2, 2.0, -0.5)]
+    folds_calmar = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6), _fold(2, 2.0, -0.5)]
+
+    report_sharpe = build_report(folds_sharpe, identity=_identity())
+    report_calmar = build_report(folds_calmar, identity=_identity(), fitness_metric="calmar_ratio")
+
+    assert report_calmar.fitness_metric == "calmar_ratio"
+    assert report_sharpe.decay_metric == report_calmar.decay_metric == "total_pnl_pct"
+    assert report_calmar.median_decay_pct == report_sharpe.median_decay_pct
+    assert [f.decay_pct for f in report_calmar.folds] == [f.decay_pct for f in report_sharpe.folds]
 
 
 def test_verdict_boundary_median_decay_exactly_minus_060_is_not_warning():

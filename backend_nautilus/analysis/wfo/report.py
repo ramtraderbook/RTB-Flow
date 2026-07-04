@@ -1,7 +1,13 @@
 """Ensamblador puro de `WfoReport` a partir de `FoldResult`s. Ver design.md §5.
 
 Sin I/O, sin subprocess. Calcula `decay_pct` por fold, el veredicto agregado
-PASS/WARNING/FAIL, y deja `dsr = None` siempre (documentado abajo).
+PASS/WARNING/FAIL, y el `dsr` de doble proposito (Familia B): `None` para
+runs de parametros fijos (fixed-param, sin `--optimize` — comportamiento
+pre-6B, byte-compatible) o el fold-minimo de `overfit_stats.dsr` cuando
+`--optimize` fue usado. El veredicto solo aplica el gate de DSR
+(`dsr <= 0.6` -> downgrade PASS a WARNING) cuando `dsr is not None`; un run
+fixed-param nunca ve su veredicto afectado por DSR (nunca reclama la
+garantia de honestidad de `--optimize`).
 """
 
 from __future__ import annotations
@@ -23,23 +29,31 @@ def build_report(
     *,
     identity: WfoRunIdentity,
     decay_metric: str = "total_pnl_pct",
+    fitness_metric: str = "sharpe_ratio",
 ) -> WfoReport:
     """Ensambla el `WfoReport` final desde los `FoldResult` de cada fold.
 
     Args:
-        fold_results: resultados de `run_fold` para cada fold (decay_pct de
-            entrada se recalcula/normaliza aca sobre `decay_metric`).
+        fold_results: resultados de `run_fold`/`optimize_fold` para cada fold
+            (decay_pct de entrada se recalcula/normaliza aca sobre `decay_metric`).
         identity: metadata del run (strategy, ventana, k_folds, splits).
         decay_metric: atributo de `SegmentMetrics` usado como base del decay
             (default "total_pnl_pct" — ver design.md §5.1, NUNCA sharpe_ratio
-            en un spike de pocas trades OOS).
+            en un spike de pocas trades OOS). Se mantiene independiente de
+            `fitness_metric`, que solo dirige la eleccion IS del optimizer.
+        fitness_metric: metrica que uso el optimizer para el IS (echoed en
+            `WfoReport.fitness_metric`; default "sharpe_ratio" para runs
+            fixed-param pre-6B).
 
     Returns:
-        `WfoReport` con `dsr=None` siempre — un spike de parametros fijos no
-        corre trials, por lo que no hay conteo honesto para deflactar DSR
-        (mismo "golden rule" que Familia A aplica a `n_trials`, ver
-        `contracts.py:142-146` de Familia A). 6B llena `dsr` cuando Optuna
-        aporte un conteo de trials real.
+        `WfoReport` con `dsr` de doble proposito: `None` cuando ningun fold
+        trae `overfit_stats` (runs fixed-param, sin `--optimize` — mismo
+        comportamiento byte-compatible que el spike pre-6B), o el
+        fold-minimo de `overfit_stats.dsr` cuando `--optimize` corrio
+        trials reales (el fold mas debil gatilla el veredicto). El veredicto
+        SOLO aplica el gate `dsr <= 0.6 -> downgrade PASS->WARNING` cuando
+        `dsr is not None` — un run fixed-param jamas ve su veredicto
+        afectado por DSR.
     """
     recomputed: list[FoldResult] = []
     for fold in fold_results:
@@ -60,14 +74,21 @@ def build_report(
     else:
         verdict = "FAIL"
 
+    fold_dsrs = [f.overfit_stats.dsr for f in recomputed if f.overfit_stats is not None]
+    dsr = min(fold_dsrs) if fold_dsrs else None
+
+    if dsr is not None and dsr <= 0.6 and verdict == "PASS":
+        verdict = "WARNING"
+
     return WfoReport(
         schema_version=SCHEMA_VERSION,
         generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         run=identity,
         decay_metric=decay_metric,
+        fitness_metric=fitness_metric,
         folds=recomputed,
         oos_profitable_count=int(oos_profitable_count),
         median_decay_pct=median_decay_pct,
         verdict=verdict,
-        dsr=None,
+        dsr=dsr,
     )

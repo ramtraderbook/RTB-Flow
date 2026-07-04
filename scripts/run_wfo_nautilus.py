@@ -38,14 +38,18 @@ import os
 import sys
 from datetime import date
 
+import yaml
+
 # -- Path setup ---------------------------------------------------------------
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from backend_nautilus.analysis.wfo import search_space  # noqa: E402
 from backend_nautilus.analysis.wfo.contracts import WfoError, WfoRunIdentity  # noqa: E402
 from backend_nautilus.analysis.wfo.fold_runner import run_fold  # noqa: E402
+from backend_nautilus.analysis.wfo.optimizer import optimize_fold  # noqa: E402
 from backend_nautilus.analysis.wfo.purged_folds import generate_folds  # noqa: E402
 from backend_nautilus.analysis.wfo.report import build_report  # noqa: E402
 
@@ -107,6 +111,24 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     parser.add_argument("--dry-run", action="store_true", help="Print fold plan + estimate, launch nothing, exit 0.")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable DEBUG logging.")
+    # -- Familia B (Optuna) ----------------------------------------------------
+    parser.add_argument(
+        "--optimize",
+        action="store_true",
+        help="Run a per-fold Optuna TPE search on the IS window instead of a fixed-param replay "
+        "(routes each fold through optimizer.optimize_fold instead of fold_runner.run_fold).",
+    )
+    parser.add_argument("--n-trials", type=int, default=30, help="Optuna trials per fold. Default: 30.")
+    parser.add_argument(
+        "--fitness-metric",
+        choices=["sharpe_ratio", "profit_factor", "calmar_ratio"],
+        default="sharpe_ratio",
+        help="Metric the optimizer maximizes on the IS window. Default: sharpe_ratio.",
+    )
+    parser.add_argument(
+        "--min-trades", type=int, default=5, help="Trials with fewer IS trades than this are pruned. Default: 5."
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Optuna TPE sampler seed. Default: 42.")
     return parser.parse_args(argv)
 
 
@@ -115,27 +137,57 @@ def _run_id(strategy: str, date_from: str, date_to: str, k_folds: int) -> str:
     return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}"
 
 
-def _print_fold_plan(folds, seconds_per_day: float, fixed_overhead_s: float) -> float:
+def _print_fold_plan(
+    folds,
+    seconds_per_day: float,
+    fixed_overhead_s: float,
+    *,
+    optimize: bool = False,
+    n_trials: int = 0,
+) -> float:
     total_days = 0
+    total_is_days = 0
+    total_oos_days = 0
     print("-- WFO fold plan " + "-" * 55)
     for fold in folds:
         is_days = (date.fromisoformat(fold.is_to) - date.fromisoformat(fold.is_from)).days + 1
         oos_days = (date.fromisoformat(fold.oos_to) - date.fromisoformat(fold.oos_from)).days + 1
         total_days += is_days + oos_days
+        total_is_days += is_days
+        total_oos_days += oos_days
         print(
             f"  fold {fold.fold_id}: IS [{fold.is_from} .. {fold.is_to}] "
             f"gap={fold.gap_days}d OOS [{fold.oos_from} .. {fold.oos_to}]"
         )
-    # Each of the 2*k_folds replays (IS + OOS per fold) pays its own fixed
-    # startup overhead (data load, warmup, indicator seeding) — it does NOT
-    # amortize across replays, so it must be added once per replay, not once
-    # for the whole run.
-    n_replays = 2 * len(folds)
-    est_wall_s = n_replays * fixed_overhead_s + total_days * seconds_per_day
-    print(
-        f"  total replay-days: {total_days}  replays: {n_replays}  "
-        f"fixed_overhead_s/replay: {fixed_overhead_s:.0f}  est. wall time: ~{est_wall_s / 3600.0:.1f}h"
-    )
+    if optimize:
+        # Each fold pays n_trials * IS_cost (one fresh IS replay per trial,
+        # each with its own fixed startup overhead) + ONE OOS_cost (the
+        # single best-params validation replay). Does NOT amortize the
+        # fixed overhead across trials or folds.
+        n_replays = len(folds) * n_trials + len(folds)
+        est_wall_s = (
+            len(folds) * n_trials * fixed_overhead_s
+            + total_is_days * n_trials * seconds_per_day
+            + len(folds) * fixed_overhead_s
+            + total_oos_days * seconds_per_day
+        )
+        print(
+            f"  --optimize: n_trials={n_trials}/fold  total IS replay-days (x n_trials): "
+            f"{total_is_days * n_trials}  total OOS replay-days: {total_oos_days}  "
+            f"replays: {n_replays}  fixed_overhead_s/replay: {fixed_overhead_s:.0f}  "
+            f"est. wall time: ~{est_wall_s / 3600.0:.1f}h"
+        )
+    else:
+        # Each of the 2*k_folds replays (IS + OOS per fold) pays its own fixed
+        # startup overhead (data load, warmup, indicator seeding) — it does NOT
+        # amortize across replays, so it must be added once per replay, not once
+        # for the whole run.
+        n_replays = 2 * len(folds)
+        est_wall_s = n_replays * fixed_overhead_s + total_days * seconds_per_day
+        print(
+            f"  total replay-days: {total_days}  replays: {n_replays}  "
+            f"fixed_overhead_s/replay: {fixed_overhead_s:.0f}  est. wall time: ~{est_wall_s / 3600.0:.1f}h"
+        )
     print("-" * 72)
     return est_wall_s
 
@@ -156,8 +208,31 @@ def _print_summary(report) -> None:
     print(f"  oos_profitable_count: {report.oos_profitable_count}/{report.run.k_folds}")
     print(f"  median_decay_pct:    {report.median_decay_pct:.4f}")
     print(f"  verdict:             {report.verdict}")
-    print(f"  dsr:                 N/A (fixed-param spike, no trials to deflate)")
+    if report.dsr is not None:
+        print(f"  dsr (fold-min):      {report.dsr:.4f}")
+    else:
+        print(f"  dsr:                 N/A (fixed-param spike, no trials to deflate)")
     print("-" * 72)
+
+
+def _load_base_strategy_dict(strategies_dir: str, strategy: str) -> dict:
+    """Resolve `<strategies_dir>/<strategy>.yaml|.yml` and `yaml.safe_load` it.
+
+    Local re-implementation of the lookup order used by
+    `run_backtest_nautilus.py::_find_strategy_file` — deliberately NOT
+    imported from that module (per the spec's Module Isolation requirement,
+    `run_backtest_nautilus.py::main()` must never be imported as a callable
+    by anything under `wfo/` or this script; keeping this lookup local
+    avoids any accidental import-time coupling to that script's globals).
+    """
+    for ext in (".yaml", ".yml"):
+        path = os.path.join(strategies_dir, f"{strategy}{ext}")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                return yaml.safe_load(fh)
+    raise WfoError(
+        f"--optimize: strategy '{strategy}' not found in '{strategies_dir}' (.yaml/.yml)"
+    )
 
 
 def _nautilus_trader_importable() -> bool:
@@ -194,7 +269,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    est_wall_s = _print_fold_plan(folds, args.seconds_per_day, args.fixed_overhead_s)
+    est_wall_s = _print_fold_plan(
+        folds,
+        args.seconds_per_day,
+        args.fixed_overhead_s,
+        optimize=args.optimize,
+        n_trials=args.n_trials,
+    )
 
     if args.dry_run:
         return 0
@@ -209,8 +290,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    n_replays_prompt = (len(folds) * args.n_trials + len(folds)) if args.optimize else (2 * len(folds))
     if not args.yes:
-        prompt = f"Launch {2 * len(folds)} replays (~{est_wall_s / 3600.0:.1f}h)? [y/N] "
+        prompt = f"Launch {n_replays_prompt} replays (~{est_wall_s / 3600.0:.1f}h)? [y/N] "
         try:
             answer = input(prompt)
         except EOFError:
@@ -223,26 +305,63 @@ def main(argv: list[str] | None = None) -> int:
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)
 
+    base_dict = None
+    space = None
+    if args.optimize:
+        try:
+            base_dict = _load_base_strategy_dict(args.strategies_dir, args.strategy)
+        except WfoError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        space = search_space.build_space(base_dict)
+        tmp_root = os.path.join(out_root, "_trials_tmp")
+
     fold_results = []
     for spec in folds:
         try:
-            fold_results.append(
-                run_fold(
-                    spec,
-                    strategy=args.strategy,
-                    capital=args.capital,
-                    leverage=args.leverage,
-                    slippage_pct=args.slippage_pct,
-                    fees_pct=args.fees_pct,
-                    symbol=args.symbol,
-                    data_dir=args.data_dir,
-                    strategies_dir=args.strategies_dir,
-                    out_root=out_root,
-                    seconds_per_day=args.seconds_per_day,
-                    fixed_overhead_s=args.fixed_overhead_s,
-                    timeout_safety=args.timeout_safety,
+            if args.optimize:
+                fold_results.append(
+                    optimize_fold(
+                        spec,
+                        base_dict=base_dict,
+                        strategy=args.strategy,
+                        space=space,
+                        n_trials=args.n_trials,
+                        fitness_metric=args.fitness_metric,
+                        min_trades=args.min_trades,
+                        seed=args.seed,
+                        out_root=out_root,
+                        tmp_root=tmp_root,
+                        capital=args.capital,
+                        leverage=args.leverage,
+                        slippage_pct=args.slippage_pct,
+                        fees_pct=args.fees_pct,
+                        symbol=args.symbol,
+                        data_dir=args.data_dir,
+                        seconds_per_day=args.seconds_per_day,
+                        fixed_overhead_s=args.fixed_overhead_s,
+                        timeout_safety=args.timeout_safety,
+                        python_exe=sys.executable,
+                    )
                 )
-            )
+            else:
+                fold_results.append(
+                    run_fold(
+                        spec,
+                        strategy=args.strategy,
+                        capital=args.capital,
+                        leverage=args.leverage,
+                        slippage_pct=args.slippage_pct,
+                        fees_pct=args.fees_pct,
+                        symbol=args.symbol,
+                        data_dir=args.data_dir,
+                        strategies_dir=args.strategies_dir,
+                        out_root=out_root,
+                        seconds_per_day=args.seconds_per_day,
+                        fixed_overhead_s=args.fixed_overhead_s,
+                        timeout_safety=args.timeout_safety,
+                    )
+                )
         except WfoError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -258,7 +377,12 @@ def main(argv: list[str] | None = None) -> int:
         embargo_days=args.embargo_days,
         anchored=False,
     )
-    report = build_report(fold_results, identity=identity, decay_metric="total_pnl_pct")
+    if args.optimize:
+        report = build_report(
+            fold_results, identity=identity, decay_metric="total_pnl_pct", fitness_metric=args.fitness_metric
+        )
+    else:
+        report = build_report(fold_results, identity=identity, decay_metric="total_pnl_pct")
 
     output_path = args.output or os.path.join(out_root, "wfo.json")
     report_dict = dataclasses.asdict(report)

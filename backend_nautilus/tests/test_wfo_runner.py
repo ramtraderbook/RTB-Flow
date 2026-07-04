@@ -9,13 +9,13 @@ import subprocess
 import pytest
 
 from backend_nautilus.analysis.wfo.contracts import FoldSpec, WfoError
-from backend_nautilus.analysis.wfo.fold_runner import _build_replay_argv, run_fold
+from backend_nautilus.analysis.wfo.fold_runner import _build_replay_argv, run_fold, run_segment
 
 
 def _write_synthetic_outputs(output_dir: str, *, execution_mode="nautilus_trade_fill",
                               validation_status="VALIDATED", total_pnl_pct=1.23,
                               strategy="momentum_long", date_from="2026-02-13",
-                              date_to="2026-02-22"):
+                              date_to="2026-02-22", extra_metrics=None):
     os.makedirs(output_dir, exist_ok=True)
     metrics = {
         "capital": 500.0,
@@ -30,6 +30,8 @@ def _write_synthetic_outputs(output_dir: str, *, execution_mode="nautilus_trade_
         "win_rate": 0.66,
         "sharpe_ratio": 0.4,
     }
+    if extra_metrics:
+        metrics.update(extra_metrics)
     with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(metrics, fh)
     with open(os.path.join(output_dir, "trades.json"), "w", encoding="utf-8") as fh:
@@ -257,3 +259,58 @@ def test_run_fold_filenotfound_raises_wfo_error(tmp_path, monkeypatch):
     spec = _fold_spec()
     with pytest.raises(WfoError, match="could not launch replay subprocess"):
         run_fold(spec, **_default_run_fold_kwargs(tmp_path))
+
+
+def _run_segment_kwargs(tmp_path, **overrides):
+    kwargs = dict(
+        seg_from="2026-02-13",
+        seg_to="2026-02-21",
+        strategy="momentum_long",
+        capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        symbol="btcusdt",
+        data_dir="data",
+        strategies_dir="backend/signals/strategies",
+        output_dir=str(tmp_path / "seg_out"),
+        seconds_per_day=161.0,
+        timeout_safety=3.0,
+        fixed_overhead_s=600.0,
+        python_exe="fake-python",
+        fold_id=0,
+        segment_label="is",
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_run_segment_populates_familia_b_fields_when_present(tmp_path, monkeypatch):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(
+            argv,
+            extra_metrics={"profit_factor": 1.75, "calmar_ratio": 0.9, "max_drawdown_pct": 0.12},
+        )
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    seg = run_segment(**_run_segment_kwargs(tmp_path, seg_to="2026-02-21"))
+
+    assert seg.profit_factor == 1.75
+    assert seg.calmar_ratio == 0.9
+    assert seg.max_drawdown_pct == 0.12
+
+
+def test_run_segment_defaults_familia_b_fields_when_absent(tmp_path, monkeypatch):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    seg = run_segment(**_run_segment_kwargs(tmp_path, seg_to="2026-02-21"))
+
+    assert seg.profit_factor == 0.0
+    assert seg.calmar_ratio == 0.0
+    assert seg.max_drawdown_pct == 0.0

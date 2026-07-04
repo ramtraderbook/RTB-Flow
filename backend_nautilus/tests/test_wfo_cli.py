@@ -1,0 +1,276 @@
+"""Tests de `scripts/run_wfo_nautilus.py --optimize` (Familia B CLI extension).
+
+Complementa `test_wfo_smoke.py` (que cubre el CLI pre-6B). Mockea SOLO
+`subprocess.run` para el path `--optimize` tambien — nunca real replays.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+_SCRIPT_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "scripts",
+    "run_wfo_nautilus.py",
+)
+
+
+def _load_cli_module():
+    spec = importlib.util.spec_from_file_location("run_wfo_nautilus_under_test_cli", _SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_optimize_dry_run_estimate_includes_trial_cost(monkeypatch, capsys):
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called in --dry-run")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--optimize",
+            "--n-trials", "30",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "fold plan" in captured.out.lower()
+
+    from backend_nautilus.analysis.wfo.purged_folds import generate_folds
+
+    folds = generate_folds(
+        "2026-02-13", "2026-05-31", k_folds=3, is_days=10, oos_days=5, purge_days=1, embargo_days=1
+    )
+    seconds_per_day = 161.0
+    fixed_overhead_s = 600.0
+    n_trials = 30
+
+    from datetime import date
+
+    total_is_days = sum(
+        (date.fromisoformat(f.is_to) - date.fromisoformat(f.is_from)).days + 1 for f in folds
+    )
+    total_oos_days = sum(
+        (date.fromisoformat(f.oos_to) - date.fromisoformat(f.oos_from)).days + 1 for f in folds
+    )
+    expected_est_wall_s = (
+        len(folds) * n_trials * (fixed_overhead_s + (total_is_days / len(folds)) * seconds_per_day)
+        + len(folds) * fixed_overhead_s
+        + total_oos_days * seconds_per_day
+    )
+    # Looser assertion: the trial-inclusive estimate must be dramatically
+    # larger than the pre-6B (non-optimize) estimate for the same folds
+    # (n_trials x IS cost per fold, not just 1x).
+    non_optimize_est_s = 2 * len(folds) * fixed_overhead_s + (total_is_days + total_oos_days) * seconds_per_day
+    printed_hours_line = [line for line in captured.out.splitlines() if "est. wall time" in line]
+    assert printed_hours_line, "expected an 'est. wall time' line in dry-run output"
+    printed = printed_hours_line[-1]
+    printed_hours = float(printed.split("~")[-1].replace("h", "").strip())
+    assert printed_hours * 3600.0 > non_optimize_est_s * 5  # n_trials=30 dwarfs the 1x baseline
+
+
+def test_non_optimize_dry_run_unchanged(monkeypatch, capsys):
+    """Non-`--optimize` path must remain byte-for-byte identical to pre-6B."""
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called in --dry-run")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "fold plan" in captured.out.lower()
+    assert "fold 0" in captured.out
+
+
+def test_optimize_flags_parse_with_expected_defaults():
+    cli = _load_cli_module()
+    args = cli._parse_args(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--optimize",
+        ]
+    )
+    assert args.optimize is True
+    assert args.n_trials == 30
+    assert args.fitness_metric == "sharpe_ratio"
+    assert args.min_trades == 5
+    assert args.seed == 42
+
+
+def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
+    """--optimize must call optimizer.optimize_fold, not fold_runner.run_fold."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    captured_calls = []
+
+    def fake_optimize_fold(spec, **kwargs):
+        captured_calls.append(kwargs)
+        from backend_nautilus.analysis.wfo.contracts import FoldResult, SegmentMetrics
+
+        seg = SegmentMetrics(
+            total_pnl_pct=1.0,
+            total_pnl=5.0,
+            total_trades=5,
+            win_rate=0.6,
+            sharpe_ratio=0.3,
+            execution_mode="nautilus_trade_fill",
+            validation_status="VALIDATED",
+            source_dir=str(tmp_path),
+        )
+        return FoldResult(
+            fold_id=spec.fold_id,
+            is_metrics=seg,
+            oos_metrics=seg,
+            decay_pct=0.0,
+            is_window=[spec.is_from, spec.is_to],
+            oos_window=[spec.oos_from, spec.oos_to],
+            gap_days=int(spec.gap_days),
+            params={"stop_loss.value": 1.5},
+            candidate_params=[{"stop_loss.value": 1.5}],
+            n_completed_trials=3,
+            overfit_stats=None,
+        )
+
+    def fake_run_fold(*args, **kwargs):
+        raise AssertionError("run_fold must not be called when --optimize is set")
+
+    monkeypatch.setattr(cli, "optimize_fold", fake_optimize_fold)
+    monkeypatch.setattr(cli, "run_fold", fake_run_fold)
+
+    real_strategies_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "backend", "signals", "strategies",
+    )
+
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "1",
+            "--is-days", "10",
+            "--oos-days", "5",
+            "--strategies-dir", real_strategies_dir,
+            "--optimize",
+            "--n-trials", "5",
+            "--fitness-metric", "profit_factor",
+            "--min-trades", "3",
+            "--seed", "7",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    assert rc == 0
+    assert len(captured_calls) == 1
+    kwargs = captured_calls[0]
+    assert kwargs["n_trials"] == 5
+    assert kwargs["fitness_metric"] == "profit_factor"
+    assert kwargs["min_trades"] == 3
+    assert kwargs["seed"] == 7
+    assert "space" in kwargs
+    assert "base_dict" in kwargs
+
+    with open(output_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    assert report["fitness_metric"] == "profit_factor"
+
+
+def _make_report(dsr):
+    from backend_nautilus.analysis.wfo.contracts import (
+        FoldResult,
+        SegmentMetrics,
+        WfoReport,
+        WfoRunIdentity,
+    )
+
+    seg = SegmentMetrics(
+        total_pnl_pct=1.0,
+        total_pnl=5.0,
+        total_trades=5,
+        win_rate=0.6,
+        sharpe_ratio=0.3,
+        execution_mode="nautilus_trade_fill",
+        validation_status="VALIDATED",
+        source_dir="/tmp/seg",
+    )
+    fold = FoldResult(
+        fold_id=0,
+        is_metrics=seg,
+        oos_metrics=seg,
+        decay_pct=0.0,
+        is_window=["2026-02-13", "2026-02-21"],
+        oos_window=["2026-02-23", "2026-02-27"],
+        gap_days=2,
+    )
+    identity = WfoRunIdentity(
+        strategy="momentum_long",
+        date_from="2026-02-13",
+        date_to="2026-05-31",
+        k_folds=1,
+        is_days=10,
+        oos_days=5,
+        purge_days=1,
+        embargo_days=1,
+        anchored=False,
+    )
+    return WfoReport(
+        schema_version="familia_b_wfo/2",
+        generated_at="2026-07-03T00:00:00+00:00",
+        run=identity,
+        decay_metric="total_pnl_pct",
+        folds=[fold],
+        oos_profitable_count=1,
+        median_decay_pct=0.0,
+        verdict="PASS",
+        dsr=dsr,
+    )
+
+
+def test_print_summary_shows_real_dsr_for_optimize_runs(capsys):
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71))
+    captured = capsys.readouterr()
+    dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
+    assert len(dsr_lines) == 1
+    assert "0.7100" in dsr_lines[0]
+    assert "N/A" not in dsr_lines[0]
+
+
+def test_print_summary_shows_na_for_fixed_param_runs(capsys):
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(None))
+    captured = capsys.readouterr()
+    dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
+    assert len(dsr_lines) == 1
+    assert "N/A" in dsr_lines[0]

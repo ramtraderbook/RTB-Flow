@@ -1,26 +1,45 @@
-"""Contratos de datos (dataclasses) del modulo Walk-Forward Optimization (Familia B spike).
+"""Contratos de datos (dataclasses) del modulo Walk-Forward Optimization
+(Familia B: spike de parametros fijos + full Optuna TPE search).
 
-Este modulo NO importa nada fuera de la stdlib. `purged_folds.py`, `report.py` y
-`fold_runner.py` dependen SOLO de este archivo (mas stdlib/loader.py) — ver
-design.md §0 (regla de dependencias hacia adentro).
+Este modulo importa SOLO stdlib + `backend_nautilus.analysis.contracts`
+(Familia A, para reusar `OverfitStats` frozen). `purged_folds.py`,
+`report.py` y `fold_runner.py` dependen SOLO de este archivo (mas
+stdlib/loader.py) — ver design.md §0 (regla de dependencias hacia adentro).
 
 Es un archivo HERMANO de `backend_nautilus/analysis/contracts.py` (Familia A),
 NO una extension de ese archivo: mantiene el contrato `RobustnessReport`
 (frozen, con su propio test de determinismo) totalmente aislado de los
-contratos WFO nuevos.
+contratos WFO nuevos. La UNICA dependencia cruzada es `OverfitStats`, reusado
+via import (no duplicado) para `FoldResult.overfit_stats`.
 
 REGLA DE CASTEO numpy -> python (determinismo-critica, mirror de
 `backend_nautilus/analysis/contracts.py:7-18`): todo valor numerico que
 termine dentro de una instancia de dataclass DEBE pasar por `float(x)` /
 `int(x)` ANTES de construir la instancia, para garantizar identidad
 byte-a-byte en el JSON de salida (`json.dump(..., default=str)`).
+
+`WfoReport.dsr` es de DOBLE PROPOSITO desde Familia B: permanece `None` para
+runs de parametros fijos (el comportamiento pre-6B, con las mismas keys que
+el spike), y lleva el fold-minimo de `overfit_stats.dsr` cuando `--optimize`
+fue usado (ver report.py). NO se renombra a `min_dsr` — el spec ancla el
+nombre `dsr`.
+
+Garantia real de backward-compat (Familia B, `SCHEMA_VERSION` bump a `/2`
+por las keys additivas de abajo): additivo-only — ninguna key pre-6B se
+renombra ni se remueve; `dsr` sigue `None` para runs fixed-param; el
+determinismo con el mismo input se preserva. NO es "byte-identical" al
+schema `/1` (las keys additivas SI aparecen en el JSON de un run
+fixed-param, con sus defaults vacios/0.0) — ver report.py y
+test_wfo_report.py::test_backward_compat_fixed_param_shape_unchanged_when_optimize_not_used.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-SCHEMA_VERSION = "familia_b_wfo/1"
+from backend_nautilus.analysis.contracts import OverfitStats
+
+SCHEMA_VERSION = "familia_b_wfo/2"
 
 
 class WfoError(Exception):
@@ -68,6 +87,12 @@ class SegmentMetrics:
     execution_mode: str  # leido de vuelta — DEBE ser "nautilus_trade_fill"
     validation_status: str  # leido de vuelta — DEBE ser "VALIDATED"
     source_dir: str  # ruta absoluta del results dir del segmento (auditoria)
+    # ── Familia B (Optuna) — additivos con default 0.0: los sitios de
+    # llamada pre-6B (test_wfo_report.py, test_wfo_runner.py, test_wfo_smoke.py)
+    # no los pasan y deben seguir construyendo SegmentMetrics sin cambios ──
+    profit_factor: float = 0.0  # fitness_metric candidato del optimizer
+    calmar_ratio: float = 0.0  # fitness_metric candidato del optimizer
+    max_drawdown_pct: float = 0.0  # auditoria/diagnostico
 
 
 @dataclass(frozen=True)
@@ -79,6 +104,11 @@ class FoldResult:
     is_window: list[str]  # [is_from, is_to]
     oos_window: list[str]  # [oos_from, oos_to]
     gap_days: int
+    # ── Familia B (Optuna) — campos additivos, default vacio/None en el spike ──
+    params: dict = field(default_factory=dict)  # mejores params encontrados (--optimize)
+    candidate_params: list = field(default_factory=list)  # params de cada trial COMPLETE
+    n_completed_trials: int = 0  # trials COMPLETE (ni pruned ni error) usados para DSR
+    overfit_stats: OverfitStats | None = None  # DSR/PBO por-fold; None en un fold fixed-param
 
 
 # ── Reporte final (report.py) ─────────────────────────────────────────────────
@@ -99,7 +129,7 @@ class WfoRunIdentity:
 
 @dataclass(frozen=True)
 class WfoReport:
-    schema_version: str  # "familia_b_wfo/1"
+    schema_version: str  # "familia_b_wfo/2"
     generated_at: str  # ISO8601 — metadata, NUNCA usado en un calculo
     run: WfoRunIdentity
     decay_metric: str  # "total_pnl_pct" — echoed para que el numero sea auto-descriptivo
@@ -107,4 +137,10 @@ class WfoReport:
     oos_profitable_count: int  # folds con decay-metric OOS > 0
     median_decay_pct: float
     verdict: str  # "PASS" | "WARNING" | "FAIL"
-    dsr: None  # SIEMPRE null en el spike — ver report.py para la razon documentada
+    # Doble proposito (Familia B): `None` para runs de parametros fijos
+    # (fixed-param, no `--optimize` — comportamiento pre-6B, byte-compatible);
+    # el fold-minimo de `FoldResult.overfit_stats.dsr` a traves de los folds
+    # cuando `--optimize` fue usado (ver report.py::build_report). NUNCA
+    # renombrar a `min_dsr` — el spec ancla el nombre `dsr`.
+    dsr: float | None
+    fitness_metric: str = "sharpe_ratio"  # driver del IS del optimizer; decay_metric queda separado
