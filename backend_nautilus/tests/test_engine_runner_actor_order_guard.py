@@ -95,7 +95,15 @@ class TestAssertActorRouting:
     """
 
     def test_passes_on_correct_routing(self) -> None:
-        """No false positive: the real canonical routing must not raise."""
+        """No false positive against the routing map's OWN internal
+        consistency: `_baseline_routing_sets()` derives its bar/tick sets
+        FROM `_EXPECTED_ACTOR_ROUTING` itself, so this only proves
+        `_assert_actor_routing` doesn't self-contradict its own source map —
+        it can NOT catch a wrong/stale map (that would require building the
+        baseline from the real `build_registry_and_actors` lists, which needs
+        a Nautilus kernel). Real map-vs-reality coverage comes from
+        `test_actor_planner_parity.py`, which exercises the real build path
+        against this guard with fixture data."""
         from backend_nautilus.backtest.engine_runner import _assert_actor_routing
 
         bar_names, tick_names = _baseline_routing_sets()
@@ -144,14 +152,98 @@ class TestAssertActorRouting:
             _assert_actor_routing(bar_names, tick_names, context="test-bar-only-leak")
 
 
+class TestExpectedRoutingMapCompleteness:
+    """F1 (jd-followups-hygiene 4R follow-up): `_EXPECTED_ACTOR_ROUTING` must
+    stay complete vs `FULL_ACTOR_ORDER`. Without this check, a 26th actor
+    added to `FULL_ACTOR_ORDER` + the bar/tick routing lists but FORGOTTEN in
+    `_EXPECTED_ACTOR_ROUTING` would silently never be routing-checked by
+    `_assert_actor_routing` (it only iterates `_EXPECTED_ACTOR_ROUTING.items()`)
+    — re-opening the exact blind spot L1 was meant to close, just one level up.
+    """
+
+    def test_expected_routing_map_covers_full_actor_order(self) -> None:
+        """The real map, as shipped, must be complete: no missing/extra
+        actors vs FULL_ACTOR_ORDER."""
+        from backend_nautilus.backtest.engine_runner import (
+            _EXPECTED_ACTOR_ROUTING,
+            _assert_routing_map_completeness,
+        )
+
+        _assert_routing_map_completeness(
+            _EXPECTED_ACTOR_ROUTING, FULL_ACTOR_ORDER, context="test-map-complete"
+        )
+
+    def test_raises_when_map_is_missing_an_actor(self) -> None:
+        """Simulate the exact regression this guard exists to prevent: an
+        actor present in FULL_ACTOR_ORDER but forgotten in the routing map."""
+        from backend_nautilus.backtest.engine_runner import (
+            _EXPECTED_ACTOR_ROUTING,
+            _assert_routing_map_completeness,
+        )
+
+        incomplete_map = dict(_EXPECTED_ACTOR_ROUTING)
+        del incomplete_map["CVDActor"]
+
+        with pytest.raises(RuntimeError, match="CVDActor"):
+            _assert_routing_map_completeness(
+                incomplete_map, FULL_ACTOR_ORDER, context="test-map-missing"
+            )
+
+    def test_raises_when_map_has_an_extra_actor(self) -> None:
+        """A stale entry left in the map for an actor no longer in
+        FULL_ACTOR_ORDER must also fail loudly (keeps the map honest, not
+        just append-only)."""
+        from backend_nautilus.backtest.engine_runner import (
+            _EXPECTED_ACTOR_ROUTING,
+            _ROUTING_BOTH,
+            _assert_routing_map_completeness,
+        )
+
+        extra_map = dict(_EXPECTED_ACTOR_ROUTING)
+        extra_map["NotACanonicalActor"] = _ROUTING_BOTH
+
+        with pytest.raises(RuntimeError, match="NotACanonicalActor"):
+            _assert_routing_map_completeness(
+                extra_map, FULL_ACTOR_ORDER, context="test-map-extra"
+            )
+
+    def test_assert_actor_routing_runs_the_completeness_check(self, monkeypatch) -> None:
+        """Integration: `_assert_actor_routing` itself must invoke the
+        completeness guard (not just the per-actor routing loop) — a caller
+        that only tests `_assert_actor_routing` end-to-end must still be
+        protected against a stale/incomplete `_EXPECTED_ACTOR_ROUTING`."""
+        import backend_nautilus.backtest.engine_runner as engine_runner_mod
+
+        stale_map = dict(engine_runner_mod._EXPECTED_ACTOR_ROUTING)
+        del stale_map["CVDActor"]
+        monkeypatch.setattr(engine_runner_mod, "_EXPECTED_ACTOR_ROUTING", stale_map)
+
+        bar_names, tick_names = _baseline_routing_sets()
+        # Recompute from the (now stale) module map so the per-actor loop
+        # itself would otherwise pass — the completeness check must fire
+        # regardless.
+        bar_names.discard("CVDActor")
+        tick_names.discard("CVDActor")
+
+        with pytest.raises(RuntimeError, match="CVDActor"):
+            engine_runner_mod._assert_actor_routing(
+                bar_names, tick_names, context="test-integration"
+            )
+
+
 class TestRawFactoryOrderGuardSurvivesDashO:
     """L2: the actor_factories order self-check in build_raw_actors_and_strategy
     must be an explicit raise, not a bare `assert` (which `python -O` strips).
     """
 
     def test_order_check_is_not_a_bare_assert_in_source(self) -> None:
-        """Static guard: the order self-check must not be a bare `assert` that
-        `python -O` would silently remove."""
+        """Weak static tripwire only: a source-text match on the exact old
+        bare-assert string. A rename/whitespace variant of a reintroduced
+        bare assert would slip past this test undetected — it does NOT
+        verify behavior. The real `-O`-survival guarantee is covered by
+        `test_raises_runtime_error_on_order_mismatch` below, which asserts
+        the explicit-raise behavior directly (raises are never stripped by
+        `-O`, unlike bare `assert`)."""
         from pathlib import Path
 
         engine_runner_path = Path(

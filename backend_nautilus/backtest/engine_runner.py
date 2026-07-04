@@ -173,6 +173,35 @@ _EXPECTED_ACTOR_ROUTING: dict[str, str] = {
 }
 
 
+def _assert_routing_map_completeness(
+    routing_map: dict[str, str], expected_names: tuple[str, ...] | list[str], *, context: str
+) -> None:
+    """F1 follow-up (jd-followups-hygiene 4R round): guard against
+    `_EXPECTED_ACTOR_ROUTING` silently drifting out of sync with
+    `FULL_ACTOR_ORDER`.
+
+    `_assert_actor_routing` only iterates `routing_map.items()` — a future
+    26th actor added to `FULL_ACTOR_ORDER` (and to the actual bar/tick
+    routing lists in `build_registry_and_actors`) but FORGOTTEN in
+    `_EXPECTED_ACTOR_ROUTING` would never be routing-checked at all, since
+    the per-actor loop has no entry to check it against. This re-opens the
+    exact class of blind spot L1 was written to close, just one level up
+    (map completeness rather than per-actor routing). Also flags a stale
+    entry left in the map for an actor no longer in FULL_ACTOR_ORDER, so the
+    map can't silently rot in the other direction either.
+    """
+    canonical = set(expected_names)
+    got = set(routing_map)
+    if got != canonical:
+        missing = sorted(canonical - got)
+        extra = sorted(got - canonical)
+        raise RuntimeError(
+            f"{context}: _EXPECTED_ACTOR_ROUTING diverges from "
+            f"actor_planner.FULL_ACTOR_ORDER ({len(canonical)} actors). "
+            f"missing={missing} extra={extra}"
+        )
+
+
 def _assert_actor_routing(
     actors_with_bar_names: set[str], actors_tick_names: set[str], *, context: str
 ) -> None:
@@ -184,7 +213,13 @@ def _assert_actor_routing(
     Only applies to `build_registry_and_actors`, the one build path with a
     real bar/tick list split (`build_raw_actors_and_strategy` constructs a
     single flat factory list — no per-list routing to check there).
+
+    Runs `_assert_routing_map_completeness` first (F1 follow-up) on every
+    call, so this guard's own source-of-truth map is checked for drift vs
+    FULL_ACTOR_ORDER at every build, not just at import time.
     """
+    _assert_routing_map_completeness(_EXPECTED_ACTOR_ROUTING, FULL_ACTOR_ORDER, context=context)
+
     mismatches: list[str] = []
     for name, expected in _EXPECTED_ACTOR_ROUTING.items():
         in_bar = name in actors_with_bar_names
