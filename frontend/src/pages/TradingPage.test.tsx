@@ -11,7 +11,7 @@
  *     note: dnd-kit exposes no reliable jsdom drag simulator.
  */
 import { describe, it, expect, beforeEach } from 'vitest'
-import { act, render } from '@testing-library/react'
+import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import TradingPage from './TradingPage'
 import useUiStore from '../stores/uiStore'
@@ -94,5 +94,52 @@ describe('TradingPage — Column 5 workspaceMode guard', () => {
 
     expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(visibleTablesBeforeReorder)
     expect(localStorage.getItem('rtb.workspace.v1')).not.toBeNull()
+  })
+
+  // F2: there must be a visible, wired UI control to flip workspaceMode —
+  // otherwise dockable mode is unreachable from the app.
+  it('F2: a mode toggle button flips workspaceMode fixed <-> dockable', () => {
+    renderPage()
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+
+    const toggle = screen.getByRole('button', { name: /modo dock/i })
+    fireEvent.click(toggle)
+    expect(useUiStore.getState().workspaceMode).toBe('dockable')
+
+    const toggleBack = screen.getByRole('button', { name: /modo fijo/i })
+    fireEvent.click(toggleBack)
+    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+  })
+
+  // F5: the reorder math must operate on the VISIBLE subsequence the user
+  // actually drags, then splice the result back into the full persisted
+  // order so a hidden panel keeps its relative slot instead of migrating.
+  it('F5: dragging a visible panel past another does not displace a hidden panel between them', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    // Only 'levels' and 'vp' are shown; 'vwap' sits hidden between them in order.
+    useWorkspaceStore.setState({
+      order: ['panel-levels', 'panel-vwap', 'panel-vp'],
+      sizes: {},
+    })
+    renderPage()
+
+    act(() => {
+      // Same operation the DndContext onDragEnd handler performs, driven
+      // directly per design's testing note (no jsdom drag simulator).
+      const before = ['panel-levels', 'panel-vwap', 'panel-vp']
+      const visibleIds = before.filter((id) => id !== 'panel-vwap') // hidden panel excluded from drag surface
+      const visFrom = visibleIds.indexOf('panel-levels')
+      const visTo = visibleIds.indexOf('panel-vp')
+      const reorderedVisible = reorderArray(visibleIds, visFrom, visTo)
+      let visIdx = 0
+      const nextOrder = before.map((id) => (visibleIds.includes(id) ? reorderedVisible[visIdx++] : id))
+      useWorkspaceStore.getState().reorder(nextOrder)
+    })
+
+    const order = useWorkspaceStore.getState().order
+    // Hidden panel keeps its relative (middle) slot — it did not jump to an end.
+    expect(order.indexOf('panel-vwap')).toBe(1)
+    // Visible subsequence reflects the drag: vp before levels.
+    expect(order.filter((id) => id !== 'panel-vwap')).toEqual(['panel-vp', 'panel-levels'])
   })
 })

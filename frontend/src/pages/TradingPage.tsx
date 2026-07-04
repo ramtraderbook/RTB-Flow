@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
-import { DndContext, closestCenter, type DragEndEvent } from '@dnd-kit/core'
-import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { DndContext, closestCenter, useSensor, useSensors, PointerSensor, KeyboardSensor, type DragEndEvent } from '@dnd-kit/core'
+import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
 import useWorkspaceStore, { reorderArray } from '../stores/workspaceStore'
@@ -154,6 +154,39 @@ const pickerBtn = {
   cursor: 'pointer',
 }
 
+// Shared style for the Column 5 header controls (mode toggle + reset layout) —
+// visually consistent with the adjacent `TableVisibilityPicker` trigger button.
+const col5CtrlBtn = {
+  fontFamily: 'monospace',
+  fontSize: '0.72rem',
+  padding: '4px 10px',
+  background: '#0f1b2d',
+  border: '1px solid #1e3a5f',
+  borderRadius: 4,
+  color: '#cbd5e1',
+  cursor: 'pointer',
+}
+
+// F2: the only UI entry point to enable/disable the dockable Column 5
+// workspace (drag-reorder + resize). Rendered in BOTH fixed and dockable mode
+// so it doubles as the toggle in either direction.
+function WorkspaceModeToggleButton() {
+  const workspaceMode = useUiStore((s) => s.workspaceMode)
+  const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
+  const isDockable = workspaceMode === 'dockable'
+  return (
+    <button
+      type="button"
+      onClick={toggleWorkspaceMode}
+      title={isDockable ? 'Volver al layout fijo de la Columna 5' : 'Habilitar reordenar y redimensionar paneles en la Columna 5'}
+      aria-label={isDockable ? 'Cambiar a modo fijo' : 'Cambiar a modo dock'}
+      style={col5CtrlBtn}
+    >
+      {isDockable ? 'Modo fijo' : 'Modo dock'}
+    </button>
+  )
+}
+
 // Number of col5 panels to reveal per animation frame when newly visible panels appear.
 // At 3 per frame (~16ms each) all 15 panels mount within ~5 frames (~83ms), well
 // before the 150ms deep-link scroll timeout, so document.getElementById(panelId)
@@ -205,9 +238,18 @@ export default function TradingPage() {
   // render) or 'dockable' (opt-in drag-reorder + resize, see workspaceStore.ts
   // and PanelShell.tsx). Fixed path below is untouched by this branch.
   const workspaceMode = useUiStore((s) => s.workspaceMode)
+  const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
   const workspaceOrder = useWorkspaceStore((s) => s.order)
   const reorderWorkspace = useWorkspaceStore((s) => s.reorder)
   const resetWorkspace = useWorkspaceStore((s) => s.reset)
+
+  // dnd-kit sensors: pointer (mouse/touch drag) + keyboard (F8 — the drag
+  // handle is a focusable <button>, so Tab + arrow keys / space must be able
+  // to reorder too, not just pointer drag).
+  const col5DndSensors = useSensors(
+    useSensor(PointerSensor),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
 
   // Columnas visibles (presets por rol / toggles). Grid dinámico + responsive:
   // solo se renderizan las visibles y el template se arma con sus tracks; la
@@ -320,13 +362,31 @@ export default function TradingPage() {
       .filter((t): t is (typeof visible)[number] => t !== undefined)
   }, [workspaceMode, visibleTables, revealedIds, workspaceOrder])
 
+  // F5: the drag surface only shows the VISIBLE subsequence
+  // (`dockableCol5Panels`), so indices must be computed against that
+  // subsequence — not the full persisted `workspaceOrder` — otherwise a
+  // hidden panel sitting between two visible ones would get displaced by
+  // reorderArray's splice (its index shifts even though the user never saw
+  // or dragged it). Reorder the visible subsequence, then splice the result
+  // back into the full order in-place (hidden ids keep their absolute slot),
+  // honoring "hidden panel restores its last known position" (R7).
   function handleCol5DragEnd(event: DragEndEvent) {
     const { active, over } = event
     if (!over || active.id === over.id) return
-    const from = workspaceOrder.indexOf(String(active.id))
-    const to = workspaceOrder.indexOf(String(over.id))
-    if (from === -1 || to === -1) return
-    reorderWorkspace(reorderArray(workspaceOrder, from, to))
+
+    const visibleIds = dockableCol5Panels.map((t) => t.panelId)
+    const activeId = String(active.id)
+    const overId = String(over.id)
+    const visFrom = visibleIds.indexOf(activeId)
+    const visTo = visibleIds.indexOf(overId)
+    if (visFrom === -1 || visTo === -1) return
+
+    const reorderedVisible = reorderArray(visibleIds, visFrom, visTo)
+    let visIdx = 0
+    const nextOrder = workspaceOrder.map((id) =>
+      visibleIds.includes(id) ? reorderedVisible[visIdx++] : id
+    )
+    reorderWorkspace(nextOrder)
   }
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage).
@@ -518,26 +578,18 @@ export default function TradingPage() {
             {workspaceMode === 'dockable' ? (
               <>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                  <WorkspaceModeToggleButton />
                   <button
                     type="button"
                     onClick={() => resetWorkspace()}
-                    style={{
-                      fontFamily: 'monospace',
-                      fontSize: '0.72rem',
-                      padding: '4px 10px',
-                      marginTop: '4px',
-                      background: '#0f1b2d',
-                      border: '1px solid #1e3a5f',
-                      borderRadius: 4,
-                      color: '#cbd5e1',
-                      cursor: 'pointer',
-                    }}
+                    title="Restablecer orden y tamaño de los paneles a los valores por defecto"
+                    style={{ ...col5CtrlBtn, marginTop: '4px' }}
                   >
-                    Reset layout
+                    Restablecer diseño
                   </button>
                   <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
                 </div>
-                <DndContext collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
+                <DndContext sensors={col5DndSensors} collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
                   <SortableContext items={dockableCol5Panels.map((t) => t.panelId)} strategy={verticalListSortingStrategy}>
                     {dockableCol5Panels.map((t) => (
                       <PanelShell key={t.id} panelId={t.panelId}>
@@ -549,6 +601,9 @@ export default function TradingPage() {
               </>
             ) : (
               <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
+                  <WorkspaceModeToggleButton />
+                </div>
                 <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
                 {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
                   <Col5TableCell key={t.id} t={t} />

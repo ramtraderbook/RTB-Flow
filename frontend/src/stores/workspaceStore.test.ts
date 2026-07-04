@@ -77,6 +77,21 @@ describe('workspaceStore — graceful degradation', () => {
     for (const t of PANEL_REGISTRY) expect(state.order).toContain(t.panelId)
   })
 
+  it('dedupes a stored order containing a duplicated id (F3)', async () => {
+    const [first, ...rest] = defaultOrder()
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      order: [first, ...rest, first], // `first` duplicated
+      sizes: {},
+    }))
+    const useWorkspaceStore = await freshStore()
+    const state = useWorkspaceStore.getState()
+    // No duplicate ids in the loaded order.
+    expect(new Set(state.order).size).toBe(state.order.length)
+    // Still all registry panels present exactly once.
+    expect(state.order).toEqual(defaultOrder())
+  })
+
   it('appends a registry panel missing from stored order with default size', async () => {
     const [first, ...rest] = defaultOrder()
     localStorage.setItem(STORAGE_KEY, JSON.stringify({

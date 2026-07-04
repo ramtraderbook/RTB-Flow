@@ -7,7 +7,7 @@
  * Testing Strategy note.
  */
 import { describe, it, expect, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import { DndContext } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import PanelShell from './PanelShell'
@@ -51,5 +51,53 @@ describe('PanelShell', () => {
     renderShell('panel-test')
     const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
     expect(shell.style.height).toBe('333px')
+  })
+
+  // F1: a panel resized this session must fall back to the default (no saved
+  // size) height after `reset()` — no page reload, no stale local override.
+  it('falls back to the default height after reset(), even for a panel resized this session (F1)', () => {
+    renderShell('panel-test')
+    const handle = document.querySelector('[data-resize-handle="panel-test"]') as HTMLElement
+    const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
+
+    fireEvent.pointerDown(handle, { clientY: 100 })
+    fireEvent.pointerMove(handle, { clientY: 250, buttons: 1 })
+    fireEvent.pointerUp(handle, { clientY: 250 })
+
+    // Committed to the store — reflected in rendered height.
+    expect(useWorkspaceStore.getState().sizes['panel-test']?.height).toBeGreaterThan(0)
+    expect(shell.style.height).not.toBe('')
+
+    // Simulate "Reset layout": clears the store back to registry defaults
+    // (no saved size for this panel).
+    act(() => {
+      useWorkspaceStore.setState({ order: ['panel-test'], sizes: {} })
+    })
+
+    // Bug F1 was: `liveHeight` local state never cleared, so the shell kept
+    // showing the stale resized height forever. After the fix, no saved
+    // size means no inline height is applied.
+    expect(shell.style.height).toBe('')
+  })
+
+  // F4: a pointermove that fires without an active drag (e.g. after
+  // pointercancel, or a stray hover event with no buttons held) must not
+  // silently resize the panel.
+  it('ignores pointermove without an active drag / without the primary button held (F4)', () => {
+    renderShell('panel-test')
+    const handle = document.querySelector('[data-resize-handle="panel-test"]') as HTMLElement
+    const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
+
+    // No pointerdown fired: dragStateRef is null, this must be a no-op.
+    fireEvent.pointerMove(handle, { clientY: 250, buttons: 1 })
+    expect(shell.style.height).toBe('')
+
+    // Start a drag, then cancel it — a subsequent pointermove (e.g. stray
+    // hover) must not resume the resize.
+    fireEvent.pointerDown(handle, { clientY: 100 })
+    fireEvent.pointerCancel(handle)
+    fireEvent.pointerMove(handle, { clientY: 400, buttons: 1 })
+    expect(shell.style.height).toBe('')
+    expect(useWorkspaceStore.getState().sizes['panel-test']).toBeUndefined()
   })
 })

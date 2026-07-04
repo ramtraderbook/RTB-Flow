@@ -66,10 +66,14 @@ function load(): { order: string[]; sizes: Record<string, PanelSize> } {
     const storedOrder: unknown = parsed.order
     const storedSizes: unknown = parsed.sizes
 
-    // Keep only known panel ids, preserving stored relative order.
-    const order = Array.isArray(storedOrder)
+    // Keep only known panel ids, preserving stored relative order, and dedupe
+    // (a corrupt/hand-edited storage value could contain the same id twice,
+    // which would otherwise produce duplicate React keys / a broken
+    // SortableContext).
+    const filtered = Array.isArray(storedOrder)
       ? storedOrder.filter((id): id is string => typeof id === 'string' && known.has(id))
       : []
+    const order = [...new Set(filtered)]
 
     // Append any registry panel missing from the stored order (new panels).
     for (const id of known) {

@@ -10,7 +10,12 @@
  *   itself stays inert during drag).
  * - Resize: a bottom-edge pointer handle tracks height locally in a ref
  *   during `pointermove` and persists ONLY on `pointerup` (per design: never
- *   per-pointermove, avoids write/render storms).
+ *   per-pointermove, avoids write/render storms). The in-progress height is
+ *   also mirrored into local state purely to drive the visual re-render
+ *   during the drag; on commit (`pointerup`) or abort (`pointercancel`) the
+ *   local live value is cleared so the rendered height always falls back to
+ *   the store (`savedHeight`) — this is what makes "Reset layout" reliably
+ *   reset a panel that was resized earlier in the same session.
  * - Height read: a per-panelId selector (`s.sizes[panelId]?.height`) so
  *   resizing one panel does not re-render its siblings.
  */
@@ -38,7 +43,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
   const setSize = useWorkspaceStore((s) => s.setSize)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const dragStateRef = useRef<{ startY: number; startHeight: number } | null>(null)
+  const dragStateRef = useRef<{ startY: number; startHeight: number; lastHeight: number } | null>(null)
   const [liveHeight, setLiveHeight] = useState<number | null>(null)
 
   const style = {
@@ -53,15 +58,23 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     e.preventDefault()
     const el = containerRef.current
     const startHeight = el?.getBoundingClientRect().height ?? MIN
-    dragStateRef.current = { startY: e.clientY, startHeight }
-    e.currentTarget.setPointerCapture(e.pointerId)
+    dragStateRef.current = { startY: e.clientY, startHeight, lastHeight: startHeight }
+    // jsdom (test env) does not implement pointer capture — guard defensively
+    // rather than assume browser support.
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch { /* ignore — not supported in this environment */ }
   }
 
   function onResizePointerMove(e: ReactPointerEvent<HTMLDivElement>) {
     const drag = dragStateRef.current
-    if (!drag) return
+    // Only act while an active resize is in progress AND the primary button
+    // is still down — guards against a stray pointermove firing after a
+    // cancelled/lost drag (e.g. hover after pointercancel) silently resizing.
+    if (!drag || e.buttons !== 1) return
     const delta = e.clientY - drag.startY
     const next = Math.min(MAX, Math.max(MIN, drag.startHeight + delta))
+    drag.lastHeight = next
     setLiveHeight(next)
   }
 
@@ -69,8 +82,24 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     const drag = dragStateRef.current
     if (!drag) return
     dragStateRef.current = null
-    e.currentTarget.releasePointerCapture(e.pointerId)
-    if (liveHeight !== null) setSize(panelId, liveHeight)
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    } catch { /* ignore — capture may already be released */ }
+    setSize(panelId, drag.lastHeight)
+    // Clear the local live value so future renders derive height from the
+    // store (savedHeight) — otherwise "Reset layout" would not visibly
+    // reset a panel resized this session (F1).
+    setLiveHeight(null)
+  }
+
+  function onResizePointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!dragStateRef.current) return
+    dragStateRef.current = null
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    } catch { /* ignore — capture may already be released */ }
+    // Abort: do NOT persist a partial value, just fall back to the store.
+    setLiveHeight(null)
   }
 
   return (
@@ -104,7 +133,8 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
       >
         <button
           type="button"
-          aria-label={`Drag handle for ${panelId}`}
+          aria-label={`Arrastrar para reordenar ${panelId}`}
+          title="Arrastrar para reordenar"
           data-drag-handle={panelId}
           {...attributes}
           {...listeners}
@@ -122,23 +152,32 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
         </button>
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+      {/*
+        overflowX left to the wrapped content (e.g. Col5TableCell's own
+        `.indicator-panel-shell` already handles horizontal overflow) — only
+        overflowY is owned here. Avoids a nested double-scrollbar (F7) while
+        still letting a resized (shorter) panel scroll vertically.
+      */}
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
         {children}
       </div>
 
       <div
         role="separator"
         aria-orientation="horizontal"
-        aria-label={`Resize handle for ${panelId}`}
+        aria-label={`Redimensionar panel ${panelId}`}
+        title="Arrastrar para redimensionar"
         data-resize-handle={panelId}
         onPointerDown={onResizePointerDown}
         onPointerMove={onResizePointerMove}
         onPointerUp={onResizePointerUp}
+        onPointerCancel={onResizePointerCancel}
         style={{
           height: 6,
           flexShrink: 0,
           cursor: 'ns-resize',
           background: 'var(--color-border)',
+          touchAction: 'none',
         }}
         onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-focus-ring)' }}
         onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--color-border)' }}
