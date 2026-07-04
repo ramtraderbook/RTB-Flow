@@ -166,3 +166,63 @@ a `useMemo` keyed off the now-stable `panelIds` array.
 npm run typecheck   -> 0 errors
 npm test            -> 37 files, 333 tests, all green (baseline 37/314; +19 new tests)
 ```
+
+## Judgment-day fixes (round 2 / polish)
+
+Final polish pass against 2 confirmed non-blocking items from the re-judge.
+Gates: `npm run typecheck` (zero errors) and `npm test` (all green). Both
+pass — see summary at the end.
+
+### P1 (MEDIUM-LOW) — Picker/visibility consistency for a relocated col5 panel — FIXED
+
+Root cause: `filterIds` (the `visibleTables`/`revealedIds` gate) was only
+ever passed to the column-5 `DockableColumn`. After B2's fix, a col5-native
+panel dragged into column 1-4 rendered there unconditionally — the "Tablas"
+picker toggle for that panel was ignored while it lived outside column 5,
+so unticking it left it visible (picker count wrong) and dragging it back
+into column 5 while unticked made it disappear on drop.
+
+Fix: hoisted the predicate into a single memoized `col5PanelVisible =
+useMemo(() => (id) => !!visibleTables[id] && revealedIds.has(id),
+[visibleTables, revealedIds])` and pass it as `filterIds` to ALL FIVE
+`DockableColumn`s, not just column 5. `DockableColumn`'s existing gate
+(`d.id === undefined || filterIds(d.id)`) already only applies the
+predicate to defs that DECLARE a registry `id` (col5-native panels) — col1-4
+native panels (no `id`) are untouched, so this widening is safe. Net effect:
+a col5 panel's visibility now follows it to wherever it's docked, and the
+picker count always matches what's actually rendered.
+
+New test in `TradingPage.test.tsx` (`describe('TradingPage — P1: picker
+visibility follows a relocated col5 panel')`): move `panel-vp` to column 2,
+untick "Volume Profile" in the picker → not rendered anywhere + picker count
+drops to 3/15; re-tick → renders back in column 2 (waits for the staggered
+`revealedIds` mount, same pattern as the existing deep-link test).
+
+### P2 (LOW) — Drop re-render fan-out + stale comment — FIXED
+
+Root cause: `TradingPage` held a reactive `useWorkspaceStore((s) =>
+s.placement)` subscription to the WHOLE placement map, used only by the
+drag handlers (`handleDragEnd`) and the deep-link effect (`columnForPanel`)
+— both event-driven, not render-driven. Combined with `DockableColumn` not
+being memoized, every drop re-rendered `TradingPage` and, through props, all
+5 `DockableColumn`s — even though each column already reads its own
+`useShallow`-scoped slice (H4).
+
+Fix: removed the reactive `placement` subscription entirely; `handleDragEnd`
+and the deep-link effect now read `useWorkspaceStore.getState().placement`
+on demand, at event time. Wrapped `DockableColumn` in `React.memo`. The
+`filterIds` prop passed to every column is now the same stable
+`col5PanelVisible` reference (memoized per P1 above), so `React.memo`'s
+shallow prop comparison actually short-circuits for unaffected columns.
+Corrected the surrounding comments to describe the new (accurate) data flow
+instead of the old "read here only for handlers" phrasing that no longer
+matched a component-level `useState`/subscription. Behavior is unchanged —
+verified by the full existing drag/move/deep-link/focus-mode test suite,
+all still green.
+
+### Gate results (round 2)
+
+```
+npm run typecheck   -> 0 errors
+npm test            -> 37 files, 334 tests, all green (round-1 baseline 37/333; +1 new P1 test)
+```

@@ -335,8 +335,14 @@ const EMPTY_PANEL_IDS: string[] = []
  * that column's current panels. Panel content is rendered through the
  * shared `PanelShell` (drag handle + sizing-aware resize) — never
  * duplicated from the fixed-mode `Col5TableCell` path.
+ *
+ * P2 fix (judgment-day round 2): wrapped in `React.memo` — combined with
+ * `TradingPage` no longer holding a reactive whole-`placement` subscription
+ * (see the `movePanelAction`/`col5PanelVisible` comments above), a drop now
+ * only re-renders the columns whose own `useShallow`-scoped `placement`
+ * slice actually changed (source + target), not all 5.
  */
-function DockableColumn({
+const DockableColumn = memo(function DockableColumn({
   column,
   minWidth,
   extraTop,
@@ -409,7 +415,7 @@ function DockableColumn({
       </SortableContext>
     </div>
   )
-}
+})
 
 export default function TradingPage() {
   const location = useLocation()
@@ -429,12 +435,18 @@ export default function TradingPage() {
   const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
   const resetWorkspace = useWorkspaceStore((s) => s.reset)
 
-  // Stage 2 — placement + reducers for the cross-column dockable grid.
-  // NOTE: `placement` is read here only for the drag handlers/deep-link
-  // resolution below (which need the FULL map to resolve source/target
-  // columns) — `DockableColumn` itself no longer subscribes to this broad
-  // selector (H4 fix, see its own column-scoped `useShallow` selector).
-  const placement = useWorkspaceStore((s) => s.placement)
+  // Stage 2 — placement reducers for the cross-column dockable grid.
+  // P2 fix (judgment-day round 2): the drag handlers/deep-link resolution
+  // below need the FULL placement map to resolve source/target columns, but
+  // they only ever read it at EVENT time (drag end, hash change) — not on
+  // every render. Previously this was a reactive `useWorkspaceStore((s) =>
+  // s.placement)` subscription, which re-rendered `TradingPage` (and,
+  // through props, every `DockableColumn`) on EVERY drop, even though
+  // `DockableColumn` itself only reads its own column-scoped slice (H4).
+  // Reading `useWorkspaceStore.getState().placement` on demand inside the
+  // handlers removes that whole-map subscription — a drop now only
+  // re-renders the source + target `DockableColumn`s (each memoized below),
+  // not `TradingPage` itself.
   const movePanelAction = useWorkspaceStore((s) => s.movePanel)
   const reorderInColumnAction = useWorkspaceStore((s) => s.reorderInColumn)
   const [activeDragId, setActiveDragId] = useState<string | null>(null)
@@ -539,6 +551,17 @@ export default function TradingPage() {
     return () => { cancelled = true }
   }, [visibleTables]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // P1 fix (judgment-day round 2): stable `filterIds` predicate shared by ALL
+  // 5 `DockableColumn`s (previously built inline and passed ONLY to column
+  // 5), so a col5-native panel's `visibleTables`/`revealedIds` toggle is
+  // honored REGARDLESS of which column it's currently docked in. Memoized on
+  // `[visibleTables, revealedIds]` so its identity — and therefore each
+  // column's `defs` `useMemo` — only changes when visibility actually changes.
+  const col5PanelVisible = useMemo(
+    () => (id: string) => !!visibleTables[id] && revealedIds.has(id),
+    [visibleTables, revealedIds]
+  )
+
   // H1 fix: `closestCenter` alone resolves `over` to whichever CENTER is
   // nearest, which for a whole-column droppable with few/short panels (or a
   // near-edge/empty-column drop) frequently loses to nothing (or the wrong
@@ -577,7 +600,7 @@ export default function TradingPage() {
     const activeId = String(active.id)
     const overId = String(over.id)
 
-    const res = resolveDragMove(placement, colVisible, activeId, overId)
+    const res = resolveDragMove(useWorkspaceStore.getState().placement, colVisible, activeId, overId)
     if (!res) return
 
     if (res.sameColumn) {
@@ -605,7 +628,7 @@ export default function TradingPage() {
     const panelId = hash.slice(1)
 
     // Revelar la columna contenedora si un preset la tiene oculta (no-op si ya visible).
-    const col = columnForPanel(panelId, workspaceMode, placement)
+    const col = columnForPanel(panelId, workspaceMode, useWorkspaceStore.getState().placement)
     if (col) useUiStore.getState().showColumn(col)
 
     // Si es un panel de col5 oculto, habilitarlo (no-op si ya está visible).
@@ -822,14 +845,27 @@ export default function TradingPage() {
               onDragEnd={handleDragEnd}
               onDragCancel={handleDragCancel}
             >
-              <DockableColumn column={1} minWidth="340px" />
-              <DockableColumn column={2} minWidth="380px" />
-              <DockableColumn column={3} minWidth="400px" />
-              <DockableColumn column={4} minWidth="480px" />
+              {/*
+                P1 fix (judgment-day round 2): `col5PanelVisible` is passed as
+                `filterIds` to EVERY column, not just column 5 — a col5-native
+                panel (one with a registry `id`) must honor its
+                `visibleTables`/`revealedIds` toggle REGARDLESS of which
+                column it currently lives in (Stage 2 lets it be dragged
+                anywhere). `DockableColumn` already only applies `filterIds`
+                to defs that DO have an `id` (`d.id === undefined ||
+                filterIds(d.id)`), so column 1-4 NATIVE panels (no `id`) are
+                never gated by this — only a RELOCATED col5 panel is. Net
+                effect: unticking a relocated col5 panel hides it wherever it
+                lives, and the "Tablas" picker count always matches reality.
+              */}
+              <DockableColumn column={1} minWidth="340px" filterIds={col5PanelVisible} />
+              <DockableColumn column={2} minWidth="380px" filterIds={col5PanelVisible} />
+              <DockableColumn column={3} minWidth="400px" filterIds={col5PanelVisible} />
+              <DockableColumn column={4} minWidth="480px" filterIds={col5PanelVisible} />
               <DockableColumn
                 column={5}
                 minWidth="760px"
-                filterIds={(id) => !!visibleTables[id] && revealedIds.has(id)}
+                filterIds={col5PanelVisible}
                 extraTop={(
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
                     <WorkspaceModeToggleButton />

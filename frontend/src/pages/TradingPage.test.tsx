@@ -213,6 +213,44 @@ describe('TradingPage — B2: cross-column drag never loses a panel', () => {
   })
 })
 
+describe('TradingPage — P1: picker visibility follows a relocated col5 panel', () => {
+  it('unticking a col5 panel that has been moved to column 2 hides it everywhere; re-ticking renders it back in column 2', async () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    // panel-vp ('Volume Profile', id 'vp') starts visible-by-default under column 5.
+    expect(document.querySelector('#panel-vp')?.closest('[data-col]')?.getAttribute('data-col')).toBe('5')
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-vp', 2, 0)
+    })
+    // Moved, still rendered (col5 visibility gate now applies to column 2 too, but it's still ticked).
+    expect(document.querySelector('#panel-vp')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+
+    // Open the "Tablas" picker and untick "Volume Profile".
+    const pickerButtons = screen.getAllByRole('button', { name: /Tablas \(/i })
+    fireEvent.click(pickerButtons[0])
+    const checkbox = screen.getByRole('checkbox', { name: /Volume Profile/i })
+    expect(checkbox).toBeChecked()
+    fireEvent.click(checkbox)
+
+    // Hidden wherever it lives (column 2), not just when it would've been in column 5.
+    expect(document.querySelector('#panel-vp')).toBeNull()
+
+    // Picker count reflects the toggle (one fewer visible than before).
+    expect(screen.getAllByRole('button', { name: /Tablas \(/i })[0].textContent).toMatch(/Tablas \(3\/15\)/)
+
+    // Re-tick: renders back in column 2 (its current placement), not column 5.
+    // The staggered-reveal effect mounts newly-visible col5 panels over a few
+    // animation frames (COL5_REVEAL_BATCH) — wait for it before asserting.
+    fireEvent.click(checkbox)
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    })
+    expect(document.querySelector('#panel-vp')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+  })
+})
+
 describe('TradingPage — preserved behaviors under docking (R12)', () => {
   it('one panel error is contained by its ErrorBoundary; siblings keep rendering after a move', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
