@@ -14,6 +14,15 @@ TICK_SIZE = 10.0          # Agrupación de $10 por nivel de precio
 IMBALANCE_RATIO = 3.0     # Mínimo 3:1 para considerar imbalance significativo
 MIN_VOL_THRESHOLD = 0.001 # BTC mínimo en un nivel para considerar
 
+# Sentinel finito para ratio "pure-side" (100%-one-sided, un solo lado con
+# volumen y el otro en cero). Debe ser FINITO — float("inf") rompe la
+# serialización JSON estricta de FastAPI (JSONResponse allow_nan=False ->
+# ValueError 500 en /api/indicators/*). >=100x el umbral asegura que un
+# pure-side SIEMPRE registre como imbalance (>= IMBALANCE_RATIO), a prueba de
+# futuros cambios de IMBALANCE_RATIO. NO es una cota superior del ratio: un
+# ratio real de dos lados puede superarlo (ej. bv=0.9/sv=0.002 -> ratio=450).
+PURE_SIDE_RATIO = IMBALANCE_RATIO * 100
+
 # Lookback unificado — mismo horizonte que Delta, CVD y Absorption
 # Permite calcular percentiles históricos de conteo de imbalances
 IMBALANCE_LOOKBACK = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
@@ -78,7 +87,23 @@ class ImbalanceCalculator:
             total = bv + sv
             if total < MIN_VOL_THRESHOLD:
                 continue
-            if sv > 0 and bv / sv >= IMBALANCE_RATIO:
+            if sv == 0 and bv > 0:
+                # Pure-side level: 100%-one-sided volume. Finite sentinel
+                # (JSON-safe), not inf; NOT an upper bound on the ratio.
+                buy_zones.append({
+                    "price": level,
+                    "ratio": PURE_SIDE_RATIO,
+                    "buy_vol": round(bv, 4),
+                    "sell_vol": 0.0,
+                })
+            elif bv == 0 and sv > 0:
+                sell_zones.append({
+                    "price": level,
+                    "ratio": PURE_SIDE_RATIO,
+                    "buy_vol": 0.0,
+                    "sell_vol": round(sv, 4),
+                })
+            elif sv > 0 and bv / sv >= IMBALANCE_RATIO:
                 buy_zones.append({
                     "price": level,
                     "ratio": round(bv / sv, 2),
@@ -101,8 +126,8 @@ class ImbalanceCalculator:
 
         # Diagonal imbalances — buy vs sell del nivel siguiente (alcista) y viceversa (bajista)
         sorted_levels = sorted(fp.keys())
-        diagonal_buy = 0   # buy[n] vs sell[n+1] ≥ 3:1 (presión compradora diagonal)
-        diagonal_sell = 0  # sell[n] vs buy[n-1] ≥ 3:1 (presión vendedora diagonal)
+        diagonal_buy = 0   # buy[n] vs sell[n+1] ≥ 3:1 (presión compradora diagonal, nivel de arriba)
+        diagonal_sell = 0  # sell[n] vs buy[n-1] ≥ 3:1 (presión vendedora diagonal, nivel de abajo)
 
         for i in range(len(sorted_levels) - 1):
             lvl_curr = sorted_levels[i]
@@ -110,11 +135,20 @@ class ImbalanceCalculator:
             if abs(lvl_next - lvl_curr - TICK_SIZE) < 0.01:
                 bv_curr = fp[lvl_curr]["buy_vol"]
                 sv_next = fp[lvl_next]["sell_vol"]
-                sv_curr = fp[lvl_curr]["sell_vol"]
-                bv_next = fp[lvl_next]["buy_vol"]
-                if sv_next > 0 and bv_curr / sv_next >= IMBALANCE_RATIO:
+                if bv_curr + sv_next < MIN_VOL_THRESHOLD:
+                    # Mismo piso de volumen que el path same-level: sin esto,
+                    # cualquier dust one-sided cuenta como imbalance maximal.
+                    continue
+                # diagonal_buy: buy[lvl_curr] vs sell[lvl_next] (nivel ARRIBA)
+                if bv_curr > 0 and sv_next == 0:
+                    diagonal_buy += 1  # pure-side: 100% buy vs sell nulo, siempre cuenta como imbalance
+                elif sv_next > 0 and bv_curr / sv_next >= IMBALANCE_RATIO:
                     diagonal_buy += 1
-                if bv_next > 0 and sv_curr / bv_next >= IMBALANCE_RATIO:
+                # diagonal_sell: sell[lvl_next] vs buy[lvl_curr] (nivel ABAJO,
+                # o sea buy[n-1] visto desde lvl_next = n)
+                if sv_next > 0 and bv_curr == 0:
+                    diagonal_sell += 1  # pure-side: 100% sell vs buy nulo, siempre cuenta como imbalance
+                elif bv_curr > 0 and sv_next / bv_curr >= IMBALANCE_RATIO:
                     diagonal_sell += 1
 
         # Dominance: lado que supera al otro en ≥ 50%
