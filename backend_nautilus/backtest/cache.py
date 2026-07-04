@@ -152,6 +152,64 @@ def _engine_order_hash() -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+_CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
+    {
+        "mode",
+        "symbol",
+        "data_dir",
+        "timeframes",
+        "indicator_update_interval",
+        "imbalance_warmup_enabled",
+        "imbalance_warmup_lookback_days",
+        "imbalance_warmup_trades",
+    }
+)
+
+
+def _config_cache_relevant_source(config_path: Path) -> bytes:
+    """Extract only the cache-relevant BacktestConfig field definitions.
+
+    ``config.py`` mixes fields that shape the cached INDICATOR stream (mode,
+    symbol, timeframes, imbalance_warmup_*, ...) with pure execution/fill
+    fields (execution_mode, native_bracket_exits, maker_fee, taker_fee,
+    slippage_pct, leverage, sizing_mode_override, ...) that only affect Replay
+    Nautilus fills/PnL and never touch what Cribado snapshots. Hashing the
+    whole file byte-for-byte (as done before this fix) needlessly invalidates
+    the Cribado cache whenever an execution-only default changes — e.g.
+    ADR-0008's native_bracket_exits flip forced a full rebuild for a change
+    that never touches cached indicator output.
+
+    This extracts only the annotated-assignment lines for
+    ``_CACHE_RELEVANT_CONFIG_FIELDS`` (via AST) so the hash stays sensitive to
+    indicator-relevant config changes while being blind to execution-only
+    ones. If parsing fails for any reason, fall back to hashing the whole
+    file — erring toward extra invalidation, never toward a stale cache.
+    """
+    if not config_path.exists():
+        return b""
+    try:
+        import ast
+
+        source = config_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        lines = source.splitlines()
+        snippets: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id in _CACHE_RELEVANT_CONFIG_FIELDS:
+                    start = node.lineno
+                    end = getattr(node, "end_lineno", node.lineno)
+                    snippets.append(f"{node.target.id}=" + "\n".join(lines[start - 1 : end]))
+        if not snippets:
+            # Nothing matched — something is off with the field whitelist or
+            # the file structure changed unexpectedly. Fall back to whole-file
+            # hashing rather than silently producing a constant/blind hash.
+            return config_path.read_bytes()
+        return "\n".join(sorted(snippets)).encode("utf-8")
+    except Exception:
+        return config_path.read_bytes()
+
+
 def _code_hash(indicator_dirs: list[Path]) -> str:
     """Compute a stable hash of indicator source code for cache invalidation."""
     hasher = hashlib.md5()
@@ -186,6 +244,16 @@ def _compute_hash_for_backend_nautilus() -> str:
     warmup-window math) and the canonical-plan guard. data_loader.py and
     config.py own optional Imbalance aggTrades warmup selection/config — all
     of these directly shape cached or warmup-seeded published values.
+
+    config.py is NOT hashed wholesale: only the cache-relevant
+    BacktestConfig fields (see _CACHE_RELEVANT_CONFIG_FIELDS /
+    _config_cache_relevant_source) participate. Pure execution/fill fields
+    (execution_mode, native_bracket_exits, maker_fee, taker_fee,
+    slippage_pct, leverage, sizing_mode_override, ...) shape Replay Nautilus
+    fills/PnL, never the cached indicator stream, so changing them must not
+    invalidate the Cribado cache (GPT judge follow-up — ADR-0008's
+    native_bracket_exits flip was needlessly invalidating the cache before
+    this fix).
 
     Deliberately excludes the entire backtest/ dir to avoid volatile churn from
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
@@ -222,10 +290,14 @@ def _compute_hash_for_backend_nautilus() -> str:
         project_root / "backend_nautilus" / "data" / "oi_lookup.py",
         project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
         project_root / "backend_nautilus" / "backtest" / "data_loader.py",
-        project_root / "backend_nautilus" / "backtest" / "config.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
+
+    # config.py: only the cache-relevant field defs, not the whole file (see
+    # _config_cache_relevant_source docstring above _code_hash).
+    config_path = project_root / "backend_nautilus" / "backtest" / "config.py"
+    hasher.update(_config_cache_relevant_source(config_path))
 
     return hasher.hexdigest()[:16]
 
