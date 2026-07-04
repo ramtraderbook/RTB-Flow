@@ -1802,9 +1802,16 @@ def _percentile_rank(value: float, history: list[float]) -> float:
 abs_deltas = [abs(b["delta"]) for b in hist[-20:]]
 percentile = _percentile_rank(abs(delta), abs_deltas)
 
-absorption_sell = (percentile >= 75) and (delta > 0) and (price_change_pct <= max_price_pct)
-absorption_buy  = (percentile >= 75) and (delta < 0) and (price_change_pct >= -max_price_pct)
+absorption_sell = (percentile >= 75) and (delta > 0) and (abs(price_change_pct) <= max_price_pct)
+absorption_buy  = (percentile >= 75) and (delta < 0) and (abs(price_change_pct) <= max_price_pct)
 ```
+
+**Nota (banda simétrica):** el chequeo de precio es una banda simétrica —
+`abs(price_change_pct) <= max_price_pct` — no un tope de un solo lado. Absorción
+requiere que el precio se mantenga FLAT (dentro de la tolerancia) en cualquier
+dirección; un movimiento grande en contra (ej. -2% con fuerte delta comprador)
+ya NO se considera absorción, sino ruptura/blow-off activo (fix del audit
+forense, ver `openspec/changes/absorption-symmetric-band/`).
 
 **¿Por qué percentil es superior para este caso?**
 
@@ -1866,7 +1873,7 @@ El historial de barras usa el mismo mapa que Delta y CVD para consistencia de ho
 | 4h | 42 barras | ≈ 7 días |
 | 1D | 30 barras | ≈ 1 mes |
 
-El Z-score se calcula sobre las últimas 20 barras del historial (dentro del deque del TF).
+El percentil se calcula sobre las últimas 20 barras del historial (dentro del deque del TF).
 
 #### Cluster de Absorción
 
@@ -1887,13 +1894,13 @@ Un **cluster** es cuando hay ≥2 barras **consecutivas** de absorción desde la
 | 4h | 3 barras | 12 horas |
 | 1D | 3 barras | 3 días |
 
-**Strength relativo al Z-score:** La fuerza del cluster ya no se mide por el delta promedio, sino por el **Z-score promedio** de las barras del cluster. Esto indica cuánto superó cada barra el umbral de significancia:
+**Strength relativo al percentil:** La fuerza del cluster ya no se mide por el delta promedio, sino por el **percentil promedio (0-100)** de las barras del cluster. Esto indica cuánto superó cada barra el umbral de significancia:
 
-| Z-score promedio | Fuerza | Interpretación |
-|------------------|--------|----------------|
-| ≥ 2.5 | Muy fuerte | Absorción extrema, alta confianza |
-| 1.5 - 2.5 | Fuerte | Absorción significativa |
-| < 1.5 | Débil | No debería ocurrir (umbral mínimo es 1.5) |
+| Percentil promedio | Fuerza | Interpretación |
+|---------------------|--------|----------------|
+| ≥ 90 | Muy fuerte | Absorción extrema (top 10%), alta confianza |
+| 75 - 89 | Fuerte | Absorción significativa (top 25%) |
+| < 75 | Débil | No debería ocurrir (umbral mínimo de entrada al cluster es P75) |
 
 ```python
 def detect_cluster(self, timeframe: str) -> dict:
@@ -1919,11 +1926,11 @@ def detect_cluster(self, timeframe: str) -> dict:
     buy_cluster = buy_streak >= 2
     sell_cluster = sell_streak >= 2
 
-    # Strength = Z-score promedio de las barras del cluster
-    buy_zscores = [b.get("z_score", 0) for b in reversed(hist)[:buy_streak] if b.get("z_score")]
-    sell_zscores = [b.get("z_score", 0) for b in reversed(hist)[:sell_streak] if b.get("z_score")]
-    buy_strength = sum(buy_zscores) / len(buy_zscores) if buy_zscores else 0.0
-    sell_strength = sum(sell_zscores) / len(sell_zscores) if sell_zscores else 0.0
+    # Strength = percentil promedio (0-100) de las barras del cluster
+    buy_pcts = [b.get("percentile", 0) for b in reversed(hist)[:buy_streak] if b.get("percentile")]
+    sell_pcts = [b.get("percentile", 0) for b in reversed(hist)[:sell_streak] if b.get("percentile")]
+    buy_strength = sum(buy_pcts) / len(buy_pcts) if buy_pcts else 0.0
+    sell_strength = sum(sell_pcts) / len(sell_pcts) if sell_pcts else 0.0
 
     return {
         "buy_cluster": buy_cluster,     # bool: racha ≥ 2
@@ -1932,8 +1939,8 @@ def detect_cluster(self, timeframe: str) -> dict:
         "sell_streak": sell_streak,      # int: barras consecutivas
         "buy_count": total_buy_in_lookback,
         "sell_count": total_sell_in_lookback,
-        "buy_strength": round(buy_strength, 2),   # Z-score promedio
-        "sell_strength": round(sell_strength, 2),
+        "buy_strength": round(buy_strength, 1),   # percentil promedio (0-100)
+        "sell_strength": round(sell_strength, 1),
     }
 ```
 
@@ -1949,14 +1956,17 @@ def detect_cluster(self, timeframe: str) -> dict:
 | `absorption_sell_streak_{tf}` | int | Rachas consecutivas de absorción vendedora desde la barra actual |
 | `absorption_buy_count_{tf}` | int | Conteo total de absorciones compradoras en lookback |
 | `absorption_sell_count_{tf}` | int | Conteo total de absorciones vendedoras en lookback |
-| `absorption_buy_strength_{tf}` | float | Z-score promedio del cluster comprador |
-| `absorption_sell_strength_{tf}` | float | Z-score promedio del cluster vendedor |
+| `absorption_buy_strength_{tf}` | float | Percentil promedio (0-100) del cluster comprador |
+| `absorption_sell_strength_{tf}` | float | Percentil promedio (0-100) del cluster vendedor |
 | `absorption_percentile_{tf}` | float | Percentil rank del |delta| de la última barra (0-100). ≥75 = absorción activa |
 | `absorption_avg_delta_{tf}` | float | Delta absoluto promedio del lookback (referencia/debug) |
 
-También produce indicadores "live" (barra en curso sin cerrar):
-- `absorption_buy_live_{tf}` — detección en tiempo real
-- `absorption_sell_live_{tf}` — detección en tiempo real
+El método `get_current_absorption()` puede calcular indicadores "live" (barra en
+curso sin cerrar) — `absorption_buy_live_{tf}` / `absorption_sell_live_{tf}` —
+pero **NO está wireado en el motor Nautilus**: `AbsorptionActor` solo publica
+`get_all_indicators()` (barras cerradas). Las claves `_live_{tf}` existen en el
+código pero hoy son dead code en el path canónico — no confiar en su presencia
+en el registry hasta que se conecte explícitamente.
 
 #### Ejemplo Completo — Absorción Vendedora en 4H
 

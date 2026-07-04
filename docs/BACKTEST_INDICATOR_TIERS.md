@@ -33,7 +33,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - Delta (current, cumulative, accum por TF)
 - CVD (value, direction, divergence, divergence_strength)
 - Imbalance (buy/sell count, percentile, diagonal, dominant, stacked count)
-- Absorption (active, ratio)
+- Absorption (active/cluster boolean gated by percentile-rank of |delta| ≥P75 + symmetric flat-price band; NOT a ratio — see `manual/INDICATOR_MODULES_3X.md` §Absorption)
 - Trapped (longs/shorts active)
 - Footprint (vpoc/vah/val, profile counts, sub-variantes)
 - Sweep detected
