@@ -69,6 +69,11 @@ class _ProductionMirrorProbe(Strategy):
         self._tp2_id = None
         self.exit_fills: list[tuple[float, str, float]] = []  # (price, kind, qty)
         self.position_opens: list[float] = []  # signed qty of each PositionOpened
+        # Mirrors `_pending_native_exit_reason` (production): tracks the kind of
+        # the exit fill most recently recorded, so the resize gate below can
+        # replicate production's real gating condition instead of firing on
+        # every PositionChanged (including entry-fill growth slices).
+        self._last_exit_kind: str | None = None
 
     def on_start(self) -> None:
         self.subscribe_trade_ticks(INSTRUMENT_ID)
@@ -82,10 +87,19 @@ class _ProductionMirrorProbe(Strategy):
             ))
 
     def on_position_changed(self, event) -> None:  # type: ignore[override]
-        # Mirrors the PRODUCTION fix `_resize_bracket_sl_to_remaining` (mem #2558):
-        # after a TP1 partial reduces the position, shrink the resting full-qty SL
-        # DOWN to the exchange-confirmed remainder so a later multi-slice SL fill
-        # cannot overfill+flip via the stale reduce_only clamp. Only shrinks.
+        # Mirrors the PRODUCTION fix `_resize_bracket_sl_to_remaining` (mem #2558)
+        # AND its gating in `on_position_changed`/`_record_native_partial_close`
+        # (yaml_signal_strategy.py ~1790-1795, ~1847): production only calls the
+        # resize when the PositionChanged is a genuine PARTIAL-EXIT-FILL event
+        # (a pending exit reason is recorded — i.e. NOT an entry-growth slice,
+        # which carries no pending exit reason at all) AND that pending reason is
+        # NOT "stop_loss" itself (the SL resizing itself on its own fill would be
+        # a no-op at best, but production explicitly skips it). Without this gate
+        # the mirror probe resized the SL on ANY PositionChanged — including
+        # entry-fill growth slices before any exit had even filled — diverging
+        # from the semantics actually shipped in production.
+        if self._last_exit_kind is None or self._last_exit_kind == "SL":
+            return
         if self._sl_id is None:
             return
         order = self.cache.order(self._sl_id)
@@ -133,6 +147,7 @@ class _ProductionMirrorProbe(Strategy):
             "TP1" if cid == self._tp1_id else ("TP2" if cid == self._tp2_id else "?")
         )
         self.exit_fills.append((float(event.last_px), kind, float(event.last_qty)))
+        self._last_exit_kind = kind
 
     def on_position_closed(self, event) -> None:  # type: ignore[override]
         # Production _cancel_bracket_orders: cancel any still-working protective leg.
@@ -187,8 +202,16 @@ def test_production_path_partial_tp1_then_sl_no_tp2_orphan() -> None:
     close), the scenario the JD judges said the OCO oracle never covers:
 
       1. TP1 LIMIT (partial, 0.005) fills when price touches 51000 → position 0.005.
+         Empirically this LIMIT order fills in ONE event even under the thin
+         (0.003) synthetic-quote feed (a resting LIMIT is filled by the FIRST
+         quote that crosses its price, not sliced across subsequent quotes).
       2. SL STOP fires on the REMAINDER when price falls to 49000 → position flat
-         (reduce_only auto-caps the full-qty SL to the surviving 0.005).
+         (reduce_only auto-caps the full-qty SL to the surviving 0.005). This is
+         the leg that ACTUALLY exercises the multi-slice path (mem #2558): a
+         triggered STOP becomes a MARKET order and keeps matching against
+         successive thin quotes until its quantity is exhausted, so it fills
+         across MULTIPLE PositionChanged/OrderFilled events — the property this
+         test certifies against the reduce_only stale-clamp overfill bug.
       3. Price then RISES to the TP2 level (52000) — TP2 must NOT fill (it was
          cancelled on the full close); reduce_only is the backstop.
 
@@ -202,11 +225,13 @@ def test_production_path_partial_tp1_then_sl_no_tp2_orphan() -> None:
     are sim-time based.
     """
     probe = _ProductionMirrorProbe(sl=49_000.0, tp1=51_000.0, tp2=52_000.0)
-    # THIN quotes (0.003) → both TP1 (0.005) and the SL remainder (0.005) fill across
-    # MULTIPLE slices. Repeat each level so the multi-slice fills complete.
+    # THIN quotes (0.003) → the SL remainder (0.005) fills across MULTIPLE slices
+    # (see the docstring above: TP1 is a resting LIMIT that fills in one event;
+    # the triggered STOP->MARKET SL is the leg that actually exercises the
+    # multi-slice path). Repeat each level so the multi-slice fills complete.
     engine = _build_engine(probe, prices=(
         [50_000.0, 50_000.0, 50_000.0]   # entry settles
-        + [51_000.0] * 4                 # TP1 partial (0.005) across thin slices
+        + [51_000.0] * 4                 # TP1 partial (0.005) fills
         + [50_500.0, 49_500.0]
         + [49_000.0] * 4                 # fall to SL; remainder fills across slices
         + [48_950.0]
@@ -236,6 +261,16 @@ def test_production_path_partial_tp1_then_sl_no_tp2_orphan() -> None:
     assert abs(sl_qty - 0.005) < 1e-9, (
         f"SL overfilled: expected exactly 0.005 (the post-TP1 remainder), got {sl_qty}. "
         f"A larger aggregate is the reduce_only stale-clamp overfill (mem #2558)."
+    )
+    # Slice-count assert: certify the property actually claimed in the docstring —
+    # the SL (triggered STOP->MARKET) is the leg that fills across MULTIPLE
+    # events under the thin quote feed, while TP1 (resting LIMIT) fills in one.
+    tp1_slices = sum(1 for _, k, _ in probe.exit_fills if k == "TP1")
+    sl_slices = sum(1 for _, k, _ in probe.exit_fills if k == "SL")
+    assert tp1_slices == 1, f"expected TP1 to fill in one event, got {tp1_slices} slices"
+    assert sl_slices > 1, (
+        f"expected the SL to fill across MULTIPLE thin slices (the property this "
+        f"test certifies against mem #2558), got only {sl_slices} slice(s)"
     )
     # No naked reverse position: the account is FLAT and only ONE position ever opened.
     assert net_position == 0.0, (

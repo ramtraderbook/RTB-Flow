@@ -2008,7 +2008,11 @@ class YAMLSignalStrategy(Strategy):
         partial_reason = getattr(self, "_pending_native_exit_reason", None)
         # Only a genuine DEFERRED partial: a pending partial exit (< 100%) not yet
         # finalized. A full-close leg's own later slices have close_pct == 100.
-        if partial_reason is None or self._native_float(pending.get("close_pct")) >= 100.0:
+        # Missing/None close_pct defaults to terminal (100), matching the same
+        # missing-default convention as _pending_native_exit_blocks_conditions —
+        # a pending dict without close_pct must never be treated as a bogus
+        # partial leg (JD cleanup: latent-WARNING, close_pct default consistency).
+        if partial_reason is None or self._native_float(pending.get("close_pct") or 100.0) >= 100.0:
             return
         # A row already finalized as a partial carries is_partial=True; a genuine
         # deferred partial's row still has is_partial unset.

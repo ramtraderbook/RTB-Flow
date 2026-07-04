@@ -157,6 +157,51 @@ def test_mode_default_still_changes_cache_hash():
     )
 
 
+def test_renamed_whitelisted_field_falls_back_to_whole_file_hash():
+    """Partial whitelist match (a field renamed without updating the whitelist)
+    must trigger the whole-file fallback, not silently drop the renamed field.
+
+    If a future edit renames `mode` to `data_mode` without updating
+    ``_CACHE_RELEVANT_CONFIG_FIELDS``, the AST walk still matches the other 7
+    whitelisted names, so a naive implementation never falls back — the
+    renamed (cache-relevant) field silently drops out of the hash and a value
+    change on it goes undetected, producing a stale Cribado cache. The
+    integrity check must catch the partial match and fall back to hashing the
+    whole file, so a value change on the renamed field DOES perturb the hash.
+    """
+    original = CONFIG_PATH.read_text(encoding="utf-8")
+    assert 'mode: str = "fast"' in original
+
+    renamed = original.replace(
+        'mode: str = "fast"               # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)',
+        'data_mode: str = "fast"          # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)',
+    )
+    assert renamed != original
+
+    h_renamed = _with_patched_config(
+        original, renamed, _compute_hash_for_backend_nautilus
+    )
+
+    renamed_and_changed = renamed.replace(
+        'data_mode: str = "fast"          # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)',
+        'data_mode: str = "precise"       # "precise" (tick-by-tick), "fast" (klines 1m), "full" (tick + depth)',
+    )
+    assert renamed_and_changed != renamed
+
+    h_renamed_and_changed = _with_patched_config(
+        original, renamed_and_changed, _compute_hash_for_backend_nautilus
+    )
+
+    assert h_renamed != h_renamed_and_changed, (
+        "A whitelisted field renamed (mode -> data_mode) without updating "
+        "_CACHE_RELEVANT_CONFIG_FIELDS caused a partial whitelist match. The "
+        "hash must fall back to whole-file hashing in this case, so a value "
+        "change on the renamed field still perturbs the hash. Instead the "
+        "renamed field was silently dropped and the value change went "
+        f"undetected. h_renamed={h_renamed} h_renamed_and_changed={h_renamed_and_changed}"
+    )
+
+
 def test_indicator_dir_change_still_changes_hash_regression():
     """Regression: indicator dir changes must still change the hash (no over-exclusion)."""
     project_root = Path(__file__).resolve().parent.parent.parent

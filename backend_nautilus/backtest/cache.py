@@ -194,16 +194,31 @@ def _config_cache_relevant_source(config_path: Path) -> bytes:
         tree = ast.parse(source)
         lines = source.splitlines()
         snippets: list[str] = []
+        found_fields: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
                 if node.target.id in _CACHE_RELEVANT_CONFIG_FIELDS:
                     start = node.lineno
                     end = getattr(node, "end_lineno", node.lineno)
                     snippets.append(f"{node.target.id}=" + "\n".join(lines[start - 1 : end]))
-        if not snippets:
-            # Nothing matched — something is off with the field whitelist or
-            # the file structure changed unexpectedly. Fall back to whole-file
-            # hashing rather than silently producing a constant/blind hash.
+                    found_fields.add(node.target.id)
+        if not snippets or found_fields != _CACHE_RELEVANT_CONFIG_FIELDS:
+            # Either nothing matched, or only a SUBSET of the whitelist
+            # matched (e.g. a field was renamed without updating
+            # _CACHE_RELEVANT_CONFIG_FIELDS). A partial match would silently
+            # drop the renamed/missing field from the hash, going blind to
+            # changes on a cache-relevant field. Fall back to whole-file
+            # hashing — erring toward extra invalidation, never toward a
+            # stale cache.
+            missing = _CACHE_RELEVANT_CONFIG_FIELDS - found_fields
+            if missing:
+                _log.warning(
+                    "cache: whitelisted config field(s) %s not found in %s — "
+                    "falling back to whole-file hashing (possible rename "
+                    "without updating _CACHE_RELEVANT_CONFIG_FIELDS)",
+                    sorted(missing),
+                    config_path,
+                )
             return config_path.read_bytes()
         return "\n".join(sorted(snippets)).encode("utf-8")
     except Exception:
