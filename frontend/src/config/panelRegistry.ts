@@ -54,6 +54,13 @@ export interface PanelDef {
   minHeight?: number
   /** Column-5-only container-query shell classes (Stage 1, unchanged). */
   shell?: string
+  /**
+   * Column-5-only short key (Stage 1's `Column5Panel.id`), used by
+   * `TradingPage.tsx`'s per-table visibility picker (`visibleTables`,
+   * `rtb.column5.visibleTables.v2`) — distinct from the stable `panelId`
+   * anchor. Undefined for columns 1-4 (no per-panel visibility toggle).
+   */
+  id?: string
 }
 
 /** @deprecated Stage 1 name — kept as an alias, use `PanelDef`. */
@@ -163,21 +170,23 @@ export const PANEL_REGISTRY: PanelDef[] = [
   },
 
   // ── Column 5 — Indicator column (Stage 1 set, preserved as-is) ──
-  { panelId: 'panel-levels', label: 'Price Levels', group: 'Core', Component: PriceLevelsTable, defaultColumn: 5, defaultOrder: 0, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--compact' },
-  { panelId: 'panel-vwap', label: 'VWAP', group: 'Core', Component: VwapMultiTable, defaultColumn: 5, defaultOrder: 1, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-vp', label: 'Volume Profile', group: 'Core', Component: VolumeProfileTable, defaultColumn: 5, defaultOrder: 2, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-oi', label: 'Open Interest', group: 'Core', Component: OITable, defaultColumn: 5, defaultOrder: 3, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-netpos', label: 'Net Position (Top L/S)', group: 'Order Flow', Component: NetPositionTable, defaultColumn: 5, defaultOrder: 4, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-raw-liq', label: 'Raw Liquidations', group: 'Order Flow', Component: LiquidationsTable, defaultColumn: 5, defaultOrder: 5, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-delta', label: 'Delta', group: 'Order Flow', Component: DeltaEnhancedTable, defaultColumn: 5, defaultOrder: 6, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--delta' },
-  { panelId: 'panel-cvd', label: 'CVD', group: 'Order Flow', Component: CVDTable, defaultColumn: 5, defaultOrder: 7, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-imbalance', label: 'Imbalance', group: 'Order Flow', Component: ImbalanceTable, defaultColumn: 5, defaultOrder: 8, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-absorption', label: 'Absorción', group: 'Order Flow', Component: AbsorptionTable, defaultColumn: 5, defaultOrder: 9, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-liq', label: 'Liquidations (OF)', group: 'Order Flow', Component: LiquidationsEnhanced, defaultColumn: 5, defaultOrder: 10, sizing: 'grow', shell: '' },
-  { panelId: 'panel-trapped', label: 'Trapped Traders', group: 'Order Flow', Component: TrappedTradersTable, defaultColumn: 5, defaultOrder: 11, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-sweeps', label: 'Sweeps', group: 'Order Flow', Component: SweepTable, defaultColumn: 5, defaultOrder: 12, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
-  { panelId: 'panel-depth-alerts', label: 'Depth Alerts', group: 'Depth', Component: DepthAlertsPanel, defaultColumn: 5, defaultOrder: 13, sizing: 'grow', shell: '' },
-  { panelId: 'panel-depth-signals', label: 'Depth Signals', group: 'Depth', Component: DepthSignalsPanel, defaultColumn: 5, defaultOrder: 14, sizing: 'grow', shell: '' },
+  // `id` is the Stage-1 short key (distinct from `panelId`) that
+  // TradingPage.tsx's per-table visibility picker keys off of.
+  { id: 'levels', panelId: 'panel-levels', label: 'Price Levels', group: 'Core', Component: PriceLevelsTable, defaultColumn: 5, defaultOrder: 0, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--compact' },
+  { id: 'vwap', panelId: 'panel-vwap', label: 'VWAP', group: 'Core', Component: VwapMultiTable, defaultColumn: 5, defaultOrder: 1, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'vp', panelId: 'panel-vp', label: 'Volume Profile', group: 'Core', Component: VolumeProfileTable, defaultColumn: 5, defaultOrder: 2, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'oi', panelId: 'panel-oi', label: 'Open Interest', group: 'Core', Component: OITable, defaultColumn: 5, defaultOrder: 3, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'netpos', panelId: 'panel-netpos', label: 'Net Position (Top L/S)', group: 'Order Flow', Component: NetPositionTable, defaultColumn: 5, defaultOrder: 4, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'raw-liq', panelId: 'panel-raw-liq', label: 'Raw Liquidations', group: 'Order Flow', Component: LiquidationsTable, defaultColumn: 5, defaultOrder: 5, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'delta', panelId: 'panel-delta', label: 'Delta', group: 'Order Flow', Component: DeltaEnhancedTable, defaultColumn: 5, defaultOrder: 6, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--delta' },
+  { id: 'cvd', panelId: 'panel-cvd', label: 'CVD', group: 'Order Flow', Component: CVDTable, defaultColumn: 5, defaultOrder: 7, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'imbalance', panelId: 'panel-imbalance', label: 'Imbalance', group: 'Order Flow', Component: ImbalanceTable, defaultColumn: 5, defaultOrder: 8, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'absorption', panelId: 'panel-absorption', label: 'Absorción', group: 'Order Flow', Component: AbsorptionTable, defaultColumn: 5, defaultOrder: 9, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'liq-of', panelId: 'panel-liq', label: 'Liquidations (OF)', group: 'Order Flow', Component: LiquidationsEnhanced, defaultColumn: 5, defaultOrder: 10, sizing: 'grow', shell: '' },
+  { id: 'trapped', panelId: 'panel-trapped', label: 'Trapped Traders', group: 'Order Flow', Component: TrappedTradersTable, defaultColumn: 5, defaultOrder: 11, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'sweeps', panelId: 'panel-sweeps', label: 'Sweeps', group: 'Order Flow', Component: SweepTable, defaultColumn: 5, defaultOrder: 12, sizing: 'grow', shell: 'indicator-panel-shell indicator-panel-shell--wide' },
+  { id: 'depth-alerts', panelId: 'panel-depth-alerts', label: 'Depth Alerts', group: 'Depth', Component: DepthAlertsPanel, defaultColumn: 5, defaultOrder: 13, sizing: 'grow', shell: '' },
+  { id: 'depth-signals', panelId: 'panel-depth-signals', label: 'Depth Signals', group: 'Depth', Component: DepthSignalsPanel, defaultColumn: 5, defaultOrder: 14, sizing: 'grow', shell: '' },
 ]
 
 /** All panelIds whose `defaultColumn` is `col`, sorted by `defaultOrder`. */

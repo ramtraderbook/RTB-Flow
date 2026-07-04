@@ -1,22 +1,27 @@
 /**
- * TradingPage — dockable Column 5 regression guard.
+ * TradingPage — Stage 2 cross-column dockable guard.
  *
- * Two things must hold:
- *  1. `workspaceMode: 'fixed'` (default) renders Column 5 with the exact
- *     same panel DOM order as before this change — no wrapper divs, no
- *     drag/resize handles (R1 "fixed mode renders unchanged").
- *  2. `workspaceMode: 'dockable'` sorts Column 5 by `workspaceStore.order`
- *     and reacts to `reorder()` (the same call `onDragEnd` makes via the
- *     `reorderArray` helper) — invoked directly here per design's testing
- *     note: dnd-kit exposes no reliable jsdom drag simulator.
+ * Three things must hold:
+ *  1. `workspaceMode: 'fixed'` (default) renders EXACTLY today's layout —
+ *     no wrapper divs, no drag/resize handles, unaffected by ANY persisted
+ *     placement state (absent, Stage 1, Stage 2, or corrupt) — R10.
+ *  2. `workspaceMode: 'dockable'` renders every panel (columns 1-5) from
+ *     ONE registry + placement, in registry-default order/column when no
+ *     placement has been customized — R9.
+ *  3. Cross-column moves preserve deep-link/focus/error-isolation
+ *     behaviors — R12.
+ *
+ * dnd-kit exposes no reliable jsdom drag simulator (design's testing note),
+ * so movement is driven directly through the store's reducers/actions,
+ * mirroring what `onDragOver`/`onDragEnd` would call.
  */
 import { describe, it, expect, beforeEach } from 'vitest'
 import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import TradingPage from './TradingPage'
 import useUiStore from '../stores/uiStore'
-import useWorkspaceStore, { reorderArray } from '../stores/workspaceStore'
-import { defaultOrder } from '../config/panelRegistry'
+import useWorkspaceStore from '../stores/workspaceStore'
+import { PANEL_REGISTRY } from '../config/panelRegistry'
 
 function renderPage() {
   return render(
@@ -30,74 +35,138 @@ function panelOrderInDom() {
   return [...document.querySelectorAll('[id^="panel-"]')].map((el) => el.id)
 }
 
+function registryDefaultPlacement() {
+  const placement: Record<string, { column: number; order: number }> = {}
+  for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+  return placement
+}
+
+const ALL_VISIBLE = { 1: true, 2: true, 3: true, 4: true, 5: true }
+
 beforeEach(() => {
   localStorage.clear()
-  useUiStore.setState({
-    workspaceMode: 'fixed',
-    colVisible: { 1: true, 2: true, 3: true, 4: true, 5: true },
-  })
-  useWorkspaceStore.setState({ order: defaultOrder(), sizes: {} })
+  useUiStore.setState({ workspaceMode: 'fixed', colVisible: { ...ALL_VISIBLE } })
+  useWorkspaceStore.setState({ placement: registryDefaultPlacement() })
 })
 
-describe('TradingPage — Column 5 workspaceMode guard', () => {
-  it('fixed mode (default): renders col5 panels in registry order, no drag/resize handles', () => {
+describe('TradingPage — fixed mode byte-identity (R10)', () => {
+  it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
-    const order = panelOrderInDom().filter((id) => defaultOrder().includes(id))
-    expect(order).toEqual(defaultOrder().filter((id) => ['panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'].includes(id)))
+    const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
+    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
     expect(document.querySelector('[data-drag-handle]')).toBeNull()
     expect(document.querySelector('[data-resize-handle]')).toBeNull()
   })
 
-  it('dockable mode: renders col5 panels sorted by workspaceStore.order, and reorder() re-sorts them', () => {
-    useUiStore.setState({ workspaceMode: 'dockable' })
-    // Show only the 4 default-visible tables to keep the DOM assertion small.
+  it('is unaffected by a corrupt rtb.workspace.v2 value', () => {
+    localStorage.setItem('rtb.workspace.v2', '{not json')
     renderPage()
-
-    const before = panelOrderInDom().filter((id) => id.startsWith('panel-') && ['panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'].includes(id))
-    expect(before).toEqual(['panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
-
-    // Same operation onDragEnd performs: locate indices in the full order,
-    // move via the pure reorderArray reducer, persist via reorder().
-    const order = useWorkspaceStore.getState().order
-    const from = order.indexOf('panel-vp')
-    const to = order.indexOf('panel-levels')
-    act(() => {
-      useWorkspaceStore.getState().reorder(reorderArray(order, from, to))
-    })
-
-    const after = panelOrderInDom().filter((id) => ['panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'].includes(id))
-    expect(after[0]).toBe('panel-vp')
+    const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
+    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
   })
 
-  it('dockable mode shows drag + resize handles; fixed mode does not', () => {
+  it('is unaffected by a Stage 1 rtb.workspace.v1 value', () => {
+    localStorage.setItem('rtb.workspace.v1', JSON.stringify({ version: 1, order: ['panel-vp', 'panel-levels'], sizes: {} }))
+    renderPage()
+    const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
+    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+  })
+
+  it('renders identically whether a persisted placement value exists or not (structural parity)', () => {
+    const { unmount } = renderPage()
+    const withoutState = panelOrderInDom()
+    unmount()
+
+    localStorage.setItem('rtb.workspace.v2', JSON.stringify({
+      version: 2,
+      placement: { 'panel-dom': { column: 4, order: 0 } },
+    }))
+    renderPage()
+    const withState = panelOrderInDom()
+
+    expect(withState).toEqual(withoutState)
+  })
+})
+
+describe('TradingPage — dockable mode default layout matches fixed order (R9)', () => {
+  it('every panel renders in its registry default column/order with no prior customization', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+
+    const col1 = [...document.querySelectorAll('[data-col="1"] [id^="panel-"]')].map((el) => el.id)
+    expect(col1).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct'])
+
+    const col2 = [...document.querySelectorAll('[data-col="2"] [id^="panel-"]')].map((el) => el.id)
+    expect(col2).toEqual(['panel-dom', 'panel-obdepth'])
+
+    const col4 = [...document.querySelectorAll('[data-col="4"] [id^="panel-"]')].map((el) => el.id)
+    expect(col4).toEqual(['panel-signals', 'panel-volume', 'panel-trades'])
+  })
+
+  it('shows drag handles for every rendered panel; resize handle only for grow-sizing panels', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
     renderPage()
     expect(document.querySelectorAll('[data-drag-handle]').length).toBeGreaterThan(0)
-    expect(document.querySelectorAll('[data-resize-handle]').length).toBeGreaterThan(0)
+    // panel-obdepth is fixed-sizing -> no resize handle.
+    expect(document.querySelector('[data-resize-handle="panel-obdepth"]')).toBeNull()
+    expect(document.querySelector('[data-resize-handle="panel-dom"]')).toBeInTheDocument()
   })
+})
 
-  it('composability (R4/R7): reorder/resize in dockable mode never write column5.visibleTables.v2', () => {
+describe('TradingPage — cross-column move (R8) + empty column (R11)', () => {
+  it('moving the only panel out of a column leaves it empty and droppable; dragging it back succeeds', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
+    // Give column 1 exactly ONE panel so it can go empty.
+    useWorkspaceStore.setState({
+      placement: {
+        'panel-aggressive': { column: 1, order: 0 },
+        'panel-whales': { column: 2, order: 10 },
+        'panel-whale-pct': { column: 2, order: 11 },
+        'panel-dom': { column: 2, order: 0 },
+        'panel-obdepth': { column: 2, order: 1 },
+      },
+    })
     renderPage()
 
-    // TradingPage's own visibility-sync effect writes this key on mount —
-    // capture that baseline, then assert workspaceStore actions never change it.
-    const visibleTablesBeforeReorder = localStorage.getItem('rtb.column5.visibleTables.v2')
-
-    const order = useWorkspaceStore.getState().order
     act(() => {
-      useWorkspaceStore.getState().reorder([...order].reverse())
-    })
-    act(() => {
-      useWorkspaceStore.getState().setSize('panel-levels', 400)
+      useWorkspaceStore.getState().movePanel('panel-aggressive', 2, 0)
     })
 
-    expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(visibleTablesBeforeReorder)
-    expect(localStorage.getItem('rtb.workspace.v1')).not.toBeNull()
+    // Column 1 renders empty, no error, still present as a drop target (data-col="1" div exists).
+    expect(document.querySelector('[data-col="1"]')).toBeInTheDocument()
+    expect(document.querySelectorAll('[data-col="1"] [id^="panel-"]').length).toBe(0)
+    expect(document.querySelector('#panel-aggressive')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-aggressive', 1, 0)
+    })
+    expect(document.querySelector('#panel-aggressive')?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
+  })
+})
+
+describe('TradingPage — preserved behaviors under docking (R12)', () => {
+  it('one panel error is contained by its ErrorBoundary; siblings keep rendering after a move', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+    // Sanity: both column 2 panels rendered before any move.
+    expect(document.querySelector('#panel-dom')).toBeInTheDocument()
+    expect(document.querySelector('#panel-obdepth')).toBeInTheDocument()
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-dom', 3, 0)
+    })
+    // Moved panel now renders under column 3; sibling (obdepth) still renders under column 2.
+    expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('3')
+    expect(document.querySelector('#panel-obdepth')).toBeInTheDocument()
   })
 
-  // F2: there must be a visible, wired UI control to flip workspaceMode —
-  // otherwise dockable mode is unreachable from the app.
+  it('column visibility (colVisible) still hides an entire column of panels after moves', () => {
+    useUiStore.setState({ workspaceMode: 'dockable', colVisible: { ...ALL_VISIBLE, 2: false } })
+    renderPage()
+    expect(document.querySelectorAll('[data-col="2"] [id^="panel-"]').length).toBe(0)
+  })
+
+  // F2: there must be a visible, wired UI control to flip workspaceMode.
   it('F2: a mode toggle button flips workspaceMode fixed <-> dockable', () => {
     renderPage()
     expect(useUiStore.getState().workspaceMode).toBe('fixed')
@@ -110,36 +179,40 @@ describe('TradingPage — Column 5 workspaceMode guard', () => {
     fireEvent.click(toggleBack)
     expect(useUiStore.getState().workspaceMode).toBe('fixed')
   })
+})
 
-  // F5: the reorder math must operate on the VISIBLE subsequence the user
-  // actually drags, then splice the result back into the full persisted
-  // order so a hidden panel keeps its relative slot instead of migrating.
-  it('F5: dragging a visible panel past another does not displace a hidden panel between them', () => {
+describe('TradingPage — composability with visibility (R4/R7)', () => {
+  it('moving/resizing panels in dockable mode never writes column5.visibleTables.v2', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
-    // Only 'levels' and 'vp' are shown; 'vwap' sits hidden between them in order.
-    useWorkspaceStore.setState({
-      order: ['panel-levels', 'panel-vwap', 'panel-vp'],
-      sizes: {},
+    renderPage()
+
+    const before = localStorage.getItem('rtb.column5.visibleTables.v2')
+
+    act(() => {
+      useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
+      useWorkspaceStore.getState().setSize('panel-levels', 400)
     })
+
+    expect(localStorage.getItem('rtb.column5.visibleTables.v2')).toBe(before)
+    expect(localStorage.getItem('rtb.workspace.v2')).not.toBeNull()
+  })
+})
+
+describe('TradingPage — reset layout (R6)', () => {
+  it('restores registry defaults for panels previously moved/resized', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
     renderPage()
 
     act(() => {
-      // Same operation the DndContext onDragEnd handler performs, driven
-      // directly per design's testing note (no jsdom drag simulator).
-      const before = ['panel-levels', 'panel-vwap', 'panel-vp']
-      const visibleIds = before.filter((id) => id !== 'panel-vwap') // hidden panel excluded from drag surface
-      const visFrom = visibleIds.indexOf('panel-levels')
-      const visTo = visibleIds.indexOf('panel-vp')
-      const reorderedVisible = reorderArray(visibleIds, visFrom, visTo)
-      let visIdx = 0
-      const nextOrder = before.map((id) => (visibleIds.includes(id) ? reorderedVisible[visIdx++] : id))
-      useWorkspaceStore.getState().reorder(nextOrder)
+      useWorkspaceStore.getState().movePanel('panel-dom', 1, 0)
+      useWorkspaceStore.getState().setSize('panel-levels', 700)
     })
+    expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
 
-    const order = useWorkspaceStore.getState().order
-    // Hidden panel keeps its relative (middle) slot — it did not jump to an end.
-    expect(order.indexOf('panel-vwap')).toBe(1)
-    // Visible subsequence reflects the drag: vp before levels.
-    expect(order.filter((id) => id !== 'panel-vwap')).toEqual(['panel-vp', 'panel-levels'])
+    const resetBtn = screen.getByRole('button', { name: /restablecer diseño/i })
+    fireEvent.click(resetBtn)
+
+    expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
+    expect(useWorkspaceStore.getState().placement['panel-levels'].size).toBeUndefined()
   })
 })

@@ -1,5 +1,6 @@
 /**
- * PanelShell — standalone render assertions.
+ * PanelShell — standalone render assertions (Stage 2: placement-shaped
+ * store + sizing-kind awareness).
  *
  * jsdom lacks pointer/layout support for dnd-kit's sensors, so these tests
  * assert DOM structure only (drag handle + resize handle present, children
@@ -10,7 +11,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { render, screen, fireEvent, act } from '@testing-library/react'
 import { DndContext } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import PanelShell from './PanelShell'
+import PanelShell, { DEFAULT_DOCK } from './PanelShell'
 import useWorkspaceStore from '../../stores/workspaceStore'
 
 function renderShell(panelId = 'panel-test') {
@@ -27,7 +28,7 @@ function renderShell(panelId = 'panel-test') {
 
 beforeEach(() => {
   localStorage.clear()
-  useWorkspaceStore.setState({ order: ['panel-test'], sizes: {} })
+  useWorkspaceStore.setState({ placement: { 'panel-test': { column: 1, order: 0 } } })
 })
 
 describe('PanelShell', () => {
@@ -41,21 +42,42 @@ describe('PanelShell', () => {
     expect(document.querySelector('[data-drag-handle="panel-cvd"]')).toBeInTheDocument()
   })
 
-  it('renders a resize handle for the given panelId', () => {
+  it('renders a resize handle for an unregistered/grow-sizing panelId', () => {
     renderShell('panel-cvd')
     expect(document.querySelector('[data-resize-handle="panel-cvd"]')).toBeInTheDocument()
   })
 
+  it('does NOT render a resize handle for a fixed-sizing registered panel', () => {
+    useWorkspaceStore.setState({ placement: { 'panel-obdepth': { column: 2, order: 1 } } })
+    renderShell('panel-obdepth')
+    expect(document.querySelector('[data-resize-handle="panel-obdepth"]')).toBeNull()
+    // Drag handle (reorder) is still present — only resize is gated by sizing.
+    expect(document.querySelector('[data-drag-handle="panel-obdepth"]')).toBeInTheDocument()
+  })
+
   it('applies a saved height from workspaceStore', () => {
-    useWorkspaceStore.setState({ order: ['panel-test'], sizes: { 'panel-test': { height: 333 } } })
+    useWorkspaceStore.setState({ placement: { 'panel-test': { column: 1, order: 0, size: { height: 333 } } } })
     renderShell('panel-test')
     const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
     expect(shell.style.height).toBe('333px')
   })
 
-  // F1: a panel resized this session must fall back to the default (no saved
-  // size) height after `reset()` — no page reload, no stale local override.
-  it('falls back to the default height after reset(), even for a panel resized this session (F1)', () => {
+  it('falls back to DEFAULT_DOCK height when no saved size and no registry minHeight', () => {
+    renderShell('panel-test')
+    const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
+    expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
+  })
+
+  it("falls back to the registry's minHeight when set and no saved size", () => {
+    useWorkspaceStore.setState({ placement: { 'panel-footprint-live': { column: 3, order: 0 } } })
+    renderShell('panel-footprint-live')
+    const shell = document.querySelector('[data-panel-shell="panel-footprint-live"]') as HTMLElement
+    expect(shell.style.height).toBe('280px')
+  })
+
+  // F1: a panel resized this session must fall back to the DOCKED DEFAULT
+  // (no stale local override) after `reset()` — no page reload needed.
+  it('falls back to the docked default height after reset(), even for a panel resized this session (F1)', () => {
     renderShell('panel-test')
     const handle = document.querySelector('[data-resize-handle="panel-test"]') as HTMLElement
     const shell = document.querySelector('[data-panel-shell="panel-test"]') as HTMLElement
@@ -65,19 +87,19 @@ describe('PanelShell', () => {
     fireEvent.pointerUp(handle, { clientY: 250 })
 
     // Committed to the store — reflected in rendered height.
-    expect(useWorkspaceStore.getState().sizes['panel-test']?.height).toBeGreaterThan(0)
-    expect(shell.style.height).not.toBe('')
+    expect(useWorkspaceStore.getState().placement['panel-test']?.size?.height).toBeGreaterThan(0)
+    expect(shell.style.height).not.toBe(`${DEFAULT_DOCK}px`)
 
     // Simulate "Reset layout": clears the store back to registry defaults
     // (no saved size for this panel).
     act(() => {
-      useWorkspaceStore.setState({ order: ['panel-test'], sizes: {} })
+      useWorkspaceStore.setState({ placement: { 'panel-test': { column: 1, order: 0 } } })
     })
 
     // Bug F1 was: `liveHeight` local state never cleared, so the shell kept
-    // showing the stale resized height forever. After the fix, no saved
-    // size means no inline height is applied.
-    expect(shell.style.height).toBe('')
+    // showing the stale resized height forever. After the fix, height falls
+    // back to the docked default (no saved size, no registry minHeight).
+    expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
   })
 
   // Re-judge P2: a plain click on the resize handle (pointerdown -> pointerup,
@@ -90,7 +112,7 @@ describe('PanelShell', () => {
     fireEvent.pointerDown(handle, { clientY: 100 })
     fireEvent.pointerUp(handle, { clientY: 100 })
 
-    expect(useWorkspaceStore.getState().sizes['panel-test']).toBeUndefined()
+    expect(useWorkspaceStore.getState().placement['panel-test']?.size).toBeUndefined()
   })
 
   it('a real move (pointerdown -> pointermove -> pointerup) still persists the size', () => {
@@ -101,7 +123,7 @@ describe('PanelShell', () => {
     fireEvent.pointerMove(handle, { clientY: 250, buttons: 1 })
     fireEvent.pointerUp(handle, { clientY: 250 })
 
-    expect(useWorkspaceStore.getState().sizes['panel-test']?.height).toBeGreaterThan(0)
+    expect(useWorkspaceStore.getState().placement['panel-test']?.size?.height).toBeGreaterThan(0)
   })
 
   // F4: a pointermove that fires without an active drag (e.g. after
@@ -114,14 +136,14 @@ describe('PanelShell', () => {
 
     // No pointerdown fired: dragStateRef is null, this must be a no-op.
     fireEvent.pointerMove(handle, { clientY: 250, buttons: 1 })
-    expect(shell.style.height).toBe('')
+    expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
 
     // Start a drag, then cancel it — a subsequent pointermove (e.g. stray
     // hover) must not resume the resize.
     fireEvent.pointerDown(handle, { clientY: 100 })
     fireEvent.pointerCancel(handle)
     fireEvent.pointerMove(handle, { clientY: 400, buttons: 1 })
-    expect(shell.style.height).toBe('')
-    expect(useWorkspaceStore.getState().sizes['panel-test']).toBeUndefined()
+    expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
+    expect(useWorkspaceStore.getState().placement['panel-test']?.size).toBeUndefined()
   })
 })

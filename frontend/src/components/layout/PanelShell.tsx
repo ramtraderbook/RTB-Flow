@@ -1,32 +1,51 @@
 /**
- * PanelShell.tsx — sortable + resizable wrapper for a Column 5 panel.
+ * PanelShell.tsx — sortable + (sizing-aware) resizable wrapper for a
+ * dockable panel, any column 1-5.
  *
  * Only mounted in `workspaceMode === 'dockable'` (see TradingPage.tsx) —
  * `fixed` mode renders panels bare, with zero wrapper/behavior change.
  *
- * - Drag: `useSortable` (dnd-kit) drives reorder; the CSS `transform`/
- *   `transition` are applied via `CSS.Transform.toString` (no re-mount, the
- *   drag handle is the only interactive affordance — the panel content
- *   itself stays inert during drag).
- * - Resize: a bottom-edge pointer handle tracks height locally in a ref
- *   during `pointermove` and persists ONLY on `pointerup` (per design: never
+ * - Drag: `useSortable` (dnd-kit) drives reorder AND cross-column move; the
+ *   CSS `transform`/`transition` are applied via `CSS.Transform.toString`
+ *   (no re-mount — heavy virtualized tables like DomTable/AggressiveOrders/
+ *   FootprintLiveTable/SignalsHistoryPanel keep their scroll state/instance
+ *   across a drag). The drag handle is the only interactive affordance —
+ *   the panel content itself stays inert during drag.
+ * - Resize (Stage 2: `sizing`-aware, see `panelRegistry.ts`): the handle is
+ *   only rendered for a `'grow'`-sizing panel; `'fixed'`-sizing panels (e.g.
+ *   OB Depth, Volume Analysis, Trade Activity, Whale Percentiles) render at
+ *   their natural/intrinsic height with no resize affordance at all. A
+ *   bottom-edge pointer handle tracks height locally in a ref during
+ *   `pointermove` and persists ONLY on `pointerup` (per design: never
  *   per-pointermove, avoids write/render storms). The in-progress height is
  *   also mirrored into local state purely to drive the visual re-render
  *   during the drag; on commit (`pointerup`) or abort (`pointercancel`) the
  *   local live value is cleared so the rendered height always falls back to
  *   the store (`savedHeight`) — this is what makes "Reset layout" reliably
  *   reset a panel that was resized earlier in the same session.
- * - Height read: a per-panelId selector (`s.sizes[panelId]?.height`) so
- *   resizing one panel does not re-render its siblings.
+ * - Docked default height (Stage 2): a `'grow'` panel with no saved size
+ *   falls back to its registry `minHeight` (DOM/footprint panels declare
+ *   `280`) or `DEFAULT_DOCK` (~360) otherwise, so newly-moved panels don't
+ *   render collapsed. `'fixed'`-sizing panels never get a height override.
+ * - Height read: a per-panelId selector (`s.placement[panelId]?.size?.height`)
+ *   so resizing one panel does not re-render its siblings.
  */
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import useWorkspaceStore, { MIN, MAX } from '../../stores/workspaceStore'
+import { PANEL_REGISTRY, type SizingKind } from '../../config/panelRegistry'
+
+/** Default docked height for a `'grow'` panel with no `minHeight` and no saved size. */
+export const DEFAULT_DOCK = 360
 
 interface PanelShellProps {
   panelId: string
   children: ReactNode
+}
+
+function registryEntry(panelId: string) {
+  return PANEL_REGISTRY.find((p) => p.panelId === panelId)
 }
 
 export default function PanelShell({ panelId, children }: PanelShellProps) {
@@ -39,7 +58,13 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     isDragging,
   } = useSortable({ id: panelId })
 
-  const savedHeight = useWorkspaceStore((s) => s.sizes[panelId]?.height)
+  const def = registryEntry(panelId)
+  // Defensive default: an unregistered panelId (e.g. a standalone unit test)
+  // is treated as resizable, matching Stage 1's behavior (all panels resizable).
+  const sizing: SizingKind = def?.sizing ?? 'grow'
+  const minHeight = def?.minHeight
+
+  const savedHeight = useWorkspaceStore((s) => s.placement[panelId]?.size?.height)
   const setSize = useWorkspaceStore((s) => s.setSize)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -52,7 +77,8 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     opacity: isDragging ? 0.5 : 1,
   }
 
-  const height = liveHeight ?? savedHeight
+  const dockedDefault = sizing === 'grow' ? (minHeight ?? DEFAULT_DOCK) : undefined
+  const height = sizing === 'grow' ? (liveHeight ?? savedHeight ?? dockedDefault) : undefined
 
   function onResizePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     e.preventDefault()
@@ -166,26 +192,28 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
         {children}
       </div>
 
-      <div
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label={`Redimensionar panel ${panelId}`}
-        title="Arrastrar para redimensionar"
-        data-resize-handle={panelId}
-        onPointerDown={onResizePointerDown}
-        onPointerMove={onResizePointerMove}
-        onPointerUp={onResizePointerUp}
-        onPointerCancel={onResizePointerCancel}
-        style={{
-          height: 6,
-          flexShrink: 0,
-          cursor: 'ns-resize',
-          background: 'var(--color-border)',
-          touchAction: 'none',
-        }}
-        onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-focus-ring)' }}
-        onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--color-border)' }}
-      />
+      {sizing === 'grow' && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={`Redimensionar panel ${panelId}`}
+          title="Arrastrar para redimensionar"
+          data-resize-handle={panelId}
+          onPointerDown={onResizePointerDown}
+          onPointerMove={onResizePointerMove}
+          onPointerUp={onResizePointerUp}
+          onPointerCancel={onResizePointerCancel}
+          style={{
+            height: 6,
+            flexShrink: 0,
+            cursor: 'ns-resize',
+            background: 'var(--color-border)',
+            touchAction: 'none',
+          }}
+          onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-focus-ring)' }}
+          onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--color-border)' }}
+        />
+      )}
     </div>
   )
 }

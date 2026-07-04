@@ -43,12 +43,23 @@ export interface PlacementEntry {
 
 export type Placement = Record<string, PlacementEntry>
 
+export interface MutateOpts {
+  /**
+   * Skip the `localStorage` write for this call — used by `onDragOver`'s
+   * live cross-column reflow (per design: persist once on `onDragEnd`, not
+   * on every drag-over frame). `onDragEnd` follows up with `persistNow()`.
+   */
+  skipPersist?: boolean
+}
+
 export interface WorkspaceState {
   version: 2
   placement: Placement
-  movePanel: (panelId: string, targetColumn: number, targetIndex: number) => void
-  reorderInColumn: (column: number, fromIndex: number, toIndex: number) => void
+  movePanel: (panelId: string, targetColumn: number, targetIndex: number, opts?: MutateOpts) => void
+  reorderInColumn: (column: number, fromIndex: number, toIndex: number, opts?: MutateOpts) => void
   setSize: (panelId: string, height: number) => void
+  /** Persists the CURRENT in-memory placement — used to commit a drag that was live-updated with `skipPersist`. */
+  persistNow: () => void
   reset: () => void
 }
 
@@ -294,11 +305,14 @@ export function reorderInColumn(placement: Placement, column: number, fromIndex:
  * non-finite height.
  */
 export function setSize(placement: Placement, panelId: string, height: number): Placement {
-  const def = registryMap().get(panelId)
-  if (!def || def.sizing !== 'grow') return placement
-
   const entry = placement[panelId]
   if (!entry) return placement
+
+  // Defensive default: an unregistered panelId (e.g. a standalone unit
+  // test) is treated as resizable, mirroring PanelShell's own fallback.
+  // Only an EXPLICITLY 'fixed'-sizing registered panel is a no-op here.
+  const def = registryMap().get(panelId)
+  if (def && def.sizing !== 'grow') return placement
 
   const clamped = clampHeight(height)
   if (clamped === undefined) return placement
@@ -310,17 +324,17 @@ const useWorkspaceStore = create<WorkspaceState>()((set) => ({
   version: VERSION,
   placement: load(),
 
-  movePanel: (panelId, targetColumn, targetIndex) => set((s) => {
+  movePanel: (panelId, targetColumn, targetIndex, opts) => set((s) => {
     const next = movePanel(s.placement, panelId, targetColumn, targetIndex)
     if (next === s.placement) return s
-    persist(next)
+    if (!opts?.skipPersist) persist(next)
     return { placement: next }
   }),
 
-  reorderInColumn: (column, fromIndex, toIndex) => set((s) => {
+  reorderInColumn: (column, fromIndex, toIndex, opts) => set((s) => {
     const next = reorderInColumn(s.placement, column, fromIndex, toIndex)
     if (next === s.placement) return s
-    persist(next)
+    if (!opts?.skipPersist) persist(next)
     return { placement: next }
   }),
 
@@ -329,6 +343,11 @@ const useWorkspaceStore = create<WorkspaceState>()((set) => ({
     if (next === s.placement) return s
     persist(next)
     return { placement: next }
+  }),
+
+  persistNow: () => set((s) => {
+    persist(s.placement)
+    return s
   }),
 
   reset: () => set(() => {

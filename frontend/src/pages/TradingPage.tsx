@@ -1,12 +1,12 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
-import { DndContext, closestCenter, useSensor, useSensors, PointerSensor, KeyboardSensor, type DragEndEvent } from '@dnd-kit/core'
+import { DndContext, closestCenter, useDroppable, useSensor, useSensors, PointerSensor, KeyboardSensor, type DragEndEvent, type DragOverEvent } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore from '../stores/uiStore'
-import useWorkspaceStore, { reorderVisibleWithinFull } from '../stores/workspaceStore'
+import useWorkspaceStore, { reorderVisibleWithinFull, type Placement } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
-import { PANEL_REGISTRY } from '../config/panelRegistry'
+import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
 import ErrorBoundary from '../components/ErrorBoundary'
 import PanelShell from '../components/layout/PanelShell'
@@ -24,7 +24,11 @@ import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 // Column 5 (indicator column) panel registry — hoisted to config/panelRegistry.ts
 // so workspaceStore can compute defaults/merge against it without importing
 // TradingPage.tsx. Kept as a local alias here to minimize the diff below.
-const COLUMN5_TABLES = PANEL_REGISTRY
+// Stage 2: PANEL_REGISTRY now describes ALL columns 1-5 — COLUMN5_TABLES
+// stays scoped to column 5 only (via `panelsForColumn`) so this alias keeps
+// feeding EXACTLY what it fed before (the fixed-mode branch below, and the
+// column-5-only visibility picker, are both untouched by the widening).
+const COLUMN5_TABLES = panelsForColumn(5)
 
 // Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
 // cascade into all 15 table components. `t` comes from the module-level constant
@@ -35,6 +39,22 @@ const Col5TableCell = memo(function Col5TableCell({ t }: { t: any }) {
     <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
       <ErrorBoundary name={t.label}>
         <Cmp />
+      </ErrorBoundary>
+    </div>
+  )
+})
+
+// Stage 2: generic panel cell for the cross-column dockable render (any
+// column, any registry entry — including entries with `props`, e.g. Column
+// 1's two `AggressiveOrders` instances). Kept distinct from `Col5TableCell`
+// so the fixed-mode branch (which only ever uses `Col5TableCell`) is never
+// touched by this addition.
+const PanelCell = memo(function PanelCell({ def }: { def: PanelDef }) {
+  const Cmp = def.Component
+  return (
+    <div id={def.panelId} className={def.shell || undefined} style={{ flexShrink: 0 }}>
+      <ErrorBoundary name={def.label}>
+        <Cmp {...(def.props || {})} />
       </ErrorBoundary>
     </div>
   )
@@ -167,9 +187,9 @@ const col5CtrlBtn = {
   cursor: 'pointer',
 }
 
-// F2: the only UI entry point to enable/disable the dockable Column 5
-// workspace (drag-reorder + resize). Rendered in BOTH fixed and dockable mode
-// so it doubles as the toggle in either direction.
+// F2: the only UI entry point to enable/disable the dockable workspace
+// (drag-reorder + resize, Stage 2: any column). Rendered in BOTH fixed and
+// dockable mode so it doubles as the toggle in either direction.
 function WorkspaceModeToggleButton() {
   const workspaceMode = useUiStore((s) => s.workspaceMode)
   const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
@@ -178,7 +198,7 @@ function WorkspaceModeToggleButton() {
     <button
       type="button"
       onClick={toggleWorkspaceMode}
-      title={isDockable ? 'Volver al layout fijo de la Columna 5' : 'Habilitar reordenar y redimensionar paneles en la Columna 5'}
+      title={isDockable ? 'Volver al layout fijo' : 'Habilitar mover, reordenar y redimensionar paneles entre columnas'}
       aria-label={isDockable ? 'Cambiar a modo fijo' : 'Cambiar a modo dock'}
       style={col5CtrlBtn}
     >
@@ -194,13 +214,26 @@ function WorkspaceModeToggleButton() {
 const COL5_REVEAL_BATCH = 3
 
 // Mapa panelId → columna del dashboard (para revelar la columna en deep-links).
+// Stage 1 static map — used ONLY when `workspaceMode === 'fixed'` (Stage 2's
+// `columnForPanel` below derives dockable-mode columns from `placement`).
 const PANEL_TO_COLUMN = {
   'panel-aggressive': 1,
   'panel-dom': 2, 'panel-obdepth': 2,
   'panel-footprint-live': 3, 'panel-passive-levels': 3,
   'panel-signals': 4, 'panel-volume': 4, 'panel-trades': 4,
 }
-function columnForPanel(panelId) {
+
+/**
+ * Resolves which column a panel is currently in — mode-aware (R12/task 4.1):
+ * in `dockable` mode, derived from the live `placement` map (so a moved
+ * panel resolves to its NEW column); in `fixed` mode, the static Stage-1 map
+ * (`PANEL_TO_COLUMN` + col5 membership) — never reads `placement` in fixed
+ * mode, keeping the fixed path fully decoupled from Stage 2 state.
+ */
+function columnForPanel(panelId: string, mode: 'fixed' | 'dockable', placement: Placement): number | null {
+  if (mode === 'dockable') {
+    return placement[panelId]?.column ?? null
+  }
   if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId]
   // Los paneles de col5 viven en COLUMN5_TABLES.
   if (COLUMN5_TABLES.some((t) => t.panelId === panelId)) return 5
@@ -221,6 +254,83 @@ function focusColumn(n) {
     el.style.outlineOffset = ''
     el.style.transition = ''
   }, 1200)
+}
+
+/**
+ * Stage 2 — cross-column placement selector (task 3.2): the sorted,
+ * visibility-filtered list of panels for one column, sourced from
+ * `PANEL_REGISTRY` + `placement`. `colVisible` gates the WHOLE column first
+ * (an invisible column always resolves to an empty list); `placement` only
+ * orders (and, via `movePanel`, populates) the survivors. Column 5's
+ * additional per-panel visibility (`visibleTables`/`revealedIds`) is layered
+ * on top by the caller (`filterIds`), not baked in here, since columns 1-4
+ * have no per-panel visibility toggle.
+ */
+function columnPanels(placement: Placement, colVisible: Record<number, boolean>, column: number): PanelDef[] {
+  if (!colVisible[column]) return []
+  return PANEL_REGISTRY
+    .filter((p) => placement[p.panelId]?.column === column)
+    .sort((a, b) => (placement[a.panelId]?.order ?? 0) - (placement[b.panelId]?.order ?? 0))
+}
+
+/**
+ * Stage 2 — one dockable column: a dnd-kit droppable (so it stays a valid
+ * drop target even with zero panels, R11) wrapping a `SortableContext` over
+ * that column's current panels. Panel content is rendered through the
+ * shared `PanelShell` (drag handle + sizing-aware resize) — never
+ * duplicated from the fixed-mode `Col5TableCell` path.
+ */
+function DockableColumn({
+  column,
+  minWidth,
+  extraTop,
+  filterIds,
+}: {
+  column: 1 | 2 | 3 | 4 | 5
+  minWidth: string
+  extraTop?: ReactNode
+  filterIds?: (id: string) => boolean
+}) {
+  const { setNodeRef } = useDroppable({ id: `col-${column}` })
+  const placement = useWorkspaceStore((s) => s.placement)
+  const colVisible = useUiStore((s) => s.colVisible)
+
+  const defs = useMemo(() => {
+    const base = columnPanels(placement, colVisible, column)
+    return filterIds ? base.filter((d) => filterIds(d.id ?? d.panelId)) : base
+  }, [placement, colVisible, column, filterIds])
+
+  const isCol5 = column === 5
+
+  return (
+    <div
+      ref={setNodeRef}
+      data-col={column}
+      className={isCol5 ? 'indicator-column-container' : 'fixed-dashboard-column'}
+      style={{
+        display: colVisible[column] ? 'flex' : 'none',
+        flexDirection: 'column',
+        height: '100%',
+        gap: '8px',
+        minWidth,
+        overflow: isCol5 ? undefined : 'hidden',
+        overflowY: isCol5 ? 'auto' : undefined,
+        overflowX: isCol5 ? 'hidden' : undefined,
+        width: isCol5 ? '100%' : undefined,
+        containerType: isCol5 ? 'inline-size' : undefined,
+        containerName: isCol5 ? 'indicator-column' : undefined,
+      }}
+    >
+      {extraTop}
+      <SortableContext items={defs.map((d) => d.panelId)} strategy={verticalListSortingStrategy}>
+        {defs.map((d) => (
+          <PanelShell key={d.panelId} panelId={d.panelId}>
+            <PanelCell def={d} />
+          </PanelShell>
+        ))}
+      </SortableContext>
+    </div>
+  )
 }
 
 export default function TradingPage() {
@@ -247,6 +357,19 @@ export default function TradingPage() {
   // handle is a focusable <button>, so Tab + arrow keys / space must be able
   // to reorder too, not just pointer drag).
   const col5DndSensors = useSensors(
+    useSensor(PointerSensor),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+
+  // Stage 2 — placement + reducers for the cross-column dockable grid
+  // (independent from the Stage-1-only hooks above, which the fixed branch's
+  // dead `dockable` sub-ternary still references but never executes once
+  // `workspaceMode === 'fixed'`).
+  const placement = useWorkspaceStore((s) => s.placement)
+  const movePanelAction = useWorkspaceStore((s) => s.movePanel)
+  const reorderInColumnAction = useWorkspaceStore((s) => s.reorderInColumn)
+  const persistNow = useWorkspaceStore((s) => s.persistNow)
+  const dockSensors = useSensors(
     useSensor(PointerSensor),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
@@ -357,7 +480,7 @@ export default function TradingPage() {
     if (workspaceMode !== 'dockable') return []
     const visible = COLUMN5_TABLES.filter((t) => visibleTables[t.id] && revealedIds.has(t.id))
     const byPanelId = new Map(visible.map((t) => [t.panelId, t]))
-    return workspaceOrder
+    return (workspaceOrder ?? [])
       .map((panelId) => byPanelId.get(panelId))
       .filter((t): t is (typeof visible)[number] => t !== undefined)
   }, [workspaceMode, visibleTables, revealedIds, workspaceOrder])
@@ -372,14 +495,84 @@ export default function TradingPage() {
   // subsequence and splices the result back into the full order in-place
   // (hidden ids keep their absolute slot), honoring "hidden panel restores
   // its last known position" (R7).
+  //
+  // STAGE 2 GUARD: this handler belongs to the dead Stage-1 col5-only dnd
+  // sub-branch inside the untouched fixed-mode JSX below — it is wired to a
+  // `DndContext` that only ever mounts when `workspaceMode === 'dockable'`
+  // AND the OUTER Stage-2 branch has already claimed that mode (see the
+  // `{workspaceMode === 'dockable' && (...)}` block further down), so this
+  // legacy handler is never actually invoked. Left in place, unedited, so
+  // the fixed-mode JSX around it — which references it — stays byte-identical.
   function handleCol5DragEnd(event: DragEndEvent) {
     const { active, over } = event
     if (!over) return
 
     const visibleIds = dockableCol5Panels.map((t) => t.panelId)
-    const nextOrder = reorderVisibleWithinFull(workspaceOrder, visibleIds, String(active.id), String(over.id))
+    const nextOrder = reorderVisibleWithinFull(workspaceOrder ?? [], visibleIds, String(active.id), String(over.id))
     if (nextOrder === workspaceOrder) return
-    reorderWorkspace(nextOrder)
+    reorderWorkspace?.(nextOrder)
+  }
+
+  // Stage 2 — resolves which column a droppable/sortable id belongs to:
+  // either a column's own droppable (`col-N`) or a panel's current column
+  // (from `placement`).
+  function findColumnOfId(id: string): number | null {
+    if (id.startsWith('col-')) {
+      const n = Number(id.slice(4))
+      return Number.isFinite(n) ? n : null
+    }
+    return placement[id]?.column ?? null
+  }
+
+  // Live cross-column reflow while dragging: only mutates in-memory
+  // placement (`skipPersist`) so a hover-and-release-elsewhere gesture never
+  // writes localStorage on every frame — `onDragEnd` persists once.
+  function handleDockDragOver(event: DragOverEvent) {
+    const { active, over } = event
+    if (!over) return
+    const activeId = String(active.id)
+    const overId = String(over.id)
+    if (activeId === overId) return
+
+    const sourceColumn = placement[activeId]?.column
+    const targetColumn = findColumnOfId(overId)
+    if (sourceColumn == null || targetColumn == null || sourceColumn === targetColumn) return
+
+    const siblings = columnPanels(placement, colVisible, targetColumn)
+    const overIndex = siblings.findIndex((d) => d.panelId === overId)
+    const targetIndex = overIndex === -1 ? siblings.length : overIndex
+    movePanelAction(activeId, targetColumn, targetIndex, { skipPersist: true })
+  }
+
+  // Finalizes the drag: same-column reorder, or a cross-column move that
+  // `onDragOver` already reflowed live — either way, this is the ONE point
+  // that persists to `rtb.workspace.v2`.
+  function handleDockDragEnd(event: DragEndEvent) {
+    const { active, over } = event
+    if (!over) { persistNow(); return }
+    const activeId = String(active.id)
+    const overId = String(over.id)
+
+    const sourceColumn = placement[activeId]?.column
+    const targetColumn = findColumnOfId(overId)
+    if (sourceColumn == null || targetColumn == null) { persistNow(); return }
+
+    if (sourceColumn === targetColumn) {
+      const siblings = columnPanels(placement, colVisible, targetColumn)
+      const fromIndex = siblings.findIndex((d) => d.panelId === activeId)
+      const toIndex = siblings.findIndex((d) => d.panelId === overId)
+      if (fromIndex !== -1 && toIndex !== -1 && fromIndex !== toIndex) {
+        reorderInColumnAction(targetColumn, fromIndex, toIndex)
+        return
+      }
+      persistNow()
+      return
+    }
+
+    const siblings = columnPanels(placement, colVisible, targetColumn)
+    const overIndex = siblings.findIndex((d) => d.panelId === overId)
+    const targetIndex = overIndex === -1 ? siblings.length : overIndex
+    movePanelAction(activeId, targetColumn, targetIndex)
   }
 
   // Scroll al panel si la URL trae un hash (ej: /#panel-cvd desde AnalysisPage).
@@ -393,7 +586,7 @@ export default function TradingPage() {
     const panelId = hash.slice(1)
 
     // Revelar la columna contenedora si un preset la tiene oculta (no-op si ya visible).
-    const col = columnForPanel(panelId)
+    const col = columnForPanel(panelId, workspaceMode, placement)
     if (col) useUiStore.getState().showColumn(col)
 
     // Si es un panel de col5 oculto, habilitarlo (no-op si ya está visible).
@@ -418,14 +611,19 @@ export default function TradingPage() {
         return
       }
 
-      // Paneles de col5 (el contenedor scrollable): scrollear dentro de col5Ref.
-      // Paneles de col1-col4 (overflow:hidden): solo hacer highlight visual.
+      // Paneles de col5 en modo fijo (el contenedor scrollable): scrollear
+      // dentro de col5Ref. Cualquier otro caso (col1-4 fijo, o CUALQUIER
+      // columna en modo dockable, donde las 5 columnas pueden crecer y
+      // scrollear) usa `scrollIntoView` genérico (R12: deep-link a un panel
+      // movido de columna sigue encontrándolo y scrolleando a él).
       const col5 = col5Ref.current
       if (col5 && col5.contains(el)) {
         const containerRect = col5.getBoundingClientRect()
         const elRect = el.getBoundingClientRect()
         const offset = elRect.top - containerRect.top + col5.scrollTop - 8
         col5.scrollTo({ top: offset, behavior: 'smooth' })
+      } else {
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
       }
 
       // Highlight breve del panel destino (funciona para cualquier panel).
@@ -443,6 +641,7 @@ export default function TradingPage() {
 
     const timer = setTimeout(focusPanel, 150)
     return () => { cancelled = true; clearTimeout(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.hash])
 
   return (
@@ -468,142 +667,189 @@ export default function TradingPage() {
             boxSizing: 'border-box',
           }}
         >
-          {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
-          <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: colVisible[1] ? 'flex' : 'none', flexDirection: 'column', gap: '6px' }}>
-            {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
-            <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
-              <ErrorBoundary name="Órdenes Agresivas">
-                <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
-              </ErrorBoundary>
-            </div>
-            {/* Tabla pequeña: solo whales ≥ 1 BTC */}
-            <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
-              <ErrorBoundary name="Whales ≥ 1 BTC">
-                <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
-              </ErrorBoundary>
-            </div>
-            {/* Panel de percentiles whale */}
-            <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>
-              <ErrorBoundary name="Whale Percentiles">
-                <WhalePercentiles />
-              </ErrorBoundary>
-            </div>
-          </div>
-
-          {/* Columna 2 — DOM + OB Depth */}
-          <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: colVisible[2] ? 'flex' : 'none', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
-            <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
-              <ErrorBoundary name="DOM">
-                <DomTable />
-              </ErrorBoundary>
-            </div>
-            <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
-              <ErrorBoundary name="OB Depth">
-                <OBDepthTable />
-              </ErrorBoundary>
-            </div>
-          </div>
-
-          {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
-          <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
-            display: colVisible[3] ? 'flex' : 'none',
-            flexDirection: 'column',
-            height: '100%',
-            gap: '8px',
-            overflow: 'hidden',
-            minWidth: '400px',
-          }}>
-            <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
-              <ErrorBoundary name="Live Footprint">
-                <FootprintLiveTable />
-              </ErrorBoundary>
-            </div>
-            <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
-              <ErrorBoundary name="Passive Levels">
-                <DomPanel />
-              </ErrorBoundary>
-            </div>
-          </div>
-
-          {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
-          <div id="col-signals-stack" data-col="4" className="fixed-dashboard-column" style={{
-            display: colVisible[4] ? 'flex' : 'none',
-            flexDirection: 'column',
-            height: '100%',
-            gap: '8px',
-            overflow: 'hidden',
-            minWidth: '480px',
-          }}>
-            <div id="panel-signals" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-              <ErrorBoundary name="Histórico de Señales">
-                <SignalsHistoryPanel />
-              </ErrorBoundary>
-            </div>
-            <div id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
-              <ErrorBoundary name="Volume Analysis">
-                <VolumeAnalysisTable />
-              </ErrorBoundary>
-            </div>
-            <div id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
-              <ErrorBoundary name="Trade Activity">
-                <TradeActivityTable />
-              </ErrorBoundary>
-            </div>
-          </div>
-
-          {/* Columna 5 — Indicadores configurables por el usuario */}
-          <div
-            ref={col5Ref}
-            data-col="5"
-            className="indicator-column-container"
-            style={{
-              display: colVisible[5] ? 'flex' : 'none',
-              flexDirection: 'column',
-              gap: '8px',
-              overflowY: 'auto',
-              overflowX: 'hidden',
-              minWidth: '760px',
-              width: '100%',
-              containerType: 'inline-size',
-              containerName: 'indicator-column',
-            }}
-          >
-            {workspaceMode === 'dockable' ? (
-              <>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                  <WorkspaceModeToggleButton />
-                  <button
-                    type="button"
-                    onClick={() => resetWorkspace()}
-                    title="Restablecer orden y tamaño de los paneles a los valores por defecto"
-                    style={{ ...col5CtrlBtn, marginTop: '4px' }}
-                  >
-                    Restablecer diseño
-                  </button>
-                  <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+          {/*
+            STAGE 2 GUARD: this branch must remain byte-identical — Stage 2's
+            registry/placement widening feeds ONLY the dockable branch below.
+            `workspaceMode === 'fixed'` (default) renders EXACTLY today's
+            layout: columns 1-4 hardcoded, Column 5's own Stage-1
+            fixed/dockable ternary (whose "dockable" half is now dead code —
+            the outer condition here already guarantees `workspaceMode ===
+            'fixed'` — but is left completely unedited, per the guard).
+          */}
+          {workspaceMode === 'fixed' && (
+            <>
+              {/* Columna 1 — Órdenes Agresivas + Percentiles Whale */}
+              <div id="panel-aggressive" data-col="1" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', width: '340px', display: colVisible[1] ? 'flex' : 'none', flexDirection: 'column', gap: '6px' }}>
+                {/* Tabla grande: órdenes ≥ 0.01 BTC (crece para llenar espacio disponible) */}
+                <div style={{ flex: '1 1 0', minHeight: 0, overflow: 'hidden' }}>
+                  <ErrorBoundary name="Órdenes Agresivas">
+                    <AggressiveOrders defaultThreshold={0.01} showSelector={true} title="ÓRDENES AGRESIVAS" storeKey="aggressiveOrders" />
+                  </ErrorBoundary>
                 </div>
-                <DndContext sensors={col5DndSensors} collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
-                  <SortableContext items={dockableCol5Panels.map((t) => t.panelId)} strategy={verticalListSortingStrategy}>
-                    {dockableCol5Panels.map((t) => (
-                      <PanelShell key={t.id} panelId={t.panelId}>
-                        <Col5TableCell t={t} />
-                      </PanelShell>
+                {/* Tabla pequeña: solo whales ≥ 1 BTC */}
+                <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
+                  <ErrorBoundary name="Whales ≥ 1 BTC">
+                    <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
+                  </ErrorBoundary>
+                </div>
+                {/* Panel de percentiles whale */}
+                <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>
+                  <ErrorBoundary name="Whale Percentiles">
+                    <WhalePercentiles />
+                  </ErrorBoundary>
+                </div>
+              </div>
+
+              {/* Columna 2 — DOM + OB Depth */}
+              <div data-col="2" className="fixed-dashboard-column" style={{ overflow: 'hidden', height: '100%', display: colVisible[2] ? 'flex' : 'none', flexDirection: 'column', gap: '8px', minWidth: '380px' }}>
+                <div id="panel-dom" style={{ overflow: 'hidden', flex: '1 1 0', minHeight: 0 }}>
+                  <ErrorBoundary name="DOM">
+                    <DomTable />
+                  </ErrorBoundary>
+                </div>
+                <div id="panel-obdepth" style={{ overflow: 'hidden', flex: '0 0 170px' }}>
+                  <ErrorBoundary name="OB Depth">
+                    <OBDepthTable />
+                  </ErrorBoundary>
+                </div>
+              </div>
+
+              {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
+              <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
+                display: colVisible[3] ? 'flex' : 'none',
+                flexDirection: 'column',
+                height: '100%',
+                gap: '8px',
+                overflow: 'hidden',
+                minWidth: '400px',
+              }}>
+                <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
+                  <ErrorBoundary name="Live Footprint">
+                    <FootprintLiveTable />
+                  </ErrorBoundary>
+                </div>
+                <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
+                  <ErrorBoundary name="Passive Levels">
+                    <DomPanel />
+                  </ErrorBoundary>
+                </div>
+              </div>
+
+              {/* Columna 4 — Señales Históricas + Volume Analysis + Trade Activity */}
+              <div id="col-signals-stack" data-col="4" className="fixed-dashboard-column" style={{
+                display: colVisible[4] ? 'flex' : 'none',
+                flexDirection: 'column',
+                height: '100%',
+                gap: '8px',
+                overflow: 'hidden',
+                minWidth: '480px',
+              }}>
+                <div id="panel-signals" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+                  <ErrorBoundary name="Histórico de Señales">
+                    <SignalsHistoryPanel />
+                  </ErrorBoundary>
+                </div>
+                <div id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
+                  <ErrorBoundary name="Volume Analysis">
+                    <VolumeAnalysisTable />
+                  </ErrorBoundary>
+                </div>
+                <div id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
+                  <ErrorBoundary name="Trade Activity">
+                    <TradeActivityTable />
+                  </ErrorBoundary>
+                </div>
+              </div>
+
+              {/* Columna 5 — Indicadores configurables por el usuario */}
+              <div
+                ref={col5Ref}
+                data-col="5"
+                className="indicator-column-container"
+                style={{
+                  display: colVisible[5] ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  gap: '8px',
+                  overflowY: 'auto',
+                  overflowX: 'hidden',
+                  minWidth: '760px',
+                  width: '100%',
+                  containerType: 'inline-size',
+                  containerName: 'indicator-column',
+                }}
+              >
+                {workspaceMode === 'dockable' ? (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                      <WorkspaceModeToggleButton />
+                      <button
+                        type="button"
+                        onClick={() => resetWorkspace()}
+                        title="Restablecer orden y tamaño de los paneles a los valores por defecto"
+                        style={{ ...col5CtrlBtn, marginTop: '4px' }}
+                      >
+                        Restablecer diseño
+                      </button>
+                      <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                    </div>
+                    <DndContext sensors={col5DndSensors} collisionDetection={closestCenter} onDragEnd={handleCol5DragEnd}>
+                      <SortableContext items={dockableCol5Panels.map((t) => t.panelId)} strategy={verticalListSortingStrategy}>
+                        {dockableCol5Panels.map((t) => (
+                          <PanelShell key={t.id} panelId={t.panelId}>
+                            <Col5TableCell t={t} />
+                          </PanelShell>
+                        ))}
+                      </SortableContext>
+                    </DndContext>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
+                      <WorkspaceModeToggleButton />
+                    </div>
+                    <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                    {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
+                      <Col5TableCell key={t.id} t={t} />
                     ))}
-                  </SortableContext>
-                </DndContext>
-              </>
-            ) : (
-              <>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
-                  <WorkspaceModeToggleButton />
-                </div>
-                <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-                {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
-                  <Col5TableCell key={t.id} t={t} />
-                ))}
-              </>
-            )}
-          </div>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
+          {/*
+            Stage 2 — complete cross-column dockable workspace: all 5
+            columns rendered from ONE registry + placement, inside a single
+            `DndContext` (dnd-kit multiple-containers) so a panel can be
+            dragged between columns, not just reordered within one.
+          */}
+          {workspaceMode === 'dockable' && (
+            <DndContext sensors={dockSensors} collisionDetection={closestCenter} onDragOver={handleDockDragOver} onDragEnd={handleDockDragEnd}>
+              <DockableColumn column={1} minWidth="340px" />
+              <DockableColumn column={2} minWidth="380px" />
+              <DockableColumn column={3} minWidth="400px" />
+              <DockableColumn column={4} minWidth="480px" />
+              <DockableColumn
+                column={5}
+                minWidth="760px"
+                filterIds={(id) => !!visibleTables[id] && revealedIds.has(id)}
+                extraTop={(
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                    <WorkspaceModeToggleButton />
+                    <button
+                      type="button"
+                      onClick={() => resetWorkspace()}
+                      title="Restablecer columna, orden y tamaño de todos los paneles a los valores por defecto"
+                      style={{ ...col5CtrlBtn, marginTop: '4px' }}
+                    >
+                      Restablecer diseño
+                    </button>
+                    <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+                  </div>
+                )}
+              />
+            </DndContext>
+          )}
         </div>
       </div>
 
