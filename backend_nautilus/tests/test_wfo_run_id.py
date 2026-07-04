@@ -47,9 +47,25 @@ def _base_kwargs(**overrides):
         leverage=5,
         min_trades=5,
         symbol="btcusdt",
+        data_dir="data/btcusdt",
+        strategies_dir="backend/signals/strategies",
     )
     kwargs.update(overrides)
     return kwargs
+
+
+def test_run_id_differs_by_strategies_dir():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(strategies_dir="backend/signals/strategies"))
+    id_b = cli._run_id(**_base_kwargs(strategies_dir="/tmp/variant_strategies"))
+    assert id_a != id_b
+
+
+def test_run_id_differs_by_data_dir():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(data_dir="data/btcusdt"))
+    id_b = cli._run_id(**_base_kwargs(data_dir="data/other"))
+    assert id_a != id_b
 
 
 def test_run_id_differs_by_seed():

@@ -160,6 +160,9 @@ def _run_id(
     leverage: int,
     fees_pct: float,
     slippage_pct: float,
+    symbol: str,
+    data_dir: str,
+    strategies_dir: str,
 ) -> str:
     """G6 (judgment-day round 1): the multiplier-aware suffix already
     differentiates the main stress axis, but two runs with the SAME
@@ -167,9 +170,19 @@ def _run_id(
     capital/leverage/fees_pct/slippage_pct still collided on
     `results/scenarios_<id>/`, silently overwriting the prior run's
     `scenarios.json` audit report. Fold those into a short stable hash too.
+
+    Round-3 fix (FIX C, judgment-day): `symbol`/`data_dir`/`strategies_dir`
+    were NOT part of the hash — two runs differing only in `--symbol` (or
+    pointing at different YAML content under the same strategy name via a
+    different `--strategies-dir`, or a different `--data-dir`) collided on
+    the same `run_id`, so G5's pre-clean would destroy the first run's
+    output before the second replay. Fold all three into the hash too
+    (mirrors the WFO run-id, which already treats `symbol` as material).
     """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
-    config_key = "|".join(str(v) for v in (capital, leverage, fees_pct, slippage_pct))
+    config_key = "|".join(
+        str(v) for v in (capital, leverage, fees_pct, slippage_pct, symbol, data_dir, strategies_dir)
+    )
     config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
     return (
         f"{safe_strategy}_{date_from}_{date_to}_fee_x{fee_multiplier:g}_"
@@ -317,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
         leverage=args.leverage,
         fees_pct=args.fees_pct,
         slippage_pct=args.slippage_pct,
+        symbol=args.symbol,
+        data_dir=args.data_dir,
+        strategies_dir=args.strategies_dir,
     )
     out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)

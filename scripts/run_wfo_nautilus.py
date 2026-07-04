@@ -168,6 +168,8 @@ def _run_id(
     leverage: int,
     min_trades: int,
     symbol: str,
+    data_dir: str,
+    strategies_dir: str,
 ) -> str:
     """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1, hardened in
     round 2): two materially different runs (fixed-param vs `--optimize`, or
@@ -183,6 +185,11 @@ def _run_id(
     distinguishing config makes every materially-different config land in
     its own results dir, while an identical rerun (e.g. a retry) still reuses
     the same dir.
+
+    Round-3 fix (FIX C, judgment-day): also fold in `data_dir`/
+    `strategies_dir` — different YAML content under the same strategy name
+    (via a different `--strategies-dir`) or a different `--data-dir` are
+    also materially different runs that should not collide.
     """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
     config_key = "|".join(
@@ -202,6 +209,8 @@ def _run_id(
             leverage,
             min_trades,
             symbol,
+            data_dir,
+            strategies_dir,
         )
     )
     config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
@@ -396,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         leverage=args.leverage,
         min_trades=args.min_trades,
         symbol=args.symbol,
+        data_dir=args.data_dir,
+        strategies_dir=args.strategies_dir,
     )
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)

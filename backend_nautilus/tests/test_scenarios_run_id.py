@@ -40,9 +40,19 @@ def _base_kwargs(**overrides):
         leverage=5,
         fees_pct=0.055,
         slippage_pct=0.01,
+        symbol="btcusdt",
+        data_dir="data/btcusdt",
+        strategies_dir="backend/signals/strategies",
     )
     kwargs.update(overrides)
     return kwargs
+
+
+def test_run_id_differs_by_symbol():
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(symbol="btcusdt"))
+    id_b = cli._run_id(**_base_kwargs(symbol="ethusdt"))
+    assert id_a != id_b
 
 
 def test_run_id_differs_by_capital():
