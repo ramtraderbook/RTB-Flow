@@ -1,0 +1,67 @@
+import { Component } from 'react'
+import RobustnessPanel from '../components/robustness/RobustnessPanel'
+
+class RobustnessErrorBoundary extends Component<any, any> {
+  constructor(props) {
+    super(props)
+    this.state = { error: null, errorInfo: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+
+  componentDidCatch(error, errorInfo) {
+    this.setState({ errorInfo })
+    console.error('[RobustnessPage] Render crash captured', error, errorInfo)
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          className="bg-panel"
+          style={{
+            border: '1px solid #7f1d1d',
+            borderRadius: 8,
+            color: '#e5e7eb',
+            fontFamily: 'monospace',
+            fontSize: 12,
+            padding: 16,
+          }}
+        >
+          <div style={{ color: '#f87171', fontWeight: 'bold', marginBottom: 8 }}>
+            Robustness panel crashed, but the backend job may still be running.
+          </div>
+          <div style={{ color: '#9ca3af', marginBottom: 10 }}>
+            Reload the page and re-run the analysis (a running job continues on the server, but the UI cannot reattach to it). Check the browser console for the captured stack trace.
+          </div>
+          <pre style={{ whiteSpace: 'pre-wrap', color: '#fca5a5', margin: 0 }}>
+            {String(this.state.error?.message || this.state.error)}
+          </pre>
+        </div>
+      )
+    }
+
+    return this.props.children
+  }
+}
+
+export default function RobustnessPage() {
+  return (
+    <div
+      style={{
+        height: '100%',
+        overflowY: 'auto',
+        padding: '8px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+      }}
+    >
+      <RobustnessErrorBoundary>
+        <RobustnessPanel />
+      </RobustnessErrorBoundary>
+    </div>
+  )
+}

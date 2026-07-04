@@ -220,6 +220,23 @@ export default function Header() {
           >
             COMPARE
           </NavLink>
+          <NavLink
+            to="/robustness"
+            style={({ isActive }) => ({
+              color: isActive ? '#34d399' : '#6b7280',
+              fontWeight: isActive ? '700' : '400',
+              textDecoration: 'none',
+              fontSize: '11px',
+              letterSpacing: '0.08em',
+              padding: '3px 8px',
+              borderRadius: '4px',
+              background: isActive ? 'rgba(52,211,153,0.08)' : 'transparent',
+              border: isActive ? '1px solid rgba(52,211,153,0.2)' : '1px solid transparent',
+              fontFamily: 'monospace',
+            })}
+          >
+            ROBUSTNESS
+          </NavLink>
         </div>
       </div>
 
