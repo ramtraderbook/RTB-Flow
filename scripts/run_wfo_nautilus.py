@@ -208,7 +208,10 @@ def _print_summary(report) -> None:
     print(f"  oos_profitable_count: {report.oos_profitable_count}/{report.run.k_folds}")
     print(f"  median_decay_pct:    {report.median_decay_pct:.4f}")
     print(f"  verdict:             {report.verdict}")
-    print(f"  dsr:                 N/A (fixed-param spike, no trials to deflate)")
+    if report.dsr is not None:
+        print(f"  dsr (fold-min):      {report.dsr:.4f}")
+    else:
+        print(f"  dsr:                 N/A (fixed-param spike, no trials to deflate)")
     print("-" * 72)
 
 

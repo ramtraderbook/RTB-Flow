@@ -460,3 +460,102 @@ def test_result_fields_match_best_trial(tmp_path, monkeypatch):
 
     assert result.is_metrics.sharpe_ratio == 9.9
     assert "stop_loss.value" in result.params
+
+
+def test_all_trials_pruned_raises_wfo_error_not_value_error(tmp_path, monkeypatch):
+    """FIX 1 — every trial below min_trades must raise a clean WfoError, not
+    a raw ValueError from `study.best_trial` on an all-pruned study."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv, total_trades=0)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    with pytest.raises(WfoError, match="all .* trials pruned"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=3,
+            fitness_metric="sharpe_ratio",
+            min_trades=5,
+            seed=42,
+            out_root=str(tmp_path / "out"),
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+
+def test_non_finite_fitness_trial_is_pruned_not_selected(tmp_path, monkeypatch):
+    """FIX 3 — a trial whose fitness metric (profit_factor) is inf must be
+    pruned: excluded from best-trial selection AND from n_completed_trials/DSR."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        output_dir = argv[argv.index("--output") + 1]
+        out = _write_synthetic_for_argv(argv, total_trades=5)
+        if "trial_1_is" in output_dir:
+            with open(os.path.join(out, "metrics.json"), encoding="utf-8") as fh:
+                m = json.load(fh)
+            m["profit_factor"] = float("inf")
+            with open(os.path.join(out, "metrics.json"), "w", encoding="utf-8") as fh:
+                json.dump(m, fh)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    spec = _fold_spec()
+    result = optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=3,
+        fitness_metric="profit_factor",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert result.n_completed_trials == 2  # trial_1 pruned for inf fitness
+    assert len(result.candidate_params) == 2
+
+
+def test_fold_trials_tmp_dir_removed_after_optimize_fold_output_dirs_kept(tmp_path, monkeypatch):
+    """FIX 5 — per-trial variant YAML dirs under tmp_root are removed after
+    the fold completes; the fold output dirs under out_root remain."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    out_root = str(tmp_path / "out")
+    tmp_root = str(tmp_path / "tmp")
+    spec = _fold_spec()
+    optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=3,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=out_root,
+        tmp_root=tmp_root,
+        **_replay_kwargs(),
+    )
+
+    for trial_num in range(3):
+        assert not os.path.isdir(os.path.join(tmp_root, f"fold_0_trial_{trial_num}"))
+    assert not os.path.isdir(os.path.join(tmp_root, "fold_0_best"))
+
+    for trial_num in range(3):
+        assert os.path.isdir(os.path.join(out_root, f"fold_0_trial_{trial_num}_is"))
+    assert os.path.isdir(os.path.join(out_root, "fold_0_oos"))

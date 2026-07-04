@@ -17,6 +17,8 @@ fidelidad). Un fidelity WfoError jamas se demota a un trial podado.
 
 from __future__ import annotations
 
+import glob
+import math
 import os
 import shutil
 from datetime import date
@@ -45,6 +47,21 @@ def _fitness_value(seg: SegmentMetrics, fitness_metric: str) -> float:
             f"must be one of {sorted(_FITNESS_ATTRS)}"
         )
     return float(getattr(seg, attr))
+
+
+def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
+    """rmtree with the same realpath+startswith scope guard used for trial
+    out_dirs above — explicit `raise WfoError`, NEVER a bare assert."""
+    if not os.path.isdir(path):
+        return
+    resolved_root = os.path.realpath(allowed_root)
+    resolved_path = os.path.realpath(path)
+    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+        raise WfoError(
+            f"{context}: path '{resolved_path}' escapes allowed root "
+            f"'{resolved_root}' — refusing rmtree outside the run's own tmp tree"
+        )
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def optimize_fold(
@@ -129,11 +146,20 @@ def optimize_fold(
         if seg.total_trades < min_trades:
             raise optuna.TrialPruned()
 
-        # Paso 8
+        # Paso 8 — degenerate fitness guard (e.g. profit_factor=inf when a
+        # trial has zero losing trades): an inf/-inf/nan fitness would
+        # auto-win best-trial selection regardless of PnL/trade count and
+        # would corrupt the fold DSR. Treat it as non-optimizable — pruned,
+        # same as a low-trade-count trial — NOT a normal score. Only the
+        # ranking value is affected; the stored SegmentMetrics is untouched.
+        fitness = _fitness_value(seg, fitness_metric)
+        if not math.isfinite(fitness):
+            raise optuna.TrialPruned()
+
         trial_segments[trial.number] = seg
         trial.set_user_attr("params", params)
         trial.set_user_attr("source_dir", seg.source_dir)
-        return _fitness_value(seg, fitness_metric)
+        return fitness
 
     # Sin `catch=`: cualquier excepcion que no sea TrialPruned aborta
     # `study.optimize` completo (comportamiento requerido — un WfoError de
@@ -141,6 +167,17 @@ def optimize_fold(
     study.optimize(objective, n_trials=n_trials)
 
     n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
+
+    # Guard: if EVERY trial was pruned (low trade count and/or non-finite
+    # fitness), `study.best_trial` raises a raw ValueError that the CLI's
+    # `except WfoError` does not catch. Fail loud with a WfoError instead so
+    # the top-level CLI catches it and exits(1) cleanly.
+    if n_completed == 0:
+        raise WfoError(
+            f"fold {spec.fold_id}: all {n_trials} trials pruned (every config produced "
+            f"< min_trades={min_trades} trades, or a non-finite {fitness_metric}) — "
+            "no optimizable result"
+        )
 
     best_trial = study.best_trial
     best_params = best_trial.user_attrs["params"]
@@ -160,6 +197,16 @@ def optimize_fold(
         segment_label="best_oos",
         **replay_kwargs,
     )
+
+    # Paso 9 — disk hygiene: the fold's IS/OOS metrics/trades are already read
+    # via `source_dir` under `out_root`, so the per-trial variant YAMLs (and
+    # the best-params variant) under `tmp_root` are no longer needed. Remove
+    # ONLY this fold's own subtrees (other folds may share `tmp_root`), scope
+    # checked against `tmp_root` — never the `out_root` result dirs, which
+    # stay for audit.
+    for trial_variant_dir in glob.glob(os.path.join(tmp_root, f"fold_{spec.fold_id}_trial_*")):
+        _scoped_rmtree(trial_variant_dir, tmp_root, context="optimize_fold: trial variant cleanup")
+    _scoped_rmtree(best_variant_dir, tmp_root, context="optimize_fold: best variant cleanup")
 
     capital = replay_kwargs["capital"]
     run_inputs = load_run(best_is_seg.source_dir, capital_override=capital)

@@ -19,9 +19,18 @@ termine dentro de una instancia de dataclass DEBE pasar por `float(x)` /
 byte-a-byte en el JSON de salida (`json.dump(..., default=str)`).
 
 `WfoReport.dsr` es de DOBLE PROPOSITO desde Familia B: permanece `None` para
-runs de parametros fijos (el comportamiento pre-6B, byte-compatible), y
-lleva el fold-minimo de `overfit_stats.dsr` cuando `--optimize` fue usado
-(ver report.py). NO se renombra a `min_dsr` — el spec ancla el nombre `dsr`.
+runs de parametros fijos (el comportamiento pre-6B, con las mismas keys que
+el spike), y lleva el fold-minimo de `overfit_stats.dsr` cuando `--optimize`
+fue usado (ver report.py). NO se renombra a `min_dsr` — el spec ancla el
+nombre `dsr`.
+
+Garantia real de backward-compat (Familia B, `SCHEMA_VERSION` bump a `/2`
+por las keys additivas de abajo): additivo-only — ninguna key pre-6B se
+renombra ni se remueve; `dsr` sigue `None` para runs fixed-param; el
+determinismo con el mismo input se preserva. NO es "byte-identical" al
+schema `/1` (las keys additivas SI aparecen en el JSON de un run
+fixed-param, con sus defaults vacios/0.0) — ver report.py y
+test_wfo_report.py::test_backward_compat_fixed_param_shape_unchanged_when_optimize_not_used.
 """
 
 from __future__ import annotations
@@ -30,7 +39,7 @@ from dataclasses import dataclass, field
 
 from backend_nautilus.analysis.contracts import OverfitStats
 
-SCHEMA_VERSION = "familia_b_wfo/1"
+SCHEMA_VERSION = "familia_b_wfo/2"
 
 
 class WfoError(Exception):
@@ -120,7 +129,7 @@ class WfoRunIdentity:
 
 @dataclass(frozen=True)
 class WfoReport:
-    schema_version: str  # "familia_b_wfo/1"
+    schema_version: str  # "familia_b_wfo/2"
     generated_at: str  # ISO8601 — metadata, NUNCA usado en un calculo
     run: WfoRunIdentity
     decay_metric: str  # "total_pnl_pct" — echoed para que el numero sea auto-descriptivo

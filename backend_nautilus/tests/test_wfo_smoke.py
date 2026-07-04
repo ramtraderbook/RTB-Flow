@@ -111,7 +111,7 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
 
     with open(output_path, encoding="utf-8") as fh:
         report = json.load(fh)
-    assert report["schema_version"] == "familia_b_wfo/1"
+    assert report["schema_version"] == "familia_b_wfo/2"
     assert len(report["folds"]) == 3
     assert report["verdict"] in ("PASS", "WARNING", "FAIL")
     assert report["dsr"] is None

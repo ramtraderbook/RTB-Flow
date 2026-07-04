@@ -204,3 +204,73 @@ def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
     with open(output_path, encoding="utf-8") as fh:
         report = json.load(fh)
     assert report["fitness_metric"] == "profit_factor"
+
+
+def _make_report(dsr):
+    from backend_nautilus.analysis.wfo.contracts import (
+        FoldResult,
+        SegmentMetrics,
+        WfoReport,
+        WfoRunIdentity,
+    )
+
+    seg = SegmentMetrics(
+        total_pnl_pct=1.0,
+        total_pnl=5.0,
+        total_trades=5,
+        win_rate=0.6,
+        sharpe_ratio=0.3,
+        execution_mode="nautilus_trade_fill",
+        validation_status="VALIDATED",
+        source_dir="/tmp/seg",
+    )
+    fold = FoldResult(
+        fold_id=0,
+        is_metrics=seg,
+        oos_metrics=seg,
+        decay_pct=0.0,
+        is_window=["2026-02-13", "2026-02-21"],
+        oos_window=["2026-02-23", "2026-02-27"],
+        gap_days=2,
+    )
+    identity = WfoRunIdentity(
+        strategy="momentum_long",
+        date_from="2026-02-13",
+        date_to="2026-05-31",
+        k_folds=1,
+        is_days=10,
+        oos_days=5,
+        purge_days=1,
+        embargo_days=1,
+        anchored=False,
+    )
+    return WfoReport(
+        schema_version="familia_b_wfo/2",
+        generated_at="2026-07-03T00:00:00+00:00",
+        run=identity,
+        decay_metric="total_pnl_pct",
+        folds=[fold],
+        oos_profitable_count=1,
+        median_decay_pct=0.0,
+        verdict="PASS",
+        dsr=dsr,
+    )
+
+
+def test_print_summary_shows_real_dsr_for_optimize_runs(capsys):
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71))
+    captured = capsys.readouterr()
+    dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
+    assert len(dsr_lines) == 1
+    assert "0.7100" in dsr_lines[0]
+    assert "N/A" not in dsr_lines[0]
+
+
+def test_print_summary_shows_na_for_fixed_param_runs(capsys):
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(None))
+    captured = capsys.readouterr()
+    dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
+    assert len(dsr_lines) == 1
+    assert "N/A" in dsr_lines[0]
