@@ -68,10 +68,24 @@ def _write_synthetic_outputs_matching_argv(argv, total_pnl_pct: float):
 def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     cli = _load_cli_module()
 
+    # Isolate output: `main()` computes fold-artifact `out_root` from its own
+    # `PROJECT_ROOT` module global regardless of `--output` (which only
+    # overrides the final wfo.json path) -- without this, a mocked CLI run
+    # would write real `fold_X_is/`, `fold_X_oos/` dirs under the repo's real
+    # `results/wfo_<run_id>/` tree. Redirect PROJECT_ROOT into tmp_path so
+    # NOTHING from this mocked run ever touches the real results/ tree.
+    real_project_root = cli.PROJECT_ROOT
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+
     call_count = {"n": 0}
 
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         call_count["n"] += 1
+        output_dir = argv[argv.index("--output") + 1]
+        assert os.path.abspath(output_dir).startswith(str(tmp_path)), (
+            f"fold segment output_dir={output_dir!r} escaped tmp_path isolation "
+            f"(would pollute real results/ under {real_project_root!r})"
+        )
         # Alternate pnl so at least 2/3 folds are OOS-profitable -> PASS-ish.
         pnl = 1.5 if call_count["n"] % 2 == 0 else 1.0
         _write_synthetic_outputs_matching_argv(argv, pnl)
@@ -100,6 +114,11 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     assert len(report["folds"]) == 3
     assert report["verdict"] in ("PASS", "WARNING", "FAIL")
     assert report["dsr"] is None
+
+    # Guard: this mocked run must never have created anything under the real
+    # repo results/ tree.
+    real_results_dir = os.path.join(real_project_root, "results")
+    assert not os.path.isdir(os.path.join(real_results_dir, "wfo_momentum_long_2026-02-13_2026-05-31_k3"))
 
 
 def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):
@@ -130,10 +149,17 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
     run: no `wfo.json` is written, and the CLI returns 1."""
     cli = _load_cli_module()
 
+    # Isolate output: see comment in test_mocked_e2e_cli_produces_valid_wfo_json
+    # -- `--output` alone does NOT isolate the fold-artifact out_root.
+    real_project_root = cli.PROJECT_ROOT
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+
     call_count = {"n": 0}
 
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         call_count["n"] += 1
+        output_dir = argv[argv.index("--output") + 1]
+        assert os.path.abspath(output_dir).startswith(str(tmp_path))
         if call_count["n"] == 2:
             return subprocess.CompletedProcess(argv, returncode=1, stdout="", stderr="boom")
         _write_synthetic_outputs_matching_argv(argv, 1.0)
@@ -154,6 +180,9 @@ def test_fold_failure_mid_loop_writes_no_output_and_returns_1(tmp_path, monkeypa
     )
     assert rc == 1
     assert not os.path.exists(output_path)
+
+    real_results_dir = os.path.join(real_project_root, "results")
+    assert not os.path.isdir(os.path.join(real_results_dir, "wfo_momentum_long_2026-02-13_2026-05-31_k3"))
 
 
 def test_preflight_missing_nautilus_trader_returns_1_before_launch(monkeypatch):
