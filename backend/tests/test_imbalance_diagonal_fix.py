@@ -14,7 +14,7 @@ FIX-3 (this round, judgment-day F1/F2): pure-side ratio must be a FINITE
       branches must respect the same MIN_VOL_THRESHOLD volume floor that
       same-level zones already have.
 
-Mirror file: backend_nautilus/tests/test_imbalance_diagonal_fix.py (legacy engine,
+Mirror file: backend_nautilus/tests/test_imbalance_diagonal_fix.py (Nautilus engine,
 byte-identical assertions against backend_nautilus.indicators.orderflow.imbalance).
 """
 from __future__ import annotations
@@ -228,6 +228,20 @@ class TestDiagonalPureSideRespectsVolumeFloor:
         result = calc._analyze_footprint(dict(calc._footprint["5m"]))
         assert result["diagonal_buy"] == 1, (
             f"Diagonal_buy at/above MIN_VOL_THRESHOLD must still count, got {result['diagonal_buy']}"
+        )
+
+    def test_diagonal_sell_at_floor_still_counts(self):
+        """Mirror of test_diagonal_buy_at_floor_still_counts — diagonal_sell
+        was the ACTUAL bug direction (FIX-1), so this coverage matters most."""
+        from backend.indicators.orderflow.imbalance import MIN_VOL_THRESHOLD
+
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=0.0, sell_vol=0.01)
+        _fill_level(calc, 115.0, buy_vol=0.0, sell_vol=MIN_VOL_THRESHOLD)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_sell"] == 1, (
+            f"Diagonal_sell at/above MIN_VOL_THRESHOLD must still count, got {result['diagonal_sell']}"
         )
 
     def test_diagonal_both_zero_does_not_count(self):

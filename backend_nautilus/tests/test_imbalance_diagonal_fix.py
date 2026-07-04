@@ -230,6 +230,20 @@ class TestDiagonalPureSideRespectsVolumeFloor:
             f"Diagonal_buy at/above MIN_VOL_THRESHOLD must still count, got {result['diagonal_buy']}"
         )
 
+    def test_diagonal_sell_at_floor_still_counts(self):
+        """Mirror of test_diagonal_buy_at_floor_still_counts — diagonal_sell
+        was the ACTUAL bug direction (FIX-1), so this coverage matters most."""
+        from backend_nautilus.indicators.orderflow.imbalance import MIN_VOL_THRESHOLD
+
+        calc = ImbalanceCalculator()
+        _fill_level(calc, 105.0, buy_vol=0.0, sell_vol=0.01)
+        _fill_level(calc, 115.0, buy_vol=0.0, sell_vol=MIN_VOL_THRESHOLD)
+
+        result = calc._analyze_footprint(dict(calc._footprint["5m"]))
+        assert result["diagonal_sell"] == 1, (
+            f"Diagonal_sell at/above MIN_VOL_THRESHOLD must still count, got {result['diagonal_sell']}"
+        )
+
     def test_diagonal_both_zero_does_not_count(self):
         """F3: both sides zero (no volume at all in the pair) must NOT count
         as diagonal imbalance in either direction."""
