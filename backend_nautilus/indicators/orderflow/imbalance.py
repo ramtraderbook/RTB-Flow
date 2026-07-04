@@ -78,7 +78,23 @@ class ImbalanceCalculator:
             total = bv + sv
             if total < MIN_VOL_THRESHOLD:
                 continue
-            if sv > 0 and bv / sv >= IMBALANCE_RATIO:
+            if sv == 0 and bv > 0:
+                # Pure-side level: 100%-one-sided volume is the MAXIMAL
+                # possible imbalance (infinite ratio), not an absence.
+                buy_zones.append({
+                    "price": level,
+                    "ratio": float("inf"),
+                    "buy_vol": round(bv, 4),
+                    "sell_vol": 0.0,
+                })
+            elif bv == 0 and sv > 0:
+                sell_zones.append({
+                    "price": level,
+                    "ratio": float("inf"),
+                    "buy_vol": 0.0,
+                    "sell_vol": round(sv, 4),
+                })
+            elif sv > 0 and bv / sv >= IMBALANCE_RATIO:
                 buy_zones.append({
                     "price": level,
                     "ratio": round(bv / sv, 2),
@@ -101,8 +117,8 @@ class ImbalanceCalculator:
 
         # Diagonal imbalances — buy vs sell del nivel siguiente (alcista) y viceversa (bajista)
         sorted_levels = sorted(fp.keys())
-        diagonal_buy = 0   # buy[n] vs sell[n+1] ≥ 3:1 (presión compradora diagonal)
-        diagonal_sell = 0  # sell[n] vs buy[n-1] ≥ 3:1 (presión vendedora diagonal)
+        diagonal_buy = 0   # buy[n] vs sell[n+1] ≥ 3:1 (presión compradora diagonal, nivel de arriba)
+        diagonal_sell = 0  # sell[n] vs buy[n-1] ≥ 3:1 (presión vendedora diagonal, nivel de abajo)
 
         for i in range(len(sorted_levels) - 1):
             lvl_curr = sorted_levels[i]
@@ -110,11 +126,16 @@ class ImbalanceCalculator:
             if abs(lvl_next - lvl_curr - TICK_SIZE) < 0.01:
                 bv_curr = fp[lvl_curr]["buy_vol"]
                 sv_next = fp[lvl_next]["sell_vol"]
-                sv_curr = fp[lvl_curr]["sell_vol"]
-                bv_next = fp[lvl_next]["buy_vol"]
-                if sv_next > 0 and bv_curr / sv_next >= IMBALANCE_RATIO:
+                # diagonal_buy: buy[lvl_curr] vs sell[lvl_next] (nivel ARRIBA)
+                if bv_curr > 0 and sv_next == 0:
+                    diagonal_buy += 1  # pure-side: 100% buy vs sell nulo = imbalance maximal
+                elif sv_next > 0 and bv_curr / sv_next >= IMBALANCE_RATIO:
                     diagonal_buy += 1
-                if bv_next > 0 and sv_curr / bv_next >= IMBALANCE_RATIO:
+                # diagonal_sell: sell[lvl_next] vs buy[lvl_curr] (nivel ABAJO,
+                # o sea buy[n-1] visto desde lvl_next = n)
+                if sv_next > 0 and bv_curr == 0:
+                    diagonal_sell += 1  # pure-side: 100% sell vs buy nulo = imbalance maximal
+                elif bv_curr > 0 and sv_next / bv_curr >= IMBALANCE_RATIO:
                     diagonal_sell += 1
 
         # Dominance: lado que supera al otro en ≥ 50%
