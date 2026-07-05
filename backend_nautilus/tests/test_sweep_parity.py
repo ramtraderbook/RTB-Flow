@@ -155,9 +155,9 @@ def _gen_bursty_sweep_trades(
     actually DRIVES sweep detection: background noise trades spaced minutes
     apart, interspersed with tight sweep BURSTS whose 4-5 trades are ~1ms
     apart (well inside the 100ms detection window) followed by a trigger
-    trade ~30ms later (past the 25ms analyze gate, still inside the 100ms
-    window) — mirrors the burst pattern used by
-    TestSweepSellDetection/TestSweepAnalyzeGateMiss.
+    trade ~30ms later, still inside the 100ms window (every trade is
+    analyzed — no 25ms gate anymore) — mirrors the burst pattern used by
+    TestSweepSellDetection/TestSweepAnalyzeGateRemoved.
 
     Burst direction, price step and volume are randomized so consecutive
     bursts produce different price_range/volume/score, giving the
@@ -195,9 +195,9 @@ def _gen_bursty_sweep_trades(
                 })
             price = burst_price
 
-            # Trigger trade: past the 25ms analyze gate, still inside the
-            # 100ms detection window — forces _analyze_window to fire and
-            # register the sweep.
+            # Trigger trade: still inside the 100ms detection window — forces
+            # _analyze_window to fire and register the sweep (every trade is
+            # analyzed now, no 25ms gate to clear).
             trigger_ts = ts + n_levels + 30
             trades.append({
                 "price": round(burst_price + (step if direction_buy else -step) * 0.2, 1),
@@ -477,7 +477,8 @@ class TestSweep30sDecay:
             )
             actor.on_trade_tick(tick)
 
-        # Allow detection to fire — step forward past 25ms analyze interval
+        # Step forward 30ms — still inside the 100ms window (every trade is
+        # analyzed now, no 25ms gate to clear).
         detect_ts_ms = sweep_ts_ms + 30
         detect_ts_ns = detect_ts_ms * 1_000_000
 
@@ -740,12 +741,19 @@ class TestSweepSellDetection:
             for j in range(4)  # 4 descending prices: 84100, 84095, 84090, 84085
         ]
 
-        result = None
+        # Every trade is analyzed (no 25ms gate) and the debounced return
+        # means only the FIRST detection in a sustained sweep comes back
+        # non-None (FIX B): the 3rd trade already forms 3 descending levels
+        # inside the 100ms window and registers immediately (last_sweep_ts=0
+        # at t=0), so later trades in the same burst legitimately return
+        # None until the 1s debounce window elapses. Collect every non-None
+        # return across the whole sequence and assert on the first one.
+        detected = []
         for trade in sweep_trades:
-            result = master_calc.add_trade(trade)
+            r = master_calc.add_trade(trade)
+            if r is not None:
+                detected.append(r)
 
-        # Trigger the next analyze cycle (>=25ms after the first analyzed
-        # trade) while the sweep trades are still inside the 100ms window.
         detect_ts = base_ts + 30
         detect_trade = {
             "price": 84075.0,
@@ -753,20 +761,25 @@ class TestSweepSellDetection:
             "is_buyer_maker": True,
             "timestamp": detect_ts,
         }
-        result = master_calc.add_trade(detect_trade)
+        r = master_calc.add_trade(detect_trade)
+        if r is not None:
+            detected.append(r)
 
-        assert result is not None, (
+        assert detected, (
             "SELL sweep was NOT detected for a strictly descending "
             "aggressive-sell price sequence — descending branch may be broken"
         )
+        result = detected[0]
         assert result["direction"] == "SELL", (
             f"Expected direction=SELL for a descending-price aggressive-sell "
             f"sequence, got {result['direction']!r}"
         )
-        # Deterministic construction (fixed prices/timestamps) — pin exact values.
-        assert result["levels"] == 5
-        assert result["price_range"] == 25.0
-        assert result["volume"] == 0.41
+        # Deterministic construction (fixed prices/timestamps) — pin exact
+        # values for the first (registered) detection: 3 descending levels
+        # (84100, 84095, 84090) at the trade that completes the window.
+        assert result["levels"] == 3
+        assert result["price_range"] == 10.0
+        assert result["volume"] == 0.3
 
 
 # ---------------------------------------------------------------------------
@@ -1010,26 +1023,29 @@ class TestSweepPercentileParity:
 
 
 # ---------------------------------------------------------------------------
-# Test 10 (DOCUMENT ONLY — xfail) — 25ms analyze-gate drops sub-25ms sweep
+# Test 10 — sub-25ms sweep + lull IS detected (gate removed)
 # ---------------------------------------------------------------------------
 #
-# DO NOT fix SWEEP_ANALYZE_INTERVAL_MS / the gate here — that's a behavior
-# decision for a separate change. This test only captures the audited
-# limitation as an executable, documented expectation.
+# Previously xfail(strict=True): the 25ms analyze-gate short-circuited
+# detection for any trade arriving <25ms after the last analyzed trade, so
+# this 3-trade descending sweep (all within 2ms of each other) could form
+# and dissolve between two 25ms samples and never get evaluated — a
+# benchmark showed this dropped ~21% of real sweeps. The gate was removed
+# (fix/sweep-analyze-every-trade): add_trade() now analyzes on EVERY trade,
+# so the sweep is caught as soon as the 3rd trade completes the window —
+# well before the lull. This test now asserts detection actually happens
+# somewhere across the sequence (checking every add_trade() return, not
+# just the final call, since with every-trade analysis the sweep resolves
+# mid-sequence rather than on the trailing lull trade).
 # ---------------------------------------------------------------------------
 
-class TestSweepAnalyzeGateMiss:
-    @pytest.mark.xfail(
-        reason="25ms analyze-gate drops sub-25ms sweep + lull — pending design decision",
-        strict=True,
-    )
+class TestSweepAnalyzeGateRemoved:
     def test_sub_25ms_sweep_followed_by_lull_is_detected(self):
-        """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep,
-        but arrive within the 25ms analyze-gate so no analyze() fires for
-        them. When the next trade finally arrives at T+150ms (past both the
-        25ms gate and the 100ms detection window), the sweep trades have
-        already aged out of the window and detection is lost.
-        """
+        """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep
+        arriving within what used to be the 25ms analyze-gate window. With
+        the gate removed, every trade is analyzed, so the sweep must be
+        detected by the time the window closes (no longer dependent on
+        surviving until the trailing lull trade at T+150ms)."""
         master_calc = SweepDetector()
         base_ts = 5000
 
@@ -1040,13 +1056,13 @@ class TestSweepAnalyzeGateMiss:
                 "is_buyer_maker": True,  # aggressor=SELLER
                 "timestamp": base_ts + j,
             }
-            for j in range(3)  # T, T+1, T+2 — all inside the 25ms analyze gate
+            for j in range(3)  # T, T+1, T+2 — used to be inside the 25ms analyze gate
         ]
-        result = None
-        for trade in fast_sweep_trades:
-            result = master_calc.add_trade(trade)
+        results = [master_calc.add_trade(trade) for trade in fast_sweep_trades]
 
-        # Lull: next trade arrives 150ms later.
+        # Lull: next trade arrives 150ms later — no longer needed to trigger
+        # detection, but kept to prove the lull doesn't erase the earlier
+        # detection and doesn't itself spuriously re-detect.
         lull_ts = base_ts + 150
         lull_trade = {
             "price": 84075.0,
@@ -1054,11 +1070,214 @@ class TestSweepAnalyzeGateMiss:
             "is_buyer_maker": True,
             "timestamp": lull_ts,
         }
-        result = master_calc.add_trade(lull_trade)
+        results.append(master_calc.add_trade(lull_trade))
 
-        assert result is not None, (
-            "Expected the sub-25ms sweep to still be detected after the lull "
-            "(pending gate fix — see audit finding on SWEEP_ANALYZE_INTERVAL_MS "
-            "in _analyze_window's 100ms lookback vs the 25ms analyze gate)"
+        detected = [r for r in results if r is not None]
+        assert detected, (
+            "Expected the sub-25ms sweep to be detected now that every trade "
+            "is analyzed (25ms gate removed) — got no detection across the "
+            f"whole sequence: {results!r}"
         )
-        assert result["direction"] == "SELL"
+        assert detected[0]["direction"] == "SELL"
+
+
+# ---------------------------------------------------------------------------
+# Test 11 — sustained sweep registers exactly once per debounce window
+# ---------------------------------------------------------------------------
+#
+# With the 25ms analyze-gate removed, `_analyze_window` runs on EVERY trade.
+# A sustained sweep (monotonic price move lasting well beyond the 100ms
+# detection window) will therefore re-detect a qualifying sweep on almost
+# every trade of the burst — SWEEP_DEBOUNCE_MS (1000ms) is the ONLY thing
+# preventing `_register_sweep` from firing hundreds of times and inflating
+# `sweep_count_{5m,15m,1h}` / `_recent_sweeps` (which feed sweep_percentile_*
+# and other strategy-YAML-facing indicators). This test is MUTATION-PROOF for
+# that debounce: if SWEEP_DEBOUNCE_MS check in add_trade were ever removed or
+# broken, this sustained ~300-trade burst would register on the order of
+# ~N registrations instead of exactly 1, and the `== 1` assertions below
+# would go RED.
+# ---------------------------------------------------------------------------
+
+class TestSweepSustainedDebounce:
+    def test_sustained_sweep_registers_once_per_debounce_window(self):
+        """A monotonic descending SELL move spanning ~900ms (300 trades, 3ms
+        apart) re-qualifies as a sweep on nearly every trade once the window
+        has >=3 levels, but must register exactly once inside the 1000ms
+        debounce window. A second burst starting just past the debounce
+        window must register exactly one more (total 2)."""
+        master_calc = SweepDetector()
+
+        def _feed_monotonic_sell_burst(start_ts_ms: int, n_trades: int, step_ms: int = 3) -> list:
+            results = []
+            for i in range(n_trades):
+                trade = {
+                    "price": 90_000.0 - i * 0.5,   # strictly descending — always monotonic
+                    "quantity": 0.01,
+                    "is_buyer_maker": True,          # aggressor=SELLER
+                    "timestamp": start_ts_ms + i * step_ms,
+                }
+                results.append(master_calc.add_trade(trade))
+            return results
+
+        # Burst 1: 300 trades over ~897ms — well inside a single debounce window.
+        burst1_start = 20_000
+        results1 = _feed_monotonic_sell_burst(burst1_start, n_trades=300, step_ms=3)
+        burst1_end_ts = burst1_start + 299 * 3
+
+        detected1 = [r for r in results1 if r is not None]
+        assert detected1, "Sustained sweep burst did not detect any sweep"
+        assert len(detected1) == 1, (
+            f"Expected exactly ONE registered (non-debounced) detection across "
+            f"the sustained burst, got {len(detected1)} — debounce is not "
+            f"bounding the sweep return correctly"
+        )
+        assert len(master_calc._recent_sweeps) == 1, (
+            f"Expected exactly 1 registered sweep after burst 1, "
+            f"got {len(master_calc._recent_sweeps)}"
+        )
+        snap1 = master_calc.get_all_indicators(now_ts_ms=burst1_end_ts)
+        assert snap1["sweep_count_5m"] == 1, (
+            f"sweep_count_5m inflated by sustained-sweep re-detection: "
+            f"{snap1['sweep_count_5m']}"
+        )
+
+        # Burst 2: starts just past SWEEP_DEBOUNCE_MS (1000ms) after the FIRST
+        # registration (not after burst 1's last trade) to prove the debounce
+        # clock is anchored on registration time, then must register once more.
+        first_registration_ts = master_calc._last_sweep_ts
+        burst2_start = int(first_registration_ts) + 1_001
+        results2 = _feed_monotonic_sell_burst(burst2_start, n_trades=50, step_ms=3)
+        burst2_end_ts = burst2_start + 49 * 3
+
+        detected2 = [r for r in results2 if r is not None]
+        assert len(detected2) == 1, (
+            f"Expected exactly ONE new registered detection in burst 2 "
+            f"(>1000ms after burst 1's registration), got {len(detected2)}"
+        )
+        assert len(master_calc._recent_sweeps) == 2, (
+            f"Expected 2 total registered sweeps after burst 2, "
+            f"got {len(master_calc._recent_sweeps)}"
+        )
+        snap2 = master_calc.get_all_indicators(now_ts_ms=burst2_end_ts)
+        assert snap2["sweep_count_5m"] == 2, (
+            f"sweep_count_5m should be 2 after two debounce-separated bursts, "
+            f"got {snap2['sweep_count_5m']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Test 12 — REAL cross-engine parity (Legacy backend/ vs Nautilus backend_nautilus/)
+# ---------------------------------------------------------------------------
+#
+# Every other "parity" test in this file compares a backend_nautilus
+# SweepDetector instance ("master_calc") against the SweepActor — that is
+# Nautilus-vs-Nautilus, NOT Legacy-vs-Nautilus. Both engines run this
+# detector LIVE (backend/ = legacy live engine, backend_nautilus/ = canonical
+# backtest/live engine), so a genuine cross-engine divergence here is a real
+# fidelity bug, not just an internal-consistency check. This test feeds an
+# IDENTICAL trade sequence (background noise + a sustained sweep + a couple
+# of distinct BUY/SELL sweeps) to both engines' SweepDetector with explicit
+# sim-time and asserts their per-trade add_trade() returns and
+# get_all_indicators() scalar keys are byte-identical.
+# ---------------------------------------------------------------------------
+
+from backend.indicators.orderflow.sweep import SweepDetector as LegacySweepDetector
+from backend_nautilus.indicators.orderflow.sweep import SweepDetector as NautilusSweepDetector
+
+
+def _gen_cross_engine_trade_sequence() -> list[dict]:
+    """Deterministic, hand-built sequence covering: background noise, a
+    sustained SELL sweep (multiple re-detections inside one debounce
+    window), a gap past the debounce window, a distinct BUY sweep, another
+    gap, and a distinct SELL sweep — enough surface to exercise detection,
+    debounce, window decay, and the 5m/15m/1h snapshot windows identically
+    in both engines."""
+    trades: list[dict] = []
+    ts = 100_000
+
+    # Background noise — no sweep should form here (single price, no levels).
+    for i in range(5):
+        trades.append({
+            "price": 84_000.0,
+            "quantity": 0.001,
+            "is_buyer_maker": bool(i % 2),
+            "timestamp": ts,
+        })
+        ts += 5_000  # far apart — clears the 100ms window every time
+
+    # Sustained SELL sweep: 40 trades, 3ms apart, strictly descending.
+    for i in range(40):
+        trades.append({
+            "price": 84_000.0 - i * 0.7,
+            "quantity": 0.01,
+            "is_buyer_maker": True,
+            "timestamp": ts,
+        })
+        ts += 3
+    ts += 2_000  # clear past debounce + window decay before next sweep
+
+    # Distinct BUY sweep: 5 trades, 2ms apart, strictly ascending.
+    for i in range(5):
+        trades.append({
+            "price": 83_500.0 + i * 6.0,
+            "quantity": 0.05,
+            "is_buyer_maker": False,
+            "timestamp": ts,
+        })
+        ts += 2
+    ts += 2_000
+
+    # Distinct SELL sweep: 4 trades, 1ms apart, strictly descending.
+    for i in range(4):
+        trades.append({
+            "price": 83_800.0 - i * 4.0,
+            "quantity": 0.08,
+            "is_buyer_maker": True,
+            "timestamp": ts,
+        })
+        ts += 1
+
+    return trades
+
+
+class TestSweepCrossEngineParity:
+    def test_legacy_vs_nautilus_add_trade_and_indicators_byte_identical(self):
+        legacy_calc = LegacySweepDetector()
+        nautilus_calc = NautilusSweepDetector()
+
+        trades = _gen_cross_engine_trade_sequence()
+
+        divergences = []
+        for idx, trade in enumerate(trades):
+            legacy_result = legacy_calc.add_trade(dict(trade))
+            nautilus_result = nautilus_calc.add_trade(dict(trade))
+
+            if legacy_result != nautilus_result:
+                divergences.append(
+                    f"trade[{idx}] ts={trade['timestamp']}: "
+                    f"legacy={legacy_result!r} nautilus={nautilus_result!r}"
+                )
+
+        if divergences:
+            summary = "\n".join(divergences[:10])
+            pytest.fail(
+                f"Legacy vs Nautilus add_trade() returns DIVERGED "
+                f"({len(divergences)} mismatches) — the two engines run "
+                f"different calc logic, which is a live fidelity bug:\n{summary}"
+            )
+
+        final_ts = trades[-1]["timestamp"]
+        legacy_snap = legacy_calc.get_all_indicators(now_ts_ms=final_ts)
+        nautilus_snap = nautilus_calc.get_all_indicators(now_ts_ms=final_ts)
+
+        scalar_failures = _compare_sweep_scalar_keys(nautilus_snap, legacy_snap)
+        percentile_failures = _compare_sweep_percentile_dicts(nautilus_snap, legacy_snap)
+        failures = scalar_failures + percentile_failures
+
+        if failures:
+            summary = "\n".join(failures[:15])
+            pytest.fail(
+                f"Legacy vs Nautilus get_all_indicators() DIVERGED "
+                f"({len(failures)} mismatches) — real cross-engine fidelity "
+                f"bug:\n{summary}"
+            )

@@ -10,7 +10,6 @@ SWEEP_WINDOW_MS  = 100    # ms — ventana de agrupación de trades
 SWEEP_MIN_LEVELS = 3      # niveles de precio únicos mínimos para confirmar sweep
 SWEEP_MIN_VOLUME = 0.05   # BTC — volumen mínimo para considerar el sweep significativo
 SWEEP_DEBOUNCE_MS = 1000  # ms — evita registrar el mismo sweep múltiples veces
-SWEEP_ANALYZE_INTERVAL_MS = 25  # ms — reduce costo de análisis por trade sin perder señal útil
 
 # ── Clasificación de intensidad ────────────────────────────────────────────────
 # Un sweep se clasifica por su score de intensidad = volumen × niveles × rango_usd
@@ -65,11 +64,14 @@ class SweepDetector:
     """
 
     def __init__(self):
-        self._buffer: deque = deque(maxlen=5_000)      # 500ms window, BTC peak ~5k trades/s
+        # Ventana de 100ms mantenida incrementalmente (O(1) amortizado por
+        # trade) en vez de re-filtrar un buffer O(n) en cada trade. Sin
+        # maxlen: se auto-recorta por timestamp en add_trade, no crece sin
+        # límite.
+        self._window100: deque = deque()
         self._recent_sweeps: deque = deque(maxlen=20)  # últimos 20 sweeps
         self._last_sweep: dict | None = None
         self._last_sweep_ts: float = 0.0
-        self._last_analyze_ts_ms: float = 0.0
 
         # Ventanas deslizantes de sweeps por duración
         # TODO: revisar maxlen — sweeps son raros (<1/s), valores son conservadores
@@ -89,35 +91,41 @@ class SweepDetector:
         """Procesa un trade y detecta sweep si aplica."""
         ts_ms = trade["timestamp"]
 
-        self._buffer.append({
+        self._window100.append({
             "ts":    ts_ms,
             "price": trade["price"],
             "qty":   trade["quantity"],
             "side":  "BUY" if not trade["is_buyer_maker"] else "SELL",
         })
 
-        # Mantener solo los últimos 500ms en el buffer de detección
-        cutoff_buf = ts_ms - 500
-        while self._buffer and self._buffer[0]["ts"] < cutoff_buf:
-            self._buffer.popleft()
+        # Mantener la ventana de 100ms incrementalmente: solo se descartan
+        # trades cuando su ts cae por debajo del cutoff (O(1) amortizado por
+        # trade, en vez de re-filtrar todo el buffer en cada llamada). El
+        # conjunto resultante es idéntico al filtro anterior
+        # `t["ts"] >= ts_ms - SWEEP_WINDOW_MS` — solo cambia CÓMO se llega a
+        # ese conjunto, no su contenido.
+        window_cutoff = ts_ms - SWEEP_WINDOW_MS
+        while self._window100 and self._window100[0]["ts"] < window_cutoff:
+            self._window100.popleft()
 
-        if ts_ms - self._last_analyze_ts_ms < SWEEP_ANALYZE_INTERVAL_MS:
-            return None
-        self._last_analyze_ts_ms = ts_ms
-
-        # Limpiar ventanas deslizantes solo cuando toca analizar
+        # Analizar en CADA trade (sin gate de 25ms) — un sweep sub-25ms puede
+        # formarse y disolverse entre dos muestras de 25ms y quedar sin
+        # detectar si se gatea el análisis. El debounce de 1s más abajo sigue
+        # evitando registrar el mismo sweep dos veces.
         self._clean_windows(ts_ms)
 
         # Intentar detectar sweep en ventana de 100ms
-        window_cutoff = ts_ms - SWEEP_WINDOW_MS
-        window = [t for t in self._buffer if t["ts"] >= window_cutoff]
-        sweep = self._analyze_window(window, ts_ms)
+        sweep = self._analyze_window(list(self._window100), ts_ms)
 
         if sweep:
-            # Debounce: no registrar el mismo sweep dos veces en < 1s
+            # Debounce: no registrar el mismo sweep dos veces en < 1s. Si el
+            # sweep fue detectado pero está debounced, NO devolver el sweep —
+            # devolver un sweep no registrado dispara alertas (module.py)
+            # sin límite mientras dure el sweep sostenido.
             if ts_ms - self._last_sweep_ts >= SWEEP_DEBOUNCE_MS:
                 self._register_sweep(sweep, ts_ms)
-            return sweep
+                return sweep
+            return None
         return None
 
     def _register_sweep(self, sweep: dict, ts_ms: float) -> None:
