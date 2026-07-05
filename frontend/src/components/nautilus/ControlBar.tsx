@@ -12,9 +12,11 @@
  * "stopping" is a local flag set on Stop click; reset when WS reports offline.
  */
 import { useState, useEffect } from 'react'
+import type { CockpitMode } from './ModeSelector'
 
 interface ControlBarProps {
   state: any
+  mode?: CockpitMode
 }
 
 const CARD = {
@@ -43,7 +45,7 @@ const BTN_BASE = {
   letterSpacing: '0.05em',
 }
 
-export default function ControlBar({ state }: ControlBarProps) {
+export default function ControlBar({ state, mode }: ControlBarProps) {
   const [strategyList, setStrategyList] = useState<string[]>([])
   const [selectedStrategy, setSelectedStrategy] = useState('')
   const [capital, setCapital] = useState('')
@@ -71,14 +73,20 @@ export default function ControlBar({ state }: ControlBarProps) {
 
   const isRunning = state?.status === 'running'
 
-  const startDisabled = stopping || isRunning || !selectedStrategy
+  // SAFETY BOUNDARY: mode === 'real' NEVER reaches this Start button either —
+  // the backend hard-refuses mode=real over HTTP (paper-session-control), and
+  // this UI never even attempts it. Real launch is CLI-only (ModeSelector
+  // surfaces the CLI instructions instead).
+  const startDisabled = stopping || isRunning || !selectedStrategy || mode === 'real'
   const stopDisabled  = stopping || !isRunning
 
   async function handleStart() {
     setError(null)
-    const body: { strategy: string; capital?: number } = { strategy: selectedStrategy }
+    if (mode === 'real') return
+    const body: { strategy: string; capital?: number; mode?: 'testnet' } = { strategy: selectedStrategy }
     const parsed = parseFloat(capital)
     if (!isNaN(parsed) && parsed > 0) body.capital = parsed
+    if (mode === 'testnet') body.mode = 'testnet'
     try {
       const res = await fetch('/api/nautilus/live/start', {
         method: 'POST',

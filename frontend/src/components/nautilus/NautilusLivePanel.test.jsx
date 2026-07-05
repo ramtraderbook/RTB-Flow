@@ -68,6 +68,26 @@ vi.mock('../generator/EquityCurveChart', () => ({
   default: () => <div data-testid="equity-chart-stub" />,
 }))
 
+vi.mock('./ModeSelector', () => ({
+  default: () => <div data-testid="mode-selector-stub" />,
+}))
+
+vi.mock('./FlattenAllButton', () => ({
+  default: () => <div data-testid="flatten-all-stub" />,
+}))
+
+vi.mock('./ExecutionGatePanel', () => ({
+  default: () => <div data-testid="gate-panel-stub" />,
+}))
+
+vi.mock('./AccountStatusPanel', () => ({
+  default: () => <div data-testid="account-panel-stub" />,
+}))
+
+vi.mock('./RiskLimitConfig', () => ({
+  default: () => <div data-testid="risk-limit-stub" />,
+}))
+
 // ── Shared state fixtures ─────────────────────────────────────────────────────
 
 const RUNNING_STATE = {
@@ -260,5 +280,38 @@ describe('NautilusLivePanel — sessionId prop', () => {
     setHook(null, false)
     render(<NautilusLivePanel />)
     expect(screen.getByText('CONNECTING...')).toBeInTheDocument()
+  })
+})
+
+// ── StatusBar mode color regression (JD ~line 86 fix) ─────────────────────────
+
+describe('NautilusLivePanel — StatusBar mode color', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('renders MAINNET in danger-red (#ef4444), not green', () => {
+    setHook({ ...RUNNING_STATE, mode: 'mainnet' }, true)
+    render(<NautilusLivePanel />)
+    const mainnetLabel = screen.getByText('MAINNET')
+    expect(mainnetLabel.style.color).toBe('rgb(239, 68, 68)') // #ef4444
+    expect(mainnetLabel.style.color).not.toBe('rgb(34, 197, 94)') // #22c55e (old green)
+  })
+
+  it('renders TESTNET in amber (#f59e0b), unchanged', () => {
+    setHook({ ...RUNNING_STATE, mode: 'testnet' }, true)
+    render(<NautilusLivePanel />)
+    const testnetLabel = screen.getByText('TESTNET')
+    expect(testnetLabel.style.color).toBe('rgb(245, 158, 11)') // #f59e0b
+  })
+
+  it('renders PAPER in neutral/safe green (#22c55e), not danger-red or amber (Finding 2)', () => {
+    setHook({ ...RUNNING_STATE, mode: 'paper' }, true)
+    render(<NautilusLivePanel />)
+    const paperLabel = screen.getByText('PAPER')
+    expect(paperLabel.style.color).toBe('rgb(34, 197, 94)') // #22c55e
+    expect(paperLabel.style.color).not.toBe('rgb(239, 68, 68)') // #ef4444 (danger-red)
+    expect(paperLabel.style.color).not.toBe('rgb(245, 158, 11)') // #f59e0b (amber)
   })
 })

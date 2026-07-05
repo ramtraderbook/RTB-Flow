@@ -1,20 +1,31 @@
-"""ExecutionGate — defense-in-depth safety guard for testnet execution (SDD-4 / WU 4.5).
+"""ExecutionGate — defense-in-depth safety guard for testnet/mainnet execution
+(SDD-4 / WU 4.5, extended by paso8-real-execution-cockpit WU1).
 
 Defaults (enabled=False, dry_run=True) submit ZERO orders.
-Only instantiated in the --testnet-exec path; backtest/paper paths never see this.
+Testnet: only instantiated in the --testnet-exec path.
+Mainnet: only instantiated in the --real/--mainnet-exec path, gated by
+`assert_mainnet_safe` (5-gate fail-closed chain) BEFORE any TradingNode build.
 
 Hard rules:
   - NEVER log API key values — log reason strings only.
   - allow_entry check order matches design ADR-1 exactly.
   - allow_exit returns True after kill-switch trip (flatten losing position).
-  - assert_testnet_safe is a pure module-level function (importable by CI with no Nautilus).
+  - assert_testnet_safe / assert_mainnet_safe are pure module-level functions
+    (importable by CI with no Nautilus).
+  - assert_mainnet_safe NEVER reads TESTNET_* vars, and vice versa (strict
+    env-var separation, enforced at the runner call site — see
+    scripts/run_live_nautilus.py mainnet branch).
 """
 from __future__ import annotations
 
+import hmac
+import json
 import logging
+import os
 import sys
 from dataclasses import dataclass, field
-from typing import FrozenSet
+from pathlib import Path
+from typing import FrozenSet, Optional
 
 _log = logging.getLogger("live.execution_gate")
 
@@ -223,3 +234,195 @@ def assert_testnet_safe(environment: object) -> None:
         env_str,
     )
     sys.exit(2)
+
+
+def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) -> bool:
+    """Validate a sustained-testnet-evidence JSON artifact before arming mainnet.
+
+    Expected shape: ``{"sessions": [{"net_pnl_usdt": float, "ended_at": str,
+    "mode": "testnet"}, ...]}``.
+
+    Returns True only when ALL of the following hold (fail-closed — every
+    error path, including a malformed/absent artifact, returns False):
+      - ``min_sessions`` is a positive integer (``<= 0`` is treated as an
+        invalid/mis-configured threshold and NEVER auto-passes).
+      - the file exists, parses as JSON, and has a ``sessions`` list.
+      - each counted session is a dict with ``mode == "testnet"`` (a
+        "mainnet"/"backtest"/missing mode is rejected — this evidence gate
+        only accepts sustained TESTNET track record, never mainnet or
+        backtest results).
+      - the count of qualifying sessions with ``net_pnl_usdt > 0`` is
+        ``>= max(min_sessions, 1)`` (an empty list can never pass).
+
+    Never raises — every error path returns False.
+
+    Args:
+        evidence_path: Path to the evidence JSON file.
+        min_sessions:  Minimum number of net-positive testnet sessions required.
+    """
+    # Gate: a zero/negative threshold is a mis-configuration, not "no
+    # requirement" — it must never allow evidence to auto-pass.
+    if min_sessions <= 0:
+        _log.error(
+            "[gate] mainnet evidence: min_sessions=%d is invalid (must be > 0) — "
+            "failing closed rather than auto-passing.",
+            min_sessions,
+        )
+        return False
+
+    try:
+        path = Path(evidence_path)
+        if not path.exists():
+            _log.error("[gate] mainnet evidence: file not found at %s", path)
+            return False
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        _log.error("[gate] mainnet evidence: could not read/parse %s: %s", evidence_path, exc)
+        return False
+    except Exception as exc:  # defense-in-depth: never raise from a safety gate
+        _log.error("[gate] mainnet evidence: unexpected error reading %s: %s", evidence_path, exc)
+        return False
+
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, list):
+        _log.error("[gate] mainnet evidence: missing/invalid 'sessions' key")
+        return False
+
+    net_positive = 0
+    for s in sessions:
+        if not isinstance(s, dict):
+            # Non-dict entries are skipped, never counted, never raise.
+            continue
+        if s.get("mode") != "testnet":
+            # Only a sustained TESTNET track record counts — "mainnet",
+            # "backtest", or a missing/other mode is rejected outright.
+            continue
+        try:
+            if float(s.get("net_pnl_usdt", 0)) > 0:
+                net_positive += 1
+        except (TypeError, ValueError):
+            continue
+
+    required = max(min_sessions, 1)
+    if net_positive < required:
+        _log.error(
+            "[gate] mainnet evidence: insufficient sessions — net_positive=%d required=%d",
+            net_positive, required,
+        )
+        return False
+
+    _log.debug(
+        "[gate] mainnet evidence: OK — net_positive=%d required=%d", net_positive, required,
+    )
+    return True
+
+
+def check_mainnet_confirm_token(provided: Optional[str], expected: Optional[str]) -> bool:
+    """Constant-time check for the mainnet gate-4 operator confirm token.
+
+    Fail-closed: returns False (never True) when either value is missing/empty,
+    which covers the "expected unset" (MAINNET_CONFIRM_TOKEN not configured)
+    and "provided unset" (--confirm-mainnet omitted) cases identically — an
+    unconfigured token must never be treated as "no confirmation required".
+
+    Uses `hmac.compare_digest` for the actual comparison so token matching does
+    not leak timing information about how many leading characters matched.
+
+    NEVER logs either value — callers must only log whether the check passed.
+
+    Args:
+        provided: The value passed via --confirm-mainnet (or None if omitted).
+        expected: The value of the MAINNET_CONFIRM_TOKEN env var (or None/empty
+                   if unset).
+    """
+    if not provided or not expected:
+        return False
+    try:
+        return hmac.compare_digest(provided, expected)
+    except TypeError:
+        # Defense-in-depth: compare_digest requires str/bytes of matching type;
+        # any unexpected type mismatch fails closed rather than raising.
+        return False
+
+
+def assert_mainnet_safe(
+    environment: object,
+    evidence_path: "str | Path",
+    min_sessions: int,
+) -> None:
+    """Assert the 3 environment/config gates before building a mainnet TradingNode.
+
+    Mirrors (inverts) `assert_testnet_safe`. Callers additionally enforce gate 4
+    (confirm token) and gate 5 (dry_run handling) at the runner call site —
+    those two are not pure-config checks and stay in scripts/run_live_nautilus.py.
+
+    Gate 1: environment resolves to LIVE/mainnet (None or TESTNET → exit 2).
+    Gate 2: os.environ["MAINNET_EXEC_ENABLED"] == "true" (else log + exit 2).
+            Read directly from the environment (not from a passed-in config)
+            so this function is a single, pure, exhaustive source of truth for
+            "is mainnet armed" — it never trusts a caller-supplied bool.
+    Gate 3: validate_mainnet_evidence(evidence_path, min_sessions) is True.
+
+    NEVER logs key values — reason strings only.
+
+    Args:
+        environment:   A BinanceEnvironment enum value (or any object whose
+                        name/value indicates TESTNET vs LIVE).
+        evidence_path: Path to the sustained-testnet-evidence JSON artifact.
+        min_sessions:  Minimum number of net-positive testnet sessions required.
+    """
+    # Gate 1 — environment must resolve to LIVE/mainnet.
+    if environment is None:
+        _log.error(
+            "[gate] MAINNET BLOCK: Binance environment is None — likely a "
+            "nautilus_trader import failure; refusing to start for safety."
+        )
+        sys.exit(2)
+        return  # unreachable in production; guards mocked sys.exit in tests
+
+    env_str = ""
+    if hasattr(environment, "value"):
+        env_str = str(environment.value).upper()
+    elif hasattr(environment, "name"):
+        env_str = str(environment.name).upper()
+    else:
+        env_str = str(environment).upper()
+
+    if "TESTNET" in env_str:
+        _log.error(
+            "[gate] MAINNET BLOCK: environment resolved to '%s' (expected LIVE/mainnet). "
+            "Refusing to build TradingNode for the mainnet lane.",
+            env_str,
+        )
+        sys.exit(2)
+        return
+
+    if "LIVE" not in env_str and "MAINNET" not in env_str:
+        _log.error(
+            "[gate] MAINNET BLOCK: environment resolved to '%s' (expected LIVE/mainnet). "
+            "Refusing to build TradingNode for the mainnet lane.",
+            env_str,
+        )
+        sys.exit(2)
+        return
+
+    # Gate 2 — MAINNET_EXEC_ENABLED must be explicitly "true".
+    if os.getenv("MAINNET_EXEC_ENABLED", "false").lower() != "true":
+        _log.error(
+            "[gate] MAINNET BLOCK: MAINNET_EXEC_ENABLED is not 'true'. "
+            "Refusing to build TradingNode for the mainnet lane."
+        )
+        sys.exit(2)
+        return
+
+    # Gate 3 — sustained-testnet evidence.
+    if not validate_mainnet_evidence(evidence_path, min_sessions):
+        _log.error(
+            "[gate] MAINNET BLOCK: evidence gate failed (missing/invalid/insufficient "
+            "sustained-testnet evidence). Refusing to build TradingNode."
+        )
+        sys.exit(2)
+        return
+
+    _log.debug("[gate] assert_mainnet_safe: all gates passed — environment=%s", env_str)

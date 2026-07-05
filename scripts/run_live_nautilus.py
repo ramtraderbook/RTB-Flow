@@ -150,6 +150,26 @@ NOTE: Must be run with .venv-nautilus Python:
         ),
     )
     parser.add_argument(
+        "--real", "--mainnet-exec", action="store_true", dest="mainnet_exec",
+        help=(
+            "Enable REAL order submission to Binance USD-M Futures MAINNET (real capital). "
+            "Requires BINANCE_API_KEY / BINANCE_API_SECRET env vars, MAINNET_EXEC_ENABLED=true, "
+            "a valid MAINNET_EVIDENCE_PATH artifact (sustained-testnet evidence), and "
+            "--confirm-mainnet matching MAINNET_CONFIRM_TOKEN. Gate defaults to "
+            "enabled=False + dry_run=True (scaffold mode) even if the other gates pass. "
+            "CLI-only — cannot be armed via HTTP/FastAPI. --real and --mainnet-exec are "
+            "aliases for the same flag."
+        ),
+    )
+    parser.add_argument(
+        "--confirm-mainnet", type=str, default=None, dest="confirm_mainnet",
+        help=(
+            "Operator confirm token for mainnet arming. Must exactly match the "
+            "MAINNET_CONFIRM_TOKEN env var, or the process hard-exits before "
+            "building any TradingNode. Only relevant with --real/--mainnet-exec."
+        ),
+    )
+    parser.add_argument(
         "--strategies-dir",
         default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
         help="YAML strategies directory. Default: backend/signals/strategies/.",
@@ -196,7 +216,12 @@ NOTE: Must be run with .venv-nautilus Python:
             "The generic trading supervisor (PR2b) always passes --session-id."
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Fail fast — before any client-build helper is called — when both testnet-exec
+    # and mainnet-exec are requested together. These are mutually exclusive lanes.
+    if getattr(args, "testnet_exec", False) and getattr(args, "mainnet_exec", False):
+        parser.error("--testnet-exec and --real/--mainnet-exec are mutually exclusive.")
+    return args
 
 
 # ── Strategy file validation ────────────────────────────────────────────────────
@@ -419,6 +444,25 @@ def _resolve_session_paths(args: argparse.Namespace) -> tuple[str, str, str, str
     return state_file, snapshot_file, snapshot_file_tmp, stop_file
 
 
+def _resolve_flatten_file(args: argparse.Namespace) -> str:
+    """Resolve the flatten-request file path for this session (singleton or per-session).
+
+    Mirrors the stop-file resolution in ``_resolve_session_paths()`` above, kept as a
+    separate helper so that function's existing 4-tuple return signature (relied upon
+    by its call sites/tests) is not touched. Paths MUST match
+    ``backend_nautilus/api/live_routes.py``'s ``POST /api/nautilus/live/flatten``
+    exactly:
+      - singleton (no --session-id):  logs/live_paper_flatten.request
+      - per-session (--session-id X): logs/sessions/X/flatten.request
+    """
+    if args.session_id is None:
+        return os.path.join(PROJECT_ROOT, "logs", "live_paper_flatten.request")
+    session_id = _validate_session_id(args.session_id)
+    sessions_root = os.path.join(PROJECT_ROOT, "logs", "sessions")
+    session_dir = _contained_child_path(sessions_root, session_id)
+    return os.path.join(session_dir, "flatten.request")
+
+
 # ── State persistence ──────────────────────────────────────────────────────────
 
 def _load_state(state_file: str, default_capital: float) -> dict:
@@ -588,6 +632,231 @@ def _reconcile_paper_state(
     return outcome
 
 
+class RealReconciliationRefusedError(RuntimeError):
+    """Raised by `_reconcile_real_state` on the mainnet lane whenever the
+    startup state cannot be SAFELY resolved without risking silent capital
+    loss: either a persisted open position exists on restart (mid-trade
+    restart territory) or the pre-run portfolio read reports an open position
+    with no persisted state (anomaly). In both cases this function refuses to
+    arm the strategy for signal evaluation — the caller (main()) MUST NOT
+    proceed to `node.run()` when this is raised; it must log, persist a
+    best-effort diagnostic snapshot, and hard-exit instead."""
+
+
+def _read_real_portfolio_position(node: Any, instrument_id: Any) -> Optional[dict]:
+    """Best-effort read of the real venue portfolio position for `instrument_id`.
+
+    IMPORTANT LIMITATION (root cause behind the mainnet refuse-to-arm policy):
+    this is called BEFORE `node.run()`, and Nautilus's venue/account
+    reconciliation only populates `node.portfolio` from the real exchange
+    AFTER `node.run()` starts the engine and connects. At the call site used
+    by `_reconcile_real_state`, this function's read is therefore NOT a
+    trustworthy signal of the true venue state — it will read flat (None)
+    even when a real position is genuinely open on the exchange. This is why
+    `_reconcile_real_state` no longer treats a None result here as "confirmed
+    flat" when a persisted position exists (see that function's docstring).
+
+    Returns None when the portfolio reports flat, when no portfolio is
+    available yet, or on ANY read error. Returns
+    {"side": "LONG"|"SHORT", "qty": float, "avg_price": float} when the
+    (currently unreliable, pre-run) read reports an open position.
+
+    This function intentionally never raises — a portfolio-read failure at
+    boot must not crash the process before `_reconcile_real_state` has a
+    chance to apply its documented policy. It does NOT flatten anything on
+    the venue and does NOT decide the reconciliation outcome by itself.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        portfolio = getattr(node, "portfolio", None)
+        if portfolio is None:
+            return None
+        positions = portfolio.positions_open(instrument_id=instrument_id)
+        if not positions:
+            return None
+        pos = positions[0]
+        side = "LONG" if str(getattr(pos, "side", "")).upper().endswith("LONG") else "SHORT"
+        qty = float(getattr(pos, "quantity", 0) or 0)
+        avg_price = float(getattr(pos, "avg_px_open", 0) or 0)
+        if qty == 0:
+            return None
+        return {"side": side, "qty": qty, "avg_price": avg_price}
+    except Exception as exc:
+        log.warning("Could not read real portfolio position: %s — treating as unknown/flat", exc)
+        return None
+
+
+def _reconcile_real_state(
+    strategy: Any,
+    persisted_state: dict,
+    portfolio_position: Optional[dict] = None,
+) -> dict:
+    """Reconcile persisted state against a REAL exchange portfolio read (WU3,
+    paso8-real-execution-cockpit — mainnet lane only).
+
+    FAIL-CLOSED POLICY (JD round-1 fix F1): `portfolio_position` is read by
+    `_read_real_portfolio_position` BEFORE `node.run()`, at which point
+    Nautilus has not yet run venue reconciliation — that read is NOT a
+    trustworthy signal of the true exchange state (see that function's
+    docstring). Silently trusting it to decide "resume" vs "flatten" could
+    either abandon a genuinely open real position (flat-restart) or adopt a
+    stale/incorrect one (resume) — both are unacceptable for real capital.
+    Therefore, unlike the paper-Sandbox sibling `_reconcile_paper_state`, this
+    function NEVER auto-resumes and NEVER auto-flattens a real position it
+    cannot verify — it REFUSES TO ARM (raises
+    `RealReconciliationRefusedError`) whenever the startup state is anything
+    other than a genuinely clean fresh start:
+
+      - Case 1 (no persisted position, portfolio read reports flat): fresh
+        start — the only case considered safe to proceed automatically.
+      - Case 2/3 (a persisted position exists, regardless of what the
+        unreliable pre-run portfolio read reports): mid-trade mainnet
+        restart — REFUSE TO ARM. Real mid-trade resume is a documented
+        Step-5 follow-up (post-run venue reconciliation, not available yet).
+        The operator must flatten/verify the position manually or start a
+        fresh session before this node may arm.
+      - Case 4 (no persisted position, but the pre-run portfolio read
+        reports OPEN): anomaly — this should never happen given the read's
+        documented pre-run limitation, but is never silently adopted as
+        authoritative either. REFUSE TO ARM.
+
+    `portfolio_position` shape: None (flat) or
+    {"side": "LONG"|"SHORT", "qty": float, "avg_price": float}.
+
+    Never used by the paper or testnet-exec paths (module-level guard: only
+    the mainnet `elif` branch in `main()` calls this function).
+    """
+    log = logging.getLogger(__name__)
+    persisted_position = persisted_state.get("position")
+    persisted_capital = persisted_state.get("capital")
+    portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+
+    if persisted_position is None and portfolio_position is None:
+        # Case 1: genuinely fresh start — no-op, safe to arm.
+        log.info("real reconciliation: fresh start — no prior state")
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        outcome_name = "fresh_start"
+    elif persisted_position is not None:
+        # Cases 2/3 collapsed: ANY persisted open position on a mainnet
+        # restart means a mid-trade restart whose true venue state cannot be
+        # verified pre-run. Refuse rather than silently flat-restart
+        # (abandons a live position) or resume from an unverifiable read.
+        log.warning(
+            "real reconciliation: REFUSING TO ARM — persisted open position=%s "
+            "found on mainnet restart; the real venue position cannot be "
+            "safely reconciled before node.run() (pre-run portfolio read=%s). "
+            "Flatten/verify the position manually or start a fresh session.",
+            persisted_position, portfolio_state,
+        )
+        raise RealReconciliationRefusedError(
+            "mainnet mid-trade restart: real venue position cannot be safely "
+            "reconciled before node.run(); refusing to arm — flatten/verify "
+            "the position manually or start a fresh session."
+        )
+    else:
+        # Case 4: no persisted state, but the pre-run portfolio read reports
+        # an open position — an anomaly given that read's documented
+        # pre-run limitation. Never silently adopt it as authoritative.
+        log.warning(
+            "real reconciliation: REFUSING TO ARM — ANOMALY: no persisted "
+            "state, but the pre-run portfolio read reports OPEN position=%s.",
+            portfolio_position,
+        )
+        raise RealReconciliationRefusedError(
+            "mainnet anomaly: no persisted state but the pre-run portfolio "
+            "read reports an open position — refusing to arm until an "
+            "operator verifies the real venue state."
+        )
+
+    outcome = {
+        "outcome": outcome_name,
+        "persisted_position": persisted_position,
+        "portfolio": portfolio_state,
+    }
+
+    # A+C invariant backstop (mirrors _reconcile_paper_state's RuntimeError
+    # guard): only "fresh_start" ever reaches this point — both refuse-to-arm
+    # branches above raise before falling through — so the strategy MUST be
+    # flat. Enforced with an explicit RuntimeError (not `assert`) for the same
+    # reason as the paper sibling: this is a fidelity-critical unattended node
+    # that may run under `python -O`, which silently strips bare asserts.
+    violations: list[str] = []
+    if strategy._pending_native_exit is not None:
+        violations.append("_pending_native_exit is not None")
+    if strategy._pending_native_exit_reason is not None:
+        violations.append("_pending_native_exit_reason is not None")
+    if strategy._current_position is not None:
+        violations.append("_current_position is not None")
+    if strategy._native_open_trade is not None:
+        violations.append("_native_open_trade is not None")
+    if violations:
+        raise RuntimeError(
+            f"A+C reconciliation invariant violated for outcome={outcome_name!r}: "
+            f"{'; '.join(violations)}"
+        )
+
+    log.info(
+        "real reconciliation decision: outcome=%s persisted=%s portfolio=%s",
+        outcome["outcome"], outcome["persisted_position"], outcome["portfolio"],
+    )
+    return outcome
+
+
+def _handle_mainnet_reconciliation(
+    node: Any,
+    strategy_inst: Any,
+    paper_state: dict,
+    instrument_id: Any,
+    args: argparse.Namespace,
+    snapshot_file: str,
+) -> dict:
+    """Run mainnet reconciliation; on refusal, persist a best-effort
+    diagnostic snapshot and hard-exit(2) — BEFORE `node.run()` is ever called.
+
+    Isolated from `main()`'s body (JD round-1 fix F3) so the refusal path
+    (`RealReconciliationRefusedError` → diagnostic snapshot → `sys.exit(2)`)
+    is directly unit-testable without building a real `TradingNode` or
+    running the full startup sequence. `main()` calls this ONLY from the
+    mainnet `elif` branch, strictly before `node.run()`.
+
+    Previously this call was unwrapped in `main()`: an uncaught
+    `RealReconciliationRefusedError` produced a raw traceback, `exit 1` (the
+    Python default for an uncaught exception), and no diagnostic snapshot —
+    leaving the cockpit with no visibility into WHY the node refused to arm.
+    """
+    log = logging.getLogger(__name__)
+    portfolio_position = _read_real_portfolio_position(node, instrument_id)
+    try:
+        return _reconcile_real_state(
+            strategy_inst, paper_state, portfolio_position=portfolio_position,
+        )
+    except RealReconciliationRefusedError as exc:
+        log.critical(
+            "MAINNET ARM REFUSED — reconciliation could not safely proceed: %s", exc
+        )
+        try:
+            diagnostic = _sanitize_finite({
+                "status": "reconciliation_refused",
+                "strategy": getattr(args, "strategy", None),
+                "symbol": "BTCUSDT-PERP",
+                "mode": "mainnet",
+                "reason": str(exc),
+                "persisted_position": paper_state.get("position"),
+                "portfolio": "OPEN" if portfolio_position is not None else "FLAT",
+                "heartbeat_ts": int(time.time() * 1000),
+                "pid": os.getpid(),
+                "session_id": getattr(args, "session_id", None),
+            })
+            os.makedirs(os.path.dirname(snapshot_file), exist_ok=True)
+            _atomic_write_json(snapshot_file, diagnostic, indent=None)
+        except Exception as snap_exc:
+            log.warning(
+                "Could not persist reconciliation-refused diagnostic snapshot: %s",
+                snap_exc,
+            )
+        sys.exit(2)
+
+
 def _save_state(state_file: str, strategy: str, capital: float, position: Any) -> None:
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
@@ -651,6 +920,8 @@ class _PublisherThread(threading.Thread):
         snapshot_file: str,
         snapshot_file_tmp: str,
         reconciliation: Optional[dict] = None,
+        node: Optional[Any] = None,
+        flatten_watcher: Optional[Any] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         self._strategy = strategy
@@ -658,6 +929,14 @@ class _PublisherThread(threading.Thread):
         self._args = args
         self._start_ts = start_ts
         self._initial_capital = initial_capital
+        # Optional TradingNode reference (Finding 1, paso8-real-execution-cockpit):
+        # used ONLY to read node.is_running as the account_status.connected signal.
+        # Never used to control node lifecycle from this thread.
+        self._node = node
+        # Optional _FlattenFileWatcherThread reference (JD round-1 fix F9): used
+        # ONLY to read its last_result/last_error observability fields into the
+        # snapshot — never to control the watcher's lifecycle from this thread.
+        self._flatten_watcher = flatten_watcher
         # Per-session snapshot paths (PSA-0): no longer class constants.
         # Each node instance resolves its own paths via _resolve_session_paths().
         self._SNAPSHOT_FILE = snapshot_file
@@ -986,11 +1265,85 @@ class _PublisherThread(threading.Thread):
         except Exception:
             pass
 
+        # ── ExecutionGate/account status (WU4, paso8-real-execution-cockpit) ──
+        # Read-only surface for GET /gate-status and /account-status — extends
+        # the existing session-state snapshot rather than fabricating values.
+        # Populated for paper, testnet, and mainnet sessions alike (whenever
+        # the strategy config carries an execution_gate); None for the default
+        # paper path (no gate injected there).
+        gate_status: Optional[dict] = None
+        try:
+            gate = getattr(getattr(self._strategy, "_config", None), "execution_gate", None)
+            if gate is not None:
+                gate_status = {
+                    "enabled": bool(getattr(gate, "enabled", False)),
+                    "dry_run": bool(getattr(gate, "dry_run", True)),
+                    "max_position_usdt": float(getattr(gate, "max_position_usdt", 0.0)),
+                    "max_daily_loss_usdt": float(getattr(gate, "max_daily_loss_usdt", 0.0)),
+                    "max_leverage": int(getattr(gate, "max_leverage", 0)),
+                    "allowed_symbols": sorted(getattr(gate, "allowed_symbols", None) or []),
+                    "kill_switch_tripped": bool(getattr(gate, "_tripped", False)),
+                }
+        except Exception:
+            gate_status = None
+
+        # Connection/liveness signal (Finding 1, paso8-real-execution-cockpit): the
+        # publisher thread has no read access to the per-venue data/exec client
+        # connection state at this layer, so we use `node.is_running` (Nautilus
+        # TradingNode/kernel liveness) as the most truthful available proxy for
+        # ALL lanes (paper, testnet, mainnet). For the paper Sandbox lane this is
+        # exact — Sandbox has no external venue connection to drop, so
+        # "node running" == "connected". For testnet/mainnet it is an honest
+        # best-effort (node up + kernel not stopped), NOT a per-socket health
+        # check. Fails closed (False) if the node reference is unavailable —
+        # never fabricate "connected". After node.stop() (final/offline
+        # snapshot), node.is_running is False, so connected naturally flips to
+        # False together with status="offline".
+        connected = False
+        try:
+            if self._node is not None:
+                connected = bool(self._node.is_running)
+        except Exception:
+            connected = False
+
+        account_status = {
+            "balance": round(capital, 4),
+            "equity": round(capital, 4),
+            "initial_capital": round(self._initial_capital, 4),
+            "connected": connected,
+        }
+
+        # Flatten-watcher observability (JD round-1 fix F9): surfaces the
+        # outcome of the LAST scheduled panic-button close so a failure inside
+        # close_all_positions() (or a scheduling failure) is visible to the
+        # operator instead of silently swallowed. None/None when no flatten has
+        # ever been triggered for this session.
+        flatten_last_result: Optional[str] = None
+        flatten_last_error: Optional[str] = None
+        try:
+            if self._flatten_watcher is not None:
+                flatten_last_result = getattr(self._flatten_watcher, "last_result", None)
+                flatten_last_error = getattr(self._flatten_watcher, "last_error", None)
+        except Exception:
+            flatten_last_result = None
+            flatten_last_error = None
+
+        # Session lane (Finding 2, paso8-real-execution-cockpit): derive from the
+        # SAME precedence used to build the exec client (mainnet_exec > testnet >
+        # paper). Previously this collapsed to "testnet"/"mainnet" only, silently
+        # mislabeling the default paper lane as "mainnet".
+        if getattr(self._args, "mainnet_exec", False):
+            _mode = "mainnet"
+        elif getattr(self._args, "testnet", False):
+            _mode = "testnet"
+        else:
+            _mode = "paper"
+
         snapshot = {
             "status": _status,
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",
-            "mode": "testnet" if self._args.testnet else "mainnet",
+            "mode": _mode,
             "capital": round(capital, 4),
             "initial_capital": round(self._initial_capital, 4),
             "pnl_total": pnl_total,
@@ -1010,6 +1363,10 @@ class _PublisherThread(threading.Thread):
             "pid": os.getpid(),  # for orphan detection after backend restart
             "session_id": getattr(self._args, "session_id", None),
             "reconciliation": self._reconciliation,
+            "gate_status": gate_status,
+            "account_status": account_status,
+            "flatten_last_result": flatten_last_result,
+            "flatten_last_error": flatten_last_error,
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -1248,6 +1605,165 @@ class _StopFileWatcherThread(threading.Thread):
         self._watcher_stop.set()
 
 
+class _FlattenFileWatcherThread(threading.Thread):
+    """Background thread that polls for a flatten-request file (panic button).
+
+    Unlike ``_StopFileWatcherThread``, this watcher does NOT shut the node down —
+    it only triggers ``strategy.close_all_positions()`` (the same native-close path
+    used by graceful shutdown and the kill-switch full-exit retry, see
+    ``yaml_signal_strategy.py``'s ``close_all_positions`` call sites) and keeps
+    polling afterwards so the session stays alive and the operator can keep
+    monitoring / flatten again later if a new position opens.
+
+    Semantics:
+      - Once-per-request: the flatten-request file is consumed (deleted) immediately
+        after triggering, so a single POST /api/nautilus/live/flatten fires exactly
+        one flatten action (not re-triggered on every poll tick).
+      - No-op when flat: if there is no open position, ``close_all_positions()`` is
+        still safe to call (idempotent no-op inside Nautilus), but we log a distinct
+        "nothing to flatten" message instead of a panic warning.
+      - Backtest guard: this watcher is only ever constructed/started from this
+        live-only runner's ``main()`` — it is never imported or run during backtest.
+        As defense-in-depth (and to make the invariant unit-testable), ``check_once``
+        additionally refuses to act unless the strategy's ``_config.live_mode`` is
+        True, matching the same guard other live-only mechanisms
+        (e.g. ``_reconcile_real_state`` mainnet lane, ``close_all_positions`` on_stop)
+        rely on elsewhere in this module and in ``yaml_signal_strategy.py``.
+    """
+
+    def __init__(
+        self,
+        node: Any,
+        strategy: Any,
+        instrument_id: Any,
+        flatten_file: str,
+        poll_interval: float = 1.0,
+    ) -> None:
+        super().__init__(daemon=True, name="FlattenFileWatcher")
+        self._node = node
+        self._strategy = strategy
+        self._instrument_id = instrument_id
+        self._flatten_file = flatten_file
+        self._poll_interval = poll_interval
+        self._watcher_stop = threading.Event()
+        self._log = logging.getLogger("live.flatten_watcher")
+        # Observability/testing: number of times a flatten was actually triggered
+        # (i.e. successfully SCHEDULED — see fail-closed note on check_once below).
+        self.fired_count = 0
+        # Outcome of the LAST scheduled close_all_positions() call, surfaced by
+        # the publisher into the snapshot (flatten_last_result/flatten_last_error)
+        # so a failure inside close_all_positions() is never silently swallowed
+        # (JD round-1 fix F9). None until a flatten has actually been scheduled.
+        self.last_result: Optional[str] = None
+        self.last_error: Optional[str] = None
+
+    def run(self) -> None:
+        self._log.debug(
+            "Flatten-file watcher started — polling %s every %.1fs",
+            self._flatten_file, self._poll_interval,
+        )
+        while not self._watcher_stop.wait(self._poll_interval):
+            self.check_once()
+
+    def _run_flatten_and_capture(self, instrument_id: Any) -> None:
+        """Runs on the event-loop thread (scheduled via call_soon_threadsafe).
+
+        Wraps `strategy.close_all_positions()` so an exception raised while
+        submitting the panic-button close (e.g. the venue rejects a reduce-only
+        order) is captured into `last_result`/`last_error` instead of being
+        swallowed by the event loop's default exception handler — the operator
+        must be able to see a failed flatten in the next snapshot, not just a
+        silent no-op panic button.
+        """
+        try:
+            self._strategy.close_all_positions(instrument_id)
+            self.last_result = "ok"
+            self.last_error = None
+        except Exception as exc:
+            self._log.error(
+                "close_all_positions() raised during flatten — position may "
+                "still be OPEN: %s",
+                exc, exc_info=True,
+            )
+            self.last_result = "error"
+            self.last_error = str(exc)
+
+    def check_once(self) -> bool:
+        """Check the flatten-file once; if present, trigger flatten-all and consume it.
+
+        Returns True iff a flatten was actually SCHEDULED this call (used by
+        tests); returns False for the common "nothing to do", "guard refused",
+        and "scheduling failed" cases.
+
+        Fail-closed on scheduling failure (JD round-1 fix F9): if
+        `call_soon_threadsafe` itself raises (e.g. the event loop is closed),
+        the request file is left in place and `fired_count` is NOT
+        incremented — a scheduling failure must not silently consume the
+        operator's panic-button request; it is left for the next poll tick to
+        retry. Once scheduling has SUCCEEDED, the request file is consumed
+        (fire-once semantics preserved) regardless of whether the scheduled
+        close_all_positions() itself later succeeds or fails — that later
+        outcome is captured separately in last_result/last_error.
+        """
+        if not os.path.exists(self._flatten_file):
+            return False
+
+        cfg = getattr(self._strategy, "_config", None)
+        if not getattr(cfg, "live_mode", False):
+            # Backtest/non-live guard — never act, never consume the file.
+            self._log.debug(
+                "Flatten-file present but live_mode is not True — no-op (backtest guard)."
+            )
+            return False
+
+        has_position = getattr(self._strategy, "_current_position", None) is not None
+        if has_position:
+            self._log.warning(
+                "Flatten-file detected — closing ALL open positions NOW (panic button)."
+            )
+        else:
+            self._log.info(
+                "Flatten-file detected — no open position, clean no-op (nothing to flatten)."
+            )
+
+        try:
+            # close_all_positions() ultimately submits orders via the execution
+            # engine, which — like node.stop() in _StopFileWatcherThread above —
+            # is NOT thread-safe to invoke directly from this daemon thread.
+            # Schedule it on the event loop's own thread via call_soon_threadsafe,
+            # wrapped so its outcome (success/exception) is captured for the
+            # snapshot rather than being invoked (and any failure swallowed)
+            # directly from this thread.
+            self._node.kernel.loop.call_soon_threadsafe(
+                self._run_flatten_and_capture, self._instrument_id
+            )
+        except Exception as exc:
+            self._log.warning(
+                "Scheduling close_all_positions() failed in flatten watcher: %s "
+                "— leaving flatten-file in place for retry (fail-closed).",
+                exc,
+            )
+            self.last_result = "schedule_failed"
+            self.last_error = str(exc)
+            return False
+
+        # Consume the request file ONLY after scheduling succeeded, so a single
+        # POST fires exactly one flatten (fire-once semantics).
+        try:
+            os.remove(self._flatten_file)
+        except OSError as exc:
+            self._log.warning(
+                "Could not remove flatten-file after consuming it: %s", exc
+            )
+
+        self.fired_count += 1
+        return True
+
+    def stop(self) -> None:
+        """Signal the watcher to exit its poll loop (does NOT touch positions)."""
+        self._watcher_stop.set()
+
+
 # ── Stop-file cleanup helpers (extracted for testability) ──────────────────
 
 
@@ -1337,6 +1853,28 @@ def main() -> None:
     if getattr(args, "testnet_exec", False):
         args.testnet = True
 
+    # ── Mainnet lane REQUIRES a dedicated --session-id (JD round-1 fix F6) ────
+    # Without --session-id, `_resolve_session_paths` returns the legacy
+    # singleton paths (logs/live_paper_state.json, logs/live_state_snapshot.json)
+    # — the SAME files the paper/testnet lane's API-launched singleton session
+    # reads/writes. A mainnet run sharing those paths would seed its
+    # kill-switch `session_start_equity` from paper capital and feed real
+    # reconciliation from the paper lane's persisted position — silent
+    # cross-lane contamination of real-money state. Refusing to arm here is
+    # simpler and safer than introducing a parallel lane-specific singleton
+    # path scheme, and is multi-session-friendly by construction.
+    if getattr(args, "mainnet_exec", False) and not getattr(args, "session_id", None):
+        print(
+            "ERROR: --real/--mainnet-exec requires --session-id (a dedicated, "
+            "unique session identifier). Without it, mainnet state files would "
+            "collide with the paper/testnet lane's legacy singleton paths "
+            "(logs/live_paper_state.json, logs/live_state_snapshot.json), "
+            "letting paper capital/position leak into mainnet's kill-switch "
+            "and real reconciliation. Pass --session-id <unique-id>.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # ── Logging setup ──────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
@@ -1382,9 +1920,10 @@ def main() -> None:
     # Resolves per-session or legacy singleton file paths based on --session-id.
     # All subsequent IO threads and helpers use these resolved values — not hardcoded paths.
     _state_file, _snapshot_file, _snapshot_file_tmp, _stop_file = _resolve_session_paths(args)
+    _flatten_file = _resolve_flatten_file(args)
     log.info(
-        "Session paths — state=%s snapshot=%s stop=%s session_id=%s",
-        _state_file, _snapshot_file, _stop_file, args.session_id or "(singleton/legacy)",
+        "Session paths — state=%s snapshot=%s stop=%s flatten=%s session_id=%s",
+        _state_file, _snapshot_file, _stop_file, _flatten_file, args.session_id or "(singleton/legacy)",
     )
 
     # ── Paper state ────────────────────────────────────────────────────────────
@@ -1535,6 +2074,61 @@ def main() -> None:
         live_config.use_reduce_only = os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false"
         live_config.max_leverage = int(os.getenv("TESTNET_MAX_LEVERAGE", "20"))
 
+    # ── Mainnet-exec: explicit key read + LiveConfig mainnet fields (WU2) ──────
+    # Keys are read EXPLICITLY via os.getenv("BINANCE_API_KEY"/"BINANCE_API_SECRET")
+    # — NEVER falling back to BINANCE_FUTURES_TESTNET_* (strict lane separation,
+    # design "Env-Var Separation Invariant"). Hard-exit if keys are absent.
+    mainnet_exec_api_key: Optional[str] = None
+    mainnet_exec_api_secret: Optional[str] = None
+    if getattr(args, "mainnet_exec", False):
+        mainnet_exec_api_key = os.getenv("BINANCE_API_KEY")
+        mainnet_exec_api_secret = os.getenv("BINANCE_API_SECRET")
+        if not mainnet_exec_api_key:
+            log.error(
+                "BINANCE_API_KEY is not set. Set it in .env or environment "
+                "before using --real/--mainnet-exec."
+            )
+            sys.exit(1)
+        if not mainnet_exec_api_secret:
+            log.error(
+                "BINANCE_API_SECRET is not set. Set it in .env or environment "
+                "before using --real/--mainnet-exec."
+            )
+            sys.exit(1)
+
+        # Mis-provisioning guard (design (b)): detect a mainnet key/secret that
+        # collides with a configured testnet key/secret — this would indicate
+        # the operator accidentally reused testnet credentials for mainnet (or
+        # vice versa). Never logs key values — only whether a collision exists.
+        _testnet_key_probe = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY")
+        _testnet_secret_probe = os.getenv("BINANCE_FUTURES_TESTNET_API_SECRET")
+        if _testnet_key_probe and _testnet_key_probe == mainnet_exec_api_key:
+            log.error(
+                "STARTUP ERROR: BINANCE_API_KEY collides with "
+                "BINANCE_FUTURES_TESTNET_API_KEY — refusing to start (mis-provisioning "
+                "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
+            )
+            sys.exit(2)
+        if _testnet_secret_probe and _testnet_secret_probe == mainnet_exec_api_secret:
+            log.error(
+                "STARTUP ERROR: BINANCE_API_SECRET collides with "
+                "BINANCE_FUTURES_TESTNET_API_SECRET — refusing to start (mis-provisioning "
+                "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
+            )
+            sys.exit(2)
+
+        live_config.mainnet_exec = True
+        live_config.mainnet_exec_enabled = os.getenv("MAINNET_EXEC_ENABLED", "false").lower() == "true"
+        live_config.mainnet_exec_dry_run = os.getenv("MAINNET_EXEC_DRY_RUN", "true").lower() != "false"
+        live_config.mainnet_max_position_usdt = float(os.getenv("MAINNET_MAX_POSITION_USDT", "100"))
+        live_config.mainnet_max_daily_loss_usdt = float(os.getenv("MAINNET_MAX_DAILY_LOSS_USDT", "25"))
+        live_config.mainnet_use_reduce_only = os.getenv("MAINNET_USE_REDUCE_ONLY", "true").lower() != "false"
+        live_config.mainnet_max_leverage = int(os.getenv("MAINNET_MAX_LEVERAGE", "3"))
+        live_config.mainnet_evidence_path = os.getenv(
+            "MAINNET_EVIDENCE_PATH", os.path.join(PROJECT_ROOT, "logs", "mainnet_evidence.json"),
+        )
+        live_config.mainnet_min_testnet_sessions = int(os.getenv("MAINNET_MIN_TESTNET_SESSIONS", "20"))
+
     # ── Build registry and actors via engine_runner ────────────────────────────
     # engine_runner.build_registry_and_actors() uses register_base() (TestClock stubs).
     # In TradingNode, we instantiate actors directly WITHOUT calling register_base() —
@@ -1684,6 +2278,125 @@ def main() -> None:
         # test harness (test_testnet_smoke.py) only. Prod runner has no test-only hijack.
         # Real --testnet-exec (manual/ad-hoc, DRY_RUN=false) exercises actual submission/lifecycle.
 
+    elif getattr(args, "mainnet_exec", False):
+        # ── Mainnet exec path (WU2, paso8-real-execution-cockpit) ───────────
+        # assert_mainnet_safe: hard-exit before TradingNode build unless env=LIVE,
+        # MAINNET_EXEC_ENABLED=true, AND valid sustained-testnet evidence exist.
+        # Gate 4 (confirm token) is checked here too — before any client is built.
+        from backend_nautilus.live.execution_gate import (
+            ExecutionGate,
+            assert_mainnet_safe,
+            check_mainnet_confirm_token,
+        )
+
+        assert_mainnet_safe(
+            binance_env,
+            live_config.mainnet_evidence_path,
+            live_config.mainnet_min_testnet_sessions,
+        )
+
+        # Gate 4 — operator confirm token. Mismatch/missing → exit 2. Never logs
+        # the token value itself (only whether it matched). Constant-time
+        # comparison (hmac.compare_digest) via check_mainnet_confirm_token —
+        # extracted to execution_gate.py so it is a pure, unit-testable gate
+        # like the other 3 (JD round-1 fix F4).
+        _confirm_token_env = os.getenv("MAINNET_CONFIRM_TOKEN")
+        if not check_mainnet_confirm_token(args.confirm_mainnet, _confirm_token_env):
+            log.error(
+                "MAINNET BLOCK: --confirm-mainnet does not match MAINNET_CONFIRM_TOKEN "
+                "(or the token is unset). Refusing to build TradingNode."
+            )
+            sys.exit(2)
+
+        # Import mainnet exec client classes (same stock factory as testnet, only
+        # `environment` differs — design decision "Exec-client factory").
+        try:
+            from nautilus_trader.adapters.binance.config import (
+                BinanceExecClientConfig,
+            )
+            from nautilus_trader.adapters.binance.common.enums import (
+                BinanceAccountType as _BinanceAccountType,
+            )
+            from nautilus_trader.adapters.binance.factories import (
+                BinanceLiveExecClientFactory,
+            )
+            from nautilus_trader.live.config import LiveRiskEngineConfig
+        except ImportError as exc:
+            log.error("Cannot import Nautilus mainnet-exec dependencies: %s", exc)
+            sys.exit(1)
+
+        mainnet_exec_cfg = BinanceExecClientConfig(
+            account_type=_BinanceAccountType.USDT_FUTURES,
+            environment=binance_env,
+            api_key=mainnet_exec_api_key,
+            api_secret=mainnet_exec_api_secret,
+            futures_leverages={"BTCUSDT": args.leverage},
+            use_reduce_only=live_config.mainnet_use_reduce_only,
+        )
+
+        # LiveRiskEngineConfig configured INDEPENDENTLY from the testnet instance
+        # (design Env-Var Separation Invariant) — no shared object/values.
+        mainnet_risk_engine_cfg = LiveRiskEngineConfig(
+            bypass=False,
+            max_order_submit_rate="5/00:00:01",
+            max_notional_per_order={
+                "BTCUSDT-PERP.BINANCE": int(live_config.mainnet_max_position_usdt)
+            },
+        )
+
+        node_config = TradingNodeConfig(
+            trader_id=TraderId("MAINNET-EXEC-001"),
+            data_clients={"BINANCE": data_client_config},
+            exec_clients={"BINANCE": mainnet_exec_cfg},
+            risk_engine=mainnet_risk_engine_cfg,
+            logging=LoggingConfig(log_level="INFO" if not args.verbose else "DEBUG"),
+        )
+
+        log.info("Building TradingNode for MAINNET execution (env=LIVE, real capital)...")
+        try:
+            node = TradingNode(config=node_config)
+            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+            node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
+            node.build()
+        except Exception as exc:
+            log.error("TradingNode build failed: %s", exc, exc_info=True)
+            sys.exit(1)
+
+        log.info(
+            "Mainnet-exec: skipping paper instrument pre-seed "
+            "(provider fetches real instrument on connect)"
+        )
+
+        # Build and inject ExecutionGate — reused dataclass with mainnet caps
+        # (design decision: no MainnetExecutionGate subclass).
+        exec_gate = ExecutionGate(
+            enabled=live_config.mainnet_exec_enabled,
+            dry_run=live_config.mainnet_exec_dry_run,
+            max_position_usdt=live_config.mainnet_max_position_usdt,
+            max_daily_loss_usdt=live_config.mainnet_max_daily_loss_usdt,
+            max_leverage=live_config.mainnet_max_leverage,
+            session_start_equity=initial_capital,
+        )
+
+        if args.leverage > exec_gate.max_leverage:
+            log.error(
+                "STARTUP ERROR: --leverage %d exceeds ExecutionGate.max_leverage %d. "
+                "All entries would be silently blocked (leverage_exceeded). "
+                "Either lower --leverage or raise MAINNET_MAX_LEVERAGE in your env.",
+                args.leverage,
+                exec_gate.max_leverage,
+            )
+            sys.exit(1)
+        strategy_inst._config.execution_gate = exec_gate
+        log.info(
+            "ExecutionGate injected (MAINNET): enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+        )
+
     else:
         # ── Paper (Sandbox) path — native by default (nautilus-paper-native-same-path) ─
         # LiveConfig(execution_mode=nautilus_trade_fill, live_mode=True) was threaded
@@ -1755,12 +2468,27 @@ def main() -> None:
     # main thread and only THEN dispatches strategy events (on_start → bars →
     # _evaluate), so calling this here — after add_strategy, before node.run() —
     # satisfies "reconciliation completes before _evaluate is scheduled or
-    # invoked for the first bar". portfolio_position=None: the Sandbox
-    # SimulatedExchange always boots flat (ADR-C) — no live portfolio query is
-    # possible before the kernel starts processing events.
-    reconciliation_result = _reconcile_paper_state(
-        strategy_inst, paper_state, portfolio_position=None
-    )
+    # invoked for the first bar".
+    #
+    # Mainnet lane (WU3): uses the `_reconcile_real_state` sibling with a REAL
+    # portfolio read (node.portfolio) instead of the paper/Sandbox always-flat
+    # assumption — a stale/mismatched real position must never be silently
+    # adopted (refuse-to-arm policy). Paper and testnet-exec paths are
+    # UNTOUCHED — they keep calling `_reconcile_paper_state` with
+    # portfolio_position=None exactly as before (Sandbox always boots flat,
+    # ADR-C; testnet-exec has no portfolio read implemented and preserves its
+    # pre-existing behavior).
+    if getattr(args, "mainnet_exec", False):
+        # _handle_mainnet_reconciliation catches RealReconciliationRefusedError,
+        # persists a best-effort diagnostic snapshot, and hard-exits(2) — it
+        # NEVER returns in that case, so node.run() (below) is unreachable.
+        reconciliation_result = _handle_mainnet_reconciliation(
+            node, strategy_inst, paper_state, INSTRUMENT_ID, args, _snapshot_file,
+        )
+    else:
+        reconciliation_result = _reconcile_paper_state(
+            strategy_inst, paper_state, portfolio_position=None
+        )
 
     # ── LiveTradeRecorder: side-car actor (SDD-3 PR2) ──────────────────────────
     # Captures live TradeTick objects to day-bucketed parquet under data/live_capture/
@@ -1823,6 +2551,19 @@ def main() -> None:
         except Exception as _exc:
             log.warning("Could not inspect pre-existing stop-file at boot: %s", _exc)
 
+    # ── Boot: delete any stale pre-existing flatten-file ──────────────────────
+    # Unlike stop-file, flatten has no "created during my own boot window" race to
+    # protect (POST /flatten is only meaningful once a session is already running
+    # and discoverable), so a blanket cleanup at boot is sufficient — any leftover
+    # flatten-request from a prior process must not immediately flatten this fresh
+    # session.
+    try:
+        if os.path.exists(_flatten_file):
+            os.remove(_flatten_file)
+            log.info("Deleted stale pre-existing flatten-file at boot: %s", _flatten_file)
+    except Exception as _exc:
+        log.warning("Could not delete pre-existing flatten-file at boot: %s", _exc)
+
     # ── Shutdown coordination ──────────────────────────────────────────────────
     # MUST be initialized BEFORE the stop-file watcher so it sees a real Event object.
     _shutdown_requested = threading.Event()
@@ -1834,6 +2575,14 @@ def main() -> None:
     stop_watcher = _StopFileWatcherThread(node, _stop_file, _shutdown_requested)
     stop_watcher.start()
 
+    # ── Flatten-file watcher (panic button) ────────────────────────────────────
+    # Consumes POST /api/nautilus/live/flatten's flatten-request file. Reuses the
+    # same 1s poll cadence as the stop-file watcher above but on its own thread —
+    # unlike stop, flatten does NOT shut the node down (it flattens and keeps
+    # running so the operator can keep monitoring / act again later).
+    flatten_watcher = _FlattenFileWatcherThread(node, strategy_inst, INSTRUMENT_ID, _flatten_file)
+    flatten_watcher.start()
+
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
     # Started AFTER stale-stop cleanup so the node never advertises as stoppable
     # while a stale stop-file from a prior run is still on disk.
@@ -1843,6 +2592,8 @@ def main() -> None:
         snapshot_file=_snapshot_file,
         snapshot_file_tmp=_snapshot_file_tmp,
         reconciliation=reconciliation_result,
+        node=node,
+        flatten_watcher=flatten_watcher,
     )
     publisher.start()
 
@@ -1877,6 +2628,17 @@ def main() -> None:
                 log.info("Stop-file removed on graceful exit.")
         except Exception as _exc:
             log.warning("Could not remove stop-file on exit: %s", _exc)
+
+        # Stop the flatten watcher and remove any leftover flatten-file (it never
+        # shuts the node down, so nothing to skip/deduplicate here — just stop
+        # polling and clean up).
+        flatten_watcher.stop()
+        try:
+            if os.path.exists(_flatten_file):
+                os.remove(_flatten_file)
+                log.info("Flatten-file removed on graceful exit.")
+        except Exception as _exc:
+            log.warning("Could not remove flatten-file on exit: %s", _exc)
 
         if heartbeat is not None:
             heartbeat.stop()

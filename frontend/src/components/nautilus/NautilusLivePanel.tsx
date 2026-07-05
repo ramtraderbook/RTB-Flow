@@ -21,6 +21,11 @@ import TradesDetailTable from './TradesDetailTable'
 import SignalLog from './SignalLog'
 import OHLCChart from './OHLCChart'
 import ControlBar from './ControlBar'
+import ModeSelector, { type CockpitMode } from './ModeSelector'
+import FlattenAllButton from './FlattenAllButton'
+import ExecutionGatePanel from './ExecutionGatePanel'
+import AccountStatusPanel from './AccountStatusPanel'
+import RiskLimitConfig from './RiskLimitConfig'
 import { formatNumber, formatUSD } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
@@ -82,8 +87,13 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
     )
   }
 
-  const mode = state.mode === 'testnet' ? 'TESTNET' : 'MAINNET'
-  const modeColor = state.mode === 'testnet' ? '#f59e0b' : '#22c55e'
+  const mode = state.mode === 'paper' ? 'PAPER' : state.mode === 'testnet' ? 'TESTNET' : 'MAINNET'
+  // MAINNET is real capital — always danger-red, never green (JD regression
+  // fix, ui-operator-contract "Danger State Styling"). TESTNET stays amber.
+  // PAPER has no real capital at risk — neutral/safe green, never red/amber
+  // (paso8-real-execution-cockpit Finding 2: a running paper session must not
+  // show danger styling).
+  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : '#ef4444'
 
   return (
     <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 8, flexWrap: 'wrap' }}>
@@ -370,11 +380,18 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
 
   const { state, isConnected } = perSessionId ? sessionHook : liveHook
   const isRunning = isConnected && state && state.status === 'running'
+  const [cockpitMode, setCockpitMode] = useState<CockpitMode>('paper')
 
   return (
     <div style={{ padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }}>
-      {/* TOP ZONE: ControlBar + StatusBar + RollingMetricsBar */}
-      <ControlBar state={state} />
+      {/* TOP ZONE: ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}
+      <ModeSelector onModeChange={setCockpitMode} disabled={isRunning} />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ flex: 1 }}>
+          <ControlBar state={state} mode={cockpitMode} />
+        </div>
+        <FlattenAllButton isSessionRunning={Boolean(isRunning)} sessionId={perSessionId} />
+      </div>
       <StatusBar state={state} isConnected={isConnected} />
 
       {isRunning ? (
@@ -397,6 +414,17 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
               <EquityCard state={state} />
             </div>
             <IndicatorsGrid state={state} />
+          </div>
+
+          {/* Status panels: ExecutionGate / Account / Risk limits (read-only) */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
+            <ExecutionGatePanel sessionId={perSessionId} />
+            <AccountStatusPanel sessionId={perSessionId} />
+            {/* Risk caps must be labeled by the RUNNING session's actual mode
+                (state.mode), NOT the operator's local ModeSelector dropdown
+                (cockpitMode) — see JD FE4. Falls back to cockpitMode only
+                when the running session hasn't reported a mode yet. */}
+            <RiskLimitConfig mode={state?.mode ?? cockpitMode} sessionId={perSessionId} />
           </div>
 
           {/* BOTTOM ZONE: Tabs Trades / Signals */}

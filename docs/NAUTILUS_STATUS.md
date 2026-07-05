@@ -13,7 +13,7 @@
 
 NautilusTrader es el **motor canónico** de RTB-Flow para backtest, paper y futura ejecución real (`backend_nautilus/`). La ejecución económica ya es **nativa por default**: `nautilus_trade_fill` envía órdenes Nautilus y los fills/PnL salen del `SimulatedExchange` y del event ledger de Nautilus. El `TradeSimulator` (`compat_fixed_slippage`) quedó como **bridge de regresión legacy/baseline**, no es la ejecución final.
 
-Lo que falta para "migration complete": ejecución en testnet con evidencia sostenida (B5), el modelo de fills L2/depth (Phase 5), y consolidar performance de screening masivo. El **Módulo 3.2 Depth NO está portado** a Nautilus (deferido a Phase 5).
+Lo que falta para "migration complete": la validación empírica de capital real con evidencia sostenida de testnet (B5 — el carril de ejecución YA está construido y gateado OFF por defecto, ver §4.3), el modelo de fills L2/depth (Phase 5), y consolidar performance de screening masivo. El **Módulo 3.2 Depth NO está portado** a Nautilus (deferido a Phase 5).
 
 ## 2. Por qué Nautilus (y no reescribir ni hftbacktest)
 
@@ -72,7 +72,8 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Mass batch evaluator (Capa 3) | ✅ DONE (B3 PR1–3) | `nautilus_batch_worker`; PR4 (paralelo masivo) deferido |
 | Paper/live same-path gate (Phase 4) | ✅ DONE (2026-06-12) | Paper usa `nautilus_trade_fill`; `test_paper_parity` + `LiveTradeRecorder` es el gate estructural |
 | Testnet automation (B4) | ✅ DONE | Checklist/gate automatizado de smoke testnet |
-| Capital real (B5) | ⛔ BLOCKED | Hasta evidencia de PnL sostenido en testnet |
+| Capital real — lane (Paso 8, `paso8-real-execution-cockpit`) | ✅ BUILT, gated OFF | `--real`/`--mainnet-exec` en `run_live_nautilus.py`; default `MAINNET_EXEC_ENABLED=false` + `MAINNET_EXEC_DRY_RUN=true` → cero órdenes. `assert_mainnet_safe` bloquea el build de `TradingNode` salvo 3 gates simultáneos (env=LIVE, `MAINNET_EXEC_ENABLED=true`, evidencia válida) + gate 4 (`--confirm-mainnet` == `MAINNET_CONFIRM_TOKEN`). HTTP (`/start`) NUNCA puede armar mainnet (solo `mode: paper\|testnet`, 400 en cualquier otro valor). Ver §4.3 |
+| Capital real (B5) — validación empírica | ⛔ BLOCKED | El lane existe pero NO está validado: falta evidencia de PnL sostenido en testnet acumulada en `logs/mainnet_evidence.json` y arming manual deliberado del operador |
 | Benchmark targets de performance | ⏳ PENDING | El playbook documenta comandos/metadata, no objetivos de velocidad |
 | Módulo 3.2 Depth en Nautilus | ⏳ PENDING (Phase 5) | DOM/Pulling/Stacking/Walls/Spoofing/Layering — hoy solo en motor legacy |
 
@@ -115,6 +116,110 @@ Hasta entonces, **paper/testnet cubre la fidelidad de fills** para los finalista
 
 ---
 
+## 4.3 Mainnet execution lane — construido, apagado por diseño (Paso 8)
+
+`openspec/changes/paso8-real-execution-cockpit/` construyó el carril de ejecución mainnet
+completo pero **hard-gated OFF**. Construir el carril NO desbloqueó capital real — sigue
+requiriendo evidencia sostenida de testnet + arming manual explícito del operador.
+
+**Cadena canónica de 5 gates fail-closed** — 3 gates puros de config viven DENTRO de
+`assert_mainnet_safe()` (`backend_nautilus/live/execution_gate.py`); los otros 2 se
+aplican en el call site de `scripts/run_live_nautilus.py`, ANTES de instanciar
+`TradingNode` en la rama `elif args.mainnet_exec:`. Esta es la framing canónica —
+si otro doc/código dice "4 gates" o mete el confirm-token dentro de
+`assert_mainnet_safe`, ese texto está desactualizado; el docstring de
+`execution_gate.py` es la fuente de verdad del código.
+
+Gates 1-3 — dentro de `assert_mainnet_safe(environment, evidence_path, min_sessions)`:
+
+1. `environment` resuelve a `LIVE`/mainnet (no `TESTNET`, no `None`).
+2. `MAINNET_EXEC_ENABLED=true`.
+3. `validate_mainnet_evidence(evidence_path, min_sessions)` retorna `True` — valida
+   `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`) contra el schema
+   `{"sessions": [{"net_pnl_usdt", "ended_at", "mode": "testnet"}, ...]}`. Cada sesión
+   contada DEBE tener `mode == "testnet"` (sesión `"mainnet"`/`"backtest"`/sin `mode`
+   se descarta, nunca cuenta). Cuenta sesiones netas positivas
+   `>= max(MAINNET_MIN_TESTNET_SESSIONS, 1)` (default 20; **el operador fija N, el gate
+   nunca lo pinea en código**). `MAINNET_MIN_TESTNET_SESSIONS <= 0` es tratado como
+   mis-configuración y **nunca** auto-pasa (fail-closed, no "sin requisito").
+
+Gates 4-5 — en el call site (`scripts/run_live_nautilus.py`, fuera de
+`assert_mainnet_safe`), estrictamente DESPUÉS de que gates 1-3 pasan:
+
+4. `check_mainnet_confirm_token(args.confirm_mainnet, MAINNET_CONFIRM_TOKEN)` —
+   comparación constant-time (`hmac.compare_digest`); si falta cualquiera de los dos
+   valores o no matchean, `sys.exit(2)` antes de construir cualquier cliente.
+5. `MAINNET_EXEC_DRY_RUN` handling: si no es explícitamente `"false"`, el gate queda
+   `dry_run=True` (cero órdenes) — pass-through seguro, no un exit. Solo
+   `MAINNET_EXEC_DRY_RUN=false` arma el envío real.
+
+Cualquier gate que falla → `sys.exit(2)` (gates 1-4) o queda en dry-run (gate 5); ningún
+`TradingNode` se construye si falla 1-4, y el mensaje de error identifica el gate sin
+revelar valores de `BINANCE_API_KEY`/`BINANCE_API_SECRET`.
+
+**La cadena mainnet además REQUIERE `--session-id`** (JD round-1 fix F6): sin él,
+`_resolve_session_paths` retorna los paths singleton legacy (compartidos con la
+sesión paper); un run mainnet sin `--session-id` sería rechazado antes de construir
+el `TradingNode`, para que el estado/kill-switch de mainnet nunca colisione con el
+de paper.
+
+**Flags/env confirmados en código** (`scripts/run_live_nautilus.py`, `backend_nautilus/live/config.py`):
+
+- CLI: `--real` / `--mainnet-exec` (alias, mismo `dest=mainnet_exec`), `--confirm-mainnet <token>`.
+  Mutuamente excluyente con `--testnet-exec` (`parser.error` si ambos).
+- `MAINNET_EXEC_ENABLED` (default `false`), `MAINNET_EXEC_DRY_RUN` (default `true`).
+- `MAINNET_MAX_POSITION_USDT` (100, vs 500 testnet), `MAINNET_MAX_DAILY_LOSS_USDT` (25,
+  vs 50 testnet), `MAINNET_MAX_LEVERAGE` (3, vs 20 testnet), `MAINNET_USE_REDUCE_ONLY`
+  (default `true`).
+- `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`), `MAINNET_MIN_TESTNET_SESSIONS`
+  (default `20`).
+- `MAINNET_CONFIRM_TOKEN` (sin default — debe setearlo el operador).
+- Claves reales: `BINANCE_API_KEY` / `BINANCE_API_SECRET` (leídas SOLO en la rama mainnet,
+  nunca fallback a `BINANCE_FUTURES_TESTNET_*`). Un chequeo de arranque aborta si alguna
+  clave `BINANCE_FUTURES_TESTNET_*` coincide con la mainnet resuelta (mis-provisioning guard).
+
+**Separación estricta MAINNET_*/TESTNET_***: cada rama lee solo su propio namespace de env
+vars, sin fallback cruzado. Test dedicado (`test_testnet_var_cannot_arm_mainnet` /
+`test_mainnet_var_cannot_arm_testnet`) verifica que setear un `TESTNET_*` no arma mainnet
+y viceversa.
+
+**HTTP nunca puede armar mainnet**: `POST /api/nautilus/live/start` solo acepta
+`mode: "paper"` (default) o `mode: "testnet"` (agrega `--testnet-exec`); cualquier otro
+valor de `mode` (`"real"`, `"mainnet"`, etc.) → HTTP 400 antes de spawnear un subprocess.
+El arming mainnet es exclusivamente CLI + variables de entorno del operador.
+
+**Reconciliación de posición real — FAIL-CLOSED**: `_reconcile_real_state` (sibling de
+`_reconcile_paper_state`) intenta leer el portfolio real del exchange al reiniciar con
+`--real`/`--mainnet-exec`, pero esa lectura ocurre ANTES de `node.run()` — Nautilus
+todavía no corrió la reconciliación de venue/cuenta en ese punto, así que el resultado
+NO es una señal confiable del estado real del exchange (puede leer flat aunque haya
+una posición real abierta). Por eso, a diferencia de `_reconcile_paper_state`, esta
+función **nunca** auto-resume ni auto-flatten una posición real: **CUALQUIER posición
+persistida en el restart** (independientemente de lo que reporte esa lectura pre-run)
+hace que el carril **rehúse armarse** (`RealReconciliationRefusedError` → WARNING
+fuerte → snapshot de diagnóstico `status=reconciliation_refused` en el snapshot de la
+sesión → `sys.exit(2)`, todo antes de `node.run()`). El mismo refuse-to-arm aplica a la
+anomalía "sin estado persistido pero el portfolio pre-run reporta OPEN". El único caso
+que arma automáticamente es el fresh-start genuino (sin posición persistida, portfolio
+pre-run flat). El resume real mid-trade (reconciliación post-`node.run()` contra el
+venue real) es un **follow-up documentado de Paso 5**, no implementado hoy. Los paths
+paper/testnet nunca ejecutan esta reconciliación.
+
+**Fidelity/determinismo**: el carril mainnet es un no-op total en backtest — no se
+importa ni instancia durante `BacktestEngine` runs. Mismo patrón que el mecanismo de
+rechazo de exits en testnet. `pytest backend/tests/test_backtest_determinism.py` no se ve
+afectado (sin cambios en indicadores/señales/replay).
+
+**Limitaciones conocidas antes de armar capital real** (detalle completo en
+`docs/STRATEGY_PROMOTION_WORKFLOW.md` Step 5 "Known limitations"): `account_status.connected`
+refleja liveness del kernel Nautilus (`node.is_running`), no salud del socket del venue;
+`balance`/`equity` y el baseline del kill-switch son el ledger INTERNO de la estrategia, no
+una consulta real de cuenta; la API FastAPI de live NO tiene autenticación (nunca exponer
+más allá de loopback); `logs/mainnet_evidence.json` es curado por el operador y solo se
+valida shape/mode/count, sin atadura criptográfica a sesiones testnet reales. Ninguna de
+estas bloquea que el módulo gateado se mergee, pero todas deben revisarse antes de
+`MAINNET_EXEC_ENABLED=true` con capital real.
+
 ## 5. Roadmap por fases
 
 - **Phase 1 — Cutover de ejecución nativa** ✅ DONE (2026-06-05). `YAMLSignalStrategy → submit_order() → SimulatedExchange`; eventos `OrderFilled → PositionOpened → PositionClosed`.
@@ -131,7 +236,11 @@ Se considera completa SOLO cuando TODO esto es verdad:
 3. Paper/live usan el mismo path de Strategy + ejecución que el backtest. ✅ (Phase 4)
 4. El actor planner produce planes parity-equivalentes (probado por tests). ✅
 5. Performance permite validar rangos útiles sin romper fidelity. ⏳ (benchmarks pendientes)
-6. Evidencia de PnL sostenido en testnet antes de capital real (B5). ⛔
+6. Evidencia de PnL sostenido en testnet antes de capital real (B5). El carril de
+   ejecución (gates + reconciliación + endpoints read-only + refusal HTTP) está
+   **construido y gateado OFF** (Paso 8, §4.3) — pero armar el gate no reemplaza
+   la evidencia empírica: sigue ⛔ hasta acumular `MAINNET_MIN_TESTNET_SESSIONS`
+   sesiones netas positivas en `logs/mainnet_evidence.json` y arming manual.
 
 ---
 
