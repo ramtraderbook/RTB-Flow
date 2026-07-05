@@ -17,7 +17,10 @@ from dataclasses import dataclass
 
 from backend_nautilus.analysis.wfo.contracts import SegmentMetrics
 
-SCHEMA_VERSION = "scenarios/1"
+# FIX 4 (judgment-day round 2 re-judge): bumped 1 -> 2 because A3 added a new
+# top-level `baseline_metrics` field to `ScenarioReport` — a value-semantics
+# change to the published contract, not additive-safe silence.
+SCHEMA_VERSION = "scenarios/2"
 
 
 class ScenarioError(Exception):

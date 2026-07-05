@@ -114,7 +114,10 @@ def test_scenario_report_round_trip_no_numpy_leak():
 
 
 def test_schema_version_constant():
-    assert SCHEMA_VERSION == "scenarios/1"
+    # FIX 4 (judgment-day round 2 re-judge): bumped to /2 — A3 added a new
+    # top-level `baseline_metrics` field to `ScenarioReport` (value-semantics
+    # change, not additive-safe silence).
+    assert SCHEMA_VERSION == "scenarios/2"
 
 
 def test_scenario_error_is_exception():
