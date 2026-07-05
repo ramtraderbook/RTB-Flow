@@ -72,3 +72,16 @@ def test_dry_run_shows_custom_multipliers(capsys):
     captured = capsys.readouterr()
     assert "x3.0" in captured.out
     assert "x10.0" in captured.out
+
+
+def test_custom_multiplier_scenario_names_reflect_actual_multiplier(capsys):
+    """C1 (judgment-day round 2): with a custom `--slippage-multiplier 10`,
+    the human-facing scenario name must say "10", never the hardcoded
+    default "5x" — a lying label defeats the whole point of the summary."""
+    cli = _load_cli_module()
+    specs = cli._build_specs(fee_multiplier=3.0, slippage_multiplier=10.0)
+    names = [s.name for s in specs]
+    assert any("10" in n for n in names), names
+    assert "slippage_5x" not in names, names
+    assert any("3" in n for n in names), names
+    assert "fee_shock" not in names, names

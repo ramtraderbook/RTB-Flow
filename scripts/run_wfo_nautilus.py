@@ -145,7 +145,24 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
         "--min-trades", type=int, default=5, help="Trials with fewer IS trades than this are pruned. Default: 5."
     )
     parser.add_argument("--seed", type=int, default=42, help="Optuna TPE sampler seed. Default: 42.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+
+    # B2 (judgment-day round 2): a malformed --from/--to used to raise an
+    # unhandled ValueError traceback (exit code 1 — indistinguishable from a
+    # legitimate FAIL verdict). Mirror run_scenarios_nautilus.py's date
+    # validation: reject via parser.error() (exit code 2, same contract as
+    # a missing required arg) instead of letting a bad date crash the CLI.
+    try:
+        parsed_from = date.fromisoformat(args.date_from)
+        parsed_to = date.fromisoformat(args.date_to)
+    except ValueError as exc:
+        parser.error(f"invalid --from/--to date: {exc}")
+        raise  # unreachable — parser.error() raises SystemExit(2)
+
+    if parsed_from > parsed_to:
+        parser.error(f"--from ({args.date_from}) must be <= --to ({args.date_to})")
+
+    return args
 
 
 def _run_id(

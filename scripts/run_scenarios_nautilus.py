@@ -193,9 +193,18 @@ def _run_id(
 def _build_specs(fee_multiplier: float, slippage_multiplier: float) -> list[ScenarioSpec]:
     if fee_multiplier == FEE_SHOCK_MULTIPLIER and slippage_multiplier == SLIPPAGE_MULTIPLIER:
         return list(DEFAULT_SCENARIO_SPECS)
+    # C1 (judgment-day round 2): the scenario `name` must be derived from
+    # the ACTUAL multiplier in effect, never a hardcoded "5x"/"fee_shock"
+    # literal — otherwise `--slippage-multiplier 10` still displays a
+    # human-facing name that lies about the real stress applied (the dir
+    # name was already correct; only the label was stale).
     return [
-        ScenarioSpec(name="fee_shock", fees_multiplier=fee_multiplier, slippage_multiplier=1.0),
-        ScenarioSpec(name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=slippage_multiplier),
+        ScenarioSpec(
+            name=f"fee_x{fee_multiplier:g}", fees_multiplier=fee_multiplier, slippage_multiplier=1.0
+        ),
+        ScenarioSpec(
+            name=f"slippage_x{slippage_multiplier:g}", fees_multiplier=1.0, slippage_multiplier=slippage_multiplier
+        ),
     ]
 
 
@@ -302,7 +311,10 @@ def main(argv: list[str] | None = None) -> int:
             "scripts/run_scenarios_nautilus.py ...",
             file=sys.stderr,
         )
-        return 1
+        # B1 (judgment-day round 2): distinct from REJECT=1 — a missing
+        # nautilus_trader is an environment/fidelity failure, never a
+        # legitimate REJECT promotion_gate (no replay ever ran).
+        return _EXIT_CODE_ABORT
 
     n_replays = len(specs) + 1
     if not args.yes:
