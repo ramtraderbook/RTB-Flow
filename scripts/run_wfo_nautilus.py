@@ -296,6 +296,16 @@ def _print_summary(report) -> None:
     print(f"  strategy:            {report.run.strategy}")
     print(f"  window:              {report.run.date_from} -> {report.run.date_to}")
     print(f"  k_folds:             {report.run.k_folds}")
+    # A1 (judgment-day round 2): disclose which fill model/execution mode
+    # produced every fold's IS/OOS metrics (SegmentMetrics already carries
+    # exit_model/execution_mode, but it was never surfaced to a human). All
+    # folds share the same fidelity-guarded values, so the first fold's IS
+    # metrics are representative.
+    if report.folds:
+        first_is = report.folds[0].is_metrics
+        exit_model_str = first_is.exit_model or "N/A (pre-exit_model artifact)"
+        print(f"  exit_model:          {exit_model_str}")
+        print(f"  execution_mode:      {first_is.execution_mode}")
     print(f"  decay_metric:        {report.decay_metric}")
     for fold in report.folds:
         print(

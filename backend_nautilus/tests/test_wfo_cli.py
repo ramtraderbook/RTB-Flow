@@ -211,7 +211,7 @@ def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
     assert report["fitness_metric"] == "profit_factor"
 
 
-def _make_report(dsr):
+def _make_report(dsr, exit_model="native_bracket"):
     from backend_nautilus.analysis.wfo.contracts import (
         FoldResult,
         SegmentMetrics,
@@ -228,6 +228,7 @@ def _make_report(dsr):
         execution_mode="nautilus_trade_fill",
         validation_status="VALIDATED",
         source_dir="/tmp/seg",
+        exit_model=exit_model,
     )
     fold = FoldResult(
         fold_id=0,
@@ -279,3 +280,14 @@ def test_print_summary_shows_na_for_fixed_param_runs(capsys):
     dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
     assert len(dsr_lines) == 1
     assert "N/A" in dsr_lines[0]
+
+
+def test_print_summary_discloses_exit_model_and_execution_mode(capsys):
+    """A1 (judgment-day round 2): RunIdentity/SegmentMetrics already carry
+    exit_model/execution_mode, but they were never surfaced to a human. The
+    fold-level CLI summary must disclose them."""
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71, exit_model="native_bracket"))
+    captured = capsys.readouterr()
+    assert "native_bracket" in captured.out
+    assert "nautilus_trade_fill" in captured.out

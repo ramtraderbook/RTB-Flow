@@ -96,6 +96,15 @@ const styles = {
     fontSize: 11,
     marginBottom: 4,
   },
+  // A1 (judgment-day round 2): small provenance line — exit_model/
+  // execution_mode/validation_status are already echoed by the backend
+  // (RunIdentity) but were never surfaced in the UI.
+  provenance: {
+    color: '#6b7280',
+    fontSize: 10,
+    marginTop: -4,
+    marginBottom: 4,
+  },
 }
 
 /**
@@ -357,6 +366,12 @@ function RobustnessPanel() {
 
       {result && (
         <div style={styles.resultGrid}>
+          {result.run && (result.run.exit_model || result.run.execution_mode || result.run.validation_status) && (
+            <div style={styles.provenance}>
+              exit_model: {result.run.exit_model || 'N/A'} · execution_mode: {result.run.execution_mode || 'N/A'} ·
+              {' '}validation_status: {result.run.validation_status || 'N/A'}
+            </div>
+          )}
           <VerdictBadge dsr={result.overfit_stats?.dsr ?? null} pbo={result.overfit_stats?.pbo ?? null} />
           <OverfitStatsCard overfitStats={result.overfit_stats || {}} />
           <MonteCarloFanChart montecarlo={result.montecarlo} />

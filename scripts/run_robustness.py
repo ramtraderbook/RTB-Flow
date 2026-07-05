@@ -114,6 +114,13 @@ def _print_summary(report) -> None:
     # encode box-drawing unicode chars and would crash the CLI on print().
     print("-- Familia A Robustness Summary " + "-" * 40)
     print(f"  strategy:          {report.run.strategy}")
+    # A1 (judgment-day round 2): RunIdentity already carries exit_model/
+    # execution_mode/validation_status, but they were never surfaced to a
+    # human — disclose which fill model produced these trades.
+    exit_model_str = report.run.exit_model or "N/A (pre-exit_model artifact)"
+    print(f"  exit_model:        {exit_model_str}")
+    print(f"  execution_mode:    {report.run.execution_mode}")
+    print(f"  validation_status: {report.run.validation_status}")
     print(f"  n_trades:          {report.run.n_trades}")
     print(f"  observed_sharpe:   {report.run.observed_sharpe:.4f}")
     print(f"  observed_pnl_net:  {report.run.observed_pnl_net:.2f}")

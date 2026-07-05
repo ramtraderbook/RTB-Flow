@@ -17,7 +17,11 @@ function _resultPayload(overrides = {}) {
     schema_version: 'familia_a/2',
     seed: 42,
     generated_at: '2026-07-04T00:00:00Z',
-    run: {},
+    run: {
+      exit_model: 'native_bracket',
+      execution_mode: 'nautilus_trade_fill',
+      validation_status: 'VALIDATED',
+    },
     bootstrap: {},
     montecarlo: {
       n_permutations: 10000,
@@ -187,6 +191,28 @@ describe('RobustnessPanel', () => {
 
     expect(await screen.findByText('ROBUST')).toBeInTheDocument()
     expect(screen.getByText('0,72')).toBeInTheDocument() // dsr from OverfitStatsCard
+  })
+
+  it('done result renders exit_model/execution_mode/validation_status provenance (A1, judgment-day round 2)', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/robustness/run': { job_id: 'rob_1', status: 'running' },
+      '/api/robustness/status/rob_1': { job_id: 'rob_1', status: 'done', returncode: 0 },
+      '/api/robustness/result/rob_1': _resultPayload(),
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    await user.click(screen.getByText('Run'))
+
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await screen.findByText(/native_bracket/)).toBeInTheDocument()
+    expect(screen.getByText(/nautilus_trade_fill/)).toBeInTheDocument()
+    expect(screen.getByText(/VALIDATED/)).toBeInTheDocument()
   })
 
   it('running -> error renders error banner and stops polling', async () => {

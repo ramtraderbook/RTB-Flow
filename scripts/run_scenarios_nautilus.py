@@ -235,6 +235,13 @@ def _print_summary(report) -> None:
     print("-- Stress Scenarios Summary " + "-" * 44)
     print(f"  strategy:      {report.run.strategy}")
     print(f"  window:        {report.run.date_from} -> {report.run.date_to}")
+    # A1 (judgment-day round 2): disclose the fill model/execution mode that
+    # produced the baseline (ScenarioReport.baseline_metrics already echoes
+    # exit_model/execution_mode, populated on every path per A3).
+    if report.baseline_metrics is not None:
+        exit_model_str = report.baseline_metrics.exit_model or "N/A (pre-exit_model artifact)"
+        print(f"  exit_model:    {exit_model_str}")
+        print(f"  execution_mode: {report.baseline_metrics.execution_mode}")
     if report.inconclusive:
         print("  promotion_gate: INCONCLUSIVE (no positive baseline edge to stress)")
     else:
@@ -252,11 +259,17 @@ def _print_summary(report) -> None:
 
 
 def _write_summary_md(report, path: str) -> None:
+    exit_model_str = "N/A (pre-exit_model artifact)"
+    if report.baseline_metrics is not None:
+        exit_model_str = report.baseline_metrics.exit_model or exit_model_str
     lines = [
         f"# Stress Scenarios — {report.run.strategy}",
         "",
         f"- Window: {report.run.date_from} -> {report.run.date_to}",
         "- Execution: nautilus_trade_fill (fresh replay, no cache)",
+        # A1 (judgment-day round 2): disclose the exit model that produced
+        # the baseline (never surfaced before this fix).
+        f"- Exit model: {exit_model_str}",
         "",
         "## Scenarios",
         "",
