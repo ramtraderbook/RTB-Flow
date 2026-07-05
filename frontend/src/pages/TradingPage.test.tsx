@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import TradingPage, { isPointerOutsideRect } from './TradingPage'
+import TradingPage, { isPointerOutsideRect, isDropBelow, focusScopedColVisible } from './TradingPage'
 import useUiStore from '../stores/uiStore'
 import useWorkspaceStore from '../stores/workspaceStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
@@ -78,6 +78,49 @@ describe('TradingPage — isPointerOutsideRect (I2 out-of-bounds-cancel helper)'
     expect(isPointerOutsideRect(null, rect)).toBe(false)
     expect(isPointerOutsideRect(undefined, rect)).toBe(false)
     expect(isPointerOutsideRect({ x: 50, y: 50 }, null)).toBe(false)
+  })
+})
+
+// T-b: pure unit tests for the pointer/rect-midpoint helper backing
+// `handleDragEnd`'s `isBelow` computation.
+describe('TradingPage — isDropBelow (T-b midpoint-insertion helper)', () => {
+  it('returns false when the active panel center is ABOVE the over panel center', () => {
+    expect(isDropBelow({ top: 0, bottom: 20 }, { top: 100, bottom: 140 })).toBe(false)
+  })
+
+  it('returns true when the active panel center is BELOW the over panel center', () => {
+    expect(isDropBelow({ top: 200, bottom: 220 }, { top: 100, bottom: 140 })).toBe(true)
+  })
+
+  it('returns false when either rect is missing (e.g. a keyboard-driven drag)', () => {
+    expect(isDropBelow(null, { top: 0, bottom: 10 })).toBe(false)
+    expect(isDropBelow({ top: 0, bottom: 10 }, undefined)).toBe(false)
+  })
+})
+
+// T-a: pure unit tests for the focus-mode column-visibility scoping helper.
+describe('TradingPage — focusScopedColVisible (T-a focus-hidden drop guard)', () => {
+  const allVisible = { 1: true, 2: true, 3: true, 4: true, 5: true }
+
+  it('returns colVisible UNCHANGED (same reference) when no column is focused', () => {
+    expect(focusScopedColVisible(allVisible, null)).toBe(allVisible)
+  })
+
+  it('scopes visibility to ONLY the focused column when focus mode is active', () => {
+    const scoped = focusScopedColVisible(allVisible, 2)
+    expect(scoped).toEqual({ 1: false, 2: true, 3: false, 4: false, 5: false })
+  })
+
+  it('combined with resolveDragEndAction (T-d): a drop targeting a focus-hidden column is a no-op', async () => {
+    const { resolveDragEndAction } = await import('../stores/workspaceStore')
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+
+    const scoped = focusScopedColVisible(allVisible, 1) // focus mode: only column 1 reachable
+    // panel-dom lives in column 2 by default; dropping it on column 4's
+    // container while focus mode hides everything but column 1 must no-op.
+    const action = resolveDragEndAction(placement, scoped, 'panel-dom', 'col-4')
+    expect(action).toBeNull()
   })
 })
 

@@ -471,14 +471,39 @@ describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', ()
     expect(resolveDragMove(placement, undefined, 'panel-dom', 'panel-ghost')).toBeNull()
   })
 
-  it('respects colVisible when resolving the target column\'s sibling list', async () => {
+  // T-d fix (judgment-day round 3) supersedes this scenario's original
+  // expectation: a colVisible-hidden target column used to still resolve an
+  // (empty-list) index — now `resolveDragMove` rejects the move outright
+  // (see the T-d test below), which is the correct behavior a hidden column
+  // should have had from the start.
+  it('rejects (does not silently resolve) a move targeting a colVisible-hidden column', async () => {
     const { resolveDragMove } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
-    // Column 4 gated invisible -> its siblings resolve to [] regardless of
-    // placement content (mirrors the render-layer "invisible column is
-    // always empty" gate).
     const res = resolveDragMove(placement, { 4: false }, 'panel-dom', 'col-4')
-    expect(res?.toIndex).toBe(0)
+    expect(res).toBeNull()
+  })
+
+  // T-d fix (judgment-day round 3): a hidden target column (colVisible[col]
+  // === false — whether gated by a `colVisible` preset or, via
+  // `TradingPage.tsx`'s `focusScopedColVisible`, by focus mode) must reject
+  // the move entirely, not just resolve an empty sibling list for it.
+  it('T-d: rejects (null) a move targeting a colVisible-hidden column via a sibling-panel over id (not just col-N)', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragMove(placement, { 4: false }, 'panel-dom', 'panel-signals')).toBeNull()
+  })
+
+  // T-b fix: dropping ON a sibling panel used to always insert BEFORE it —
+  // `isBelow` (5th param) lets a drop on the panel's lower half insert AFTER.
+  it('T-b: isBelow inserts AFTER the over panel instead of before it', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+
+    const before = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades')
+    expect(before?.toIndex).toBe(2) // panel-trades' own index (insert before)
+
+    const after = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades', true)
+    expect(after?.toIndex).toBe(3) // one past panel-trades' index (insert after)
   })
 })
 
