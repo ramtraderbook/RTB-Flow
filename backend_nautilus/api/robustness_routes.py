@@ -216,7 +216,16 @@ async def run_robustness(body: RunBody) -> dict:
     # so one job's poll could return the other job's result. A distinct
     # filename per job_id removes the collision entirely (no locking/409
     # needed).
-    job.output_path = Path(resolved_source) / f"robustness_{job_id}.json"
+    # FIX 5 (judgment-day round 2 re-judge): write into a dedicated jobs
+    # scratch dir (under the configured results root, so it stays consistent
+    # with `_RESULTS_ROOT` overrides in tests), not into the audited source
+    # results dir — otherwise `results/<strategy>/...` accumulates divergent
+    # per-job robustness JSONs forever, with nothing marking which one is
+    # "current". Derived at request time (not module load) so it always
+    # tracks the current `_RESULTS_ROOT` value.
+    jobs_scratch_dir = Path(_RESULTS_ROOT) / "_robustness_jobs"
+    jobs_scratch_dir.mkdir(parents=True, exist_ok=True)
+    job.output_path = jobs_scratch_dir / f"robustness_{job_id}.json"
 
     _LOGS_DIR.mkdir(exist_ok=True)
     job.log_path = _LOGS_DIR / f"robustness_{job_id}.log"

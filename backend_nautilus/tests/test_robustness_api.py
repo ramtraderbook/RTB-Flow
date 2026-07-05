@@ -277,10 +277,12 @@ def test_result_pending_job_returns_404(client, tmp_path):
 
 def test_end_to_end_launch_poll_result(client, tmp_path):
     """Real subprocess run against a COPY of the frozen fixture dir (the API
-    writes robustness.json inside source_dir — never write into the tracked
-    fixture itself): launch, poll status until done, retrieve result,
-    spot-check montecarlo/overfit_stats/whatif keys are present (spec scenario
-    'Launch, poll, and retrieve a run')."""
+    writes robustness.json into a dedicated jobs scratch dir under the
+    results root — FIX 5, judgment-day round 2 re-judge — never into the
+    tracked fixture itself, and never accumulating inside source_dir):
+    launch, poll status until done, retrieve result, spot-check
+    montecarlo/overfit_stats/whatif keys are present (spec scenario 'Launch,
+    poll, and retrieve a run')."""
     import shutil
 
     import backend_nautilus.api.robustness_routes as routes_mod
@@ -362,3 +364,41 @@ def test_run_uses_resolved_path_for_output_and_subprocess_input(client, tmp_path
     input_idx = captured_cmd["cmd"].index("--input")
     assert captured_cmd["cmd"][input_idx + 1] == resolved_source
     assert job.source_dir == resolved_source
+
+
+# ── FIX 5 (judgment-day round 2 re-judge): per-job JSONs go to a dedicated
+# scratch dir, never accumulate inside the audited source results dir ───────
+
+def test_robustness_job_outputs_write_to_scratch_dir_not_source_dir(client, tmp_path):
+    """Two jobs against the same source_dir must write distinct files under
+    a `_robustness_jobs` scratch dir (under the results root), and the
+    audited `source_dir` itself must remain free of per-job JSON files."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    source_dir = results_root / "nautilus_run_shared"
+    source_dir.mkdir(parents=True)
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 54401
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"source_dir": str(source_dir), "n_trials": 10}
+        resp_a = client.post(f"{_BASE}/run", json=body)
+        resp_b = client.post(f"{_BASE}/run", json=body)
+
+    assert resp_a.status_code == 200 and resp_b.status_code == 200
+    job_a = routes_mod._JOBS[resp_a.json()["job_id"]]
+    job_b = routes_mod._JOBS[resp_b.json()["job_id"]]
+
+    scratch_dir = results_root / "_robustness_jobs"
+    assert job_a.output_path.parent == scratch_dir
+    assert job_b.output_path.parent == scratch_dir
+    assert job_a.output_path != job_b.output_path
+
+    # The audited source_dir itself must not have received any per-job file.
+    assert list(source_dir.iterdir()) == []
