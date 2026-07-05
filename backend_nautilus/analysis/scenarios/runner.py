@@ -60,11 +60,21 @@ def _scenario_dir_name(spec: ScenarioSpec) -> str:
     """Directory name that reflects the ACTUAL multiplier requested, not a
     hardcoded `slippage_5x`/`fee_shock` literal — so e.g.
     `--slippage-multiplier 10` writes into a different directory than the
-    default `5`, instead of silently sharing `slippage_5x/`."""
+    default `5`, instead of silently sharing `slippage_5x/`.
+
+    FIX 2 (judgment-day round 2 re-judge): `run_scenarios_nautilus.py`'s
+    `_build_specs` names custom-multiplier scenarios `f"fee_x{mult:g}"` /
+    `f"slippage_x{mult:g}"`, which already encodes the multiplier. Appending
+    another `_x{mult:g}` unconditionally used to double the suffix
+    (`fee_x3_x3`). Skip the append when `spec.name` already ends with the
+    exact suffix we're about to add.
+    """
     if spec.fees_multiplier != 1.0:
-        return f"{spec.name}_x{spec.fees_multiplier:g}"
+        suffix = f"_x{spec.fees_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
     if spec.slippage_multiplier != 1.0:
-        return f"{spec.name}_x{spec.slippage_multiplier:g}"
+        suffix = f"_x{spec.slippage_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
     return f"{spec.name}_x1"
 
 
