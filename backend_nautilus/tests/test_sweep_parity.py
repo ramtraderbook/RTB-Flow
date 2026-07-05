@@ -33,6 +33,7 @@ from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 from backend_nautilus.indicators.orderflow.sweep import (
     SweepDetector,
     SWEEP_ACTIVE_WINDOW_MS,
+    SWEEP_MIN_LEVELS,
     SWEEP_SNAPSHOT_HISTORY,
 )
 from backend_nautilus.indicators.orderflow.sweep_actor import (
@@ -643,3 +644,315 @@ class TestSweepWindowBoundary:
             f"Expected inactive at exactly 30000ms elapsed (exclusive boundary), "
             f"got sweep_detected={snap_expired['sweep_detected']}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test 7: SELL-sweep DETECTION (forensic audit — CRITICAL blind spot)
+# ---------------------------------------------------------------------------
+#
+# Every existing test (_gen_sweep_trades, test_30s_decay, test_window_boundary)
+# only ever injects ASCENDING BUY sweeps. The descending SELL branch in
+# _analyze_window (sweep.py L180-184) had ZERO detection coverage before this
+# test. RED-first: this test was run against the as-implemented code; see the
+# apply report for the outcome (pass-as-sound vs bug found+fixed).
+# ---------------------------------------------------------------------------
+
+class TestSweepSellDetection:
+    def test_sell_sweep_detected_with_correct_direction(self):
+        """Descending aggressive-SELL price sequence must register a sweep
+        with direction == SELL (mirrors _gen_sweep_trades but falling prices,
+        aggressor=SELLER / is_buyer_maker=True)."""
+        master_calc = SweepDetector()
+
+        base_ts = 1000
+        sweep_trades = [
+            {
+                "price": 84100.0 - j * 5.0,
+                "quantity": 0.1,
+                "is_buyer_maker": True,  # aggressor=SELLER → side=SELL
+                "timestamp": base_ts + j,
+            }
+            for j in range(4)  # 4 descending prices: 84100, 84095, 84090, 84085
+        ]
+
+        result = None
+        for trade in sweep_trades:
+            result = master_calc.add_trade(trade)
+
+        # Trigger the next analyze cycle (>=25ms after the first analyzed
+        # trade) while the sweep trades are still inside the 100ms window.
+        detect_ts = base_ts + 30
+        detect_trade = {
+            "price": 84075.0,
+            "quantity": 0.01,
+            "is_buyer_maker": True,
+            "timestamp": detect_ts,
+        }
+        result = master_calc.add_trade(detect_trade)
+
+        assert result is not None, (
+            "SELL sweep was NOT detected for a strictly descending "
+            "aggressive-sell price sequence — descending branch may be broken"
+        )
+        assert result["direction"] == "SELL", (
+            f"Expected direction=SELL for a descending-price aggressive-sell "
+            f"sequence, got {result['direction']!r}"
+        )
+        assert result["levels"] >= SWEEP_MIN_LEVELS
+        assert result["price_range"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Test 8: Negative (non-detection) — strict monotonicity + flat price
+# ---------------------------------------------------------------------------
+
+class TestSweepNegativeDetection:
+    def test_non_monotonic_sequence_not_detected(self):
+        """[100, 101, 102, 101.5, 103] (single reversal) must NOT register a
+        sweep — pins the strict-monotonicity behavior noted by the audit."""
+        master_calc = SweepDetector()
+        prices = [100.0, 101.0, 102.0, 101.5, 103.0]
+        base_ts = 2000
+
+        result = None
+        for j, price in enumerate(prices):
+            trade = {
+                "price": price,
+                "quantity": 0.1,
+                "is_buyer_maker": False,  # aggressor=BUYER
+                "timestamp": base_ts + j,
+            }
+            result = master_calc.add_trade(trade)
+
+        # Trigger a later analyze cycle within the same 100ms lookback window
+        detect_trade = {
+            "price": 103.5,
+            "quantity": 0.01,
+            "is_buyer_maker": False,
+            "timestamp": base_ts + 30,
+        }
+        result = master_calc.add_trade(detect_trade)
+
+        assert result is None, (
+            f"Non-monotonic price sequence should NOT register a sweep, got {result}"
+        )
+
+    def test_flat_price_window_not_detected(self):
+        """A single repeated price (no unique-level progression) must NOT
+        detect a sweep — level count stays below SWEEP_MIN_LEVELS."""
+        master_calc = SweepDetector()
+        base_ts = 3000
+
+        result = None
+        for j in range(4):
+            trade = {
+                "price": 84000.0,
+                "quantity": 0.1,
+                "is_buyer_maker": False,
+                "timestamp": base_ts + j,
+            }
+            result = master_calc.add_trade(trade)
+
+        detect_trade = {
+            "price": 84000.0,
+            "quantity": 0.01,
+            "is_buyer_maker": False,
+            "timestamp": base_ts + 30,
+        }
+        result = master_calc.add_trade(detect_trade)
+
+        assert result is None, (
+            f"Flat-price window should NOT register a sweep, got {result}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: Percentile-dict parity coverage
+# ---------------------------------------------------------------------------
+#
+# _compare_sweep_scalar_keys() explicitly SKIPS dict-valued keys
+# (`if isinstance(m_val, dict): continue`), so sweep_percentile_5m/15m/1h are
+# NEVER parity-checked between engines by the existing gate. This test closes
+# that gap by comparing the percentile dicts byte-exact (1e-9 tolerance).
+# ---------------------------------------------------------------------------
+
+def _compare_sweep_percentile_dicts(
+    nautilus_snap: dict,
+    master_snap: dict,
+) -> list[str]:
+    """Compare sweep_percentile_{5m,15m,1h} dicts byte-exact between engines."""
+    failures = []
+    for key in ("sweep_percentile_5m", "sweep_percentile_15m", "sweep_percentile_1h"):
+        m_val = master_snap.get(key)
+        n_val = nautilus_snap.get(key)
+
+        if m_val is None and n_val is None:
+            continue
+        if m_val is None or n_val is None:
+            failures.append(f"{key}: one is None (nautilus={n_val}, master={m_val})")
+            continue
+
+        for sub_key, m_sub in m_val.items():
+            n_sub = n_val.get(sub_key)
+            if isinstance(m_sub, float):
+                if n_sub is None or m_sub is None:
+                    if n_sub != m_sub:
+                        failures.append(f"{key}.{sub_key}: one is None ({n_sub}, {m_sub})")
+                elif abs(float(n_sub) - float(m_sub)) > 1e-9:
+                    failures.append(
+                        f"{key}.{sub_key}: {float(n_sub):.12f} != {float(m_sub):.12f}"
+                    )
+            else:
+                if n_sub != m_sub:
+                    failures.append(f"{key}.{sub_key}: {n_sub!r} != {m_sub!r}")
+    return failures
+
+
+class TestSweepPercentileParity:
+    def test_percentile_dicts_byte_exact_parity(self):
+        """5000 trades seed=1337 (same harness as test_synthetic_parity) —
+        sweep_percentile_5m/15m/1h dicts must match byte-exact between the
+        legacy master SweepDetector and the Nautilus SweepActor.
+
+        Uses the same R-4 250ms publish gate on the master harness as
+        test_synthetic_parity — required so state-change cadence matches.
+        """
+        rng = random.Random(1337)
+        trades = _gen_sweep_trades(5000, rng)
+
+        epoch_ns = 1_735_689_600_000_000_000
+        total_span_s = 2 * 86400
+        trade_interval_ns = int(total_span_s / len(trades) * 1e9)
+
+        master_calc = SweepDetector()
+        actor, registry, clock = _make_actor(
+            initial_time_ns=epoch_ns, trader_id="SWP-PCT-PARITY-001",
+        )
+        _start_actor(actor)
+
+        next_bar_close = {
+            tf: epoch_ns + _TF_SECONDS[tf] * 1_000_000_000
+            for tf in _SNAPSHOT_TFS
+        }
+
+        master_last_publish_ms: int = -(SWEEP_PUBLISH_THROTTLE_MS)
+        comparison_points: list[tuple[dict, dict]] = []
+
+        for i, trade in enumerate(trades):
+            ts_ns = epoch_ns + i * trade_interval_ns
+            sim_ts_ms = ts_ns // 1_000_000
+            sim_ts_s = ts_ns / 1e9
+
+            master_calc.add_trade({**trade, "timestamp": sim_ts_ms})
+
+            clock_events = clock.advance_time(ts_ns)
+            for handler in clock_events:
+                handler.handle()
+
+            tick = _make_tick(
+                ts_ns=ts_ns,
+                price=trade["price"],
+                size=trade["quantity"],
+                aggressor=AggressorSide.BUYER if not trade["is_buyer_maker"] else AggressorSide.SELLER,
+                trade_id=i + 1,
+            )
+            actor.on_trade_tick(tick)
+
+            if sim_ts_ms - master_last_publish_ms >= SWEEP_PUBLISH_THROTTLE_MS:
+                master_last_publish_ms = sim_ts_ms
+                master_snap = master_calc.get_all_indicators(now_ts_ms=sim_ts_ms)
+                nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                comparison_points.append((nautilus_snap, master_snap))
+
+            for tf in _SNAPSHOT_TFS:
+                while ts_ns >= next_bar_close[tf]:
+                    bar_close_ns = next_bar_close[tf]
+                    bar_close_s = bar_close_ns / 1e9
+                    bar_close_ms = bar_close_ns // 1_000_000
+
+                    master_calc.snapshot_window(tf, now_ts_s=bar_close_s)
+                    master_snap = master_calc.get_all_indicators(now_ts_ms=bar_close_ms)
+                    master_last_publish_ms = bar_close_ms
+
+                    bar = _make_bar(bar_close_ns, tf, price=trade["price"])
+                    actor.on_bar(bar)
+
+                    nautilus_snap = {key: registry.get(key) for key in master_snap.keys()}
+                    comparison_points.append((nautilus_snap, master_snap))
+                    next_bar_close[tf] += _TF_SECONDS[tf] * 1_000_000_000
+
+        assert comparison_points, "No comparison points — test vacuous"
+
+        # Sanity: percentile dicts must actually accumulate history (>=5 bars)
+        # at least once, otherwise this test is vacuously green (all None==None).
+        bars_history_seen = [
+            master_snap.get("sweep_percentile_5m", {}).get("bars_history", 0)
+            for _, master_snap in comparison_points
+        ]
+        assert max(bars_history_seen, default=0) >= 5, (
+            "Percentile history never reached >=5 bars — test would be vacuous "
+            "(all comparisons None==None); widen the synthetic span"
+        )
+
+        failures = []
+        for nautilus_snap, master_snap in comparison_points:
+            failures.extend(_compare_sweep_percentile_dicts(nautilus_snap, master_snap))
+
+        if failures:
+            summary = "\n".join(failures[:15])
+            pytest.fail(f"Percentile-dict parity FAILED ({len(failures)} mismatches):\n{summary}")
+
+
+# ---------------------------------------------------------------------------
+# Test 10 (DOCUMENT ONLY — xfail) — 25ms analyze-gate drops sub-25ms sweep
+# ---------------------------------------------------------------------------
+#
+# DO NOT fix SWEEP_ANALYZE_INTERVAL_MS / the gate here — that's a behavior
+# decision for a separate change. This test only captures the audited
+# limitation as an executable, documented expectation.
+# ---------------------------------------------------------------------------
+
+class TestSweepAnalyzeGateMiss:
+    @pytest.mark.xfail(
+        reason="25ms analyze-gate drops sub-25ms sweep + lull — pending design decision",
+        strict=False,
+    )
+    def test_sub_25ms_sweep_followed_by_lull_is_detected(self):
+        """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep,
+        but arrive within the 25ms analyze-gate so no analyze() fires for
+        them. When the next trade finally arrives at T+150ms (past both the
+        25ms gate and the 100ms detection window), the sweep trades have
+        already aged out of the window and detection is lost.
+        """
+        master_calc = SweepDetector()
+        base_ts = 5000
+
+        fast_sweep_trades = [
+            {
+                "price": 84100.0 - j * 5.0,
+                "quantity": 0.1,
+                "is_buyer_maker": True,  # aggressor=SELLER
+                "timestamp": base_ts + j,
+            }
+            for j in range(3)  # T, T+1, T+2 — all inside the 25ms analyze gate
+        ]
+        result = None
+        for trade in fast_sweep_trades:
+            result = master_calc.add_trade(trade)
+
+        # Lull: next trade arrives 150ms later.
+        lull_ts = base_ts + 150
+        lull_trade = {
+            "price": 84075.0,
+            "quantity": 0.01,
+            "is_buyer_maker": True,
+            "timestamp": lull_ts,
+        }
+        result = master_calc.add_trade(lull_trade)
+
+        assert result is not None, (
+            "Expected the sub-25ms sweep to still be detected after the lull "
+            "(pending gate fix — see audit finding on SWEEP_ANALYZE_INTERVAL_MS "
+            "in _analyze_window's 100ms lookback vs the 25ms analyze gate)"
+        )
+        assert result["direction"] == "SELL"
