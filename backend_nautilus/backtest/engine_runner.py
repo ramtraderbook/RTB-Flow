@@ -547,8 +547,13 @@ class ReplayState:
 class PeriodBoundaryTracker:
     """Tracks 5/15/60/240/1440-min period boundaries and emits bar close calls.
 
-    Identical logic to _ab_capture_new.py — extracted here so both the CLI
-    and the test harnesses share the same implementation.
+    This is the CANONICAL implementation — `_ab_capture_new.py` and
+    `test_trade_parity.py` import THIS class directly (do not re-inline a
+    local copy in either file). If you ever see a local `PeriodBoundaryTracker`
+    class reappear in a test/oracle file, it has drifted from this one and
+    is almost certainly STALE (e.g. emitting synthetic flat bars instead of
+    real OHLCV) — replace it with an import from here, do NOT copy this
+    class's logic back INTO it.
     """
 
     def __init__(self, actors_with_bar: list, instrument_id: Any, last_price_ref: dict):
@@ -584,6 +589,17 @@ class PeriodBoundaryTracker:
         RESET and re-seeded with the CURRENT (boundary) trade — i.e. the
         boundary trade opens the new period, it is never folded into the
         closed one.
+
+        Multi-period gaps: only ONE boundary close fires per `feed()` call
+        even if `new_period` jumps ahead by more than one TF duration (e.g. a
+        real trading gap with zero trades for an entire period) — the
+        skipped-over period(s) in between never appear in `closed_tfs` and
+        never get an emitted bar (sparse, matching `bars_from_df`'s groupby,
+        which also has no row for a period with zero trades). Because the
+        boundary trade always re-seeds `_accum[tf]` on close, `_accum[tf]`
+        is never `None` again once the first trade has been fed — the
+        `acc is None` fallback in `emit_bars()` is defensive-only and not
+        reachable through this normal feed()->emit_bars() flow.
         """
         closed: List[str] = []
         for tf in _ALL_TFS:
@@ -632,6 +648,16 @@ class PeriodBoundaryTracker:
         fallback_price = self._last_price.get("price", 95000.0)
 
         for tf in closed_tfs:
+            # `self._period_start[tf]` already holds the NEW period's start
+            # here, not the just-closed one's — `feed()` mutates it forward
+            # BEFORE returning `closed_tfs`, and `emit_bars()` is only ever
+            # called with that already-mutated state. In the contiguous case
+            # (no gap) this equals closed_period_start + duration, which is
+            # why it coincidentally matches `bars_from_df`'s
+            # `period_start + dur_ms` ts_event convention despite the two
+            # being computed differently; across a multi-period gap the two
+            # can diverge (only ONE close fires per `feed()` call even if the
+            # gap spans several periods — see `feed()`'s docstring).
             bar_ts_ns = self._period_start[tf] * 1_000_000
             step, agg = _spec_map[tf]
             spec = BarSpecification(step, agg, PriceType.LAST)
