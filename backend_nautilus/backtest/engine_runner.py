@@ -556,19 +556,65 @@ class PeriodBoundaryTracker:
         self._instrument_id = instrument_id
         self._last_price = last_price_ref
         self._period_start: Dict[str, int] = {}
+        # Per-TF running OHLCV accumulator for the CURRENTLY OPEN period.
+        # Keys: open (first trade price), high (max), low (min),
+        # close (last trade price), volume (sum of qty). None until the
+        # first trade of a period arrives.
+        self._accum: Dict[str, Optional[Dict[str, float]]] = {}
+        # Snapshot of the accumulator for the JUST-CLOSED period, populated
+        # by feed() on boundary crossing and consumed by emit_bars() — this
+        # is what makes emit_bars real instead of a synthetic flat bar.
+        self._closed_accum: Dict[str, Dict[str, float]] = {}
 
     def initialize(self, ts_ms: int) -> None:
         for tf, dur_ms in _TF_MS.items():
             self._period_start[tf] = (ts_ms // dur_ms) * dur_ms
+            self._accum[tf] = None
 
-    def feed(self, ts_ms: int) -> List[str]:
+    def feed(self, ts_ms: int, price: float, qty: float) -> List[str]:
+        """Update per-TF OHLCV accumulators with this trade and return the
+        list of TFs whose period just closed (boundary crossed by this
+        trade's timestamp).
+
+        Matches `catalog_helpers.bars_from_df`'s offline aggregation exactly:
+        open=first, high=max, low=min, close=last, volume=sum — same period
+        bucketing `(ts_ms // dur_ms) * dur_ms`. On a boundary crossing, the
+        just-closed period's accumulator is snapshotted into
+        `self._closed_accum[tf]` for `emit_bars()`, then the accumulator is
+        RESET and re-seeded with the CURRENT (boundary) trade — i.e. the
+        boundary trade opens the new period, it is never folded into the
+        closed one.
+        """
         closed: List[str] = []
         for tf in _ALL_TFS:
             dur_ms = _TF_MS[tf]
             new_period = (ts_ms // dur_ms) * dur_ms
+            acc = self._accum.get(tf)
+
             if new_period > self._period_start[tf]:
+                # Boundary crossed: snapshot the closed period's OHLCV, then
+                # reset + seed the new period's accumulator with this trade.
                 closed.append(tf)
                 self._period_start[tf] = new_period
+                if acc is not None:
+                    self._closed_accum[tf] = acc
+                self._accum[tf] = {
+                    "open": price, "high": price, "low": price,
+                    "close": price, "volume": qty,
+                }
+            elif acc is None:
+                # First trade of this (already current) period.
+                self._accum[tf] = {
+                    "open": price, "high": price, "low": price,
+                    "close": price, "volume": qty,
+                }
+            else:
+                if price > acc["high"]:
+                    acc["high"] = price
+                if price < acc["low"]:
+                    acc["low"] = price
+                acc["close"] = price
+                acc["volume"] += qty
         return closed
 
     def emit_bars(self, closed_tfs: List[str], ts_ms: int) -> None:
@@ -583,19 +629,31 @@ class PeriodBoundaryTracker:
             "4h":  (4,  BarAggregation.HOUR),
             "1D":  (1,  BarAggregation.DAY),
         }
-        price_f = self._last_price.get("price", 95000.0)
+        fallback_price = self._last_price.get("price", 95000.0)
 
         for tf in closed_tfs:
             bar_ts_ns = self._period_start[tf] * 1_000_000
             step, agg = _spec_map[tf]
             spec = BarSpecification(step, agg, PriceType.LAST)
             bar_type = BarType(self._instrument_id, spec)
-            p = Price.from_str(f"{price_f:.2f}")
-            q = Quantity.from_str("1.00000000")
+
+            acc = self._closed_accum.pop(tf, None)
+            if acc is None:
+                # Should not happen in practice (a boundary only fires after
+                # at least one trade seeded the period) — degrade to a flat
+                # bar at the fallback price rather than crash.
+                o = h = l = c = fallback_price
+                v = 0.0
+            else:
+                o, h, l, c, v = acc["open"], acc["high"], acc["low"], acc["close"], acc["volume"]
+
             bar = Bar(
                 bar_type=bar_type,
-                open=p, high=p, low=p, close=p,
-                volume=q,
+                open=Price.from_str(f"{o:.2f}"),
+                high=Price.from_str(f"{h:.2f}"),
+                low=Price.from_str(f"{l:.2f}"),
+                close=Price.from_str(f"{c:.2f}"),
+                volume=Quantity.from_str(f"{v:.8f}"),
                 ts_event=bar_ts_ns,
                 ts_init=bar_ts_ns,
             )
@@ -1494,7 +1552,7 @@ def run_replay_loop(
             replay_state.boundary.initialize(ts_ms)
             replay_state.initialized = True
 
-        closed_tfs = replay_state.boundary.feed(ts_ms)
+        closed_tfs = replay_state.boundary.feed(ts_ms, price, qty)
         if closed_tfs:
             replay_state.boundary.emit_bars(closed_tfs, ts_ms)
 
