@@ -33,7 +33,6 @@ from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 from backend_nautilus.indicators.orderflow.sweep import (
     SweepDetector,
     SWEEP_ACTIVE_WINDOW_MS,
-    SWEEP_MIN_LEVELS,
     SWEEP_SNAPSHOT_HISTORY,
 )
 from backend_nautilus.indicators.orderflow.sweep_actor import (
@@ -140,6 +139,73 @@ def _gen_sweep_trades(
                 "quantity": qty,
                 "is_buyer_maker": is_buyer_maker,
             })
+
+    return trades
+
+
+def _gen_bursty_sweep_trades(
+    rng: random.Random,
+    start_ts_ms: int,
+    total_span_ms: int,
+    start_price: float = 84000.0,
+    background_gap_range_ms: tuple[int, int] = (60_000, 180_000),
+    burst_probability: float = 0.3,
+) -> list[dict]:
+    """Generate a chronological trade list (with explicit "timestamp" ms) that
+    actually DRIVES sweep detection: background noise trades spaced minutes
+    apart, interspersed with tight sweep BURSTS whose 4-5 trades are ~1ms
+    apart (well inside the 100ms detection window) followed by a trigger
+    trade ~30ms later (past the 25ms analyze gate, still inside the 100ms
+    window) — mirrors the burst pattern used by
+    TestSweepSellDetection/TestSweepAnalyzeGateMiss.
+
+    Burst direction, price step and volume are randomized so consecutive
+    bursts produce different price_range/volume/score, giving the
+    sweep_percentile_{5m,15m,1h} snapshot history non-constant counts/scores
+    instead of the all-zero degenerate case.
+    """
+    trades: list[dict] = []
+    ts = start_ts_ms
+    price = start_price
+    end_ts = start_ts_ms + total_span_ms
+
+    while ts < end_ts:
+        price += rng.uniform(-15, 15)
+        trades.append({
+            "price": round(price, 1),
+            "quantity": round(rng.uniform(0.001, 0.05), 4),
+            "is_buyer_maker": rng.choice([True, False]),
+            "timestamp": ts,
+        })
+        ts += rng.randint(*background_gap_range_ms)
+
+        if rng.random() < burst_probability:
+            direction_buy = rng.choice([True, False])
+            n_levels = rng.choice([4, 5])
+            step = rng.uniform(3.0, 12.0)   # varies price_range across bursts
+            qty = round(rng.uniform(0.02, 0.3), 4)  # varies volume/score across bursts
+            burst_price = price
+            for j in range(n_levels):
+                burst_price = burst_price + step if direction_buy else burst_price - step
+                trades.append({
+                    "price": round(burst_price, 1),
+                    "quantity": qty,
+                    "is_buyer_maker": not direction_buy,  # aggressive BUY→maker False, SELL→maker True
+                    "timestamp": ts + j,  # 1ms apart — inside SWEEP_WINDOW_MS
+                })
+            price = burst_price
+
+            # Trigger trade: past the 25ms analyze gate, still inside the
+            # 100ms detection window — forces _analyze_window to fire and
+            # register the sweep.
+            trigger_ts = ts + n_levels + 30
+            trades.append({
+                "price": round(burst_price + (step if direction_buy else -step) * 0.2, 1),
+                "quantity": round(rng.uniform(0.001, 0.01), 4),
+                "is_buyer_maker": not direction_buy,
+                "timestamp": trigger_ts,
+            })
+            ts = trigger_ts + rng.randint(*background_gap_range_ms)
 
     return trades
 
@@ -647,14 +713,13 @@ class TestSweepWindowBoundary:
 
 
 # ---------------------------------------------------------------------------
-# Test 7: SELL-sweep DETECTION (forensic audit — CRITICAL blind spot)
+# Test 7: SELL-sweep DETECTION
 # ---------------------------------------------------------------------------
 #
 # Every existing test (_gen_sweep_trades, test_30s_decay, test_window_boundary)
-# only ever injects ASCENDING BUY sweeps. The descending SELL branch in
-# _analyze_window (sweep.py L180-184) had ZERO detection coverage before this
-# test. RED-first: this test was run against the as-implemented code; see the
-# apply report for the outcome (pass-as-sound vs bug found+fixed).
+# only ever injects ASCENDING BUY sweeps. This test covers the descending
+# SELL branch in _analyze_window (sweep.py L180-184), which is otherwise
+# untested.
 # ---------------------------------------------------------------------------
 
 class TestSweepSellDetection:
@@ -698,8 +763,10 @@ class TestSweepSellDetection:
             f"Expected direction=SELL for a descending-price aggressive-sell "
             f"sequence, got {result['direction']!r}"
         )
-        assert result["levels"] >= SWEEP_MIN_LEVELS
-        assert result["price_range"] > 0
+        # Deterministic construction (fixed prices/timestamps) — pin exact values.
+        assert result["levels"] == 5
+        assert result["price_range"] == 25.0
+        assert result["volume"] == 0.41
 
 
 # ---------------------------------------------------------------------------
@@ -709,7 +776,7 @@ class TestSweepSellDetection:
 class TestSweepNegativeDetection:
     def test_non_monotonic_sequence_not_detected(self):
         """[100, 101, 102, 101.5, 103] (single reversal) must NOT register a
-        sweep — pins the strict-monotonicity behavior noted by the audit."""
+        sweep — pins the strict-monotonicity requirement in _analyze_window."""
         master_calc = SweepDetector()
         prices = [100.0, 101.0, 102.0, 101.5, 103.0]
         base_ts = 2000
@@ -780,7 +847,7 @@ def _compare_sweep_percentile_dicts(
     nautilus_snap: dict,
     master_snap: dict,
 ) -> list[str]:
-    """Compare sweep_percentile_{5m,15m,1h} dicts byte-exact between engines."""
+    """Compare sweep_percentile_{5m,15m,1h} dicts within 1e-9 tolerance between engines."""
     failures = []
     for key in ("sweep_percentile_5m", "sweep_percentile_15m", "sweep_percentile_1h"):
         m_val = master_snap.get(key)
@@ -810,19 +877,26 @@ def _compare_sweep_percentile_dicts(
 
 class TestSweepPercentileParity:
     def test_percentile_dicts_byte_exact_parity(self):
-        """5000 trades seed=1337 (same harness as test_synthetic_parity) —
-        sweep_percentile_5m/15m/1h dicts must match byte-exact between the
-        legacy master SweepDetector and the Nautilus SweepActor.
+        """Bursty trade stream, seed=1337, spanning 2 days — sweep_percentile_
+        5m/15m/1h dicts must match byte-exact between the legacy master
+        SweepDetector and the Nautilus SweepActor.
+
+        Unlike a uniformly-spaced trade stream (which never packs enough
+        trades within the 100ms detection window for a sweep to fire),
+        _gen_bursty_sweep_trades() injects tight ~1ms-spaced sweep bursts so
+        real sweeps are detected throughout the run and the
+        sweep_percentile_* history/scores actually vary — see the
+        anti-vacuity assertions below.
 
         Uses the same R-4 250ms publish gate on the master harness as
         test_synthetic_parity — required so state-change cadence matches.
         """
         rng = random.Random(1337)
-        trades = _gen_sweep_trades(5000, rng)
-
         epoch_ns = 1_735_689_600_000_000_000
-        total_span_s = 2 * 86400
-        trade_interval_ns = int(total_span_s / len(trades) * 1e9)
+        total_span_ms = 2 * 86400 * 1000
+        trades = _gen_bursty_sweep_trades(
+            rng, start_ts_ms=epoch_ns // 1_000_000, total_span_ms=total_span_ms,
+        )
 
         master_calc = SweepDetector()
         actor, registry, clock = _make_actor(
@@ -839,11 +913,10 @@ class TestSweepPercentileParity:
         comparison_points: list[tuple[dict, dict]] = []
 
         for i, trade in enumerate(trades):
-            ts_ns = epoch_ns + i * trade_interval_ns
-            sim_ts_ms = ts_ns // 1_000_000
-            sim_ts_s = ts_ns / 1e9
+            sim_ts_ms = trade["timestamp"]
+            ts_ns = sim_ts_ms * 1_000_000
 
-            master_calc.add_trade({**trade, "timestamp": sim_ts_ms})
+            master_calc.add_trade(trade)
 
             clock_events = clock.advance_time(ts_ns)
             for handler in clock_events:
@@ -883,8 +956,9 @@ class TestSweepPercentileParity:
 
         assert comparison_points, "No comparison points — test vacuous"
 
-        # Sanity: percentile dicts must actually accumulate history (>=5 bars)
-        # at least once, otherwise this test is vacuously green (all None==None).
+        # Anti-vacuity guard, part 1: percentile dicts must actually
+        # accumulate history (>=5 bars) at least once, otherwise this test
+        # is vacuously green (all None==None).
         bars_history_seen = [
             master_snap.get("sweep_percentile_5m", {}).get("bars_history", 0)
             for _, master_snap in comparison_points
@@ -892,6 +966,38 @@ class TestSweepPercentileParity:
         assert max(bars_history_seen, default=0) >= 5, (
             "Percentile history never reached >=5 bars — test would be vacuous "
             "(all comparisons None==None); widen the synthetic span"
+        )
+
+        # Anti-vacuity guard, part 2: real sweeps must actually have fired
+        # (sweep_count_5m > 0 somewhere), otherwise the percentile dicts are
+        # a constant count=0/max_score=0.0 and this test would compare
+        # zeros to zeros without ever exercising _percentile_rank/score_pct.
+        sweep_counts_5m = [
+            master_snap.get("sweep_count_5m", 0) for _, master_snap in comparison_points
+        ]
+        assert max(sweep_counts_5m, default=0) > 0, (
+            "No sweep was ever detected in the 5m window — percentile parity "
+            "would be vacuous (comparing zeros to zeros); the burst generator "
+            "must produce sweeps that pass SWEEP_MIN_LEVELS/SWEEP_MIN_VOLUME"
+        )
+        assert len(set(sweep_counts_5m)) > 1, (
+            "sweep_count_5m stayed constant across every snapshot — no real "
+            "variation in sweep activity was observed; burst timing must be "
+            "randomized enough to produce a non-degenerate history"
+        )
+
+        # Anti-vacuity guard, part 3: at least one score_pct/count_pct
+        # comparison point must be non-zero, proving _percentile_rank was
+        # actually exercised with a non-degenerate history.
+        pct_values_seen = [
+            master_snap.get("sweep_percentile_5m", {}).get(k)
+            for _, master_snap in comparison_points
+            for k in ("count_pct", "score_pct")
+        ]
+        assert any(v not in (None, 0.0) for v in pct_values_seen), (
+            "sweep_percentile_5m.count_pct/score_pct never took a non-zero "
+            "value across the run — percentile comparisons would be vacuous "
+            "(all zero==zero)"
         )
 
         failures = []
@@ -915,7 +1021,7 @@ class TestSweepPercentileParity:
 class TestSweepAnalyzeGateMiss:
     @pytest.mark.xfail(
         reason="25ms analyze-gate drops sub-25ms sweep + lull — pending design decision",
-        strict=False,
+        strict=True,
     )
     def test_sub_25ms_sweep_followed_by_lull_is_detected(self):
         """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep,
