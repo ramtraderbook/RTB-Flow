@@ -45,6 +45,7 @@ import math
 
 import pandas as pd
 import pytest
+from nautilus_trader.model.enums import BarAggregation
 
 from backend_nautilus.data.catalog_helpers import BAR_SPECS, bars_from_df, make_instrument
 from backend_nautilus.indicators.general.ohlcv import OHLCVCalculator
@@ -170,15 +171,32 @@ class TestEmptyPeriodProducesNoBar:
         dur_ms_5m = BAR_SPECS["5m"][0]
         assert dur_ms_5m == _5M_DURATION_MS
 
-        # bar_type equality checks are brittle across Nautilus versions — filter
-        # by reconstructing period_start from ts_event instead (ts_event is
-        # stamped at period-END, so period_start = ts_event/1e6 - dur_ms).
-        period_starts_bfd = sorted(
-            {
-                int(b.ts_event // 1_000_000) - dur_ms_5m
-                for b in bars
-                if int(b.ts_event // 1_000_000) - dur_ms_5m in (0, 600_000)
-            }
+        # Filter to the 5-MINUTE bar_type ONLY (bars_from_df emits one Bar
+        # per BAR_SPECS entry — 5m/15m/1h/4h/1D all from this same 2-row df —
+        # so we must not conflate tfs). bar_type equality checks are brittle
+        # across Nautilus versions, so filter by (step, aggregation) on the
+        # spec instead.
+        bars_5m = [
+            b for b in bars
+            if b.bar_type.spec.step == 5 and b.bar_type.spec.aggregation == BarAggregation.MINUTE
+        ]
+        assert bars_5m, "No 5m bars found in bars_from_df output — test setup broken"
+
+        # Reconstruct EVERY 5m bar's period_start from ts_event (stamped at
+        # period-END: period_start = ts_event/1e6 - dur_ms). Do NOT pre-filter
+        # to {0, 600_000} before building this set — that would silently
+        # exclude a synthesized period_start=300_000 bar by construction,
+        # making the assertion below vacuous against exactly the mutant this
+        # test exists to catch (a `bars_from_df` that forward-fills empty
+        # periods with a synthetic bar).
+        period_starts_bfd = sorted({
+            int(b.ts_event // 1_000_000) - dur_ms_5m
+            for b in bars_5m
+        })
+        assert 300_000 not in period_starts_bfd, (
+            "bars_from_df synthesized a bar for the EMPTY period 1 "
+            "(period_start=300_000) — periods with zero trades must produce "
+            "zero groups/rows, never a forward-filled empty bar."
         )
         assert period_starts_bfd == [0, 600_000], (
             f"Expected bars_from_df to emit exactly period_start in "

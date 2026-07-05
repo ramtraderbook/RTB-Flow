@@ -29,6 +29,7 @@ BASE_GATE_ARGS = [
     "backend_nautilus/tests/test_native_exit_rejection.py",
     "backend_nautilus/tests/test_execution_quality_metrics.py",
     "backend_nautilus/tests/test_latency_model.py",
+    "backend_nautilus/tests/test_ohlcv_calculator_edge_cases.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
