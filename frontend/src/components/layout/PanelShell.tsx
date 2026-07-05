@@ -30,7 +30,7 @@
  * - Height read: a per-panelId selector (`s.placement[panelId]?.size?.height`)
  *   so resizing one panel does not re-render its siblings.
  */
-import { useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type UIEvent as ReactUIEvent } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import useWorkspaceStore, { MIN, MAX } from '../../stores/workspaceStore'
@@ -39,6 +39,28 @@ import useStore from '../../hooks/useStore'
 
 /** Default docked height for a `'grow'` panel with no `minHeight` and no saved size. */
 export const DEFAULT_DOCK = 360
+
+/**
+ * R2 mitigation (judgment-day round 3, KNOWN LIMITATION — see
+ * jd-round3-fixes.md): a cross-column drop reparents `PanelShell`'s subtree
+ * into a DIFFERENT column's JSX, which React treats as an unmount + fresh
+ * mount (no `key` continuity across column boundaries), losing any local
+ * scroll position. A full remount-free rearchitecture (single flat
+ * container, no per-column `SortableContext`) is HIGH RISK and out of scope
+ * for a surgical fix.
+ *
+ * This module-level map is the best-effort mitigation instead: it tracks
+ * EVERY `PanelShell`'s own content-wrapper `scrollTop`, keyed by `panelId`,
+ * continuously (not just at drag-end) — so whichever value was last recorded
+ * survives the unmount, and the FRESH instance restores it on mount. This
+ * only covers `PanelShell`'s own wrapper (`overflowY: 'auto'`, see below) —
+ * a panel that manages its OWN nested scroll container internally (e.g. the
+ * virtualized row list inside `AggressiveOrders`/`DomTable`) is NOT reached
+ * by this map; restoring THOSE would need per-component wiring, which is
+ * explicitly out of scope here (documented limitation, not silently
+ * dropped).
+ */
+const panelScrollPositions = new Map<string, number>()
 
 interface PanelShellProps {
   panelId: string
@@ -86,7 +108,24 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
   const connected = useStore((s) => s.connected)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
   const dragStateRef = useRef<{ startY: number; startHeight: number; lastHeight: number } | null>(null)
+
+  // R2 mitigation: restore this panel's last known scroll position (if any
+  // was recorded, from THIS mount or a previous one before a cross-column
+  // move remounted it) right after mount, before paint (`useLayoutEffect`
+  // avoids a visible scroll-to-top flash).
+  useLayoutEffect(() => {
+    const el = contentRef.current
+    const saved = panelScrollPositions.get(panelId)
+    if (el && saved !== undefined) el.scrollTop = saved
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelId])
+
+  function onContentScroll(e: ReactUIEvent<HTMLDivElement>) {
+    panelScrollPositions.set(panelId, e.currentTarget.scrollTop)
+  }
+
   const [liveHeight, setLiveHeight] = useState<number | null>(null)
   // S2 fix (judgment-day round 3): the resize handle's hover highlight used
   // to be driven by directly mutating `e.currentTarget.style.background` on
@@ -215,7 +254,11 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
         overflowY is owned here. Avoids a nested double-scrollbar (F7) while
         still letting a resized (shorter) panel scroll vertically.
       */}
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}>
+      <div
+        ref={contentRef}
+        onScroll={onContentScroll}
+        style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}
+      >
         {children}
       </div>
 

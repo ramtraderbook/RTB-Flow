@@ -166,4 +166,39 @@ describe('PanelShell', () => {
       expect(content.style.opacity).toBe('1')
     })
   })
+
+  // R2 mitigation (judgment-day round 3, KNOWN LIMITATION — see
+  // jd-round3-fixes.md): a cross-column drop unmounts/remounts PanelShell's
+  // subtree (no `key` continuity across a column boundary). This asserts the
+  // best-effort mitigation — PanelShell's OWN content wrapper's scrollTop
+  // survives an unmount + fresh mount of the SAME panelId (what a real
+  // cross-column move produces) — NOT a full fix for a component's own
+  // nested/internal scroll container (e.g. a virtualized row list).
+  describe('R2 mitigation: scroll position survives an unmount+remount for the same panelId', () => {
+    it('restores the content wrapper scrollTop after a fresh mount of the same panelId', () => {
+      const { unmount } = renderShell('panel-test')
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      Object.defineProperty(content, 'scrollTop', { value: 0, writable: true })
+      content.scrollTop = 123
+      fireEvent.scroll(content)
+      unmount()
+
+      renderShell('panel-test')
+      const contentAfter = screen.getByText('panel content').parentElement as HTMLElement
+      expect(contentAfter.scrollTop).toBe(123)
+    })
+
+    it('does NOT bleed one panelId\'s scroll position into a DIFFERENT panelId', () => {
+      const { unmount } = renderShell('panel-a')
+      const contentA = screen.getByText('panel content').parentElement as HTMLElement
+      Object.defineProperty(contentA, 'scrollTop', { value: 0, writable: true })
+      contentA.scrollTop = 456
+      fireEvent.scroll(contentA)
+      unmount()
+
+      renderShell('panel-b')
+      const contentB = screen.getByText('panel content').parentElement as HTMLElement
+      expect(contentB.scrollTop).toBe(0)
+    })
+  })
 })
