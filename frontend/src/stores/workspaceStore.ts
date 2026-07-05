@@ -5,9 +5,13 @@
  * Stage 1 only tracked Column 5's order + size (`rtb.workspace.v1`). Stage 2
  * replaces that with a flat placement map keyed by `panelId`:
  *   `Record<panelId, { column, order, size? }>`
- * persisted under a NEW key, `rtb.workspace.v2` — `rtb.workspace.v1` is left
- * on disk untouched (Stage 1 rollback stays readable) and is migrated
- * defensively into v2 shape the first time v2 is absent.
+ * persisted under a NEW key, `rtb.workspace.v2`. `rtb.workspace.v1` is
+ * migrated defensively into v2 shape the first time v2 is absent, and is
+ * left on disk untouched by every mutator EXCEPT `reset()` — C4 fix: `reset()`
+ * clears BOTH `rtb.workspace.v2` AND `rtb.workspace.v1` (see the B3 fix on
+ * `reset()` below), so "Restablecer diseño" stays durable across a reload
+ * even when a Stage 1 value is still present. Outside of `reset()`, v1 is
+ * never written or removed.
  *
  * Gated by `uiStore.workspaceMode` (`'fixed' | 'dockable'`) — this store has
  * no notion of the mode flag itself, it only holds/persists placement data
@@ -260,8 +264,18 @@ function load(): Placement {
  * from a `dnd-kit` `onDragOver`/`onDragEnd` handler. No-op (returns the
  * input placement unchanged, by reference) if `panelId` is unknown.
  */
+function isValidColumn(c: number): boolean {
+  return Number.isInteger(c) && c >= 1 && c <= 5
+}
+
 export function movePanel(placement: Placement, panelId: string, targetColumn: number, targetIndex: number): Placement {
-  if (!(panelId in placement)) return placement
+  // T1 fix: an out-of-range/non-integer `targetColumn` (e.g. a caller bug, or
+  // a future collision-strategy edge case) used to be accepted verbatim,
+  // silently placing a panel in a column that renders nowhere (invisible,
+  // unrecoverable without a manual reset). Guard here — the ONLY entry point
+  // that mutates `column` — so every caller (drag handlers, tests, future
+  // code) is protected without needing to duplicate the check.
+  if (!(panelId in placement) || !isValidColumn(targetColumn)) return placement
 
   const next: Placement = { ...placement, [panelId]: { ...placement[panelId], column: targetColumn } }
 
@@ -394,6 +408,50 @@ export function resolveDragMove(
   }
 
   return { sourceColumn, targetColumn, sameColumn, fromIndex, toIndex }
+}
+
+export type DragEndAction =
+  | { type: 'reorder'; column: number; fromIndex: number; toIndex: number }
+  | { type: 'move'; panelId: string; column: number; index: number }
+
+/**
+ * C1 (judgment-day round 1): the CORE decision logic of `handleDragEnd`
+ * (`TradingPage.tsx`), extracted as a pure, framework-free function so it's
+ * directly unit-testable — no dnd-kit `DragEndEvent`/`DndContext` needed
+ * (jsdom has no reliable pointer sensor, per design's Testing Strategy note).
+ *
+ * Wraps `resolveDragMove` and decides WHICH single store action the caller
+ * should dispatch, if any:
+ *   - `overId === null` (drop resolved to no collision at all, e.g. I2's
+ *     out-of-bounds cancel) -> `null` (no-op).
+ *   - unresolvable `resolveDragMove` (unknown active panel, unresolvable
+ *     `overId`, self-drop) -> `null` (no-op).
+ *   - same-column, but the resolved index is a no-op (dropped on itself, or
+ *     `over` wasn't found among siblings and already at that position) ->
+ *     `null`.
+ *   - same-column, real reorder -> `{ type: 'reorder', ... }`.
+ *   - cross-column -> `{ type: 'move', ... }`.
+ *
+ * The caller (`TradingPage.tsx`'s `handleDragEnd`) is a thin adapter: read
+ * the event, call this, dispatch the ONE matching store action.
+ */
+export function resolveDragEndAction(
+  placement: Placement,
+  colVisible: Record<number, boolean> | undefined,
+  activeId: string,
+  overId: string | null,
+): DragEndAction | null {
+  if (overId === null) return null
+
+  const res = resolveDragMove(placement, colVisible, activeId, overId)
+  if (!res) return null
+
+  if (res.sameColumn) {
+    if (res.fromIndex === -1 || res.toIndex === res.fromIndex) return null
+    return { type: 'reorder', column: res.targetColumn, fromIndex: res.fromIndex, toIndex: res.toIndex }
+  }
+
+  return { type: 'move', panelId: activeId, column: res.targetColumn, index: res.toIndex }
 }
 
 /**
