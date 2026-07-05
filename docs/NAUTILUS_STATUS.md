@@ -122,22 +122,46 @@ Hasta entonces, **paper/testnet cubre la fidelidad de fills** para los finalista
 completo pero **hard-gated OFF**. Construir el carril NO desbloqueó capital real — sigue
 requiriendo evidencia sostenida de testnet + arming manual explícito del operador.
 
-**Cadena de 4 gates en `assert_mainnet_safe`** (`backend_nautilus/live/execution_gate.py`),
-invocada antes de instanciar `TradingNode` en la rama `elif args.mainnet_exec:` de
-`scripts/run_live_nautilus.py`:
+**Cadena canónica de 5 gates fail-closed** — 3 gates puros de config viven DENTRO de
+`assert_mainnet_safe()` (`backend_nautilus/live/execution_gate.py`); los otros 2 se
+aplican en el call site de `scripts/run_live_nautilus.py`, ANTES de instanciar
+`TradingNode` en la rama `elif args.mainnet_exec:`. Esta es la framing canónica —
+si otro doc/código dice "4 gates" o mete el confirm-token dentro de
+`assert_mainnet_safe`, ese texto está desactualizado; el docstring de
+`execution_gate.py` es la fuente de verdad del código.
+
+Gates 1-3 — dentro de `assert_mainnet_safe(environment, evidence_path, min_sessions)`:
 
 1. `environment` resuelve a `LIVE`/mainnet (no `TESTNET`, no `None`).
 2. `MAINNET_EXEC_ENABLED=true`.
-3. `validate_mainnet_evidence(path, min_sessions)` valida `MAINNET_EVIDENCE_PATH`
-   (default `logs/mainnet_evidence.json`) contra el schema `{"sessions": [{"net_pnl_usdt", "ended_at", "mode": "testnet"}, ...]}`
-   y cuenta sesiones netas positivas `>= MAINNET_MIN_TESTNET_SESSIONS` (default 20;
-   **el operador fija N, el gate nunca lo pinea en código**).
-4. (fuera de `assert_mainnet_safe`, mismo call site) `--confirm-mainnet <token>` debe
-   matchear `MAINNET_CONFIRM_TOKEN` — si falta o no matchea, `sys.exit(2)` antes de
-   construir cualquier cliente.
+3. `validate_mainnet_evidence(evidence_path, min_sessions)` retorna `True` — valida
+   `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`) contra el schema
+   `{"sessions": [{"net_pnl_usdt", "ended_at", "mode": "testnet"}, ...]}`. Cada sesión
+   contada DEBE tener `mode == "testnet"` (sesión `"mainnet"`/`"backtest"`/sin `mode`
+   se descarta, nunca cuenta). Cuenta sesiones netas positivas
+   `>= max(MAINNET_MIN_TESTNET_SESSIONS, 1)` (default 20; **el operador fija N, el gate
+   nunca lo pinea en código**). `MAINNET_MIN_TESTNET_SESSIONS <= 0` es tratado como
+   mis-configuración y **nunca** auto-pasa (fail-closed, no "sin requisito").
 
-Cualquier gate que falla → `sys.exit(2)`, ningún `TradingNode` se construye, y el mensaje
-de error identifica el gate sin revelar valores de `BINANCE_API_KEY`/`BINANCE_API_SECRET`.
+Gates 4-5 — en el call site (`scripts/run_live_nautilus.py`, fuera de
+`assert_mainnet_safe`), estrictamente DESPUÉS de que gates 1-3 pasan:
+
+4. `check_mainnet_confirm_token(args.confirm_mainnet, MAINNET_CONFIRM_TOKEN)` —
+   comparación constant-time (`hmac.compare_digest`); si falta cualquiera de los dos
+   valores o no matchean, `sys.exit(2)` antes de construir cualquier cliente.
+5. `MAINNET_EXEC_DRY_RUN` handling: si no es explícitamente `"false"`, el gate queda
+   `dry_run=True` (cero órdenes) — pass-through seguro, no un exit. Solo
+   `MAINNET_EXEC_DRY_RUN=false` arma el envío real.
+
+Cualquier gate que falla → `sys.exit(2)` (gates 1-4) o queda en dry-run (gate 5); ningún
+`TradingNode` se construye si falla 1-4, y el mensaje de error identifica el gate sin
+revelar valores de `BINANCE_API_KEY`/`BINANCE_API_SECRET`.
+
+**La cadena mainnet además REQUIERE `--session-id`** (JD round-1 fix F6): sin él,
+`_resolve_session_paths` retorna los paths singleton legacy (compartidos con la
+sesión paper); un run mainnet sin `--session-id` sería rechazado antes de construir
+el `TradingNode`, para que el estado/kill-switch de mainnet nunca colisione con el
+de paper.
 
 **Flags/env confirmados en código** (`scripts/run_live_nautilus.py`, `backend_nautilus/live/config.py`):
 
@@ -164,17 +188,37 @@ y viceversa.
 valor de `mode` (`"real"`, `"mainnet"`, etc.) → HTTP 400 antes de spawnear un subprocess.
 El arming mainnet es exclusivamente CLI + variables de entorno del operador.
 
-**Reconciliación de posición real**: `_reconcile_real_state` (sibling de
-`_reconcile_paper_state`) lee el portfolio real del exchange al reiniciar con
-`--real`/`--mainnet-exec`. Caso 2 (posición persistida OPEN + portfolio OPEN pero
-side/qty no matchean) aplica política de **refuse-to-arm**: WARNING fuerte, NO adopta
-silenciosamente ningún estado, requiere ack del operador. Los paths paper/testnet nunca
-ejecutan esta reconciliación.
+**Reconciliación de posición real — FAIL-CLOSED**: `_reconcile_real_state` (sibling de
+`_reconcile_paper_state`) intenta leer el portfolio real del exchange al reiniciar con
+`--real`/`--mainnet-exec`, pero esa lectura ocurre ANTES de `node.run()` — Nautilus
+todavía no corrió la reconciliación de venue/cuenta en ese punto, así que el resultado
+NO es una señal confiable del estado real del exchange (puede leer flat aunque haya
+una posición real abierta). Por eso, a diferencia de `_reconcile_paper_state`, esta
+función **nunca** auto-resume ni auto-flatten una posición real: **CUALQUIER posición
+persistida en el restart** (independientemente de lo que reporte esa lectura pre-run)
+hace que el carril **rehúse armarse** (`RealReconciliationRefusedError` → WARNING
+fuerte → snapshot de diagnóstico `status=reconciliation_refused` en el snapshot de la
+sesión → `sys.exit(2)`, todo antes de `node.run()`). El mismo refuse-to-arm aplica a la
+anomalía "sin estado persistido pero el portfolio pre-run reporta OPEN". El único caso
+que arma automáticamente es el fresh-start genuino (sin posición persistida, portfolio
+pre-run flat). El resume real mid-trade (reconciliación post-`node.run()` contra el
+venue real) es un **follow-up documentado de Paso 5**, no implementado hoy. Los paths
+paper/testnet nunca ejecutan esta reconciliación.
 
 **Fidelity/determinismo**: el carril mainnet es un no-op total en backtest — no se
 importa ni instancia durante `BacktestEngine` runs. Mismo patrón que el mecanismo de
 rechazo de exits en testnet. `pytest backend/tests/test_backtest_determinism.py` no se ve
 afectado (sin cambios en indicadores/señales/replay).
+
+**Limitaciones conocidas antes de armar capital real** (detalle completo en
+`docs/STRATEGY_PROMOTION_WORKFLOW.md` Step 5 "Known limitations"): `account_status.connected`
+refleja liveness del kernel Nautilus (`node.is_running`), no salud del socket del venue;
+`balance`/`equity` y el baseline del kill-switch son el ledger INTERNO de la estrategia, no
+una consulta real de cuenta; la API FastAPI de live NO tiene autenticación (nunca exponer
+más allá de loopback); `logs/mainnet_evidence.json` es curado por el operador y solo se
+valida shape/mode/count, sin atadura criptográfica a sesiones testnet reales. Ninguna de
+estas bloquea que el módulo gateado se mergee, pero todas deben revisarse antes de
+`MAINNET_EXEC_ENABLED=true` con capital real.
 
 ## 5. Roadmap por fases
 

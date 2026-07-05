@@ -101,19 +101,34 @@
 
 ### Phase 3.1 — RED: reconciliation matrix tests
 
-- [x] 3.1.1 Create `backend_nautilus/tests/test_reconcile_real_state.py` covering the 4-case table (mirrors `_reconcile_paper_state` test structure, mocked real-portfolio reads, no network):
-  - `test_no_persisted_no_portfolio_position_noop` — clean restart, no state either side → strategy stays flat, no reconciliation event
-  - `test_persisted_open_portfolio_matches_resumes` — Case 2: persisted OPEN + portfolio OPEN, side+qty match → `reconcile_resume`, strategy state set from venue-reported position (side, qty, avg entry)
-  - `test_persisted_open_portfolio_mismatch_refuses_to_arm` — Case 2 mismatch (side or qty differ) → refuse-to-arm policy: loud WARNING logged, strategy does NOT silently adopt either state, explicit "needs operator ack" flag/exception surfaced
-  - `test_persisted_open_portfolio_flat_flags_stale` — persisted OPEN but portfolio reports flat → stale-state warning, strategy reconciles to flat (not adopting stale local state)
+> **Superseded by JD round-1 fix F1**: the original plan below called for a Case-2
+> "persisted matches portfolio → resume" branch. Implementation revealed the pre-run
+> portfolio read (`_read_real_portfolio_position`, called before `node.run()`) is
+> provably untrustworthy — Nautilus only populates `node.portfolio` from the real
+> venue AFTER `node.run()` connects — so trusting it to decide "resume" would risk
+> real capital on a stale/incorrect read. The shipped policy is **fail-closed**: ANY
+> persisted open position (match, mismatch, or unknown) refuses to arm; only a
+> genuinely clean fresh start proceeds. Real mid-trade RESUME is deferred to a
+> documented Step-5 follow-up (post-`node.run()` venue reconciliation). The actual
+> test names below (`backend_nautilus/tests/test_reconcile_real_state.py`) reflect
+> this fail-closed contract, not the original resume-on-match plan.
+
+- [x] 3.1.1 Create `backend_nautilus/tests/test_reconcile_real_state.py` covering the fail-closed decision table (mirrors `_reconcile_paper_state` test structure, mocked real-portfolio reads, no network):
+  - `test_no_persisted_no_portfolio_position_noop` — clean restart, no state either side → strategy stays flat, arms normally, no refusal
+  - `test_persisted_open_refuses_to_arm_even_when_portfolio_matches` — persisted OPEN and the (unreliable) pre-run portfolio read reports a matching OPEN position → still refuses to arm (`RealReconciliationRefusedError`); the read is never trusted, match or not
+  - `test_persisted_open_portfolio_mismatch_refuses_to_arm` — persisted OPEN, portfolio read reports a mismatched OPEN position → refuses to arm
+  - `test_persisted_open_portfolio_flat_refuses_to_arm` — persisted OPEN, portfolio read reports flat → refuses to arm (the flat read is not trusted either — it could be the same pre-run blind spot)
+  - `test_no_persisted_portfolio_open_anomaly_refuses_to_arm` — no persisted state, portfolio read reports OPEN (anomaly) → refuses to arm, never silently adopted
+  - `test_ac_invariant_violation_raises_runtime_error_on_fresh_start` — A+C reconciliation invariant backstop (defense-in-depth `RuntimeError`, not a bare `assert`, survives `python -O`)
   - `test_paper_and_testnet_paths_never_call_real_reconciliation` — assert `_reconcile_real_state` is not imported/invoked when running the paper or testnet-exec code path (module-level guard or call-site assertion)
+  - `test_refusal_exits_2_writes_snapshot_and_never_touches_node_run` / `test_anomaly_refusal_also_exits_2` / `test_fresh_start_returns_normally_no_exit` — `_handle_mainnet_reconciliation` wrapper: refusal writes a `status: "reconciliation_refused"` diagnostic snapshot and `sys.exit(2)` strictly BEFORE `node.run()`; fresh start returns normally with no exit
 - [x] 3.1.2 Confirm RED: run the file, expect `ImportError`/`AttributeError` for `_reconcile_real_state` (not yet defined).
 
-### Phase 3.2 — GREEN: implement `_reconcile_real_state`
+### Phase 3.2 — GREEN: implement `_reconcile_real_state` (fail-closed)
 
-- [x] 3.2.1 In `scripts/run_live_nautilus.py`, add `_reconcile_real_state(...)` as a sibling function of `_reconcile_paper_state` (~line 488) — same 4-case decision table, but sources `portfolio_position` from a real exchange portfolio read (`node.portfolio` / mainnet exec-client account query) instead of the local paper snapshot. On Case-2 mismatch, implement the documented flat-restart-refusal policy: log a loud `WARNING`, do NOT auto-adopt either state, and raise/flag a refuse-to-arm condition that blocks further strategy signal evaluation until the operator acknowledges.
-- [x] 3.2.2 Wire the call site: invoke `_reconcile_real_state(...)` in the mainnet branch only, at the equivalent point where `_reconcile_paper_state(...)` is called (~line 1761) in the paper path — after `assert_mainnet_safe` passes and the `TradingNode` is built, before strategy signal evaluation resumes.
-- [x] 3.2.3 Run reconciliation tests GREEN: `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_reconcile_real_state.py -v` — all 5 tests pass, Sandbox/testnet paths untouched (confirm via existing `_reconcile_paper_state` tests remain green: `pytest backend_nautilus/tests/ -k reconcile -v`).
+- [x] 3.2.1 In `scripts/run_live_nautilus.py`, add `_reconcile_real_state(...)` as a sibling function of `_reconcile_paper_state` (~line 488) — sources `portfolio_position` from a real exchange portfolio read (`node.portfolio` / mainnet exec-client account query) instead of the local paper snapshot, but treats that read as UNRELIABLE pre-`node.run()`. Any persisted open position (regardless of what the read reports) raises `RealReconciliationRefusedError`; the anomaly case (no persisted state, portfolio reports OPEN) also raises. Only a genuinely clean fresh start proceeds. Implemented via `_handle_mainnet_reconciliation`, which catches the refusal, logs CRITICAL, writes a best-effort diagnostic snapshot, and hard-exits `sys.exit(2)` — strictly before `node.run()`.
+- [x] 3.2.2 Wire the call site: invoke `_handle_mainnet_reconciliation(...)` (which wraps `_reconcile_real_state`) in the mainnet branch only, strictly BEFORE `node.run()` is called — never after, since the refusal must prevent the engine from ever starting.
+- [x] 3.2.3 Run reconciliation tests GREEN: `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_reconcile_real_state.py -v` — all tests pass, Sandbox/testnet paths untouched (confirm via existing `_reconcile_paper_state` tests remain green: `pytest backend_nautilus/tests/ -k reconcile -v`).
 
 ---
 

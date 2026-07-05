@@ -229,7 +229,7 @@ RTB-Flow-v1.0/
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
 | Paso 6 | Sensibilidad y Robustez | ⏳ |
 | Paso 7 | Crear y probar estrategias | ⏳ |
-| Paso 8 | Motor de Ejecución (trading real) — carril `--real`/`--mainnet-exec` construido y **gateado OFF por defecto** (`assert_mainnet_safe` 4 gates + confirm-token; HTTP nunca arma mainnet). Requiere evidencia sostenida de testnet + arming manual del operador antes de operar con capital real. | **✅ construido, gateado** |
+| Paso 8 | Motor de Ejecución (trading real) — carril `--real`/`--mainnet-exec` construido y **gateado OFF por defecto** (cadena de 5 gates fail-closed: 3 dentro de `assert_mainnet_safe` + 2 en el call site — confirm-token, dry_run; HTTP nunca arma mainnet). Reconciliación al reiniciar es **fail-closed**: cualquier posición persistida/ambigua al reiniciar mainnet ⇒ el carril **rehúsa armarse** (resume real mid-trade es follow-up de Paso 5). Requiere evidencia sostenida de testnet + arming manual del operador antes de operar con capital real. | **✅ construido, gateado** |
 | Paso 9 | Paper Trading | ⏳ |
 | Paso 10 | Producción capital real | ⏳ |
 | Paso 11 | Dashboard avanzado + multi-bot | ⏳ |
@@ -255,12 +255,16 @@ ANTHROPIC_API_KEY=...
 # WARNING: these are STRICTLY SEPARATE from TESTNET_*/BINANCE_FUTURES_TESTNET_*
 # vars. No fallback exists between the two namespaces (enforced at the
 # scripts/run_live_nautilus.py call site + a startup mis-provisioning guard).
-# Enabling MAINNET_EXEC_ENABLED does NOT arm real orders by itself — it is one
-# of 4 fail-closed gates in assert_mainnet_safe() (env=LIVE, enabled=true,
-# evidence artifact valid, --confirm-mainnet token match). Defaults below
-# guarantee zero orders. NEVER commit real values for BINANCE_API_KEY/SECRET
-# or MAINNET_CONFIRM_TOKEN. See docs/STRATEGY_PROMOTION_WORKFLOW.md Step 5 and
-# docs/NAUTILUS_STATUS.md §4.3 for the full arming runbook.
+# Enabling MAINNET_EXEC_ENABLED does NOT arm real orders by itself. It is one
+# of 5 fail-closed gates in the canonical mainnet gate chain: 3 pure-config
+# gates live INSIDE assert_mainnet_safe() (env=LIVE, MAINNET_EXEC_ENABLED=true,
+# evidence artifact valid — check_mainnet_confirm_token is NOT one of them);
+# the other 2 (confirm-token match via check_mainnet_confirm_token, dry_run
+# default) are enforced at the runner call site in scripts/run_live_nautilus.py,
+# not inside assert_mainnet_safe(). Defaults below guarantee zero orders.
+# NEVER commit real values for BINANCE_API_KEY/SECRET or MAINNET_CONFIRM_TOKEN.
+# See docs/STRATEGY_PROMOTION_WORKFLOW.md Step 5 and docs/NAUTILUS_STATUS.md
+# §4.3 for the full arming runbook.
 MAINNET_EXEC_ENABLED=false
 MAINNET_EXEC_DRY_RUN=true
 MAINNET_MAX_POSITION_USDT=100

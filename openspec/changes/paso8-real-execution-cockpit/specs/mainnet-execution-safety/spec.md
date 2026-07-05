@@ -44,6 +44,28 @@ on anything NOT (mainnet AND enabled AND evidence-backed).
 - THEN the process exits with code 2 before `TradingNode` is instantiated
 - AND the error message identifies "evidence gate failed" without revealing key values
 
+#### Scenario: Evidence session with mode != "testnet" is never counted
+
+- GIVEN the evidence artifact's `sessions[]` list contains an entry with
+  `"mode": "mainnet"`, `"mode": "backtest"`, or a missing `mode` key
+- WHEN `validate_mainnet_evidence` evaluates that entry
+- THEN the entry is skipped and never counted toward the net-positive-session
+  total, even if its `net_pnl_usdt` is positive
+
+#### Scenario: min_sessions <= 0 is a mis-configuration, never an auto-pass
+
+- GIVEN `MAINNET_MIN_TESTNET_SESSIONS` resolves to `0` or a negative value
+- WHEN `validate_mainnet_evidence` is called with that `min_sessions`
+- THEN it returns `False` unconditionally — a non-positive threshold MUST NEVER
+  be interpreted as "no requirement" / auto-pass
+
+#### Scenario: Required count is at least 1 even when min_sessions is 1
+
+- GIVEN `MAINNET_MIN_TESTNET_SESSIONS=1` and an evidence artifact with an empty
+  `sessions[]` list
+- WHEN `validate_mainnet_evidence` runs
+- THEN it returns `False` (an empty list can never satisfy `>= max(min_sessions, 1)`)
+
 #### Scenario: All three gates satisfied — assertion passes
 
 - GIVEN environment resolves to mainnet, `MAINNET_EXEC_ENABLED=true`, and a valid
@@ -177,30 +199,77 @@ refused before any subprocess is spawned.
 
 ---
 
-### Requirement: Real Position Reconciliation On Restart
+### Requirement: Real Position Reconciliation On Restart Is Fail-Closed (Refuse-To-Arm)
 
-On a mainnet-armed restart, the runner MUST read the real exchange portfolio (via
-the mainnet exec client's account/position query) to reconcile any mid-trade open
-position, mirroring the intent of `_reconcile_paper_state` but reading real venue
-state instead of the local paper snapshot. This path MUST be exercised only when
-`--real`/`--mainnet-exec` is active; the paper and testnet Sandbox paths remain
-unaffected and continue to never exercise this reconciliation logic.
+On a mainnet-armed restart, the runner attempts a best-effort read of the real
+exchange portfolio (`_read_real_portfolio_position`, via `node.portfolio`) BEFORE
+`node.run()` is called. Because Nautilus's venue/account reconciliation only
+populates `node.portfolio` from the real exchange AFTER `node.run()` starts the
+engine and connects, this pre-run read is NOT a trustworthy signal of the true
+venue state — it may report "flat" even when a real position is genuinely open.
+Given that limitation, `_reconcile_real_state` (the mainnet sibling of
+`_reconcile_paper_state`) MUST NEVER auto-resume and MUST NEVER auto-flatten a
+real position based on that unreliable read. Instead it MUST refuse to arm
+(raise `RealReconciliationRefusedError`) whenever the startup state is anything
+other than a genuinely clean fresh start:
 
-#### Scenario: Mid-trade restart reconciles an open real position
+1. No persisted position AND the pre-run portfolio read reports flat: fresh
+   start — the only case that proceeds automatically to strategy signal
+   evaluation.
+2. ANY persisted open position exists (regardless of what the unreliable
+   pre-run portfolio read reports): mid-trade mainnet restart — REFUSE TO ARM.
+3. No persisted position, but the pre-run portfolio read reports an open
+   position (anomaly given the read's documented pre-run limitation): REFUSE
+   TO ARM — never silently adopted as authoritative.
 
-- GIVEN the runner crashed or was restarted while a mainnet position was open
-- WHEN the runner restarts with `--real`/`--mainnet-exec` and passes all mainnet gates
-- THEN the runner queries the real exchange portfolio before resuming strategy logic
-- AND the strategy's internal position state is reconciled to match the real
-  exchange-reported position (quantity, side, average entry)
+On refusal, the runner MUST (in order, before any `node.run()` call): log a
+CRITICAL/loud WARNING identifying the refusal reason; persist a best-effort
+diagnostic snapshot to the session's snapshot file (at minimum
+`{"status": "reconciliation_refused", "reason": ..., "persisted_position": ...,
+"portfolio": "OPEN"|"FLAT", "mode": "mainnet"}`) so the cockpit has observability
+into why the node did not arm; and hard-exit with `sys.exit(2)`. This path MUST
+be exercised only when `--real`/`--mainnet-exec` is active; the paper and
+testnet Sandbox paths remain unaffected and continue to use their existing
+(non-fail-closed) reconciliation behavior.
 
-#### Scenario: Clean restart with no open position — reconciliation is a no-op
+**Non-goal / Step-5 follow-up**: a trustworthy real mid-trade RESUME — i.e.
+reconciling the strategy's internal state to match a genuinely confirmed real
+open position, via a POST-`node.run()` venue reconciliation read (once Nautilus
+has actually connected and reconciled the account) — is explicitly OUT OF SCOPE
+for this change. It is deferred to a documented Step-5 follow-up. Until that
+follow-up ships, any real mid-trade restart requires manual operator
+intervention (flatten/verify on the exchange, or start a fresh session).
 
-- GIVEN the runner restarts with `--real`/`--mainnet-exec` and no position is open
-  on the real exchange
+#### Scenario: Fresh start with no persisted position and a flat pre-run read — arms automatically
+
+- GIVEN the runner restarts with `--real`/`--mainnet-exec`, no position is
+  persisted from a prior session, and the pre-run portfolio read reports flat
 - WHEN the reconciliation step runs
-- THEN the strategy's internal position state remains flat (no position) and no
-  spurious reconciliation event is emitted
+- THEN the strategy's internal position state remains flat, no
+  `RealReconciliationRefusedError` is raised, and `node.run()` proceeds
+
+#### Scenario: Any persisted open position on restart — refuse to arm
+
+- GIVEN the runner crashed or was restarted while a mainnet position was
+  persisted as open (regardless of what the pre-run portfolio read reports:
+  flat, matching, or mismatched)
+- WHEN the runner restarts with `--real`/`--mainnet-exec` and passes all
+  mainnet gates
+- THEN `_reconcile_real_state` raises `RealReconciliationRefusedError` BEFORE
+  `node.run()` is called
+- AND a diagnostic snapshot with `status: "reconciliation_refused"` is written
+  to the session's snapshot file
+- AND the process hard-exits with `sys.exit(2)` — no strategy signal evaluation
+  ever runs
+
+#### Scenario: Portfolio-open anomaly with no persisted state — refuse to arm
+
+- GIVEN no position is persisted from a prior session, but the pre-run
+  portfolio read reports an open position
+- WHEN the reconciliation step runs
+- THEN `_reconcile_real_state` raises `RealReconciliationRefusedError` and the
+  process hard-exits with `sys.exit(2)` before `node.run()` — the reported
+  position is never silently adopted as authoritative
 
 #### Scenario: Paper and testnet paths never exercise real reconciliation
 
@@ -209,6 +278,31 @@ unaffected and continue to never exercise this reconciliation logic.
 - THEN the real-portfolio reconciliation path is not invoked; the existing
   `_reconcile_paper_state` (paper) or its testnet-scoped equivalent behavior is
   unaffected
+
+---
+
+### Requirement: Mainnet Lane Requires A Dedicated `--session-id`
+
+The mainnet lane MUST refuse to start when launched without `--session-id`. Without
+it, `_resolve_session_paths` would return the legacy singleton file paths shared
+with the default paper session, letting mainnet state, snapshot, and kill-switch
+files collide with paper's. This check MUST run before any client/`TradingNode`
+build.
+
+#### Scenario: Mainnet without --session-id refuses to start
+
+- GIVEN `--real`/`--mainnet-exec` is set and `--session-id` is omitted
+- WHEN the runner starts
+- THEN the process refuses to proceed (error identifying the missing
+  `--session-id`) before any client or `TradingNode` is built
+
+#### Scenario: Mainnet with --session-id isolates its files
+
+- GIVEN `--real`/`--mainnet-exec` is set together with a unique `--session-id`
+- WHEN the runner starts
+- THEN state/snapshot/stop/flatten files are written under
+  `logs/sessions/<session-id>/`, never the legacy singleton paths used by the
+  default paper session
 
 ---
 
