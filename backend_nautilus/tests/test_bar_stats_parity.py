@@ -17,6 +17,7 @@ Tests:
 """
 from __future__ import annotations
 
+import math
 import random
 import time
 from pathlib import Path
@@ -515,3 +516,130 @@ class TestBarStatsNoWallClock:
 
         assert not wall_clock_called, \
             f"time.time() was called {len(wall_clock_called)} times — I-7 violated"
+
+
+# ---------------------------------------------------------------------------
+# Test 10 (forensic gap T1): independent-truth OHLC / range_pct / buy_sell_ratio
+#
+# Forensic audit finding: `_assert_bar_stats_parity` (above) SKIPS the
+# `_current`/`_last` keys, so `open/high/low/close/range_pct/buy_sell_ratio`
+# are never checked against an independently hand-computed expected value —
+# only against another instance of the *same* formula (ref-vs-cache). This
+# closes that gap by feeding trades at KNOWN prices/volumes/sides directly
+# through the REAL BarStatsCalculator (no reimplementation) and asserting the
+# exact hand-derived numbers.
+# ---------------------------------------------------------------------------
+
+class TestBarStatsIndependentTruthOHLC:
+    def test_ohlc_range_pct_buy_sell_ratio_hand_computed(self):
+        """One 5m bar, 4 trades at known prices/sides — assert hand-computed truth.
+
+        Trades (all inside the same 5m period, no boundary crossed):
+          1. price=100, qty=0.5, aggressor=BUY  (is_buyer_maker=False) -> open
+          2. price=105, qty=0.3, aggressor=BUY  (is_buyer_maker=False) -> new high
+          3. price=95,  qty=0.2, aggressor=SELL (is_buyer_maker=True)  -> new low
+          4. price=102, qty=0.4, aggressor=SELL (is_buyer_maker=True)  -> close
+
+        Hand-computed expected values:
+          open  = 100 (first trade price)
+          high  = 105 (max price)
+          low   = 95  (min price)
+          close = 102 (last trade price)
+          range_pct = (high - low) / open * 100 = (105 - 95) / 100 * 100 = 10 / 100 * 100 = 10.0
+          buy_volume  = 0.5 + 0.3 = 0.8   (is_buyer_maker=False trades)
+          sell_volume = 0.2 + 0.4 = 0.6   (is_buyer_maker=True trades)
+          buy_sell_ratio = buy_volume / sell_volume = 0.8 / 0.6 = 1.333333... -> round(., 4) = 1.3333
+        """
+        tf = "5m"
+        base_ms = 1_735_689_600_000  # 2025-01-01 00:00 UTC, on a 5m boundary
+
+        master = BarStatsCalculator()
+
+        trades = [
+            {"timestamp": base_ms + 0,    "price": 100.0, "quantity": 0.5, "is_buyer_maker": False},
+            {"timestamp": base_ms + 1000, "price": 105.0, "quantity": 0.3, "is_buyer_maker": False},
+            {"timestamp": base_ms + 2000, "price": 95.0,  "quantity": 0.2, "is_buyer_maker": True},
+            {"timestamp": base_ms + 3000, "price": 102.0, "quantity": 0.4, "is_buyer_maker": True},
+        ]
+
+        result = None
+        for trade in trades:
+            result = master.update_trade(trade)
+
+        current = result[tf][f"bar_stats_{tf}_current"]
+
+        assert current["open"] == 100.0
+        assert current["high"] == 105.0
+        assert current["low"] == 95.0
+        assert current["close"] == 102.0
+
+        expected_range_pct = (105.0 - 95.0) / 100.0 * 100  # == 10.0
+        assert current["range_pct"] == pytest.approx(expected_range_pct, abs=1e-9)
+        assert current["range_pct"] == pytest.approx(10.0, abs=1e-9)
+
+        expected_buy_volume = 0.5 + 0.3   # == 0.8
+        expected_sell_volume = 0.2 + 0.4  # == 0.6
+        assert current["buy_volume"] == pytest.approx(expected_buy_volume, abs=1e-9)
+        assert current["sell_volume"] == pytest.approx(expected_sell_volume, abs=1e-9)
+
+        expected_bsr = round(expected_buy_volume / expected_sell_volume, 4)  # 0.8/0.6 -> 1.3333
+        assert expected_bsr == pytest.approx(1.3333, abs=1e-4)
+        assert current["buy_sell_ratio"] == pytest.approx(expected_bsr, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Test 11 (forensic gap T2): doji / zero-range regression lock
+#
+# `range_pct` divides by OPEN, not by range (high-low). A doji (high==low)
+# must produce range_pct==0.0 through the numerator being 0, not through any
+# div-by-zero path. This pins that behavior so a future refactor that swaps
+# the denominator to range can't silently reintroduce an inf/nan.
+# ---------------------------------------------------------------------------
+
+class TestBarStatsDojiZeroRange:
+    def test_doji_zero_range_pct_and_finite_buy_sell_ratio(self):
+        """All trades at the same price (doji) -> range_pct==0.0, ratio finite.
+
+        Trades (all inside the same 5m period, same price, all aggressive BUYS):
+          1. price=100, qty=1.0, aggressor=BUY (is_buyer_maker=False)
+          2. price=100, qty=0.5, aggressor=BUY (is_buyer_maker=False)
+
+        Hand-computed expected values:
+          open == high == low == close == 100 (doji: single price for all trades)
+          range_pct = (high - low) / open * 100 = (100 - 100) / 100 * 100 = 0 / 100 * 100 = 0.0
+          buy_volume  = 1.0 + 0.5 = 1.5
+          sell_volume = 0.0                       (no is_buyer_maker=True trades)
+          buy_sell_ratio = 0.0 (guard path: sell_volume > 0 is False -> 0.0, NOT div-by-zero)
+        """
+        tf = "5m"
+        base_ms = 1_735_689_600_000
+
+        master = BarStatsCalculator()
+
+        trades = [
+            {"timestamp": base_ms + 0,    "price": 100.0, "quantity": 1.0, "is_buyer_maker": False},
+            {"timestamp": base_ms + 1000, "price": 100.0, "quantity": 0.5, "is_buyer_maker": False},
+        ]
+
+        result = None
+        for trade in trades:
+            result = master.update_trade(trade)
+
+        current = result[tf][f"bar_stats_{tf}_current"]
+
+        assert current["open"] == 100.0
+        assert current["high"] == 100.0
+        assert current["low"] == 100.0
+        assert current["close"] == 100.0
+
+        assert current["range_pct"] == 0.0
+        assert math.isfinite(current["range_pct"]), "range_pct must never be inf/nan on a doji bar"
+
+        expected_buy_volume = 1.0 + 0.5  # == 1.5
+        assert current["buy_volume"] == pytest.approx(expected_buy_volume, abs=1e-9)
+        assert current["sell_volume"] == 0.0
+
+        # sell_volume == 0 -> guard path returns 0.0, not a div-by-zero inf/nan
+        assert current["buy_sell_ratio"] == 0.0
+        assert math.isfinite(current["buy_sell_ratio"]), \
+            "buy_sell_ratio must never be inf/nan when sell_volume==0"
