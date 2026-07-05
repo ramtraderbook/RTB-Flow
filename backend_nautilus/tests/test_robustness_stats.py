@@ -134,6 +134,30 @@ class TestBootstrap:
             if isinstance(value, float):
                 assert type(value) is float
 
+    def test_max_drawdown_finite_when_cumulative_loss_exceeds_capital(self):
+        """E1 (judgment-day round 2): a resampled path whose cumulative loss
+        drives the running peak (and/or equity) to <= 0 must never poison
+        the drawdown with inf/nan — `running_peak <= 0` used to divide by a
+        non-positive number with no guard."""
+        from backend_nautilus.analysis.stats.bootstrap import _max_drawdown_pct
+
+        # Peak stays positive at capital, but the path dives deep negative
+        # (liquidation-style loss exceeding initial capital several times over).
+        pnl_path = np.array([-500.0, -600.0, -2000.0])
+        dd = _max_drawdown_pct(pnl_path, initial_capital=1000.0)
+        assert math.isfinite(dd)
+        assert 0.0 <= dd <= 100.0
+
+    def test_max_drawdown_finite_when_running_peak_starts_non_positive(self):
+        """Even the FIRST equity point (== running_peak[0]) can be <= 0 when
+        initial_capital is small and the first trade is a large loss."""
+        from backend_nautilus.analysis.stats.bootstrap import _max_drawdown_pct
+
+        pnl_path = np.array([-50.0, -10.0, 5.0])
+        dd = _max_drawdown_pct(pnl_path, initial_capital=10.0)
+        assert math.isfinite(dd)
+        assert 0.0 <= dd <= 100.0
+
 
 # ── A3 — montecarlo ──────────────────────────────────────────────────────────
 
@@ -195,6 +219,24 @@ class TestMonteCarlo:
         for value in dataclasses.asdict(block).values():
             if isinstance(value, float):
                 assert type(value) is float
+
+    def test_max_drawdown_finite_when_cumulative_loss_exceeds_capital(self):
+        """E1 (judgment-day round 2) mirror of the bootstrap.py guard —
+        montecarlo.py has its own copy of `_max_drawdown_pct`."""
+        from backend_nautilus.analysis.stats.montecarlo import _max_drawdown_pct
+
+        pnl_path = np.array([-500.0, -600.0, -2000.0])
+        dd = _max_drawdown_pct(pnl_path, initial_capital=1000.0)
+        assert math.isfinite(dd)
+        assert 0.0 <= dd <= 100.0
+
+    def test_max_drawdown_finite_when_running_peak_starts_non_positive(self):
+        from backend_nautilus.analysis.stats.montecarlo import _max_drawdown_pct
+
+        pnl_path = np.array([-50.0, -10.0, 5.0])
+        dd = _max_drawdown_pct(pnl_path, initial_capital=10.0)
+        assert math.isfinite(dd)
+        assert 0.0 <= dd <= 100.0
 
 
 # ── A4 — dsr ──────────────────────────────────────────────────────────────────
