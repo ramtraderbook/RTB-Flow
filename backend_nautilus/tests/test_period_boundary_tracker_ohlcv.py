@@ -18,11 +18,16 @@ PeriodBoundaryTracker and emits that instead. The fidelity anchor is
 accumulation must reproduce the SAME open/high/low/close/volume for the same
 trade stream — this guarantees backtest-vs-live and seed-vs-replay parity.
 
-IMPORTANT: the ts_event stamping convention (period_start * 1_000_000, NOT
-period_start + duration like bars_from_df) is INTENTIONALLY left unchanged —
-it is pinned by test_vwap_multiperiod_parity.py:538 (B.7) and
-VwapMultiperiodActor's -1day compensation depends on it. This test suite only
-asserts on OHLCV/volume fields, never on ts_event.
+IMPORTANT: the ts_event stamping formula (`self._period_start[tf] * 1_000_000`,
+computed AFTER `feed()` mutates `_period_start[tf]` forward to the NEW
+period) is INTENTIONALLY left unchanged — it is pinned by
+test_vwap_multiperiod_parity.py:538 (B.7) and VwapMultiperiodActor's -1day
+compensation depends on it. In the CONTIGUOUS (no-gap) case this is
+numerically EQUAL to `bars_from_df`'s `period_start + dur_ms` convention (both
+land on the closed period's end), NOT a categorical difference — they only
+diverge across a multi-period gap (see `PeriodBoundaryTracker.feed()`
+docstring and `test_empty_period_emits_zero_volume_fallback` below). This test
+suite only asserts on OHLCV/volume fields, never on ts_event.
 
 Run via .venv-nautilus ONLY:
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
@@ -199,26 +204,78 @@ class TestPeriodBoundaryTrackerRealOHLCV:
         assert not by_tf.get((4, BarAggregation.HOUR))
         assert not by_tf.get((1, BarAggregation.DAY))
 
+    def test_empty_period_emits_zero_volume_fallback(self) -> None:
+        """Pins `emit_bars`'s defensive `acc is None` fallback contract: a
+        closed TF with no accumulated trades degrades to a flat bar
+        (open=high=low=close=fallback_price, volume=0.0) instead of crashing
+        or emitting stale/garbage data.
+
+        This branch is NOT reachable through the normal feed()->emit_bars()
+        flow in practice (see `PeriodBoundaryTracker.feed()` docstring: the
+        boundary trade that triggers a close always re-seeds `_accum[tf]`
+        first, so it is never `None` by the time `emit_bars()` runs) — it
+        only fires if `emit_bars()` is called directly for a TF whose
+        `_closed_accum` was never populated, which is exercised here
+        directly to pin the graceful-degradation contract regardless.
+
+        Verdict (checked, not just asserted): a volume=0.0 bar reaching a
+        downstream consumer is SAFE, not a crash risk — both
+        VwapMultiperiodActor and VWAPActor's VWAP calculators
+        (`_calc_deque`/`_calc_deque_with_sd`) guard `total_v > 0` before
+        dividing, so a zero-volume bar degrades to vwap=None rather than a
+        ZeroDivisionError.
+        """
+        capture = _BarCapture()
+        last_price_ref = {"price": 12345.67}
+        tracker = PeriodBoundaryTracker([capture], INSTRUMENT_ID, last_price_ref)
+
+        base_ms = 1_735_689_600_000
+        tracker.initialize(base_ms)
+        # Bypass feed() entirely: call emit_bars() directly for a TF whose
+        # _closed_accum was never populated (the only way to actually reach
+        # the "acc is None" branch, since feed()'s own bookkeeping makes it
+        # unreachable via the normal flow).
+        tracker.emit_bars(["5m"], base_ms)
+
+        assert len(capture.bars) == 1
+        bar = capture.bars[0]
+        assert float(bar.open) == pytest.approx(12345.67)
+        assert float(bar.high) == pytest.approx(12345.67)
+        assert float(bar.low) == pytest.approx(12345.67)
+        assert float(bar.close) == pytest.approx(12345.67)
+        assert float(bar.volume) == pytest.approx(0.0), (
+            "empty-period fallback must emit volume=0.0, not a fabricated "
+            "volume=1.0 (the old flat-bar bug this fix replaced)"
+        )
+
     def test_parity_vs_bars_from_df_offline_groupby(self) -> None:
         """THE fidelity anchor: for a realistic synthetic trade stream, the
-        OHLCV emitted by the streaming PeriodBoundaryTracker must be
-        byte-identical (< 1e-9) to `catalog_helpers.bars_from_df`'s offline
-        groupby(open=first, high=max, low=min, close=last, volume=sum)
-        aggregation over the SAME trades, for every TF and every FULLY
-        CLOSED period. This guarantees seed-vs-replay and backtest-vs-live
-        parity (streaming Nautilus bars vs offline catalog bars)."""
+        OHLCV emitted by the streaming PeriodBoundaryTracker must match
+        `catalog_helpers.bars_from_df`'s offline groupby(open=first,
+        high=max, low=min, close=last, volume=sum) aggregation over the SAME
+        trades within float tolerance (< 1e-9 for price fields, < 1e-6 for
+        volume — NOT byte-identical, since volume is a running float sum and
+        can accumulate tiny floating-point error over many trades), for
+        every TF (5m/15m/1h/4h/1D — see the 4h/1D presence assertions below)
+        and every FULLY CLOSED period. This guarantees seed-vs-replay and
+        backtest-vs-live parity (streaming Nautilus bars vs offline catalog
+        bars)."""
         import random
 
         random.seed(42)
         base_ms = 1_735_689_600_000  # exact midnight UTC boundary for all TFs
-        n_trades = 2_000
-        # tick every ~7s on average -> crosses many 5m/15m/1h boundaries,
-        # a handful of 4h boundaries, within a bounded test runtime.
+        n_trades = 5_000
+        # tick every ~20s on average -> ~28h total span, so it crosses many
+        # 5m/15m/1h/4h boundaries AND at least one full 1D boundary (needs a
+        # trade to land in day 2 to close day 1's 1D period) — otherwise 4h
+        # and (especially) 1D bars never close and this "fidelity anchor"
+        # silently never actually compares them (see F3 finding: the old
+        # ~3.94h span never reached either).
         ts_ms = base_ms
         rows = []
         price = 68_000.0
         for _ in range(n_trades):
-            ts_ms += random.randint(1_000, 13_000)
+            ts_ms += random.randint(15_000, 25_000)
             price += random.uniform(-15.0, 15.0)
             # Round to the instrument's actual tick size (0.1, price_precision=1)
             # up front — this matches real BTCUSDT-PERP data and avoids a
@@ -263,6 +320,26 @@ class TestPeriodBoundaryTrackerRealOHLCV:
             stream_by_type[k].sort(key=lambda b: b.ts_event)
 
         assert stream_by_type, "streaming tracker produced no bars at all"
+
+        from nautilus_trader.model.enums import BarAggregation as _BarAgg
+
+        has_4h = any(
+            bt.spec.step == 4 and bt.spec.aggregation == _BarAgg.HOUR
+            for bt in stream_by_type
+        )
+        has_1d = any(
+            bt.spec.step == 1 and bt.spec.aggregation == _BarAgg.DAY
+            for bt in stream_by_type
+        )
+        assert has_4h, (
+            "fixture never closed a 4h bar — the parity anchor silently "
+            "skipped the 4h TF entirely (widen the fixture's time span)"
+        )
+        assert has_1d, (
+            "fixture never closed a 1D bar — the parity anchor silently "
+            "skipped the 1D TF entirely, which is exactly where float-"
+            "accumulation drift matters most (widen the fixture's time span)"
+        )
 
         compared_any = False
         for bar_type, stream_bars in stream_by_type.items():
