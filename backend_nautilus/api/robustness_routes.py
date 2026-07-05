@@ -191,10 +191,17 @@ async def run_robustness(body: RunBody) -> dict:
             ),
         )
 
+    # FIX 3 (judgment-day round 2 re-judge): the scope check above validated
+    # `resolved_source` (the realpath). Using the RAW `source_dir` string from
+    # here on would be a TOCTOU gap — a symlink/junction swap between the
+    # check and the use could escape the results root. Use the already-
+    # resolved, already-validated path for every downstream use (output_path
+    # AND the subprocess --input), never the raw request string again.
+
     job_id = f"rob_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     job = _RobustnessJob(
         job_id=job_id,
-        source_dir=source_dir,
+        source_dir=resolved_source,
         n_trials=body.n_trials,
         seed=body.seed,
         n_resamples=body.n_resamples,
@@ -209,7 +216,7 @@ async def run_robustness(body: RunBody) -> dict:
     # so one job's poll could return the other job's result. A distinct
     # filename per job_id removes the collision entirely (no locking/409
     # needed).
-    job.output_path = Path(source_dir) / f"robustness_{job_id}.json"
+    job.output_path = Path(resolved_source) / f"robustness_{job_id}.json"
 
     _LOGS_DIR.mkdir(exist_ok=True)
     job.log_path = _LOGS_DIR / f"robustness_{job_id}.log"
@@ -218,7 +225,7 @@ async def run_robustness(body: RunBody) -> dict:
     cmd = [
         nautilus_python,
         str(_CLI_SCRIPT),
-        "--input", source_dir,
+        "--input", resolved_source,
         "--n-trials", str(body.n_trials),
         "--seed", str(body.seed),
         "--n-resamples", str(body.n_resamples),

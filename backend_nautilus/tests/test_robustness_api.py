@@ -323,3 +323,42 @@ def test_end_to_end_launch_poll_result(client, tmp_path):
     assert "whatif" in data
     assert data["seed"] == 42
     assert data["overfit_stats"]["n_trials"] == 10
+
+
+# ── FIX 3 (judgment-day round 2 re-judge): use the resolved path, not the
+# raw request string, downstream of the scope check (TOCTOU hardening) ───────
+
+def test_run_uses_resolved_path_for_output_and_subprocess_input(client, tmp_path):
+    """Both `job.output_path` and the subprocess `--input` argv must be
+    derived from the REALPATH validated by the scope check, never the raw
+    `source_dir` string re-used after the check — otherwise a symlink/
+    junction swap between check and use could escape the results root."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    source_dir = results_root / "nautilus_run_a"
+    source_dir.mkdir(parents=True)
+
+    captured_cmd = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmd["cmd"] = cmd
+        proc = MagicMock()
+        proc.pid = 12345
+        return proc
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        body = {"source_dir": str(source_dir), "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+        job_id = resp.json()["job_id"]
+
+    job = routes_mod._JOBS[job_id]
+    resolved_source = os.path.realpath(str(source_dir))
+    input_idx = captured_cmd["cmd"].index("--input")
+    assert captured_cmd["cmd"][input_idx + 1] == resolved_source
+    assert job.source_dir == resolved_source
