@@ -7,7 +7,9 @@ Wall-clock discipline (2 wall-clock leaks):
   Fixed: Actor calls snapshot_window(now_ts_s=bar.ts_event/1e9) from on_bar.
 
 Publish cadence (R-4, I-3):
-- add_trade() called every tick (detection runs at 25ms internal gate).
+- add_trade() called every tick (detection now runs on EVERY trade — the
+  25ms internal analyze-gate was removed, see fix/sweep-analyze-every-trade;
+  it was dropping ~21% of real sweeps that formed+dissolved between samples).
 - get_all_indicators() called from on_trade_tick throttled at SWEEP_PUBLISH_THROTTLE_MS=250ms.
   This mirrors master module.py TRADE_PUBLISH_THROTTLE_S=0.25 gating _update_realtime_indicators.
   Old-path harness in test_sweep_parity MUST replicate this same 250ms gate (R-4).
@@ -170,7 +172,7 @@ class SweepActor(Actor):
             "timestamp": sim_ts_ms,   # sim-time ms (NOT wall-clock) — used by sweep detection window
         }
 
-        # Detection runs every tick (25ms internal gate inside add_trade)
+        # Detection runs on every tick (no internal analyze-gate anymore)
         self._calc.add_trade(trade_dict)
 
         # Throttled publish at 250ms sim-time (mirrors master TRADE_PUBLISH_THROTTLE_S=0.25)

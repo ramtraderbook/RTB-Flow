@@ -8,7 +8,6 @@ SWEEP_WINDOW_MS  = 100    # ms — ventana de agrupación de trades
 SWEEP_MIN_LEVELS = 3      # niveles de precio únicos mínimos para confirmar sweep
 SWEEP_MIN_VOLUME = 0.05   # BTC — volumen mínimo para considerar el sweep significativo
 SWEEP_DEBOUNCE_MS = 1000  # ms — evita registrar el mismo sweep múltiples veces
-SWEEP_ANALYZE_INTERVAL_MS = 25  # ms — reduce costo de análisis por trade sin perder señal útil
 
 # ── Clasificación de intensidad ────────────────────────────────────────────────
 # Un sweep se clasifica por su score de intensidad = volumen × niveles × rango_usd
@@ -67,7 +66,6 @@ class SweepDetector:
         self._recent_sweeps: deque = deque(maxlen=20)  # últimos 20 sweeps
         self._last_sweep: dict | None = None
         self._last_sweep_ts: float = 0.0
-        self._last_analyze_ts_ms: float = 0.0
 
         # Ventanas deslizantes de sweeps por duración
         # TODO: revisar maxlen — sweeps son raros (<1/s), valores son conservadores
@@ -101,11 +99,10 @@ class SweepDetector:
         while self._buffer and self._buffer[0]["ts"] < cutoff_buf:
             self._buffer.popleft()
 
-        if ts_ms - self._last_analyze_ts_ms < SWEEP_ANALYZE_INTERVAL_MS:
-            return None
-        self._last_analyze_ts_ms = ts_ms
-
-        # Limpiar ventanas deslizantes solo cuando toca analizar
+        # Analizar en CADA trade (sin gate de 25ms) — un sweep sub-25ms puede
+        # formarse y disolverse entre dos muestras de 25ms y quedar sin
+        # detectar si se gatea el análisis. El debounce de 1s más abajo sigue
+        # evitando registrar el mismo sweep dos veces.
         self._clean_windows(ts_ms)
 
         # Intentar detectar sweep en ventana de 100ms
