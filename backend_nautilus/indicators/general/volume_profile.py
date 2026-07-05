@@ -167,7 +167,9 @@ class _VPCalculator:
         # VPOC = nivel con mayor volumen. Tie-break determinístico por precio:
         # sorted_levels está ordenado ascendente por precio, y max() retorna el
         # PRIMER máximo en caso de empate, por lo que ante volumen igual gana
-        # siempre el precio más bajo (convención estándar), no el orden de arribo.
+        # el precio más bajo — elección del proyecto para determinismo (no hay
+        # convención universal de POC tie-break: plataformas difieren entre
+        # lowest/highest/closest-to-mid), no el orden de arribo.
         vpoc_price = max(sorted_levels, key=lambda x: x[1]["vol"])[0]
 
         # Value Area: expandir desde VPOC hasta 70%
