@@ -53,6 +53,11 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
     strategy screened here would silently run with an always-None depth
     module. No depth cache is ever built (design D2/D6; only a fresh Replay
     Nautilus is fidelity-correct for depth today).
+
+    Uses ``depth_actor_trust_tiers`` (depth-only subset), NOT the general
+    ``actor_trust_tiers`` — a changepoint-only plan is SCREENING-tier (never
+    self-promotable) but needs no depth feed at all, so it must never trip
+    this guard (Round-2 Judgment-Day regression fix; see actor_planner.py).
     """
     from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
     from backend_nautilus.signals.strategy_loader import load_strategies
@@ -68,9 +73,9 @@ def _raise_if_depth_actors_required(strategy_names: list[str], strategies_dir: s
     if not strategies:
         return
     plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
-    if not plan.actor_trust_tiers:
+    if not plan.depth_actor_trust_tiers:
         return
-    depth_actors = sorted(plan.actor_trust_tiers)
+    depth_actors = sorted(plan.depth_actor_trust_tiers)
     raise NautilusCacheDepthUnsupportedError(
         "The Nautilus-native cache (Cribado) evaluator does not support "
         "depth-dependent strategies.\n"

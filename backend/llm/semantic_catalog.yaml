@@ -6541,6 +6541,134 @@ orderflow:
       EMA del delta_1D al cierre de cada barra. Sin reset diario. Frío/plano durante
       los primeros ~30 bar-closes.
 
+  # --- Changepoint / BOCPD (motor Nautilus — ChangepointActor, Bayesian Online
+  # Changepoint Detection sobre delta_{tf} al cierre de cada barra). Adaptive
+  # order-flow regime-break trigger; SCREENING-tier only — nunca rankear/promover
+  # estrategias por su Cribado PnL/WR. Standalone: sin acoplamiento a
+  # MarketModeClassifier (market_mode.py). ---
+  - name: "changepoint_prob_5m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      P(r_t<=k | x_1:t) con k=CHANGEPOINT_SHORT_RUN_WINDOW (default 3) —
+      masa posterior BOCPD concentrada en run-lengths CORTOS del delta_5m
+      (probabilidad de ruptura de régimen, data-driven, [0,1]). Adaptive
+      order-flow regime-break trigger; SCREENING-tier only. Baja (cerca de
+      CHANGEPOINT_HAZARD_RATE) durante calma sostenida; sube marcadamente
+      hacia 1.0 en las barras siguientes a una ruptura dura, cruzando
+      CHANGEPOINT_DETECT_THRESHOLD (~0.5) para detección. NOTA: P(r_t=0) sola
+      (r=0 puntual) es una identidad algebraica degenerada bajo hazard
+      constante (siempre == H); esta clave usa la ventana de run-lengths
+      cortos en su lugar, que sí es data-driven.
+  - name: "changepoint_detected_5m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: trigger
+    data_type: bool
+    semantic_description: >
+      True si changepoint_prob_5m >= CHANGEPOINT_DETECT_THRESHOLD (default 0.5).
+      Adaptive order-flow regime-break trigger; SCREENING-tier only — nunca usar
+      su Cribado PnL/WR para rankear o promover estrategias.
+  - name: "changepoint_run_length_5m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      MAP run length (argmax_r P(r_t=r|x_1:t)) — barras desde la última ruptura
+      de régimen más probable del delta_5m. Colapsa hacia 0 tras una ruptura
+      dura; crece monotónicamente durante calma. SCREENING-tier only.
+  - name: "changepoint_prob_15m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Igual que changepoint_prob_5m pero sobre delta_15m (posterior BOCPD
+      independiente por TF). SCREENING-tier only.
+  - name: "changepoint_detected_15m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: trigger
+    data_type: bool
+    semantic_description: >
+      Igual que changepoint_detected_5m pero sobre delta_15m. SCREENING-tier only.
+  - name: "changepoint_run_length_15m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Igual que changepoint_run_length_5m pero sobre delta_15m. SCREENING-tier only.
+  - name: "changepoint_prob_1h"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Igual que changepoint_prob_5m pero sobre delta_1h (posterior BOCPD
+      independiente por TF). SCREENING-tier only.
+  - name: "changepoint_detected_1h"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: trigger
+    data_type: bool
+    semantic_description: >
+      Igual que changepoint_detected_5m pero sobre delta_1h. SCREENING-tier only.
+  - name: "changepoint_run_length_1h"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Igual que changepoint_run_length_5m pero sobre delta_1h. SCREENING-tier only.
+  - name: "changepoint_prob_4h"
+    horizon: intraday_long
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Igual que changepoint_prob_5m pero sobre delta_4h (posterior BOCPD
+      independiente por TF). SCREENING-tier only.
+  - name: "changepoint_detected_4h"
+    horizon: intraday_long
+    family: orderflow_event
+    role_hint: trigger
+    data_type: bool
+    semantic_description: >
+      Igual que changepoint_detected_5m pero sobre delta_4h. SCREENING-tier only.
+  - name: "changepoint_run_length_4h"
+    horizon: intraday_long
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Igual que changepoint_run_length_5m pero sobre delta_4h. SCREENING-tier only.
+  - name: "changepoint_prob_1D"
+    horizon: macro
+    family: orderflow_event
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Igual que changepoint_prob_5m pero sobre delta_1D (posterior BOCPD
+      independiente por TF). SCREENING-tier only.
+  - name: "changepoint_detected_1D"
+    horizon: macro
+    family: orderflow_event
+    role_hint: trigger
+    data_type: bool
+    semantic_description: >
+      Igual que changepoint_detected_5m pero sobre delta_1D. SCREENING-tier only.
+  - name: "changepoint_run_length_1D"
+    horizon: macro
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Igual que changepoint_run_length_5m pero sobre delta_1D. SCREENING-tier only.
+
 general:
 
   # --- VolumeAnalyzer — por TF ---

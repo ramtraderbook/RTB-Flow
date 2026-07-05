@@ -125,6 +125,88 @@ class TestCacheDepthConflictGuard:
         _abort_if_cache_depth_conflict(plan, use_nautilus_cache=False)
 
 
+# ── Round-2 Judgment-Day regression: changepoint-only plans must never trip
+# the depth/cache or depth/compat guards — see actor_planner.py's
+# `depth_actor_trust_tiers` vs. `actor_trust_tiers` split. ──────────────────
+
+_CHANGEPOINT_STRATEGY_NAME = "cache_guard_changepoint_only_probe"
+_CHANGEPOINT_STRATEGY_YAML = """\
+name: "Cache_Guard_Changepoint_Only_Probe"
+version: "2.0"
+description: "Test-only strategy — proves a changepoint-only plan never trips the depth guards (Round-2 regression fix)."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 10
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "changepoint_detected"
+    timeframe: "5m"
+    operator: "=="
+    value: true
+    description: "Cache guard probe — requires ChangepointActor only, no depth actor"
+"""
+
+
+class TestChangepointOnlyPlanNeverTripsDepthGuards:
+    """Round-2 regression: `ChangepointActor` is SCREENING-tier (non-promotable)
+    but requires NO depth data feed. The depth/cache and depth/compat guards
+    must read `depth_actor_trust_tiers` (depth-only), not the general
+    `actor_trust_tiers` (which also carries ChangepointActor)."""
+
+    def test_changepoint_only_plan_is_screening_but_not_depth(self, tmp_path):
+        plan = _build_plan(
+            tmp_path, _CHANGEPOINT_STRATEGY_NAME, _CHANGEPOINT_STRATEGY_YAML
+        )
+        assert plan.validation_status == "VALIDATED", plan.coverage_summary()
+        assert plan.actor_trust_tiers == {"ChangepointActor": "SCREENING"}
+        assert plan.is_promotable is False
+        assert plan.depth_actor_trust_tiers == {}, (
+            f"Expected no depth actor trust tier, got: {plan.depth_actor_trust_tiers}"
+        )
+
+    def test_changepoint_only_plan_plus_cache_does_not_abort(self, tmp_path):
+        """The exact regression: `--use-nautilus-cache` on a changepoint-only
+        strategy must NOT abort — Cribado screening is the primary use case
+        this branch's semantic_catalog.yaml exposes changepoint_* for."""
+        from scripts.run_backtest_nautilus import _abort_if_cache_depth_conflict
+
+        plan = _build_plan(
+            tmp_path, _CHANGEPOINT_STRATEGY_NAME, _CHANGEPOINT_STRATEGY_YAML
+        )
+
+        # Must not raise SystemExit.
+        _abort_if_cache_depth_conflict(plan, use_nautilus_cache=True)
+
+    def test_changepoint_only_plan_plus_compat_does_not_abort(self, tmp_path):
+        """`--planner-mode compat` on a changepoint-only strategy must not
+        abort — the dependency plan being inactive is irrelevant when the
+        plan needs no depth actor at all."""
+        from scripts.run_backtest_nautilus import _abort_if_compat_drops_depth
+
+        plan = _build_plan(
+            tmp_path, _CHANGEPOINT_STRATEGY_NAME, _CHANGEPOINT_STRATEGY_YAML
+        )
+
+        # dependency_plan_active=False simulates COMPAT mode / non-VALIDATED plan.
+        _abort_if_compat_drops_depth(plan, dependency_plan_active=False)
+
+    def test_depth_plan_plus_compat_still_aborts(self, tmp_path):
+        """Control: a genuine depth-referencing plan must still abort under
+        the same conditions — the fix must not weaken the depth guard."""
+        from scripts.run_backtest_nautilus import _abort_if_compat_drops_depth
+
+        plan = _build_plan(tmp_path, _DEPTH_STRATEGY_NAME, _DEPTH_STRATEGY_YAML)
+        assert plan.depth_actor_trust_tiers
+
+        with pytest.raises(SystemExit) as exc_info:
+            _abort_if_compat_drops_depth(plan, dependency_plan_active=False)
+
+        assert exc_info.value.code == 1
+
+
 # ── Shared-boundary guard (PR4, guard uniformity follow-up) ──────────────────
 #
 # The B5 guard above lives only in run_backtest_nautilus.py::main(). Callers

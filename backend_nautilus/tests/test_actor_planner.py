@@ -417,10 +417,10 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_twenty_five_actors():
-    """Sanity: FULL_ACTOR_ORDER has exactly 25 actors after TradeVelocityActor port."""
-    assert len(FULL_ACTOR_ORDER) == 25, (
-        f"Expected 25 actors after TradeVelocityActor port, got {len(FULL_ACTOR_ORDER)}"
+def test_full_actor_plan_has_twenty_six_actors():
+    """Sanity: FULL_ACTOR_ORDER has exactly 26 actors after ChangepointActor port."""
+    assert len(FULL_ACTOR_ORDER) == 26, (
+        f"Expected 26 actors after ChangepointActor port, got {len(FULL_ACTOR_ORDER)}"
     )
     assert "LiquidationActor" in FULL_ACTOR_ORDER, (
         "LiquidationActor must be in FULL_ACTOR_ORDER"
@@ -531,6 +531,28 @@ def test_oi_longs_entering_requires_delta_and_oi_signals():
     assert actors == {"DeltaActor", "OISignalsActor"}
 
 
+def test_changepoint_requires_delta_actor_dependency():
+    """changepoint_* reads closed-bar delta_{tf} from the registry — selecting a
+    changepoint_*-only strategy must always pull in DeltaActor too."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "changepoint_detected", "5m"))
+    assert actors == {"ChangepointActor", "DeltaActor"}
+
+
+def test_changepoint_only_strategy_pulls_delta_actor_without_context():
+    plan = plan_for_strategies(
+        [_strategy(_cond("orderflow", "changepoint_detected", "5m"))],
+        include_context=False,
+    )
+    assert "DeltaActor" in plan.actors
+    assert "ChangepointActor" in plan.actors
+
+
+def test_changepoint_actor_positioned_after_delta_before_yaml_strategy():
+    """ChangepointActor must appear after DeltaActor in FULL_ACTOR_ORDER."""
+    assert "ChangepointActor" in FULL_ACTOR_ORDER
+    assert FULL_ACTOR_ORDER.index("DeltaActor") < FULL_ACTOR_ORDER.index("ChangepointActor")
+
+
 def test_flow_ema_requires_delta_actor_dependency():
     """flow_ema_* consumes DeltaSnapshot published by DeltaActor — selecting a
     flow_ema_*-only strategy must always pull in DeltaActor too, even with
@@ -578,6 +600,18 @@ def test_clean_strategy_validation_status_is_validated():
     plan = _plan_for("05152026_diagnostic_vwap_tap_fidelity", mode="precise")
     assert plan.validation_status == "VALIDATED"
     assert plan.coverage_pct == 100.0
+
+
+def test_changepoint_reference_never_blocked_in_strict_mode():
+    """A strategy referencing changepoint_prob_5m alone resolves VALIDATED,
+    never BLOCKED, in STRICT mode (spec 'Planner Integration and STRICT Mode
+    Admission')."""
+    plan = plan_for_strategies(
+        [_strategy(_cond("orderflow", "changepoint_prob", "5m"))],
+        mode="precise",
+        planner_mode=PlannerMode.STRICT,
+    )
+    assert plan.validation_status == "VALIDATED"
 
 
 def test_strategy_with_unsupported_returns_warning_in_warn_mode():
@@ -654,11 +688,11 @@ def test_compat_mode_uses_full_plan_but_flags_unsupported():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 25 canonical (incl. TradeVelocityActor) + StackingActor: absorption_fade_long
+    # 26 canonical (incl. ChangepointActor) + StackingActor: absorption_fade_long
     # references sat_on_bid (now supported by StackingActor), and no dom_*/
     # wall keys, so only the one gated depth actor is appended. passive_
     # absorption_active stays unsupported (Depth Módulo 3.2 not ported).
-    assert len(plan.actors) == 26
+    assert len(plan.actors) == 27
     assert "StackingActor" in plan.actors
     assert len(plan.unsupported) > 0  # still reports unsupported indicators (passive_absorption_active)
 
@@ -725,6 +759,85 @@ def test_is_promotable_present_in_coverage_summary_and_metadata():
     meta = plan.to_metadata()
     assert summary["is_promotable"] is False
     assert meta["is_promotable"] is False
+
+
+def test_changepoint_only_validated_plan_is_not_promotable():
+    """A plan referencing only `changepoint_*` (which pulls in ChangepointActor
+    + DeltaActor) reports coverage VALIDATED but must NOT be promotable —
+    ChangepointActor is SCREENING-tier by owner-locked policy (never
+    self-promote on its own Cribado PnL/WR) + cold-start/warmup posterior
+    divergence, distinct from the depth actors' bucketed-DOM/L2-fills reason.
+    Mirrors `test_depth_only_validated_plan_is_not_promotable`."""
+    strat = _strategy(_cond("orderflow", "changepoint_detected", "5m"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+    assert plan.actor_trust_tiers == {"ChangepointActor": "SCREENING"}
+    assert plan.is_promotable is False, (
+        "A SCREENING-tier changepoint-only plan must never report "
+        "is_promotable=True, even when coverage-VALIDATED."
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Round-2 Judgment-Day regression fix: `actor_trust_tiers` (promotion honesty,
+# includes ChangepointActor) vs. `depth_actor_trust_tiers` (depth-feed
+# gating, depth actors only). A changepoint-only plan must be non-promotable
+# (`is_promotable` False) YET report NO depth requirement at all — cache/
+# compat depth guards and engine_runner's depth-feed wiring must read
+# `depth_actor_trust_tiers`, never the general `actor_trust_tiers`.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_changepoint_only_plan_has_no_depth_actor_trust_tiers():
+    """A changepoint-only plan is SCREENING for promotion purposes
+    (`actor_trust_tiers` contains ChangepointActor, `is_promotable` False) but
+    needs NO depth data feed — `depth_actor_trust_tiers` must be empty."""
+    strat = _strategy(_cond("orderflow", "changepoint_detected", "5m"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {"ChangepointActor": "SCREENING"}
+    assert plan.is_promotable is False
+    assert plan.depth_actor_trust_tiers == {}, (
+        "A changepoint-only plan must report zero depth actor trust tiers — "
+        "it needs only DeltaActor, no depth/L2 feed at all."
+    )
+
+
+def test_depth_only_plan_has_matching_depth_actor_trust_tiers():
+    """A depth-only plan reports the SAME depth actor(s) in both
+    `actor_trust_tiers` and `depth_actor_trust_tiers` — the split must not
+    regress the existing depth-feed-gating behavior."""
+    strat = _strategy(_cond("depth", "dom_imbalance_pct"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.depth_actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.is_promotable is False
+
+
+def test_mixed_changepoint_and_depth_plan_splits_trust_tiers_correctly():
+    """A plan referencing BOTH `changepoint_*` and a depth key must report:
+    - `actor_trust_tiers`: both ChangepointActor AND the depth actor
+    - `depth_actor_trust_tiers`: ONLY the depth actor
+    - `is_promotable`: False (any SCREENING-tier actor disqualifies)
+    """
+    strat = _strategy(
+        _cond("orderflow", "changepoint_detected", "5m"),
+        _cond("depth", "dom_imbalance_pct"),
+    )
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {
+        "ChangepointActor": "SCREENING",
+        "DepthSnapshotActor": "SCREENING",
+    }
+    assert plan.depth_actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.is_promotable is False
+
+
+def test_non_screening_plan_has_empty_depth_actor_trust_tiers():
+    """A plan with no SCREENING-tier actors at all has both properties empty."""
+    strat = _strategy(_cond("orderflow", "liq_cascade_active"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {}
+    assert plan.depth_actor_trust_tiers == {}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -803,11 +916,11 @@ def test_compat_mode_uses_full_plan_with_liquidation_actor():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 25 canonical (incl. TradeVelocityActor) + gated DepthSnapshotActor
+    # 26 canonical (incl. ChangepointActor) + gated DepthSnapshotActor
     # (dom_imbalance_pct) + gated WallActor (nearest_bid_wall) + gated
     # StackingActor (sat_on_bid) — momentum_long references all three gated
     # depth key families.
-    assert len(plan.actors) == 28
+    assert len(plan.actors) == 29
     assert "LiquidationActor" in plan.actors
     assert "DepthSnapshotActor" in plan.actors
     assert "WallActor" in plan.actors
