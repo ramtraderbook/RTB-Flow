@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 _RETRY_COUNT = 3
 _RETRY_DELAY = 2.0
 
+# Duration of a 1D bar in ms — used to recover the session day a closed 1D bar's
+# data represents from its close-stamp (see on_daily_close() fidelity note).
+_ONE_DAY_MS = 86_400_000
+
 # ─── _VwapTapTracker ──────────────────────────────────────────────────────────
 
 _VWAP_TAP_TOLERANCE = 5.0  # $5 (0.5 * 10.0 tick size from VP)
@@ -466,6 +470,77 @@ class MultiPeriodVWAPCalculator:
                     diff_m_2 = abs(diff_m + (2 * sd_m))
                     if diff_m_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_2sd_lower", 0.0)) >= tap_cooldown:
                         last_taps["vwap_monthly_2sd_lower"] = now_s
+
+    def on_daily_close(self, kline: dict, ts_ms: int) -> None:
+        """Actualiza vwap_semiannual/vwap_annual al cierre de una vela 1D (sim-time, sync).
+
+        Contraparte sync de `update_daily()` para el path de backtest Nautilus: en vez
+        de hacer fetch REST (async, requiere datetime.now() para el rollover), recibe
+        el kline 1D ya cerrado (típicamente desde un `Bar` de NautilusTrader) y aplica
+        el MISMO reset por calendar-key (año / semestre UTC) que `update_daily()`.
+
+        Args:
+            kline: dict con 'high', 'low', 'close', 'volume' de la vela 1D cerrada.
+            ts_ms: timestamp sim-time (ms) del cierre de la vela — NO wall-clock.
+
+        FIDELITY NOTE (forensic-audit HIGH finding, confirmed):
+        `ts_ms` is the bar's close-stamp, not the session day it represents.
+        `PeriodBoundaryTracker.emit_bars` (backend_nautilus/backtest/engine_runner.py)
+        stamps a closed 1D bar's ts_event with the NEW period start — i.e. a bar
+        carrying the DATA for session day D is stamped (D + 1 day) 00:00 UTC, one
+        full day AFTER the session it represents. The seed path
+        (`aggregate_klines_1d`, backend_nautilus/data/klines_1d.py) and the REST
+        path (`update_daily()` below, keyed by Binance kline OPEN time `k[0]`)
+        both key by the SESSION day's own midnight instead. Deriving the calendar
+        key straight from `ts_ms` therefore misclassified the LAST bar of a
+        half-year/year into the NEW period one day early. Fix: subtract one full
+        1D-bar duration from the close-stamp to recover the session-day midnight
+        before deriving the calendar key — this exactly matches what seed/REST
+        already do, so bar-path == REST-path == seed-path for classification.
+        """
+        now_s = ts_ms / 1000
+        # Bar close also advances the sim-time clock: get_indicators() (called right
+        # after this by the Actor to publish) requires _last_ts_s > 0. On a fresh
+        # backtest a 1D bar can close before the first trade tick is processed.
+        # NOTE: _last_ts_s intentionally uses the RAW close-stamp (now_s), NOT the
+        # session-adjusted timestamp below — sim-time must advance to the bar's
+        # actual close instant, only the CALENDAR KEY needs the session-day fix.
+        self._last_ts_s = now_s
+        tp = (kline["high"] + kline["low"] + kline["close"]) / 3
+        vol = kline["volume"]
+        item = {"tp": tp, "volume": vol, "tp_sq_v": tp * tp * vol}
+
+        # Recover the SESSION day this bar's data represents (one 1D-bar duration
+        # before the close-stamp) so the calendar key matches seed/REST classification.
+        session_ts_ms = ts_ms - _ONE_DAY_MS
+        k_dt = datetime.fromtimestamp(session_ts_ms / 1000, tz=timezone.utc)
+        halfyear_key = self._halfyear_key(k_dt)
+        annual_key = k_dt.year
+
+        if self._annual_period != annual_key:
+            self._klines_annual.clear()
+            self._annual_period = annual_key
+        if self._semiannual_period != halfyear_key:
+            self._klines_semiannual.clear()
+            self._semiannual_period = halfyear_key
+
+        self._klines_annual.append(item)
+        self._klines_semiannual.append(item)
+
+        old_semiannual = self.vwap_semiannual
+        old_annual = self.vwap_annual
+
+        self.vwap_semiannual, self._sd_semiannual = self._calc_deque_with_sd(self._klines_semiannual)
+        self.vwap_annual, self._sd_annual = self._calc_deque_with_sd(self._klines_annual)
+
+        # Check taps for semiannual/annual if they changed significantly
+        price = self._current_price
+        if self.vwap_semiannual is not None and old_semiannual is not None:
+            self._tap.check_tap("vwap_semiannual", price, self.vwap_semiannual, _VWAP_TAP_TOLERANCE, now_s)
+            self._check_sd_band_taps(self.vwap_semiannual, self._sd_semiannual, "vwap_semiannual", price, now_s)
+        if self.vwap_annual is not None and old_annual is not None:
+            self._tap.check_tap("vwap_annual", price, self.vwap_annual, _VWAP_TAP_TOLERANCE, now_s)
+            self._check_sd_band_taps(self.vwap_annual, self._sd_annual, "vwap_annual", price, now_s)
 
     async def update_daily(self, rest_client) -> None:
         """Actualiza VWAPs al cierre de cada vela 1D (00:00 UTC).

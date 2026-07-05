@@ -4,10 +4,12 @@ Wall-clock discipline:
 - vwap_multiperiod.py:327 has datetime.now() fallback in update_with_trade() for now_s.
   Dead path in Actor: always passes trade_timestamp_ms > 0.
 - vwap_multiperiod.py:471 has datetime.now() fallback in get_indicators() for now_s.
-  Dead path in Actor: _last_ts_s always set after first trade.
-- initialize() and update_daily() are NEVER called in Actor (both use datetime.now() + REST).
+  Dead path in Actor: _last_ts_s always set after first trade or 1D bar close.
+- initialize() and update_daily() (async, REST-based) are NEVER called in Actor.
   CRITICAL: _weekly_start and _monthly_start must be set to NON-NULL UTC datetimes in the
   sync seed, else get_indicators() gate (is not None at ~line 331) freezes trade-based VWAPs.
+- The Actor subscribes to 1D bars and calls the SYNC `on_daily_close()` (sim-time, no REST,
+  no datetime.now()) to drive semiannual/annual — see "1D bar subscription" below.
 - HARD GATE test: monkeypatch time.time + datetime.now to raise.
 
 Seed:
@@ -16,11 +18,19 @@ Seed:
 - _weekly_start set to UTC datetime of the first weekly kline bar (NON-NULL, non-epoch sentinel)
 - _monthly_start set to UTC datetime of the first monthly kline bar (NON-NULL)
 
-update_daily() deviation:
-- NOT called in Actor (requires live REST + datetime.now() rollover).
-- Weekly/monthly accumulators accumulate indefinitely for backtest duration.
-- For backtests < 30d this is accurate. For longer runs, monthly VWAP includes more history.
-- Documented acceptable deviation (not a fidelity bug — cosmetic for strategy signals).
+Weekly/monthly rollover:
+- Driven by update_with_trade() using UTC-calendar-aligned reset timers
+  (_next_weekly_reset_ms / _next_monthly_reset_ms), set in _reset_weekly()/_reset_monthly().
+  These ARE calendar-boundary resets (Monday 00:00 UTC / 1st-of-month 00:00 UTC), NOT
+  actor-start+interval accumulation — weekly/monthly do NOT "accumulate indefinitely".
+
+1D bar subscription (fixes forensic-audit finding: semiannual/annual were frozen at seed):
+- Actor subscribes to BarType(1, DAY) and calls `on_daily_close()` on every bar close.
+- `on_daily_close()` is the sync counterpart of `update_daily()` (async/REST, live-only):
+  same UTC calendar-key reset logic (year for annual, halfyear for semiannual), but sourced
+  from the closed 1D Bar instead of a REST fetch — no datetime.now(), sim-time only.
+- Resets: semiannual at Jan-1 / Jul-1 UTC (halfyear key change), annual at Jan-1 UTC
+  (year key change) — mirrors VWAPActor's 1D-bar-driven 1m/6m/1y update pattern.
 
 Published keys (48):
 - Values (4): vwap_weekly, vwap_monthly, vwap_semiannual, vwap_annual
@@ -37,8 +47,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from nautilus_trader.common.actor import Actor
-from nautilus_trader.model.data import TradeTick
-from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.data.klines import aggregate_klines_1h
@@ -54,19 +64,27 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 VWAP_MULTI_PUBLISH_THROTTLE_MS: int = 250
 
 
+def _make_bar_type_1d(instrument_id: InstrumentId) -> BarType:
+    spec = BarSpecification(1, BarAggregation.DAY, PriceType.LAST)
+    return BarType(instrument_id, spec)
+
+
 class VwapMultiperiodActor(Actor):
     """Thin glue between NautilusTrader and MultiPeriodVWAPCalculator.
 
-    Wall-clock discipline (all 11 leak sites dead):
+    Wall-clock discipline (all 11 legacy leak sites dead):
     - initialize() not called (lines 163, 180, 210 dead).
     - load_from_cached_klines() not called (line 246 dead).
     - Always passes trade_timestamp_ms > 0 → line 327 dead.
-    - update_daily() not called (lines 363, 399, 420, 426, 446 dead).
-    - Always has _last_ts_s > 0 after first trade → line 471 dead.
+    - update_daily() (async/REST) not called — on_daily_close() (sync/sim-time) used instead.
+    - Always has _last_ts_s > 0 after first trade or 1D bar close → line 471 dead.
 
     CRITICAL: _weekly_start and _monthly_start must be set to NON-NULL UTC datetimes
     in _seed(). The get_indicators() gate at line 331 is `if self._weekly_start is not None`
     — if it stays None, weekly/monthly VWAPs never update even though accumulators are loaded.
+
+    Semiannual/annual are driven by the 1D bar subscription (on_bar → on_daily_close),
+    NOT by trade ticks — mirrors VWAPActor's 1m/6m/1y update-on-bar-close pattern.
     """
 
     def __init__(
@@ -82,6 +100,7 @@ class VwapMultiperiodActor(Actor):
 
         self._calc = MultiPeriodVWAPCalculator()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+        self._bar_type_1d: BarType | None = None
 
         # Throttle: last sim-time ms when we published to registry
         self._last_publish_ts_ms: int = -VWAP_MULTI_PUBLISH_THROTTLE_MS
@@ -206,8 +225,11 @@ class VwapMultiperiodActor(Actor):
     # ------------------------------------------------------------------
 
     def on_start(self) -> None:
+        self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
+
         self._seed()
         self.subscribe_trade_ticks(self._instrument_id)
+        self.subscribe_bars(self._bar_type_1d)
 
     # ------------------------------------------------------------------
     # Trade tick handler
@@ -234,3 +256,36 @@ class VwapMultiperiodActor(Actor):
             all_ind = self._calc.get_indicators()
             for key, val in all_ind.items():
                 self._registry.set(key, val)
+
+    # ------------------------------------------------------------------
+    # 1D bar handler — drives semiannual/annual (forensic-audit fix)
+    # ------------------------------------------------------------------
+
+    def on_bar(self, bar: Bar) -> None:
+        """Drive semiannual/annual updates from 1D bar closes (sim-time, no REST).
+
+        Weekly/monthly are trade-driven with their own UTC-calendar reset timers
+        (see update_with_trade). Semiannual/annual have no trade-tick update path in
+        the calculator by design (they're kline/bar-based, matching the master module's
+        typical-price approach) — this handler is what keeps them evolving instead of
+        frozen at the seed value.
+        """
+        if self._bar_type_1d is None or bar.bar_type != self._bar_type_1d:
+            return
+
+        kline = {
+            "high": float(bar.high),
+            "low": float(bar.low),
+            "close": float(bar.close),
+            "volume": float(bar.volume),
+        }
+        sim_ts_ms = bar.ts_event // 1_000_000   # ns → ms
+
+        self._calc.on_daily_close(kline, sim_ts_ms)
+
+        # Publish immediately after daily close (mirrors VWAPActor.on_bar)
+        all_ind = self._calc.get_indicators()
+        for key, val in all_ind.items():
+            self._registry.set(key, val)
+
+        self._last_publish_ts_ms = sim_ts_ms
