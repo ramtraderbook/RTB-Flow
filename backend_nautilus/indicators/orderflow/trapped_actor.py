@@ -1,15 +1,17 @@
 """TrappedActor — NautilusTrader Actor for TrappedTraderDetector (wall-clock patched, fidelity critical).
 
 Wall-clock discipline (wall-clock leak at trapped.py snapshot_window):
-- TrappedTraderDetector.snapshot_window() has `time.time()` fallback (L-3).
-- Actor ALWAYS passes sim-time via now_ts_s=bar.ts_event/1e9 — fallback is dead code.
+- TrappedTraderDetector.snapshot_window() has NO time.time() fallback — a
+  missing now_ts_s raises MissingSimTimeError (fail-loud, not fail-silent).
+- Actor ALWAYS passes sim-time via now_ts_s=bar.ts_event/1e9 — the raise path
+  is dead code in normal operation, exercised only if wiring is broken.
 - Monkeypatch test (time.time→raise) over ≥36h confirms no leak.
 
 Subscriptions:
 - TradeTick: for add_trade
 - BarType 5m, 15m, 1h, 4h, 1D: for close_period + snapshot_window (5m/15m/1h only) + publish
 
-Published keys (85 flat, all _{tf} suffixed, 17 per TF × 5 TFs):
+Published keys (80 flat, all _{tf} suffixed, 16 per TF × 5 TFs):
 - trapped_longs_active_{tf}, trapped_longs_count_{tf}, trapped_longs_volume_{tf}
 - trapped_longs_zones_{tf}, trapped_longs_nearest_{tf}
 - trapped_shorts_active_{tf}, trapped_shorts_count_{tf}, trapped_shorts_volume_{tf}
@@ -17,7 +19,7 @@ Published keys (85 flat, all _{tf} suffixed, 17 per TF × 5 TFs):
 - trapped_longs_count_pct_{tf}, trapped_shorts_count_pct_{tf}
 - trapped_volume_pct_{tf}, trapped_severity_{tf}
 - trapped_dominant_{tf}, trapped_max_loss_pct_{tf}
-... (total 17 per TF but listed above — 16 unique + active = 17)
+(16 keys listed above, verified against get_all_indicators() — 16 × 5 = 80 total)
 """
 from __future__ import annotations
 
@@ -100,7 +102,9 @@ class TrappedActor(Actor):
     no daily reset. close_period() on bar close. Bar_index aging used.
 
     Wall-clock discipline (FR-TR-1):
-    - snapshot_window() has time.time() fallback — Actor always injects sim-time.
+    - snapshot_window() raises MissingSimTimeError on now_ts_s=None — no
+      time.time() fallback exists. The Actor always injects sim-time so this
+      raise path is never hit in normal operation.
     - sim_ts_s = bar.ts_event / 1e9 passed to snapshot_window(now_ts_s=sim_ts_s).
     - Monkeypatch test (time.time→raise) over ≥36h confirms no leak.
     """
@@ -159,8 +163,9 @@ class TrappedActor(Actor):
         # Close period (updates bar_index, vol_map, aging)
         self._calc.close_period(tf)
 
-        # Snapshot window for percentile history — inject sim-time always
-        # so time.time() fallback is dead code (monkeypatched to raise in tests)
+        # Snapshot window for percentile history — inject sim-time always so
+        # the None-arg MissingSimTimeError raise path is never hit here
+        # (monkeypatch tests confirm no wall-clock read anywhere in this path)
         if tf in _SNAPSHOT_TFS:
             self._calc.snapshot_window(tf, now_ts_s=sim_ts_s)
 
