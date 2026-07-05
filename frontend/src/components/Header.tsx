@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { formatNumber } from '../utils/format'
 import AlertsMenu from './alerts/AlertsMenu'
 import LayoutPresetSelector from './LayoutPresetSelector'
+import { WorkspaceModeToggleButton, WorkspaceResetButton } from './WorkspaceControls'
 import { pickByPrefix } from '../utils/selectors'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
@@ -274,6 +275,12 @@ export default function Header() {
 
       {/* Derecha: alertas + estado conexión */}
       <div className="flex items-center gap-3 min-w-[220px] justify-end">
+        {/* I3 fix: the dockable-workspace mode toggle (+ reset, dockable-only)
+            lives in the ALWAYS-VISIBLE header, next to the layout preset
+            selector — previously it was reachable only from column 5, which
+            the default preset hides on narrower screens. */}
+        <WorkspaceModeToggleButton />
+        <WorkspaceResetButton />
         <LayoutPresetSelector />
         <AlertsMenu />
         <div className="flex flex-col items-end leading-tight">

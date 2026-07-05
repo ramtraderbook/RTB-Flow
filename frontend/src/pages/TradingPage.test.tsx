@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import TradingPage from './TradingPage'
+import TradingPage, { isPointerOutsideRect } from './TradingPage'
 import useUiStore from '../stores/uiStore'
 import useWorkspaceStore from '../stores/workspaceStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
@@ -56,11 +56,36 @@ beforeEach(() => {
   useWorkspaceStore.setState({ placement: registryDefaultPlacement() })
 })
 
+// I2: pure unit tests for the out-of-bounds-cancel branch of
+// `collisionDetectionStrategy` — jsdom has no reliable pointer-drag
+// simulator, so we test the extracted pure predicate directly instead of
+// driving a real dnd-kit drag.
+describe('TradingPage — isPointerOutsideRect (I2 out-of-bounds-cancel helper)', () => {
+  const rect = { left: 0, right: 100, top: 0, bottom: 100 }
+
+  it('returns false for a pointer inside the rect', () => {
+    expect(isPointerOutsideRect({ x: 50, y: 50 }, rect)).toBe(false)
+  })
+
+  it('returns true for a pointer outside the rect on any axis', () => {
+    expect(isPointerOutsideRect({ x: -10, y: 50 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 150, y: 50 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 50, y: -10 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 50, y: 150 }, rect)).toBe(true)
+  })
+
+  it('returns false (not outside) when pointer or rect is missing (e.g. a keyboard-driven drag)', () => {
+    expect(isPointerOutsideRect(null, rect)).toBe(false)
+    expect(isPointerOutsideRect(undefined, rect)).toBe(false)
+    expect(isPointerOutsideRect({ x: 50, y: 50 }, null)).toBe(false)
+  })
+})
+
 describe('TradingPage — fixed mode byte-identity (R10)', () => {
   it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
     expect(document.querySelector('[data-drag-handle]')).toBeNull()
     expect(document.querySelector('[data-resize-handle]')).toBeNull()
   })
@@ -69,14 +94,46 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
     localStorage.setItem('rtb.workspace.v2', '{not json')
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
   })
 
   it('is unaffected by a Stage 1 rtb.workspace.v1 value', () => {
     localStorage.setItem('rtb.workspace.v1', JSON.stringify({ version: 1, order: ['panel-vp', 'panel-levels'], sizes: {} }))
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+  })
+
+  // C6: the previous parity assertion only checked panel ID ORDER — a bug
+  // that swapped the two `AggressiveOrders` instances' PROPS (e.g. title,
+  // defaultThreshold, storeKey) between panel-aggressive and panel-whales
+  // would still pass. Assert the props-derived rendered output distinguishes
+  // the two instances.
+  it('renders the two AggressiveOrders instances with their distinct configured props (C6)', () => {
+    renderPage()
+
+    // NOTE: `#panel-aggressive` is the OUTER column-1 container — it wraps
+    // BOTH the main table AND the (nested) `#panel-whales`/`#panel-whale-pct`
+    // sub-panels — so its `textContent` naturally includes the whales
+    // panel's text too. Strip those nested subtrees to get the main table's
+    // OWN rendered text before asserting it does NOT also show whales' props.
+    const mainPanel = document.querySelector('#panel-aggressive') as HTMLElement
+    const whalesPanel = document.querySelector('#panel-whales') as HTMLElement
+    const mainOwnClone = mainPanel.cloneNode(true) as HTMLElement
+    mainOwnClone.querySelectorAll('#panel-whales, #panel-whale-pct').forEach((n) => n.remove())
+    const mainOwnText = mainOwnClone.textContent
+
+    // Titles distinguish the two instances.
+    expect(mainOwnText).toContain('ÓRDENES AGRESIVAS')
+    expect(whalesPanel.textContent).toContain('WHALES ≥ 1 BTC')
+
+    // `showSelector` differs (true for the main panel -> threshold buttons
+    // rendered; false for whales -> static "≥1 BTC" threshold text instead).
+    expect(whalesPanel.textContent).toContain('≥1 BTC')
+    // A props swap between the two AggressiveOrders instances would make the
+    // main panel's OWN content show the whales title (or vice versa).
+    expect(mainOwnText).not.toContain('WHALES ≥ 1 BTC')
+    expect(whalesPanel.textContent).not.toContain('ÓRDENES AGRESIVAS')
   })
 
   it('renders identically whether a persisted placement value exists or not (structural parity)', () => {
