@@ -155,9 +155,9 @@ def _gen_bursty_sweep_trades(
     actually DRIVES sweep detection: background noise trades spaced minutes
     apart, interspersed with tight sweep BURSTS whose 4-5 trades are ~1ms
     apart (well inside the 100ms detection window) followed by a trigger
-    trade ~30ms later (past the 25ms analyze gate, still inside the 100ms
-    window) — mirrors the burst pattern used by
-    TestSweepSellDetection/TestSweepAnalyzeGateMiss.
+    trade ~30ms later, still inside the 100ms window (every trade is
+    analyzed — no 25ms gate anymore) — mirrors the burst pattern used by
+    TestSweepSellDetection/TestSweepAnalyzeGateRemoved.
 
     Burst direction, price step and volume are randomized so consecutive
     bursts produce different price_range/volume/score, giving the
@@ -195,9 +195,9 @@ def _gen_bursty_sweep_trades(
                 })
             price = burst_price
 
-            # Trigger trade: past the 25ms analyze gate, still inside the
-            # 100ms detection window — forces _analyze_window to fire and
-            # register the sweep.
+            # Trigger trade: still inside the 100ms detection window — forces
+            # _analyze_window to fire and register the sweep (every trade is
+            # analyzed now, no 25ms gate to clear).
             trigger_ts = ts + n_levels + 30
             trades.append({
                 "price": round(burst_price + (step if direction_buy else -step) * 0.2, 1),
@@ -477,7 +477,8 @@ class TestSweep30sDecay:
             )
             actor.on_trade_tick(tick)
 
-        # Allow detection to fire — step forward past 25ms analyze interval
+        # Step forward 30ms — still inside the 100ms window (every trade is
+        # analyzed now, no 25ms gate to clear).
         detect_ts_ms = sweep_ts_ms + 30
         detect_ts_ns = detect_ts_ms * 1_000_000
 
