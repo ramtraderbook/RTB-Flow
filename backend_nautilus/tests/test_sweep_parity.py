@@ -740,12 +740,19 @@ class TestSweepSellDetection:
             for j in range(4)  # 4 descending prices: 84100, 84095, 84090, 84085
         ]
 
-        result = None
+        # Every trade is analyzed (no 25ms gate) and the debounced return
+        # means only the FIRST detection in a sustained sweep comes back
+        # non-None (FIX B): the 3rd trade already forms 3 descending levels
+        # inside the 100ms window and registers immediately (last_sweep_ts=0
+        # at t=0), so later trades in the same burst legitimately return
+        # None until the 1s debounce window elapses. Collect every non-None
+        # return across the whole sequence and assert on the first one.
+        detected = []
         for trade in sweep_trades:
-            result = master_calc.add_trade(trade)
+            r = master_calc.add_trade(trade)
+            if r is not None:
+                detected.append(r)
 
-        # Trigger the next analyze cycle (>=25ms after the first analyzed
-        # trade) while the sweep trades are still inside the 100ms window.
         detect_ts = base_ts + 30
         detect_trade = {
             "price": 84075.0,
@@ -753,20 +760,25 @@ class TestSweepSellDetection:
             "is_buyer_maker": True,
             "timestamp": detect_ts,
         }
-        result = master_calc.add_trade(detect_trade)
+        r = master_calc.add_trade(detect_trade)
+        if r is not None:
+            detected.append(r)
 
-        assert result is not None, (
+        assert detected, (
             "SELL sweep was NOT detected for a strictly descending "
             "aggressive-sell price sequence — descending branch may be broken"
         )
+        result = detected[0]
         assert result["direction"] == "SELL", (
             f"Expected direction=SELL for a descending-price aggressive-sell "
             f"sequence, got {result['direction']!r}"
         )
-        # Deterministic construction (fixed prices/timestamps) — pin exact values.
-        assert result["levels"] == 5
-        assert result["price_range"] == 25.0
-        assert result["volume"] == 0.41
+        # Deterministic construction (fixed prices/timestamps) — pin exact
+        # values for the first (registered) detection: 3 descending levels
+        # (84100, 84095, 84090) at the trade that completes the window.
+        assert result["levels"] == 3
+        assert result["price_range"] == 10.0
+        assert result["volume"] == 0.3
 
 
 # ---------------------------------------------------------------------------

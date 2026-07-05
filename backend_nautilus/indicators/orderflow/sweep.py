@@ -118,10 +118,14 @@ class SweepDetector:
         sweep = self._analyze_window(list(self._window100), ts_ms)
 
         if sweep:
-            # Debounce: no registrar el mismo sweep dos veces en < 1s
+            # Debounce: no registrar el mismo sweep dos veces en < 1s. Si el
+            # sweep fue detectado pero está debounced, NO devolver el sweep —
+            # devolver un sweep no registrado dispara alertas (module.py)
+            # sin límite mientras dure el sweep sostenido.
             if ts_ms - self._last_sweep_ts >= SWEEP_DEBOUNCE_MS:
                 self._register_sweep(sweep, ts_ms)
-            return sweep
+                return sweep
+            return None
         return None
 
     def _register_sweep(self, sweep: dict, ts_ms: float) -> None:
