@@ -514,8 +514,12 @@ def main(argv: list[str] | None = None) -> int:
         leverage=args.leverage,
         fees_pct=args.fees_pct,
         slippage_pct=args.slippage_pct,
-        seed=args.seed,
-        n_trials=args.n_trials,
+        # FIX 1 (judgment-day round 2 re-judge): n_trials/seed only mean
+        # something when Optuna actually ran (--optimize). Echoing the CLI
+        # defaults on a fixed-param run would dishonestly claim trials that
+        # never happened, violating the n_trials-honesty invariant.
+        seed=args.seed if args.optimize else 0,
+        n_trials=args.n_trials if args.optimize else 0,
         optimize=args.optimize,
     )
     if args.optimize:
