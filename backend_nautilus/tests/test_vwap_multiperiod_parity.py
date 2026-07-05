@@ -23,8 +23,8 @@ import pandas as pd
 import pytest
 
 from nautilus_trader.common.component import TestClock, MessageBus
-from nautilus_trader.model.data import TradeTick
-from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
+from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
@@ -84,6 +84,26 @@ def _make_trade_tick(
         size=Quantity.from_str(f"{qty:.8f}"),
         aggressor_side=AggressorSide.SELLER if is_buyer_maker else AggressorSide.BUYER,
         trade_id=TradeId("T1"),
+        ts_event=ts_ns,
+        ts_init=ts_ns,
+    )
+
+
+def _make_bar_type_1d_for_test(instrument_id: InstrumentId) -> BarType:
+    spec = BarSpecification(1, BarAggregation.DAY, PriceType.LAST)
+    return BarType(instrument_id, spec)
+
+
+def _make_1d_bar_flat(price: float, volume: float, ts_ns: int) -> Bar:
+    """1D bar with open=high=low=close=price (flat) → typical price == price."""
+    bar_type = _make_bar_type_1d_for_test(INSTRUMENT_ID)
+    return Bar(
+        bar_type=bar_type,
+        open=Price.from_str(f"{price:.2f}"),
+        high=Price.from_str(f"{price:.2f}"),
+        low=Price.from_str(f"{price:.2f}"),
+        close=Price.from_str(f"{price:.2f}"),
+        volume=Quantity.from_str(f"{volume:.8f}"),
         ts_event=ts_ns,
         ts_init=ts_ns,
     )
@@ -509,6 +529,83 @@ def test_wallclock_hard_gate(monkeypatch) -> None:
     result = actor._calc.get_indicators()
     assert "vwap_weekly" in result
     assert result["vwap_weekly"] is not None, "vwap_weekly must be set"
+
+
+# ---------------------------------------------------------------------------
+# B.7 — Semiannual/annual EVOLVE via 1D bars (forensic-audit fix, CONFIRMED finding #1)
+# ---------------------------------------------------------------------------
+
+def test_semiannual_annual_evolve_and_reset_via_bars() -> None:
+    """RED (pre-fix): vwap_semiannual/vwap_annual stay FROZEN at seed value because
+    VwapMultiperiodActor never subscribes to 1D bars / never drives an update for
+    those two periods.
+
+    GREEN (post-fix): actor subscribes to 1D bars and calls the sync daily-close
+    update on every bar close, so semiannual/annual evolve exactly like weekly/
+    monthly, and reset at UTC calendar boundaries:
+      - semiannual resets Jan-1 / Jul-1 UTC (halfyear key change)
+      - annual resets Jan-1 UTC (year key change)
+    """
+    registry = RegistryAdapter()
+    clock = TestClock()
+    msgbus = MessageBus(trader_id=TraderId("TESTER-001"), clock=clock)
+    cache = TestComponentStubs.cache()
+    portfolio = TestComponentStubs.portfolio()
+
+    actor = VwapMultiperiodActor(registry=registry, replay_start_ms=0)
+    actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+    actor.on_start()  # replay_start_ms=0 → _seed() no-op, calc starts empty
+
+    def _ts_ns(dt: datetime) -> int:
+        return int(dt.timestamp() * 1_000_000_000)
+
+    # Bar 1: 2026-06-28 (H1 2026), price=100, vol=10
+    bar1 = _make_1d_bar_flat(100.0, 10.0, _ts_ns(datetime(2026, 6, 28, tzinfo=timezone.utc)))
+    actor.on_bar(bar1)
+    assert actor._calc.vwap_annual == pytest.approx(100.0), "first bar seeds annual vwap"
+    assert actor._calc.vwap_semiannual == pytest.approx(100.0), "first bar seeds semiannual vwap"
+
+    # Bar 2: 2026-06-29 (still H1 2026), price=300, vol=10
+    # NOT frozen: vwap must move from 100 toward the volume-weighted mean of [100, 300] = 200.
+    bar2 = _make_1d_bar_flat(300.0, 10.0, _ts_ns(datetime(2026, 6, 29, tzinfo=timezone.utc)))
+    actor.on_bar(bar2)
+    assert actor._calc.vwap_annual == pytest.approx(200.0), (
+        f"vwap_annual FROZEN at seed — got {actor._calc.vwap_annual}, expected 200.0 "
+        "(actor is not driving on_daily_close for annual period)"
+    )
+    assert actor._calc.vwap_semiannual == pytest.approx(200.0), (
+        f"vwap_semiannual FROZEN at seed — got {actor._calc.vwap_semiannual}, expected 200.0"
+    )
+
+    # Bar 3: 2026-07-01 (H2 2026 — halfyear boundary crossed, same year), price=500, vol=10
+    # Semiannual MUST reset (only bar3 in new half) → 500.0
+    # Annual MUST keep accumulating (same year) → weighted mean of [100,300,500] = 300.0
+    bar3 = _make_1d_bar_flat(500.0, 10.0, _ts_ns(datetime(2026, 7, 1, tzinfo=timezone.utc)))
+    actor.on_bar(bar3)
+    assert actor._calc._semiannual_period == (2026, 2), "semiannual period must roll to H2 at Jul-1 UTC"
+    assert actor._calc.vwap_semiannual == pytest.approx(500.0), (
+        f"vwap_semiannual did not reset at Jul-1 UTC halfyear boundary — got {actor._calc.vwap_semiannual}"
+    )
+    assert actor._calc.vwap_annual == pytest.approx(300.0), (
+        f"vwap_annual must keep accumulating within the same year — got {actor._calc.vwap_annual}"
+    )
+
+    # Bar 4: 2027-01-01 (year + halfyear boundary crossed), price=700, vol=10
+    # Both semiannual and annual MUST reset → 700.0
+    bar4 = _make_1d_bar_flat(700.0, 10.0, _ts_ns(datetime(2027, 1, 1, tzinfo=timezone.utc)))
+    actor.on_bar(bar4)
+    assert actor._calc._annual_period == 2027, "annual period must roll to 2027 at Jan-1 UTC"
+    assert actor._calc._semiannual_period == (2027, 1), "semiannual period must roll to H1 2027 at Jan-1 UTC"
+    assert actor._calc.vwap_annual == pytest.approx(700.0), (
+        f"vwap_annual did not reset at Jan-1 UTC year boundary — got {actor._calc.vwap_annual}"
+    )
+    assert actor._calc.vwap_semiannual == pytest.approx(700.0), (
+        f"vwap_semiannual did not reset at Jan-1 UTC halfyear boundary — got {actor._calc.vwap_semiannual}"
+    )
+
+    # Registry must have been published with the fresh (not seed-frozen) values.
+    assert registry._store.get("vwap_annual") == pytest.approx(700.0)
+    assert registry._store.get("vwap_semiannual") == pytest.approx(700.0)
 
 
 def test_update_daily_same_week_same_month_preserves_trade_accumulators() -> None:
