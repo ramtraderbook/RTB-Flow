@@ -527,3 +527,35 @@ class TestDeltaRatioBuyerFraction:
 
         assert registry.get("delta_current_5m") == pytest.approx(1.5)
         assert registry.get("delta_current_15m") == pytest.approx(1.5)
+
+
+# ---------------------------------------------------------------------------
+# FIX-4: zero-volume bar must be NEUTRAL, not SELLERS (forensic audit)
+# ---------------------------------------------------------------------------
+
+class TestDeltaZeroVolumeNeutral:
+    """An empty bar (total_vol == 0) must be labelled NEUTRAL.
+
+    BUG (pre-fix): total=0 -> neutral_threshold=0 -> `abs(0) < 0` is False ->
+    `delta > 0` is False (delta is also 0) -> falls through to SELLERS.
+    """
+
+    def test_zero_volume_bar_is_neutral(self):
+        calc = DeltaCalculator()
+        # Close a period with no trades at all -> delta=0, total_volume=0.
+        calc.close_period("5m", 0.0)
+        ind = calc.get_all_indicators("5m")
+        assert ind["delta_dominance_5m"] == "NEUTRAL", (
+            f"Zero-volume bar must be NEUTRAL, got {ind['delta_dominance_5m']}"
+        )
+
+    def test_zero_volume_bar_actor_registry(self):
+        actor, registry, clock = _make_actor()
+        _start_actor_no_warmup(actor)
+
+        base_ns = 1_700_000_000_000_000_000
+        # No trades fed at all -> bar close with zero volume.
+        bar = _make_bar(base_ns + TIMEFRAMES["5m"] * 1_000_000_000, "5m")
+        actor.on_bar(bar)
+
+        assert registry.get("delta_dominance_5m") == "NEUTRAL"
