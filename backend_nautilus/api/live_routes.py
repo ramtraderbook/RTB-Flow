@@ -83,6 +83,7 @@ router = APIRouter()
 _PROJECT_ROOT = Path(__file__).parent.parent.parent  # RTB-Flow-v1.0/
 _SNAPSHOT_FILE = _PROJECT_ROOT / "logs" / "live_state_snapshot.json"
 _STOP_FILE = _PROJECT_ROOT / "logs" / "live_paper_stop.request"
+_FLATTEN_FILE = _PROJECT_ROOT / "logs" / "live_paper_flatten.request"
 _SESSION_LOG = _PROJECT_ROOT / "logs" / "live_paper_session.log"
 _STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
 _SESSIONS_DIR = _PROJECT_ROOT / "logs" / "sessions"  # per-session dirs (PR2b)
@@ -110,12 +111,21 @@ _paper_started_ts: Optional[float] = None
 
 # ── Pydantic models ────────────────────────────────────────────────────────────
 
+# Allow-list for the `mode` field on POST /start. "real"/"mainnet" are
+# INTENTIONALLY excluded — HTTP can never arm mainnet (design "HTTP arming").
+_ALLOWED_START_MODES = frozenset({"paper", "testnet"})
+
+
 class StartPaperBody(BaseModel):
     """Request body for POST /api/nautilus/live/start."""
 
     strategy: str
     capital: Optional[float] = None
     leverage: Optional[int] = None
+    # mode: "paper" (default) or "testnet". "real"/"mainnet" are rejected —
+    # mainnet arming is CLI-only (--real/--mainnet-exec + --confirm-mainnet).
+    # See design "HTTP arming" and mainnet-execution-safety spec.
+    mode: str = "paper"
 
     @field_validator("strategy")
     @classmethod
@@ -127,6 +137,14 @@ class StartPaperBody(BaseModel):
                 "([A-Za-z0-9_.-], no path separators or spaces)"
             )
         return v
+
+    # NOTE: `mode` is deliberately NOT rejected here via a raising
+    # @field_validator — a Pydantic ValidationError surfaces as HTTP 422,
+    # which is ambiguous with respect to the spec's explicit "400/403 refusal"
+    # intent for real/mainnet. Instead, `_start_paper_session_locked` performs
+    # an explicit pre-check and raises HTTPException(400, ...) for any mode
+    # outside the allow-list — guaranteeing an unambiguous refusal BEFORE any
+    # subprocess is spawned.
 
     @field_validator("capital")
     @classmethod
@@ -496,11 +514,12 @@ async def list_strategies() -> dict:
 
 @router.post("/api/nautilus/live/start")
 async def start_paper_session(body: StartPaperBody) -> dict:
-    """Spawn a paper-only .venv-nautilus subprocess for the given strategy.
+    """Spawn a paper or testnet .venv-nautilus subprocess for the given strategy.
 
-    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet or
-    --testnet-exec. This is the ONLY place args are constructed for the runner.
-    No branch in this function may add testnet flags.
+    SAFETY BOUNDARY: the cmd array built here NEVER contains --real or
+    --mainnet-exec, under ANY body field combination. `mode="testnet"` is the
+    only case that appends a flag beyond the paper defaults (--testnet-exec).
+    Mainnet arming is CLI-only — this endpoint physically cannot reach it.
 
     Sequence:
       1. Acquire start lock (prevents concurrent /start from spawning duplicates).
@@ -526,25 +545,43 @@ async def start_paper_session(body: StartPaperBody) -> dict:
 async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     """Core start logic — called under _start_lock to serialise concurrent /start calls.
 
-    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet or
-    --testnet-exec. This is the ONLY place args are constructed for the runner.
-    No branch in this function may add testnet flags.
+    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet-exec or
+    --real/--mainnet-exec under ANY body field combination. This is the ONLY
+    place args are constructed for the runner. No branch in this function may
+    add mainnet flags; `mode="testnet"` is the only case that appends a flag
+    beyond the paper defaults, and it appends --testnet-exec only.
 
     Sequence (under lock):
+      0. Validate `body.mode` against the paper/testnet allow-list (HTTP 400
+         before any spawn — mainnet/real is CLI-only, never HTTP-armable).
       1. Validate NAUTILUS_VENV_PATH (HTTP 400 before any spawn if missing).
       2. Single-session guard (HTTP 409 if already live).
       3. Delete stale stop-file — only AFTER the 409 guard, so a /stop racing a
          /start cannot have its stop-file wiped while a session keeps running.
-      4. Build args (paper-only, no testnet flags).
+      4. Build args (mode-dependent: paper appends nothing extra, testnet
+         appends --testnet-exec; mainnet/real can never reach this point).
       5. Capture stop-cleanup cutoff timestamp — AFTER stale cleanup, BEFORE Popen.
          Passed to child via RTB_STOP_CLEANUP_CUTOFF_TS so a /stop issued immediately
          after /start returns is not deleted as stale during child boot cleanup.
       6. Popen with dedicated log file.
       7. Store session state; launch watcher task.
 
-    Returns: {status: "started", pid: int, strategy: str}
+    Returns: {status: "started", pid: int, strategy: str, mode: str}
     """
     global _paper_process, _paper_pid, _paper_strategy, _paper_session_id, _paper_started_ts
+
+    # 0. Mode allow-list — explicit pre-check guarantees an unambiguous HTTP 400
+    #    (not a 422 Pydantic validation error) for any mode outside {paper, testnet}.
+    #    This is the one and only place `mode` is interpreted into runner flags.
+    if body.mode not in _ALLOWED_START_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"mode must be one of {sorted(_ALLOWED_START_MODES)}. "
+                "Mainnet/real execution cannot be armed via HTTP — use the CLI "
+                "(scripts/run_live_nautilus.py --real --confirm-mainnet <token>)."
+            ),
+        )
 
     # 1. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
     venv_python = _get_paper_venv_python()
@@ -571,8 +608,10 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
         logger.warning("Could not remove stale stop-file: %s", exc)
 
     # 4. Build subprocess args
-    # SAFETY BOUNDARY: --testnet and --testnet-exec are NEVER appended here.
-    # This is the one and only place the runner command is constructed.
+    # SAFETY BOUNDARY: --real/--mainnet-exec is NEVER appended here, under ANY
+    # body field combination. This is the one and only place the runner
+    # command is constructed. `mode="testnet"` appends --testnet-exec (implies
+    # --testnet in the runner); `mode="paper"` (default) appends neither.
     # Paper ALWAYS forces --execution-mode nautilus_trade_fill (native Sandbox path)
     # per nautilus-paper-native-same-path SDD. This makes the flag visible in
     # ps, session.log, and operator view; matches LiveConfig default + CLI.
@@ -585,7 +624,10 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
         cmd += ["--capital", str(body.capital)]
     if body.leverage is not None:
         cmd += ["--leverage", str(body.leverage)]
-    cmd += ["--execution-mode", "nautilus_trade_fill"]
+    if body.mode == "testnet":
+        cmd += ["--testnet-exec"]
+    else:
+        cmd += ["--execution-mode", "nautilus_trade_fill"]
 
     # 5. Capture stop-cleanup cutoff timestamp BEFORE spawn.
     # This timestamp is passed to the child so it can distinguish a legitimate
@@ -634,11 +676,11 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     asyncio.create_task(_watch_paper_process(proc))
 
     logger.info(
-        "Paper session started: strategy=%s pid=%d capital=%s leverage=%s",
-        body.strategy, proc.pid, body.capital, body.leverage,
+        "Paper session started: strategy=%s pid=%d capital=%s leverage=%s mode=%s",
+        body.strategy, proc.pid, body.capital, body.leverage, body.mode,
     )
 
-    return {"status": "started", "pid": proc.pid, "strategy": body.strategy}
+    return {"status": "started", "pid": proc.pid, "strategy": body.strategy, "mode": body.mode}
 
 
 @router.post("/api/nautilus/live/stop")
@@ -720,6 +762,107 @@ async def stop_paper_session(session_id: Optional[str] = None) -> dict:
     if session_id is not None:
         result["session_id"] = session_id
     return result
+
+
+def _resolve_snapshot_for_session(session_id: Optional[str]) -> dict:
+    """Return the snapshot dict for `session_id` (or the legacy singleton).
+
+    Mirrors the session_id validation/resolution used by
+    GET /sessions/{session_id}/state. Returns the offline sentinel on any
+    validation failure or absent snapshot — callers treat that as "unavailable".
+    """
+    if session_id is None or session_id == "_legacy":
+        return _read_snapshot()
+    if not _STRATEGY_NAME_RE.match(session_id):
+        return _OFFLINE_RESPONSE
+    snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
+    if not snap_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+        return _OFFLINE_RESPONSE
+    return _read_snapshot(snap_path)
+
+
+@router.post("/api/nautilus/live/flatten")
+async def flatten_all_session(session_id: Optional[str] = None) -> dict:
+    """Signal the running session (any mode) to flatten all open positions NOW.
+
+    Independent of and faster than the graceful stop-file path (/stop): this
+    writes a dedicated flatten-request file that the runner polls, requesting
+    an immediate close-all without waiting for a full graceful shutdown
+    sequence. Deliberately bypasses any ExecutionGate kill-switch latch check
+    at the API layer — a tripped gate (enabled=False) must never block the
+    operator's panic button from reaching the process; `ExecutionGate.allow_exit`
+    already allows exits after a kill-switch trip (see execution_gate.py).
+
+    Idempotent: returns {status: "not_running"} (HTTP 200) if no matching
+    session is active — mirrors /stop's idempotency contract.
+    """
+    if session_id is not None and session_id != "_legacy":
+        if not _STRATEGY_NAME_RE.match(session_id):
+            raise HTTPException(status_code=400, detail="invalid session_id")
+
+        flatten_path = _SESSIONS_DIR / session_id / "flatten.request"
+        if not flatten_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+            raise HTTPException(status_code=400, detail="invalid session_id")
+
+        session_dir = _SESSIONS_DIR / session_id
+        _already_exists = session_dir.exists()
+        _matches_current = (
+            _paper_session_id is not None
+            and _paper_pid is not None
+            and session_id == _paper_session_id
+        )
+        if not _already_exists and not _matches_current:
+            return {"status": "not_running", "session_id": session_id}
+    else:
+        flatten_path = _FLATTEN_FILE
+        if not _session_is_live():
+            return {"status": "not_running"}
+
+    try:
+        flatten_path.parent.mkdir(parents=True, exist_ok=True)
+        flatten_path.write_text("flatten", encoding="utf-8")
+        logger.warning(
+            "Flatten-all requested — %s (bypasses ExecutionGate kill-switch by design).",
+            flatten_path,
+        )
+    except Exception as exc:
+        logger.error("Could not write flatten-file: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Could not write flatten-file: {exc}")
+
+    result = {"status": "flatten_requested"}
+    if session_id is not None:
+        result["session_id"] = session_id
+    return result
+
+
+@router.get("/api/nautilus/live/gate-status")
+async def get_gate_status(session_id: Optional[str] = None) -> dict:
+    """Read-only ExecutionGate status: enabled/dry_run/caps/kill-switch state.
+
+    Sourced from the session snapshot published by the runner's publisher
+    thread (never fabricated, never mutated by this endpoint). Returns
+    {"status": "unavailable"} when the session is offline or carries no gate
+    (e.g. the default paper path, which injects no ExecutionGate).
+    """
+    snapshot = _resolve_snapshot_for_session(session_id)
+    gate_status = snapshot.get("gate_status")
+    if gate_status is None:
+        return {"status": "unavailable"}
+    return gate_status
+
+
+@router.get("/api/nautilus/live/account-status")
+async def get_account_status(session_id: Optional[str] = None) -> dict:
+    """Read-only account balance/equity snapshot, as published by the runner.
+
+    Sourced from the session snapshot (never fabricated, never mutated by this
+    endpoint). Returns {"status": "unavailable"} when the session is offline.
+    """
+    snapshot = _resolve_snapshot_for_session(session_id)
+    account_status = snapshot.get("account_status")
+    if account_status is None:
+        return {"status": "unavailable"}
+    return account_status
 
 
 # ── WebSocket endpoint ─────────────────────────────────────────────────────────
