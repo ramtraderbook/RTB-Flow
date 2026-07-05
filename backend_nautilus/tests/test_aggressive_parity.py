@@ -832,10 +832,13 @@ class TestAggressivePercentileCrossEngineParity:
             for field, l_val in legacy_dict.items():
                 n_val = nautilus_dict.get(field)
                 if isinstance(l_val, float):
-                    if l_val is None and n_val is None:
-                        continue
                     if l_val is None or n_val is None:
                         failures.append(f"{key}.{field}: one is None ({l_val}, {n_val})")
+                    elif not isinstance(n_val, (int, float)):
+                        failures.append(
+                            f"percentile key {key}.{field}: type/None mismatch "
+                            f"legacy={l_val!r} nautilus={n_val!r}"
+                        )
                     elif abs(l_val - n_val) > 1e-9:
                         failures.append(f"{key}.{field}: {l_val!r} != {n_val!r}")
                 elif isinstance(l_val, (int, bool)):
@@ -871,13 +874,20 @@ class TestAggressiveBufferCapPinned:
         failure forcing a conscious update.
         """
         tracker = AggressiveOrderTracker()
-        qty = WHALE_THRESHOLD + 0.05  # fixed whale-sized qty, same for every trade
+        qty = WHALE_THRESHOLD + 0.05  # fixed whale-sized qty for all-but-first trade
+
+        # The FIRST (oldest) trade gets a distinct, clearly-identifiable qty so
+        # the test can prove WHICH end of the buffer gets evicted. If eviction
+        # were newest-first (`pop`) instead of oldest-first (`popleft`), this
+        # distinct oldest qty would still be present in the retained sum and
+        # the expected_vol assertion below would fail.
+        first_qty = WHALE_THRESHOLD + 0.4  # distinct from `qty`, still whale-sized
 
         n_trades = 5001  # one more than the cap, to force exactly one eviction
         for i in range(n_trades):
             tracker.add_trade({
                 "price": 68000.0,
-                "quantity": qty,
+                "quantity": first_qty if i == 0 else qty,
                 "is_buyer_maker": False,  # BUY, whale-sized
                 "timestamp": 1_000 + i,  # 1ms apart — irrelevant to the total-count bucket
             })
@@ -891,11 +901,16 @@ class TestAggressiveBufferCapPinned:
         )
 
         # Running sum stays synced with the retained (post-trim) orders: the
-        # oldest trade was evicted, so the sum must reflect exactly 5000
-        # trades worth of qty, not 5001.
+        # oldest trade (index 0, qty=first_qty) must have been evicted, so the
+        # sum must reflect exactly the 5000 NEWEST trades (i=1..5000, each
+        # qty=`qty`) and must NOT include first_qty. This proves oldest-first
+        # (FIFO/popleft) eviction — a mutant that evicted newest-first (`pop`)
+        # instead would retain first_qty and drop the last trade, producing a
+        # different (and wrong) sum that fails this assertion.
         whale_buy_vol = snap["aggressive_whale_buy_volume"]
         expected_vol = round(5000 * qty, 4)
         assert abs(whale_buy_vol - expected_vol) < 1e-6, (
-            f"running whale_buy_qty out of sync with retained orders after trim: "
+            f"running whale_buy_qty out of sync with retained orders after trim "
+            f"(expected oldest-first/FIFO eviction to exclude first_qty={first_qty}): "
             f"{whale_buy_vol} != {expected_vol}"
         )
