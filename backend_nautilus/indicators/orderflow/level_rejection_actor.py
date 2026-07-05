@@ -154,6 +154,15 @@ class LevelRejectionActor(BaseAccumulatorActor):
         self._last_price = price
 
         # Throttled update + publish (~5s sim-time)
+        # KNOWN micro-divergence (tracked with the throttle-cadence follow-up,
+        # NOT fixed here): `sim_ts_s = tick.ts_event / 1e9` converts a large
+        # nanosecond epoch integer to float64, which loses sub-microsecond
+        # (sometimes sub-millisecond, at 2020s+ epoch magnitudes) precision.
+        # This can make this `>=` comparison land on the opposite side of a
+        # throttle boundary vs. legacy's pure-float second-arithmetic at exact
+        # boundary ts values — i.e. a trade that legacy's cadence would count
+        # in one throttle window can shift into the next window here (or vice
+        # versa). Do NOT change the throttle logic to address this now.
         if sim_ts_s - self._last_update_ts_s >= LR_UPDATE_THROTTLE_S:
             self._last_update_ts_s = sim_ts_s
 
@@ -198,6 +207,16 @@ class LevelRejectionActor(BaseAccumulatorActor):
         # on a coincident 1h+4h close, this method fires twice (once per
         # BarType, 1h first per _setup_bar_types/TIMEFRAMES order), so 4h still
         # ends up applied last, matching legacy's coincident-boundary order.
+        #
+        # KNOWN GAP (LOW, tracked as a follow-up, not fixed here): the
+        # "1h-before-4h" delivery order on a coincident boundary is an
+        # ASSERTED property of Nautilus's `BacktestEngine` bar dispatch (bars
+        # subscribed in TIMEFRAMES order), verified here only indirectly via
+        # `test_coincident_1h_4h_close_4h_wins_last` calling `on_bar()`
+        # directly in that order — it is NOT verified end-to-end against a
+        # real `BacktestEngine` run where both bar types close at the exact
+        # same tick. A dedicated BacktestEngine-level dispatch-order
+        # regression test is a tracked follow-up, not built here.
         levels: list[dict] = []
 
         for level_type, key in (

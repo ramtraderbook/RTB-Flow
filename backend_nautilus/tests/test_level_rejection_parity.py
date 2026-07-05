@@ -400,6 +400,33 @@ class TestLevelRejectionLifecycle:
 
 
 # ---------------------------------------------------------------------------
+# Test 3b: guard clause — negative now_ts is rejected (unpinned regression)
+# ---------------------------------------------------------------------------
+
+class TestLevelRejectionNegativeNowTsGuard:
+    """FIX F4c: `update()`'s guard clause is
+    `if not price or price <= 0 or now_ts is None or now_ts <= 0: return`.
+    A negative `now_ts` must be rejected exactly like `now_ts is None` — no
+    state change at all. This was previously unpinned: no test exercised the
+    `now_ts <= 0` branch with a NEGATIVE value specifically."""
+
+    def test_negative_now_ts_is_rejected(self):
+        calc = LevelRejectionCalculator()
+        calc.set_reference_levels([{"price": 90000.0, "type": "VPOC"}])
+
+        # A negative now_ts must be a no-op: no window opens even though the
+        # price is within proximity of the VPOC.
+        calc.update(90050.0, -5.0, passive_absorbed=False)
+        snap = calc.get_indicators()
+        assert snap["level_rejection_watching"] is False, (
+            "update() with a negative now_ts must be rejected by the guard "
+            "clause (now_ts <= 0), not open an observation window."
+        )
+        assert snap["level_rejection_long"] is False
+        assert snap["level_rejection_short"] is False
+
+
+# ---------------------------------------------------------------------------
 # Test 4: Cross-read ordering
 # ---------------------------------------------------------------------------
 
@@ -556,6 +583,54 @@ class TestLevelRejectionPerClosedTfLevels:
         )
         assert watch_type == "VPOC", f"Expected watch_type=VPOC, got {watch_type!r}"
 
+    def test_1h_close_does_not_watch_4h_levels(self):
+        """MEDIUM must-fix: after a 1h-ONLY close, the 4h levels must be ABSENT
+        from the active reference set entirely — not merely "not preferred".
+
+        A mutant that MERGES both tfs' levels on any 1h-or-4h close (instead of
+        REPLACING with only the tf that just closed) passes
+        `test_1h_close_watches_1h_levels_not_4h` above (since 1h's VPOC is
+        closer and would still win the proximity match), because that test
+        never asserts the 4h level is unreachable. This test closes that gap:
+        with a price near ONLY the 4h VPOC (far from every 1h level), a
+        correct REPLACE-semantics actor must NOT be watching anything.
+        """
+        actor, registry, clock = _make_actor()
+        _start_actor(actor)
+
+        # 1h levels far from where we'll probe (near 90000 cluster).
+        vpoc_1h, vah_1h, val_1h = 90000.0, 90200.0, 89800.0
+        # 4h levels: distinct cluster near 88000 — must be INACTIVE after a
+        # 1h-only close.
+        vpoc_4h, vah_4h, val_4h = 88000.0, 88200.0, 87800.0
+
+        _inject_levels(registry, "1h", vpoc_1h, vah_1h, val_1h)
+        _inject_levels(registry, "4h", vpoc_4h, vah_4h, val_4h)
+        registry.set("vwap_session", 90200.0)
+
+        epoch_ns = 1_735_689_600_000_000_000
+
+        # Fire ONLY a 1h bar close — no 4h close happens here.
+        actor.on_bar(_make_bar(epoch_ns, "1h", vpoc_1h))
+
+        # Trade near the 4h VPOC=88000 (within 0.15%), far (>0.15%) from every
+        # active 1h level. If the actor correctly holds ONLY the 1h levels,
+        # this must find no proximity match at all.
+        near_4h_vpoc = 88050.0
+        tick = _make_tick(ts_ns=epoch_ns + int(1e9), price=near_4h_vpoc, size=0.2,
+                           aggressor=AggressorSide.BUYER, trade_id=1)
+        actor.on_trade_tick(tick)
+
+        watching = registry.get("level_rejection_watching")
+
+        assert watching is False, (
+            f"Expected watching=False near the 4h VPOC={vpoc_4h} after a "
+            f"1h-ONLY close, got watching={watching!r}. If this is True, the "
+            "actor merged the 4h levels into the active set instead of "
+            "replacing with only the 1h levels that just closed (mutant: "
+            "merge-not-replace)."
+        )
+
     def test_coincident_1h_4h_close_4h_wins_last(self):
         """On a coincident 1h+4h boundary, legacy applies 1h then 4h (aggregator
         dispatches TIMEFRAMES order 5m,15m,1h,4h,1D) -> 4h REPLACES 1h and wins.
@@ -668,13 +743,26 @@ class TestLevelRejectionThrottleDivergence:
     (registry-backed) at its real 5.0s throttle over an IDENTICAL trade
     stream containing a near-touch delta burst that fully resolves (enters
     proximity, reverses delta hard enough to confirm, then exits proximity)
-    in ~1.6s of sim-time — faster than the actor's 5.0s pulse.
+    in ~2.3s of sim-time — faster than the actor's 5.0s pulse.
 
     `add_trade()` only accumulates while `_watching` is True, and `_watching`
     is only set inside `update()` when a proximity match is found. So if the
     actor's update() is never called during the burst window, it MISSES the
     open->confirm sequence entirely — not merely delayed. This test QUANTIFIES
     that miss. Per FIX 4 scope, LR_UPDATE_THROTTLE_S is NOT changed here.
+
+    Fixture sizing is deliberately generous (10 trades x 10 BTC = 100 BTC
+    gross vs. min_delta_shift=30) so the test is a TRUE throttle canary and
+    not an artifact of knife-edge sizing: at the real 5.0s throttle the actor
+    must STILL miss (its update() never fires inside the burst window at
+    all — see below), while at a hypothetical 0.25s throttle it MUST catch
+    it. A prior, tighter fixture (6 trades x 7 BTC, ~35 BTC net of the first
+    lost trade) was shown by mutation testing to leave this test GREEN even
+    at 0.25s throttle (both cadences "missed"), because ns->s float jitter at
+    throttle-boundary comparisons (see level_rejection_actor.py's
+    throttle-comparison comment) could shave the effective delta down to 28,
+    under the 30 threshold — a false non-canary. The larger margin here
+    survives that jitter.
     """
 
     LEGACY_THROTTLE_S = 0.25  # backend/indicators/orderflow/module.py TRADE_PUBLISH_THROTTLE_S
@@ -695,17 +783,29 @@ class TestLevelRejectionThrottleDivergence:
 
         # Build an identical trade stream for both paths:
         #   Phase 1 (t=0.00..0.75s): far from level, irrelevant direction.
-        #   Phase 2 (t=1.00..1.50s): enters proximity (price=vpoc+50) with an
-        #     aggressive-BUY burst (6 trades x 7 BTC = 42 BTC >= min_delta_shift=30).
-        #   Phase 3 (t=1.60..1.90s): exits proximity again (price moves away).
-        # Total elapsed: ~1.9s — well under the actor's 5.0s throttle pulse.
+        #   Phase 2 (t=1.00..1.90s): enters proximity (price=vpoc+50) with an
+        #     aggressive-BUY burst (10 trades x 10 BTC = 100 BTC gross).
+        #     min_delta_shift=30 -> even if the FIRST trade of the burst is
+        #     lost (it's the one whose update() call actually opens the
+        #     window, so add_trade() sees watching=False and it's a no-op —
+        #     see level_rejection.py:add_trade), and up to TWO more trades are
+        #     lost to throttle-boundary ns->s float jitter (see comment at the
+        #     throttle-comparison site in level_rejection_actor.py), the
+        #     remaining >=7 trades still clear 70 BTC >> 30. The previous
+        #     fixture (6 trades x 7 BTC = 42 gross, ~35 net of the first lost
+        #     trade) left only a ~5 BTC margin over the 30 threshold, which a
+        #     judge showed collapses to 28 (a MISS) under real ns->s jitter —
+        #     making the test falsely "pass" (both cadences miss) instead of
+        #     being a true throttle canary.
+        #   Phase 3 (t=2.00..2.30s): exits proximity again (price moves away).
+        # Total elapsed: ~2.3s — well under the actor's 5.0s throttle pulse.
         trades: list[tuple[float, float, float, bool]] = []
         t = 0.0
         for _ in range(4):
             trades.append((t, 88000.0, 1.0, True))
             t += 0.25
-        for _ in range(6):
-            trades.append((t, vpoc + 50.0, 7.0, False))
+        for _ in range(10):
+            trades.append((t, vpoc + 50.0, 10.0, False))
             t += 0.10
         for _ in range(4):
             trades.append((t, 88500.0, 1.0, True))
