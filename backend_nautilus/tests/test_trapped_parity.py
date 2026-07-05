@@ -549,11 +549,12 @@ class TestTrappedEngineParity:
     def test_legacy_nautilus_calc_parity(self):
         """Identical trade + close_period sequence (LONG, SHORT, and an
         expiry transition) fed through both calculators -> get_all_indicators()
-        must be byte-identical across all 5 TFs / 80 keys (1e-9 tolerance for
-        float leaves only). now_ts_s is always passed explicitly to
-        snapshot_window() so the legacy time.time() fallback / Nautilus
-        MissingSimTimeError path is never hit on either side (not a
-        divergence to chase — see CLAUDE.md snapshot_window(None) contract).
+        must be value-identical across all 5 TFs / 80 keys (exact for
+        flags/counts, 1e-9 tolerance for float metrics). now_ts_s is always
+        passed explicitly to snapshot_window() on both engines, so neither
+        the legacy `_last_event_ts_s` (sim-time) fallback nor the Nautilus
+        MissingSimTimeError path is hit on either side (not a divergence to
+        chase — see CLAUDE.md snapshot_window(None) contract).
         """
         from backend.indicators.orderflow.trapped import (
             TrappedTraderDetector as LegacyTrappedTraderDetector,
