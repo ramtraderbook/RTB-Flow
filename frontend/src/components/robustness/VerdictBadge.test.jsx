@@ -21,9 +21,16 @@ describe('VerdictBadge', () => {
     expect(screen.getByText(/client-side/i)).toBeInTheDocument()
   })
 
-  it('dsr=null, pbo=0.4 -> renders REJECT', () => {
+  it('dsr=null, pbo=0.4 -> renders INSUFFICIENT (C2, judgment-day round 2 — insufficient data is not a failed test)', () => {
     render(<VerdictBadge dsr={null} pbo={0.4} />)
-    expect(screen.getByText('REJECT')).toBeInTheDocument()
+    expect(screen.getByText('INSUFFICIENT')).toBeInTheDocument()
+    expect(screen.queryByText('REJECT')).not.toBeInTheDocument()
     expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+  })
+
+  it('dsr=null, pbo=null -> renders INSUFFICIENT with a neutral (non-red) label', () => {
+    render(<VerdictBadge dsr={null} pbo={null} />)
+    expect(screen.getByText('INSUFFICIENT')).toBeInTheDocument()
+    expect(screen.getByText(/datos insuficientes/i)).toBeInTheDocument()
   })
 })

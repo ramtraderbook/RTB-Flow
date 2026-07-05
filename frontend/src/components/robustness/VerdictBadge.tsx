@@ -47,6 +47,9 @@ export default function VerdictBadge({ dsr, pbo }: VerdictBadgeProps) {
       <span style={{ ...styles.badge(colors.bg), color: colors.fg }}>
         {label}
       </span>
+      {label === 'INSUFFICIENT' && (
+        <span style={styles.disclaimer}>datos insuficientes (n_trials/n_trades bajo) — no es un REJECT</span>
+      )}
       <span style={styles.disclaimer}>
         client-side estimate, not a backend promotion gate
       </span>

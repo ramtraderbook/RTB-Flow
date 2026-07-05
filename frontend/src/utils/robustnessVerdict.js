@@ -16,13 +16,22 @@ export const VERDICT_COLORS = {
   ROBUST: { bg: '#16a34a', fg: '#f0fdf4' },
   CAUTION: { bg: '#fbbf24', fg: '#1c1400' },
   REJECT: { bg: '#dc2626', fg: '#fef2f2' },
+  // C2 (judgment-day round 2): neutral gray, deliberately NOT red — this is
+  // "can't tell" (n_trades<3, DSR/PBO undefined), not "failed the overfit
+  // test". Reusing REJECT's red here would misread insufficient data as a
+  // rejected strategy.
+  INSUFFICIENT: { bg: '#4b5563', fg: '#f3f4f6' },
 }
 
 /**
- * verdict(dsr, pbo) → 'ROBUST' | 'CAUTION' | 'REJECT'
+ * verdict(dsr, pbo) → 'ROBUST' | 'CAUTION' | 'REJECT' | 'INSUFFICIENT'
  *
  * ROBUST: dsr > DSR_MIN AND pbo < PBO_MAX
- * REJECT: neither condition holds, OR either value is null/NaN (degenerate)
+ * INSUFFICIENT: either value is null/NaN (degenerate — e.g. n_trades<3) —
+ * this is "we can't tell", never a REJECT. A REJECT badge implies the
+ * strategy failed the overfit test; insufficient data has not been tested
+ * at all.
+ * REJECT: both real conditions genuinely fail (dsr/pbo are actual numbers)
  * CAUTION: exactly one of the two conditions holds (this includes the exact
  * boundary cases dsr === DSR_MIN or pbo === PBO_MAX, which fail their own
  * condition but do not force a REJECT if the other metric passes)
@@ -33,7 +42,7 @@ export const VERDICT_COLORS = {
  */
 export function verdict(dsr, pbo) {
   if (dsr == null || pbo == null || Number.isNaN(dsr) || Number.isNaN(pbo)) {
-    return 'REJECT'
+    return 'INSUFFICIENT'
   }
   const dsrOk = dsr > DSR_MIN
   const pboOk = pbo < PBO_MAX
