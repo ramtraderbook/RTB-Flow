@@ -25,7 +25,6 @@ import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelR
 import HotkeysHelp from '../components/HotkeysHelp'
 import ErrorBoundary from '../components/ErrorBoundary'
 import PanelShell from '../components/layout/PanelShell'
-import { WorkspaceModeToggleButton } from '../components/WorkspaceControls'
 import DomTable from '../components/DomTable'
 // SignalPanel, StrategiesTable, SignalHistoryTable, P1AlertsPanel removidos del dashboard
 import AggressiveOrders from '../components/AggressiveOrders'
@@ -217,19 +216,6 @@ const pickerBtn = {
   padding: '3px 8px',
   border: '1px solid #334155',
   borderRadius: 3,
-  color: '#cbd5e1',
-  cursor: 'pointer',
-}
-
-// Shared style for the Column 5 header controls (mode toggle + reset layout) —
-// visually consistent with the adjacent `TableVisibilityPicker` trigger button.
-const col5CtrlBtn = {
-  fontFamily: 'monospace',
-  fontSize: '0.72rem',
-  padding: '4px 10px',
-  background: '#0f1b2d',
-  border: '1px solid #1e3a5f',
-  borderRadius: 4,
   color: '#cbd5e1',
   cursor: 'pointer',
 }
@@ -458,8 +444,6 @@ export default function TradingPage() {
   // render) or 'dockable' (opt-in drag-reorder + resize, see workspaceStore.ts
   // and PanelShell.tsx). Fixed path below is untouched by this branch.
   const workspaceMode = useUiStore((s) => s.workspaceMode)
-  const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
-  const resetWorkspace = useWorkspaceStore((s) => s.reset)
 
   // Stage 2 — placement reducers for the cross-column dockable grid.
   // P2 fix (judgment-day round 2): the drag handlers/deep-link resolution
@@ -599,20 +583,19 @@ export default function TradingPage() {
   // on every unrelated parent render (e.g. header state, price ticks)
   // instead of only when its own scoped `placement` slice changed. Memoized
   // on the values it actually closes over.
+  //
+  // Round-2 polish (judgment-day I3 follow-up): the mode toggle + "Restablecer
+  // diseño" reset used to be duplicated here (col5-local copies of the
+  // controls now in the always-visible `Header.tsx`/`WorkspaceControls.tsx`),
+  // producing two identical "Modo dock" buttons with the same aria-label
+  // whenever column 5 was visible. The header is now the single source of
+  // truth for both controls; column 5 keeps ONLY the `TableVisibilityPicker`
+  // ("Tablas ⚙"), which is col5-specific and not redundant.
   const col5ExtraTop = useMemo(() => (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-      <WorkspaceModeToggleButton />
-      <button
-        type="button"
-        onClick={() => resetWorkspace()}
-        title="Restablecer columna, orden y tamaño de todos los paneles a los valores por defecto"
-        style={{ ...col5CtrlBtn, marginTop: '4px' }}
-      >
-        Restablecer diseño
-      </button>
       <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
     </div>
-  ), [resetWorkspace, visibleTables, setVisibleTables])
+  ), [visibleTables, setVisibleTables])
 
   // H1 fix: `closestCenter` alone resolves `over` to whichever CENTER is
   // nearest, which for a whole-column droppable with few/short panels (or a
@@ -890,9 +873,11 @@ export default function TradingPage() {
                   containerName: 'indicator-column',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
-                  <WorkspaceModeToggleButton />
-                </div>
+                {/* Round-2 polish (judgment-day I3 follow-up): the mode
+                    toggle used to be duplicated here — removed, the
+                    always-visible header (`Header.tsx`/`WorkspaceControls.tsx`)
+                    is now the single reachable entry point in both fixed and
+                    dockable mode, regardless of column 5 visibility. */}
                 <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
                 {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
                   <Col5TableCell key={t.id} t={t} />

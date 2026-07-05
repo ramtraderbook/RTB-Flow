@@ -175,6 +175,18 @@ describe('TradingPage — dockable mode default layout matches fixed order (R9)'
     expect(document.querySelector('[data-resize-handle="panel-obdepth"]')).toBeNull()
     expect(document.querySelector('[data-resize-handle="panel-dom"]')).toBeInTheDocument()
   })
+
+  // C2 coverage (round-2 polish): drag/resize aria-labels must use the
+  // registry's human-readable `label` ("DOM"), not the raw panelId
+  // ("panel-dom") — screen readers announcing "Arrastrar para reordenar
+  // panel-dom" is meaningless to a user.
+  it('C2: drag/resize aria-labels use the human-readable registry label, not the raw panelId', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+    expect(screen.getByRole('button', { name: 'Arrastrar para reordenar DOM' })).toBeInTheDocument()
+    expect(screen.getByRole('separator', { name: 'Redimensionar panel DOM' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /panel-dom/ })).not.toBeInTheDocument()
+  })
 })
 
 describe('TradingPage — cross-column move (R8) + empty column (R11)', () => {
@@ -368,18 +380,23 @@ describe('TradingPage — preserved behaviors under docking (R12)', () => {
     expect(document.querySelectorAll('[data-col="2"] [id^="panel-"]').length).toBe(0)
   })
 
-  // F2: there must be a visible, wired UI control to flip workspaceMode.
-  it('F2: a mode toggle button flips workspaceMode fixed <-> dockable', () => {
+  // F2 / round-2 polish: the mode toggle used to be rendered inside
+  // `TradingPage`'s column 5 — it now lives ONLY in the always-visible
+  // header (`WorkspaceControls.tsx`, covered by its own test file), so a
+  // second "Modo dock"/"Modo fijo" button here would be a duplicate
+  // accessible name (judgment-day round 2 finding). Assert it is genuinely
+  // gone from `TradingPage`'s own render, in BOTH modes.
+  it('F2 (round-2): TradingPage renders no local mode-toggle/reset button in either mode — single source of truth is the header', () => {
     renderPage()
-    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+    expect(screen.queryByRole('button', { name: /modo dock/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /modo fijo/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restablecer diseño/i })).not.toBeInTheDocument()
 
-    const toggle = screen.getByRole('button', { name: /modo dock/i })
-    fireEvent.click(toggle)
-    expect(useUiStore.getState().workspaceMode).toBe('dockable')
-
-    const toggleBack = screen.getByRole('button', { name: /modo fijo/i })
-    fireEvent.click(toggleBack)
-    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+    expect(screen.queryByRole('button', { name: /modo dock/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /modo fijo/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restablecer diseño/i })).not.toBeInTheDocument()
   })
 })
 
@@ -401,7 +418,15 @@ describe('TradingPage — composability with visibility (R4/R7)', () => {
 })
 
 describe('TradingPage — reset layout (R6)', () => {
-  it('restores registry defaults for panels previously moved/resized', () => {
+  // Round-2 polish: the "Restablecer diseño" button now lives only in the
+  // header (`WorkspaceControls.tsx` — its own click-through coverage is in
+  // `WorkspaceControls.test.tsx`). Here we still verify the reducer-level
+  // guarantee this test was designed for — that `useWorkspaceStore`'s
+  // `reset()` action (the same action the header button calls) restores
+  // registry defaults for panels previously moved/resized inside
+  // `TradingPage` — by invoking it directly rather than through a button
+  // that no longer exists in this component.
+  it('reset() restores registry defaults for panels previously moved/resized', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
     renderPage()
 
@@ -411,8 +436,9 @@ describe('TradingPage — reset layout (R6)', () => {
     })
     expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
 
-    const resetBtn = screen.getByRole('button', { name: /restablecer diseño/i })
-    fireEvent.click(resetBtn)
+    act(() => {
+      useWorkspaceStore.getState().reset()
+    })
 
     expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
     expect(useWorkspaceStore.getState().placement['panel-levels'].size).toBeUndefined()

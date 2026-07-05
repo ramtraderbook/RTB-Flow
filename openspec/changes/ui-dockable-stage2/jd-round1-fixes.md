@@ -159,3 +159,55 @@ All 15 items (I1-I4, M1-M2, C1, T1, T4, C2-C6) implemented and verified.
 Nothing deferred as incomplete — the one documented nuance (C6's `storeKey`
 coverage gap) is a scoped, explicitly-flagged limitation, not a skipped
 requirement.
+
+## Round 2 polish
+
+Both blind judges APPROVED round 1 and converged on ONE low-severity item.
+
+Gates: `npm run typecheck` → 0 errors. `npm test` → 62 files / 496 tests green
+(baseline 61/492 + 1 new test file / +4 tests).
+
+- **P1 (fixed) — single source of truth for the workspace controls**: I3 was
+  originally shipped ADDITIVE, not a relocation (see Group 2 above) — the
+  header copies were rendered ALONGSIDE the pre-existing column-5-local
+  `WorkspaceModeToggleButton` (fixed-mode header, and dockable `col5ExtraTop`)
+  plus a col5-local "Restablecer diseño" button. Whenever column 5 was
+  visible, this produced TWO buttons with the identical accessible name
+  ("Cambiar a modo dock"/"Cambiar a modo fijo") — a duplicate-accessible-name
+  a11y defect. Fix: removed both column-5-local copies from
+  `TradingPage.tsx` — the fixed-mode header div that only wrapped
+  `WorkspaceModeToggleButton` (was rendered right above `TableVisibilityPicker`
+  in column 5) and the dockable `col5ExtraTop`'s toggle + reset button. The
+  header (`Header.tsx` via `WorkspaceControls.tsx`) is now the ONLY render
+  site for both controls — reachable in both fixed and dockable mode
+  regardless of column 5's visibility. Column 5 keeps ONLY its own
+  `TableVisibilityPicker` ("Tablas ⚙"), which is not redundant. Cleaned up now-
+  dead code this left behind: the unused `resetWorkspace`/`toggleWorkspaceMode`
+  local bindings and the `col5CtrlBtn` style const (no other callers).
+  - **Test fallout (expected, updated — not deleted)**: `TradingPage.test.tsx`'s
+    old F2 test ("a mode toggle button flips workspaceMode") and the R6 reset
+    test both asserted against the now-removed column-5-local buttons.
+    Updated honestly to reflect the new reality rather than deleted: F2 now
+    asserts `TradingPage`'s own render contains NEITHER the toggle NOR the
+    reset button, in BOTH fixed and dockable mode (a regression guard against
+    the exact duplicate-button bug this fix closes); R6 still verifies the
+    reducer-level guarantee (`useWorkspaceStore.reset()` restores registry
+    defaults for a moved/resized panel) by calling the store action directly,
+    since the button that used to trigger it no longer lives in
+    `TradingPage`.
+- **P2 (added) — missing header-control test coverage**: new
+  `frontend/src/components/WorkspaceControls.test.tsx` (4 tests) covering the
+  controls now that the header is their sole home: `WorkspaceModeToggleButton`
+  flips `workspaceMode` fixed→dockable→fixed in the store; `WorkspaceResetButton`
+  renders nothing while `workspaceMode === 'fixed'`; and renders + calls the
+  workspace store's `reset()` (verified via a seeded `placement` size being
+  cleared) while `workspaceMode === 'dockable'`. Also added the C2 aria-label
+  regression assertion flagged in the round-2 review (drag/resize labels use
+  the registry's human-readable label, e.g. "DOM", never the raw panelId,
+  e.g. "panel-dom") to `TradingPage.test.tsx`'s existing dockable-mode
+  drag/resize-handle test block, since C2 coverage was previously implicit
+  (the fix existed in `PanelShell.tsx` but no test asserted the label text).
+- Doc comments in `WorkspaceControls.tsx` updated to drop the stale
+  "additive, not a relocation" framing and describe the header as the single
+  source of truth post-polish.
+- Nothing deferred.
