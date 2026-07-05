@@ -759,12 +759,6 @@ def test_value_area_symmetric_tie_up_bias_hand_computed() -> None:
       12 >= 11.2 → stop.
 
     included = {120,130} → VAH=130, VAL=120.
-
-    NOTE per task instructions: the auditor's stated expectation (VAH=130,
-    VAL=120) was independently re-derived here BEFORE looking at the code
-    output, and the hand trace agrees with it — confirmed by running the
-    real calculator read-only (see task verification step). No discrepancy
-    to flag for this case.
     """
     result = _build_profile({
         100.0: 1.0, 110.0: 2.0, 120.0: 10.0, 130.0: 2.0, 140.0: 1.0,
