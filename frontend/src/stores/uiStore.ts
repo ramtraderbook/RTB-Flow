@@ -48,6 +48,15 @@ function allVisible(): ColVisible {
   return { 1: true, 2: true, 3: true, 4: true, 5: true }
 }
 
+/** Preset-derived colVisible for the current screen width (first load / fallback). */
+function presetColVisible(): ColVisible {
+  const w = typeof window !== 'undefined' ? window.innerWidth : 2560
+  const preset = LAYOUT_PRESETS[presetForWidth(w)] ?? LAYOUT_PRESETS.full
+  const cv = {} as ColVisible
+  for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
+  return cv
+}
+
 function loadColVisible(): ColVisible {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -55,16 +64,20 @@ function loadColVisible(): ColVisible {
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object') {
         // Merge defensivo: columnas faltantes caen visibles.
-        return { ...allVisible(), ...parsed }
+        const merged = { ...allVisible(), ...parsed }
+        // T-c fix (judgment-day round 3): a persisted blob with EVERY column
+        // explicitly `false` (e.g. hand-edited localStorage, or a future bug
+        // that writes an all-hidden set) used to be honored verbatim,
+        // reloading into a completely blank dashboard with no visible
+        // recovery path. Sanitize: an all-hidden result falls back to the
+        // same width-based preset used on a genuine first load.
+        if (ALL_COLS.some((c) => merged[c])) return merged
       }
     }
   } catch { /* ignore */ }
-  // Primer load: preset según ancho de pantalla (usable en 1920 de entrada).
-  const w = typeof window !== 'undefined' ? window.innerWidth : 2560
-  const preset = LAYOUT_PRESETS[presetForWidth(w)] ?? LAYOUT_PRESETS.full
-  const cv = {} as ColVisible
-  for (const n of ALL_COLS) cv[n] = preset.cols.includes(n)
-  return cv
+  // Primer load (o merge saneado a all-hidden): preset según ancho de
+  // pantalla (usable en 1920 de entrada).
+  return presetColVisible()
 }
 
 function persist(colVisible: ColVisible): void {

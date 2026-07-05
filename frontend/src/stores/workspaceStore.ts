@@ -142,10 +142,19 @@ function mergePlacement(raw: unknown): Placement {
       const o = stored.order
       if (Number.isFinite(o)) order = o
 
-      const h = stored.size?.height
-      if (h !== undefined) {
-        const clamped = clampHeight(h)
-        if (clamped !== undefined) size = { height: clamped }
+      // T-e fix (judgment-day round 3): a persisted `size.height` used to be
+      // kept/merged regardless of the panel's registry `sizing` — a
+      // `'fixed'`-sizing panel (e.g. OB Depth, Volume Analysis) never
+      // resizes (see `setSize`'s own no-op guard), so any `size` surviving
+      // for it here was dead weight in every persisted blob, and a stale
+      // value from before a panel's `sizing` was changed to `'fixed'` would
+      // linger forever. Only `'grow'`-sizing panels keep a merged `size`.
+      if (def.sizing === 'grow') {
+        const h = stored.size?.height
+        if (h !== undefined) {
+          const clamped = clampHeight(h)
+          if (clamped !== undefined) size = { height: clamped }
+        }
       }
     }
 

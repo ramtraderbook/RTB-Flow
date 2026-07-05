@@ -132,3 +132,23 @@ describe('uiStore — workspaceMode', () => {
     expect(fresh.getState().workspaceMode).toBe('dockable')
   })
 })
+
+// T-c fix (judgment-day round 3): loadColVisible() runs at module-load time,
+// so exercising it requires a fresh module instance (mirrors
+// workspaceStore.test.ts's freshStore() pattern) instead of `setState`.
+describe('uiStore — colVisible hydration sanitizes an all-hidden persisted value (T-c)', () => {
+  it('falls back to the width-based preset when every persisted column is false', async () => {
+    localStorage.setItem('rtb.dashboard.colVisible.v1', JSON.stringify({ 1: false, 2: false, 3: false, 4: false, 5: false }))
+    vi.resetModules()
+    const fresh = (await import('./uiStore')).default
+    const cv = fresh.getState().colVisible
+    expect(Object.values(cv).some(Boolean)).toBe(true)
+  })
+
+  it('a persisted value with AT LEAST one visible column is honored as-is (no sanitization)', async () => {
+    localStorage.setItem('rtb.dashboard.colVisible.v1', JSON.stringify({ 1: false, 2: false, 3: true, 4: false, 5: false }))
+    vi.resetModules()
+    const fresh = (await import('./uiStore')).default
+    expect(fresh.getState().colVisible).toEqual({ 1: false, 2: false, 3: true, 4: false, 5: false })
+  })
+})

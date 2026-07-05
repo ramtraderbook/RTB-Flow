@@ -261,6 +261,25 @@ describe('workspaceStore — graceful degradation', () => {
     expect(placement['panel-dom'].order).not.toBe(placement['panel-obdepth'].order)
   })
 
+  // T-e fix (judgment-day round 3): a persisted `size.height` for a
+  // `'fixed'`-sizing panel (e.g. `panel-obdepth`) used to survive the merge
+  // regardless of `sizing` — it can never actually be applied (`setSize` is
+  // a no-op for fixed panels), so it was dead/stale weight. Only
+  // `'grow'`-sizing panels should keep a merged `size`.
+  it('drops a persisted size for a fixed-sizing panel; keeps it for a grow-sizing panel (T-e)', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: {
+        'panel-obdepth': { column: 2, order: 1, size: { height: 500 } }, // fixed-sizing
+        'panel-dom': { column: 2, order: 0, size: { height: 500 } }, // grow-sizing
+      },
+    }))
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-obdepth'].size).toBeUndefined()
+    expect(placement['panel-dom'].size?.height).toBe(500)
+  })
+
   it('falls back to registry default column for an out-of-range/missing column value', async () => {
     localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
       version: 2,
