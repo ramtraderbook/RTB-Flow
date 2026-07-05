@@ -142,10 +142,19 @@ function mergePlacement(raw: unknown): Placement {
       const o = stored.order
       if (Number.isFinite(o)) order = o
 
-      const h = stored.size?.height
-      if (h !== undefined) {
-        const clamped = clampHeight(h)
-        if (clamped !== undefined) size = { height: clamped }
+      // T-e fix (judgment-day round 3): a persisted `size.height` used to be
+      // kept/merged regardless of the panel's registry `sizing` — a
+      // `'fixed'`-sizing panel (e.g. OB Depth, Volume Analysis) never
+      // resizes (see `setSize`'s own no-op guard), so any `size` surviving
+      // for it here was dead weight in every persisted blob, and a stale
+      // value from before a panel's `sizing` was changed to `'fixed'` would
+      // linger forever. Only `'grow'`-sizing panels keep a merged `size`.
+      if (def.sizing === 'grow') {
+        const h = stored.size?.height
+        if (h !== undefined) {
+          const clamped = clampHeight(h)
+          if (clamped !== undefined) size = { height: clamped }
+        }
       }
     }
 
@@ -370,11 +379,23 @@ export interface DragMoveResolution {
  * or a self-drop (`activeId === overId`) — all three are no-ops for the
  * caller.
  */
+// T-d fix (judgment-day round 3): `resolveDragMove` used to trust ANY
+// resolved `targetColumn` blindly — a hidden/invalid target (a column with
+// `colVisible[targetColumn] === false`, e.g. hidden by a `colVisible` preset
+// OR by focus mode, see `TradingPage.tsx`'s `focusScopedColVisible`) was
+// still accepted, and the caller could dispatch a real `movePanel` into a
+// column the user cannot even see. Reject it here — the single choke point
+// both `handleDragEnd` (a real drag) and any future/direct caller go through.
+function isHiddenColumn(colVisible: Record<number, boolean> | undefined, column: number): boolean {
+  return colVisible !== undefined && colVisible[column] === false
+}
+
 export function resolveDragMove(
   placement: Placement,
   colVisible: Record<number, boolean> | undefined,
   activeId: string,
   overId: string,
+  isBelow = false,
 ): DragMoveResolution | null {
   if (activeId === overId) return null
 
@@ -390,6 +411,7 @@ export function resolveDragMove(
     targetColumn = placement[overId]?.column ?? null
   }
   if (targetColumn == null) return null
+  if (isHiddenColumn(colVisible, targetColumn)) return null
 
   const sameColumn = sourceColumn === targetColumn
   const siblings = orderedPanelIds(placement, colVisible, targetColumn)
@@ -404,7 +426,33 @@ export function resolveDragMove(
     toIndex = sameColumn ? Math.max(0, siblings.length - 1) : siblings.length
   } else {
     const overIndex = siblings.indexOf(overId)
-    toIndex = overIndex === -1 ? siblings.length : overIndex
+    if (overIndex === -1) {
+      toIndex = siblings.length
+    } else {
+      // T-b fix (judgment-day round 3): dropping on a sibling panel used to
+      // ALWAYS insert BEFORE it (`toIndex = overIndex`), ignoring which half
+      // of the panel the pointer was actually over. `isBelow` (derived by the
+      // caller from the pointer/rect midpoint, see `TradingPage.tsx`'s
+      // `isDropBelow`) lets a drop on the LOWER half insert AFTER instead.
+      const raw = isBelow ? overIndex + 1 : overIndex
+
+      // T-b regression fix (judgment-day round 3 re-review): `raw` above is
+      // computed in PRE-removal list coordinates — for the SAME-COLUMN case
+      // `siblings` still contains `activeId` at `fromIndex`. But the actual
+      // mutation (`reorderInColumn`) first `splice(fromIndex, 1)` (removing
+      // the active panel) and THEN `splice(toIndex, 0, moved)` against that
+      // ALREADY-SHRUNK array. For a FORWARD move (`fromIndex < raw`), the
+      // removal shifts every index at/after `fromIndex` down by one, so the
+      // literal `raw` index is one slot too far right (and `raw === siblings
+      // .length` — the "insert after the last panel" case — could even land
+      // out of bounds, tripping `reorderInColumn`'s guard into a silent
+      // no-op). Subtract 1 to convert from pre-removal to post-removal
+      // coordinates. Backward moves (`fromIndex >= raw`) are unaffected: the
+      // removal happens AFTER the target slot, so post-removal indices there
+      // are unchanged. Cross-column drops never hit this branch's siblings
+      // scope containing `activeId`, so `movePanel`'s indexing is unaffected.
+      toIndex = sameColumn && fromIndex < raw ? raw - 1 : raw
+    }
   }
 
   return { sourceColumn, targetColumn, sameColumn, fromIndex, toIndex }
@@ -440,10 +488,11 @@ export function resolveDragEndAction(
   colVisible: Record<number, boolean> | undefined,
   activeId: string,
   overId: string | null,
+  isBelow = false,
 ): DragEndAction | null {
   if (overId === null) return null
 
-  const res = resolveDragMove(placement, colVisible, activeId, overId)
+  const res = resolveDragMove(placement, colVisible, activeId, overId, isBelow)
   if (!res) return null
 
   if (res.sameColumn) {

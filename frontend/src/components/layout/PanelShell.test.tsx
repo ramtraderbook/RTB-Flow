@@ -13,6 +13,7 @@ import { DndContext } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import PanelShell, { DEFAULT_DOCK } from './PanelShell'
 import useWorkspaceStore from '../../stores/workspaceStore'
+import useStore from '../../hooks/useStore'
 
 function renderShell(panelId = 'panel-test') {
   return render(
@@ -145,5 +146,59 @@ describe('PanelShell', () => {
     fireEvent.pointerMove(handle, { clientY: 400, buttons: 1 })
     expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
     expect(useWorkspaceStore.getState().placement['panel-test']?.size).toBeUndefined()
+  })
+
+  // S3 fix (judgment-day round 3): style guide rule ("WS desconectado ->
+  // datos con opacity reducida") applied to the shared panel content wrapper
+  // via the global `connected` flag.
+  describe('S3: reduced opacity while WS is disconnected', () => {
+    it('dims the content wrapper while useStore.connected is false', () => {
+      useStore.setState({ connected: false })
+      renderShell()
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      expect(content.style.opacity).toBe('0.55')
+    })
+
+    it('renders full opacity once connected is true', () => {
+      useStore.setState({ connected: true })
+      renderShell()
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      expect(content.style.opacity).toBe('1')
+    })
+  })
+
+  // R2 mitigation (judgment-day round 3, KNOWN LIMITATION — see
+  // jd-round3-fixes.md): a cross-column drop unmounts/remounts PanelShell's
+  // subtree (no `key` continuity across a column boundary). This asserts the
+  // best-effort mitigation — PanelShell's OWN content wrapper's scrollTop
+  // survives an unmount + fresh mount of the SAME panelId (what a real
+  // cross-column move produces) — NOT a full fix for a component's own
+  // nested/internal scroll container (e.g. a virtualized row list).
+  describe('R2 mitigation: scroll position survives an unmount+remount for the same panelId', () => {
+    it('restores the content wrapper scrollTop after a fresh mount of the same panelId', () => {
+      const { unmount } = renderShell('panel-test')
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      Object.defineProperty(content, 'scrollTop', { value: 0, writable: true })
+      content.scrollTop = 123
+      fireEvent.scroll(content)
+      unmount()
+
+      renderShell('panel-test')
+      const contentAfter = screen.getByText('panel content').parentElement as HTMLElement
+      expect(contentAfter.scrollTop).toBe(123)
+    })
+
+    it('does NOT bleed one panelId\'s scroll position into a DIFFERENT panelId', () => {
+      const { unmount } = renderShell('panel-a')
+      const contentA = screen.getByText('panel content').parentElement as HTMLElement
+      Object.defineProperty(contentA, 'scrollTop', { value: 0, writable: true })
+      contentA.scrollTop = 456
+      fireEvent.scroll(contentA)
+      unmount()
+
+      renderShell('panel-b')
+      const contentB = screen.getByText('panel content').parentElement as HTMLElement
+      expect(contentB.scrollTop).toBe(0)
+    })
   })
 })

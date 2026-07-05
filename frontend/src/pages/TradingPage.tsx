@@ -19,7 +19,7 @@ import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinat
 import { useShallow } from 'zustand/react/shallow'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore, { type ColumnId } from '../stores/uiStore'
-import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement } from '../stores/workspaceStore'
+import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement, type DragEndAction } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
@@ -282,6 +282,75 @@ export function isPointerOutsideRect(
   return pointer.x < rect.left || pointer.x > rect.right || pointer.y < rect.top || pointer.y > rect.bottom
 }
 
+/**
+ * T-b fix (judgment-day round 3): pure, framework-free helper backing
+ * `handleDragEnd`'s `isBelow` computation — given the active panel's
+ * (translated) rect and the `over` panel's rect from a dnd-kit
+ * `DragEndEvent`, resolves whether the pointer ended up over the LOWER half
+ * of the `over` panel (vertical midpoint comparison). `null`/`undefined`
+ * inputs (e.g. `over` resolved to a column container, which has no
+ * meaningful "half") are treated as "not below" — same before/after
+ * semantics as before this fix.
+ */
+export function isDropBelow(
+  activeRect: { top: number; bottom: number } | null | undefined,
+  overRect: { top: number; bottom: number } | null | undefined,
+): boolean {
+  if (!activeRect || !overRect) return false
+  const activeCenter = (activeRect.top + activeRect.bottom) / 2
+  const overCenter = (overRect.top + overRect.bottom) / 2
+  return activeCenter > overCenter
+}
+
+/**
+ * T-a fix (judgment-day round 3): pure helper deriving an EFFECTIVE
+ * `colVisible` for drag-resolution purposes — when focus mode is active
+ * (`focusedColumn !== null`), every column OTHER than the focused one is
+ * treated as invisible, regardless of its real `colVisible` entry. Reuses
+ * `resolveDragMove`/`resolveDragEndAction`'s existing "an invisible column is
+ * always an empty target" guard (T-d) instead of duplicating the check, so a
+ * drag/drop resolved while focus mode hides the other 4 columns can never
+ * land a panel in one of them — only the focused column (or no-op) is
+ * reachable. Outside focus mode (`focusedColumn === null`), returns
+ * `colVisible` UNCHANGED (by reference) — zero behavior change.
+ */
+export function focusScopedColVisible(
+  colVisible: Record<number, boolean>,
+  focusedColumn: number | null,
+): Record<number, boolean> {
+  if (focusedColumn === null) return colVisible
+  const scoped: Record<number, boolean> = {}
+  for (const n of [1, 2, 3, 4, 5]) scoped[n] = n === focusedColumn
+  return scoped
+}
+
+/**
+ * S8 fix (judgment-day round 3): `handleDragEnd`'s ENTIRE decision logic
+ * (focus-scoping the colVisible guard, computing `isBelow`, resolving the
+ * store action) — extracted to an exported, directly-testable function so
+ * the drag-end adapter's own glue (not just the pieces it calls) has direct
+ * test coverage, without needing to simulate a real dnd-kit drag in jsdom.
+ * `handleDragEnd` itself is now a thin caller: run this, dispatch the ONE
+ * resulting action (or no-op if `null`).
+ */
+export function resolveDragEndEventAction(
+  event: Pick<DragEndEvent, 'active' | 'over'>,
+  placement: Placement,
+  colVisible: Record<number, boolean>,
+  focusedColumn: number | null,
+): DragEndAction | null {
+  const { active, over } = event
+  const effectiveColVisible = focusScopedColVisible(colVisible, focusedColumn)
+  const isBelow = isDropBelow(active.rect.current.translated, over?.rect ?? null)
+  return resolveDragEndAction(
+    placement,
+    effectiveColVisible,
+    String(active.id),
+    over ? String(over.id) : null,
+    isBelow,
+  )
+}
+
 // Resalta brevemente una columna del dashboard y la trae a la vista (scroll
 // horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
 function focusColumn(n) {
@@ -296,26 +365,6 @@ function focusColumn(n) {
     el.style.outlineOffset = ''
     el.style.transition = ''
   }, 1200)
-}
-
-/**
- * Stage 2 — cross-column placement selector (task 3.2): the sorted,
- * visibility-filtered list of panels for one column, sourced from
- * `PANEL_REGISTRY` + `placement`. `colVisible` gates the WHOLE column first
- * (an invisible column always resolves to an empty list); `placement` only
- * orders (and, via `movePanel`, populates) the survivors. Column 5's
- * additional per-panel visibility (`visibleTables`/`revealedIds`) is layered
- * on top by the caller (`filterIds`), not baked in here, since columns 1-4
- * have no per-panel visibility toggle.
- *
- * Used by the drag handlers below (NOT by `DockableColumn`, which subscribes
- * to a shallow-compared id list instead — H4).
- */
-function columnPanels(placement: Placement, colVisible: Record<number, boolean>, column: number): PanelDef[] {
-  if (!colVisible[column]) return []
-  return PANEL_REGISTRY
-    .filter((p) => placement[p.panelId]?.column === column)
-    .sort((a, b) => (placement[a.panelId]?.order ?? 0) - (placement[b.panelId]?.order ?? 0))
 }
 
 // Stable empty-array reference for an invisible column's id list — avoids
@@ -343,20 +392,32 @@ const DockableColumn = memo(function DockableColumn({
   minWidth,
   extraTop,
   filterIds,
+  focusedColumn = null,
 }: {
   column: 1 | 2 | 3 | 4 | 5
   minWidth: string
   extraTop?: ReactNode
   filterIds?: (id: string) => boolean
+  /** T-a fix: focus mode's currently-focused column (null = no focus). */
+  focusedColumn?: number | null
 }) {
-  const colVisible = useUiStore((s) => s.colVisible)
-  const isVisible = !!colVisible[column]
+  // S1 fix (judgment-day round 3): subscribe to a SCALAR, column-scoped
+  // slice (`colVisible[column]`) instead of the whole `colVisible` object —
+  // toggling one column's visibility used to re-render every `DockableColumn`
+  // (each read the same object reference's identity change). Now only the
+  // column whose OWN boolean flips re-renders.
+  const isVisible = useUiStore((s) => !!s.colVisible[column])
   // T4 fix: a hidden column's droppable used to stay ENABLED, so a
   // keyboard-driven dnd-kit move (Space/arrows, not a pointer drag) could
   // still resolve `over` to `col-N` for a column the user can't even see and
   // drop the panel into it — invisible until the user re-shows that column.
   // `disabled` removes it from collision resolution entirely while hidden.
-  const { setNodeRef } = useDroppable({ id: `col-${column}`, disabled: !isVisible })
+  // T-a fix: ALSO disabled while focus mode is active and this isn't the
+  // focused column — a focus-hidden column must be just as unreachable to a
+  // real drag as a `colVisible`-hidden one (see `focusScopedColVisible`,
+  // which mirrors this same rule for the pure drag-resolution helpers).
+  const isFocusHidden = focusedColumn !== null && focusedColumn !== column
+  const { setNodeRef } = useDroppable({ id: `col-${column}`, disabled: !isVisible || isFocusHidden })
 
   // H4 fix: subscribe to a shallow-compared, column-scoped slice (just this
   // column's ordered panelIds) instead of the WHOLE `placement` map. Any
@@ -365,7 +426,7 @@ const DockableColumn = memo(function DockableColumn({
   // column, so `useShallow` short-circuits the re-render — a drag now only
   // re-renders the source + target columns, not all 5.
   const panelIds = useWorkspaceStore(
-    useShallow((s) => (isVisible ? orderedPanelIds(s.placement, colVisible, column) : EMPTY_PANEL_IDS))
+    useShallow((s) => (isVisible ? orderedPanelIds(s.placement, undefined, column) : EMPTY_PANEL_IDS))
   )
 
   // B2 fix: a panel WITHOUT a registry `id` (i.e. any column 1-4 panel, or
@@ -393,7 +454,7 @@ const DockableColumn = memo(function DockableColumn({
       data-col={column}
       className={isCol5 ? 'indicator-column-container' : 'fixed-dashboard-column'}
       style={{
-        display: colVisible[column] ? 'flex' : 'none',
+        display: isVisible ? 'flex' : 'none',
         flexDirection: 'column',
         height: '100%',
         gap: '8px',
@@ -649,12 +710,11 @@ export default function TradingPage() {
   // event, calls the resolver, and dispatches the ONE matching store action.
   function handleDragEnd(event: DragEndEvent) {
     setActiveDragId(null)
-    const { active, over } = event
-    const action = resolveDragEndAction(
+    const action = resolveDragEndEventAction(
+      event,
       useWorkspaceStore.getState().placement,
       colVisible,
-      String(active.id),
-      over ? String(over.id) : null,
+      effectiveFocusedCol,
     )
     if (!action) return
 
@@ -913,15 +973,16 @@ export default function TradingPage() {
                 effect: unticking a relocated col5 panel hides it wherever it
                 lives, and the "Tablas" picker count always matches reality.
               */}
-              <DockableColumn column={1} minWidth="340px" filterIds={col5PanelVisible} />
-              <DockableColumn column={2} minWidth="380px" filterIds={col5PanelVisible} />
-              <DockableColumn column={3} minWidth="400px" filterIds={col5PanelVisible} />
-              <DockableColumn column={4} minWidth="480px" filterIds={col5PanelVisible} />
+              <DockableColumn column={1} minWidth="340px" filterIds={col5PanelVisible} focusedColumn={effectiveFocusedCol} />
+              <DockableColumn column={2} minWidth="380px" filterIds={col5PanelVisible} focusedColumn={effectiveFocusedCol} />
+              <DockableColumn column={3} minWidth="400px" filterIds={col5PanelVisible} focusedColumn={effectiveFocusedCol} />
+              <DockableColumn column={4} minWidth="480px" filterIds={col5PanelVisible} focusedColumn={effectiveFocusedCol} />
               <DockableColumn
                 column={5}
                 minWidth="760px"
                 filterIds={col5PanelVisible}
                 extraTop={col5ExtraTop}
+                focusedColumn={effectiveFocusedCol}
               />
               {/*
                 H3 fix: a lightweight visual clone (label only — NOT the real

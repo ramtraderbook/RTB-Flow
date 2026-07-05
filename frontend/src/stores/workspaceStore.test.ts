@@ -74,6 +74,31 @@ describe('workspaceStore — movePanel (pure reducer, cross-column)', () => {
     expect(next).toBe(placement)
   })
 
+  // S8 (judgment-day round 3): direct coverage for T1's out-of-range/
+  // non-integer `targetColumn` guard on `movePanel` itself (previously only
+  // exercised indirectly via a corrupt-localStorage merge scenario).
+  it('T1: is a no-op for an out-of-range target column', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(movePanel(placement, 'panel-dom', 6, 0)).toBe(placement)
+  })
+
+  it('T1: is a no-op for a non-integer target column', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(movePanel(placement, 'panel-dom', 1.5, 0)).toBe(placement)
+  })
+
+  // S8: a hidden column (colVisible[N] === false) can never receive a
+  // resolved drag action — defense in depth between `DockableColumn`'s
+  // `useDroppable({ disabled: !isVisible })` (T4, UI/interaction layer) and
+  // `resolveDragMove`'s own rejection (T-d, pure-logic layer).
+  it('T4/T-d: a colVisible-hidden column never resolves a drag action, at either layer', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, { 4: false }, 'panel-dom', 'col-4')).toBeNull()
+  })
+
   it('inserts at the requested index among the target column siblings', async () => {
     const { movePanel } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
@@ -261,6 +286,25 @@ describe('workspaceStore — graceful degradation', () => {
     expect(placement['panel-dom'].order).not.toBe(placement['panel-obdepth'].order)
   })
 
+  // T-e fix (judgment-day round 3): a persisted `size.height` for a
+  // `'fixed'`-sizing panel (e.g. `panel-obdepth`) used to survive the merge
+  // regardless of `sizing` — it can never actually be applied (`setSize` is
+  // a no-op for fixed panels), so it was dead/stale weight. Only
+  // `'grow'`-sizing panels should keep a merged `size`.
+  it('drops a persisted size for a fixed-sizing panel; keeps it for a grow-sizing panel (T-e)', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: {
+        'panel-obdepth': { column: 2, order: 1, size: { height: 500 } }, // fixed-sizing
+        'panel-dom': { column: 2, order: 0, size: { height: 500 } }, // grow-sizing
+      },
+    }))
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-obdepth'].size).toBeUndefined()
+    expect(placement['panel-dom'].size?.height).toBe(500)
+  })
+
   it('falls back to registry default column for an out-of-range/missing column value', async () => {
     localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
       version: 2,
@@ -412,10 +456,16 @@ describe('workspaceStore — orderedPanelIds (pure helper)', () => {
 
 describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', () => {
   it('over a sibling panel in the SAME column resolves a same-column reorder', async () => {
-    const { resolveDragMove } = await import('./workspaceStore')
+    const { resolveDragMove, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
     const res = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades')
-    expect(res).toEqual({ sourceColumn: 4, targetColumn: 4, sameColumn: true, fromIndex: 0, toIndex: 2 })
+    // T-b regression fix: `toIndex` is in POST-removal coordinates (see
+    // `reorderInColumn`'s splice-then-splice semantics) — dropping
+    // `panel-signals` (index 0) on `panel-trades` (index 2), upper half,
+    // must land it immediately BEFORE `panel-trades` in the final order.
+    expect(res).toEqual({ sourceColumn: 4, targetColumn: 4, sameColumn: true, fromIndex: 0, toIndex: 1 })
+    const next = reorderInColumn(placement, res!.targetColumn, res!.fromIndex, res!.toIndex)
+    expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-volume', 'panel-signals', 'panel-trades'])
   })
 
   it('over a panel in a DIFFERENT column resolves a cross-column move at that panel\'s index', async () => {
@@ -471,23 +521,103 @@ describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', ()
     expect(resolveDragMove(placement, undefined, 'panel-dom', 'panel-ghost')).toBeNull()
   })
 
-  it('respects colVisible when resolving the target column\'s sibling list', async () => {
+  // T-d fix (judgment-day round 3) supersedes this scenario's original
+  // expectation: a colVisible-hidden target column used to still resolve an
+  // (empty-list) index — now `resolveDragMove` rejects the move outright
+  // (see the T-d test below), which is the correct behavior a hidden column
+  // should have had from the start.
+  it('rejects (does not silently resolve) a move targeting a colVisible-hidden column', async () => {
     const { resolveDragMove } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
-    // Column 4 gated invisible -> its siblings resolve to [] regardless of
-    // placement content (mirrors the render-layer "invisible column is
-    // always empty" gate).
     const res = resolveDragMove(placement, { 4: false }, 'panel-dom', 'col-4')
-    expect(res?.toIndex).toBe(0)
+    expect(res).toBeNull()
+  })
+
+  // T-d fix (judgment-day round 3): a hidden target column (colVisible[col]
+  // === false — whether gated by a `colVisible` preset or, via
+  // `TradingPage.tsx`'s `focusScopedColVisible`, by focus mode) must reject
+  // the move entirely, not just resolve an empty sibling list for it.
+  it('T-d: rejects (null) a move targeting a colVisible-hidden column via a sibling-panel over id (not just col-N)', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragMove(placement, { 4: false }, 'panel-dom', 'panel-signals')).toBeNull()
+  })
+
+  // T-b fix: dropping ON a sibling panel used to always insert BEFORE it —
+  // `isBelow` (5th param) lets a drop on the panel's lower half insert AFTER.
+  it('T-b: isBelow inserts AFTER the over panel instead of before it', async () => {
+    const { resolveDragMove } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+
+    const before = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades')
+    // T-b regression fix: post-removal coordinates (see `reorderInColumn`) —
+    // NOT `panel-trades`' own PRE-removal index (2) anymore.
+    expect(before?.toIndex).toBe(1)
+
+    const after = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades', true)
+    expect(after?.toIndex).toBe(2)
+  })
+
+  // T-b REGRESSION fix (judgment-day round 3 re-review): the tests above only
+  // assert the raw `toIndex` resolveDragMove returns — that enshrined the
+  // broken same-column FORWARD reorder, because `toIndex` was never actually
+  // APPLIED through `reorderInColumn`'s real splice-then-splice semantics.
+  // These cases apply the resolved action through the real reducer and
+  // assert the FINAL panel order, which is the actual consumer contract.
+  describe('T-b regression: end-to-end final order through reorderInColumn/movePanel', () => {
+    it('forward + upper half: panel-signals dropped on panel-trades\' UPPER half lands BEFORE it', async () => {
+      const { resolveDragMove, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
+      const placement = registryDefaultPlacement()
+      const res = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades', false)
+      const next = reorderInColumn(placement, res!.targetColumn, res!.fromIndex, res!.toIndex)
+      expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-volume', 'panel-signals', 'panel-trades'])
+    })
+
+    it('forward + lower half onto the LAST panel: panel-signals dropped on panel-trades\' LOWER half must actually MOVE (was a silent no-op)', async () => {
+      const { resolveDragMove, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
+      const placement = registryDefaultPlacement()
+      const res = resolveDragMove(placement, undefined, 'panel-signals', 'panel-trades', true)
+      const next = reorderInColumn(placement, res!.targetColumn, res!.fromIndex, res!.toIndex)
+      expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-volume', 'panel-trades', 'panel-signals'])
+    })
+
+    it('backward + upper half: panel-trades dropped on panel-signals\' UPPER half lands BEFORE it', async () => {
+      const { resolveDragMove, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
+      const placement = registryDefaultPlacement()
+      const res = resolveDragMove(placement, undefined, 'panel-trades', 'panel-signals', false)
+      const next = reorderInColumn(placement, res!.targetColumn, res!.fromIndex, res!.toIndex)
+      expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-trades', 'panel-signals', 'panel-volume'])
+    })
+
+    it('backward + lower half: panel-trades dropped on panel-signals\' LOWER half lands immediately AFTER it', async () => {
+      const { resolveDragMove, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
+      const placement = registryDefaultPlacement()
+      const res = resolveDragMove(placement, undefined, 'panel-trades', 'panel-signals', true)
+      const next = reorderInColumn(placement, res!.targetColumn, res!.fromIndex, res!.toIndex)
+      expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-signals', 'panel-trades', 'panel-volume'])
+    })
+
+    it('cross-column + lower half: panel-dom (col 2) dropped on panel-signals\' (col 4) LOWER half lands immediately AFTER it — unaffected by the same-column fix', async () => {
+      const { resolveDragMove, movePanel, orderedPanelIds } = await import('./workspaceStore')
+      const placement = registryDefaultPlacement()
+      const res = resolveDragMove(placement, undefined, 'panel-dom', 'panel-signals', true)
+      expect(res!.sameColumn).toBe(false)
+      const next = movePanel(placement, 'panel-dom', res!.targetColumn, res!.toIndex)
+      expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-signals', 'panel-dom', 'panel-volume', 'panel-trades'])
+    })
   })
 })
 
 describe('workspaceStore — resolveDragEndAction (C1: extracted core of handleDragEnd)', () => {
   it('over a sibling panel in the SAME column resolves a "reorder" action', async () => {
-    const { resolveDragEndAction } = await import('./workspaceStore')
+    const { resolveDragEndAction, reorderInColumn, orderedPanelIds } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
     const action = resolveDragEndAction(placement, undefined, 'panel-signals', 'panel-trades')
-    expect(action).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+    // T-b regression fix: post-removal coordinates — verify via the actual
+    // final order, not just the raw resolved index.
+    expect(action).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 1 })
+    const next = reorderInColumn(placement, (action as { column: number }).column, (action as { fromIndex: number }).fromIndex, (action as { toIndex: number }).toIndex)
+    expect(orderedPanelIds(next, undefined, 4)).toEqual(['panel-volume', 'panel-signals', 'panel-trades'])
   })
 
   it('over the column\'s OWN droppable (col-N) resolves a "reorder"/"move" to the end of that column', async () => {

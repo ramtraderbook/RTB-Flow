@@ -15,13 +15,33 @@
  * so movement is driven directly through the store's reducers/actions,
  * mirroring what `onDragOver`/`onDragEnd` would call.
  */
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import TradingPage, { isPointerOutsideRect } from './TradingPage'
+import TradingPage, { isPointerOutsideRect, isDropBelow, focusScopedColVisible, resolveDragEndEventAction } from './TradingPage'
 import useUiStore from '../stores/uiStore'
-import useWorkspaceStore from '../stores/workspaceStore'
+import useWorkspaceStore, { reorderInColumn, orderedPanelIds } from '../stores/workspaceStore'
+import useStore from '../hooks/useStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
+
+// S6 (judgment-day round 3): jsdom has no real layout, so `@tanstack/react-virtual`
+// (used by `AggressiveOrders`, among others) computes a zero-height scroll
+// container and renders NO virtual items — the S6 test below needs actual
+// seeded rows in the DOM to assert per-storeKey isolation. Stub it to render
+// every item unconditionally (mirrors the project's existing
+// `TradesDetailTable.test.jsx` mock pattern, just returning ALL items instead
+// of none).
+vi.mock('@tanstack/react-virtual', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-virtual')>()
+  return {
+    ...actual,
+    useVirtualizer: (options: { count: number }) => ({
+      getTotalSize: () => options.count * 20,
+      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, start: index * 20, size: 20, key: index })),
+      measureElement: () => {},
+    }),
+  }
+})
 
 function renderPage(initialEntries: string[] = ['/']) {
   return render(
@@ -81,6 +101,114 @@ describe('TradingPage — isPointerOutsideRect (I2 out-of-bounds-cancel helper)'
   })
 })
 
+// T-b: pure unit tests for the pointer/rect-midpoint helper backing
+// `handleDragEnd`'s `isBelow` computation.
+describe('TradingPage — isDropBelow (T-b midpoint-insertion helper)', () => {
+  it('returns false when the active panel center is ABOVE the over panel center', () => {
+    expect(isDropBelow({ top: 0, bottom: 20 }, { top: 100, bottom: 140 })).toBe(false)
+  })
+
+  it('returns true when the active panel center is BELOW the over panel center', () => {
+    expect(isDropBelow({ top: 200, bottom: 220 }, { top: 100, bottom: 140 })).toBe(true)
+  })
+
+  it('returns false when either rect is missing (e.g. a keyboard-driven drag)', () => {
+    expect(isDropBelow(null, { top: 0, bottom: 10 })).toBe(false)
+    expect(isDropBelow({ top: 0, bottom: 10 }, undefined)).toBe(false)
+  })
+})
+
+// T-a: pure unit tests for the focus-mode column-visibility scoping helper.
+describe('TradingPage — focusScopedColVisible (T-a focus-hidden drop guard)', () => {
+  const allVisible = { 1: true, 2: true, 3: true, 4: true, 5: true }
+
+  it('returns colVisible UNCHANGED (same reference) when no column is focused', () => {
+    expect(focusScopedColVisible(allVisible, null)).toBe(allVisible)
+  })
+
+  it('scopes visibility to ONLY the focused column when focus mode is active', () => {
+    const scoped = focusScopedColVisible(allVisible, 2)
+    expect(scoped).toEqual({ 1: false, 2: true, 3: false, 4: false, 5: false })
+  })
+
+  it('combined with resolveDragEndAction (T-d): a drop targeting a focus-hidden column is a no-op', async () => {
+    const { resolveDragEndAction } = await import('../stores/workspaceStore')
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+
+    const scoped = focusScopedColVisible(allVisible, 1) // focus mode: only column 1 reachable
+    // panel-dom lives in column 2 by default; dropping it on column 4's
+    // container while focus mode hides everything but column 1 must no-op.
+    const action = resolveDragEndAction(placement, scoped, 'panel-dom', 'col-4')
+    expect(action).toBeNull()
+  })
+})
+
+// S8: direct coverage for the `handleDragEnd` adapter's own glue
+// (`resolveDragEndEventAction`), constructing a minimal `DragEndEvent`-shaped
+// object rather than simulating a real dnd-kit pointer drag (jsdom has no
+// reliable pointer sensor, per design's Testing Strategy note).
+describe('TradingPage — resolveDragEndEventAction (S8: handleDragEnd adapter glue)', () => {
+  function fakeEvent(activeId: string, overId: string | null, activeRect?: any, overRect?: any) {
+    return {
+      active: { id: activeId, rect: { current: { initial: null, translated: activeRect ?? null } } },
+      over: overId ? { id: overId, rect: overRect ?? { top: 0, bottom: 20, left: 0, right: 100 } } : null,
+    } as any
+  }
+
+  it('dispatches a "move" action for a cross-column drop', () => {
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+
+    const action = resolveDragEndEventAction(fakeEvent('panel-dom', 'col-4'), placement, { 1: true, 2: true, 3: true, 4: true, 5: true }, null)
+    expect(action).toEqual({ type: 'move', panelId: 'panel-dom', column: 4, index: 3 })
+  })
+
+  it('is a no-op when `over` is null (I2 out-of-bounds cancel propagated through the adapter)', () => {
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+
+    expect(resolveDragEndEventAction(fakeEvent('panel-dom', null), placement, { 1: true, 2: true, 3: true, 4: true, 5: true }, null)).toBeNull()
+  })
+
+  it('is a no-op when focus mode hides the resolved target column (T-a, through the full adapter)', () => {
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+
+    // Focus mode active on column 1 -> column 4 (panel-dom's drop target) is focus-hidden.
+    const action = resolveDragEndEventAction(fakeEvent('panel-dom', 'col-4'), placement, { 1: true, 2: true, 3: true, 4: true, 5: true }, 1)
+    expect(action).toBeNull()
+  })
+
+  // T-b REGRESSION fix (judgment-day round 3 re-review): the original
+  // assertions here checked only the raw `toIndex` `resolveDragEndEventAction`
+  // returns — which enshrined the broken same-column FORWARD reorder
+  // (`resolveDragMove` resolves `toIndex` in PRE-removal coordinates, but
+  // `reorderInColumn` splices the panel OUT before splicing it back IN,
+  // shifting subsequent indices down by one). Apply the resolved action
+  // through the REAL reducer (`reorderInColumn`) and assert the FINAL panel
+  // order — the actual consumer contract — instead of the intermediate index.
+  it('resolves isBelow from the active/over rect midpoint (T-b, through the full adapter)', () => {
+    const placement: Record<string, { column: number; order: number }> = {}
+    for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
+    const colVisible = { 1: true, 2: true, 3: true, 4: true, 5: true }
+
+    // panel-signals (col4, order0) dropped onto panel-trades (col4, order2).
+    const overRect = { top: 100, bottom: 120 }
+    const above = resolveDragEndEventAction(fakeEvent('panel-signals', 'panel-trades', { top: 0, bottom: 20 }, overRect), placement, colVisible, null)
+    expect(above).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 1 })
+    const afterAbove = reorderInColumn(placement, (above as { column: number }).column, (above as { fromIndex: number }).fromIndex, (above as { toIndex: number }).toIndex)
+    expect(orderedPanelIds(afterAbove, undefined, 4)).toEqual(['panel-volume', 'panel-signals', 'panel-trades'])
+
+    const below = resolveDragEndEventAction(fakeEvent('panel-signals', 'panel-trades', { top: 200, bottom: 220 }, overRect), placement, colVisible, null)
+    expect(below).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+    const afterBelow = reorderInColumn(placement, (below as { column: number }).column, (below as { fromIndex: number }).fromIndex, (below as { toIndex: number }).toIndex)
+    // The lower-half drop landed the active panel LAST — previously a
+    // silent no-op (out-of-range `toIndex` tripped `reorderInColumn`'s guard).
+    expect(orderedPanelIds(afterBelow, undefined, 4)).toEqual(['panel-volume', 'panel-trades', 'panel-signals'])
+  })
+})
+
 describe('TradingPage — fixed mode byte-identity (R10)', () => {
   it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
@@ -134,6 +262,36 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
     // main panel's OWN content show the whales title (or vice versa).
     expect(mainOwnText).not.toContain('WHALES ≥ 1 BTC')
     expect(whalesPanel.textContent).not.toContain('ÓRDENES AGRESIVAS')
+  })
+
+  // S6 (judgment-day round 3): the props-based C6 assertion above only
+  // covers static labels/thresholds — it would still pass if a bug wired
+  // BOTH `AggressiveOrders` instances to the SAME `storeKey` (e.g. both
+  // reading `aggressiveOrders`). Seed the two store slices with
+  // DISTINGUISHABLE order data and assert each panel renders ONLY its own
+  // rows, proving `storeKey="aggressiveOrders"` vs `storeKey="whaleOrders"`
+  // actually route to independent data.
+  it('S6: each AggressiveOrders instance renders only its OWN storeKey data, not the other\'s', () => {
+    useStore.setState({
+      aggressiveOrders: [{ _seq: 1, timestamp: Date.now(), price: 11111, quantity: 0.05, side: 'BUY' }],
+      whaleOrders: [{ _seq: 2, timestamp: Date.now(), price: 99999, quantity: 2.5, side: 'SELL' }],
+    })
+    renderPage()
+
+    const mainPanel = document.querySelector('#panel-aggressive') as HTMLElement
+    const whalesPanel = document.querySelector('#panel-whales') as HTMLElement
+    const mainOwnClone = mainPanel.cloneNode(true) as HTMLElement
+    mainOwnClone.querySelectorAll('#panel-whales, #panel-whale-pct').forEach((n) => n.remove())
+
+    // Main panel (storeKey="aggressiveOrders") shows its OWN seeded price,
+    // not the whale slice's.
+    expect(mainOwnClone.textContent).toContain('11.111')
+    expect(mainOwnClone.textContent).not.toContain('99.999')
+
+    // Whales panel (storeKey="whaleOrders") shows its OWN seeded price, not
+    // the main slice's — this is the assertion a same-storeKey bug would fail.
+    expect(whalesPanel.textContent).toContain('99.999')
+    expect(whalesPanel.textContent).not.toContain('11.111')
   })
 
   it('renders identically whether a persisted placement value exists or not (structural parity)', () => {
