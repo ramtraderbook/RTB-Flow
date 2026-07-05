@@ -76,6 +76,7 @@ _RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
     "NetPositionsActor",
     "CVDActor",
     "DeltaActor",
+    "ChangepointActor",
     "FlowEmaActor",
     "AggressiveOrderTrackerActor",
     "AbsorptionActor",
@@ -95,7 +96,7 @@ _RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
 def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None:
     """Guard against drift between an engine_runner build path and
     actor_planner.FULL_ACTOR_ORDER (the single source of truth for the
-    canonical 25-actor plan).
+    canonical 26-actor plan).
 
     Compares as a SET (not order) — build_registry_and_actors and
     build_raw_actors_and_strategy construct actors in slightly different
@@ -157,6 +158,7 @@ _EXPECTED_ACTOR_ROUTING: dict[str, str] = {
     "NetPositionsActor": _ROUTING_BOTH,
     "CVDActor": _ROUTING_BOTH,
     "DeltaActor": _ROUTING_BOTH,
+    "ChangepointActor": _ROUTING_BAR_ONLY,
     "FlowEmaActor": _ROUTING_NONE,
     "AggressiveOrderTrackerActor": _ROUTING_BOTH,
     "AbsorptionActor": _ROUTING_BOTH,
