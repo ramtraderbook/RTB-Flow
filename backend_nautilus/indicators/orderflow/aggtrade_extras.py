@@ -24,6 +24,12 @@ TICK_SIZE = 10.0
 POI_K_MULTIPLIER = 2.0
 POI_MAX_ZONES = 20
 POI_MIN_VOL_THRESHOLD = 0.001
+# Finite sentinel for a fully one-sided POI zone (passive == 0), replacing
+# float("inf") so zones stay JSON-serializable under allow_nan=False (ref
+# forensic audit / Imbalance #150 fix). The ratio is display-only for POI
+# zones (emission is gated purely by the volume threshold, not by ratio),
+# so any large finite value that clearly signals "fully one-sided" works.
+POI_PURE_SIDE_RATIO = 999.0
 
 VPIN_BUCKET_VOLUME = 50.0
 VPIN_ROLLING_WINDOW = 50
@@ -270,12 +276,12 @@ def _poi_zones(footprint: dict[float, dict[str, float]]) -> tuple[list[dict], li
 def _zone(level: float, buy_vol: float, sell_vol: float) -> dict:
     dominant = max(buy_vol, sell_vol)
     passive = min(buy_vol, sell_vol)
-    ratio = float("inf") if passive == 0 else dominant / passive
+    ratio = POI_PURE_SIDE_RATIO if passive == 0 else dominant / passive
     return {
         "price": level,
         "buy_vol": round(buy_vol, 8),
         "sell_vol": round(sell_vol, 8),
-        "ratio": round(ratio, 8) if math.isfinite(ratio) else ratio,
+        "ratio": round(ratio, 8),
     }
 
 
