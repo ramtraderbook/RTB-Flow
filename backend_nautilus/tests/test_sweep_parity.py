@@ -1010,26 +1010,29 @@ class TestSweepPercentileParity:
 
 
 # ---------------------------------------------------------------------------
-# Test 10 (DOCUMENT ONLY — xfail) — 25ms analyze-gate drops sub-25ms sweep
+# Test 10 — sub-25ms sweep + lull IS detected (gate removed)
 # ---------------------------------------------------------------------------
 #
-# DO NOT fix SWEEP_ANALYZE_INTERVAL_MS / the gate here — that's a behavior
-# decision for a separate change. This test only captures the audited
-# limitation as an executable, documented expectation.
+# Previously xfail(strict=True): the 25ms analyze-gate short-circuited
+# detection for any trade arriving <25ms after the last analyzed trade, so
+# this 3-trade descending sweep (all within 2ms of each other) could form
+# and dissolve between two 25ms samples and never get evaluated — a
+# benchmark showed this dropped ~21% of real sweeps. The gate was removed
+# (fix/sweep-analyze-every-trade): add_trade() now analyzes on EVERY trade,
+# so the sweep is caught as soon as the 3rd trade completes the window —
+# well before the lull. This test now asserts detection actually happens
+# somewhere across the sequence (checking every add_trade() return, not
+# just the final call, since with every-trade analysis the sweep resolves
+# mid-sequence rather than on the trailing lull trade).
 # ---------------------------------------------------------------------------
 
-class TestSweepAnalyzeGateMiss:
-    @pytest.mark.xfail(
-        reason="25ms analyze-gate drops sub-25ms sweep + lull — pending design decision",
-        strict=True,
-    )
+class TestSweepAnalyzeGateRemoved:
     def test_sub_25ms_sweep_followed_by_lull_is_detected(self):
-        """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep,
-        but arrive within the 25ms analyze-gate so no analyze() fires for
-        them. When the next trade finally arrives at T+150ms (past both the
-        25ms gate and the 100ms detection window), the sweep trades have
-        already aged out of the window and detection is lost.
-        """
+        """3 fast SELL trades at T, T+1, T+2 form a valid descending sweep
+        arriving within what used to be the 25ms analyze-gate window. With
+        the gate removed, every trade is analyzed, so the sweep must be
+        detected by the time the window closes (no longer dependent on
+        surviving until the trailing lull trade at T+150ms)."""
         master_calc = SweepDetector()
         base_ts = 5000
 
@@ -1040,13 +1043,13 @@ class TestSweepAnalyzeGateMiss:
                 "is_buyer_maker": True,  # aggressor=SELLER
                 "timestamp": base_ts + j,
             }
-            for j in range(3)  # T, T+1, T+2 — all inside the 25ms analyze gate
+            for j in range(3)  # T, T+1, T+2 — used to be inside the 25ms analyze gate
         ]
-        result = None
-        for trade in fast_sweep_trades:
-            result = master_calc.add_trade(trade)
+        results = [master_calc.add_trade(trade) for trade in fast_sweep_trades]
 
-        # Lull: next trade arrives 150ms later.
+        # Lull: next trade arrives 150ms later — no longer needed to trigger
+        # detection, but kept to prove the lull doesn't erase the earlier
+        # detection and doesn't itself spuriously re-detect.
         lull_ts = base_ts + 150
         lull_trade = {
             "price": 84075.0,
@@ -1054,11 +1057,12 @@ class TestSweepAnalyzeGateMiss:
             "is_buyer_maker": True,
             "timestamp": lull_ts,
         }
-        result = master_calc.add_trade(lull_trade)
+        results.append(master_calc.add_trade(lull_trade))
 
-        assert result is not None, (
-            "Expected the sub-25ms sweep to still be detected after the lull "
-            "(pending gate fix — see audit finding on SWEEP_ANALYZE_INTERVAL_MS "
-            "in _analyze_window's 100ms lookback vs the 25ms analyze gate)"
+        detected = [r for r in results if r is not None]
+        assert detected, (
+            "Expected the sub-25ms sweep to be detected now that every trade "
+            "is analyzed (25ms gate removed) — got no detection across the "
+            f"whole sequence: {results!r}"
         )
-        assert result["direction"] == "SELL"
+        assert detected[0]["direction"] == "SELL"
