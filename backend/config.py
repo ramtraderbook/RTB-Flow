@@ -176,6 +176,13 @@ AGGRESSIVE_THRESHOLD_WHALE: float = 0.1
 AGGRESSIVE_THRESHOLD_LARGE: float = 0.01
 DOM_REST_INTERVAL: int = 3          # Segundos entre fetch REST del order book profundo
 OI_POLL_INTERVAL: int = 60
+# Usado por la clase legacy `AggressiveOrders` (backend/engine/aggressive_orders.py).
+# El indicador OrderFlow "aggressive" (backend/indicators/orderflow/aggressive.py y su
+# contraparte Nautilus backend_nautilus/indicators/orderflow/aggressive.py) NO consume
+# esta constante: mantiene su propio cap hardcodeado de 5000 (`deque(maxlen=5000)` +
+# `_trim_old`/`_trim_whale_buy`/`_trim_whale_sell` con `max_keep=5000`), mayor a propósito.
+# No "corregir" el indicador para que use este 500 — son dos buffers distintos con
+# distinto propósito.
 MAX_AGGRESSIVE_ORDERS: int = 500
 MAX_LIQUIDATIONS: int = 200
 # Módulo 3.2 — Profundidad

@@ -2285,9 +2285,16 @@ El tracker opera en tiempo real sobre el stream `aggTrade` de Binance. **No tien
 #### Almacenamiento y Horizonte de Datos
 
 **Órdenes individuales:**
-- `_orders`: `deque(maxlen=500)` — últimas 500 órdenes ≥0.01 BTC
+- `_orders`: `deque(maxlen=5000)` — últimas 5000 órdenes ≥0.01 BTC
 - `_recent`: `deque(maxlen=100)` — últimas 100 para broadcast al frontend
 - Sin reset diario — ventanas rolling filtran por timestamp
+
+> **Nota — 5000 vs `MAX_AGGRESSIVE_ORDERS`:** los conteos globales (sin ventana) del indicador —
+> `aggressive_whale_buy_count`, `aggressive_large_*_count`, `aggressive_whale_ratio`/`dominance` — se
+> calculan sobre hasta 5000 órdenes por lado (`_orders`, `_whale_buy`, `_whale_sell`, recortados por
+> `_trim_old`/`_trim_whale_buy`/`_trim_whale_sell` con `max_keep=5000`). Este 5000 es intencional y
+> **distinto** de `MAX_AGGRESSIVE_ORDERS = 500` en `backend/config.py`, que pertenece a la clase legacy
+> separada `backend/engine/aggressive_orders.py` (no a este indicador). No confundir ambos valores.
 
 **Historial de snapshots para percentiles:**
 
