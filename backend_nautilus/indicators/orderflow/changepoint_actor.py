@@ -25,7 +25,6 @@ from backend_nautilus.indicators.base_accumulator_actor import (
     BaseAccumulatorActor,
     TIMEFRAMES,
 )
-from backend_nautilus.indicators.errors import MissingSimTimeError
 from backend_nautilus.indicators.orderflow.changepoint import (
     ChangepointDetector,
     CHANGEPOINT_PUBLISH_THROTTLE_MS,
@@ -93,19 +92,23 @@ class ChangepointActor(BaseAccumulatorActor):
             return
 
         delta_val = self._registry.get(f"delta_{tf}")
-        # Degraded-data guard: a missing (cold start / gap) OR non-finite
+        # Degraded-data guard (DELIBERATE design decision, not a silent
+        # skip): a missing (cold start / gap), non-numeric, or non-finite
         # (NaN/inf) delta must NOT reach the log-space posterior — a single
         # NaN observation poisons the run-length distribution permanently.
-        # Fall back to a neutral 0.0 observation (same semantics as missing).
-        if delta_val is None or not math.isfinite(float(delta_val)):
-            delta_val = 0.0
+        # Coerce to a neutral 0.0 observation instead of skipping the update
+        # — this keeps `detector.update()` firing every bar (the run-length
+        # count must never desync across TFs) and is the least-surprising,
+        # deterministic choice. See design.md "Gap / Degraded-Delta Policy".
+        try:
+            delta_num = float(delta_val)
+        except (TypeError, ValueError):
+            delta_num = 0.0
+        if not math.isfinite(delta_num):
+            delta_num = 0.0
+        delta_val = delta_num
 
         now_ts_ms = bar.ts_event // 1_000_000
-        if now_ts_ms is None:
-            raise MissingSimTimeError(
-                "ChangepointActor.on_bar received a bar with no sim-time "
-                "(bar.ts_event is None) — wiring bug, not a runtime condition."
-            )
 
         # Posterior update runs on EVERY bar close — never gated by the
         # publish throttle (spec "Publish Throttling Never Alters the

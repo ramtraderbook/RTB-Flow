@@ -132,9 +132,24 @@ _EXHAUSTION_ACTOR_KEYS: frozenset[str] = frozenset({
     "exhaustion_nearest_below", "exhaustion_signal",
 })
 
+# Single source of truth for "this actor requires a depth data feed"
+# (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor). Non-depth
+# SCREENING-tier actors (e.g. ChangepointActor) are deliberately NOT in this
+# set — see `ActorPlan.depth_actor_trust_tiers` vs. `ActorPlan.actor_trust_tiers`
+# below (Round-2 regression fix, changepoint-bocpd-orderflow design.md).
+DEPTH_ACTORS: frozenset[str] = frozenset({
+    "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
+})
+
 # Trust tier surfaced on depth-actor plan entries so downstream tooling never
 # mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
 DEPTH_ACTOR_TRUST_TIER: str = "SCREENING"
+
+# Generic alias for the same tier value, used by non-depth SCREENING-tier
+# actors (e.g. ChangepointActor) whose SCREENING reason is unrelated to
+# bucketed-DOM/L2 fills — kept as a distinct name so callers reading
+# `SCREENING_TRUST_TIER` are not misled into thinking it's depth-specific.
+SCREENING_TRUST_TIER: str = DEPTH_ACTOR_TRUST_TIER
 
 
 @dataclass(frozen=True)
@@ -180,17 +195,54 @@ class ActorPlan:
         bucket-floor wall coverage, slice 2 PR1) for VALIDATED (design
         D2/D6, §7). Absence of an entry means the default (VALIDATED-
         eligible) canonical tier applies.
+
+        `ChangepointActor` (BOCPD order-flow changepoint detector) is ALSO
+        flagged SCREENING here, for a DIFFERENT reason than the depth
+        actors: it is not a bucketed-DOM/L2-fills approximation, but an
+        owner-locked policy decision (never self-promote a strategy on its
+        own Cribado PnL/WR) combined with cold-start/warmup posterior
+        divergence across cache-chunk boundaries (see
+        `changepoint-bocpd-orderflow` design.md). Both reasons independently
+        justify keeping it out of `is_promotable` until validated the same
+        way as any other SCREENING-tier actor (fresh Replay Nautilus).
         """
-        tiers: dict[str, str] = {}
-        if "DepthSnapshotActor" in self.actors:
-            tiers["DepthSnapshotActor"] = DEPTH_ACTOR_TRUST_TIER
-        if "WallActor" in self.actors:
-            tiers["WallActor"] = DEPTH_ACTOR_TRUST_TIER
-        if "StackingActor" in self.actors:
-            tiers["StackingActor"] = DEPTH_ACTOR_TRUST_TIER
-        if "ExhaustionActor" in self.actors:
-            tiers["ExhaustionActor"] = DEPTH_ACTOR_TRUST_TIER
+        tiers: dict[str, str] = {
+            actor: DEPTH_ACTOR_TRUST_TIER
+            for actor in DEPTH_ACTORS
+            if actor in self.actors
+        }
+        if "ChangepointActor" in self.actors:
+            tiers["ChangepointActor"] = SCREENING_TRUST_TIER
         return tiers
+
+    @property
+    def depth_actor_trust_tiers(self) -> dict[str, str]:
+        """The subset of `actor_trust_tiers` that means "this plan needs a
+        DEPTH data feed" (DepthSnapshotActor/WallActor/StackingActor/
+        ExhaustionActor only).
+
+        `actor_trust_tiers` is overloaded: it is BOTH the promotion-honesty
+        signal (`is_promotable` — any SCREENING-tier actor, including
+        `ChangepointActor`, keeps a plan non-promotable) AND, historically,
+        the "does this run need a depth data feed" signal read by cache/
+        compat guards and `engine_runner.py`'s depth-actor wiring. Those are
+        DIFFERENT questions: `ChangepointActor` is SCREENING (never
+        self-promote on Cribado PnL/WR) but needs ONLY `delta_{tf}` — NOT a
+        depth/L2 feed. Round-2 Judgment-Day regression: adding
+        `ChangepointActor` to `actor_trust_tiers` (correct for
+        `is_promotable`) silently broke every depth-feed-gating consumer that
+        read the same general property, wrongly treating a changepoint-only
+        plan as depth-dependent (aborting `--use-nautilus-cache` and
+        `--planner-mode compat`, and activating a depth feed that no actor in
+        the plan actually needs). Depth-feed/cache/compat consumers MUST read
+        THIS property, not `actor_trust_tiers`, to decide whether a depth data
+        feed is required (see `changepoint-bocpd-orderflow` design.md).
+        """
+        return {
+            actor: tier
+            for actor, tier in self.actor_trust_tiers.items()
+            if actor in DEPTH_ACTORS
+        }
 
     @property
     def is_promotable(self) -> bool:
@@ -299,7 +351,7 @@ def plan_for_strategies(
     planner_mode controls the gate:
       - strict: dependency plan, unsupported indicators BLOCK the backtest.
       - warn:    dependency plan, unsupported indicators allow but mark WARNING.
-      - compat:  full canonical plan (all 25 actors), warns if unsupported exist.
+      - compat:  full canonical plan (all 26 actors), warns if unsupported exist.
     """
     refs = collect_indicator_refs(strategies)
     unsupported: list[IndicatorRef] = []
@@ -336,7 +388,7 @@ def plan_for_strategies(
         # `engine_runner.build_raw_actors_and_strategy()`. That function only
         # appends DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor
         # when `actor_plan is not None`, so a `None` actor_plan silently
-        # falls back to the canonical 25-actor plan WITHOUT depth actors —
+        # falls back to the canonical 26-actor plan WITHOUT depth actors —
         # and `_abort_if_compat_drops_depth()` (B4) then hard-aborts the run
         # before it can produce a misleading depth-less result. This
         # `compat_actors` list (this whole `PlannerMode.COMPAT` branch, not
@@ -371,9 +423,9 @@ def plan_for_strategies(
         actor_set.update(actors)
 
     # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
-    # (canonical 25-actor plan stays intact for non-depth builds). Append it
-    # after the 25 canonical actors when a dom_*-referencing strategy pulled
-    # it in (design "Append the depth actor after the 25 canonical actors").
+    # (canonical 26-actor plan stays intact for non-depth builds). Append it
+    # after the 26 canonical actors when a dom_*-referencing strategy pulled
+    # it in (design "Append the depth actor after the 26 canonical actors").
     ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
     if "DepthSnapshotActor" in actor_set:
         ordered_actors.append("DepthSnapshotActor")

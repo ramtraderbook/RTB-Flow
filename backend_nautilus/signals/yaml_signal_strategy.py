@@ -108,7 +108,10 @@ class YAMLSignalStrategyConfig:
     registry:        shared RegistryAdapter (populated by Actors before this runs).
     backtest_mode:   "precise" | "full" (controls active modules in RegistryBridge).
     depth_active:    PR1 (A1) — plan-derived depth activation, threaded from the
-                     active ActorPlan as `bool(plan.actor_trust_tiers)`. When True,
+                     active ActorPlan as `bool(plan.depth_actor_trust_tiers)`
+                     (depth-only subset — NOT the general `actor_trust_tiers`,
+                     which also carries non-depth SCREENING actors like
+                     ChangepointActor; Round-2 regression fix). When True,
                      RegistryBridge.get_module("depth") is truthy even in "precise"
                      mode, so `module: depth` YAML conditions can evaluate instead
                      of aborting with BacktestInvalidStrategyError. Default False

@@ -201,6 +201,68 @@ No data migration. Additive; `git revert` restores prior actor count. Only durab
 intentional Nautilus cache-key hash change → documented Cribado cache rebuild. SCREENING-tier —
 Cribado PnL/WR never promotes.
 
+## Resolved Decisions (post-apply, Judgment-Day Round 1 hardening)
+
+### D1 — `ChangepointActor` is registered SCREENING in `actor_trust_tiers`
+
+`backend_nautilus/backtest/actor_planner.py`'s `ActorPlan.actor_trust_tiers` /
+`is_promotable` promotion-honesty gate previously only listed the depth
+actors (`DepthSnapshotActor`/`WallActor`/`StackingActor`/`ExhaustionActor`).
+`ChangepointActor` was missing, so a changepoint-only strategy plan reported
+`is_promotable=True` — a silent violation of the owner's locked "SCREENING-tier
+only, never self-promote" rule for this feature (proposal.md, spec
+"SCREENING-Tier Documentation and Zero Coupling").
+
+**Fix**: `ChangepointActor` is now added to `actor_trust_tiers` (tier value
+`"SCREENING"`, via a new generic `SCREENING_TRUST_TIER` alias of
+`DEPTH_ACTOR_TRUST_TIER` so the constant name doesn't read as depth-specific).
+
+**Rationale — distinct from the depth actors' reason**: the depth actors are
+SCREENING because they publish bucketed-DOM/L2-approximated coverage, not raw
+book fills (P1.3 deferred). `ChangepointActor`'s SCREENING classification has
+a DIFFERENT root cause: (1) the owner-locked policy decision that this
+feature must never promote a strategy on its own Cribado PnL/WR, and (2)
+cold-start/warmup posterior divergence — the BOCPD posterior has long memory,
+so a chunked Cribado cache build (14-day warmup per chunk) restarts the
+posterior cold at each chunk boundary, producing `changepoint_*` values that
+can differ from a fresh Replay Nautilus over a different window. Both reasons
+independently justify keeping it out of `is_promotable` until validated like
+any other SCREENING-tier actor (a fresh Replay Nautilus, never the Cribado
+PnL/WR).
+
+Test: `test_changepoint_only_validated_plan_is_not_promotable` in
+`backend_nautilus/tests/test_actor_planner.py` (mirrors
+`test_depth_only_validated_plan_is_not_promotable`).
+
+### D2 — Gap / degraded-delta policy: coerce to `0.0`, not skip
+
+`ChangepointActor.on_bar` reads `delta_{tf}` from the registry. When the
+value is missing (`None`, cold start / gap), non-numeric, or non-finite
+(`NaN`/`inf`), the actor coerces it to a neutral `0.0` observation and still
+calls `detector.update()` — it never skips the update.
+
+**Decision (locked)**: KEEP the coerce-to-`0.0` behavior. This is a
+DELIBERATE, deterministic design choice, not a silent data-quality
+workaround:
+
+- Skipping the update on a gap would desync the run-length count across
+  timeframes (one TF's `n_obs` would drift out of step with wall-clock/sim-
+  time bars elapsed, breaking the "update every bar" contract that the
+  publish-throttle-never-alters-posterior guarantee depends on).
+- `0.0` is the least-surprising neutral value for a delta-based observation
+  (no net buy/sell pressure) and keeps the recursion well-defined without
+  branching on data quality inside the math itself (`changepoint.py` stays
+  branch-free on data quality; only the actor seam degrades).
+- The guard is now also robust to non-numeric registry values (not just
+  `None`/`NaN`/`inf`): `float(delta_val)` is wrapped in a `try/except
+  (TypeError, ValueError)` before the `math.isfinite` check, so a stray
+  non-numeric registry value can no longer raise inside `on_bar` (Judgment-Day
+  Round 1, leve L2).
+
+Test: `test_missing_delta_defaults_to_zero_not_crash` and
+`test_nan_delta_does_not_poison_posterior` in
+`backend_nautilus/tests/test_changepoint_actor.py`.
+
 ## Open Questions
 
 - [ ] Exact closed-bar delta key name (`delta_{tf}` vs `delta_current_{tf}`) — confirm against

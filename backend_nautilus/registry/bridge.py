@@ -11,9 +11,11 @@ Active modules by backtest mode:
 
 depth_active (PR1, A1): depth activation is a function of the ACTOR PLAN, not
 just the backtest mode. When `depth_active=True` is passed (the caller has
-already derived it as `bool(plan.actor_trust_tiers)` — true only when a depth
-actor, e.g. DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor, was
-actually planned for this strategy), "depth" is added to the active set for
+already derived it as `bool(plan.depth_actor_trust_tiers)` — the depth-only
+subset of trust tiers, true only when a depth actor, e.g. DepthSnapshotActor/
+WallActor/StackingActor/ExhaustionActor, was actually planned for this
+strategy; NOT the general `actor_trust_tiers`, which also flags non-depth
+SCREENING actors like ChangepointActor), "depth" is added to the active set for
 ANY mode, including "precise" — the only mode used in production backtests.
 Default `depth_active=False` keeps the active set byte-identical to today for
 every existing caller (no depth actor planned → module stays absent →

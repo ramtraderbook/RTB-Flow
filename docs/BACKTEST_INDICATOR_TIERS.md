@@ -227,6 +227,15 @@ ruptura dura) sigue siendo la señal corroborante.
 señales?"); **NUNCA** rankear ni promover estrategias por el PnL/WR del Cribado que
 las referencia.
 
+**Nota sobre el cache de Cribado (chunked warmup):** `changepoint_*` depende de la
+ventana de arranque del actor — el posterior BOCPD tiene memoria larga. En el build
+chunked del cache de Cribado (14 días de warmup por chunk), cada chunk reinicia el
+posterior en frío, por lo que `changepoint_1D` queda bajo-calentado cerca de los
+límites de chunk, y el mismo día puede dar valores distintos frente a un Replay
+Nautilus fresco sobre una ventana diferente. Tolerable bajo el régimen
+SCREENING-only (son señales, no PnL) — relevante solo cuando se rebuildea el cache
+de Cribado.
+
 ---
 
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)

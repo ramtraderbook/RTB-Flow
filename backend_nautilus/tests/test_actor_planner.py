@@ -417,7 +417,7 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_twenty_five_actors():
+def test_full_actor_plan_has_twenty_six_actors():
     """Sanity: FULL_ACTOR_ORDER has exactly 26 actors after ChangepointActor port."""
     assert len(FULL_ACTOR_ORDER) == 26, (
         f"Expected 26 actors after ChangepointActor port, got {len(FULL_ACTOR_ORDER)}"
@@ -759,6 +759,85 @@ def test_is_promotable_present_in_coverage_summary_and_metadata():
     meta = plan.to_metadata()
     assert summary["is_promotable"] is False
     assert meta["is_promotable"] is False
+
+
+def test_changepoint_only_validated_plan_is_not_promotable():
+    """A plan referencing only `changepoint_*` (which pulls in ChangepointActor
+    + DeltaActor) reports coverage VALIDATED but must NOT be promotable —
+    ChangepointActor is SCREENING-tier by owner-locked policy (never
+    self-promote on its own Cribado PnL/WR) + cold-start/warmup posterior
+    divergence, distinct from the depth actors' bucketed-DOM/L2-fills reason.
+    Mirrors `test_depth_only_validated_plan_is_not_promotable`."""
+    strat = _strategy(_cond("orderflow", "changepoint_detected", "5m"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+    assert plan.actor_trust_tiers == {"ChangepointActor": "SCREENING"}
+    assert plan.is_promotable is False, (
+        "A SCREENING-tier changepoint-only plan must never report "
+        "is_promotable=True, even when coverage-VALIDATED."
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Round-2 Judgment-Day regression fix: `actor_trust_tiers` (promotion honesty,
+# includes ChangepointActor) vs. `depth_actor_trust_tiers` (depth-feed
+# gating, depth actors only). A changepoint-only plan must be non-promotable
+# (`is_promotable` False) YET report NO depth requirement at all — cache/
+# compat depth guards and engine_runner's depth-feed wiring must read
+# `depth_actor_trust_tiers`, never the general `actor_trust_tiers`.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_changepoint_only_plan_has_no_depth_actor_trust_tiers():
+    """A changepoint-only plan is SCREENING for promotion purposes
+    (`actor_trust_tiers` contains ChangepointActor, `is_promotable` False) but
+    needs NO depth data feed — `depth_actor_trust_tiers` must be empty."""
+    strat = _strategy(_cond("orderflow", "changepoint_detected", "5m"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {"ChangepointActor": "SCREENING"}
+    assert plan.is_promotable is False
+    assert plan.depth_actor_trust_tiers == {}, (
+        "A changepoint-only plan must report zero depth actor trust tiers — "
+        "it needs only DeltaActor, no depth/L2 feed at all."
+    )
+
+
+def test_depth_only_plan_has_matching_depth_actor_trust_tiers():
+    """A depth-only plan reports the SAME depth actor(s) in both
+    `actor_trust_tiers` and `depth_actor_trust_tiers` — the split must not
+    regress the existing depth-feed-gating behavior."""
+    strat = _strategy(_cond("depth", "dom_imbalance_pct"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.depth_actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.is_promotable is False
+
+
+def test_mixed_changepoint_and_depth_plan_splits_trust_tiers_correctly():
+    """A plan referencing BOTH `changepoint_*` and a depth key must report:
+    - `actor_trust_tiers`: both ChangepointActor AND the depth actor
+    - `depth_actor_trust_tiers`: ONLY the depth actor
+    - `is_promotable`: False (any SCREENING-tier actor disqualifies)
+    """
+    strat = _strategy(
+        _cond("orderflow", "changepoint_detected", "5m"),
+        _cond("depth", "dom_imbalance_pct"),
+    )
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {
+        "ChangepointActor": "SCREENING",
+        "DepthSnapshotActor": "SCREENING",
+    }
+    assert plan.depth_actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
+    assert plan.is_promotable is False
+
+
+def test_non_screening_plan_has_empty_depth_actor_trust_tiers():
+    """A plan with no SCREENING-tier actors at all has both properties empty."""
+    strat = _strategy(_cond("orderflow", "liq_cascade_active"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+    assert plan.actor_trust_tiers == {}
+    assert plan.depth_actor_trust_tiers == {}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

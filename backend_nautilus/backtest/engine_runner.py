@@ -1419,7 +1419,15 @@ def build_raw_actors_and_strategy(
     # the active ActorPlan actually pulled in a SCREENING-tier depth actor.
     # `actor_plan=None` (canonical 26-actor fallback) never includes depth
     # actors, so depth_active is correctly False there too.
-    depth_active = bool(actor_plan is not None and actor_plan.actor_trust_tiers)
+    #
+    # Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general
+    # `actor_trust_tiers` — a changepoint-only plan carries `ChangepointActor`
+    # in `actor_trust_tiers` (SCREENING, for promotion honesty) but needs no
+    # depth data feed at all. Reading the general property here would wrongly
+    # flip `depth_active` True for a changepoint-only plan, activating
+    # RegistryBridge's "depth" module and DepthSnapshotActor-shaped wiring for
+    # a strategy that never planned any depth actor (Round-2 regression fix).
+    depth_active = bool(actor_plan is not None and actor_plan.depth_actor_trust_tiers)
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
@@ -1505,7 +1513,7 @@ def feed_depth_for_day_if_active(
     drift apart between the two loops (Task 1.3/1.4).
 
     `depth_active` MUST be pre-computed by the caller as
-    `dependency_plan_active and bool(plan.actor_trust_tiers)` — i.e. true
+    `dependency_plan_active and bool(plan.depth_actor_trust_tiers)` — i.e. true
     only when the dependency actor plan is the one actually driving
     `build_raw_actors_and_strategy` (see `run_backtest_nautilus.py`:
     `actor_plan=plan if dependency_plan_active else None`) AND that plan

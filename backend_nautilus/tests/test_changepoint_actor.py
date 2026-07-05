@@ -19,6 +19,7 @@ from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 
 from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
 from backend_nautilus.indicators.orderflow.changepoint import (
+    ChangepointDetector,
     CHANGEPOINT_PUBLISH_THROTTLE_MS,
 )
 from backend_nautilus.indicators.base_accumulator_actor import (
@@ -214,6 +215,103 @@ class TestChangepointPerTfIndependence:
         actor.on_bar(bar_5m)
 
         assert registry.get("changepoint_prob_1h") == prior_1h_prob
+
+
+# ---------------------------------------------------------------------------
+# M5(a) — ordering/integration: DeltaActor produces delta_{tf}, then
+# ChangepointActor.on_bar consumes it for the SAME bar-close event (design
+# "Nautilus delivers bars to actors in registration order", DeltaActor
+# before ChangepointActor in FULL_ACTOR_ORDER).
+# ---------------------------------------------------------------------------
+
+class TestChangepointConsumesDeltaActorOutput:
+    def test_delta_actor_produces_input_changepoint_actor_consumes(self):
+        from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+
+        clock = TestClock()
+        msgbus = MessageBus(trader_id=TraderId("CP-ORDER-TESTER-001"), clock=clock)
+        cache = TestComponentStubs.cache()
+        portfolio = TestComponentStubs.portfolio()
+        registry = RegistryAdapter()  # shared registry — the actual coupling point
+
+        delta_actor = DeltaActor(
+            registry=registry,
+            data_dir=str(Path(__file__).resolve().parents[2] / "data"),
+            strict_warmup=False,
+        )
+        delta_actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+        for tf in TIMEFRAMES:
+            delta_actor._bar_types[tf] = _make_bar_type(delta_actor._instrument_id, tf)
+        delta_actor.subscribe_trade_ticks(delta_actor._instrument_id)
+        for tf, bar_type in delta_actor._bar_types.items():
+            delta_actor.subscribe_bars(bar_type)
+        for tf in TIMEFRAMES:
+            delta_actor._is_warmed_up[tf] = True
+
+        cp_actor = ChangepointActor(registry=registry, strict_warmup=False)
+        cp_actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+        _start_actor(cp_actor)
+
+        base_ns = 1_700_000_000_000_000_000
+        for i in range(5):
+            tick = _make_tick(
+                base_ns + i * 1_000_000,
+                size=1.0,
+                aggressor=AggressorSide.BUYER,
+                trade_id=i + 1,
+            )
+            delta_actor.on_trade_tick(tick)
+
+        bar = _make_bar(base_ns + 300_000_000_000, "5m")
+        delta_actor.on_bar(bar)  # DeltaActor publishes delta_5m first (registration order)
+        delta_5m = registry.get("delta_5m")
+        assert delta_5m is not None and delta_5m > 0, "expected buy-heavy closed delta"
+
+        cp_actor.on_bar(bar)  # ChangepointActor consumes the SAME closed-bar delta_5m
+
+        # An independent detector fed the identical observed delta value must
+        # produce identical indicators — proving ChangepointActor consumed
+        # DeltaActor's published value, not a stale/zero fallback.
+        ref_detector = ChangepointDetector()
+        ref_detector.update("5m", delta_5m, now_ts_ms=bar.ts_event // 1_000_000)
+        expected = ref_detector.get_all_indicators("5m")
+
+        assert cp_actor._calc._states["5m"].n_obs == 1
+        assert cp_actor._calc.get_all_indicators("5m") == expected
+        assert registry.get("changepoint_run_length_5m") == expected["changepoint_run_length_5m"]
+
+
+# ---------------------------------------------------------------------------
+# M5(b) — registry-level determinism: running the actor path twice over the
+# same bar sequence must produce bit-exact identical published series.
+# ---------------------------------------------------------------------------
+
+class TestChangepointActorDeterminism:
+    def test_two_runs_over_same_bar_sequence_are_bit_exact(self):
+        deltas = [1.0, -2.0, 3.5, 0.2, -1.1, 4.0, -0.3, 2.2, -3.3, 0.0]
+        base_ns = 1_700_000_000_000_000_000
+
+        def _run() -> list[dict]:
+            actor, registry, _ = _make_actor(trader_id="CP-DET-TESTER")
+            _start_actor(actor)
+            results = []
+            for i, d in enumerate(deltas):
+                registry.set("delta_5m", d)
+                bar = _make_bar(base_ns + i * 1_000_000_000, "5m")
+                actor.on_bar(bar)
+                results.append(
+                    {
+                        "prob": registry.get("changepoint_prob_5m"),
+                        "detected": registry.get("changepoint_detected_5m"),
+                        "run_length": registry.get("changepoint_run_length_5m"),
+                    }
+                )
+            return results
+
+        run_a = _run()
+        run_b = _run()
+
+        assert run_a == run_b, "changepoint_* series must be bit-exact across identical replays"
 
 
 # ---------------------------------------------------------------------------

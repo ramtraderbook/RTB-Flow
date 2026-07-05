@@ -319,6 +319,37 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest
   identically before and after this change (delta_5m role_hint=trigger R01
   gate issue, unrelated to changepoint).
 
+## Judgment-Day Round 1 Hardening (2026-07-04)
+
+- [x] G1: `ChangepointActor` registered in `actor_trust_tiers` as `SCREENING`
+      (`backend_nautilus/backtest/actor_planner.py`) — promotion-honesty gate
+      blocker fixed. Added generic `SCREENING_TRUST_TIER` alias constant.
+- [x] G2: `test_changepoint_only_validated_plan_is_not_promotable` added
+      (`backend_nautilus/tests/test_actor_planner.py`), mirrors the depth-only
+      test. Regression-checked `test_non_depth_validated_plan_stays_promotable`
+      — its fixture already uses `liq_cascade_active` (non-screening), no
+      adjustment needed.
+- [x] M1: Cribado chunked-warmup cold-start note added to
+      `docs/BACKTEST_INDICATOR_TIERS.md` changepoint section.
+- [x] M2: Gap/degraded-delta coerce-to-`0.0` policy cemented as a documented,
+      deliberate decision in `design.md` (D2) — behavior unchanged.
+- [x] M3: Stale "25-actor"/"canonical 25-actor plan" comments in
+      `actor_planner.py` (~L302, L339, L374-376) fixed to "26".
+- [x] M4: `test_full_actor_plan_has_twenty_five_actors` renamed to
+      `test_full_actor_plan_has_twenty_six_actors`.
+- [x] M5: Added ordering/integration test (DeltaActor → ChangepointActor same
+      bar) and registry-level determinism test (two runs bit-exact) to
+      `backend_nautilus/tests/test_changepoint_actor.py`.
+- [x] L2: `on_bar`'s degraded-data guard now wraps `float(delta_val)` in
+      `try/except (TypeError, ValueError)` before the `isfinite` check —
+      non-numeric registry values no longer raise.
+- [x] L3: Removed the unreachable `now_ts_ms is None: raise
+      MissingSimTimeError` guard in `changepoint_actor.py` (dead code — `//`
+      on an int can never yield `None`); removed the now-unused
+      `MissingSimTimeError` import. `ChangepointDetector.update()` still
+      raises it if ever called with `None` (defense stays at the pure-class
+      seam).
+
 ## Notes
 
 - Do not run builds.
