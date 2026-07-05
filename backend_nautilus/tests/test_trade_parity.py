@@ -63,8 +63,8 @@ def _run_nautilus_harness() -> list[dict]:
     import pandas as pd
     from nautilus_trader.model.identifiers import InstrumentId, TradeId
     from nautilus_trader.model.objects import Price, Quantity
-    from nautilus_trader.model.data import TradeTick, Bar, BarType, BarSpecification
-    from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
     from nautilus_trader.common.component import TestClock, MessageBus
     from nautilus_trader.model.identifiers import TraderId
     from nautilus_trader.test_kit.stubs.component import TestComponentStubs
@@ -101,6 +101,7 @@ def _run_nautilus_harness() -> list[dict]:
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, _make_bar_type_agg as _fp_bar
     from backend_nautilus.indicators.general.vwap_actor import _make_bar_type_1d
+    from backend_nautilus.backtest.engine_runner import PeriodBoundaryTracker
 
     _TF_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1D": 86_400_000}
     _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
@@ -287,55 +288,10 @@ def _run_nautilus_harness() -> list[dict]:
     strat._last_eval_ms = 0.0
     strat._last_day = -1
 
-    # Period boundary tracker (reused from _ab_capture_new.py)
-    class PeriodBoundaryTracker:
-        def __init__(self, actors_with_bar, instrument_id, last_price_ref):
-            self._actors = actors_with_bar
-            self._instrument_id = instrument_id
-            self._last_price = last_price_ref
-            self._period_start: dict[str, int] = {}
-
-        def initialize(self, ts_ms: int) -> None:
-            for tf, dur_ms in _TF_MS.items():
-                self._period_start[tf] = (ts_ms // dur_ms) * dur_ms
-
-        def feed(self, ts_ms: int) -> list[str]:
-            closed = []
-            for tf in ("5m", "15m", "1h", "4h", "1D"):
-                dur_ms = _TF_MS[tf]
-                new_period = (ts_ms // dur_ms) * dur_ms
-                if new_period > self._period_start[tf]:
-                    closed.append(tf)
-                    self._period_start[tf] = new_period
-            return closed
-
-        def emit_bars(self, closed_tfs, ts_ms):
-            price = self._last_price.get("price", 95000.0)
-            for tf in closed_tfs:
-                bar_ts_ns = self._period_start[tf] * 1_000_000
-                from nautilus_trader.model.data import Bar
-                from nautilus_trader.model.objects import Price as _Price, Quantity as _Qty
-                spec_map = {
-                    "5m": (5, BarAggregation.MINUTE), "15m": (15, BarAggregation.MINUTE),
-                    "1h": (1, BarAggregation.HOUR),   "4h":  (4, BarAggregation.HOUR),
-                    "1D": (1, BarAggregation.DAY),
-                }
-                step, agg = spec_map[tf]
-                from nautilus_trader.model.data import BarSpecification
-                spec = BarSpecification(step, agg, PriceType.LAST)
-                bar_type = BarType(self._instrument_id, spec)
-                p = _Price.from_str(f"{price:.2f}")
-                q = _Qty.from_str("1.00000000")
-                bar = Bar(
-                    bar_type=bar_type, open=p, high=p, low=p, close=p,
-                    volume=q, ts_event=bar_ts_ns, ts_init=bar_ts_ns,
-                )
-                for actor in self._actors:
-                    try:
-                        actor.on_bar(bar)
-                    except Exception:
-                        pass
-
+    # Period boundary tracker — shared with engine_runner.py (production code
+    # path) so this oracle emits REAL per-period OHLCV/volume instead of the
+    # stale synthetic flat bar the old local copy produced. See
+    # engine_runner.PeriodBoundaryTracker docstring for the fidelity rationale.
     actors_with_bar = [
         vwap_actor, ohlcv_actor, bar_stats_actor, gen_accum_actor,
         cvd_actor, delta_actor, aggressive_actor, absorption_actor,
@@ -386,7 +342,7 @@ def _run_nautilus_harness() -> list[dict]:
             boundary.initialize(ts_ms)
             initialized = True
 
-        closed_tfs = boundary.feed(ts_ms)
+        closed_tfs = boundary.feed(ts_ms, price, qty)
         if closed_tfs:
             boundary.emit_bars(closed_tfs, ts_ms)
 

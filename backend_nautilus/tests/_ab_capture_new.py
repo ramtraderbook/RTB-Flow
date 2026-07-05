@@ -81,37 +81,6 @@ _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
 
 
 # ---------------------------------------------------------------------------
-# Bar factory helpers
-# ---------------------------------------------------------------------------
-
-def _make_bar_obj(instrument_id, tf: str, ts_close_ns: int, price: float, volume: float = 1.0):
-    """Construct a Nautilus Bar object for a given TF close."""
-    from nautilus_trader.model.data import Bar, BarType, BarSpecification
-    from nautilus_trader.model.enums import BarAggregation, PriceType
-    from nautilus_trader.model.objects import Price, Quantity
-
-    _spec_map = {
-        "5m":  (5,  BarAggregation.MINUTE),
-        "15m": (15, BarAggregation.MINUTE),
-        "1h":  (1,  BarAggregation.HOUR),
-        "4h":  (4,  BarAggregation.HOUR),
-        "1D":  (1,  BarAggregation.DAY),
-    }
-    step, agg = _spec_map[tf]
-    spec = BarSpecification(step, agg, PriceType.LAST)
-    bar_type = BarType(instrument_id, spec)
-    p = Price.from_str(f"{price:.2f}")
-    q = Quantity.from_str(f"{volume:.8f}")
-    return Bar(
-        bar_type=bar_type,
-        open=p, high=p, low=p, close=p,
-        volume=q,
-        ts_event=ts_close_ns,
-        ts_init=ts_close_ns,
-    )
-
-
-# ---------------------------------------------------------------------------
 # Actor setup helpers
 # ---------------------------------------------------------------------------
 
@@ -135,51 +104,14 @@ def _register(actor, clock, msgbus, cache, portfolio):
 
 # ---------------------------------------------------------------------------
 # Period boundary tracker (drives bar closes during replay)
+#
+# Shared with engine_runner.py (production code path) so this A/B capture
+# oracle emits REAL per-period OHLCV/volume instead of the stale synthetic
+# flat bar the old local copy produced. See engine_runner.PeriodBoundaryTracker
+# docstring for the fidelity rationale.
 # ---------------------------------------------------------------------------
 
-class PeriodBoundaryTracker:
-    """Tracks 5/15/60/240/1440-min period boundaries and emits bar close calls."""
-
-    def __init__(self, actors_with_bar: list, instrument_id, last_price_ref: dict):
-        """
-        actors_with_bar: list of actors that have on_bar(Bar) and react to bar closes.
-        last_price_ref: mutable dict with key 'price' holding last trade price.
-        """
-        self._actors = actors_with_bar
-        self._instrument_id = instrument_id
-        self._last_price = last_price_ref
-        # Current period starts: floored to boundaries
-        self._period_start: dict[str, int] = {}
-
-    def initialize(self, ts_ms: int) -> None:
-        """Set initial period starts from first tick timestamp."""
-        for tf, dur_ms in _TF_MS.items():
-            self._period_start[tf] = (ts_ms // dur_ms) * dur_ms
-
-    def feed(self, ts_ms: int) -> list[str]:
-        """Check if ts_ms crosses a boundary for any TF. Return list of TFs that closed."""
-        closed_tfs = []
-        for tf in _ALL_TFS:
-            dur_ms = _TF_MS[tf]
-            new_period = (ts_ms // dur_ms) * dur_ms
-            if new_period > self._period_start[tf]:
-                closed_tfs.append(tf)
-                self._period_start[tf] = new_period
-        return closed_tfs
-
-    def emit_bars(self, closed_tfs: list[str], ts_ms: int) -> None:
-        """Build Bar objects and call on_bar() for each actor for each closed TF."""
-        price = self._last_price.get("price", 95000.0)
-        for tf in closed_tfs:
-            # Bar ts_event = end of the JUST-closed period (= start of new period * 1_000_000 ns)
-            bar_ts_ns = self._period_start[tf] * 1_000_000  # new period start in ns
-            bar = _make_bar_obj(self._instrument_id, tf, bar_ts_ns, price)
-            for actor in self._actors:
-                try:
-                    actor.on_bar(bar)
-                except Exception as exc:
-                    actor_name = actor.__class__.__name__
-                    logging.debug("on_bar(%s, %s) error: %s", actor_name, tf, exc)
+from backend_nautilus.backtest.engine_runner import PeriodBoundaryTracker  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +474,7 @@ def main() -> None:
         # all objects in actors_with_bar (indicator Actors + strategy, in order).
         # Strategy.on_bar(5min) fires AFTER all Actor.on_bar() calls → registry
         # state is fully updated before _evaluate runs.
-        closed_tfs = boundary.feed(ts_ms)
+        closed_tfs = boundary.feed(ts_ms, price, qty)
         if closed_tfs:
             boundary.emit_bars(closed_tfs, ts_ms)
 
