@@ -11,7 +11,7 @@ import RobustnessPage from './RobustnessPage'
 
 function _resultPayload(overrides = {}) {
   return {
-    schema_version: 'familia_a/2',
+    schema_version: 'familia_a/3',
     seed: 42,
     generated_at: '2026-07-04T00:00:00Z',
     run: {},

@@ -69,10 +69,22 @@ def test_run_id_differs_by_data_dir():
 
 
 def test_run_id_differs_by_seed():
+    # Seed only differentiates OPTIMIZE runs (Optuna sampling). Fixed-param
+    # WFO has no RNG, so seed is normalized to 0 in the hash (honest, matches
+    # the identity echo) — see test_run_id_fixed_param_ignores_seed_and_n_trials.
     cli = _load_cli_module()
-    id_a = cli._run_id(**_base_kwargs(seed=42))
-    id_b = cli._run_id(**_base_kwargs(seed=7))
+    id_a = cli._run_id(**_base_kwargs(optimize=True, seed=42))
+    id_b = cli._run_id(**_base_kwargs(optimize=True, seed=7))
     assert id_a != id_b
+
+
+def test_run_id_fixed_param_ignores_seed_and_n_trials():
+    # Two fixed-param runs differing only in --seed/--n-trials are byte-
+    # identical (no RNG/Optuna) → same results dir, no duplicate trees.
+    cli = _load_cli_module()
+    id_a = cli._run_id(**_base_kwargs(optimize=False, seed=42, n_trials=30))
+    id_b = cli._run_id(**_base_kwargs(optimize=False, seed=7, n_trials=99))
+    assert id_a == id_b
 
 
 def test_run_id_differs_by_optimize_flag():

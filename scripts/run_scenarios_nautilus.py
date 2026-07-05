@@ -141,7 +141,7 @@ Examples:
         parsed_to = date.fromisoformat(args.date_to)
     except ValueError as exc:
         parser.error(f"invalid --from/--to date: {exc}")
-        raise  # unreachable — parser.error() raises SystemExit(2)
+        # parser.error() raises SystemExit(2); nothing to do after this point.
 
     if parsed_from > parsed_to:
         parser.error(f"--from ({args.date_from}) must be <= --to ({args.date_to})")

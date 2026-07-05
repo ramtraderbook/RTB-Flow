@@ -209,6 +209,12 @@ def _run_id(
     also materially different runs that should not collide.
     """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
+    # Normalize seed/n_trials to 0 for fixed-param runs (consistent with the
+    # honest identity echo, FIX 1): a fixed-param WFO replay has no RNG/Optuna,
+    # so two runs differing only in --seed/--n-trials are byte-identical and
+    # must share the same results dir instead of leaving duplicate trees.
+    hash_seed = seed if optimize else 0
+    hash_n_trials = n_trials if optimize else 0
     config_key = "|".join(
         str(v)
         for v in (
@@ -217,8 +223,8 @@ def _run_id(
             purge_days,
             embargo_days,
             optimize,
-            seed,
-            n_trials,
+            hash_seed,
+            hash_n_trials,
             fitness_metric,
             fees_pct,
             slippage_pct,

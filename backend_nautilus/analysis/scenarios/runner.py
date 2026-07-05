@@ -75,7 +75,9 @@ def _scenario_dir_name(spec: ScenarioSpec) -> str:
     if spec.slippage_multiplier != 1.0:
         suffix = f"_x{spec.slippage_multiplier:g}"
         return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
-    return f"{spec.name}_x1"
+    # Both multipliers 1.0 (no-stress). Apply the same endswith guard so a
+    # spec already named e.g. `fee_x1` does not become `fee_x1_x1`.
+    return spec.name if spec.name.endswith("_x1") else f"{spec.name}_x1"
 
 
 def run_baseline(
