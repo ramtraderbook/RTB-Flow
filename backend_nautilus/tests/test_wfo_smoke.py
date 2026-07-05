@@ -111,10 +111,16 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
 
     with open(output_path, encoding="utf-8") as fh:
         report = json.load(fh)
-    assert report["schema_version"] == "familia_b_wfo/2"
+    assert report["schema_version"] == "familia_b_wfo/3"
     assert len(report["folds"]) == 3
     assert report["verdict"] in ("PASS", "WARNING", "FAIL")
     assert report["dsr"] is None
+    # A2 (judgment-day round 2): wfo.json must echo the PnL-material replay
+    # params so the artifact is self-describing without the original argv.
+    assert report["run"]["capital"] == 500.0
+    assert report["run"]["leverage"] == 5
+    assert report["run"]["seed"] == 42
+    assert report["run"]["optimize"] is False
 
 
 def test_dry_run_prints_plan_and_launches_nothing(monkeypatch, capsys):

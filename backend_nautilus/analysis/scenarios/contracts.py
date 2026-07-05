@@ -102,6 +102,12 @@ class ScenarioReport:
     failed_count: int
     promotion_gate: str
     inconclusive: bool
+    # A3 (judgment-day round 2): top-level echo of the baseline `SegmentMetrics`
+    # (exit_model/execution_mode included), populated on EVERY path — even the
+    # INCONCLUSIVE early-out where `scenarios=[]` would otherwise never carry
+    # a `baseline_metrics` (no `ScenarioResult` is built on that path). This
+    # keeps provenance disclosure independent of whether any scenario ran.
+    baseline_metrics: SegmentMetrics = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "passed_count", int(self.passed_count))

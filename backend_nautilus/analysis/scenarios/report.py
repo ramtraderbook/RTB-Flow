@@ -83,6 +83,28 @@ def build_report(
             failed_count=0,
             promotion_gate="INCONCLUSIVE",
             inconclusive=True,
+            # A3 (judgment-day round 2): still disclose baseline_metrics
+            # (exit_model/execution_mode) even on the degenerate path.
+            baseline_metrics=baseline_metrics,
+        )
+
+    # E5 (judgment-day round 2): a positive/healthy baseline with ZERO
+    # scenario evidence must never be reported ROBUST — `all()` over an
+    # empty list is vacuously True, which would otherwise let
+    # `scenario_results_raw=[]` fall through to the ROBUST branch below with
+    # no stress evidence whatsoever. Treat "no scenarios ran" the same as
+    # "nothing to conclude" (INCONCLUSIVE), never a clean pass.
+    if not scenario_results_raw:
+        return ScenarioReport(
+            schema_version=SCHEMA_VERSION,
+            generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            run=identity,
+            scenarios=[],
+            passed_count=0,
+            failed_count=0,
+            promotion_gate="INCONCLUSIVE",
+            inconclusive=True,
+            baseline_metrics=baseline_metrics,
         )
 
     results: list[ScenarioResult] = []
@@ -124,4 +146,5 @@ def build_report(
         failed_count=failed_count,
         promotion_gate=promotion_gate,
         inconclusive=False,
+        baseline_metrics=baseline_metrics,
     )

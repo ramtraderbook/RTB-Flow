@@ -482,6 +482,14 @@ def main(argv: list[str] | None = None) -> int:
         purge_days=args.purge_days,
         embargo_days=args.embargo_days,
         anchored=False,
+        # A2 (judgment-day round 2) — echo the PnL-material replay params.
+        capital=args.capital,
+        leverage=args.leverage,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+        seed=args.seed,
+        n_trials=args.n_trials,
+        optimize=args.optimize,
     )
     if args.optimize:
         report = build_report(
