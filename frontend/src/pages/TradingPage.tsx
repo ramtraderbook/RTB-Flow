@@ -19,7 +19,7 @@ import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinat
 import { useShallow } from 'zustand/react/shallow'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore, { type ColumnId } from '../stores/uiStore'
-import useWorkspaceStore, { orderedPanelIds, resolveDragMove, type Placement } from '../stores/workspaceStore'
+import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
@@ -220,39 +220,6 @@ const pickerBtn = {
   cursor: 'pointer',
 }
 
-// Shared style for the Column 5 header controls (mode toggle + reset layout) —
-// visually consistent with the adjacent `TableVisibilityPicker` trigger button.
-const col5CtrlBtn = {
-  fontFamily: 'monospace',
-  fontSize: '0.72rem',
-  padding: '4px 10px',
-  background: '#0f1b2d',
-  border: '1px solid #1e3a5f',
-  borderRadius: 4,
-  color: '#cbd5e1',
-  cursor: 'pointer',
-}
-
-// F2: the only UI entry point to enable/disable the dockable workspace
-// (drag-reorder + resize, Stage 2: any column). Rendered in BOTH fixed and
-// dockable mode so it doubles as the toggle in either direction.
-function WorkspaceModeToggleButton() {
-  const workspaceMode = useUiStore((s) => s.workspaceMode)
-  const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
-  const isDockable = workspaceMode === 'dockable'
-  return (
-    <button
-      type="button"
-      onClick={toggleWorkspaceMode}
-      title={isDockable ? 'Volver al layout fijo' : 'Habilitar mover, reordenar y redimensionar paneles entre columnas'}
-      aria-label={isDockable ? 'Cambiar a modo fijo' : 'Cambiar a modo dock'}
-      style={col5CtrlBtn}
-    >
-      {isDockable ? 'Modo fijo' : 'Modo dock'}
-    </button>
-  )
-}
-
 // Number of col5 panels to reveal per animation frame when newly visible panels appear.
 // At 3 per frame (~16ms each) all 15 panels mount within ~5 frames (~83ms), well
 // before the 150ms deep-link scroll timeout, so document.getElementById(panelId)
@@ -263,7 +230,7 @@ const COL5_REVEAL_BATCH = 3
 // Stage 1 static map — used ONLY when `workspaceMode === 'fixed'` (Stage 2's
 // `columnForPanel` below derives dockable-mode columns from `placement`).
 const PANEL_TO_COLUMN = {
-  'panel-aggressive': 1,
+  'panel-aggressive': 1, 'panel-whales': 1, 'panel-whale-pct': 1,
   'panel-dom': 2, 'panel-obdepth': 2,
   'panel-footprint-live': 3, 'panel-passive-levels': 3,
   'panel-signals': 4, 'panel-volume': 4, 'panel-trades': 4,
@@ -276,14 +243,43 @@ const PANEL_TO_COLUMN = {
  * (`PANEL_TO_COLUMN` + col5 membership) — never reads `placement` in fixed
  * mode, keeping the fixed path fully decoupled from Stage 2 state.
  */
+// T1 fix: a raw placement `column` number was previously cast straight to
+// `ColumnId` (1|2|3|4|5) with no validation — a corrupt/out-of-range value
+// (which `workspaceStore`'s own `movePanel` now rejects, but any OLDER
+// persisted `rtb.workspace.v2` blob predates that guard and could still hold
+// one) would silently resolve to a non-existent column. Validate before the
+// cast; anything else resolves to `null` (deep-link/focus code already
+// treats `null` as "nothing to reveal/scroll to").
+function isValidColumnId(n: unknown): n is ColumnId {
+  return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 5
+}
+
 function columnForPanel(panelId: string, mode: 'fixed' | 'dockable', placement: Placement): ColumnId | null {
   if (mode === 'dockable') {
-    return (placement[panelId]?.column as ColumnId | undefined) ?? null
+    const c = placement[panelId]?.column
+    return isValidColumnId(c) ? c : null
   }
   if (PANEL_TO_COLUMN[panelId]) return PANEL_TO_COLUMN[panelId] as ColumnId
   // Los paneles de col5 viven en COLUMN5_TABLES.
   if (COLUMN5_TABLES.some((t) => t.panelId === panelId)) return 5
   return null
+}
+
+/**
+ * C1: pure, framework-free helper backing the I2 out-of-bounds-cancel branch
+ * of `collisionDetectionStrategy` below — extracted so it's directly
+ * unit-testable without simulating a real dnd-kit pointer drag (jsdom has no
+ * reliable pointer sensor, see design's Testing Strategy note). `null`/
+ * `undefined` pointer or rect (e.g. a keyboard-driven drag, which has no
+ * `pointerCoordinates`) is treated as "not outside" — the caller falls
+ * through to its normal `closestCorners` behavior.
+ */
+export function isPointerOutsideRect(
+  pointer: { x: number; y: number } | null | undefined,
+  rect: { left: number; right: number; top: number; bottom: number } | null | undefined,
+): boolean {
+  if (!pointer || !rect) return false
+  return pointer.x < rect.left || pointer.x > rect.right || pointer.y < rect.top || pointer.y > rect.bottom
 }
 
 // Resalta brevemente una columna del dashboard y la trae a la vista (scroll
@@ -353,9 +349,14 @@ const DockableColumn = memo(function DockableColumn({
   extraTop?: ReactNode
   filterIds?: (id: string) => boolean
 }) {
-  const { setNodeRef } = useDroppable({ id: `col-${column}` })
   const colVisible = useUiStore((s) => s.colVisible)
   const isVisible = !!colVisible[column]
+  // T4 fix: a hidden column's droppable used to stay ENABLED, so a
+  // keyboard-driven dnd-kit move (Space/arrows, not a pointer drag) could
+  // still resolve `over` to `col-N` for a column the user can't even see and
+  // drop the panel into it — invisible until the user re-shows that column.
+  // `disabled` removes it from collision resolution entirely while hidden.
+  const { setNodeRef } = useDroppable({ id: `col-${column}`, disabled: !isVisible })
 
   // H4 fix: subscribe to a shallow-compared, column-scoped slice (just this
   // column's ordered panelIds) instead of the WHOLE `placement` map. Any
@@ -397,8 +398,14 @@ const DockableColumn = memo(function DockableColumn({
         height: '100%',
         gap: '8px',
         minWidth,
-        overflow: isCol5 ? undefined : 'hidden',
-        overflowY: isCol5 ? 'auto' : undefined,
+        // I4 fix: columns 1-4 previously used `overflow: 'hidden'` with no
+        // scroll, so stacking several panels in a dockable column clipped
+        // the lower ones (and their drag/resize handles) instead of
+        // scrolling to them. Column 5 already scrolled — give 1-4 the same
+        // vertical scroll behavior in dockable mode (fixed mode is
+        // untouched, see the byte-identical guard above).
+        overflow: undefined,
+        overflowY: 'auto',
         overflowX: isCol5 ? 'hidden' : undefined,
         width: isCol5 ? '100%' : undefined,
         containerType: isCol5 ? 'inline-size' : undefined,
@@ -420,6 +427,11 @@ const DockableColumn = memo(function DockableColumn({
 export default function TradingPage() {
   const location = useLocation()
   const col5Ref = useRef(null)
+  // I2 fix: bounds check for the collision strategy below — lets us tell
+  // "pointer is outside every droppable but still inside the grid" (fall
+  // back to closestCorners, same as before) apart from "pointer is outside
+  // the grid entirely" (no collision at all -> drop is a no-op cancel).
+  const gridRef = useRef<HTMLDivElement | null>(null)
   const [visibleTables, setVisibleTables] = useState(loadVisibleTables)
   const [helpOpen, setHelpOpen] = useState(false)
   // Focus mode: columna a pantalla completa (null = layout normal). activeCol
@@ -432,8 +444,6 @@ export default function TradingPage() {
   // render) or 'dockable' (opt-in drag-reorder + resize, see workspaceStore.ts
   // and PanelShell.tsx). Fixed path below is untouched by this branch.
   const workspaceMode = useUiStore((s) => s.workspaceMode)
-  const toggleWorkspaceMode = useUiStore((s) => s.toggleWorkspaceMode)
-  const resetWorkspace = useWorkspaceStore((s) => s.reset)
 
   // Stage 2 — placement reducers for the cross-column dockable grid.
   // P2 fix (judgment-day round 2): the drag handlers/deep-link resolution
@@ -450,8 +460,14 @@ export default function TradingPage() {
   const movePanelAction = useWorkspaceStore((s) => s.movePanel)
   const reorderInColumnAction = useWorkspaceStore((s) => s.reorderInColumn)
   const [activeDragId, setActiveDragId] = useState<string | null>(null)
+  // I1 fix: without an activation constraint, a plain click (mousedown +
+  // mouseup with near-zero pointer movement, e.g. a stray click that lands
+  // on the drag handle) starts a full drag/sort cycle. Requiring 6px of
+  // pointer travel before dnd-kit arms the drag lets a click-without-drag
+  // pass through untouched while still feeling instant for an intentional
+  // drag.
   const dockSensors = useSensors(
-    useSensor(PointerSensor),
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
 
@@ -562,6 +578,25 @@ export default function TradingPage() {
     [visibleTables, revealedIds]
   )
 
+  // C3 fix: `extraTop` was inline JSX re-created on every `TradingPage`
+  // render, which defeated `DockableColumn`'s `memo` — column 5 re-rendered
+  // on every unrelated parent render (e.g. header state, price ticks)
+  // instead of only when its own scoped `placement` slice changed. Memoized
+  // on the values it actually closes over.
+  //
+  // Round-2 polish (judgment-day I3 follow-up): the mode toggle + "Restablecer
+  // diseño" reset used to be duplicated here (col5-local copies of the
+  // controls now in the always-visible `Header.tsx`/`WorkspaceControls.tsx`),
+  // producing two identical "Modo dock" buttons with the same aria-label
+  // whenever column 5 was visible. The header is now the single source of
+  // truth for both controls; column 5 keeps ONLY the `TableVisibilityPicker`
+  // ("Tablas ⚙"), which is col5-specific and not redundant.
+  const col5ExtraTop = useMemo(() => (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+      <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
+    </div>
+  ), [visibleTables, setVisibleTables])
+
   // H1 fix: `closestCenter` alone resolves `over` to whichever CENTER is
   // nearest, which for a whole-column droppable with few/short panels (or a
   // near-edge/empty-column drop) frequently loses to nothing (or the wrong
@@ -571,11 +606,24 @@ export default function TradingPage() {
   // back to `rectIntersection` (bounding-box overlap, more forgiving for
   // small/fast drags), falling back to `closestCorners` (always resolves to
   // SOMETHING, so a drag never "loses" its `over` entirely).
+  // I2 fix: `closestCorners` ALWAYS resolves to something (whichever
+  // droppable's corner is nearest), so a drop with the pointer clearly
+  // OUTSIDE the whole grid used to still land on the closest column and
+  // move the panel — an out-of-bounds drop should cancel instead. Before
+  // falling back to `closestCorners`, check whether the pointer is still
+  // within the grid container's own bounding box; if it's outside the grid
+  // entirely, return no collisions at all so `over` resolves to `null` and
+  // `handleDragEnd`'s existing `if (!over) return` no-ops the drop.
   const collisionDetectionStrategy: CollisionDetection = (args) => {
     const pointerCollisions = pointerWithin(args)
     if (pointerCollisions.length > 0) return pointerCollisions
     const rectCollisions = rectIntersection(args)
     if (rectCollisions.length > 0) return rectCollisions
+
+    const pointer = args.pointerCoordinates
+    const grid = gridRef.current
+    if (grid && isPointerOutsideRect(pointer, grid.getBoundingClientRect())) return []
+
     return closestCorners(args)
   }
 
@@ -593,24 +641,28 @@ export default function TradingPage() {
   // the pointer (below) instead, and defer ALL placement mutation to
   // `onDragEnd` — the real panel subtree never moves until the drop is
   // final, so it is never remounted mid-drag.
+  // C1: `handleDragEnd` is now a thin adapter — ALL the decision logic (which
+  // column/index the active panel resolves to, and whether that resolves to
+  // a same-column reorder vs. a cross-column move vs. a no-op) lives in the
+  // exported, framework-free `resolveDragEndAction` (workspaceStore.ts),
+  // directly unit-testable without dnd-kit. This handler only reads the
+  // event, calls the resolver, and dispatches the ONE matching store action.
   function handleDragEnd(event: DragEndEvent) {
     setActiveDragId(null)
     const { active, over } = event
-    if (!over) return
-    const activeId = String(active.id)
-    const overId = String(over.id)
+    const action = resolveDragEndAction(
+      useWorkspaceStore.getState().placement,
+      colVisible,
+      String(active.id),
+      over ? String(over.id) : null,
+    )
+    if (!action) return
 
-    const res = resolveDragMove(useWorkspaceStore.getState().placement, colVisible, activeId, overId)
-    if (!res) return
-
-    if (res.sameColumn) {
-      if (res.fromIndex !== -1 && res.toIndex !== res.fromIndex) {
-        reorderInColumnAction(res.targetColumn, res.fromIndex, res.toIndex)
-      }
-      return
+    if (action.type === 'reorder') {
+      reorderInColumnAction(action.column, action.fromIndex, action.toIndex)
+    } else {
+      movePanelAction(action.panelId, action.column, action.index)
     }
-
-    movePanelAction(activeId, res.targetColumn, res.toIndex)
   }
 
   function handleDragCancel() {
@@ -697,6 +749,7 @@ export default function TradingPage() {
         }}
       >
         <div
+          ref={gridRef}
           className="responsive-grid"
           data-focused={effectiveFocusedCol ?? undefined}
           style={{
@@ -729,13 +782,13 @@ export default function TradingPage() {
                   </ErrorBoundary>
                 </div>
                 {/* Tabla pequeña: solo whales ≥ 1 BTC */}
-                <div style={{ flex: '0 0 260px', overflow: 'hidden' }}>
+                <div id="panel-whales" style={{ flex: '0 0 260px', overflow: 'hidden' }}>
                   <ErrorBoundary name="Whales ≥ 1 BTC">
                     <AggressiveOrders defaultThreshold={1.0} showSelector={false} title="WHALES ≥ 1 BTC" storeKey="whaleOrders" />
                   </ErrorBoundary>
                 </div>
                 {/* Panel de percentiles whale */}
-                <div style={{ flex: '0 0 auto', overflow: 'hidden' }}>
+                <div id="panel-whale-pct" style={{ flex: '0 0 auto', overflow: 'hidden' }}>
                   <ErrorBoundary name="Whale Percentiles">
                     <WhalePercentiles />
                   </ErrorBoundary>
@@ -820,9 +873,11 @@ export default function TradingPage() {
                   containerName: 'indicator-column',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '4px 2px 0 2px' }}>
-                  <WorkspaceModeToggleButton />
-                </div>
+                {/* Round-2 polish (judgment-day I3 follow-up): the mode
+                    toggle used to be duplicated here — removed, the
+                    always-visible header (`Header.tsx`/`WorkspaceControls.tsx`)
+                    is now the single reachable entry point in both fixed and
+                    dockable mode, regardless of column 5 visibility. */}
                 <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
                 {COLUMN5_TABLES.filter(t => visibleTables[t.id] && revealedIds.has(t.id)).map(t => (
                   <Col5TableCell key={t.id} t={t} />
@@ -866,20 +921,7 @@ export default function TradingPage() {
                 column={5}
                 minWidth="760px"
                 filterIds={col5PanelVisible}
-                extraTop={(
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                    <WorkspaceModeToggleButton />
-                    <button
-                      type="button"
-                      onClick={() => resetWorkspace()}
-                      title="Restablecer columna, orden y tamaño de todos los paneles a los valores por defecto"
-                      style={{ ...col5CtrlBtn, marginTop: '4px' }}
-                    >
-                      Restablecer diseño
-                    </button>
-                    <TableVisibilityPicker visible={visibleTables} setVisible={setVisibleTables} />
-                  </div>
-                )}
+                extraTop={col5ExtraTop}
               />
               {/*
                 H3 fix: a lightweight visual clone (label only — NOT the real

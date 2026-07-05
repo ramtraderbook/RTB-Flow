@@ -18,7 +18,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import TradingPage from './TradingPage'
+import TradingPage, { isPointerOutsideRect } from './TradingPage'
 import useUiStore from '../stores/uiStore'
 import useWorkspaceStore from '../stores/workspaceStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
@@ -56,11 +56,36 @@ beforeEach(() => {
   useWorkspaceStore.setState({ placement: registryDefaultPlacement() })
 })
 
+// I2: pure unit tests for the out-of-bounds-cancel branch of
+// `collisionDetectionStrategy` — jsdom has no reliable pointer-drag
+// simulator, so we test the extracted pure predicate directly instead of
+// driving a real dnd-kit drag.
+describe('TradingPage — isPointerOutsideRect (I2 out-of-bounds-cancel helper)', () => {
+  const rect = { left: 0, right: 100, top: 0, bottom: 100 }
+
+  it('returns false for a pointer inside the rect', () => {
+    expect(isPointerOutsideRect({ x: 50, y: 50 }, rect)).toBe(false)
+  })
+
+  it('returns true for a pointer outside the rect on any axis', () => {
+    expect(isPointerOutsideRect({ x: -10, y: 50 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 150, y: 50 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 50, y: -10 }, rect)).toBe(true)
+    expect(isPointerOutsideRect({ x: 50, y: 150 }, rect)).toBe(true)
+  })
+
+  it('returns false (not outside) when pointer or rect is missing (e.g. a keyboard-driven drag)', () => {
+    expect(isPointerOutsideRect(null, rect)).toBe(false)
+    expect(isPointerOutsideRect(undefined, rect)).toBe(false)
+    expect(isPointerOutsideRect({ x: 50, y: 50 }, null)).toBe(false)
+  })
+})
+
 describe('TradingPage — fixed mode byte-identity (R10)', () => {
   it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
     expect(document.querySelector('[data-drag-handle]')).toBeNull()
     expect(document.querySelector('[data-resize-handle]')).toBeNull()
   })
@@ -69,14 +94,46 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
     localStorage.setItem('rtb.workspace.v2', '{not json')
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
   })
 
   it('is unaffected by a Stage 1 rtb.workspace.v1 value', () => {
     localStorage.setItem('rtb.workspace.v1', JSON.stringify({ version: 1, order: ['panel-vp', 'panel-levels'], sizes: {} }))
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+  })
+
+  // C6: the previous parity assertion only checked panel ID ORDER — a bug
+  // that swapped the two `AggressiveOrders` instances' PROPS (e.g. title,
+  // defaultThreshold, storeKey) between panel-aggressive and panel-whales
+  // would still pass. Assert the props-derived rendered output distinguishes
+  // the two instances.
+  it('renders the two AggressiveOrders instances with their distinct configured props (C6)', () => {
+    renderPage()
+
+    // NOTE: `#panel-aggressive` is the OUTER column-1 container — it wraps
+    // BOTH the main table AND the (nested) `#panel-whales`/`#panel-whale-pct`
+    // sub-panels — so its `textContent` naturally includes the whales
+    // panel's text too. Strip those nested subtrees to get the main table's
+    // OWN rendered text before asserting it does NOT also show whales' props.
+    const mainPanel = document.querySelector('#panel-aggressive') as HTMLElement
+    const whalesPanel = document.querySelector('#panel-whales') as HTMLElement
+    const mainOwnClone = mainPanel.cloneNode(true) as HTMLElement
+    mainOwnClone.querySelectorAll('#panel-whales, #panel-whale-pct').forEach((n) => n.remove())
+    const mainOwnText = mainOwnClone.textContent
+
+    // Titles distinguish the two instances.
+    expect(mainOwnText).toContain('ÓRDENES AGRESIVAS')
+    expect(whalesPanel.textContent).toContain('WHALES ≥ 1 BTC')
+
+    // `showSelector` differs (true for the main panel -> threshold buttons
+    // rendered; false for whales -> static "≥1 BTC" threshold text instead).
+    expect(whalesPanel.textContent).toContain('≥1 BTC')
+    // A props swap between the two AggressiveOrders instances would make the
+    // main panel's OWN content show the whales title (or vice versa).
+    expect(mainOwnText).not.toContain('WHALES ≥ 1 BTC')
+    expect(whalesPanel.textContent).not.toContain('ÓRDENES AGRESIVAS')
   })
 
   it('renders identically whether a persisted placement value exists or not (structural parity)', () => {
@@ -117,6 +174,18 @@ describe('TradingPage — dockable mode default layout matches fixed order (R9)'
     // panel-obdepth is fixed-sizing -> no resize handle.
     expect(document.querySelector('[data-resize-handle="panel-obdepth"]')).toBeNull()
     expect(document.querySelector('[data-resize-handle="panel-dom"]')).toBeInTheDocument()
+  })
+
+  // C2 coverage (round-2 polish): drag/resize aria-labels must use the
+  // registry's human-readable `label` ("DOM"), not the raw panelId
+  // ("panel-dom") — screen readers announcing "Arrastrar para reordenar
+  // panel-dom" is meaningless to a user.
+  it('C2: drag/resize aria-labels use the human-readable registry label, not the raw panelId', () => {
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+    expect(screen.getByRole('button', { name: 'Arrastrar para reordenar DOM' })).toBeInTheDocument()
+    expect(screen.getByRole('separator', { name: 'Redimensionar panel DOM' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /panel-dom/ })).not.toBeInTheDocument()
   })
 })
 
@@ -311,18 +380,23 @@ describe('TradingPage — preserved behaviors under docking (R12)', () => {
     expect(document.querySelectorAll('[data-col="2"] [id^="panel-"]').length).toBe(0)
   })
 
-  // F2: there must be a visible, wired UI control to flip workspaceMode.
-  it('F2: a mode toggle button flips workspaceMode fixed <-> dockable', () => {
+  // F2 / round-2 polish: the mode toggle used to be rendered inside
+  // `TradingPage`'s column 5 — it now lives ONLY in the always-visible
+  // header (`WorkspaceControls.tsx`, covered by its own test file), so a
+  // second "Modo dock"/"Modo fijo" button here would be a duplicate
+  // accessible name (judgment-day round 2 finding). Assert it is genuinely
+  // gone from `TradingPage`'s own render, in BOTH modes.
+  it('F2 (round-2): TradingPage renders no local mode-toggle/reset button in either mode — single source of truth is the header', () => {
     renderPage()
-    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+    expect(screen.queryByRole('button', { name: /modo dock/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /modo fijo/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restablecer diseño/i })).not.toBeInTheDocument()
 
-    const toggle = screen.getByRole('button', { name: /modo dock/i })
-    fireEvent.click(toggle)
-    expect(useUiStore.getState().workspaceMode).toBe('dockable')
-
-    const toggleBack = screen.getByRole('button', { name: /modo fijo/i })
-    fireEvent.click(toggleBack)
-    expect(useUiStore.getState().workspaceMode).toBe('fixed')
+    useUiStore.setState({ workspaceMode: 'dockable' })
+    renderPage()
+    expect(screen.queryByRole('button', { name: /modo dock/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /modo fijo/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restablecer diseño/i })).not.toBeInTheDocument()
   })
 })
 
@@ -344,7 +418,15 @@ describe('TradingPage — composability with visibility (R4/R7)', () => {
 })
 
 describe('TradingPage — reset layout (R6)', () => {
-  it('restores registry defaults for panels previously moved/resized', () => {
+  // Round-2 polish: the "Restablecer diseño" button now lives only in the
+  // header (`WorkspaceControls.tsx` — its own click-through coverage is in
+  // `WorkspaceControls.test.tsx`). Here we still verify the reducer-level
+  // guarantee this test was designed for — that `useWorkspaceStore`'s
+  // `reset()` action (the same action the header button calls) restores
+  // registry defaults for panels previously moved/resized inside
+  // `TradingPage` — by invoking it directly rather than through a button
+  // that no longer exists in this component.
+  it('reset() restores registry defaults for panels previously moved/resized', () => {
     useUiStore.setState({ workspaceMode: 'dockable' })
     renderPage()
 
@@ -354,8 +436,9 @@ describe('TradingPage — reset layout (R6)', () => {
     })
     expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('1')
 
-    const resetBtn = screen.getByRole('button', { name: /restablecer diseño/i })
-    fireEvent.click(resetBtn)
+    act(() => {
+      useWorkspaceStore.getState().reset()
+    })
 
     expect(document.querySelector('#panel-dom')?.closest('[data-col]')?.getAttribute('data-col')).toBe('2')
     expect(useWorkspaceStore.getState().placement['panel-levels'].size).toBeUndefined()

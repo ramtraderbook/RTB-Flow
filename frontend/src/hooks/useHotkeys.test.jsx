@@ -52,4 +52,27 @@ describe('useHotkeys', () => {
     expect(fn).toHaveBeenCalledTimes(1)
     expect(event.defaultPrevented).toBe(true)
   })
+
+  // M2 fix: a dnd-kit keyboard-drag reads Space/arrow keys on a panel's drag
+  // handle — the global hotkey must not ALSO fire (e.g. Space toggling tape
+  // pause while dnd-kit interprets it as pick-up/drop).
+  it('no dispara cuando el target es (o está dentro de) un drag handle [data-drag-handle]', () => {
+    const fn = vi.fn()
+    function HarnessWithHandle({ bindings }) {
+      useHotkeys(bindings)
+      return (
+        <button data-drag-handle="panel-dom">
+          <span data-testid="handle-child">⠿</span>
+        </button>
+      )
+    }
+    const { getByTestId, container } = render(<HarnessWithHandle bindings={{ ' ': fn }} />)
+
+    press(' ', container.querySelector('[data-drag-handle]'))
+    expect(fn).not.toHaveBeenCalled()
+
+    // A descendant of the handle (not the handle element itself) is also ignored.
+    press(' ', getByTestId('handle-child'))
+    expect(fn).not.toHaveBeenCalled()
+  })
 })
