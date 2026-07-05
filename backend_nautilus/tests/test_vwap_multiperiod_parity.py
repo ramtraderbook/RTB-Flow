@@ -536,15 +536,40 @@ def test_wallclock_hard_gate(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 def test_semiannual_annual_evolve_and_reset_via_bars() -> None:
-    """RED (pre-fix): vwap_semiannual/vwap_annual stay FROZEN at seed value because
-    VwapMultiperiodActor never subscribes to 1D bars / never drives an update for
-    those two periods.
+    """Pins the REAL production 1D-bar close-time convention and the calendar
+    classification off-by-one it exposes.
 
-    GREEN (post-fix): actor subscribes to 1D bars and calls the sync daily-close
-    update on every bar close, so semiannual/annual evolve exactly like weekly/
-    monthly, and reset at UTC calendar boundaries:
-      - semiannual resets Jan-1 / Jul-1 UTC (halfyear key change)
-      - annual resets Jan-1 UTC (year key change)
+    Production stamping convention (confirmed against code, not assumed):
+    - `PeriodBoundaryTracker.emit_bars` (backend_nautilus/backtest/engine_runner.py
+      :564-606) detects a period rollover (`new_period > self._period_start[tf]`),
+      updates `self._period_start[tf]` to the NEW period start, THEN stamps the
+      closed bar's `ts_event`/`ts_init` with that NEW period start. So a 1D bar
+      carrying the DATA for session day D (e.g. 2026-06-30) is stamped
+      `ts_event = (D + 1 day) 00:00 UTC` (2026-07-01 00:00), not D's own midnight.
+    - `aggregate_klines_1d` (backend_nautilus/data/klines_1d.py:85, used by both
+      the actor's `_seed()` and matching the REST `update_daily()`'s `k[0]` =
+      Binance kline OPEN time) keys each day by `day_key * 86_400_000` = the SESSION
+      day's own midnight (OPEN time), one full day EARLIER than the bar's
+      `ts_event`.
+
+    Because `on_daily_close()` used the bar's `ts_event` directly to derive the
+    calendar key (`_halfyear_key`/`.year`), a bar carrying the LAST day of a
+    half-year/year (e.g. 2026-06-30, stamped 2026-07-01 00:00) was classified
+    into the NEW period one day early — diverging from the seed/REST path,
+    which key by session day. This is the confirmed judgment-day HIGH finding.
+
+    Fix: `on_daily_close()` must subtract one full day (the 1D bar duration)
+    from `ts_event` before deriving the calendar key, landing on the SAME
+    session-day midnight that seed/REST already use — so bar-path == REST-path
+    == seed-path for calendar classification.
+
+    RED (pre-fix): bar C below (session=2026-06-30, stamped ts=2026-07-01 00:00)
+    prematurely rolls the semiannual period to H2 one day early. Bar E below
+    (session=2026-12-31, stamped ts=2027-01-01 00:00) prematurely rolls the
+    annual period to 2027 one day early.
+    GREEN (post-fix): both bars are correctly classified into the OLD period
+    (session day), and the true first-day-of-new-period bars (D, F) are the
+    ones that trigger the resets.
     """
     registry = RegistryAdapter()
     clock = TestClock()
@@ -559,16 +584,23 @@ def test_semiannual_annual_evolve_and_reset_via_bars() -> None:
     def _ts_ns(dt: datetime) -> int:
         return int(dt.timestamp() * 1_000_000_000)
 
-    # Bar 1: 2026-06-28 (H1 2026), price=100, vol=10
-    bar1 = _make_1d_bar_flat(100.0, 10.0, _ts_ns(datetime(2026, 6, 28, tzinfo=timezone.utc)))
-    actor.on_bar(bar1)
+    def _stamped(session_day: datetime) -> int:
+        """Production stamp for a 1D bar carrying `session_day`'s data:
+        ts_event = (session_day + 1 day) 00:00 UTC (next-midnight close-time)."""
+        from datetime import timedelta
+        return _ts_ns(session_day + timedelta(days=1))
+
+    # Bar A: session=2026-06-28 (H1 2026), stamped ts=2026-06-29 00:00. price=100, vol=10.
+    bar_a = _make_1d_bar_flat(100.0, 10.0, _stamped(datetime(2026, 6, 28, tzinfo=timezone.utc)))
+    actor.on_bar(bar_a)
+    assert actor._calc._annual_period == 2026, "first bar seeds annual period from SESSION day, not stamp"
+    assert actor._calc._semiannual_period == (2026, 1), "first bar seeds semiannual period from SESSION day"
     assert actor._calc.vwap_annual == pytest.approx(100.0), "first bar seeds annual vwap"
     assert actor._calc.vwap_semiannual == pytest.approx(100.0), "first bar seeds semiannual vwap"
 
-    # Bar 2: 2026-06-29 (still H1 2026), price=300, vol=10
-    # NOT frozen: vwap must move from 100 toward the volume-weighted mean of [100, 300] = 200.
-    bar2 = _make_1d_bar_flat(300.0, 10.0, _ts_ns(datetime(2026, 6, 29, tzinfo=timezone.utc)))
-    actor.on_bar(bar2)
+    # Bar B: session=2026-06-29 (still H1 2026), stamped ts=2026-06-30 00:00. price=300, vol=10.
+    bar_b = _make_1d_bar_flat(300.0, 10.0, _stamped(datetime(2026, 6, 29, tzinfo=timezone.utc)))
+    actor.on_bar(bar_b)
     assert actor._calc.vwap_annual == pytest.approx(200.0), (
         f"vwap_annual FROZEN at seed — got {actor._calc.vwap_annual}, expected 200.0 "
         "(actor is not driving on_daily_close for annual period)"
@@ -577,35 +609,81 @@ def test_semiannual_annual_evolve_and_reset_via_bars() -> None:
         f"vwap_semiannual FROZEN at seed — got {actor._calc.vwap_semiannual}, expected 200.0"
     )
 
-    # Bar 3: 2026-07-01 (H2 2026 — halfyear boundary crossed, same year), price=500, vol=10
-    # Semiannual MUST reset (only bar3 in new half) → 500.0
-    # Annual MUST keep accumulating (same year) → weighted mean of [100,300,500] = 300.0
-    bar3 = _make_1d_bar_flat(500.0, 10.0, _ts_ns(datetime(2026, 7, 1, tzinfo=timezone.utc)))
-    actor.on_bar(bar3)
-    assert actor._calc._semiannual_period == (2026, 2), "semiannual period must roll to H2 at Jul-1 UTC"
-    assert actor._calc.vwap_semiannual == pytest.approx(500.0), (
-        f"vwap_semiannual did not reset at Jul-1 UTC halfyear boundary — got {actor._calc.vwap_semiannual}"
+    # Bar C (CRITICAL RED CASE): session=2026-06-30 — the LAST day of H1 2026 —
+    # but production stamps ts_event=2026-07-01 00:00 (naive H2!). price=500, vol=10.
+    # Correct classification uses the SESSION day (2026-06-30) → still H1 2026 →
+    # semiannual must NOT reset yet; must keep accumulating [100, 300, 500] → 300.0.
+    bar_c = _make_1d_bar_flat(500.0, 10.0, _stamped(datetime(2026, 6, 30, tzinfo=timezone.utc)))
+    actor.on_bar(bar_c)
+    assert actor._calc._semiannual_period == (2026, 1), (
+        f"semiannual period rolled to H2 A DAY EARLY from the bar's Jul-1 00:00 stamp — got "
+        f"{actor._calc._semiannual_period}, expected (2026, 1) (session day 2026-06-30 is still H1)"
+    )
+    assert actor._calc.vwap_semiannual == pytest.approx(300.0), (
+        f"vwap_semiannual reset prematurely on the close-time stamp instead of the session day — "
+        f"got {actor._calc.vwap_semiannual}, expected 300.0 (weighted mean of [100,300,500])"
     )
     assert actor._calc.vwap_annual == pytest.approx(300.0), (
         f"vwap_annual must keep accumulating within the same year — got {actor._calc.vwap_annual}"
     )
 
-    # Bar 4: 2027-01-01 (year + halfyear boundary crossed), price=700, vol=10
-    # Both semiannual and annual MUST reset → 700.0
-    bar4 = _make_1d_bar_flat(700.0, 10.0, _ts_ns(datetime(2027, 1, 1, tzinfo=timezone.utc)))
-    actor.on_bar(bar4)
-    assert actor._calc._annual_period == 2027, "annual period must roll to 2027 at Jan-1 UTC"
-    assert actor._calc._semiannual_period == (2027, 1), "semiannual period must roll to H1 2027 at Jan-1 UTC"
-    assert actor._calc.vwap_annual == pytest.approx(700.0), (
-        f"vwap_annual did not reset at Jan-1 UTC year boundary — got {actor._calc.vwap_annual}"
+    # Bar D: session=2026-07-01 — the TRUE first day of H2 2026 — stamped ts=2026-07-02 00:00.
+    # This is the bar that MUST trigger the semiannual reset. price=650, vol=10.
+    bar_d = _make_1d_bar_flat(650.0, 10.0, _stamped(datetime(2026, 7, 1, tzinfo=timezone.utc)))
+    actor.on_bar(bar_d)
+    assert actor._calc._semiannual_period == (2026, 2), (
+        f"semiannual period must roll to H2 on the TRUE first H2 session day — got "
+        f"{actor._calc._semiannual_period}"
     )
-    assert actor._calc.vwap_semiannual == pytest.approx(700.0), (
-        f"vwap_semiannual did not reset at Jan-1 UTC halfyear boundary — got {actor._calc.vwap_semiannual}"
+    assert actor._calc.vwap_semiannual == pytest.approx(650.0), (
+        f"vwap_semiannual did not reset on the true H2 session day — got {actor._calc.vwap_semiannual}"
+    )
+    assert actor._calc.vwap_annual == pytest.approx(387.5), (
+        f"vwap_annual must keep accumulating within 2026 — got {actor._calc.vwap_annual}, "
+        "expected 387.5 (weighted mean of [100,300,500,650])"
+    )
+
+    # Bar E (CRITICAL RED CASE): session=2026-12-31 — the LAST day of 2026 — but
+    # production stamps ts_event=2027-01-01 00:00 (naive year 2027!). price=700, vol=10.
+    # Correct classification: session day is still 2026 → annual/semiannual must NOT
+    # reset yet; must keep accumulating.
+    bar_e = _make_1d_bar_flat(700.0, 10.0, _stamped(datetime(2026, 12, 31, tzinfo=timezone.utc)))
+    actor.on_bar(bar_e)
+    assert actor._calc._annual_period == 2026, (
+        f"annual period rolled to 2027 A DAY EARLY from the bar's Jan-1 00:00 stamp — got "
+        f"{actor._calc._annual_period}, expected 2026 (session day 2026-12-31 is still 2026)"
+    )
+    assert actor._calc._semiannual_period == (2026, 2), (
+        f"semiannual period rolled to H1 2027 A DAY EARLY — got {actor._calc._semiannual_period}, "
+        "expected (2026, 2)"
+    )
+    assert actor._calc.vwap_semiannual == pytest.approx(675.0), (
+        f"vwap_semiannual reset prematurely on the close-time stamp — got {actor._calc.vwap_semiannual}, "
+        "expected 675.0 (weighted mean of [650,700])"
+    )
+    assert actor._calc.vwap_annual == pytest.approx(450.0), (
+        f"vwap_annual reset prematurely on the close-time stamp — got {actor._calc.vwap_annual}, "
+        "expected 450.0 (weighted mean of [100,300,500,650,700])"
+    )
+
+    # Bar F: session=2027-01-01 — the TRUE first day of 2027 — stamped ts=2027-01-02 00:00.
+    # This is the bar that MUST trigger BOTH resets. price=900, vol=10.
+    bar_f = _make_1d_bar_flat(900.0, 10.0, _stamped(datetime(2027, 1, 1, tzinfo=timezone.utc)))
+    actor.on_bar(bar_f)
+    assert actor._calc._annual_period == 2027, "annual period must roll to 2027 on the TRUE first 2027 session day"
+    assert actor._calc._semiannual_period == (2027, 1), (
+        "semiannual period must roll to H1 2027 on the TRUE first 2027 session day"
+    )
+    assert actor._calc.vwap_annual == pytest.approx(900.0), (
+        f"vwap_annual did not reset on the true new-year session day — got {actor._calc.vwap_annual}"
+    )
+    assert actor._calc.vwap_semiannual == pytest.approx(900.0), (
+        f"vwap_semiannual did not reset on the true new-year session day — got {actor._calc.vwap_semiannual}"
     )
 
     # Registry must have been published with the fresh (not seed-frozen) values.
-    assert registry._store.get("vwap_annual") == pytest.approx(700.0)
-    assert registry._store.get("vwap_semiannual") == pytest.approx(700.0)
+    assert registry._store.get("vwap_annual") == pytest.approx(900.0)
+    assert registry._store.get("vwap_semiannual") == pytest.approx(900.0)
 
 
 def test_update_daily_same_week_same_month_preserves_trade_accumulators() -> None:
