@@ -75,4 +75,21 @@ describe('useHotkeys', () => {
     press(' ', getByTestId('handle-child'))
     expect(fn).not.toHaveBeenCalled()
   })
+
+  // R1 fix (judgment-day round 3): the guard above only covered dnd-kit drag
+  // handles — a Space press while focus sits on any OTHER normal interactive
+  // control (e.g. the "⚙ Tablas" button) still fired the global hotkey AND
+  // got its own `preventDefault()` applied to the button. Generalize the
+  // guard to any interactive/focusable control.
+  it('no dispara (ni previene el default) cuando el foco está en un botón normal', () => {
+    const fn = vi.fn()
+    function HarnessWithButton({ bindings }) {
+      useHotkeys(bindings)
+      return <button type="button">⚙ Tablas</button>
+    }
+    const { getByRole } = render(<HarnessWithButton bindings={{ ' ': fn }} />)
+    const event = press(' ', getByRole('button'))
+    expect(fn).not.toHaveBeenCalled()
+    expect(event.defaultPrevented).toBe(false)
+  })
 })
