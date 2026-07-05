@@ -62,7 +62,11 @@ class SweepDetector:
     """
 
     def __init__(self):
-        self._buffer: deque = deque(maxlen=5_000)      # 500ms window, BTC peak ~5k trades/s
+        # Ventana de 100ms mantenida incrementalmente (O(1) amortizado por
+        # trade) en vez de re-filtrar un buffer O(n) en cada trade. Sin
+        # maxlen: se auto-recorta por timestamp en add_trade, no crece sin
+        # límite.
+        self._window100: deque = deque()
         self._recent_sweeps: deque = deque(maxlen=20)  # últimos 20 sweeps
         self._last_sweep: dict | None = None
         self._last_sweep_ts: float = 0.0
@@ -87,17 +91,22 @@ class SweepDetector:
         ts_ms = trade["timestamp"]
         self._last_event_ts_ms = ts_ms
 
-        self._buffer.append({
+        self._window100.append({
             "ts":    ts_ms,
             "price": trade["price"],
             "qty":   trade["quantity"],
             "side":  "BUY" if not trade["is_buyer_maker"] else "SELL",
         })
 
-        # Mantener solo los últimos 500ms en el buffer de detección
-        cutoff_buf = ts_ms - 500
-        while self._buffer and self._buffer[0]["ts"] < cutoff_buf:
-            self._buffer.popleft()
+        # Mantener la ventana de 100ms incrementalmente: solo se descartan
+        # trades cuando su ts cae por debajo del cutoff (O(1) amortizado por
+        # trade, en vez de re-filtrar todo el buffer en cada llamada). El
+        # conjunto resultante es idéntico al filtro anterior
+        # `t["ts"] >= ts_ms - SWEEP_WINDOW_MS` — solo cambia CÓMO se llega a
+        # ese conjunto, no su contenido.
+        window_cutoff = ts_ms - SWEEP_WINDOW_MS
+        while self._window100 and self._window100[0]["ts"] < window_cutoff:
+            self._window100.popleft()
 
         # Analizar en CADA trade (sin gate de 25ms) — un sweep sub-25ms puede
         # formarse y disolverse entre dos muestras de 25ms y quedar sin
@@ -106,9 +115,7 @@ class SweepDetector:
         self._clean_windows(ts_ms)
 
         # Intentar detectar sweep en ventana de 100ms
-        window_cutoff = ts_ms - SWEEP_WINDOW_MS
-        window = [t for t in self._buffer if t["ts"] >= window_cutoff]
-        sweep = self._analyze_window(window, ts_ms)
+        sweep = self._analyze_window(list(self._window100), ts_ms)
 
         if sweep:
             # Debounce: no registrar el mismo sweep dos veces en < 1s
