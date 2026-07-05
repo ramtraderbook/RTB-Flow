@@ -152,7 +152,7 @@ class WfoRunIdentity:
 
 @dataclass(frozen=True)
 class WfoReport:
-    schema_version: str  # "familia_b_wfo/2"
+    schema_version: str  # "familia_b_wfo/3"
     generated_at: str  # ISO8601 — metadata, NUNCA usado en un calculo
     run: WfoRunIdentity
     decay_metric: str  # "total_pnl_pct" — echoed para que el numero sea auto-descriptivo

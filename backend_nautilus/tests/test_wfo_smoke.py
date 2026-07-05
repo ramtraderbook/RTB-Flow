@@ -119,7 +119,11 @@ def test_mocked_e2e_cli_produces_valid_wfo_json(tmp_path, monkeypatch):
     # params so the artifact is self-describing without the original argv.
     assert report["run"]["capital"] == 500.0
     assert report["run"]["leverage"] == 5
-    assert report["run"]["seed"] == 42
+    # FIX 1 (judgment-day round 2 re-judge): this is a fixed-param run (no
+    # --optimize) -- zero Optuna trials ran, so n_trials/seed must be
+    # honestly echoed as 0, not the CLI's --seed default (42).
+    assert report["run"]["seed"] == 0
+    assert report["run"]["n_trials"] == 0
     assert report["run"]["optimize"] is False
 
 

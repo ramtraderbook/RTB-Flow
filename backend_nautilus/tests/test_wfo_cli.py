@@ -307,7 +307,7 @@ def _make_report(dsr, exit_model="native_bracket"):
         anchored=False,
     )
     return WfoReport(
-        schema_version="familia_b_wfo/2",
+        schema_version="familia_b_wfo/3",
         generated_at="2026-07-03T00:00:00+00:00",
         run=identity,
         decay_metric="total_pnl_pct",
