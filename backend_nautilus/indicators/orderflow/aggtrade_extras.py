@@ -24,6 +24,24 @@ TICK_SIZE = 10.0
 POI_K_MULTIPLIER = 2.0
 POI_MAX_ZONES = 20
 POI_MIN_VOL_THRESHOLD = 0.001
+# Arbitrary finite sentinel for a fully one-sided POI zone (passive == 0),
+# replacing float("inf") so zones stay JSON-serializable under
+# allow_nan=False (ref forensic audit / Imbalance #150 fix).
+#
+# IMPORTANT: 999.0 is NOT an upper bound of real dominant/passive ratios.
+# A near-(but not fully) one-sided zone with tiny dust volume on the
+# passive side can produce a ratio far above 999. A truly-pure zone
+# (sentinel 999.0) would therefore rank BELOW a near-pure zone if anything
+# ever sorted or thresholded on `ratio`.
+#
+# Consequence: `ratio` is DISPLAY-ONLY (zone emission is gated purely by
+# the volume threshold `2 * median(dominant_volumes)`, never by `ratio`).
+# It MUST NOT be used for sorting/ranking/thresholding as if the sentinel
+# meant "most one-sided". Today no consumer reads it (verified). If
+# `poi_*` is ever wired into a ranking/threshold consumer, revisit this
+# (e.g. use None for "infinitely one-sided", or clamp real ratios) —
+# do not assume 999.0 dominates.
+POI_PURE_SIDE_RATIO = 999.0
 
 VPIN_BUCKET_VOLUME = 50.0
 VPIN_ROLLING_WINDOW = 50
@@ -270,12 +288,12 @@ def _poi_zones(footprint: dict[float, dict[str, float]]) -> tuple[list[dict], li
 def _zone(level: float, buy_vol: float, sell_vol: float) -> dict:
     dominant = max(buy_vol, sell_vol)
     passive = min(buy_vol, sell_vol)
-    ratio = float("inf") if passive == 0 else dominant / passive
+    ratio = POI_PURE_SIDE_RATIO if passive == 0 else dominant / passive
     return {
         "price": level,
         "buy_vol": round(buy_vol, 8),
         "sell_vol": round(sell_vol, 8),
-        "ratio": round(ratio, 8) if math.isfinite(ratio) else ratio,
+        "ratio": round(ratio, 8),
     }
 
 
