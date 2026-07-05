@@ -491,3 +491,282 @@ class TestLevelRejectionWallClockLeak:
         # No AssertionError → no wall-clock leak
         watching = registry.get("level_rejection_watching")
         assert watching is not None, "Registry should have data after replay"
+
+
+# ---------------------------------------------------------------------------
+# Test 6: HIGH-1 — per-closed-tf reference levels (replace, not merge-both)
+# ---------------------------------------------------------------------------
+
+class TestLevelRejectionPerClosedTfLevels:
+    """Forensic HIGH-1: `set_reference_levels()` REPLACES the active level set
+    (level_rejection.py:94-110/replace semantics). Legacy calls
+    `_update_level_rejection_levels(timeframe)` with ONLY the tf that just
+    closed (module.py:on_period_close_sync -> line 476-478), never both. The
+    old actor code looped `for level_tf in ("1h", "4h")` unconditionally on
+    ANY 1h-or-4h bar close, so the 4h iteration always won — a real 1h-only
+    close's levels were silently discarded.
+    """
+
+    def test_1h_close_watches_1h_levels_not_4h(self):
+        """1h and 4h reference levels are DIFFERENT. After a 1h-ONLY bar close,
+        the calc must be watching the 1h VPOC (close to current price), NOT
+        the 4h VPOC (far from current price).
+
+        Pre-fix: the buggy loop applies 4h last regardless of which tf
+        actually closed -> calc watches 4h VPOC=88000 -> price near 90000
+        never matches proximity -> watching stays False. This assertion
+        FAILS on the pre-fix code and PASSES after the per-closed-tf fix.
+        """
+        actor, registry, clock = _make_actor()
+        _start_actor(actor)
+
+        # 1h levels: VPOC near where price will trade (90000).
+        vpoc_1h, vah_1h, val_1h = 90000.0, 90200.0, 89800.0
+        # 4h levels: VPOC far away (88000) — must NOT be the active watch level.
+        vpoc_4h, vah_4h, val_4h = 88000.0, 88200.0, 87800.0
+
+        _inject_levels(registry, "1h", vpoc_1h, vah_1h, val_1h)
+        _inject_levels(registry, "4h", vpoc_4h, vah_4h, val_4h)
+        registry.set("vwap_session", 90200.0)
+
+        epoch_ns = 1_735_689_600_000_000_000
+
+        # Fire ONLY a 1h bar close — no 4h close happens here.
+        actor.on_bar(_make_bar(epoch_ns, "1h", vpoc_1h))
+
+        # Trade near 90000 (within 0.15% of the 1h VPOC), far (>0.15%) from
+        # the 4h VPOC=88000 (dist ~2.27%). Two ticks 5s apart to cross the
+        # actor's LR_UPDATE_THROTTLE_S pulse.
+        near_1h_vpoc = 90050.0
+        tick1 = _make_tick(ts_ns=epoch_ns + int(1e9), price=near_1h_vpoc, size=0.2,
+                            aggressor=AggressorSide.BUYER, trade_id=1)
+        actor.on_trade_tick(tick1)
+        tick2 = _make_tick(ts_ns=epoch_ns + int((1 + LR_UPDATE_THROTTLE_S) * 1e9),
+                            price=near_1h_vpoc, size=0.2,
+                            aggressor=AggressorSide.BUYER, trade_id=2)
+        actor.on_trade_tick(tick2)
+
+        watching = registry.get("level_rejection_watching")
+        watch_type = registry.get("level_rejection_watch_type")
+
+        assert watching is True, (
+            f"Expected watching=True after a 1h-only close with price near the "
+            f"1h VPOC={vpoc_1h}, got watching={watching!r}. If this is False, the "
+            f"actor is still watching stale/wrong-tf levels (HIGH-1 regression)."
+        )
+        assert watch_type == "VPOC", f"Expected watch_type=VPOC, got {watch_type!r}"
+
+    def test_coincident_1h_4h_close_4h_wins_last(self):
+        """On a coincident 1h+4h boundary, legacy applies 1h then 4h (aggregator
+        dispatches TIMEFRAMES order 5m,15m,1h,4h,1D) -> 4h REPLACES 1h and wins.
+        Firing on_bar(1h) then on_bar(4h) at the same instant must reproduce
+        that exact last-wins order.
+        """
+        actor, registry, clock = _make_actor()
+        _start_actor(actor)
+
+        vpoc_1h = 90000.0
+        vpoc_4h = 88000.0
+        _inject_levels(registry, "1h", vpoc_1h, vpoc_1h + 200, vpoc_1h - 200)
+        _inject_levels(registry, "4h", vpoc_4h, vpoc_4h + 200, vpoc_4h - 200)
+        registry.set("vwap_session", 89000.0)
+
+        epoch_ns = 1_735_689_600_000_000_000
+
+        # Coincident close: 1h bar THEN 4h bar, same ts_event (mirrors legacy's
+        # dispatch order: 1h processed before 4h at a shared boundary).
+        actor.on_bar(_make_bar(epoch_ns, "1h", vpoc_1h))
+        actor.on_bar(_make_bar(epoch_ns, "4h", vpoc_4h))
+
+        # Price near the 4h VPOC (88000) — should now be watched because 4h
+        # was applied LAST and replaced the 1h levels.
+        near_4h_vpoc = 88050.0
+        tick1 = _make_tick(ts_ns=epoch_ns + int(1e9), price=near_4h_vpoc, size=0.2,
+                            aggressor=AggressorSide.BUYER, trade_id=1)
+        actor.on_trade_tick(tick1)
+        tick2 = _make_tick(ts_ns=epoch_ns + int((1 + LR_UPDATE_THROTTLE_S) * 1e9),
+                            price=near_4h_vpoc, size=0.2,
+                            aggressor=AggressorSide.BUYER, trade_id=2)
+        actor.on_trade_tick(tick2)
+
+        watching = registry.get("level_rejection_watching")
+        watch_type = registry.get("level_rejection_watch_type")
+
+        assert watching is True, (
+            f"Expected watching=True near the 4h VPOC={vpoc_4h} after a "
+            f"coincident 1h-then-4h close (4h applied last, wins), got "
+            f"watching={watching!r}."
+        )
+        assert watch_type == "VPOC"
+
+
+# ---------------------------------------------------------------------------
+# Test 7: FIX 2 — SHORT / FROM_BELOW direction lifecycle
+# ---------------------------------------------------------------------------
+
+class TestLevelRejectionShortDirection:
+    """Existing lifecycle coverage (test_proximity_watching_ttl) only exercises
+    FROM_ABOVE -> LONG. This adds the mirror-image FROM_BELOW -> SHORT path:
+    price approaches a level FROM BELOW, aggressive-seller delta reverses hard
+    enough (<= -min_delta_shift), and the detector must confirm SHORT (never
+    LONG)."""
+
+    def test_from_below_confirms_short_not_long(self):
+        calc = LevelRejectionCalculator(
+            proximity_pct=0.15,
+            observation_window_s=45.0,
+            min_delta_shift=30.0,
+            result_ttl_s=120.0,
+        )
+
+        vpoc = 90000.0
+        calc.set_reference_levels([{"price": vpoc, "type": "VPOC"}])
+
+        # t=0: price far below the level.
+        calc.update(88000.0, 0.0, passive_absorbed=False)
+        snap = calc.get_indicators()
+        assert snap["level_rejection_watching"] is False, "Should not watch at distance"
+
+        # t=5: price approaches from BELOW, within 0.15% of VPOC=90000
+        # (90000 * 0.9985 = 89865 -> use 89950, within range and < level).
+        calc.update(89950.0, 5.0, passive_absorbed=False)
+        snap = calc.get_indicators()
+        assert snap["level_rejection_watching"] is True, "Should be watching after proximity"
+        assert snap["level_rejection_watch_type"] == "VPOC"
+
+        # Accumulate aggressive-SELLER delta (is_buyer_maker=True) >= 30 BTC in
+        # magnitude, in the SELLER (negative) direction -> expect SHORT.
+        for _ in range(5):
+            calc.add_trade({"price": 89950.0, "quantity": 7.0, "is_buyer_maker": True})
+
+        # t=10: confirm rejection.
+        calc.update(89950.0, 10.0, passive_absorbed=False)
+        snap = calc.get_indicators()
+        assert snap["level_rejection_short"] is True, "Should detect SHORT rejection"
+        assert snap["level_rejection_long"] is False, "Must NOT fire LONG on a FROM_BELOW reject"
+        assert snap["level_rejection_watching"] is False, "Window should close after confirmation"
+        assert snap["level_rejection_type"] == "VPOC"
+
+        # t=131: TTL expired.
+        calc.update(89950.0, 131.0, passive_absorbed=False)
+        snap = calc.get_indicators()
+        assert snap["level_rejection_short"] is False, "Result should expire after TTL"
+
+
+# ---------------------------------------------------------------------------
+# Test 8: FIX 4 — non-circular throttle-cadence divergence (quantified)
+# ---------------------------------------------------------------------------
+
+class TestLevelRejectionThrottleDivergence:
+    """The prior parity harness (tests 1-2 above) forces the reference "master"
+    calculator to fire update() on the SAME cadence as the actor's
+    LR_UPDATE_THROTTLE_S (5.0s) — that is CIRCULAR and cannot detect the real
+    fidelity gap: legacy calls level_rejection.update() every
+    TRADE_PUBLISH_THROTTLE_S=0.25s (module.py:277-279/579-584), NOT 5.0s.
+
+    This test drives a "legacy-cadence" master at 0.25s and the ACTUAL actor
+    (registry-backed) at its real 5.0s throttle over an IDENTICAL trade
+    stream containing a near-touch delta burst that fully resolves (enters
+    proximity, reverses delta hard enough to confirm, then exits proximity)
+    in ~1.6s of sim-time — faster than the actor's 5.0s pulse.
+
+    `add_trade()` only accumulates while `_watching` is True, and `_watching`
+    is only set inside `update()` when a proximity match is found. So if the
+    actor's update() is never called during the burst window, it MISSES the
+    open->confirm sequence entirely — not merely delayed. This test QUANTIFIES
+    that miss. Per FIX 4 scope, LR_UPDATE_THROTTLE_S is NOT changed here.
+    """
+
+    LEGACY_THROTTLE_S = 0.25  # backend/indicators/orderflow/module.py TRADE_PUBLISH_THROTTLE_S
+
+    def test_fast_burst_confirmed_by_legacy_cadence_missed_by_actor_cadence(self):
+        master_calc = LevelRejectionCalculator()
+        actor, registry, clock = _make_actor()
+        _start_actor(actor)
+
+        vpoc = 90000.0
+        master_calc.set_reference_levels([{"price": vpoc, "type": "VPOC"}])
+
+        _inject_levels(registry, "1h", vpoc, vpoc + 1000.0, vpoc - 1000.0)
+        registry.set("vwap_session", vpoc)
+
+        epoch_ns = 1_735_689_600_000_000_000
+        actor.on_bar(_make_bar(epoch_ns, "1h", vpoc))
+
+        # Build an identical trade stream for both paths:
+        #   Phase 1 (t=0.00..0.75s): far from level, irrelevant direction.
+        #   Phase 2 (t=1.00..1.50s): enters proximity (price=vpoc+50) with an
+        #     aggressive-BUY burst (6 trades x 7 BTC = 42 BTC >= min_delta_shift=30).
+        #   Phase 3 (t=1.60..1.90s): exits proximity again (price moves away).
+        # Total elapsed: ~1.9s — well under the actor's 5.0s throttle pulse.
+        trades: list[tuple[float, float, float, bool]] = []
+        t = 0.0
+        for _ in range(4):
+            trades.append((t, 88000.0, 1.0, True))
+            t += 0.25
+        for _ in range(6):
+            trades.append((t, vpoc + 50.0, 7.0, False))
+            t += 0.10
+        for _ in range(4):
+            trades.append((t, 88500.0, 1.0, True))
+            t += 0.10
+        end_ts_s = t
+
+        last_master_update_ts_s = -self.LEGACY_THROTTLE_S
+
+        for i, (ts_s, price, qty, is_buyer_maker) in enumerate(trades):
+            ts_ns = epoch_ns + int(round(ts_s * 1e9))
+
+            trade_dict = {"price": price, "quantity": qty, "is_buyer_maker": is_buyer_maker}
+            master_calc.add_trade(trade_dict)
+            if ts_s - last_master_update_ts_s >= self.LEGACY_THROTTLE_S:
+                last_master_update_ts_s = ts_s
+                master_calc.update(price, ts_s, passive_absorbed=False)
+
+            tick = _make_tick(
+                ts_ns=ts_ns, price=price, size=qty,
+                aggressor=AggressorSide.SELLER if is_buyer_maker else AggressorSide.BUYER,
+                trade_id=i + 1,
+            )
+            actor.on_trade_tick(tick)
+
+        master_confirmed_during_burst = master_calc.get_indicators()["level_rejection_long"]
+        actor_confirmed_during_burst = registry.get("level_rejection_long")
+
+        # Fast-forward the actor to its NEXT 5.0s pulse — price has already
+        # moved away by then, so the actor's update() will see no proximity
+        # match at all: it never even opens a window for this event.
+        catchup_ts_s = end_ts_s + LR_UPDATE_THROTTLE_S + 0.1
+        catchup_ns = epoch_ns + int(round(catchup_ts_s * 1e9))
+        catchup_tick = _make_tick(
+            ts_ns=catchup_ns, price=88500.0, size=0.1,
+            aggressor=AggressorSide.SELLER, trade_id=len(trades) + 1,
+        )
+        actor.on_trade_tick(catchup_tick)
+        actor_confirmed_after_next_pulse = registry.get("level_rejection_long")
+
+        divergence_report = (
+            f"[level_rejection throttle divergence] burst window=~{end_ts_s:.2f}s sim-time | "
+            f"legacy-cadence master (0.25s) confirmed LONG during burst: "
+            f"{master_confirmed_during_burst} | "
+            f"actor (5.0s throttle) confirmed LONG during same window: "
+            f"{actor_confirmed_during_burst} | "
+            f"actor confirmed LONG at its next 5.0s pulse (t={catchup_ts_s:.2f}s, "
+            f"price already moved away): {actor_confirmed_after_next_pulse} | "
+            f"QUANTIFIED GAP: legacy detects this rejection immediately "
+            f"(within {self.LEGACY_THROTTLE_S}s); the actor's 5.0s throttle "
+            f"causes it to MISS this event entirely (never opens the "
+            f"observation window before price exits proximity again)."
+        )
+        print(divergence_report)
+
+        assert master_confirmed_during_burst is True, (
+            "Test setup invalid — legacy-cadence master should confirm the "
+            f"burst. {divergence_report}"
+        )
+        assert actor_confirmed_during_burst is not True and actor_confirmed_after_next_pulse is not True, (
+            "Expected the actor to MISS this fast burst (documenting the "
+            "known LR_UPDATE_THROTTLE_S=5.0s vs legacy TRADE_PUBLISH_THROTTLE_S=0.25s "
+            f"divergence). If this now fails, the divergence may have "
+            f"narrowed/closed — re-verify before assuming a regression. {divergence_report}"
+        )
