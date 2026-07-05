@@ -20,10 +20,21 @@ from backend_nautilus.analysis.returns import sharpe as sharpe_of
 
 
 def _max_drawdown_pct(pnl_path: np.ndarray, initial_capital: float) -> float:
-    """Drawdown maximo (%) de un equity path construido por cumsum de pnl_net."""
+    """Drawdown maximo (%) de un equity path construido por cumsum de pnl_net.
+
+    E1 (judgment-day round 2): un resampled path cuyo `running_peak` cae a
+    <= 0 (equity ya liquidada antes de tocar un nuevo maximo) dividia por un
+    numero no-positivo sin guardia, produciendo inf/nan que envenenaba
+    `maxdd_ci`/`p_value` corriente arriba. Se trata `running_peak <= 0` como
+    drawdown = 100% (liquidation semantics) y se clampea el resultado final
+    a [0, 1] antes de escalar a porcentaje — un equity muy negativo vs un
+    peak positivo puede dar una razon > 1 (>100%), que tambien se clampea.
+    """
     equity = initial_capital + np.cumsum(pnl_path)
     running_peak = np.maximum.accumulate(equity)
-    drawdown = (running_peak - equity) / running_peak
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawdown = np.where(running_peak > 0, (running_peak - equity) / running_peak, 1.0)
+    drawdown = np.clip(drawdown, 0.0, 1.0)
     return float(np.max(drawdown)) * 100.0
 
 

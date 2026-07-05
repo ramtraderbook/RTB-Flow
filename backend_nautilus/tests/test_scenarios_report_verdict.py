@@ -113,6 +113,30 @@ def test_zero_trades_baseline_is_inconclusive():
     assert report.promotion_gate == "INCONCLUSIVE"
 
 
+def test_inconclusive_report_still_discloses_baseline_metrics_and_exit_model():
+    """A3 (judgment-day round 2): the INCONCLUSIVE path used to drop
+    `baseline_metrics` entirely (scenarios=[] means no ScenarioResult ever
+    carries it), silently hiding `exit_model`/`execution_mode` provenance.
+    `ScenarioReport.baseline_metrics` must always be populated, even when
+    degenerate, so a human can still audit which fill model produced the
+    (empty) baseline."""
+    baseline = _seg(0.0)
+    report = build_report(_identity(), baseline, [(FEE_SPEC, _seg(-1.0))])
+    assert report.baseline_metrics is not None
+    assert report.baseline_metrics.exit_model == baseline.exit_model
+    assert report.baseline_metrics.execution_mode == baseline.execution_mode
+
+
+def test_empty_scenario_results_never_yields_robust():
+    """E5 (judgment-day round 2): `all()` over an empty `scenario_results`
+    list is vacuously True — a positive baseline with ZERO scenario
+    evidence must never be reported as ROBUST (zero evidence is not
+    robustness)."""
+    report = build_report(_identity(), _seg(10.0), [])
+    assert report.promotion_gate != "ROBUST"
+    assert report.promotion_gate == "INCONCLUSIVE"
+
+
 def test_all_scenarios_pass_yields_robust():
     report = build_report(
         _identity(), _seg(10.0), [(FEE_SPEC, _seg(9.0)), (SLIP_SPEC, _seg(8.5))]

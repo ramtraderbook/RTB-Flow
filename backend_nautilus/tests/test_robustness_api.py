@@ -94,6 +94,7 @@ def test_run_launches_subprocess_and_returns_job_id(client, tmp_path):
 
     with (
         patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
         patch("subprocess.Popen", return_value=mock_proc),
     ):
         body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
@@ -117,6 +118,7 @@ def test_run_win32_subprocess_parity(client, tmp_path):
 
     with (
         patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
         patch("subprocess.Popen", return_value=mock_proc) as mock_popen,
     ):
         body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
@@ -127,6 +129,109 @@ def test_run_win32_subprocess_parity(client, tmp_path):
     _, kwargs = mock_popen.call_args
     expected_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     assert kwargs.get("creationflags") == expected_flags
+
+
+# ── D1 (judgment-day round 2): source_dir scoped to a results root ──────────
+
+def test_run_source_dir_outside_results_root_returns_400(client, tmp_path):
+    """A source_dir that resolves outside the configured results root must be
+    rejected (400) — otherwise the endpoint is an arbitrary-directory read
+    (any isdir-passing path on the host would be accepted)."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    results_root.mkdir()
+    outside_dir = tmp_path / "outside" / "not_a_result"
+    outside_dir.mkdir(parents=True)
+
+    with patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)):
+        body = {"source_dir": str(outside_dir), "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 400
+        assert "results" in resp.json()["detail"].lower()
+
+
+def test_run_source_dir_inside_results_root_is_allowed(client, tmp_path):
+    """A source_dir genuinely under the configured results root must still
+    launch normally (no false-positive rejection)."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    inside_dir = results_root / "nautilus_run_1"
+    inside_dir.mkdir(parents=True)
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 54399
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"source_dir": str(inside_dir), "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+
+
+# ── D1 (judgment-day round 2): per-job output filenames, no cross-job mixup ─
+
+def test_two_concurrent_same_source_dir_jobs_get_distinct_output_files(client, tmp_path):
+    """Two runs launched against the SAME source_dir must never write/read
+    the same robustness.json — otherwise one job's poll can return the
+    other job's result. Per-job output filenames remove the collision
+    entirely (no locking/409 needed)."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    source_dir = results_root / "nautilus_run_shared"
+    source_dir.mkdir(parents=True)
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 54400
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"source_dir": str(source_dir), "n_trials": 10}
+        resp_a = client.post(f"{_BASE}/run", json=body)
+        resp_b = client.post(f"{_BASE}/run", json=body)
+
+    assert resp_a.status_code == 200 and resp_b.status_code == 200
+    job_a = routes_mod._JOBS[resp_a.json()["job_id"]]
+    job_b = routes_mod._JOBS[resp_b.json()["job_id"]]
+    assert job_a.output_path != job_b.output_path
+    assert str(job_a.job_id) in str(job_a.output_path)
+    assert str(job_b.job_id) in str(job_b.output_path)
+
+
+# ── D2 (judgment-day round 2): log fh closed when Popen fails ───────────────
+
+def test_log_file_handle_closed_when_popen_raises(client, tmp_path):
+    """If `subprocess.Popen` raises, the log file handle opened just before
+    it must still be closed on the error path — previously only `_watch`'s
+    `finally` closed it, but `_watch` is never scheduled when Popen itself
+    fails, leaking the handle."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+        patch("subprocess.Popen", side_effect=OSError("boom: no such executable")),
+    ):
+        body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 500
+
+    log_files = list(tmp_path.glob("robustness_*.log"))
+    assert len(log_files) == 1
+    # On Windows, an unclosed file handle would keep the file locked against
+    # deletion/rename — round-tripping through a rename is a reliable cross
+    # platform way to assert the handle was actually released.
+    renamed = log_files[0].with_suffix(".closed")
+    log_files[0].rename(renamed)
+    assert renamed.exists()
 
 
 # ── Status / result 404 on missing job ───────────────────────────────────────
@@ -155,6 +260,7 @@ def test_result_pending_job_returns_404(client, tmp_path):
 
     with (
         patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
         patch("subprocess.Popen", return_value=mock_proc),
     ):
         body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
@@ -171,10 +277,12 @@ def test_result_pending_job_returns_404(client, tmp_path):
 
 def test_end_to_end_launch_poll_result(client, tmp_path):
     """Real subprocess run against a COPY of the frozen fixture dir (the API
-    writes robustness.json inside source_dir — never write into the tracked
-    fixture itself): launch, poll status until done, retrieve result,
-    spot-check montecarlo/overfit_stats/whatif keys are present (spec scenario
-    'Launch, poll, and retrieve a run')."""
+    writes robustness.json into a dedicated jobs scratch dir under the
+    results root — FIX 5, judgment-day round 2 re-judge — never into the
+    tracked fixture itself, and never accumulating inside source_dir):
+    launch, poll status until done, retrieve result, spot-check
+    montecarlo/overfit_stats/whatif keys are present (spec scenario 'Launch,
+    poll, and retrieve a run')."""
     import shutil
 
     import backend_nautilus.api.robustness_routes as routes_mod
@@ -182,7 +290,10 @@ def test_end_to_end_launch_poll_result(client, tmp_path):
     source_dir = tmp_path / "source"
     shutil.copytree(FIXTURE_DIR, source_dir)
 
-    with patch.object(routes_mod, "_LOGS_DIR", tmp_path):
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(tmp_path)),
+    ):
         body = {
             "source_dir": str(source_dir),
             "n_trials": 10,
@@ -214,3 +325,80 @@ def test_end_to_end_launch_poll_result(client, tmp_path):
     assert "whatif" in data
     assert data["seed"] == 42
     assert data["overfit_stats"]["n_trials"] == 10
+
+
+# ── FIX 3 (judgment-day round 2 re-judge): use the resolved path, not the
+# raw request string, downstream of the scope check (TOCTOU hardening) ───────
+
+def test_run_uses_resolved_path_for_output_and_subprocess_input(client, tmp_path):
+    """Both `job.output_path` and the subprocess `--input` argv must be
+    derived from the REALPATH validated by the scope check, never the raw
+    `source_dir` string re-used after the check — otherwise a symlink/
+    junction swap between check and use could escape the results root."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    source_dir = results_root / "nautilus_run_a"
+    source_dir.mkdir(parents=True)
+
+    captured_cmd = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmd["cmd"] = cmd
+        proc = MagicMock()
+        proc.pid = 12345
+        return proc
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        body = {"source_dir": str(source_dir), "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+        job_id = resp.json()["job_id"]
+
+    job = routes_mod._JOBS[job_id]
+    resolved_source = os.path.realpath(str(source_dir))
+    input_idx = captured_cmd["cmd"].index("--input")
+    assert captured_cmd["cmd"][input_idx + 1] == resolved_source
+    assert job.source_dir == resolved_source
+
+
+# ── FIX 5 (judgment-day round 2 re-judge): per-job JSONs go to a dedicated
+# scratch dir, never accumulate inside the audited source results dir ───────
+
+def test_robustness_job_outputs_write_to_scratch_dir_not_source_dir(client, tmp_path):
+    """Two jobs against the same source_dir must write distinct files under
+    a `_robustness_jobs` scratch dir (under the results root), and the
+    audited `source_dir` itself must remain free of per-job JSON files."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    results_root = tmp_path / "results"
+    source_dir = results_root / "nautilus_run_shared"
+    source_dir.mkdir(parents=True)
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 54401
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", str(results_root)),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"source_dir": str(source_dir), "n_trials": 10}
+        resp_a = client.post(f"{_BASE}/run", json=body)
+        resp_b = client.post(f"{_BASE}/run", json=body)
+
+    assert resp_a.status_code == 200 and resp_b.status_code == 200
+    job_a = routes_mod._JOBS[resp_a.json()["job_id"]]
+    job_b = routes_mod._JOBS[resp_b.json()["job_id"]]
+
+    scratch_dir = results_root / "_robustness_jobs"
+    assert job_a.output_path.parent == scratch_dir
+    assert job_b.output_path.parent == scratch_dir
+    assert job_a.output_path != job_b.output_path
+
+    # The audited source_dir itself must not have received any per-job file.
+    assert list(source_dir.iterdir()) == []

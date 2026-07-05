@@ -48,18 +48,36 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
             f"'{resolved_root}' — refusing rmtree outside the run's own results tree"
         )
     shutil.rmtree(path, ignore_errors=True)
+    # E3 (judgment-day round 2) — mirror of fold_runner.py's residue guard.
+    if os.path.isdir(path) and os.listdir(path):
+        raise ScenarioError(
+            f"{context}: '{path}' still exists and is non-empty after rmtree "
+            "— a locked file likely prevented cleanup; refusing to proceed on stale residue"
+        )
 
 
 def _scenario_dir_name(spec: ScenarioSpec) -> str:
     """Directory name that reflects the ACTUAL multiplier requested, not a
     hardcoded `slippage_5x`/`fee_shock` literal — so e.g.
     `--slippage-multiplier 10` writes into a different directory than the
-    default `5`, instead of silently sharing `slippage_5x/`."""
+    default `5`, instead of silently sharing `slippage_5x/`.
+
+    FIX 2 (judgment-day round 2 re-judge): `run_scenarios_nautilus.py`'s
+    `_build_specs` names custom-multiplier scenarios `f"fee_x{mult:g}"` /
+    `f"slippage_x{mult:g}"`, which already encodes the multiplier. Appending
+    another `_x{mult:g}` unconditionally used to double the suffix
+    (`fee_x3_x3`). Skip the append when `spec.name` already ends with the
+    exact suffix we're about to add.
+    """
     if spec.fees_multiplier != 1.0:
-        return f"{spec.name}_x{spec.fees_multiplier:g}"
+        suffix = f"_x{spec.fees_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
     if spec.slippage_multiplier != 1.0:
-        return f"{spec.name}_x{spec.slippage_multiplier:g}"
-    return f"{spec.name}_x1"
+        suffix = f"_x{spec.slippage_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
+    # Both multipliers 1.0 (no-stress). Apply the same endswith guard so a
+    # spec already named e.g. `fee_x1` does not become `fee_x1_x1`.
+    return spec.name if spec.name.endswith("_x1") else f"{spec.name}_x1"
 
 
 def run_baseline(

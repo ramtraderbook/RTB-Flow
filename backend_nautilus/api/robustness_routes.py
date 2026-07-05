@@ -62,6 +62,11 @@ _NAUTILUS_PYTHON_UNIX = str(_PROJECT_ROOT / ".venv-nautilus" / "bin" / "python")
 _CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_robustness.py"
 _LOGS_DIR = _PROJECT_ROOT / "logs"
 
+# D1 (judgment-day round 2): `source_dir` must be scoped to the project's
+# `results/` root — without this, the endpoint was an arbitrary-directory
+# read (any `os.path.isdir`-passing path on the host was accepted).
+_RESULTS_ROOT = _PROJECT_ROOT / "results"
+
 _JOBS_MAX_KEEP = 30
 
 
@@ -172,10 +177,31 @@ async def run_robustness(body: RunBody) -> dict:
             status_code=400, detail=f"source_dir '{source_dir}' does not exist"
         )
 
+    # D1 (judgment-day round 2): reject any source_dir that resolves outside
+    # the configured results root (realpath + startswith), never trust a
+    # bare `os.path.isdir` check alone.
+    resolved_root = os.path.realpath(str(_RESULTS_ROOT))
+    resolved_source = os.path.realpath(source_dir)
+    if resolved_source != resolved_root and not resolved_source.startswith(resolved_root + os.sep):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"source_dir '{source_dir}' is outside the results root "
+                f"'{resolved_root}' — refusing to read an arbitrary directory"
+            ),
+        )
+
+    # FIX 3 (judgment-day round 2 re-judge): the scope check above validated
+    # `resolved_source` (the realpath). Using the RAW `source_dir` string from
+    # here on would be a TOCTOU gap — a symlink/junction swap between the
+    # check and the use could escape the results root. Use the already-
+    # resolved, already-validated path for every downstream use (output_path
+    # AND the subprocess --input), never the raw request string again.
+
     job_id = f"rob_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     job = _RobustnessJob(
         job_id=job_id,
-        source_dir=source_dir,
+        source_dir=resolved_source,
         n_trials=body.n_trials,
         seed=body.seed,
         n_resamples=body.n_resamples,
@@ -185,7 +211,21 @@ async def run_robustness(body: RunBody) -> dict:
     _JOBS[job_id] = job
     _prune_jobs()
 
-    job.output_path = Path(source_dir) / "robustness.json"
+    # D1 (judgment-day round 2): per-job output filename — two runs against
+    # the SAME source_dir used to both write/serve the SAME robustness.json,
+    # so one job's poll could return the other job's result. A distinct
+    # filename per job_id removes the collision entirely (no locking/409
+    # needed).
+    # FIX 5 (judgment-day round 2 re-judge): write into a dedicated jobs
+    # scratch dir (under the configured results root, so it stays consistent
+    # with `_RESULTS_ROOT` overrides in tests), not into the audited source
+    # results dir — otherwise `results/<strategy>/...` accumulates divergent
+    # per-job robustness JSONs forever, with nothing marking which one is
+    # "current". Derived at request time (not module load) so it always
+    # tracks the current `_RESULTS_ROOT` value.
+    jobs_scratch_dir = Path(_RESULTS_ROOT) / "_robustness_jobs"
+    jobs_scratch_dir.mkdir(parents=True, exist_ok=True)
+    job.output_path = jobs_scratch_dir / f"robustness_{job_id}.json"
 
     _LOGS_DIR.mkdir(exist_ok=True)
     job.log_path = _LOGS_DIR / f"robustness_{job_id}.log"
@@ -194,7 +234,7 @@ async def run_robustness(body: RunBody) -> dict:
     cmd = [
         nautilus_python,
         str(_CLI_SCRIPT),
-        "--input", source_dir,
+        "--input", resolved_source,
         "--n-trials", str(body.n_trials),
         "--seed", str(body.seed),
         "--n-resamples", str(body.n_resamples),
@@ -205,8 +245,8 @@ async def run_robustness(body: RunBody) -> dict:
         cmd.extend(["--capital", str(body.capital)])
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
+    fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
     try:
-        fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
         proc = subprocess.Popen(
             cmd,
             cwd=str(_PROJECT_ROOT),
@@ -216,9 +256,17 @@ async def run_robustness(body: RunBody) -> dict:
             creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
         )
     except Exception as exc:
+        # D2 (judgment-day round 2): `_watch`'s `finally` is the ONLY place
+        # that used to close `fh` — but `_watch` is scheduled AFTER a
+        # successful Popen, so a Popen failure leaked the handle. Close it
+        # here, on the failure path itself, before re-raising.
         job.status = "error"
         job.error = f"Failed to launch subprocess: {exc}"
         job.finished_at = time.time()
+        try:
+            fh.close()
+        except Exception:
+            pass
         raise HTTPException(status_code=500, detail=str(exc))
 
     job.proc = proc

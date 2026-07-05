@@ -7,11 +7,16 @@ import json
 
 from backend_nautilus.analysis.contracts import OverfitStats
 from backend_nautilus.analysis.wfo.contracts import (
+    SCHEMA_VERSION,
     FoldResult,
     SegmentMetrics,
     WfoReport,
     WfoRunIdentity,
 )
+
+
+def test_schema_version_bumped_for_a2_replay_param_echo():
+    assert SCHEMA_VERSION == "familia_b_wfo/3"
 
 
 def _seg(**overrides) -> SegmentMetrics:
@@ -44,6 +49,51 @@ def _identity() -> WfoRunIdentity:
         embargo_days=1,
         anchored=False,
     )
+
+
+def test_wfo_run_identity_defaults_replay_params_to_zero_falsy():
+    """A2 (judgment-day round 2): the additive replay-param echo fields must
+    default to zero/falsy so every pre-existing call site (that never passes
+    them) keeps constructing successfully."""
+    identity = _identity()
+    assert identity.capital == 0.0
+    assert identity.leverage == 0
+    assert identity.fees_pct == 0.0
+    assert identity.slippage_pct == 0.0
+    assert identity.seed == 0
+    assert identity.n_trials == 0
+    assert identity.optimize is False
+
+
+def test_wfo_run_identity_echoes_replay_params():
+    """A2 (judgment-day round 2): capital/leverage/fees_pct/slippage_pct/
+    seed/n_trials/optimize must be echoed so a wfo.json is self-describing
+    (auditable after the fact) without needing the original CLI invocation."""
+    identity = WfoRunIdentity(
+        strategy="momentum_long",
+        date_from="2026-02-13",
+        date_to="2026-05-31",
+        k_folds=1,
+        is_days=10,
+        oos_days=5,
+        purge_days=1,
+        embargo_days=1,
+        anchored=False,
+        capital=500.0,
+        leverage=5,
+        fees_pct=0.055,
+        slippage_pct=0.01,
+        seed=42,
+        n_trials=30,
+        optimize=True,
+    )
+    assert identity.capital == 500.0
+    assert identity.leverage == 5
+    assert identity.fees_pct == 0.055
+    assert identity.slippage_pct == 0.01
+    assert identity.seed == 42
+    assert identity.n_trials == 30
+    assert identity.optimize is True
 
 
 def test_segment_metrics_has_new_optimizer_fields():

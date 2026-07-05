@@ -169,3 +169,34 @@ def test_arg_parse_error_returns_2_without_touching_subprocess(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--strategy", "momentum_long"])  # missing --from/--to
     assert exc_info.value.code == 2
+
+
+def _assert_arg_error_no_subprocess(monkeypatch, argv):
+    cli = _load_cli_module()
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called on an arg-parse error")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    assert exc_info.value.code == 2
+
+
+def test_malformed_date_rejected(monkeypatch):
+    """B2 (judgment-day round 2): a malformed `--from`/`--to` used to raise
+    an unhandled ValueError traceback (exit 1, same as a legitimate FAIL
+    verdict). Must mirror run_scenarios_nautilus.py: reject via
+    `parser.error()` (exit code 2), no traceback."""
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        ["--strategy", "momentum_long", "--from", "2026-13-99", "--to", "2026-05-31"],
+    )
+
+
+def test_from_after_to_rejected(monkeypatch):
+    _assert_arg_error_no_subprocess(
+        monkeypatch,
+        ["--strategy", "momentum_long", "--from", "2026-05-31", "--to", "2026-02-13"],
+    )

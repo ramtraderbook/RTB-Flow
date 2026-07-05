@@ -145,7 +145,24 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
         "--min-trades", type=int, default=5, help="Trials with fewer IS trades than this are pruned. Default: 5."
     )
     parser.add_argument("--seed", type=int, default=42, help="Optuna TPE sampler seed. Default: 42.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+
+    # B2 (judgment-day round 2): a malformed --from/--to used to raise an
+    # unhandled ValueError traceback (exit code 1 — indistinguishable from a
+    # legitimate FAIL verdict). Mirror run_scenarios_nautilus.py's date
+    # validation: reject via parser.error() (exit code 2, same contract as
+    # a missing required arg) instead of letting a bad date crash the CLI.
+    try:
+        parsed_from = date.fromisoformat(args.date_from)
+        parsed_to = date.fromisoformat(args.date_to)
+    except ValueError as exc:
+        parser.error(f"invalid --from/--to date: {exc}")
+        # parser.error() raises SystemExit(2); nothing to do after this point.
+
+    if parsed_from > parsed_to:
+        parser.error(f"--from ({args.date_from}) must be <= --to ({args.date_to})")
+
+    return args
 
 
 def _run_id(
@@ -192,6 +209,12 @@ def _run_id(
     also materially different runs that should not collide.
     """
     safe_strategy = strategy.replace(os.sep, "_").replace("/", "_")
+    # Normalize seed/n_trials to 0 for fixed-param runs (consistent with the
+    # honest identity echo, FIX 1): a fixed-param WFO replay has no RNG/Optuna,
+    # so two runs differing only in --seed/--n-trials are byte-identical and
+    # must share the same results dir instead of leaving duplicate trees.
+    hash_seed = seed if optimize else 0
+    hash_n_trials = n_trials if optimize else 0
     config_key = "|".join(
         str(v)
         for v in (
@@ -200,8 +223,8 @@ def _run_id(
             purge_days,
             embargo_days,
             optimize,
-            seed,
-            n_trials,
+            hash_seed,
+            hash_n_trials,
             fitness_metric,
             fees_pct,
             slippage_pct,
@@ -279,6 +302,16 @@ def _print_summary(report) -> None:
     print(f"  strategy:            {report.run.strategy}")
     print(f"  window:              {report.run.date_from} -> {report.run.date_to}")
     print(f"  k_folds:             {report.run.k_folds}")
+    # A1 (judgment-day round 2): disclose which fill model/execution mode
+    # produced every fold's IS/OOS metrics (SegmentMetrics already carries
+    # exit_model/execution_mode, but it was never surfaced to a human). All
+    # folds share the same fidelity-guarded values, so the first fold's IS
+    # metrics are representative.
+    if report.folds:
+        first_is = report.folds[0].is_metrics
+        exit_model_str = first_is.exit_model or "N/A (pre-exit_model artifact)"
+        print(f"  exit_model:          {exit_model_str}")
+        print(f"  execution_mode:      {first_is.execution_mode}")
     print(f"  decay_metric:        {report.decay_metric}")
     for fold in report.folds:
         print(
@@ -482,6 +515,18 @@ def main(argv: list[str] | None = None) -> int:
         purge_days=args.purge_days,
         embargo_days=args.embargo_days,
         anchored=False,
+        # A2 (judgment-day round 2) — echo the PnL-material replay params.
+        capital=args.capital,
+        leverage=args.leverage,
+        fees_pct=args.fees_pct,
+        slippage_pct=args.slippage_pct,
+        # FIX 1 (judgment-day round 2 re-judge): n_trials/seed only mean
+        # something when Optuna actually ran (--optimize). Echoing the CLI
+        # defaults on a fixed-param run would dishonestly claim trials that
+        # never happened, violating the n_trials-honesty invariant.
+        seed=args.seed if args.optimize else 0,
+        n_trials=args.n_trials if args.optimize else 0,
+        optimize=args.optimize,
     )
     if args.optimize:
         report = build_report(

@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 
 from backend_nautilus.analysis.contracts import OverfitStats
 
-SCHEMA_VERSION = "familia_b_wfo/2"
+SCHEMA_VERSION = "familia_b_wfo/3"
 
 
 class WfoError(Exception):
@@ -136,11 +136,23 @@ class WfoRunIdentity:
     purge_days: int
     embargo_days: int
     anchored: bool  # False (rolling) — echoed para matchear el contrato full-6B
+    # A2 (judgment-day round 2): echo de los parametros PnL-material del
+    # replay para que un wfo.json sea auto-descriptivo (auditable despues
+    # del hecho, sin necesitar el argv original de la CLI). Defaults en
+    # 0/False para no romper los call-sites pre-existentes que aun no los
+    # pasan (tests con `WfoRunIdentity(...)` sin estos kwargs).
+    capital: float = 0.0
+    leverage: int = 0
+    fees_pct: float = 0.0
+    slippage_pct: float = 0.0
+    seed: int = 0
+    n_trials: int = 0
+    optimize: bool = False
 
 
 @dataclass(frozen=True)
 class WfoReport:
-    schema_version: str  # "familia_b_wfo/2"
+    schema_version: str  # "familia_b_wfo/3"
     generated_at: str  # ISO8601 — metadata, NUNCA usado en un calculo
     run: WfoRunIdentity
     decay_metric: str  # "total_pnl_pct" — echoed para que el numero sea auto-descriptivo

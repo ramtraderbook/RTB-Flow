@@ -14,7 +14,7 @@ import subprocess
 
 from backend_nautilus.analysis.scenarios.contracts import ScenarioRunIdentity, ScenarioSpec
 from backend_nautilus.analysis.scenarios.report import FEE_SHOCK_MULTIPLIER, SLIPPAGE_MULTIPLIER
-from backend_nautilus.analysis.scenarios.runner import run_all_scenarios
+from backend_nautilus.analysis.scenarios.runner import _scenario_dir_name, run_all_scenarios
 
 
 def _write_synthetic_outputs_matching_argv(argv, **overrides):
@@ -132,3 +132,26 @@ def test_fee_shock_multiplies_only_fees_pct(tmp_path, monkeypatch):
     slip_slip = float(slip_argv[slip_argv.index("--slippage-pct") + 1])
     assert slip_fees == identity.baseline_fees_pct  # unchanged
     assert slip_slip == identity.baseline_slippage_pct * SLIPPAGE_MULTIPLIER
+
+
+def test_scenario_dir_name_does_not_double_the_multiplier_suffix():
+    """FIX 2 (judgment-day round 2 re-judge): `run_scenarios_nautilus.py`'s
+    `_build_specs` names custom-multiplier scenarios `fee_x{mult:g}` /
+    `slippage_x{mult:g}`, already encoding the multiplier. `_scenario_dir_name`
+    must NOT append another `_x{mult:g}` suffix on top of that — the dir name
+    must be exactly `fee_x3` / `slippage_x10`, never `fee_x3_x3`."""
+    fee_spec = ScenarioSpec(name="fee_x3", fees_multiplier=3.0, slippage_multiplier=1.0)
+    assert _scenario_dir_name(fee_spec) == "fee_x3"
+
+    slip_spec = ScenarioSpec(name="slippage_x10", fees_multiplier=1.0, slippage_multiplier=10.0)
+    assert _scenario_dir_name(slip_spec) == "slippage_x10"
+
+    # Pre-existing default specs (name does NOT already encode the suffix)
+    # must keep getting the suffix appended — no regression.
+    default_fee_spec = ScenarioSpec(name="fee_shock", fees_multiplier=FEE_SHOCK_MULTIPLIER, slippage_multiplier=1.0)
+    assert _scenario_dir_name(default_fee_spec) == f"fee_shock_x{FEE_SHOCK_MULTIPLIER:g}"
+
+    default_slip_spec = ScenarioSpec(
+        name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=SLIPPAGE_MULTIPLIER
+    )
+    assert _scenario_dir_name(default_slip_spec) == f"slippage_5x_x{SLIPPAGE_MULTIPLIER:g}"

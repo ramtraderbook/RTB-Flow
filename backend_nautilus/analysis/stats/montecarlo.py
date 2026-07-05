@@ -29,9 +29,15 @@ from backend_nautilus.analysis.returns import sharpe as sharpe_of
 
 
 def _max_drawdown_pct(pnl_path: np.ndarray, initial_capital: float) -> float:
+    """Drawdown maximo (%). E1 (judgment-day round 2) — mirror del guardrail
+    en `bootstrap.py::_max_drawdown_pct`: `running_peak <= 0` se trata como
+    drawdown=100% en vez de dividir sin guardia (evita inf/nan), y el
+    resultado final se clampea a [0, 1] antes de escalar a porcentaje."""
     equity = initial_capital + np.cumsum(pnl_path)
     running_peak = np.maximum.accumulate(equity)
-    drawdown = (running_peak - equity) / running_peak
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawdown = np.where(running_peak > 0, (running_peak - equity) / running_peak, 1.0)
+    drawdown = np.clip(drawdown, 0.0, 1.0)
     return float(np.max(drawdown)) * 100.0
 
 

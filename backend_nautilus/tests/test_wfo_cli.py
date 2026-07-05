@@ -209,9 +209,65 @@ def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
     with open(output_path, encoding="utf-8") as fh:
         report = json.load(fh)
     assert report["fitness_metric"] == "profit_factor"
+    # FIX 1 (judgment-day round 2 re-judge): with --optimize the echoed
+    # n_trials/seed must reflect the real CLI values (Optuna actually ran).
+    assert report["run"]["n_trials"] == 5
+    assert report["run"]["seed"] == 7
 
 
-def _make_report(dsr):
+def test_fixed_param_run_echoes_zero_n_trials_and_seed(tmp_path, monkeypatch):
+    """Without --optimize, zero Optuna trials ran — n_trials/seed in the
+    identity must be honestly 0, not the CLI defaults (n_trials=30, seed=42).
+    Regression test for FIX 1 (judgment-day round 2 re-judge)."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_fold(spec, **kwargs):
+        from backend_nautilus.analysis.wfo.contracts import FoldResult, SegmentMetrics
+
+        seg = SegmentMetrics(
+            total_pnl_pct=1.0,
+            total_pnl=5.0,
+            total_trades=1,
+            win_rate=1.0,
+            sharpe_ratio=0.1,
+            execution_mode="nautilus_trade_fill",
+            validation_status="VALIDATED",
+            source_dir=str(tmp_path),
+        )
+        return FoldResult(
+            fold_id=spec.fold_id,
+            is_metrics=seg,
+            oos_metrics=seg,
+            decay_pct=0.0,
+            is_window=[spec.is_from, spec.is_to],
+            oos_window=[spec.oos_from, spec.oos_to],
+            gap_days=int(spec.gap_days),
+        )
+
+    monkeypatch.setattr(cli, "run_fold", fake_run_fold)
+
+    output_path = str(tmp_path / "wfo.json")
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "1",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    assert rc in (0, 4)  # PASS or WARNING — not asserting the verdict itself
+    with open(output_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    assert report["run"]["optimize"] is False
+    assert report["run"]["n_trials"] == 0
+    assert report["run"]["seed"] == 0
+
+
+def _make_report(dsr, exit_model="native_bracket"):
     from backend_nautilus.analysis.wfo.contracts import (
         FoldResult,
         SegmentMetrics,
@@ -228,6 +284,7 @@ def _make_report(dsr):
         execution_mode="nautilus_trade_fill",
         validation_status="VALIDATED",
         source_dir="/tmp/seg",
+        exit_model=exit_model,
     )
     fold = FoldResult(
         fold_id=0,
@@ -250,7 +307,7 @@ def _make_report(dsr):
         anchored=False,
     )
     return WfoReport(
-        schema_version="familia_b_wfo/2",
+        schema_version="familia_b_wfo/3",
         generated_at="2026-07-03T00:00:00+00:00",
         run=identity,
         decay_metric="total_pnl_pct",
@@ -279,3 +336,14 @@ def test_print_summary_shows_na_for_fixed_param_runs(capsys):
     dsr_lines = [line for line in captured.out.splitlines() if "dsr" in line.lower()]
     assert len(dsr_lines) == 1
     assert "N/A" in dsr_lines[0]
+
+
+def test_print_summary_discloses_exit_model_and_execution_mode(capsys):
+    """A1 (judgment-day round 2): RunIdentity/SegmentMetrics already carry
+    exit_model/execution_mode, but they were never surfaced to a human. The
+    fold-level CLI summary must disclose them."""
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71, exit_model="native_bracket"))
+    captured = capsys.readouterr()
+    assert "native_bracket" in captured.out
+    assert "nautilus_trade_fill" in captured.out

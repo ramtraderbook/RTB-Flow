@@ -36,7 +36,12 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # execution_mode/validation_status/exit_model fields (G1/G2, round 1) — same
 # precedent as the WFO stack (WfoReport schema_version bumps on shape
 # changes).
-SCHEMA_VERSION = "familia_a/2"
+# Bumped to /3 (judgment-day round 2 re-judge, FIX 4): E1 changed the
+# published maxdd_ci/maxdd_p95/maxdd_p99 VALUES on degenerate (equity <= 0)
+# paths (previously inf/nan-poisoned, now clamped drawdown=100% semantics) —
+# a value-semantics change under the same unchanged schema string, which is
+# less honest than bumping.
+SCHEMA_VERSION = "familia_a/3"
 
 
 def run(

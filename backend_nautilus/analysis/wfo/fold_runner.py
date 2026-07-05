@@ -101,6 +101,15 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
             f"'{resolved_root}' — refusing rmtree outside the expected output tree"
         )
     shutil.rmtree(path, ignore_errors=True)
+    # E3 (judgment-day round 2): `ignore_errors=True` silently swallows a
+    # locked-file error (common on Windows) — the dir can survive rmtree
+    # non-empty while every downstream caller assumes a fresh, empty dir.
+    # Never proceed on stale residue: raise loudly instead.
+    if os.path.isdir(path) and os.listdir(path):
+        raise WfoError(
+            f"{context}: '{path}' still exists and is non-empty after rmtree "
+            "— a locked file likely prevented cleanup; refusing to proceed on stale residue"
+        )
 
 
 def run_segment(

@@ -1,6 +1,40 @@
 import { describe, it, expect } from 'vitest'
 import { verdict, DSR_MIN, PBO_MAX, VERDICT_COLORS } from './robustnessVerdict'
 
+describe('robustnessVerdict — INSUFFICIENT vs REJECT (C2, judgment-day round 2)', () => {
+  it('exports an INSUFFICIENT color distinct from REJECT (neutral, not red)', () => {
+    expect(VERDICT_COLORS.INSUFFICIENT).toBeDefined()
+    expect(VERDICT_COLORS.INSUFFICIENT.bg).not.toBe(VERDICT_COLORS.REJECT.bg)
+    expect(VERDICT_COLORS.INSUFFICIENT.fg).not.toBe(VERDICT_COLORS.INSUFFICIENT.bg)
+  })
+
+  it('null dsr -> INSUFFICIENT, never REJECT', () => {
+    expect(verdict(null, 0.4)).toBe('INSUFFICIENT')
+    expect(verdict(null, 0.4)).not.toBe('REJECT')
+  })
+
+  it('null pbo -> INSUFFICIENT, never REJECT', () => {
+    expect(verdict(0.7, null)).toBe('INSUFFICIENT')
+    expect(verdict(0.7, null)).not.toBe('REJECT')
+  })
+
+  it('NaN dsr -> INSUFFICIENT, never REJECT', () => {
+    expect(verdict(NaN, 0.4)).toBe('INSUFFICIENT')
+  })
+
+  it('NaN pbo -> INSUFFICIENT, never REJECT', () => {
+    expect(verdict(0.7, NaN)).toBe('INSUFFICIENT')
+  })
+
+  it('both null -> INSUFFICIENT', () => {
+    expect(verdict(null, null)).toBe('INSUFFICIENT')
+  })
+
+  it('a real REJECT (both conditions genuinely fail) still returns REJECT, not INSUFFICIENT', () => {
+    expect(verdict(0.3, 0.9)).toBe('REJECT')
+  })
+})
+
 describe('robustnessVerdict', () => {
   it('exports the exact threshold constants', () => {
     expect(DSR_MIN).toBe(0.6)
@@ -53,15 +87,15 @@ describe('robustnessVerdict', () => {
     expect(verdict(0.5, 0.4)).toBe('CAUTION')
   })
 
-  it('null dsr -> REJECT (degenerate)', () => {
-    expect(verdict(null, 0.4)).toBe('REJECT')
+  it('null dsr -> INSUFFICIENT, not REJECT (C2 — insufficient data is not a failed test)', () => {
+    expect(verdict(null, 0.4)).toBe('INSUFFICIENT')
   })
 
-  it('null pbo -> REJECT (degenerate)', () => {
-    expect(verdict(0.7, null)).toBe('REJECT')
+  it('null pbo -> INSUFFICIENT, not REJECT', () => {
+    expect(verdict(0.7, null)).toBe('INSUFFICIENT')
   })
 
-  it('NaN dsr -> REJECT (degenerate)', () => {
-    expect(verdict(NaN, 0.4)).toBe('REJECT')
+  it('NaN dsr -> INSUFFICIENT, not REJECT', () => {
+    expect(verdict(NaN, 0.4)).toBe('INSUFFICIENT')
   })
 })
