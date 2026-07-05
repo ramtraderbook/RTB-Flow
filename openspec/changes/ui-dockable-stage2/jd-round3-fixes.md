@@ -137,13 +137,29 @@ green (baseline was 64 files / 516 tests before this round; net +24 tests).
   Added a test that seeds `aggressiveOrders`/`whaleOrders` with
   distinguishable order data (different prices) and asserts each panel's
   rendered rows show ONLY its own slice's data.
-- **S7 (fixed, test hygiene)**: `vite.config.js`'s Vitest block now sets
-  `test.environmentOptions.jsdom.url` to an explicit base
-  (`http://localhost:3000/`), so components that `fetch('/api/...')` don't
-  warn about an ambiguous/unparseable relative URL against jsdom's own
-  default base. (Configured in `vite.config.js`, not `setup.js`, since
-  jsdom's base URL must be set at environment-construction time, before any
-  setup file runs — the standard Vitest mechanism for this.)
+- **S7 (REVERTED — the original fix was empirically INERT, correction below)**:
+  the original entry claimed `vite.config.js`'s
+  `test.environmentOptions.jsdom.url` silences `fetch('/api/...')` relative-URL
+  warnings. That claim was never verified against actual test output and does
+  not hold: every test in the suite that calls `fetch('/api/...')` stubs
+  `global.fetch`/`globalThis.fetch` directly (`CachePanel.test.jsx`,
+  `RobustnessPanel.test.jsx`, `NautilusPanel.test.jsx`,
+  `useStrategyTrades.test.ts`, etc.) — the REAL `fetch`/undici implementation
+  that would resolve a relative URL against jsdom's base (and warn if that
+  fails) never runs in this suite at all, so `jsdom.url` has nothing to
+  silence. Verified empirically: running the full suite with the
+  `environmentOptions.jsdom.url` block commented out produces byte-identical
+  results (`Test Files 64 passed (64)` / `Tests 545 passed (545)`, ZERO
+  `Failed to parse URL` or other URL-parse warnings either WITH or WITHOUT the
+  config) — the config change is provably inert either way. Since there was no
+  actual reproducing warning to silence, and adding config that changes
+  nothing is worse than no config, the block has been **removed** from
+  `vite.config.js`. If a real `fetch`-relative-URL warning surfaces later (e.g.
+  a future test exercises an unmocked `fetch`), the correct fix is at the
+  call site (undici resolves relative URLs against `fetch`'s own base option
+  or the Node process's URL context — NOT jsdom's `window.location`, which
+  only backs `new URL(...)`/`window.location`-relative resolution, a distinct
+  code path from `fetch`).
 - **S8 (fixed, coverage)**: added direct tests that were previously only
   covered indirectly:
   - T1 (`movePanel` out-of-range/non-integer `targetColumn` -> no-op) —
@@ -197,3 +213,71 @@ green (baseline was 64 files / 516 tests before this round; net +24 tests).
     DIFFERENT `panelId`'s fresh mount. No test exists (or is claimed) for the
     nested-virtualized-scroll-container gap above — that gap is real and
     open.
+
+## Round 3 — T-b regression fix (both blind judges converged)
+
+Two independent blind judgment-day reviews both flagged the SAME regression
+introduced by the original T-b fix above: same-column FORWARD reorders were
+either off-by-one or a silent no-op.
+
+- **Root cause**: `resolveDragMove` (`workspaceStore.ts`) computes `toIndex`
+  in **PRE-removal** list coordinates — for a same-column drag, `siblings`
+  (from `orderedPanelIds`) still includes `activeId` at its original
+  `fromIndex`. But `reorderInColumn`, the reducer that actually applies the
+  move, does `ids.splice(fromIndex, 1)` (remove) **THEN**
+  `ids.splice(toIndex, 0, moved)` (reinsert) against that ALREADY-SHRUNK
+  array. For a FORWARD move (`fromIndex < toIndex`), the removal shifts every
+  index at/after `fromIndex` down by one — so the literal pre-removal
+  `toIndex` lands one slot too far right. In the worst case (dropping on the
+  LOWER half of the LAST panel in a column, `overIndex + 1 === siblings
+  .length`), the pre-removal index equals `siblings.length`, which is
+  OUT OF BOUNDS in `reorderInColumn`'s post-removal (shorter) array —
+  `reorderInColumn`'s own out-of-range guard then silently returns the
+  placement unchanged. Net effect: forward same-column drops either landed
+  one slot short of intent, or were a silent no-op.
+- **Fix**: `resolveDragMove`'s same-column branch now converts the raw
+  pre-removal insert index to post-removal coordinates before returning it:
+  ```ts
+  const raw = isBelow ? overIndex + 1 : overIndex
+  toIndex = sameColumn && fromIndex < raw ? raw - 1 : raw
+  ```
+  Backward moves (`fromIndex >= raw`) are unaffected — the removal happens
+  AFTER the target slot in the original list, so post-removal indices there
+  don't shift. The cross-column `movePanel` path is untouched: its sibling
+  list is built from the target column's OTHER panels and never contains
+  `activeId`, so it was never subject to this shift and needed no change.
+- **Test-quality root cause (why the regression shipped green)**: the
+  original T-b tests (`workspaceStore.test.ts`'s `resolveDragMove`/
+  `resolveDragEndAction` describe blocks, and the S8 adapter test in
+  `TradingPage.test.tsx`) asserted ONLY the raw `toIndex`/`fromIndex` value
+  `resolveDragMove`/`resolveDragEndAction`/`resolveDragEndEventAction`
+  returned — none of them ever APPLIED that action through the real reducer
+  (`reorderInColumn`/`movePanel`) and checked the resulting panel order. That
+  enshrined the broken pre-removal index as "correct" from the test's point
+  of view, even though it produced the wrong (or a no-op) final order when a
+  real drag actually dispatched it.
+- **Test fix (strengthened to the consumer contract)**: every affected test
+  now either applies the resolved action through `reorderInColumn`/
+  `movePanel` and asserts the FINAL `orderedPanelIds(...)` order, or is
+  supplemented by a new end-to-end case that does. New/updated coverage
+  (all in `workspaceStore.test.ts` unless noted):
+  - forward + upper half (insert BEFORE the target) — `panel-signals` onto
+    `panel-trades`' upper half -> `[volume, signals, trades]`.
+  - forward + lower half, dropping onto the LAST panel in the column (the
+    previously-silent no-op case) — `panel-signals` onto `panel-trades`'
+    lower half -> `[volume, trades, signals]` (was a no-op before the fix).
+  - backward + upper half — `panel-trades` onto `panel-signals`' upper half
+    -> `[trades, signals, volume]`.
+  - backward + lower half — `panel-trades` onto `panel-signals`' lower half
+    -> `[signals, trades, volume]`.
+  - cross-column + lower half (regression-checks the unaffected `movePanel`
+    path) — `panel-dom` (col 2) onto `panel-signals`' (col 4) lower half ->
+    `panel-dom` lands immediately after `panel-signals` in column 4.
+  - `TradingPage.test.tsx`'s S8 adapter test (`resolveDragEndEventAction`,
+    "resolves isBelow from the active/over rect midpoint") — corrected from
+    asserting the broken pre-removal `toIndex: 3` (an out-of-range value that
+    would have been a silent no-op through `reorderInColumn`) to the correct
+    post-removal `toIndex: 2`, and extended to apply the action through
+    `reorderInColumn` and assert the final `orderedPanelIds` order.
+- **Verification**: `npm run typecheck` — 0 errors. `npm test` — 64 files /
+  545 tests passed (540 baseline + 5 new end-to-end order-assertion cases).

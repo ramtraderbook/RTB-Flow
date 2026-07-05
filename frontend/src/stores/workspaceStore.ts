@@ -434,7 +434,24 @@ export function resolveDragMove(
       // of the panel the pointer was actually over. `isBelow` (derived by the
       // caller from the pointer/rect midpoint, see `TradingPage.tsx`'s
       // `isDropBelow`) lets a drop on the LOWER half insert AFTER instead.
-      toIndex = isBelow ? overIndex + 1 : overIndex
+      const raw = isBelow ? overIndex + 1 : overIndex
+
+      // T-b regression fix (judgment-day round 3 re-review): `raw` above is
+      // computed in PRE-removal list coordinates — for the SAME-COLUMN case
+      // `siblings` still contains `activeId` at `fromIndex`. But the actual
+      // mutation (`reorderInColumn`) first `splice(fromIndex, 1)` (removing
+      // the active panel) and THEN `splice(toIndex, 0, moved)` against that
+      // ALREADY-SHRUNK array. For a FORWARD move (`fromIndex < raw`), the
+      // removal shifts every index at/after `fromIndex` down by one, so the
+      // literal `raw` index is one slot too far right (and `raw === siblings
+      // .length` — the "insert after the last panel" case — could even land
+      // out of bounds, tripping `reorderInColumn`'s guard into a silent
+      // no-op). Subtract 1 to convert from pre-removal to post-removal
+      // coordinates. Backward moves (`fromIndex >= raw`) are unaffected: the
+      // removal happens AFTER the target slot, so post-removal indices there
+      // are unchanged. Cross-column drops never hit this branch's siblings
+      // scope containing `activeId`, so `movePanel`'s indexing is unaffected.
+      toIndex = sameColumn && fromIndex < raw ? raw - 1 : raw
     }
   }
 

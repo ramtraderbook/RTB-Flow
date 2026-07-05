@@ -20,7 +20,7 @@ import { act, render, fireEvent, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import TradingPage, { isPointerOutsideRect, isDropBelow, focusScopedColVisible, resolveDragEndEventAction } from './TradingPage'
 import useUiStore from '../stores/uiStore'
-import useWorkspaceStore from '../stores/workspaceStore'
+import useWorkspaceStore, { reorderInColumn, orderedPanelIds } from '../stores/workspaceStore'
 import useStore from '../hooks/useStore'
 import { PANEL_REGISTRY } from '../config/panelRegistry'
 
@@ -180,6 +180,14 @@ describe('TradingPage — resolveDragEndEventAction (S8: handleDragEnd adapter g
     expect(action).toBeNull()
   })
 
+  // T-b REGRESSION fix (judgment-day round 3 re-review): the original
+  // assertions here checked only the raw `toIndex` `resolveDragEndEventAction`
+  // returns — which enshrined the broken same-column FORWARD reorder
+  // (`resolveDragMove` resolves `toIndex` in PRE-removal coordinates, but
+  // `reorderInColumn` splices the panel OUT before splicing it back IN,
+  // shifting subsequent indices down by one). Apply the resolved action
+  // through the REAL reducer (`reorderInColumn`) and assert the FINAL panel
+  // order — the actual consumer contract — instead of the intermediate index.
   it('resolves isBelow from the active/over rect midpoint (T-b, through the full adapter)', () => {
     const placement: Record<string, { column: number; order: number }> = {}
     for (const p of PANEL_REGISTRY) placement[p.panelId] = { column: p.defaultColumn, order: p.defaultOrder }
@@ -188,10 +196,16 @@ describe('TradingPage — resolveDragEndEventAction (S8: handleDragEnd adapter g
     // panel-signals (col4, order0) dropped onto panel-trades (col4, order2).
     const overRect = { top: 100, bottom: 120 }
     const above = resolveDragEndEventAction(fakeEvent('panel-signals', 'panel-trades', { top: 0, bottom: 20 }, overRect), placement, colVisible, null)
-    expect(above).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+    expect(above).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 1 })
+    const afterAbove = reorderInColumn(placement, (above as { column: number }).column, (above as { fromIndex: number }).fromIndex, (above as { toIndex: number }).toIndex)
+    expect(orderedPanelIds(afterAbove, undefined, 4)).toEqual(['panel-volume', 'panel-signals', 'panel-trades'])
 
     const below = resolveDragEndEventAction(fakeEvent('panel-signals', 'panel-trades', { top: 200, bottom: 220 }, overRect), placement, colVisible, null)
-    expect(below).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 3 })
+    expect(below).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+    const afterBelow = reorderInColumn(placement, (below as { column: number }).column, (below as { fromIndex: number }).fromIndex, (below as { toIndex: number }).toIndex)
+    // The lower-half drop landed the active panel LAST — previously a
+    // silent no-op (out-of-range `toIndex` tripped `reorderInColumn`'s guard).
+    expect(orderedPanelIds(afterBelow, undefined, 4)).toEqual(['panel-volume', 'panel-trades', 'panel-signals'])
   })
 })
 
