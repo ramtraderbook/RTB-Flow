@@ -577,6 +577,62 @@ def test_vpoc_tiebreak_deterministic_by_lowest_price() -> None:
     )
 
 
+def test_vpoc_three_way_tie_picks_lowest() -> None:
+    """VPOC tie-break must pick the lowest price with THREE equal-volume levels.
+
+    The 2-level tie test above only confirms `max()` picks the first element on
+    a single tie boundary. This pins the same guarantee for a wider tie set,
+    inserted in a non-ascending order so an insertion-order bug (not price
+    order) would surface a different winner.
+    """
+    from backend_nautilus.indicators.general.volume_profile import _VPCalculator
+
+    calc = _VPCalculator(timeframe="4h")
+    # Insert middle price first, then highest, then lowest — arrival order is
+    # neither ascending nor descending by price.
+    calc.add_trade(price=85_010.0, qty=1.0, is_maker=False)
+    calc.add_trade(price=85_020.0, qty=1.0, is_maker=False)
+    calc.add_trade(price=85_000.0, qty=1.0, is_maker=False)
+
+    result = calc.compute(include_profile=False)
+    assert result["vpoc"] == 85_000.0, (
+        f"3-way exact-volume tie must pick the lowest price, got {result['vpoc']}"
+    )
+
+
+def test_vpoc_tie_at_profile_boundary_vah_val_ok() -> None:
+    """A tie-shifted VPOC at the LOWEST bucket must not break VAH/VAL expansion.
+
+    When the lowest-price winner of a tie sits at index 0 of `sorted_levels`,
+    `dn_idx` starts at -1 before the expansion loop even runs. This pins that
+    the `dn_idx >= 0` guard holds and the value-area logic still returns a
+    valid, non-crashing result with the VPOC's own price as VAL (no downward
+    room to expand).
+    """
+    from backend_nautilus.indicators.general.volume_profile import _VPCalculator
+
+    calc = _VPCalculator(timeframe="4h")
+    # 85000.0 and 85010.0 tie for max volume (5.0 each); 85020.0 has less (1.0).
+    # Lowest price (85000.0) wins the tie and sits at the profile's lower boundary.
+    for _ in range(5):
+        calc.add_trade(price=85_010.0, qty=1.0, is_maker=False)
+    for _ in range(5):
+        calc.add_trade(price=85_000.0, qty=1.0, is_maker=False)
+    calc.add_trade(price=85_020.0, qty=1.0, is_maker=False)
+
+    result = calc.compute(include_profile=False)
+    assert result["vpoc"] == 85_000.0, (
+        f"Tie-break winner must be the lowest price at the profile boundary, got {result['vpoc']}"
+    )
+    assert result["val"] == 85_000.0, (
+        "VAL must equal the boundary VPOC price — no room to expand below it "
+        f"(dn_idx guard must hold), got {result['val']}"
+    )
+    assert result["vah"] >= result["vpoc"], (
+        f"VAH must be >= VPOC, got vah={result['vah']} vpoc={result['vpoc']}"
+    )
+
+
 def test_seed_from_klines_rejects_non_scalar_ohlc() -> None:
     """Defensive guard: tuple/list OHLC contamination must raise fast, not silently compute.
 
