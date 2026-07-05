@@ -19,6 +19,7 @@ from backend_nautilus.live.config import LiveConfig
 from backend_nautilus.live.execution_gate import (
     ExecutionGate,
     assert_mainnet_safe,
+    check_mainnet_confirm_token,
     validate_mainnet_evidence,
 )
 
@@ -147,6 +148,86 @@ def test_validate_mainnet_evidence_insufficient_sessions(tmp_path):
 def test_validate_mainnet_evidence_valid_sufficient_sessions(tmp_path):
     evidence = _write_evidence(tmp_path, _positive_sessions(20))
     assert validate_mainnet_evidence(str(evidence), 20) is True
+
+
+def test_validate_mainnet_evidence_min_sessions_zero_or_negative_fails(tmp_path):
+    """A zero/negative threshold is a mis-configuration and must never
+    auto-pass, even with abundant positive evidence on disk."""
+    evidence = _write_evidence(tmp_path, _positive_sessions(50))
+    assert validate_mainnet_evidence(str(evidence), 0) is False
+    assert validate_mainnet_evidence(str(evidence), -1) is False
+
+
+def test_validate_mainnet_evidence_empty_sessions_list_fails(tmp_path):
+    evidence = _write_evidence(tmp_path, [])
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_rejects_non_testnet_mode(tmp_path):
+    """Sessions whose mode is not exactly 'testnet' (mainnet, backtest,
+    missing) must never count toward the evidence requirement."""
+    sessions = [
+        {"net_pnl_usdt": 10.0, "ended_at": "2026-01-01", "mode": "mainnet"},
+        {"net_pnl_usdt": 10.0, "ended_at": "2026-01-02", "mode": "backtest"},
+        {"net_pnl_usdt": 10.0, "ended_at": "2026-01-03"},  # missing mode
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_mixed_positive_negative_zero(tmp_path):
+    """15 of 20 sessions net-positive with min_sessions=20 must fail — only
+    counting the qualifying (positive, testnet-mode) subset against the
+    full threshold, never rounding down the requirement."""
+    sessions = (
+        _positive_sessions(15)
+        + [{"net_pnl_usdt": -5.0, "ended_at": "n1", "mode": "testnet"} for _ in range(3)]
+        + [{"net_pnl_usdt": 0.0, "ended_at": "n2", "mode": "testnet"} for _ in range(2)]
+    )
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 20) is False
+
+
+def test_validate_mainnet_evidence_boundary_one_short_fails_exact_passes(tmp_path):
+    dir_19 = tmp_path / "a"
+    dir_19.mkdir()
+    evidence_19 = _write_evidence(dir_19, _positive_sessions(19))
+    assert validate_mainnet_evidence(str(evidence_19), 20) is False
+
+    dir_20 = tmp_path / "b"
+    dir_20.mkdir()
+    evidence_20 = _write_evidence(dir_20, _positive_sessions(20))
+    assert validate_mainnet_evidence(str(evidence_20), 20) is True
+
+
+def test_validate_mainnet_evidence_skips_non_dict_entries(tmp_path):
+    sessions = _positive_sessions(20) + ["not-a-dict", 42, None, ["nested"]]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 20) is True
+
+
+# ── check_mainnet_confirm_token (gate 4) ───────────────────────────────────
+
+def test_check_mainnet_confirm_token_expected_unset_fails_closed():
+    assert check_mainnet_confirm_token("some-token", None) is False
+    assert check_mainnet_confirm_token("some-token", "") is False
+
+
+def test_check_mainnet_confirm_token_provided_unset_fails_closed():
+    assert check_mainnet_confirm_token(None, "expected-token") is False
+    assert check_mainnet_confirm_token("", "expected-token") is False
+
+
+def test_check_mainnet_confirm_token_mismatch_fails():
+    assert check_mainnet_confirm_token("wrong-token", "expected-token") is False
+
+
+def test_check_mainnet_confirm_token_exact_match_passes():
+    assert check_mainnet_confirm_token("expected-token", "expected-token") is True
+
+
+def test_check_mainnet_confirm_token_case_sensitive():
+    assert check_mainnet_confirm_token("Expected-Token", "expected-token") is False
 
 
 # ── ExecutionGate reused with mainnet caps ─────────────────────────────────

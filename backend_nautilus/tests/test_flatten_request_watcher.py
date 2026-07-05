@@ -88,7 +88,16 @@ class TestFlattenTriggersOnce:
     def test_scheduling_uses_call_soon_threadsafe_not_direct_call(self, tmp_path):
         """close_all_positions must be scheduled on the event-loop thread (like
         node.stop() in the existing stop-file watcher), not invoked directly from
-        the watcher's own daemon thread."""
+        the watcher's own daemon thread.
+
+        JD round-1 fix F9: the scheduled callback is now a thin wrapper
+        (`_run_flatten_and_capture`) around close_all_positions() so its
+        outcome (success/exception) can be captured for the snapshot. We
+        therefore assert the SAFETY property (scheduled via
+        call_soon_threadsafe exactly once, never invoked directly from this
+        thread) and its EFFECT (close_all_positions called with the right
+        instrument), rather than exact callable identity.
+        """
         strategy = _make_strategy(live_mode=True, has_position=True)
         node = _make_node()
         flatten_file = tmp_path / "flatten.request"
@@ -99,9 +108,11 @@ class TestFlattenTriggersOnce:
         )
         watcher.check_once()
 
-        node.kernel.loop.call_soon_threadsafe.assert_called_once_with(
-            strategy.close_all_positions, "BTCUSDT-PERP.BINANCE"
-        )
+        node.kernel.loop.call_soon_threadsafe.assert_called_once()
+        scheduled_fn, scheduled_arg = node.kernel.loop.call_soon_threadsafe.call_args.args
+        assert scheduled_fn == watcher._run_flatten_and_capture
+        assert scheduled_arg == "BTCUSDT-PERP.BINANCE"
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
 
 
 class TestNodeKeepsRunning:
@@ -231,3 +242,90 @@ class TestFlattenFilePathResolution:
         args = SimpleNamespace(session_id="my-session-1")
         path = runner._resolve_flatten_file(args)
         assert path == str(tmp_path / "logs" / "sessions" / "my-session-1" / "flatten.request")
+
+
+class TestFailClosedSchedulingAndObservability:
+    """JD round-1 fix F9: scheduling failures must be fail-closed (retryable,
+    never silently consumed), and the outcome of a scheduled close must be
+    captured (last_result/last_error) instead of being swallowed."""
+
+    def test_scheduling_failure_leaves_file_in_place_and_not_fired(self, tmp_path):
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = MagicMock()
+        node.kernel.loop.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        triggered = watcher.check_once()
+
+        assert triggered is False
+        assert flatten_file.exists(), "file must be left in place for retry when scheduling fails"
+        assert watcher.fired_count == 0
+        assert strategy._calls["close_all_positions"] == []
+        assert watcher.last_result == "schedule_failed"
+        assert "loop closed" in watcher.last_error
+
+    def test_close_all_positions_exception_is_captured_and_surfaced(self, tmp_path):
+        """Scheduling itself succeeds (call_soon_threadsafe does not raise), so
+        the file IS consumed and fired_count IS incremented per fire-once
+        semantics — but the exception raised by close_all_positions() must be
+        captured, not silently swallowed."""
+        def _raising_close(instrument_id):
+            raise RuntimeError("exchange rejected reduce-only order")
+
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        strategy.close_all_positions = _raising_close
+        node = _make_node()  # synchronous call_soon_threadsafe (runs fn immediately)
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        triggered = watcher.check_once()
+
+        assert triggered is True
+        assert not flatten_file.exists()
+        assert watcher.fired_count == 1
+        assert watcher.last_result == "error"
+        assert "exchange rejected reduce-only order" in watcher.last_error
+
+    def test_close_all_positions_success_is_captured(self, tmp_path):
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        watcher.check_once()
+
+        assert watcher.last_result == "ok"
+        assert watcher.last_error is None
+
+    def test_flatten_file_reappearing_fires_again(self, tmp_path):
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        first = watcher.check_once()
+        assert first is True
+        assert not flatten_file.exists()
+
+        # A new POST /flatten writes the file again.
+        flatten_file.write_text("flatten")
+        second = watcher.check_once()
+
+        assert second is True
+        assert watcher.fired_count == 2
+        assert strategy._calls["close_all_positions"] == [
+            "BTCUSDT-PERP.BINANCE", "BTCUSDT-PERP.BINANCE",
+        ]

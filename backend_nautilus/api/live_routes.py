@@ -26,10 +26,15 @@ Routes:
       sorted by modification time descending (newest first). No subprocess spawned.
 
 - POST /api/nautilus/live/start
-      Spawn a paper-only .venv-nautilus subprocess for the given strategy.
-      Body: {strategy: str, capital?: float, leverage?: int}
-      Safety boundary: args built here NEVER contain --testnet or --testnet-exec.
-      Paper start ALWAYS appends --execution-mode nautilus_trade_fill (native
+      Spawn a paper or testnet-market-data .venv-nautilus subprocess for the
+      given strategy. Body: {strategy: str, capital?: float, leverage?: int,
+      mode?: "paper"|"testnet"}
+      Safety boundary: args built here NEVER contain --testnet-exec or
+      --real/--mainnet-exec — those only ever arm real order submission
+      (testnet or mainnet exec API) and are CLI-only. `mode="testnet"` appends
+      ONLY --testnet (testnet market data, still fills via the Sandbox/
+      SimulatedExchange — the SAME execution path as paper).
+      Start ALWAYS appends --execution-mode nautilus_trade_fill (native
       Sandbox/SimulatedExchange path, matching LiveConfig default and CLI
       default). This is the explicit declaration/enforcement for paper native
       (nautilus-paper-native-same-path). The flag appears in argv, ps, and logs.
@@ -516,10 +521,13 @@ async def list_strategies() -> dict:
 async def start_paper_session(body: StartPaperBody) -> dict:
     """Spawn a paper or testnet .venv-nautilus subprocess for the given strategy.
 
-    SAFETY BOUNDARY: the cmd array built here NEVER contains --real or
-    --mainnet-exec, under ANY body field combination. `mode="testnet"` is the
-    only case that appends a flag beyond the paper defaults (--testnet-exec).
-    Mainnet arming is CLI-only — this endpoint physically cannot reach it.
+    SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet-exec or
+    --real/--mainnet-exec, under ANY body field combination — those are the
+    ONLY flags that arm real order submission (testnet or mainnet exec API),
+    and both are CLI-only. `mode="testnet"` appends ONLY --testnet (testnet
+    market data, Sandbox/SimulatedExchange fills — same execution path as
+    paper). Mainnet arming is CLI-only — this endpoint physically cannot
+    reach it.
 
     Sequence:
       1. Acquire start lock (prevents concurrent /start from spawning duplicates).
@@ -546,10 +554,12 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     """Core start logic — called under _start_lock to serialise concurrent /start calls.
 
     SAFETY BOUNDARY: the cmd array built here NEVER contains --testnet-exec or
-    --real/--mainnet-exec under ANY body field combination. This is the ONLY
-    place args are constructed for the runner. No branch in this function may
-    add mainnet flags; `mode="testnet"` is the only case that appends a flag
-    beyond the paper defaults, and it appends --testnet-exec only.
+    --real/--mainnet-exec under ANY body field combination — those are the
+    ONLY flags that arm real order submission (testnet or mainnet exec API).
+    This is the ONLY place args are constructed for the runner. No branch in
+    this function may add either flag; `mode="testnet"` is the only case that
+    appends a flag beyond the paper defaults, and it appends --testnet only
+    (testnet market data, still Sandbox/SimulatedExchange fills).
 
     Sequence (under lock):
       0. Validate `body.mode` against the paper/testnet allow-list (HTTP 400
@@ -559,7 +569,7 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
       3. Delete stale stop-file — only AFTER the 409 guard, so a /stop racing a
          /start cannot have its stop-file wiped while a session keeps running.
       4. Build args (mode-dependent: paper appends nothing extra, testnet
-         appends --testnet-exec; mainnet/real can never reach this point).
+         appends --testnet only; mainnet/real can never reach this point).
       5. Capture stop-cleanup cutoff timestamp — AFTER stale cleanup, BEFORE Popen.
          Passed to child via RTB_STOP_CLEANUP_CUTOFF_TS so a /stop issued immediately
          after /start returns is not deleted as stale during child boot cleanup.
@@ -610,11 +620,17 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     # 4. Build subprocess args
     # SAFETY BOUNDARY: --real/--mainnet-exec is NEVER appended here, under ANY
     # body field combination. This is the one and only place the runner
-    # command is constructed. `mode="testnet"` appends --testnet-exec (implies
-    # --testnet in the runner); `mode="paper"` (default) appends neither.
-    # Paper ALWAYS forces --execution-mode nautilus_trade_fill (native Sandbox path)
-    # per nautilus-paper-native-same-path SDD. This makes the flag visible in
-    # ps, session.log, and operator view; matches LiveConfig default + CLI.
+    # command is constructed. `mode="testnet"` appends ONLY --testnet
+    # (testnet market data + Sandbox/SimulatedExchange fills — the SAME paper
+    # execution path, just pointed at testnet market data); it MUST NEVER
+    # append --testnet-exec, which arms REAL order submission against
+    # Binance's testnet exec API (JD round-1 fix F8 — HTTP can never arm any
+    # real order submission, testnet or mainnet, only the CLI can via
+    # --testnet-exec/--real explicitly). `mode="paper"` (default) appends
+    # neither. Paper ALWAYS forces --execution-mode nautilus_trade_fill
+    # (native Sandbox path) per nautilus-paper-native-same-path SDD. This
+    # makes the flag visible in ps, session.log, and operator view; matches
+    # LiveConfig default + CLI.
     cmd = [
         venv_python,
         str(_PROJECT_ROOT / "scripts" / "run_live_nautilus.py"),
@@ -625,7 +641,7 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     if body.leverage is not None:
         cmd += ["--leverage", str(body.leverage)]
     if body.mode == "testnet":
-        cmd += ["--testnet-exec"]
+        cmd += ["--testnet", "--execution-mode", "nautilus_trade_fill"]
     else:
         cmd += ["--execution-mode", "nautilus_trade_fill"]
 
@@ -768,17 +784,28 @@ def _resolve_snapshot_for_session(session_id: Optional[str]) -> dict:
     """Return the snapshot dict for `session_id` (or the legacy singleton).
 
     Mirrors the session_id validation/resolution used by
-    GET /sessions/{session_id}/state. Returns the offline sentinel on any
-    validation failure or absent snapshot — callers treat that as "unavailable".
+    GET /sessions/{session_id}/state, INCLUDING the same freshness gate
+    (`_snapshot_is_fresh`) that endpoint applies (JD round-1 fix F7) — a
+    crashed/stalled session must never be reported as alive just because its
+    last snapshot file still has a "running"/"exit_wedged" status on disk.
+    Returns the offline sentinel on any validation failure, absent snapshot,
+    or stale snapshot — callers treat that as "unavailable".
     """
     if session_id is None or session_id == "_legacy":
-        return _read_snapshot()
-    if not _STRATEGY_NAME_RE.match(session_id):
+        snapshot = _read_snapshot()
+        path = None
+    else:
+        if not _STRATEGY_NAME_RE.match(session_id):
+            return _OFFLINE_RESPONSE
+        snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
+        if not snap_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+            return _OFFLINE_RESPONSE
+        snapshot = _read_snapshot(snap_path)
+        path = snap_path
+
+    if snapshot.get("status") in _ALIVE_STATUSES and not _snapshot_is_fresh(snapshot, path):
         return _OFFLINE_RESPONSE
-    snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
-    if not snap_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
-        return _OFFLINE_RESPONSE
-    return _read_snapshot(snap_path)
+    return snapshot
 
 
 @router.post("/api/nautilus/live/flatten")
@@ -841,10 +868,14 @@ async def get_gate_status(session_id: Optional[str] = None) -> dict:
 
     Sourced from the session snapshot published by the runner's publisher
     thread (never fabricated, never mutated by this endpoint). Returns
-    {"status": "unavailable"} when the session is offline or carries no gate
-    (e.g. the default paper path, which injects no ExecutionGate).
+    {"status": "unavailable"} when the session is offline (including a
+    stale/orphan snapshot whose heartbeat has gone quiet — JD round-1 fix F7)
+    or carries no gate (e.g. the default paper path, which injects no
+    ExecutionGate).
     """
     snapshot = _resolve_snapshot_for_session(session_id)
+    if snapshot.get("status") == "offline":
+        return {"status": "unavailable"}
     gate_status = snapshot.get("gate_status")
     if gate_status is None:
         return {"status": "unavailable"}
@@ -856,9 +887,13 @@ async def get_account_status(session_id: Optional[str] = None) -> dict:
     """Read-only account balance/equity snapshot, as published by the runner.
 
     Sourced from the session snapshot (never fabricated, never mutated by this
-    endpoint). Returns {"status": "unavailable"} when the session is offline.
+    endpoint). Returns {"status": "unavailable"} when the session is offline,
+    including a stale/orphan snapshot whose heartbeat has gone quiet (JD
+    round-1 fix F7) — otherwise a crashed session could show CONNECTED forever.
     """
     snapshot = _resolve_snapshot_for_session(session_id)
+    if snapshot.get("status") == "offline":
+        return {"status": "unavailable"}
     account_status = snapshot.get("account_status")
     if account_status is None:
         return {"status": "unavailable"}

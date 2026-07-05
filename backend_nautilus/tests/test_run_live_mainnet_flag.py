@@ -54,3 +54,34 @@ def test_real_absent_paths_unchanged(monkeypatch):
     # --testnet-exec implies --testnet, but that resolution happens in main(),
     # not parse_args() — at the parse level, --testnet itself was not passed.
     assert args_testnet.testnet is False
+
+
+def test_mainnet_without_session_id_requires_session_id_at_main_level(monkeypatch):
+    """JD round-1 fix F6: --real/--mainnet-exec without --session-id must be
+    rejected — otherwise mainnet state files collide with the paper lane's
+    legacy singleton paths. This guard runs inside main() (after parse_args,
+    which itself has no opinion on --session-id), so we exercise it via the
+    parsed args + the same source-inspection style used elsewhere in this
+    suite to prove the check exists and precedes the rest of main()'s body.
+    """
+    import inspect
+    import scripts.run_live_nautilus as runner
+
+    source = inspect.getsource(runner.main)
+    guard_marker = 'getattr(args, "mainnet_exec", False) and not getattr(args, "session_id", None)'
+    assert guard_marker in source, "main() must refuse mainnet without --session-id"
+
+    # The guard must appear before the mainnet elif branch that builds the
+    # TradingNode (i.e. it fires early, before any heavy work).
+    guard_pos = source.index(guard_marker)
+    mainnet_branch_pos = source.index('elif getattr(args, "mainnet_exec", False):')
+    assert guard_pos < mainnet_branch_pos
+
+
+def test_mainnet_with_session_id_parses_normally(monkeypatch):
+    args = _parse(
+        ["--strategy", "momentum_long", "--real", "--session-id", "mainnet-run-1"],
+        monkeypatch,
+    )
+    assert args.mainnet_exec is True
+    assert args.session_id == "mainnet-run-1"

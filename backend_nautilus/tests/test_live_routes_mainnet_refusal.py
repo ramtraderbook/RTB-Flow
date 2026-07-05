@@ -71,6 +71,10 @@ def test_start_mode_paper_default_no_flags(client, tmp_path):
 
 
 def test_start_mode_testnet_appends_flag(client, tmp_path):
+    """mode=testnet MUST append ONLY --testnet (testnet market data, still
+    Sandbox/SimulatedExchange fills) — NEVER --testnet-exec, which arms REAL
+    order submission against Binance's testnet exec API (JD round-1 fix F8:
+    HTTP can never arm any real order submission, testnet or mainnet)."""
     import backend_nautilus.api.live_routes as mod
     mock_proc = MagicMock()
     mock_proc.pid = 4243
@@ -88,7 +92,8 @@ def test_start_mode_testnet_appends_flag(client, tmp_path):
     body = resp.json()
     assert body["mode"] == "testnet"
     cmd = popen.call_args.args[0]
-    assert "--testnet-exec" in cmd
+    assert "--testnet" in cmd
+    assert "--testnet-exec" not in cmd
     assert "--real" not in cmd
     assert "--mainnet-exec" not in cmd
 
@@ -255,3 +260,72 @@ def test_account_status_reflects_connected_field(client, tmp_path):
         resp = client.get("/api/nautilus/live/account-status")
     assert resp.status_code == 200
     assert resp.json()["connected"] is False
+
+
+# ── Freshness gate on /gate-status and /account-status (JD round-1 fix F7) ──
+
+
+def test_gate_status_stale_snapshot_reports_unavailable_not_false_connected(client, tmp_path):
+    """A snapshot on disk with status='running' but a heartbeat far in the past
+    (crashed/stalled session) must yield {"status": "unavailable"}, NOT the
+    stale gate_status values — otherwise a crashed session shows CONNECTED/
+    armed forever."""
+    import backend_nautilus.api.live_routes as mod
+    stale_snapshot = _fresh_snapshot(
+        heartbeat_ts=int((time.time() - 3600) * 1000),  # 1h old — way past _HEARTBEAT_STALE_S
+        gate_status={
+            "enabled": True, "dry_run": False, "max_position_usdt": 100.0,
+            "max_daily_loss_usdt": 25.0, "max_leverage": 3,
+            "allowed_symbols": ["BTCUSDT-PERP.BINANCE"], "kill_switch_tripped": False,
+        },
+    )
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(stale_snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.get("/api/nautilus/live/gate-status")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "unavailable"}
+
+
+def test_account_status_stale_snapshot_reports_unavailable_not_false_connected(client, tmp_path):
+    """Mirrors the gate-status case: a stale snapshot must never report
+    connected=True (or any account data) — a crashed session must not look
+    like it is still connected."""
+    import backend_nautilus.api.live_routes as mod
+    stale_snapshot = _fresh_snapshot(
+        heartbeat_ts=int((time.time() - 3600) * 1000),
+        account_status={
+            "balance": 1000.0, "equity": 1000.0, "initial_capital": 1000.0,
+            "connected": True,
+        },
+    )
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(stale_snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.get("/api/nautilus/live/account-status")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "unavailable"}
+
+
+def test_gate_status_fresh_snapshot_still_reports_normally(client, tmp_path):
+    """Regression guard: the freshness gate must not break the normal fresh
+    path (already covered by test_gate_status_readonly, re-asserted here
+    alongside the stale-case tests for symmetry)."""
+    import backend_nautilus.api.live_routes as mod
+    fresh_snapshot = _fresh_snapshot(gate_status={
+        "enabled": True, "dry_run": True, "max_position_usdt": 100.0,
+        "max_daily_loss_usdt": 25.0, "max_leverage": 3,
+        "allowed_symbols": ["BTCUSDT-PERP.BINANCE"], "kill_switch_tripped": False,
+    })
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(fresh_snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.get("/api/nautilus/live/gate-status")
+
+    assert resp.status_code == 200
+    assert resp.json()["enabled"] is True

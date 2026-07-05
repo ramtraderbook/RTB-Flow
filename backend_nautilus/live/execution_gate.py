@@ -18,13 +18,14 @@ Hard rules:
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import FrozenSet
+from typing import FrozenSet, Optional
 
 _log = logging.getLogger("live.execution_gate")
 
@@ -241,15 +242,34 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
     Expected shape: ``{"sessions": [{"net_pnl_usdt": float, "ended_at": str,
     "mode": "testnet"}, ...]}``.
 
-    Returns True only when the file exists, parses as JSON, has a ``sessions``
-    list, and the count of sessions with ``net_pnl_usdt > 0`` is
-    ``>= min_sessions``. Never raises — every error path returns False
-    (fail-closed).
+    Returns True only when ALL of the following hold (fail-closed — every
+    error path, including a malformed/absent artifact, returns False):
+      - ``min_sessions`` is a positive integer (``<= 0`` is treated as an
+        invalid/mis-configured threshold and NEVER auto-passes).
+      - the file exists, parses as JSON, and has a ``sessions`` list.
+      - each counted session is a dict with ``mode == "testnet"`` (a
+        "mainnet"/"backtest"/missing mode is rejected — this evidence gate
+        only accepts sustained TESTNET track record, never mainnet or
+        backtest results).
+      - the count of qualifying sessions with ``net_pnl_usdt > 0`` is
+        ``>= max(min_sessions, 1)`` (an empty list can never pass).
+
+    Never raises — every error path returns False.
 
     Args:
         evidence_path: Path to the evidence JSON file.
         min_sessions:  Minimum number of net-positive testnet sessions required.
     """
+    # Gate: a zero/negative threshold is a mis-configuration, not "no
+    # requirement" — it must never allow evidence to auto-pass.
+    if min_sessions <= 0:
+        _log.error(
+            "[gate] mainnet evidence: min_sessions=%d is invalid (must be > 0) — "
+            "failing closed rather than auto-passing.",
+            min_sessions,
+        )
+        return False
+
     try:
         path = Path(evidence_path)
         if not path.exists():
@@ -271,23 +291,59 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
 
     net_positive = 0
     for s in sessions:
+        if not isinstance(s, dict):
+            # Non-dict entries are skipped, never counted, never raise.
+            continue
+        if s.get("mode") != "testnet":
+            # Only a sustained TESTNET track record counts — "mainnet",
+            # "backtest", or a missing/other mode is rejected outright.
+            continue
         try:
-            if isinstance(s, dict) and float(s.get("net_pnl_usdt", 0)) > 0:
+            if float(s.get("net_pnl_usdt", 0)) > 0:
                 net_positive += 1
         except (TypeError, ValueError):
             continue
 
-    if net_positive < min_sessions:
+    required = max(min_sessions, 1)
+    if net_positive < required:
         _log.error(
             "[gate] mainnet evidence: insufficient sessions — net_positive=%d required=%d",
-            net_positive, min_sessions,
+            net_positive, required,
         )
         return False
 
     _log.debug(
-        "[gate] mainnet evidence: OK — net_positive=%d required=%d", net_positive, min_sessions,
+        "[gate] mainnet evidence: OK — net_positive=%d required=%d", net_positive, required,
     )
     return True
+
+
+def check_mainnet_confirm_token(provided: Optional[str], expected: Optional[str]) -> bool:
+    """Constant-time check for the mainnet gate-4 operator confirm token.
+
+    Fail-closed: returns False (never True) when either value is missing/empty,
+    which covers the "expected unset" (MAINNET_CONFIRM_TOKEN not configured)
+    and "provided unset" (--confirm-mainnet omitted) cases identically — an
+    unconfigured token must never be treated as "no confirmation required".
+
+    Uses `hmac.compare_digest` for the actual comparison so token matching does
+    not leak timing information about how many leading characters matched.
+
+    NEVER logs either value — callers must only log whether the check passed.
+
+    Args:
+        provided: The value passed via --confirm-mainnet (or None if omitted).
+        expected: The value of the MAINNET_CONFIRM_TOKEN env var (or None/empty
+                   if unset).
+    """
+    if not provided or not expected:
+        return False
+    try:
+        return hmac.compare_digest(provided, expected)
+    except TypeError:
+        # Defense-in-depth: compare_digest requires str/bytes of matching type;
+        # any unexpected type mismatch fails closed rather than raising.
+        return False
 
 
 def assert_mainnet_safe(
