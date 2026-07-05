@@ -1,0 +1,56 @@
+"""Unit tests — --real/--mainnet-exec argparse contract (WU2, paso8-real-execution-cockpit).
+
+Pure argparse-level tests: no Nautilus import, no subprocess, no network.
+Verifies the mainnet flag is additive (paper/testnet arg resolution is
+byte-identical without it) and that --real/--testnet-exec are mutually
+exclusive, rejected before any client-build helper runs.
+"""
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+import scripts.run_live_nautilus as runner
+
+
+def _parse(argv, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["run_live_nautilus.py", *argv])
+    return runner.parse_args()
+
+
+def test_real_and_testnet_exec_together_rejected(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(["--strategy", "momentum_long", "--real", "--testnet-exec"], monkeypatch)
+
+
+def test_real_flag_alias_mainnet_exec_equivalent(monkeypatch):
+    args_real = _parse(["--strategy", "momentum_long", "--real"], monkeypatch)
+    args_alias = _parse(["--strategy", "momentum_long", "--mainnet-exec"], monkeypatch)
+    assert args_real.mainnet_exec is True
+    assert args_alias.mainnet_exec is True
+
+
+def test_real_absent_paths_unchanged(monkeypatch):
+    """Parsing without --real/--mainnet-exec must be byte-identical to before this change."""
+    fixed_argv = [
+        "--strategy", "momentum_long",
+        "--capital", "1000",
+        "--leverage", "10",
+    ]
+    args = _parse(fixed_argv, monkeypatch)
+    assert args.mainnet_exec is False
+    assert args.confirm_mainnet is None
+    assert args.testnet_exec is False
+    assert args.strategy == "momentum_long"
+    assert args.capital == 1000.0
+    assert args.leverage == 10
+
+    # Testnet-exec path, still unaffected by the new mainnet flag/dest.
+    fixed_argv_testnet = ["--strategy", "momentum_long", "--testnet-exec"]
+    args_testnet = _parse(fixed_argv_testnet, monkeypatch)
+    assert args_testnet.testnet_exec is True
+    assert args_testnet.mainnet_exec is False
+    # --testnet-exec implies --testnet, but that resolution happens in main(),
+    # not parse_args() — at the parse level, --testnet itself was not passed.
+    assert args_testnet.testnet is False

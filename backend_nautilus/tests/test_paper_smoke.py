@@ -580,3 +580,118 @@ class TestPR2SnapshotFidelity:
         assert snapshot["status"] == "running", (
             f"Expected 'running', got '{snapshot['status']}'"
         )
+
+
+class TestPublisherAccountStatusConnected:
+    """Finding 1 (paso8-real-execution-cockpit): account_status.connected must be
+    present and reflect `node.is_running` (the only honest liveness signal
+    available to the publisher thread). Never fabricated — fails closed (False)
+    when no node reference is supplied.
+    """
+
+    def _make_publisher(self, node: Any = None, testnet: bool = False) -> _PublisherThread:
+        from unittest.mock import MagicMock
+
+        strategy = _make_mock_strategy(sim_none=True)
+        registry = MagicMock()
+        registry.get.return_value = None
+        args = _make_args(testnet=testnet)
+        return _PublisherThread(
+            strategy=strategy,
+            registry=registry,
+            args=args,
+            start_ts=time.time(),
+            initial_capital=10_000.0,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
+            node=node,
+        )
+
+    def test_connected_true_when_node_is_running(self) -> None:
+        node = SimpleNamespace(is_running=True)
+        publisher = self._make_publisher(node=node)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["account_status"]["connected"] is True
+
+    def test_connected_false_when_node_not_running(self) -> None:
+        node = SimpleNamespace(is_running=False)
+        publisher = self._make_publisher(node=node)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["account_status"]["connected"] is False
+
+    def test_connected_false_when_node_reference_absent(self) -> None:
+        """Fail-closed: no node reference → connected=False, never fabricated True."""
+        publisher = self._make_publisher(node=None)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["account_status"]["connected"] is False
+
+
+class TestPublisherSnapshotMode:
+    """Finding 2 (paso8-real-execution-cockpit): snapshot['mode'] must derive from
+    the same lane precedence used to build the exec client (mainnet_exec > testnet
+    > paper) instead of collapsing paper into 'mainnet'.
+    """
+
+    def _make_publisher(self, args: argparse.Namespace) -> _PublisherThread:
+        from unittest.mock import MagicMock
+
+        strategy = _make_mock_strategy(sim_none=True)
+        registry = MagicMock()
+        registry.get.return_value = None
+        return _PublisherThread(
+            strategy=strategy,
+            registry=registry,
+            args=args,
+            start_ts=time.time(),
+            initial_capital=10_000.0,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
+        )
+
+    def test_mode_paper_when_no_testnet_or_mainnet_flags(self) -> None:
+        """Default paper path (no --testnet, no --real/--mainnet-exec) must report
+        mode='paper', NOT 'mainnet' (the pre-fix bug: 'testnet' if args.testnet
+        else 'mainnet' mislabeled every default paper run as mainnet).
+        """
+        args = _make_args(testnet=False)
+        assert not hasattr(args, "mainnet_exec")  # default paper path never sets this
+        publisher = self._make_publisher(args)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["mode"] == "paper"
+
+    def test_mode_testnet_when_testnet_flag_set(self) -> None:
+        args = _make_args(testnet=True)
+        publisher = self._make_publisher(args)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["mode"] == "testnet"
+
+    def test_mode_mainnet_when_mainnet_exec_flag_set(self) -> None:
+        args = _make_args(testnet=False)
+        args.mainnet_exec = True
+        publisher = self._make_publisher(args)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["mode"] == "mainnet"
+
+    def test_mode_mainnet_takes_precedence_over_testnet(self) -> None:
+        """If both testnet and mainnet_exec are somehow set, mainnet_exec wins —
+        matches the exec-client build precedence in main() (mainnet branch is
+        checked independently of args.testnet, which testnet-exec also sets)."""
+        args = _make_args(testnet=True)
+        args.mainnet_exec = True
+        publisher = self._make_publisher(args)
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["mode"] == "mainnet"

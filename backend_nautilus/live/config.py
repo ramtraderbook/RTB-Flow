@@ -99,6 +99,27 @@ class LiveConfig:
     # >= args.leverage or the startup check will hard-exit with a clear message.
     max_leverage: int = 20
 
+    # Mainnet execution (WU1 / paso8-real-execution-cockpit) — only active with
+    # --real/--mainnet-exec. Fields read ONLY MAINNET_* env vars, NEVER
+    # TESTNET_*; no fallback between the two lanes (strict separation invariant).
+    # Defaults are tighter than testnet (100 vs 500 USDT position, 25 vs 50
+    # daily-loss, 3x vs 20x leverage) — real capital gets a smaller blast radius.
+    mainnet_exec: bool = False
+    # MAINNET_EXEC_ENABLED=true to allow real mainnet orders; default False.
+    mainnet_exec_enabled: bool = False
+    # MAINNET_EXEC_DRY_RUN=false to allow actual submission; default True (log intent only).
+    mainnet_exec_dry_run: bool = True
+    mainnet_max_position_usdt: float = 100.0   # Tighter than testnet's 500.0.
+    mainnet_max_daily_loss_usdt: float = 25.0  # Tighter than testnet's 50.0.
+    mainnet_max_leverage: int = 3              # Tighter than testnet's 20.
+    mainnet_use_reduce_only: bool = True
+    # MAINNET_EVIDENCE_PATH: sustained-testnet evidence JSON consumed by
+    # validate_mainnet_evidence() before arming.
+    mainnet_evidence_path: str = "logs/mainnet_evidence.json"
+    # MAINNET_MIN_TESTNET_SESSIONS: minimum net-positive testnet sessions
+    # required before mainnet may be armed.
+    mainnet_min_testnet_sessions: int = 20
+
     # Observability
     state_file: str = "logs/live_paper_state.json"
     heartbeat_every: int = 60          # seconds; 0 = disabled

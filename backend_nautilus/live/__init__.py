@@ -1,5 +1,15 @@
 """backend_nautilus.live — Live trading infrastructure for Nautilus TradingNode."""
 
-from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe
+from backend_nautilus.live.execution_gate import (
+    ExecutionGate,
+    assert_mainnet_safe,
+    assert_testnet_safe,
+    validate_mainnet_evidence,
+)
 
-__all__ = ["ExecutionGate", "assert_testnet_safe"]
+__all__ = [
+    "ExecutionGate",
+    "assert_testnet_safe",
+    "assert_mainnet_safe",
+    "validate_mainnet_evidence",
+]
