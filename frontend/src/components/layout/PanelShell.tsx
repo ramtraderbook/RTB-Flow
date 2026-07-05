@@ -64,6 +64,11 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
   const sizing: SizingKind = def?.sizing ?? 'grow'
   const minHeight = def?.minHeight
 
+  // C2 fix: aria-labels used the raw `panelId` (e.g. "panel-dom") — use the
+  // human-readable registry label ("DOM") instead, falling back to the raw
+  // id for an unregistered panel (matches the defensive fallbacks above).
+  const a11yLabel = def?.label ?? panelId
+
   const savedHeight = useWorkspaceStore((s) => s.placement[panelId]?.size?.height)
   const setSize = useWorkspaceStore((s) => s.setSize)
 
@@ -163,7 +168,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
       >
         <button
           type="button"
-          aria-label={`Arrastrar para reordenar ${panelId}`}
+          aria-label={`Arrastrar para reordenar ${a11yLabel}`}
           title="Arrastrar para reordenar"
           data-drag-handle={panelId}
           {...attributes}
@@ -196,7 +201,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
         <div
           role="separator"
           aria-orientation="horizontal"
-          aria-label={`Redimensionar panel ${panelId}`}
+          aria-label={`Redimensionar panel ${a11yLabel}`}
           title="Arrastrar para redimensionar"
           data-resize-handle={panelId}
           onPointerDown={onResizePointerDown}

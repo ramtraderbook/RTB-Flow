@@ -11,6 +11,10 @@
  * Reglas:
  *   - Ignora el evento si el foco está en un input/textarea/contentEditable,
  *     para no robar teclas mientras el usuario escribe.
+ *   - Ignora el evento si el target es (o está dentro de) un drag handle de
+ *     dnd-kit (`[data-drag-handle]`, ver PanelShell.tsx) — evita que Space
+ *     dispare el atajo global (pausar tape) A LA VEZ que dnd-kit interpreta
+ *     Space/flechas como su propio drag-por-teclado (M2 fix).
  *   - Ignora combinaciones con Ctrl/Cmd/Alt (reservadas al navegador/OS).
  *   - Las bindings se leen desde un ref, así el consumidor NO necesita
  *     memoizar el objeto: siempre se usa la última versión sin re-registrar
@@ -43,6 +47,12 @@ export default function useHotkeys(
     const handler = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      // M2 fix: a dnd-kit keyboard-drag reads the SAME keys (Space to pick
+      // up/drop, arrows to move) while focus sits on a panel's drag handle.
+      // Without this guard, Space both toggled tape pause (global hotkey)
+      // AND drove the sortable drag — bail out globally whenever the event
+      // target is inside a drag handle.
+      if (t && typeof t.closest === 'function' && t.closest('[data-drag-handle]')) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
       const fn = bindingsRef.current[e.key]

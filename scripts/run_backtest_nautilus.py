@@ -1189,7 +1189,7 @@ def _abort_if_cache_depth_conflict(plan: Any, use_nautilus_cache: bool) -> None:
     5m indicator cache snapshots carry no `BucketedDepthSnapshot` data). If a
     strategy's plan pulled in a SCREENING-tier depth actor
     (`DepthSnapshotActor`/`WallActor`/`StackingActor`/`ExhaustionActor` — see
-    `ActorPlan.actor_trust_tiers`) AND `--use-nautilus-cache` was requested,
+    `ActorPlan.depth_actor_trust_tiers`) AND `--use-nautilus-cache` was requested,
     silently running would either (a) leave `dom_*`/wall/stacking/exhaustion
     registry keys `None` for the whole run (pre-PR1 behavior) or (b), after
     A1's depth-aware bridge activation elsewhere, raise
@@ -1200,15 +1200,20 @@ def _abort_if_cache_depth_conflict(plan: Any, use_nautilus_cache: bool) -> None:
     today).
 
     Checked independently of `dependency_plan_active`/planner mode: the plan's
-    `actor_trust_tiers` reflects what the STRATEGY needs, not which actor set
-    a given run mode happens to construct — a COMPAT-mode run of a
+    `depth_actor_trust_tiers` reflects what the STRATEGY needs, not which actor
+    set a given run mode happens to construct — a COMPAT-mode run of a
     depth-referencing strategy still needs this guard.
+
+    Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general
+    `actor_trust_tiers` — a changepoint-only plan is SCREENING-tier (never
+    self-promotable, see `is_promotable`) but needs no depth feed at all, so
+    it must never trip this guard (Round-2 Judgment-Day regression fix).
     """
     if not use_nautilus_cache:
         return
-    if not plan.actor_trust_tiers:
+    if not plan.depth_actor_trust_tiers:
         return
-    depth_actors = sorted(plan.actor_trust_tiers)
+    depth_actors = sorted(plan.depth_actor_trust_tiers)
     print(
         "\nError: --use-nautilus-cache does not support depth-dependent strategies.\n"
         f"  Depth actor(s) required by this strategy's plan: {', '.join(depth_actors)}\n"
@@ -1240,12 +1245,17 @@ def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> Non
     Checked independently of the cache guard (`_abort_if_cache_depth_conflict`)
     — this fires for ANY run (cache or fresh Replay Nautilus) where the
     dependency plan isn't the one actually driving actor construction.
+
+    Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general
+    `actor_trust_tiers` — a changepoint-only plan needs no depth actor at all
+    (only `DeltaActor`), so it must never trip this guard even though it is
+    SCREENING-tier for promotion-honesty purposes (Round-2 regression fix).
     """
     if dependency_plan_active:
         return
-    if not plan.actor_trust_tiers:
+    if not plan.depth_actor_trust_tiers:
         return
-    depth_actors = sorted(plan.actor_trust_tiers)
+    depth_actors = sorted(plan.depth_actor_trust_tiers)
     print(
         "\nError: this strategy requires depth actor(s), but the run would\n"
         "not build them — depth actors are opt-in ONLY via the dependency\n"
@@ -1384,7 +1394,11 @@ def main() -> None:
     # StackingActor/ExhaustionActor). Computed once here so both run loops
     # (catalog + non-catalog) share the identical predicate — feeding
     # `feed_depth_for_day_if_active()` per day, never re-derived per loop.
-    _depth_actor_active = dependency_plan_active and bool(plan.actor_trust_tiers)
+    #
+    # Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general
+    # `actor_trust_tiers` — a changepoint-only plan must never activate the
+    # depth feed (Round-2 regression fix; see actor_planner.py docstring).
+    _depth_actor_active = dependency_plan_active and bool(plan.depth_actor_trust_tiers)
 
     # Fail-fast COMPAT/non-VALIDATED depth-drop guard (PR4, B4) — must run
     # BEFORE any evaluation, cache or fresh Replay Nautilus alike.

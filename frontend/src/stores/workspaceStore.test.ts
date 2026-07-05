@@ -226,6 +226,41 @@ describe('workspaceStore — graceful degradation', () => {
     for (const p of PANEL_REGISTRY) expect(placement[p.panelId]).toBeDefined()
   })
 
+  // C5: a non-integer `column` value (e.g. `1.5`, a hand-edited or
+  // corrupted localStorage blob) must fall back to the registry default,
+  // same as an out-of-range integer.
+  it('falls back to registry default column for a non-integer column value', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: { 'panel-dom': { column: 1.5, order: 0 } },
+    }))
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+    expect(placement['panel-dom'].column).toBe(2)
+  })
+
+  // C5: two panels persisted with the SAME `order` in one column must not
+  // collide/lose a panel — `normalizeColumns` re-sorts and re-normalizes to
+  // a contiguous 0..n sequence (ties broken by registry `defaultOrder`),
+  // so both panels stay present with distinct, contiguous order values.
+  it('re-normalizes duplicate order values within a column to a contiguous, collision-free sequence', async () => {
+    localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
+      version: 2,
+      placement: {
+        'panel-dom': { column: 2, order: 0 },
+        'panel-obdepth': { column: 2, order: 0 },
+      },
+    }))
+    const useWorkspaceStore = await freshStore()
+    const placement = useWorkspaceStore.getState().placement
+
+    expect(placement['panel-dom']).toBeDefined()
+    expect(placement['panel-obdepth']).toBeDefined()
+    const col2Orders = [placement['panel-dom'].order, placement['panel-obdepth'].order].sort((a, b) => a - b)
+    expect(col2Orders).toEqual([0, 1])
+    expect(placement['panel-dom'].order).not.toBe(placement['panel-obdepth'].order)
+  })
+
   it('falls back to registry default column for an out-of-range/missing column value', async () => {
     localStorage.setItem(STORAGE_KEY_V2, JSON.stringify({
       version: 2,
@@ -444,5 +479,59 @@ describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', ()
     // always empty" gate).
     const res = resolveDragMove(placement, { 4: false }, 'panel-dom', 'col-4')
     expect(res?.toIndex).toBe(0)
+  })
+})
+
+describe('workspaceStore — resolveDragEndAction (C1: extracted core of handleDragEnd)', () => {
+  it('over a sibling panel in the SAME column resolves a "reorder" action', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const action = resolveDragEndAction(placement, undefined, 'panel-signals', 'panel-trades')
+    expect(action).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+  })
+
+  it('over the column\'s OWN droppable (col-N) resolves a "reorder"/"move" to the end of that column', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+
+    const cross = resolveDragEndAction(placement, undefined, 'panel-dom', 'col-4')
+    expect(cross).toEqual({ type: 'move', panelId: 'panel-dom', column: 4, index: 3 })
+
+    const same = resolveDragEndAction(placement, undefined, 'panel-signals', 'col-4')
+    expect(same).toEqual({ type: 'reorder', column: 4, fromIndex: 0, toIndex: 2 })
+  })
+
+  it('over a panel in a DIFFERENT column resolves a "move" action', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    const action = resolveDragEndAction(placement, undefined, 'panel-dom', 'panel-signals')
+    expect(action).toEqual({ type: 'move', panelId: 'panel-dom', column: 4, index: 0 })
+  })
+
+  it('is a no-op (null) for a self-drop (active === over)', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, undefined, 'panel-dom', 'panel-dom')).toBeNull()
+  })
+
+  // I2: `over === null` (out-of-bounds cancel from the collision strategy, or
+  // any other case where dnd-kit resolves no collision at all) must be a
+  // no-op — this is the drag-end-side half of the out-of-bounds-cancel fix.
+  it('is a no-op (null) when overId is null (I2 out-of-bounds cancel)', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, undefined, 'panel-dom', null)).toBeNull()
+  })
+
+  it('is a no-op (null) for an unresolvable over id', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, undefined, 'panel-dom', 'panel-ghost')).toBeNull()
+  })
+
+  it('is a no-op (null) for an unknown active panel', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, undefined, 'panel-ghost', 'panel-dom')).toBeNull()
   })
 })
