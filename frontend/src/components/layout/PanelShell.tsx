@@ -35,6 +35,7 @@ import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import useWorkspaceStore, { MIN, MAX } from '../../stores/workspaceStore'
 import { PANEL_REGISTRY, type SizingKind } from '../../config/panelRegistry'
+import useStore from '../../hooks/useStore'
 
 /** Default docked height for a `'grow'` panel with no `minHeight` and no saved size. */
 export const DEFAULT_DOCK = 360
@@ -72,9 +73,30 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
   const savedHeight = useWorkspaceStore((s) => s.placement[panelId]?.size?.height)
   const setSize = useWorkspaceStore((s) => s.setSize)
 
+  // S3 fix (judgment-day round 3): style guide rule ("Si WS desconectado ->
+  // datos con opacity reducida") was only applied ad hoc, per-component
+  // (e.g. `PassiveLevelsTable`'s own `stale` opacity) — a dockable panel's
+  // shell had no equivalent. This is the MINIMAL consistent version: the
+  // shared content wrapper reduces opacity off the SAME global WS
+  // `connected` flag `Header.tsx` already uses for its LIVE/OFFLINE status,
+  // for every dockable panel uniformly. A true per-panel/per-indicator
+  // staleness signal (mirroring each table's own freshness tracking) would
+  // need per-indicator wiring through `PanelShell` — deferred as out of
+  // scope for a surgical fix (see jd-round3-fixes.md).
+  const connected = useStore((s) => s.connected)
+
   const containerRef = useRef<HTMLDivElement | null>(null)
   const dragStateRef = useRef<{ startY: number; startHeight: number; lastHeight: number } | null>(null)
   const [liveHeight, setLiveHeight] = useState<number | null>(null)
+  // S2 fix (judgment-day round 3): the resize handle's hover highlight used
+  // to be driven by directly mutating `e.currentTarget.style.background` on
+  // `onMouseEnter`/`onMouseLeave` — a fast resize drag that slides the
+  // pointer off the (6px-tall) handle mid-drag fires `onMouseLeave` and
+  // clears the highlight even though the resize is still active. Track hover
+  // as React state instead, and OR it with "a resize is currently in
+  // progress" (`liveHeight !== null`) so the highlight stays lit for the
+  // whole drag regardless of where the pointer wanders.
+  const [resizeHover, setResizeHover] = useState(false)
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -193,7 +215,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
         overflowY is owned here. Avoids a nested double-scrollbar (F7) while
         still letting a resized (shorter) panel scroll vertically.
       */}
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', opacity: connected ? 1 : 0.55, transition: 'opacity 0.3s ease' }}>
         {children}
       </div>
 
@@ -208,15 +230,15 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
           onPointerMove={onResizePointerMove}
           onPointerUp={onResizePointerUp}
           onPointerCancel={onResizePointerCancel}
+          onMouseEnter={() => setResizeHover(true)}
+          onMouseLeave={() => setResizeHover(false)}
           style={{
             height: 6,
             flexShrink: 0,
             cursor: 'ns-resize',
-            background: 'var(--color-border)',
+            background: (resizeHover || liveHeight !== null) ? 'var(--color-focus-ring)' : 'var(--color-border)',
             touchAction: 'none',
           }}
-          onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--color-focus-ring)' }}
-          onMouseLeave={(e) => { e.currentTarget.style.background = 'var(--color-border)' }}
         />
       )}
     </div>

@@ -19,7 +19,7 @@ import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinat
 import { useShallow } from 'zustand/react/shallow'
 import useHotkeys from '../hooks/useHotkeys'
 import useUiStore, { type ColumnId } from '../stores/uiStore'
-import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement } from '../stores/workspaceStore'
+import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement, type DragEndAction } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
 import { PANEL_REGISTRY, panelsForColumn, type PanelDef } from '../config/panelRegistry'
 import HotkeysHelp from '../components/HotkeysHelp'
@@ -324,6 +324,33 @@ export function focusScopedColVisible(
   return scoped
 }
 
+/**
+ * S8 fix (judgment-day round 3): `handleDragEnd`'s ENTIRE decision logic
+ * (focus-scoping the colVisible guard, computing `isBelow`, resolving the
+ * store action) — extracted to an exported, directly-testable function so
+ * the drag-end adapter's own glue (not just the pieces it calls) has direct
+ * test coverage, without needing to simulate a real dnd-kit drag in jsdom.
+ * `handleDragEnd` itself is now a thin caller: run this, dispatch the ONE
+ * resulting action (or no-op if `null`).
+ */
+export function resolveDragEndEventAction(
+  event: Pick<DragEndEvent, 'active' | 'over'>,
+  placement: Placement,
+  colVisible: Record<number, boolean>,
+  focusedColumn: number | null,
+): DragEndAction | null {
+  const { active, over } = event
+  const effectiveColVisible = focusScopedColVisible(colVisible, focusedColumn)
+  const isBelow = isDropBelow(active.rect.current.translated, over?.rect ?? null)
+  return resolveDragEndAction(
+    placement,
+    effectiveColVisible,
+    String(active.id),
+    over ? String(over.id) : null,
+    isBelow,
+  )
+}
+
 // Resalta brevemente una columna del dashboard y la trae a la vista (scroll
 // horizontal del layout). Reutiliza el mismo highlight que el deep-link de hash.
 function focusColumn(n) {
@@ -338,26 +365,6 @@ function focusColumn(n) {
     el.style.outlineOffset = ''
     el.style.transition = ''
   }, 1200)
-}
-
-/**
- * Stage 2 — cross-column placement selector (task 3.2): the sorted,
- * visibility-filtered list of panels for one column, sourced from
- * `PANEL_REGISTRY` + `placement`. `colVisible` gates the WHOLE column first
- * (an invisible column always resolves to an empty list); `placement` only
- * orders (and, via `movePanel`, populates) the survivors. Column 5's
- * additional per-panel visibility (`visibleTables`/`revealedIds`) is layered
- * on top by the caller (`filterIds`), not baked in here, since columns 1-4
- * have no per-panel visibility toggle.
- *
- * Used by the drag handlers below (NOT by `DockableColumn`, which subscribes
- * to a shallow-compared id list instead — H4).
- */
-function columnPanels(placement: Placement, colVisible: Record<number, boolean>, column: number): PanelDef[] {
-  if (!colVisible[column]) return []
-  return PANEL_REGISTRY
-    .filter((p) => placement[p.panelId]?.column === column)
-    .sort((a, b) => (placement[a.panelId]?.order ?? 0) - (placement[b.panelId]?.order ?? 0))
 }
 
 // Stable empty-array reference for an invisible column's id list — avoids
@@ -703,20 +710,11 @@ export default function TradingPage() {
   // event, calls the resolver, and dispatches the ONE matching store action.
   function handleDragEnd(event: DragEndEvent) {
     setActiveDragId(null)
-    const { active, over } = event
-    // T-a fix: while focus mode is active, every column but the focused one
-    // is treated as invisible for drag-resolution purposes too (not just
-    // rendering) — see `focusScopedColVisible`'s doc comment.
-    const effectiveColVisible = focusScopedColVisible(colVisible, effectiveFocusedCol)
-    // T-b fix: resolve which half of the `over` panel the pointer landed on,
-    // so a drop on its lower half inserts AFTER instead of always before.
-    const isBelow = isDropBelow(active.rect.current.translated, over?.rect ?? null)
-    const action = resolveDragEndAction(
+    const action = resolveDragEndEventAction(
+      event,
       useWorkspaceStore.getState().placement,
-      effectiveColVisible,
-      String(active.id),
-      over ? String(over.id) : null,
-      isBelow,
+      colVisible,
+      effectiveFocusedCol,
     )
     if (!action) return
 

@@ -74,6 +74,31 @@ describe('workspaceStore — movePanel (pure reducer, cross-column)', () => {
     expect(next).toBe(placement)
   })
 
+  // S8 (judgment-day round 3): direct coverage for T1's out-of-range/
+  // non-integer `targetColumn` guard on `movePanel` itself (previously only
+  // exercised indirectly via a corrupt-localStorage merge scenario).
+  it('T1: is a no-op for an out-of-range target column', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(movePanel(placement, 'panel-dom', 6, 0)).toBe(placement)
+  })
+
+  it('T1: is a no-op for a non-integer target column', async () => {
+    const { movePanel } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(movePanel(placement, 'panel-dom', 1.5, 0)).toBe(placement)
+  })
+
+  // S8: a hidden column (colVisible[N] === false) can never receive a
+  // resolved drag action — defense in depth between `DockableColumn`'s
+  // `useDroppable({ disabled: !isVisible })` (T4, UI/interaction layer) and
+  // `resolveDragMove`'s own rejection (T-d, pure-logic layer).
+  it('T4/T-d: a colVisible-hidden column never resolves a drag action, at either layer', async () => {
+    const { resolveDragEndAction } = await import('./workspaceStore')
+    const placement = registryDefaultPlacement()
+    expect(resolveDragEndAction(placement, { 4: false }, 'panel-dom', 'col-4')).toBeNull()
+  })
+
   it('inserts at the requested index among the target column siblings', async () => {
     const { movePanel } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()

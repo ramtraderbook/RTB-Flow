@@ -13,6 +13,7 @@ import { DndContext } from '@dnd-kit/core'
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import PanelShell, { DEFAULT_DOCK } from './PanelShell'
 import useWorkspaceStore from '../../stores/workspaceStore'
+import useStore from '../../hooks/useStore'
 
 function renderShell(panelId = 'panel-test') {
   return render(
@@ -145,5 +146,24 @@ describe('PanelShell', () => {
     fireEvent.pointerMove(handle, { clientY: 400, buttons: 1 })
     expect(shell.style.height).toBe(`${DEFAULT_DOCK}px`)
     expect(useWorkspaceStore.getState().placement['panel-test']?.size).toBeUndefined()
+  })
+
+  // S3 fix (judgment-day round 3): style guide rule ("WS desconectado ->
+  // datos con opacity reducida") applied to the shared panel content wrapper
+  // via the global `connected` flag.
+  describe('S3: reduced opacity while WS is disconnected', () => {
+    it('dims the content wrapper while useStore.connected is false', () => {
+      useStore.setState({ connected: false })
+      renderShell()
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      expect(content.style.opacity).toBe('0.55')
+    })
+
+    it('renders full opacity once connected is true', () => {
+      useStore.setState({ connected: true })
+      renderShell()
+      const content = screen.getByText('panel content').parentElement as HTMLElement
+      expect(content.style.opacity).toBe('1')
+    })
   })
 })

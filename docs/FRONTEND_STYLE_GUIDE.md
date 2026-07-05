@@ -235,7 +235,8 @@ Estos colores son para estructura visual, NO para datos.
 - **Histórico de Señales** vive en columna propia y debe ocupar el espacio vertical restante con scroll interno.
 - **Volume Analysis** y **Trade Activity** viven debajo del Histórico de Señales en la misma columna para aprovechar altura disponible.
 - **OB DEPTH** vive debajo de **DOM**, no en el bloque final de profundidad.
-- **Columna 5** ya no usa pareo lateral entre paneles (`Imbalance ↔ Absorción`, `Delta ↔ CVD`, etc.). Cada tabla seleccionada se renderiza en una fila full-width siguiendo el orden canónico definido en `COLUMN5_TABLES` (ver sección 10.6).
+- **Columna 5** ya no usa pareo lateral entre paneles (`Imbalance ↔ Absorción`, `Delta ↔ CVD`, etc.). Cada tabla seleccionada se renderiza en una fila full-width siguiendo el orden canónico definido en `frontend/src/config/panelRegistry.ts` (ver sección 10.6).
+- **Modo dockable (Fase 2.1 "Complete Dockable Trading Layout"):** el usuario puede activar "Modo dock" desde el header (`WorkspaceControls.tsx`) para arrastrar, reordenar y redimensionar CUALQUIER panel entre las 5 columnas — el orden/columna descripto en `panelRegistry.ts` es solo el DEFAULT, no una restricción fija. El modo `fixed` (default) sigue siendo el layout estático descripto arriba, byte-idéntico al pre-Fase-2.1.
 
 ### LIVE FOOTPRINT — Agrupación visual por timeframe
 
@@ -295,7 +296,7 @@ El resto de las tablas (Open Interest, Net Position, Raw Liquidations, CVD, Imba
 
 ### Orden canónico (fuente de verdad)
 
-El array `COLUMN5_TABLES` en `frontend/src/pages/TradingPage.jsx` define el orden de renderizado. **Las tablas siempre aparecen en este orden, independientemente del orden en que el usuario las activa:**
+El `PANEL_REGISTRY` en `frontend/src/config/panelRegistry.ts` (filtrado a `defaultColumn: 5` vía `panelsForColumn(5)`) define el orden de renderizado por defecto. **En modo `fixed` (default) las tablas siempre aparecen en este orden, independientemente del orden en que el usuario las activa:**
 
 ```
 Core         : levels, vwap, vp, oi
@@ -303,7 +304,9 @@ Order Flow   : netpos, raw-liq, delta, cvd, imbalance, absorption, liq-of, trapp
 Depth        : depth-alerts, depth-signals
 ```
 
-Activar `Sweeps` y luego `Imbalance` produce el mismo orden visual que activarlas al revés — `Imbalance` aparece arriba de `Sweeps` porque así lo dicta `COLUMN5_TABLES`.
+Activar `Sweeps` y luego `Imbalance` produce el mismo orden visual que activarlas al revés — `Imbalance` aparece arriba de `Sweeps` porque así lo dicta `PANEL_REGISTRY`.
+
+En **modo `dockable`** (ver la nota agregada en "Reglas actuales de composición del layout" más arriba) este orden es solo el punto de partida: el usuario puede arrastrar cualquiera de estas tablas a otra columna o reordenarla libremente — el orden canónico de `PANEL_REGISTRY` sigue rigiendo el `defaultColumn`/`defaultOrder` que se restaura con "Restablecer diseño".
 
 ### Picker UI
 
@@ -315,19 +318,19 @@ Activar `Sweeps` y luego `Imbalance` produce el mismo orden visual que activarla
 ### Persistencia
 
 - Key: `rtb.column5.visibleTables.v2` (bump de versión al cambiar defaults; pisa preferencias previas).
-- Valor: objeto `{ [id]: boolean }` con los IDs de `COLUMN5_TABLES`.
+- Valor: objeto `{ [id]: boolean }` con los IDs declarados en `PANEL_REGISTRY` (campo `id`, solo presente en las entradas de columna 5).
 - Escritura: `useEffect` serializa cada cambio del state inmediatamente.
 - Lectura: `loadVisibleTables()` se ejecuta lazy al montar `TradingPage`. Si la key no existe, devuelve `DEFAULT_VISIBLE`.
 
 ### Reglas de render
 
 - Una tabla por fila, `flexShrink: 0` para que cada panel mantenga su altura natural y la columna scrollee correctamente.
-- Cada tabla envuelta en su shell (`indicator-panel-shell`, `--compact`, `--wide`, o `--delta`) según corresponda en `COLUMN5_TABLES`.
+- Cada tabla envuelta en su shell (`indicator-panel-shell`, `--compact`, `--wide`, o `--delta`) según corresponda en `PANEL_REGISTRY`.
 - El picker tiene `flexShrink: 0` y `position: relative` para anclar el popover sin afectar el scroll de la columna.
 
 ### Cambiar defaults o agregar tablas nuevas
 
-1. Editar `COLUMN5_TABLES` en `frontend/src/pages/TradingPage.jsx`: agregar/quitar entradas respetando el orden canónico deseado.
+1. Editar `PANEL_REGISTRY` en `frontend/src/config/panelRegistry.ts`: agregar/quitar entradas respetando el orden canónico deseado (`defaultOrder`).
 2. Si cambian los defaults (`DEFAULT_VISIBLE`), **bumpear `STORAGE_KEY`** (v2 → v3, etc.) para que las preferencias guardadas con la versión anterior se descarten y los nuevos defaults tomen efecto en el próximo load.
 3. Si se agregan tooltips a tablas nuevas, seguir el patrón de `AbsorptionTable.jsx` (componente `InfoTooltip` + objeto de contenido constante exportado).
 

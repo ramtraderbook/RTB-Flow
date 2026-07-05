@@ -25,6 +25,15 @@ export default defineConfig({
   test: {
     globals: true,                  // describe/it/expect sin imports
     environment: 'jsdom',           // DOM browser-like
+    // S7 fix (judgment-day round 3): jsdom's DEFAULT base URL is
+    // `http://localhost/`, but code under test resolves relative `/api/...`
+    // URLs against it — without an explicit base, some jsdom/fetch paths
+    // warn about an unparseable/ambiguous URL. Setting an explicit base here
+    // silences that noise without changing any runtime behavior (the app
+    // itself is proxied under `/api` in dev/prod regardless of this value).
+    environmentOptions: {
+      jsdom: { url: 'http://localhost:3000/' },
+    },
     setupFiles: ['./src/test/setup.js'],
     include: ['src/**/*.{test,spec}.{js,jsx,ts,tsx}'],
     css: false,                     // no procesar CSS en tests
