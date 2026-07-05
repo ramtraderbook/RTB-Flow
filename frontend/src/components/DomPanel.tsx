@@ -1,17 +1,19 @@
 import { useState } from 'react'
 import PassiveLevelsTable from './PassiveLevelsTable'
 import OrderBookChangesTable from './OrderBookChangesTable'
+import LiquidityHeatmap from './LiquidityHeatmap'
 
 const TEXT_DIM    = '#94a3b8'
 const ACTIVE_BG   = '#1e3a5f'
 const ACTIVE_FG   = '#60a5fa'
 const ACTIVE_BORD = '#3b82f6'
 
-const LS_TAB_KEY = 'rtbflow_dom_panel_tab'  // 'levels' | 'changes'
+const LS_TAB_KEY = 'rtbflow_dom_panel_tab'  // 'levels' | 'changes' | 'heatmap'
 
 const TABS = [
   { key: 'levels',  label: 'PASSIVE LEVELS' },
   { key: 'changes', label: 'OB CHANGES'     },
+  { key: 'heatmap', label: 'LIQUIDITY'      },
 ]
 
 export default function DomPanel() {
@@ -70,6 +72,7 @@ export default function DomPanel() {
       <div style={{ flex: 1, overflow: 'hidden', minHeight: 0 }}>
         {tab === 'levels'  && <PassiveLevelsTable />}
         {tab === 'changes' && <OrderBookChangesTable />}
+        {tab === 'heatmap' && <LiquidityHeatmap />}
       </div>
     </div>
   )
