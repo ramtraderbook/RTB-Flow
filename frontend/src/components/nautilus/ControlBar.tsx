@@ -12,10 +12,11 @@
  * "stopping" is a local flag set on Stop click; reset when WS reports offline.
  */
 import { useState, useEffect } from 'react'
+import type { CockpitMode } from './ModeSelector'
 
 interface ControlBarProps {
   state: any
-  mode?: 'paper' | 'testnet' | 'real'
+  mode?: CockpitMode
 }
 
 const CARD = {

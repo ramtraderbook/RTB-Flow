@@ -52,4 +52,28 @@ describe('AccountStatusPanel', () => {
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
     expect(screen.queryAllByRole('textbox')).toHaveLength(0)
   })
+
+  it('renders a visible STALE/UNAVAILABLE indicator and reduced opacity when the hook reports isStale, even with last-good connected=true data', () => {
+    vi.mocked(useAccountStatus).mockReturnValue({
+      accountStatus: { balance: 1000, equity: 1050, connected: true },
+      isLoading: false,
+      isStale: true,
+    })
+
+    const { container } = render(<AccountStatusPanel />)
+    expect(screen.getByText(/stale.*unavailable/i)).toBeInTheDocument()
+    const panel = container.firstChild
+    expect(panel.style.opacity).toBe('0.5')
+  })
+
+  it('does not show the stale indicator when isStale is false', () => {
+    vi.mocked(useAccountStatus).mockReturnValue({
+      accountStatus: { balance: 1000, equity: 1050, connected: true },
+      isLoading: false,
+      isStale: false,
+    })
+
+    render(<AccountStatusPanel />)
+    expect(screen.queryByText(/stale.*unavailable/i)).not.toBeInTheDocument()
+  })
 })

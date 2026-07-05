@@ -6,9 +6,21 @@
  * polling/throttle conventions as useNautilusSessions (500ms poll, 250ms
  * throttle → ≤4 re-renders/s).
  *
- * Returns: { gateStatus, isLoading }
- *   gateStatus — latest gate-status payload, or null before first success/on error
+ * Session-scoped: when `sessionId` is provided, the request carries
+ * `?session_id=` so the panel reflects THAT session's gate — not the legacy
+ * singleton. When `sessionId` is null/undefined, falls back to singleton
+ * behavior (backward-compatible).
+ *
+ * Freshness/honesty: when the backend reports `{"status":"unavailable"}`
+ * (freshness gate — session snapshot is stale/offline) or the poll itself
+ * fails/errors, the hook keeps the last known-good `gateStatus` but flips
+ * `isStale` to true so callers never render frozen live-looking values with
+ * full confidence.
+ *
+ * Returns: { gateStatus, isLoading, isStale }
+ *   gateStatus — latest known-good gate-status payload, or null before first success
  *   isLoading  — true until the first response (success or failure) arrives
+ *   isStale    — true when the latest poll failed OR returned status:"unavailable"
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { API_BASE as BASE_URL } from '../config/endpoints'
@@ -19,11 +31,13 @@ const THROTTLE_MS = 250
 export interface UseExecutionGateResult {
   gateStatus: any | null
   isLoading: boolean
+  isStale: boolean
 }
 
-export default function useExecutionGate(): UseExecutionGateResult {
+export default function useExecutionGate(sessionId?: string | null): UseExecutionGateResult {
   const [gateStatus, setGateStatus] = useState<any | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [isStale, setIsStale] = useState(false)
 
   const mountedRef = useRef(true)
   const lastUpdateRef = useRef(0)
@@ -64,20 +78,37 @@ export default function useExecutionGate(): UseExecutionGateResult {
     mountedRef.current = true
     let intervalId: ReturnType<typeof setInterval> | null = null
 
+    const url = sessionId
+      ? `${BASE_URL}/api/nautilus/live/gate-status?session_id=${encodeURIComponent(sessionId)}`
+      : `${BASE_URL}/api/nautilus/live/gate-status`
+
     const fetchStatus = async () => {
       try {
-        const resp = await fetch(`${BASE_URL}/api/nautilus/live/gate-status`)
+        const resp = await fetch(url)
         if (!mountedRef.current) return
         if (resp.ok) {
           const data = await resp.json()
           if (!mountedRef.current) return
           setIsLoading(false)
-          applyStatus(data)
+          if (data && data.status === 'unavailable') {
+            // Freshness gate tripped — do NOT overwrite last known-good state
+            // with a confident-looking payload; just flag staleness.
+            setIsStale(true)
+          } else {
+            setIsStale(false)
+            applyStatus(data)
+          }
         } else {
-          if (mountedRef.current) setIsLoading(false)
+          if (mountedRef.current) {
+            setIsLoading(false)
+            setIsStale(true)
+          }
         }
       } catch {
-        if (mountedRef.current) setIsLoading(false)
+        if (mountedRef.current) {
+          setIsLoading(false)
+          setIsStale(true)
+        }
       }
     }
 
@@ -89,7 +120,7 @@ export default function useExecutionGate(): UseExecutionGateResult {
       if (intervalId) clearInterval(intervalId)
       if (throttleTimer.current) clearTimeout(throttleTimer.current)
     }
-  }, [applyStatus])
+  }, [applyStatus, sessionId])
 
-  return { gateStatus, isLoading }
+  return { gateStatus, isLoading, isStale }
 }

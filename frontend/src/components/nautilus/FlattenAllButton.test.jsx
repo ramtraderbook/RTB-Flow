@@ -77,4 +77,50 @@ describe('FlattenAllButton', () => {
 
     expect(await screen.findByRole('status')).toHaveTextContent(/flatten signal sent/i)
   })
+
+  it('shows an ERROR state (never green) when the fetch rejects', async () => {
+    const user = userEvent.setup()
+    global.fetch = vi.fn(async () => { throw new Error('network down') })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/flatten failed/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)') // #4ade80 success green
+  })
+
+  it('does NOT show success when the backend returns 200 {"status":"not_running"}', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': { status: 'not_running' },
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).not.toHaveTextContent(/flatten signal sent/i)
+    expect(status).toHaveTextContent(/flatten failed/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)') // never green for a non-success ack
+  })
+
+  it('threads sessionId into the flatten POST as ?session_id=', async () => {
+    const user = userEvent.setup()
+    const calls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': (url) => {
+        calls.push(url)
+        return { status: 'flatten_requested' }
+      },
+    })
+
+    render(<FlattenAllButton isSessionRunning sessionId="momentum_long_001" />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    await waitFor(() => {
+      expect(calls).toHaveLength(1)
+    })
+    expect(calls[0]).toContain('session_id=momentum_long_001')
+  })
 })

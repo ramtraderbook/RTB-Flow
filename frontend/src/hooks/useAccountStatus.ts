@@ -5,7 +5,17 @@
  * Read-only surface: never mutates account/exec-client state. Same
  * polling/throttle cadence as useExecutionGate/useNautilusSessions.
  *
- * Returns: { accountStatus, isLoading }
+ * Session-scoped: when `sessionId` is provided, the request carries
+ * `?session_id=` so the panel reflects THAT session's account — not the
+ * legacy singleton. When `sessionId` is null/undefined, falls back to
+ * singleton behavior (backward-compatible).
+ *
+ * Freshness/honesty: when the backend reports `{"status":"unavailable"}`
+ * (freshness gate) or the poll fails/errors, the hook keeps the last
+ * known-good `accountStatus` but flips `isStale` to true so callers never
+ * render frozen live-looking values with full confidence.
+ *
+ * Returns: { accountStatus, isLoading, isStale }
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { API_BASE as BASE_URL } from '../config/endpoints'
@@ -16,11 +26,13 @@ const THROTTLE_MS = 250
 export interface UseAccountStatusResult {
   accountStatus: any | null
   isLoading: boolean
+  isStale: boolean
 }
 
-export default function useAccountStatus(): UseAccountStatusResult {
+export default function useAccountStatus(sessionId?: string | null): UseAccountStatusResult {
   const [accountStatus, setAccountStatus] = useState<any | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [isStale, setIsStale] = useState(false)
 
   const mountedRef = useRef(true)
   const lastUpdateRef = useRef(0)
@@ -61,20 +73,35 @@ export default function useAccountStatus(): UseAccountStatusResult {
     mountedRef.current = true
     let intervalId: ReturnType<typeof setInterval> | null = null
 
+    const url = sessionId
+      ? `${BASE_URL}/api/nautilus/live/account-status?session_id=${encodeURIComponent(sessionId)}`
+      : `${BASE_URL}/api/nautilus/live/account-status`
+
     const fetchStatus = async () => {
       try {
-        const resp = await fetch(`${BASE_URL}/api/nautilus/live/account-status`)
+        const resp = await fetch(url)
         if (!mountedRef.current) return
         if (resp.ok) {
           const data = await resp.json()
           if (!mountedRef.current) return
           setIsLoading(false)
-          applyStatus(data)
+          if (data && data.status === 'unavailable') {
+            setIsStale(true)
+          } else {
+            setIsStale(false)
+            applyStatus(data)
+          }
         } else {
-          if (mountedRef.current) setIsLoading(false)
+          if (mountedRef.current) {
+            setIsLoading(false)
+            setIsStale(true)
+          }
         }
       } catch {
-        if (mountedRef.current) setIsLoading(false)
+        if (mountedRef.current) {
+          setIsLoading(false)
+          setIsStale(true)
+        }
       }
     }
 
@@ -86,7 +113,7 @@ export default function useAccountStatus(): UseAccountStatusResult {
       if (intervalId) clearInterval(intervalId)
       if (throttleTimer.current) clearTimeout(throttleTimer.current)
     }
-  }, [applyStatus])
+  }, [applyStatus, sessionId])
 
-  return { accountStatus, isLoading }
+  return { accountStatus, isLoading, isStale }
 }

@@ -390,7 +390,7 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
         <div style={{ flex: 1 }}>
           <ControlBar state={state} mode={cockpitMode} />
         </div>
-        <FlattenAllButton isSessionRunning={Boolean(isRunning)} />
+        <FlattenAllButton isSessionRunning={Boolean(isRunning)} sessionId={perSessionId} />
       </div>
       <StatusBar state={state} isConnected={isConnected} />
 
@@ -418,9 +418,13 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
 
           {/* Status panels: ExecutionGate / Account / Risk limits (read-only) */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
-            <ExecutionGatePanel />
-            <AccountStatusPanel />
-            <RiskLimitConfig mode={cockpitMode} />
+            <ExecutionGatePanel sessionId={perSessionId} />
+            <AccountStatusPanel sessionId={perSessionId} />
+            {/* Risk caps must be labeled by the RUNNING session's actual mode
+                (state.mode), NOT the operator's local ModeSelector dropdown
+                (cockpitMode) — see JD FE4. Falls back to cockpitMode only
+                when the running session hasn't reported a mode yet. */}
+            <RiskLimitConfig mode={state?.mode ?? cockpitMode} sessionId={perSessionId} />
           </div>
 
           {/* BOTTOM ZONE: Tabs Trades / Signals */}

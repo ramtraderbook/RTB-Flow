@@ -5,6 +5,15 @@
  * Renders enabled/dry_run/caps/kill-switch-tripped state. Contains NO
  * control that mutates gate state (mutation only happens via CLI arming or
  * the flatten-all action, per ui-operator-contract).
+ *
+ * Honesty guard (JD FE3): when the hook's latest poll failed, or the
+ * freshness gate reports `{"status":"unavailable"}`, this panel must NOT
+ * render the last known-good enabled/kill-switch values with full
+ * confidence — it renders a visibly STALE/UNAVAILABLE state instead (reduced
+ * opacity + explicit indicator, per FRONTEND_STYLE_GUIDE.md).
+ *
+ * Props:
+ *   sessionId?: string | null — threads the active session into the poll.
  */
 import useExecutionGate from '../../hooks/useExecutionGate'
 
@@ -23,8 +32,12 @@ function fmt(v: any) {
   return String(v)
 }
 
-export default function ExecutionGatePanel() {
-  const { gateStatus } = useExecutionGate()
+interface ExecutionGatePanelProps {
+  sessionId?: string | null
+}
+
+export default function ExecutionGatePanel({ sessionId = null }: ExecutionGatePanelProps) {
+  const { gateStatus, isStale } = useExecutionGate(sessionId)
 
   const enabled = gateStatus?.enabled
   const dryRun = gateStatus?.dry_run
@@ -34,8 +47,24 @@ export default function ExecutionGatePanel() {
   const killSwitchTripped = enabled === false && Boolean(gateStatus?.kill_switch_tripped)
 
   return (
-    <div style={{ ...CARD, marginBottom: 8 }}>
-      <div style={{ ...LABEL, marginBottom: 8 }}>EXECUTION GATE</div>
+    <div style={{ ...CARD, marginBottom: 8, opacity: isStale ? 0.5 : 1 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <div style={LABEL}>EXECUTION GATE</div>
+        {isStale && (
+          <span
+            role="status"
+            style={{
+              color: '#f59e0b',
+              fontFamily: 'monospace',
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.06em',
+            }}
+          >
+            STALE / UNAVAILABLE
+          </span>
+        )}
+      </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 24px' }}>
         <div>
           <div style={{ ...LABEL, fontSize: 10 }}>ENABLED</div>

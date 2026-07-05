@@ -79,4 +79,28 @@ describe('ExecutionGatePanel', () => {
     expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
     expect(screen.queryAllByRole('textbox')).toHaveLength(0)
   })
+
+  it('renders a visible STALE/UNAVAILABLE indicator and reduced opacity when the hook reports isStale, even with last-good enabled=true data', () => {
+    vi.mocked(useExecutionGate).mockReturnValue({
+      gateStatus: { enabled: true, dry_run: false, max_position_usdt: 100 },
+      isLoading: false,
+      isStale: true,
+    })
+
+    const { container } = render(<ExecutionGatePanel />)
+    expect(screen.getByText(/stale.*unavailable/i)).toBeInTheDocument()
+    const panel = container.firstChild
+    expect(panel.style.opacity).toBe('0.5')
+  })
+
+  it('does not show the stale indicator when isStale is false', () => {
+    vi.mocked(useExecutionGate).mockReturnValue({
+      gateStatus: { enabled: true, dry_run: false },
+      isLoading: false,
+      isStale: false,
+    })
+
+    render(<ExecutionGatePanel />)
+    expect(screen.queryByText(/stale.*unavailable/i)).not.toBeInTheDocument()
+  })
 })

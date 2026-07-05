@@ -153,7 +153,7 @@ export default function ModeSelector({ onModeChange, onLaunch, disabled = false 
       {isReal && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ color: '#f87171', fontFamily: 'monospace', fontSize: 11, fontWeight: 700 }}>
-            REAL (MAINNET) — capital real. HTTP no puede armar mainnet.
+            REAL (MAINNET) — real capital. HTTP cannot arm mainnet.
           </div>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ color: '#fca5a5', fontFamily: 'monospace', fontSize: 11 }}>

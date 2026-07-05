@@ -7,19 +7,49 @@
  * POST /api/nautilus/live/flatten via useFlattenAll and shows an inline
  * acknowledgement banner once the request resolves.
  *
+ * Honesty guard (JD FE2): a 2xx response is NOT the same thing as "the
+ * flatten actually happened". The backend can return 200 with a body like
+ * `{"status":"not_running"}` when there is no live session to flatten — that
+ * must NEVER render as a green success. Only a payload whose `status` is a
+ * real acceptance/scheduling value (i.e. present and not one of the known
+ * non-success sentinels) counts as success; everything else — network
+ * rejection, non-2xx, or a non-success status sentinel — renders the danger
+ * (warning/error) state.
+ *
  * Props:
  *   isSessionRunning: boolean — gates visibility/enablement. When false, the
  *     button is disabled (nothing to flatten).
+ *   sessionId?: string | null — threads the active session into the flatten
+ *     POST so it targets the right session (see useFlattenAll).
  */
 import { useEffect, useState } from 'react'
 import useFlattenAll from '../../hooks/useFlattenAll'
 
 interface FlattenAllButtonProps {
   isSessionRunning: boolean
+  sessionId?: string | null
 }
 
-export default function FlattenAllButton({ isSessionRunning }: FlattenAllButtonProps) {
-  const { flattenAll, isPending, lastResult, lastError } = useFlattenAll()
+// Status sentinels the backend can return with a 2xx body that do NOT mean
+// "flatten accepted/scheduled" — never treat these as success.
+const NON_SUCCESS_STATUSES = new Set(['not_running', 'unavailable'])
+
+function isFlattenSuccess(result: any): boolean {
+  if (!result) return false
+  if (typeof result.status === 'string' && NON_SUCCESS_STATUSES.has(result.status)) {
+    return false
+  }
+  return true
+}
+
+function flattenWarningMessage(result: any): string {
+  if (result?.status === 'not_running') return 'No live session to flatten'
+  if (result?.status === 'unavailable') return 'Flatten status unavailable'
+  return 'Flatten was not accepted'
+}
+
+export default function FlattenAllButton({ isSessionRunning, sessionId = null }: FlattenAllButtonProps) {
+  const { flattenAll, isPending, lastResult, lastError } = useFlattenAll(sessionId)
   const [ackVisible, setAckVisible] = useState(false)
 
   useEffect(() => {
@@ -31,6 +61,12 @@ export default function FlattenAllButton({ isSessionRunning }: FlattenAllButtonP
   }, [lastResult, lastError])
 
   const disabled = !isSessionRunning || isPending
+  const success = !lastError && isFlattenSuccess(lastResult)
+  const ackMessage = lastError
+    ? `Flatten failed: ${lastError}`
+    : success
+      ? 'Flatten signal sent'
+      : `Flatten failed: ${flattenWarningMessage(lastResult)}`
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -61,10 +97,10 @@ export default function FlattenAllButton({ isSessionRunning }: FlattenAllButtonP
           style={{
             fontFamily: 'monospace',
             fontSize: 11,
-            color: lastError ? '#f43f5e' : '#4ade80',
+            color: success ? '#4ade80' : '#f43f5e',
           }}
         >
-          {lastError ? `Flatten failed: ${lastError}` : 'Flatten signal sent'}
+          {ackMessage}
         </span>
       )}
     </div>
