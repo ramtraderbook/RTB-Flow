@@ -1,10 +1,13 @@
-"""Trapped parity tests — Phase C.
+"""Trapped parity tests — Phase C + forensic-audit follow-up.
 
 Tests:
-1. test_synthetic_parity       — 5000 trades seed=1337, scalar/list keys byte-exact vs master
-2. test_real_day_parity        — 2026-03-10 real aggTrades, max_abs_diff < 1e-9
-3. test_bar_index_aging        — zones expire after MAX_BARS_AGE bar closes
-4. test_wall_clock_leak        — HARD GATE: time.time monkeypatched to raise, ≥36h slice
+1. test_synthetic_parity              — 5000 trades seed=1337, scalar/list keys byte-exact vs master
+2. test_real_day_parity                — 2026-03-10 real aggTrades, max_abs_diff < 1e-9
+3. test_bar_index_aging                — zones expire after MAX_BARS_AGE bar closes
+4. test_wall_clock_leak                — HARD GATE: time.time monkeypatched to raise, ≥36h slice
+5. test_trapped_short_detected_...      — SHORT branch coverage blind spot (forensic audit T1)
+6. test_legacy_nautilus_calc_parity    — REAL legacy<->Nautilus calc parity (forensic audit T2,
+                                          INVIOLABLE fidelity rule — no prior test compared engines)
 """
 from __future__ import annotations
 
@@ -458,3 +461,162 @@ class TestTrappedWallClockLeak:
         # If we get here without AssertionError, no wall-clock leak
         longs_active = registry.get("trapped_longs_active_5m")
         assert longs_active is not None, "Registry should have data after 36h replay"
+
+
+# ---------------------------------------------------------------------------
+# Generic recursive value comparer (floats tolerant, everything else exact)
+# ---------------------------------------------------------------------------
+
+def _assert_equal_value(key: str, lv, nv, failures: list[str]) -> None:
+    """Recursively compare two indicator values; float leaves use 1e-9 tolerance."""
+    if isinstance(lv, float) and isinstance(nv, float):
+        if abs(lv - nv) > 1e-9:
+            failures.append(f"{key}: {lv!r} != {nv!r}")
+    elif isinstance(lv, dict) and isinstance(nv, dict):
+        for k in sorted(set(lv.keys()) | set(nv.keys())):
+            _assert_equal_value(f"{key}.{k}", lv.get(k), nv.get(k), failures)
+    elif isinstance(lv, list) and isinstance(nv, list):
+        if len(lv) != len(nv):
+            failures.append(f"{key}: length {len(lv)} != {len(nv)}")
+            return
+        for i, (a, b) in enumerate(zip(lv, nv)):
+            _assert_equal_value(f"{key}[{i}]", a, b, failures)
+    else:
+        if lv != nv:
+            failures.append(f"{key}: {lv!r} != {nv!r}")
+
+
+# ---------------------------------------------------------------------------
+# Test 5 (forensic audit T1): trapped SHORT detection — coverage blind spot
+# ---------------------------------------------------------------------------
+
+class TestTrappedShortDetection:
+    """Existing tests only exercised trapped LONG (test_bar_index_aging). The
+    SHORT branch (sv > 0 and price > level + threshold_usd) and the guard
+    against both-sides-fire were UNTESTED — an inverted operator there would
+    have passed every other test in this file.
+    """
+
+    def test_trapped_short_detected_on_upward_move(self):
+        """Aggressive SELL at a level, then price rises past the threshold
+        -> must register a trapped SHORT (forced buyers), never a LONG.
+        """
+        tf = "5m"
+        calc = TrappedTraderDetector()
+
+        # Aggressive SELL at level 84000 (is_buyer_maker=True -> is_buy=False
+        # in add_trade -> accrues sell_vol, not buy_vol).
+        calc.add_trade({"price": 84000.0, "quantity": 2.0, "is_buyer_maker": True})
+        calc.close_period(tf)  # zone created at bar_index=0
+
+        # Price moves UP past level + threshold_usd -> trapped SHORT confirmed.
+        for _ in range(2):
+            calc.add_trade({"price": 85000.0, "quantity": 0.001, "is_buyer_maker": True})
+            calc.close_period(tf)
+
+        trapped = calc.get_trapped(tf)
+
+        shorts_at_84k = [z for z in trapped["shorts"] if z["level"] == 84000.0]
+        assert len(shorts_at_84k) == 1, (
+            f"Expected exactly one trapped SHORT at level 84000 after the "
+            f"upward move, got: {trapped['shorts']}"
+        )
+        zone = shorts_at_84k[0]
+        assert zone["sell_vol"] == 2.0
+        assert zone["buy_vol"] == 0.0
+        assert zone["loss_pct"] > 0, "Price rose above the sell level -> shorts must show a loss"
+
+        # Guard: the identical SELL-only sequence must NOT flag a trapped
+        # LONG (regression guard against both-sides-fire / inverted operator).
+        assert len(trapped["longs"]) == 0, (
+            f"Trapped LONG incorrectly fired on a SELL-only upward-move "
+            f"sequence: {trapped['longs']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Test 6 (forensic audit T2): REAL legacy <-> Nautilus calc parity
+# ---------------------------------------------------------------------------
+
+class TestTrappedEngineParity:
+    """INVIOLABLE fidelity rule check: the pre-existing tests in this file
+    only ever imported the calc from backend_nautilus — engine parity
+    between backend/indicators/orderflow/trapped.py (legacy) and
+    backend_nautilus/indicators/orderflow/trapped.py (canonical) was
+    asserted by NO test. This closes that gap.
+    """
+
+    def test_legacy_nautilus_calc_parity(self):
+        """Identical trade + close_period sequence (LONG, SHORT, and an
+        expiry transition) fed through both calculators -> get_all_indicators()
+        must be byte-identical across all 5 TFs / 80 keys (1e-9 tolerance for
+        float leaves only). now_ts_s is always passed explicitly to
+        snapshot_window() so the legacy time.time() fallback / Nautilus
+        MissingSimTimeError path is never hit on either side (not a
+        divergence to chase — see CLAUDE.md snapshot_window(None) contract).
+        """
+        from backend.indicators.orderflow.trapped import (
+            TrappedTraderDetector as LegacyTrappedTraderDetector,
+        )
+        from backend_nautilus.indicators.orderflow.trapped import (
+            TrappedTraderDetector as NautilusTrappedTraderDetector,
+        )
+
+        legacy_calc = LegacyTrappedTraderDetector()
+        nautilus_calc = NautilusTrappedTraderDetector()
+
+        def _add(price: float, qty: float, is_buyer_maker: bool, ts_s: float) -> None:
+            legacy_calc.add_trade({
+                "price": price, "quantity": qty, "is_buyer_maker": is_buyer_maker,
+                "timestamp": ts_s * 1000.0,
+            })
+            nautilus_calc.add_trade({
+                "price": price, "quantity": qty, "is_buyer_maker": is_buyer_maker,
+            })
+
+        def _close_and_compare(ts_s: float) -> list[str]:
+            failures: list[str] = []
+            for tf in ("5m", "15m", "1h", "4h", "1D"):
+                legacy_calc.close_period(tf)
+                nautilus_calc.close_period(tf)
+                if tf in ("5m", "15m", "1h"):
+                    legacy_calc.snapshot_window(tf, now_ts_s=ts_s)
+                    nautilus_calc.snapshot_window(tf, now_ts_s=ts_s)
+                legacy_all = legacy_calc.get_all_indicators(tf)
+                nautilus_all = nautilus_calc.get_all_indicators(tf)
+                for key in sorted(set(legacy_all) | set(nautilus_all)):
+                    _assert_equal_value(key, legacy_all.get(key), nautilus_all.get(key), failures)
+            return failures
+
+        all_failures: list[str] = []
+        t = 1_735_689_600.0  # arbitrary sim-time anchor (seconds)
+
+        # 1) Build a buy zone at 84000 (future trapped LONG) and a sell zone
+        #    at 90000 (future trapped SHORT).
+        _add(84000.0, 2.0, False, t); t += 300
+        all_failures += _close_and_compare(t)
+
+        _add(90000.0, 2.0, True, t); t += 300
+        all_failures += _close_and_compare(t)
+
+        # 2) Price drops -> trapped LONG at 84000 confirmed.
+        _add(83000.0, 0.001, False, t); t += 300
+        all_failures += _close_and_compare(t)
+
+        # 3) Price rises -> trapped SHORT at 90000 confirmed (LONG at 84000
+        #    stays active too -> both sides exercised simultaneously).
+        _add(91000.0, 0.001, True, t); t += 300
+        all_failures += _close_and_compare(t)
+
+        # 4) Expiry transition: idle bar closes at a neutral price (far from
+        #    both zones) until MAX_BARS_AGE elapses on 5m -> zones drop out
+        #    of _vol_map identically in both engines.
+        max_age_5m = MAX_BARS_AGE["5m"]
+        for _ in range(max_age_5m + 2):
+            _add(87000.0, 0.001, True, t); t += 300
+            all_failures += _close_and_compare(t)
+
+        assert all_failures == [], (
+            f"Legacy/Nautilus trapped calc DIVERGED ({len(all_failures)} mismatches "
+            f"— INVIOLABLE fidelity rule broken):\n" + "\n".join(all_failures[:20])
+        )
