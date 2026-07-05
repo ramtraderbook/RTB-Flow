@@ -670,3 +670,195 @@ def test_seed_from_klines_rejects_non_scalar_ohlc() -> None:
 
     with pytest.raises((TypeError, ValueError)):
         calc.update_from_klines_1h(bad_klines)
+
+
+# ---------------------------------------------------------------------------
+# C.val — Value-area (VAH/VAL) pinned to HAND-COMPUTED expected values
+# ---------------------------------------------------------------------------
+#
+# Forensic audit (2026-07): the value-area expansion algorithm in
+# _VPCalculator.compute() (walk outward from VPOC, one level at a time,
+# `if up_vol >= dn_vol: take up else take down`, ties go UP, stop once
+# accumulated >= 0.7 * total) was found TRUSTWORTHY — correct, deterministic,
+# wall-clock-free, byte-identical across engines. The ONE gap: no test
+# pinned VAH/VAL against an INDEPENDENT hand-computed truth; existing tests
+# only assert cross-engine parity (Nautilus actor vs master calc), which is
+# blind to a bug shared by both sides of the same code path. These tests
+# close that gap by feeding _VPCalculator (the actual calculator, not a
+# reimplementation) explicit profiles and asserting VAH/VAL against
+# arithmetic traced by hand in each docstring/comment below.
+#
+# All prices used are exact multiples of TICK_SIZE (10.0) so `_bucket()`
+# is a no-op and the fed price equals the bucket key — removes bucketing
+# from the arithmetic entirely.
+
+
+def _build_profile(levels: dict[float, float]) -> dict:
+    """Feed a {price: volume} profile through the REAL calculator (add_trade
+    path — same ingestion path used by the existing parity/tie-break tests
+    in this file) and return compute()'s result."""
+    from backend_nautilus.indicators.general.volume_profile import _VPCalculator
+
+    calc = _VPCalculator(timeframe="4h")
+    for price, vol in levels.items():
+        calc.add_trade(price=price, qty=vol, is_maker=False)
+    return calc.compute(include_profile=False)
+
+
+def test_value_area_both_sides_expand_hand_computed() -> None:
+    """VAH/VAL when the walk takes MULTIPLE steps up AND down (no existing
+    coverage before this test — prior tests only exercised single-step or
+    edge-pinned VPOC scenarios).
+
+    Profile (price: vol): 100:5, 110:6, 120:3, 130:20(VPOC), 140:4, 150:7,
+    160:2, 170:9.
+    total = 5+6+3+20+4+7+2+9 = 56
+    target = 0.7 * 56 = 39.2
+    VPOC = 130 (vol 20, the max — no tie).
+
+    Walk (sorted prices: 100,110,120,130,140,150,160,170; vpoc_idx=3):
+      start:   included={130}          accumulated=20
+      step 1:  up=140(4)  dn=120(3)  → up>=dn → take up(140)
+               accumulated=20+4=24    included={130,140}
+      step 2:  up=150(7)  dn=120(3)  → up>=dn → take up(150)
+               accumulated=24+7=31    included={130,140,150}
+      step 3:  up=160(2)  dn=120(3)  → dn>up  → take dn(120)
+               accumulated=31+3=34    included={120,130,140,150}
+      step 4:  up=160(2)  dn=110(6)  → dn>up  → take dn(110)
+               accumulated=34+6=40    included={110,120,130,140,150}
+      40 >= 39.2 → stop.
+
+    included = {110,120,130,140,150} → VAH=150, VAL=110.
+    Both directions took 2 steps each — this is the "both sides expand"
+    case with no prior coverage.
+    """
+    result = _build_profile({
+        100.0: 5.0, 110.0: 6.0, 120.0: 3.0, 130.0: 20.0,
+        140.0: 4.0, 150.0: 7.0, 160.0: 2.0, 170.0: 9.0,
+    })
+    assert result["vpoc"] == 130.0
+    assert result["vah"] == 150.0
+    assert result["val"] == 110.0
+    assert result["total_volume"] == 56.0
+
+
+def test_value_area_symmetric_tie_up_bias_hand_computed() -> None:
+    """Symmetric profile {100:1,110:2,120:10,130:2,140:1} — verifies the
+    `up_vol >= dn_vol` tie-break (ties go UP) makes the resulting value
+    area ASYMMETRIC even though the input volumes are perfectly symmetric
+    around the VPOC.
+
+    total = 1+2+10+2+1 = 16
+    target = 0.7 * 16 = 11.2
+    VPOC = 120 (vol 10, the max).
+
+    Walk (sorted prices: 100,110,120,130,140; vpoc_idx=2):
+      start:  included={120}         accumulated=10
+      step 1: up=130(2)  dn=110(2)  → TIE (2==2) → up_vol >= dn_vol → take up(130)
+              accumulated=10+2=12   included={120,130}
+      12 >= 11.2 → stop.
+
+    included = {120,130} → VAH=130, VAL=120.
+
+    NOTE per task instructions: the auditor's stated expectation (VAH=130,
+    VAL=120) was independently re-derived here BEFORE looking at the code
+    output, and the hand trace agrees with it — confirmed by running the
+    real calculator read-only (see task verification step). No discrepancy
+    to flag for this case.
+    """
+    result = _build_profile({
+        100.0: 1.0, 110.0: 2.0, 120.0: 10.0, 130.0: 2.0, 140.0: 1.0,
+    })
+    assert result["vpoc"] == 120.0
+    assert result["vah"] == 130.0
+    assert result["val"] == 120.0
+    assert result["total_volume"] == 16.0
+
+
+def test_value_area_exact_70pct_boundary_hand_computed() -> None:
+    """Distribution where accumulated hits EXACTLY 0.7 * total at a step —
+    exercises the `while accumulated < target` boundary (strict `<`, so
+    the loop must STOP once accumulated == target rather than taking one
+    more, unnecessary step).
+
+    Profile: 100:3, 110:10(VPOC), 120:4, 130:3.
+    total = 3+10+4+3 = 20
+    target = 0.7 * 20 = 14  (exact integer — deliberately chosen so the
+                              boundary is hit exactly, not approximated)
+
+    Walk (sorted prices: 100,110,120,130; vpoc_idx=1):
+      start:  included={110}        accumulated=10
+      step 1: up=120(4)  dn=100(3) → up>=dn → take up(120)
+              accumulated=10+4=14  included={110,120}
+      accumulated(14) < target(14) is FALSE → loop stops immediately,
+      does NOT take another step even though 130 (vol 3) and 100 (vol 3)
+      are both still available.
+
+    included = {110,120} → VAH=120, VAL=110. Levels 100 and 130 excluded.
+    """
+    result = _build_profile({
+        100.0: 3.0, 110.0: 10.0, 120.0: 4.0, 130.0: 3.0,
+    })
+    assert result["vpoc"] == 110.0
+    assert result["vah"] == 120.0
+    assert result["val"] == 110.0
+    assert result["total_volume"] == 20.0
+
+
+def test_value_area_one_side_exhausted_hand_computed() -> None:
+    """VPOC pinned at the LOWEST price in the profile (edge) — dn_idx starts
+    at -1 (exhausted from the very first iteration), so the walk must
+    continue on the up side ONLY across multiple steps.
+
+    Profile: 100:10(VPOC, edge), 110:3, 120:4, 130:5.
+    total = 10+3+4+5 = 22
+    target = 0.7 * 22 = 15.4
+    VPOC = 100 (vol 10, the max; also the lowest price in the profile).
+
+    Walk (sorted prices: 100,110,120,130; vpoc_idx=0, dn_idx=-1 from start):
+      start:  included={100}                    accumulated=10
+      step 1: dn_idx(-1) → dn_vol=0; up=110(3)  → up(3) >= dn(0) → take up(110)
+              accumulated=10+3=13   included={100,110}   up_idx→120
+      step 2: accumulated(13) < 15.4; dn_vol=0 (dn_idx still -1);
+              up=120(4) → up>=dn → take up(120)
+              accumulated=13+4=17   included={100,110,120}
+      17 >= 15.4 → stop.
+
+    included = {100,110,120} → VAH=120, VAL=100 (=VPOC, no room to expand
+    down — dn_idx never became valid).
+    """
+    result = _build_profile({
+        100.0: 10.0, 110.0: 3.0, 120.0: 4.0, 130.0: 5.0,
+    })
+    assert result["vpoc"] == 100.0
+    assert result["vah"] == 120.0
+    assert result["val"] == 100.0
+    assert result["total_volume"] == 22.0
+
+
+def test_value_area_single_level_vah_eq_val_eq_vpoc() -> None:
+    """Single-level profile: no room to expand in either direction — the
+    while-loop condition (accumulated=5 >= target=3.5) is false the very
+    first time it's checked, so VAH == VAL == VPOC trivially.
+
+    total = 5, target = 0.7*5 = 3.5, accumulated after VPOC seed = 5 >= 3.5
+    → loop body never runs. included = {100}.
+    """
+    result = _build_profile({100.0: 5.0})
+    assert result["vpoc"] == 100.0
+    assert result["vah"] == 100.0
+    assert result["val"] == 100.0
+    assert result["total_volume"] == 5.0
+
+
+def test_value_area_empty_profile_returns_empty_dict() -> None:
+    """Empty profile (no trades added): compute() short-circuits on
+    `if not self._profile: return {}` before VPOC/VAH/VAL are ever
+    computed. Pin this exact contract — callers (get_indicators, etc.)
+    rely on the empty-dict falsy check, not on missing/None keys.
+    """
+    from backend_nautilus.indicators.general.volume_profile import _VPCalculator
+
+    calc = _VPCalculator(timeframe="4h")
+    result = calc.compute(include_profile=False)
+    assert result == {}
