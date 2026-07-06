@@ -192,6 +192,15 @@ class DeltaActor(BaseAccumulatorActor):
                 self._is_warmed_up[tf] = True
             return
 
+        # Upper time bound so on_start() (live lifecycle, replay_start_ms=None)
+        # can never seed from future klines — mirrors CVDActor's `< now_ms`
+        # guard. In backtest replay_start_ms is the sim start and the df is
+        # already filtered to `open_time < replay_start_ms`, so this bound is a
+        # redundant no-op there (determinism preserved). Without it, Delta's
+        # only protection was the deque maxlen, which is correct only when
+        # "last N in file" == "last N before now".
+        now_ms = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+
         for tf in self._tfs:
             rows = self._resample_klines(
                 df, tf,
@@ -204,6 +213,7 @@ class DeltaActor(BaseAccumulatorActor):
                     "timestamp": r.get("open_time", 0.0),
                 }
                 for r in rows
+                if r.get("open_time", 0.0) < now_ms
             ]
             if klines:
                 self._delta_calc.seed_from_klines(tf, klines)
