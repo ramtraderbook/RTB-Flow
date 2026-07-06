@@ -313,11 +313,23 @@ class CVDActor(BaseAccumulatorActor):
     # ------------------------------------------------------------------
 
     def _on_daily_reset_timer(self, event) -> None:
-        self._cvd_calc.reset_daily()
-        # Update last_date to the event time (UTC date)
         event_dt = datetime.fromtimestamp(event.ts_event / 1e9, tz=timezone.utc)
-        self._last_date = event_dt.date()
-        logger.debug("CVD daily reset fired (UTC-aligned): 5m + 15m")
+        event_date = event_dt.date()
+        # Idempotency vs the day-crossing fallback (on_trade_tick): if a
+        # post-midnight tick already reset for this UTC day, do NOT re-zero — a
+        # second reset would discard the 5m/15m CVD accumulated between that tick
+        # and this timer. In backtest the timer always fires before the
+        # post-midnight tick, so _last_date is still the previous day here and
+        # the reset proceeds normally (determinism preserved).
+        if self._last_date is not None and self._last_date >= event_date:
+            logger.debug(
+                "CVD daily reset timer skipped: already reset for %s via fallback",
+                event_date,
+            )
+        else:
+            self._cvd_calc.reset_daily()
+            self._last_date = event_date
+            logger.debug("CVD daily reset fired (UTC-aligned): 5m + 15m")
         # UTC days are always exactly 86400s (no DST in UTC) — reschedule by
         # a fixed offset from the boundary that just fired, no recompute needed.
         self._schedule_next_daily_alert(event.ts_event + 86_400 * 1_000_000_000)

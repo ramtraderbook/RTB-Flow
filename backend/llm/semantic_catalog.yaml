@@ -675,18 +675,14 @@ orderflow:
       Label del horizonte de acumulación para 1D (ej: '8h', '16h', '1d').
     interpretation: >
       Informativo para UI y logs.
-  - name: "delta_cumulative_session"
-    horizon: scalping
-    family: orderflow_momentum
-    role_hint: context
-    data_type: float
-    semantic_description: >
-      Delta acumulado desde el inicio de la sesión actual (00:00 UTC). No tiene TF — cubre toda la sesión.
-    typical_thresholds:
-      bullish: "> 0"
-      bearish: "< 0"
-    interpretation: >
-      Positivo = la sesión ha sido compradora neta. Negativo = sesión vendedora.
+  # NOTE: `delta_cumulative_session` was REMOVED from the catalog (Delta/CVD
+  # forensic audit). It is broken by design in the Legacy engine — `_session_delta`
+  # is incremented in `close_period`, which runs once per timeframe, so the same
+  # aggTrade flow is summed ~5x across the 5 overlapping TF windows (not a true
+  # session cumulative). It is also NOT published by the canonical Nautilus engine,
+  # so any strategy referencing it fails closed there (condition → False → silently
+  # dead). For a correct daily session cumulative delta, use `cvd_5m` (per-trade,
+  # single-counted, daily-anchored reset).
 
   # --- CVD — Cumulative Volume Delta por TF ---
   - name: "cvd_5m"
