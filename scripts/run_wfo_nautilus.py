@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import sys
+import traceback
 from datetime import date
 
 import yaml
@@ -383,6 +384,10 @@ def main(argv: list[str] | None = None) -> int:
         # PermissionError, ...) must still map to the abort exit code, not
         # an unhandled traceback with exit 1 (== FAIL conflation). WfoError
         # is caught above first so its message/exit code are unchanged.
+        # judgment-day round 3 re-judge (FIX 7): print the full traceback
+        # too — an operator needs the stack, not just `str(exc)`, to debug
+        # a non-domain crash.
+        traceback.print_exc(file=sys.stderr)
         print(f"ERROR: {exc}", file=sys.stderr)
         return _EXIT_CODE_ABORT
 
