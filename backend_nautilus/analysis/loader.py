@@ -81,12 +81,20 @@ def _parse_trade(raw: dict) -> Trade:
     # instance, so the isinstance-only check above let a NaN pnl_net slip
     # through and silently NaN-poison the bootstrap/permutation CIs
     # downstream. Reject non-finite values (NaN/Infinity) too.
-    if (
+    pnl_invalid = (
         pnl_net is None
         or isinstance(pnl_net, bool)
         or not isinstance(pnl_net, (int, float))
-        or not math.isfinite(float(pnl_net))
-    ):
+    )
+    if not pnl_invalid:
+        # A JSON integer literal too large for a double (e.g. a 400-digit int —
+        # json.loads yields a Python int) raises OverflowError in float() before
+        # math.isfinite runs; classify it as malformed input, not an unclassified crash.
+        try:
+            pnl_invalid = not math.isfinite(float(pnl_net))
+        except OverflowError:
+            pnl_invalid = True
+    if pnl_invalid:
         raise RobustnessInputError(
             f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} tiene pnl_net={pnl_net!r} "
             "(esperado: numero finito) — no se puede computar returns/permutaciones con un pnl_net invalido."

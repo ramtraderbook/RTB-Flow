@@ -352,6 +352,16 @@ def test_infinite_pnl_net_raises_robustness_input_error(tmp_path):
         load_run(str(tmp_path))
 
 
+def test_huge_int_pnl_net_raises_robustness_input_error(tmp_path):
+    """A JSON integer literal too large for a double (json.loads yields a
+    Python int) makes float(pnl_net) raise OverflowError; it must be
+    classified as malformed input, not escape as an unclassified crash."""
+    _write_run_with_trade(tmp_path, {"pnl_net": 10**400})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
 def test_zero_pnl_net_is_accepted(tmp_path):
     """A finite pnl_net of exactly 0 must still pass the guard."""
     _write_run_with_trade(tmp_path, {"pnl_net": 0.0})

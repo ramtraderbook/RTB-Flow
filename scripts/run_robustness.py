@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import sys
+import traceback
 
 # ── Path setup ───────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -173,22 +174,31 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    report = runner.run(
-        inputs=inputs,
-        seed=args.seed,
-        n_trials=args.n_trials,
-        n_resamples=args.n_resamples,
-        n_permutations=args.n_permutations,
-    )
+    # Parity with run_wfo_nautilus.py / run_scenarios_nautilus.py (FIX 7): a
+    # non-domain crash (OSError, PermissionError, ...) should surface its
+    # traceback for the operator and exit non-zero, not escape main() as an
+    # unclassified interpreter traceback.
+    try:
+        report = runner.run(
+            inputs=inputs,
+            seed=args.seed,
+            n_trials=args.n_trials,
+            n_resamples=args.n_resamples,
+            n_permutations=args.n_permutations,
+        )
 
-    output_path = args.output or os.path.join(args.input, "robustness.json")
-    report_dict = dataclasses.asdict(report)
-    with open(output_path, "w", encoding="utf-8") as fh:
-        json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
+        output_path = args.output or os.path.join(args.input, "robustness.json")
+        report_dict = dataclasses.asdict(report)
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 
-    logger.info("robustness.json written to %s", output_path)
-    _print_summary(report)
-    return 0
+        logger.info("robustness.json written to %s", output_path)
+        _print_summary(report)
+        return 0
+    except Exception as exc:  # noqa: BLE001 — surface any infra failure cleanly
+        traceback.print_exc(file=sys.stderr)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
