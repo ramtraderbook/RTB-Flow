@@ -546,11 +546,21 @@ class FootprintCalculator:
 
         return result
 
-    def get_current_vpoc(self, timeframe: str) -> dict:
-        """VPOC de la barra en curso (footprint vivo, sin cerrar).
+    def get_live_scalars(self, timeframe: str) -> dict:
+        """Scalars del footprint vivo, TODOS desde un solo `_build_profile`.
 
-        Requiere al menos 5 bins activos — mismo guard que imbalance.get_current_indicators().
-        Con menos bins el VPOC no es representativo (barra demasiado joven).
+        Devuelve VPOC, POC-delta, VAH/VAL y nodos derivados del MISMO profile.
+        Esto garantiza dos cosas:
+
+        1. **Consistencia mutua**: la value area se expande desde el VPOC, así que
+           siempre vale `val <= vpoc <= vah` en las keys live. Computar el VPOC por
+           separado (p.ej. `max` en orden de inserción) podía elegir un nivel
+           distinto en empates de volumen y dejar el VPOC fuera de la banda.
+        2. **Fidelidad byte-idéntica al cierre**: `close_period` publica todos
+           estos valores desde el mismo `_build_profile`, por lo que el valor
+           intrabar coincide con el que publicaría el cierre en este instante.
+
+        Mismo guard de <5 bins que la barra joven (VPOC/VA no representativos).
         """
         bar = self._active.get(timeframe)
         fp = dict(bar.fp) if bar and bar.fp else {}
@@ -558,16 +568,22 @@ class FootprintCalculator:
             return {
                 f"footprint_vpoc_live_{timeframe}": 0.0,
                 f"footprint_poc_delta_live_{timeframe}": 0.0,
+                f"footprint_vah_live_{timeframe}": 0.0,
+                f"footprint_val_live_{timeframe}": 0.0,
+                f"footprint_single_prints_live_{timeframe}": [],
+                f"footprint_high_vol_nodes_live_{timeframe}": [],
+                f"footprint_low_vol_nodes_live_{timeframe}": [],
             }
 
-        vpoc_entry = max(fp.items(), key=lambda x: x[1]["buy_vol"] + x[1]["sell_vol"])
-        vpoc_price = vpoc_entry[0]
-        vpoc_data = vpoc_entry[1]
-        poc_delta = vpoc_data["buy_vol"] - vpoc_data["sell_vol"]
-
+        prof = self._build_profile(fp)
         return {
-            f"footprint_vpoc_live_{timeframe}": vpoc_price,
-            f"footprint_poc_delta_live_{timeframe}": poc_delta,
+            f"footprint_vpoc_live_{timeframe}": prof["vpoc"],
+            f"footprint_poc_delta_live_{timeframe}": prof["poc_delta"],
+            f"footprint_vah_live_{timeframe}": prof["vah"],
+            f"footprint_val_live_{timeframe}": prof["val"],
+            f"footprint_single_prints_live_{timeframe}": prof["single_prints"],
+            f"footprint_high_vol_nodes_live_{timeframe}": prof["high_vol_nodes"],
+            f"footprint_low_vol_nodes_live_{timeframe}": prof["low_vol_nodes"],
         }
 
     def get_live_indicators(self, timeframe: str) -> dict:
