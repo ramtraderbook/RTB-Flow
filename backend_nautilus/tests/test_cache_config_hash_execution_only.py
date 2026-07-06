@@ -202,6 +202,67 @@ def test_renamed_whitelisted_field_falls_back_to_whole_file_hash():
     )
 
 
+def test_new_unclassified_field_fails_closed_and_still_changes_hash():
+    """A NEW BacktestConfig field that nobody classified must fail CLOSED.
+
+    Judgment-day gap: _CACHE_RELEVANT_CONFIG_FIELDS is a whitelist. Today it
+    only guards against a whitelisted field disappearing (whole-file
+    fallback) or being renamed (partial-match fallback, hardened above). But
+    it is fail-OPEN to a brand-new field: if a future BacktestConfig field is
+    added that DOES shape the cached indicator stream, and nobody remembers
+    to add it to _CACHE_RELEVANT_CONFIG_FIELDS, the field is invisible to the
+    AST walk (it only ever looks for names inside the whitelist) — the field
+    silently never enters the hash. A cache that should invalidate on that
+    field's value changing stays stale — the worst failure class (stale
+    cache serves wrong indicator data for edge screening) is silently masked
+    while looking healthy (log-level warning at most, no test coverage).
+
+    This test simulates exactly that: adds a brand-new field
+    (`future_indicator_seed_days`) to config.py WITHOUT touching any
+    classification set, then asserts the hash CHANGES when that new field's
+    value changes. On the current whitelist-only implementation this FAILS
+    (hash stays identical — the new field is invisible/fail-open). After the
+    fix (fail-closed default), the new field must enter the hash by default.
+    """
+    original = CONFIG_PATH.read_text(encoding="utf-8")
+    assert "imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None" in original
+
+    with_new_field = original.replace(
+        "imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None",
+        (
+            "imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None\n"
+            "\n"
+            "    # NEW field added by this test, deliberately NOT added to any\n"
+            "    # classification set (whitelist/blacklist) — simulates a future\n"
+            "    # dev forgetting to classify a cache-relevant addition.\n"
+            "    future_indicator_seed_days: int = 7"
+        ),
+    )
+    assert with_new_field != original
+
+    h_new_field = _with_patched_config(
+        original, with_new_field, _compute_hash_for_backend_nautilus
+    )
+
+    with_new_field_changed = with_new_field.replace(
+        "future_indicator_seed_days: int = 7",
+        "future_indicator_seed_days: int = 14",
+    )
+    assert with_new_field_changed != with_new_field
+
+    h_new_field_changed = _with_patched_config(
+        original, with_new_field_changed, _compute_hash_for_backend_nautilus
+    )
+
+    assert h_new_field != h_new_field_changed, (
+        "A brand-new, unclassified BacktestConfig field changed value but the "
+        "cache code_hash stayed identical — the whitelist is fail-OPEN to new "
+        "fields. A cache that should invalidate on this field's value stays "
+        "stale, silently serving wrong indicator data for Cribado screening. "
+        f"h_new_field={h_new_field} h_new_field_changed={h_new_field_changed}"
+    )
+
+
 def test_indicator_dir_change_still_changes_hash_regression():
     """Regression: indicator dir changes must still change the hash (no over-exclusion)."""
     project_root = Path(__file__).resolve().parent.parent.parent
