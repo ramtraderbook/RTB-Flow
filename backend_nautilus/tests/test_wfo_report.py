@@ -337,6 +337,21 @@ def test_decay_incomplete_false_when_all_is_positive():
     assert report.decay_incomplete is False
 
 
+def test_degenerate_is_fold_marked_not_decay_scoreable():
+    """judgment-day round 3 re-judge (FIX 3): the per-fold `decay_pct`
+    still stores the misleading value for an excluded fold, but the
+    per-fold `decay_scoreable` flag must reveal WHICH fold was excluded."""
+    fold_healthy = _fold(0, is_pnl=2.0, oos_pnl=1.5)
+    fold_degenerate = _fold(1, is_pnl=-5.0, oos_pnl=-1.0)
+
+    report = build_report([fold_healthy, fold_degenerate], identity=_identity(k_folds=2))
+
+    healthy = next(f for f in report.folds if f.fold_id == 0)
+    degenerate = next(f for f in report.folds if f.fold_id == 1)
+    assert healthy.decay_scoreable is True
+    assert degenerate.decay_scoreable is False
+
+
 def test_degenerate_is_fold_cannot_manufacture_silent_pass():
     """Two healthy folds independently satisfy PASS conditions
     (oos_profitable_count>=2, median_decay>-0.40 among the healthy folds),

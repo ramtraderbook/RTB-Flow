@@ -68,7 +68,10 @@ def build_report(
         is_v = float(getattr(fold.is_metrics, decay_metric))
         oos_v = float(getattr(fold.oos_metrics, decay_metric))
         decay_pct = (oos_v - is_v) / abs(is_v) if is_v != 0 else 0.0
-        recomputed.append(replace(fold, decay_pct=float(decay_pct)))
+        decay_scoreable = is_v > 0
+        recomputed.append(
+            replace(fold, decay_pct=float(decay_pct), decay_scoreable=decay_scoreable)
+        )
         if is_v <= 0:
             degenerate_is_fold_count += 1
 
@@ -77,9 +80,7 @@ def build_report(
     oos_profitable_count = sum(
         1 for f in recomputed if float(getattr(f.oos_metrics, decay_metric)) > 0
     )
-    scoreable_decays = [
-        f.decay_pct for f in recomputed if float(getattr(f.is_metrics, decay_metric)) > 0
-    ]
+    scoreable_decays = [f.decay_pct for f in recomputed if f.decay_scoreable]
     if scoreable_decays:
         median_decay_pct = float(statistics.median(scoreable_decays))
     else:

@@ -39,7 +39,11 @@ from dataclasses import dataclass, field
 
 from backend_nautilus.analysis.contracts import OverfitStats
 
-SCHEMA_VERSION = "familia_b_wfo/3"
+# Bumped to /4 (judgment-day round 3 re-judge, FIX 3): `FoldResult` gained
+# the additive `decay_scoreable: bool` field (marks folds excluded from
+# `median_decay_pct` due to a degenerate IS decay-metric) — same additive
+# shape-change precedent as the /2 bump above.
+SCHEMA_VERSION = "familia_b_wfo/4"
 
 
 class WfoError(Exception):
@@ -120,6 +124,14 @@ class FoldResult:
     # este fold (base_seed + fold_id, ver optimizer.py::optimize_fold).
     # 0 en un fold fixed-param (sin --optimize, no hay TPE study).
     seed: int = 0
+    # GROUP F round-3 re-judge (FIX 3): antes, un fold con IS decay-metric
+    # <= 0 quedaba excluido del `median_decay_pct` (ver report.py) y
+    # marcado a nivel-reporte via `decay_incomplete`, pero su `decay_pct`
+    # per-fold seguia guardando el valor enganoso (ej. +0.5 para un fold con
+    # IS perdedor que perdio "menos" en OOS), sin nada que indique CUAL
+    # fold fue excluido. `decay_scoreable=False` marca ese fold puntual;
+    # `True` (default) para folds sanos con IS decay-metric > 0.
+    decay_scoreable: bool = True
 
 
 # ── Reporte final (report.py) ─────────────────────────────────────────────────
@@ -152,7 +164,7 @@ class WfoRunIdentity:
 
 @dataclass(frozen=True)
 class WfoReport:
-    schema_version: str  # "familia_b_wfo/3"
+    schema_version: str  # "familia_b_wfo/4"
     generated_at: str  # ISO8601 — metadata, NUNCA usado en un calculo
     run: WfoRunIdentity
     decay_metric: str  # "total_pnl_pct" — echoed para que el numero sea auto-descriptivo
